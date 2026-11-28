@@ -32,7 +32,7 @@ const LIVE_STRIPE = isLiveStripeEnv()
 
 const PROMPT = "A booking page for my salon"
 const WORKSPACE_CHAT_POST = /\/api\/workspaces\/([^/]+)\/chat(\?|$)/
-const BUILD_INSTRUCTIONS = "Build a first working version of this in that turn"
+const BUILD_INSTRUCTIONS = "Build a first working version of this in this turn"
 const INTENT_ENDPOINT = "/api/onboarding/intent"
 
 /** Fills and submits the sign-up form on whatever page is showing. */

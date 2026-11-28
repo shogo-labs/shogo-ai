@@ -115,7 +115,7 @@ describe("usageLimitNoticeFor", () => {
   describe("verify for credit (SHO-614)", () => {
     const unverified = { promoPendingUsd: 8, emailVerified: false }
 
-    test("leads the blocked copy with verify-for-$8 and its own CTA", () => {
+    test("leads with the reset, then verify-for-$8, and drops the paid sentence", () => {
       const notice = usageLimitNoticeFor({
         error: JSON.stringify({
           error: {
@@ -136,10 +136,44 @@ describe("usageLimitNoticeFor", () => {
         primaryLabel: "Verify email",
         secondaryLabel: "Retry",
       })
-      expect(notice!.body.startsWith("Verify your email to unlock $8 more credit.")).toBe(true)
+      // Reset sentence first, then the free way out, then the tail (plan §D).
+      expect(notice!.body.startsWith("Your usage resets")).toBe(true)
+      expect(notice!.body).toContain("Verify your email to unlock $8 more credit.")
+      expect(notice!.body.indexOf("resets")).toBeLessThan(
+        notice!.body.indexOf("Verify your email"),
+      )
       // The reset time and retry still explain what happened.
-      expect(notice!.body).toContain("resets")
       expect(notice!.body).toContain("wasn't sent")
+    })
+
+    test("the verify branch never points at a trial or an upgrade", () => {
+      const cases = [
+        // blocked, and offering the trial to an otherwise eligible user
+        {
+          error: JSON.stringify({ error: { code: "usage_limit_reached" } }),
+          errorDismissed: false,
+          stoppedTurn: null,
+          currentSessionId: "s-1",
+          trialEligible: true,
+        },
+        // stopped mid-turn
+        {
+          error: null,
+          errorDismissed: false,
+          stoppedTurn: { sessionId: "s-1", resetsAt: "2099-01-01T00:00:00.000Z" },
+          currentSessionId: "s-1",
+          trialEligible: false,
+        },
+      ]
+      for (const base of cases) {
+        const notice = usageLimitNoticeFor({ ...base, ...unverified, formatResetsAt })
+        expect(notice).not.toBeNull()
+        expect(notice!.primaryLabel).toBe("Verify email")
+        // The only buttons are Verify email / Retry, so no sentence may name a
+        // control that isn't on the notice (Planner decision, QA round 1).
+        expect(notice!.body).not.toMatch(/trial/i)
+        expect(notice!.body).not.toMatch(/upgrade/i)
+      }
     })
 
     test("leads the stopped copy the same way", () => {
@@ -152,7 +186,8 @@ describe("usageLimitNoticeFor", () => {
         formatResetsAt,
       })
       expect(notice).toMatchObject({ variant: "stopped", primaryLabel: "Verify email" })
-      expect(notice!.body.startsWith("Verify your email to unlock $8 more credit.")).toBe(true)
+      expect(notice!.body.startsWith("Your usage resets")).toBe(true)
+      expect(notice!.body).toContain("Verify your email to unlock $8 more credit.")
       expect(notice!.body).toContain("completed work is saved")
     })
 

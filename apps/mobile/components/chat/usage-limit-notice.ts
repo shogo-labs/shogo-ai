@@ -29,11 +29,14 @@ function resetSentence(resetsAt: string | undefined, format: (d: Date) => string
 
 /**
  * The at-the-block copy: the exact reset time first, then the one way out.
+ * Leading with the reset makes a hard limit read as temporary instead of as an
+ * error.
+ *
  * Free before paid (SHO-614): while the sign-up email is unverified and credit
- * is waiting behind it, verifying is the free fix, so it leads. A user who has
- * never had a trial gets the trial (card required, $0 today); everyone else
- * gets Upgrade. Leading with the reset makes a hard limit read as temporary
- * instead of as an error.
+ * is waiting behind it, verifying is the free way out, so it takes the place of
+ * the paid sentence — which is dropped entirely here, because it would point at
+ * a button this notice doesn't show. A user who has never had a trial gets the
+ * trial (card required, $0 today); everyone else gets Upgrade.
  */
 function capBody(
   resetsAt: string | undefined,
@@ -43,10 +46,11 @@ function capBody(
   verifyForCredit: string | null,
 ): string {
   const reset = resetSentence(resetsAt, format).trim()
+  if (verifyForCredit) return [reset, verifyForCredit, tail].filter(Boolean).join(" ")
   const cta = trialEligible
     ? "Start the 7-day free Business trial to keep going now."
     : "Upgrade to keep going now."
-  return [verifyForCredit, reset, cta, tail].filter(Boolean).join(" ")
+  return [reset, cta, tail].filter(Boolean).join(" ")
 }
 
 /** `$8` for whole dollars, `$8.50` otherwise — the amount is never hardcoded. */
