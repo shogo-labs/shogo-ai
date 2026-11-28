@@ -17,10 +17,10 @@ interface BuildPromptStepProps {
 }
 
 const EXAMPLES = [
-  'A booking page for my salon',
-  'A habit tracker app',
-  'A landing page for my bakery',
-  'An invoice generator',
+  'A quote request page for my contracting business',
+  'A client intake form that books a consult',
+  'A job tracker for my crew',
+  'An invoice generator for my clients',
 ]
 
 /** Body of the team onboarding "What do you want to build?" step. */
