@@ -688,6 +688,12 @@ curl -s -X POST -H "Authorization: Bearer $RUNTIME_AUTH_SECRET" \
 `/preview/rebuild` is an alias for `/preview/restart`. In a workspace runtime the
 per-project form is `POST /p/:projectId/preview/restart?regenerate=1`.
 
+`POST /agent/api-server/sync` does the same generate → db push → respawn cycle
+through the agent gateway (same `RUNTIME_AUTH_SECRET`, `?project=<id>` in a
+workspace runtime) and answers with the sidecar's `phase`, `buildError` and
+`routes`. Use `/preview/restart?regenerate=1` when you only have the preview
+surface; `/agent/api-server/sync` when you want the routes back.
+
 ## Starter template
 
 A new project is seeded from a starter template. The runtime picks the tech

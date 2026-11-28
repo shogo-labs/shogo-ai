@@ -50,14 +50,21 @@ afterEach(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** `<dir>/project`: package.json with a `generate` script + prisma schema. */
-function project(): string {
+/**
+ * `<dir>/project`: package.json with a `generate` script + prisma schema.
+ *
+ * The script exits non-zero by default: with no `node_modules` this project
+ * cannot generate, and that failure is what a test can observe after the gate
+ * releases. Before the fix it arrived instantly (0.0s), during the install.
+ * Pass `{ generate: 'true' }` for the cases that need codegen to succeed.
+ */
+function project(opts: { generate?: string } = {}): string {
   const p = join(dir, 'project')
   mkdirSync(join(p, 'prisma'), { recursive: true })
-  // A `generate` script that exits non-zero: with no `node_modules` this project
-  // cannot generate, and the failure is what a test can observe after the gate
-  // releases. Before the fix it arrived instantly (0.0s), during the install.
-  writeFileSync(join(p, 'package.json'), JSON.stringify({ name: 'app', scripts: { generate: 'false' } }))
+  writeFileSync(
+    join(p, 'package.json'),
+    JSON.stringify({ name: 'app', scripts: { generate: opts.generate ?? 'false' } }),
+  )
   writeFileSync(join(p, 'prisma/schema.prisma'), 'model User {\n  id Int @id\n}\n')
   return p
 }
@@ -164,6 +171,42 @@ describe('a start that skips codegen clears a stale generate error', () => {
     // Only the generate error is cleared; the other signals are separate.
     expect(pm.getStatus().errors).toHaveProperty('install')
     expect(pm.getStatus().errors).toHaveProperty('setup')
+  })
+})
+
+describe('sync() over an already-seeded bundle (Odin’s exact repro)', () => {
+  it('regenerates anyway, clears the stale error, and keeps buildError null', async () => {
+    // The bundle already ships `server.tsx` + `src/generated/index.tsx`, which
+    // is exactly what makes `_startApiServerImpl` skip codegen. `sync()` must
+    // not take that short-circuit: it runs `shogo generate` unconditionally,
+    // and that is what clears the error the seeded bundle arrived with.
+    const p = project({ generate: 'true' })
+    writeFileSync(join(p, 'server.tsx'), '// generated\n')
+    mkdirSync(join(p, 'src', 'generated'), { recursive: true })
+    writeFileSync(join(p, 'src/generated/index.tsx'), '\n')
+
+    const pm = mk()
+    const generates = countGenerates(pm)
+    pm.lastGenerateError = STALE
+    // `sync()` is the unit here: prisma + respawn are covered elsewhere, and a
+    // real sidecar spawn in a temp dir only adds 5s of dead health polling.
+    pm.runPrismaIfNeeded = async () => {}
+    pm.startApiServer = async () => {
+      pm.markApiServerHealthy()
+      pm.apiListening = true
+    }
+    pm.startSchemaWatcher = () => {}
+    pm.stopSchemaWatcher = () => {}
+
+    const result = await pm.sync()
+
+    expect(generates.calls()).toBe(1)
+    expect(result).toEqual({ ok: true, phase: 'healthy' })
+    expect(pm.apiLastGenerateError).toBeNull()
+    expect(pm.getStatus().errors.generate).toBeNull()
+    // `POST /agent/api-server/sync` reports `apiServerStatus().buildError`, so a
+    // successful sync must keep returning null there.
+    expect((await pm.apiServerStatus()).buildError).toBeNull()
   })
 })
 
