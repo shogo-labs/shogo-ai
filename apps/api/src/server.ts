@@ -8705,6 +8705,9 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Same reason as the plan checkout above: this session's `metadata` is
+      // the webhook's only source of the click's `_fbc`/`_fbp` (SHO-611).
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
