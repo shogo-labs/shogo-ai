@@ -14,8 +14,9 @@
  * redelivery and the pixel event both dedupe to one conversion in Meta. A
  * trial→paid conversion has no paid checkout — the money arrives as an
  * `invoice.payment_succeeded` — so it keys on the *subscription* (`inv_<sub>`),
- * which can never collide with a `cs_…` session id and dedupes every retried
- * invoice to one conversion.
+ * which dedupes every retried invoice to one conversion and can never equal a
+ * `cs_…` session id. (The trial's $0 checkout is what stops a double count; the
+ * prefix just keeps the two id spaces apart.)
  */
 import {
   purchaseEventId,

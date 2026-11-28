@@ -216,7 +216,7 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
-import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, metaBrowserCookies } from './lib/checkout-conversions'
+import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
 import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
 import { deployedAppVersionOrUnknown } from './lib/app-version'
@@ -10401,15 +10401,16 @@ app.post('/api/webhooks/stripe', async (c) => {
 
               // Ad conversions (SHO-618): a free trial's checkout reports no
               // purchase (amount_total is 0), and the first real money arrives
-              // here, as the first recurring invoice after the trial. Report it
-              // exactly once per subscription — `buildInvoiceConversionEvents`
-              // only fires when this invoice starts the first period after the
-              // trial, so a direct (non-trial) subscription's renewals and the
-              // trial's own later renewals produce nothing. Same gate and
+              // here, as the first recurring invoice after the trial. Only the
+              // first period after the trial qualifies; `isTrialConversionInvoice`
+              // is pure and checked before the buyer lookups, so a direct
+              // (non-trial) subscription's renewals and the trial's own later
+              // renewals spend no queries and send nothing. Same gate and
               // fire-and-forget contract as the checkout path (SHO-611): with
               // neither vendor configured this is a silent no-op, and a
               // conversion can never stop billing.
-              if (isMetaCapiConfigured() || isCometlyConfigured()) {
+              if ((isMetaCapiConfigured() || isCometlyConfigured())
+                && isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
                 try {
                   const buyerUserId = await prisma.member.findFirst({
                     where: { workspaceId: wsId, projectId: null, role: 'owner' },

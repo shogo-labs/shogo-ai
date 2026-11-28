@@ -62,9 +62,10 @@ export function subscribeEventId(checkoutSessionId: string): string {
  * A free trial's checkout reports no purchase (`amount_total` is 0), and the
  * first real money arrives later as an `invoice.payment_succeeded`. Keying on
  * the subscription rather than that invoice keeps every retried or re-sent
- * invoice on one id — and the `inv_` prefix means it can never collide with a
- * `cs_…` checkout session id, so a checkout and its conversion cannot both
- * count.
+ * invoice on one id. The `inv_` prefix keeps it from ever *equalling* a `cs_…`
+ * session id; what actually stops a trial counting twice is upstream — its $0
+ * checkout produces no purchase, and only the first post-trial invoice
+ * qualifies.
  */
 export function invoicePurchaseEventId(subscriptionId: string): string {
   return `inv_${subscriptionId}`

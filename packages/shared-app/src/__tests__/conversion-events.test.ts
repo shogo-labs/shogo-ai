@@ -39,8 +39,8 @@ describe('conversion event ids', () => {
     expect(invoiceSubscribeEventId('sub_1')).toBe('inv_sub_1_sub')
     // A retried invoice and the original conversion share one id...
     expect(invoicePurchaseEventId('sub_1')).toBe(invoicePurchaseEventId('sub_1'))
-    // ...and it can never equal a `cs_…` checkout id, so a checkout and the
-    // later trial conversion cannot both count (SHO-618).
+    // ...and it can never equal a `cs_…` checkout id (the trial's $0 checkout
+    // is what stops it counting twice; the prefix keeps the ids distinct).
     expect(invoicePurchaseEventId('sub_1')).not.toBe(purchaseEventId('cs_test_1'))
     expect(invoiceSubscribeEventId('sub_1')).not.toBe(subscribeEventId('cs_test_1'))
   })
