@@ -57,6 +57,25 @@ export function subscribeEventId(checkoutSessionId: string): string {
 }
 
 /**
+ * A trial→paid conversion's id, anchored to the *subscription* (SHO-618).
+ *
+ * A free trial's checkout reports no purchase (`amount_total` is 0), and the
+ * first real money arrives later as an `invoice.payment_succeeded`. Keying on
+ * the subscription rather than that invoice keeps every retried or re-sent
+ * invoice on one id — and the `inv_` prefix means it can never collide with a
+ * `cs_…` checkout session id, so a checkout and its conversion cannot both
+ * count.
+ */
+export function invoicePurchaseEventId(subscriptionId: string): string {
+  return `inv_${subscriptionId}`
+}
+
+/** The `Subscribe` event for a trial→paid conversion: the invoice id + `_sub`. */
+export function invoiceSubscribeEventId(subscriptionId: string): string {
+  return `inv_${subscriptionId}_sub`
+}
+
+/**
  * Meta's documented `_fbc` value: `fb.1.<click time in ms>.<fbclid>`.
  *
  * The subdomain index is always 1: Shogo's pixel is on the root domain and has

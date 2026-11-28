@@ -216,7 +216,7 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
-import { buildCheckoutConversionEvents, metaBrowserCookies } from './lib/checkout-conversions'
+import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, metaBrowserCookies } from './lib/checkout-conversions'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
 import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
 import { deployedAppVersionOrUnknown } from './lib/app-version'
@@ -10397,6 +10397,49 @@ app.post('/api/webhooks/stripe', async (c) => {
                   invoiceId: invoice.id,
                   invoiceUrl: invoice.hosted_invoice_url ?? undefined,
                 })
+              }
+
+              // Ad conversions (SHO-618): a free trial's checkout reports no
+              // purchase (amount_total is 0), and the first real money arrives
+              // here, as the first recurring invoice after the trial. Report it
+              // exactly once per subscription — `buildInvoiceConversionEvents`
+              // only fires when this invoice starts the first period after the
+              // trial, so a direct (non-trial) subscription's renewals and the
+              // trial's own later renewals produce nothing. Same gate and
+              // fire-and-forget contract as the checkout path (SHO-611): with
+              // neither vendor configured this is a silent no-op, and a
+              // conversion can never stop billing.
+              if (isMetaCapiConfigured() || isCometlyConfigured()) {
+                try {
+                  const buyerUserId = await prisma.member.findFirst({
+                    where: { workspaceId: wsId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }).then((m) => m?.userId ?? null)
+                  const attribution = buyerUserId
+                    ? await prisma.signupAttribution.findUnique({
+                      where: { userId: buyerUserId },
+                      select: { fbclid: true, fbc: true, fbp: true },
+                    })
+                    : null
+                  const conversion = buildInvoiceConversionEvents(
+                    invoice,
+                    { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
+                    {
+                      userId: buyerUserId,
+                      fbclid: attribution?.fbclid ?? null,
+                      fbc: attribution?.fbc ?? null,
+                      fbp: attribution?.fbp ?? null,
+                    },
+                  )
+                  if (conversion.meta.length > 0) {
+                    void sendMetaEvents(conversion.meta).catch(() => {})
+                  }
+                  if (conversion.cometly) {
+                    void sendCometlyEvent(conversion.cometly).catch(() => {})
+                  }
+                } catch (conversionErr: any) {
+                  console.warn('[Webhook] trial conversion lookup failed:', conversionErr?.message ?? conversionErr)
+                }
               }
             }
           } catch (err: any) {

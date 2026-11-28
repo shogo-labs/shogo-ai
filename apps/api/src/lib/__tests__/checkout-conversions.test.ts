@@ -9,9 +9,13 @@
 import { describe, test, expect } from 'bun:test'
 import {
   buildCheckoutConversionEvents,
+  buildInvoiceConversionEvents,
   isPaidSubscriptionCheckout,
+  isTrialConversionInvoice,
   metaBrowserCookies,
   type CheckoutSessionLike,
+  type InvoiceLike,
+  type SubscriptionTrialFacts,
 } from '../checkout-conversions'
 import { hashEmail } from '../meta-capi'
 
@@ -161,5 +165,112 @@ describe('metaBrowserCookies', () => {
   test('a visitor who blocked the pixel contributes nothing', () => {
     expect(metaBrowserCookies('theme=dark; better-auth.session=abc')).toEqual({})
     expect(metaBrowserCookies(null)).toEqual({})
+  })
+})
+
+describe('trial→paid conversion on invoice.payment_succeeded (SHO-618)', () => {
+  const TRIAL_END = 1_700_000_000
+  const MONTH = 30 * 24 * 60 * 60
+
+  function trialInvoice(overrides: Partial<InvoiceLike> = {}): InvoiceLike {
+    return {
+      amount_paid: 4800,
+      currency: 'usd',
+      billing_reason: 'subscription_cycle',
+      period_start: TRIAL_END,
+      created: TRIAL_END,
+      customer_email: 'Ada@Example.com',
+      ...overrides,
+    }
+  }
+
+  const trialSub: SubscriptionTrialFacts = { id: 'sub_trial_1', trialEnd: TRIAL_END, planId: 'business' }
+
+  test('is a conversion only on the first invoice after a trial (AC1)', () => {
+    expect(isTrialConversionInvoice(trialInvoice(), trialSub)).toBe(true)
+  })
+
+  test('builds exactly one Purchase and one Subscribe, keyed on the subscription (AC1)', () => {
+    const { meta } = buildInvoiceConversionEvents(trialInvoice(), trialSub, { userId: 'user-1' }, NOW)
+
+    expect(meta).toHaveLength(2)
+    expect(meta[0]!.event_name).toBe('Purchase')
+    expect(meta[0]!.event_id).toBe('inv_sub_trial_1')
+    expect(meta[1]!.event_name).toBe('Subscribe')
+    expect(meta[1]!.event_id).toBe('inv_sub_trial_1_sub')
+  })
+
+  test('carries value and currency from the invoice, and the period start', () => {
+    const { meta } = buildInvoiceConversionEvents(trialInvoice(), trialSub, { userId: 'user-1' }, NOW)
+    for (const event of meta) {
+      expect(event.custom_data?.value).toBe(48)
+      expect(event.custom_data?.currency).toBe('USD')
+      expect(event.custom_data?.content_ids).toEqual(['business'])
+      // `period_start` is Stripe's own timestamp, in seconds.
+      expect(event.event_time).toBe(TRIAL_END)
+    }
+  })
+
+  test('a retried invoice builds the same ids, so Meta keeps one purchase (AC3)', () => {
+    const first = buildInvoiceConversionEvents(trialInvoice(), trialSub, { userId: 'user-1' }, NOW)
+    const retry = buildInvoiceConversionEvents(trialInvoice(), trialSub, { userId: 'user-1' }, NOW + 60_000)
+    expect(retry.meta.map((e) => e.event_id)).toEqual(first.meta.map((e) => e.event_id))
+  })
+
+  test('a direct (non-trial) subscription renewal builds nothing (AC2)', () => {
+    // No `trial_end` on a subscription that started paid: its renewals are
+    // `subscription_cycle` too, but they are not conversions.
+    const { meta, cometly } = buildInvoiceConversionEvents(
+      trialInvoice(),
+      { id: 'sub_direct_1', trialEnd: null, planId: 'business' },
+      { userId: 'user-1' },
+      NOW,
+    )
+    expect(meta).toEqual([])
+    expect(cometly).toBeNull()
+  })
+
+  test('a later renewal of a converted trial builds nothing (AC2)', () => {
+    const renewal = trialInvoice({ period_start: TRIAL_END + MONTH, created: TRIAL_END + MONTH })
+    const { meta } = buildInvoiceConversionEvents(renewal, trialSub, { userId: 'user-1' }, NOW)
+    expect(meta).toEqual([])
+  })
+
+  test('a $0 trial invoice is not a purchase', () => {
+    expect(isTrialConversionInvoice(trialInvoice({ amount_paid: 0 }), trialSub)).toBe(false)
+  })
+
+  test('reports the conversion to Cometly, keyed on the subscription', () => {
+    const { cometly } = buildInvoiceConversionEvents(trialInvoice(), trialSub, { userId: 'user-1' }, NOW)
+    expect(cometly).toEqual({
+      eventName: 'purchase',
+      email: 'Ada@Example.com',
+      idempotencyKey: 'inv_sub_trial_1',
+      cometToken: null,
+      eventTime: new Date(TRIAL_END * 1000).toISOString(),
+    })
+  })
+
+  test('with no email Meta still gets it, matched on the hashed user id', () => {
+    const { meta, cometly } = buildInvoiceConversionEvents(
+      trialInvoice({ customer_email: null, customer_details: null }),
+      trialSub,
+      { userId: 'user-1' },
+      NOW,
+    )
+    expect(cometly).toBeNull()
+    expect(meta).toHaveLength(2)
+    expect(meta[0]!.user_data.external_id).toEqual([hashEmail('user-1')])
+  })
+
+  test('takes fbc/fbp/fbclid from the buyer\u2019s attribution row', () => {
+    const { meta } = buildInvoiceConversionEvents(
+      trialInvoice(),
+      trialSub,
+      { userId: 'user-1', fbclid: 'IwARclick', fbp: 'fb.1.1.rowb' },
+      NOW,
+    )
+    expect(meta[0]!.user_data.fbc).toBe('fb.1.1700000000000.IwARclick')
+    expect(meta[0]!.user_data.fbp).toBe('fb.1.1.rowb')
   })
 })
