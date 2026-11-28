@@ -41,6 +41,12 @@ export interface SnapshotFiles {
 /** Durable object name of a snapshot's workspace drive. */
 export const WORKSPACE_DRIVE_ARTIFACT = 'workspace.tar.gz'
 
+/**
+ * How a rootfs artifact is stored: raw, gzipped whole (pre-SHO-594), or packed
+ * sparse-aware then gzipped. See {@link SnapshotMeta.rootfsCodec}.
+ */
+export type RootfsCodec = 'none' | 'gzip' | 'sparse-gzip'
+
 export interface SnapshotMeta {
   projectId: string
   net: VmNet
@@ -134,11 +140,13 @@ export interface SnapshotMeta {
   /**
    * Codec of the stored rootfs artifact. In dm/diff slim mode the CoW store is a
    * large sparse file that is almost all zeros (only diverged 4 KiB chunks hold
-   * data), so we gzip it: an ~8 GiB sparse diff collapses to the few MiB it
-   * actually contains, which is the difference between a multi-GiB cold pull and
-   * a fast one. 'none' = the artifact is stored raw.
+   * data). 'sparse-gzip' packs it sparse-aware (see packSparseFile) so both the
+   * push and the pull cost track the data it holds, not its apparent size.
+   * 'gzip' is what this field held before SHO-594 — a gzip of the whole device,
+   * holes included — and is still honoured so those artifacts hydrate. 'none' =
+   * the artifact is stored raw. Absent = a snapshot taken before any of this.
    */
-  rootfsCodec?: 'none' | 'gzip'
+  rootfsCodec?: RootfsCodec
   baseIdentity?: string
   /**
    * Local path the pulled rootfs artifact must be materialized at. Differs from
@@ -153,6 +161,18 @@ export interface SnapshotMeta {
 export interface PulledSnapshot {
   files: SnapshotFiles
   meta: SnapshotMeta
+}
+
+/**
+ * Durable object name of the rootfs artifact for a mode + codec. Push and pull
+ * both derive the key here so they cannot disagree, and each codec keeps the
+ * name its artifacts were written under — `gzip` is still `…/rootfs.diff.gz`.
+ */
+export function rootfsArtifactName(mode: 'full' | 'diff', codec: RootfsCodec): string {
+  const base = mode === 'diff' ? 'rootfs.diff' : 'rootfs.ext4'
+  if (codec === 'sparse-gzip') return `${base}.tar.gz`
+  if (codec === 'gzip') return `${base}.gz`
+  return base
 }
 
 export interface SnapshotStore {
@@ -252,14 +272,12 @@ export async function pushFileObject(sink: ObjectSink, key: string, srcPath: str
 /**
  * Gzip `srcPath` into a temp file, upload that file, delete it.
  *
- * Holes are compressed, not skipped, which costs a suspend real time. Measured
- * on the host for the real shape (a 16 GiB CoW diff holding 10 MiB of data):
- * gzipping the device takes 39.6 s, while `packSparseFile` (80 ms) plus gzipping
- * its 10.5 MB output (50 ms) takes 130 ms. That is the shape this should move
- * to, but it changes the artifact — a tar.gz of the sparse file, not a gzip of
- * the device — so the pull side needs a matching codec. It is its own card;
- * do not fold it into a memory fix, and do not "optimise" it without the pull
- * side in the same change.
+ * Byte-for-byte: holes are compressed, not skipped. That is right for a dense
+ * artifact (the mem image) and wrong for a CoW rootfs diff, which is nearly all
+ * holes — measured on the host (16 GiB diff holding 10 MiB of data) at 39.6 s to
+ * gzip versus 130 ms to pack sparse + gzip. Rootfs diffs therefore go through
+ * {@link pushPackedSparseObject}, and their pull side unpacks with
+ * `unpackSparseFile`; the two codecs ship together (SHO-594).
  *
  * The compressed body must never be assembled in memory. Handing S3 a Response
  * wrapped around `CompressionStream` buffered the entire input — measured on the
@@ -277,6 +295,28 @@ export async function pushGzippedObject(sink: ObjectSink, key: string, srcPath: 
     await rm(tmp, { force: true }).catch(() => {})
   }
 }
+
+/**
+ * Pack a sparse file with {@link packSparseFile} into a temp .tar.gz, upload
+ * that file, delete it.
+ *
+ * The CoW-diff twin of {@link pushGzippedObject}: same bounded-memory upload
+ * shape (a finished file on disk, streamed up), but the pack walks holes with
+ * SEEK_HOLE instead of compressing them, so push cost tracks the data in the
+ * diff rather than its apparent size. The artifact is a tar.gz of the device,
+ * not a gzip of it — `meta.rootfsCodec === 'sparse-gzip'` is what tells the pull
+ * side to unpack it, and both halves ship in the same change.
+ */
+export async function pushPackedSparseObject(sink: ObjectSink, key: string, srcPath: string): Promise<void> {
+  const tmp = `${srcPath}.push.${process.pid}.${Date.now().toString(36)}.tar.gz`
+  try {
+    await packSparseFile(srcPath, tmp)
+    await sink.putFile(key, tmp)
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {})
+  }
+}
+
 /**
  * Inflate a local .gz file to a local dest path.
  *
@@ -308,11 +348,12 @@ async function gunzipFile(srcGzPath: string, destPath: string): Promise<void> {
 /**
  * Pack a sparse file into a gzipped tar that stores only its data regions.
  *
- * A workspace drive is a 20 GiB-ish sparse ext4 holding a few GiB at most.
- * Gzipping the raw file (as the rootfs diff does) would read and compress the
- * whole logical size, and inflating it would write it back DENSE, costing the
- * full size in host NVMe on every cross-host wake. GNU tar's `-S` finds the
- * holes with SEEK_HOLE on the way in and recreates them on the way out.
+ * A workspace drive is a 20 GiB-ish sparse ext4 holding a few GiB at most, and a
+ * slim-mode CoW rootfs diff is the same shape (~16 GiB apparent, ~10 MiB of
+ * data). Gzipping the raw file would read and compress the whole logical size —
+ * 39.6 s measured for that diff — and inflating it would write it back DENSE,
+ * costing the full size in host NVMe on every cross-host wake. GNU tar's `-S`
+ * finds the holes with SEEK_HOLE on the way in and recreates them on the way out.
  */
 export async function packSparseFile(srcPath: string, destTgz: string): Promise<void> {
   await mkdir(dirname(destTgz), { recursive: true })
@@ -437,12 +478,14 @@ class FsStore implements SnapshotStore {
     const dir = this.base(meta.projectId)
     await mkdir(dir, { recursive: true })
     const rootfsMode = meta.rootfsMode ?? 'full'
-    // Slim + a CoW diff → gzip it (the sparse store is ~all zeros).
-    const rootfsCodec: 'none' | 'gzip' = this.slim && rootfsMode === 'diff' ? 'gzip' : 'none'
-    const rootfsName = (rootfsMode === 'diff' ? 'rootfs.diff' : 'rootfs.ext4') + (rootfsCodec === 'gzip' ? '.gz' : '')
+    // Slim + a CoW diff → pack it sparse-aware. The diff is ~all holes, so a
+    // whole-device gzip burns suspend CPU on zeros (39.6 s for a 16 GiB diff
+    // holding 10 MiB); the sparse tar is that 10 MiB of data (SHO-594).
+    const rootfsCodec: RootfsCodec = this.slim && rootfsMode === 'diff' ? 'sparse-gzip' : 'none'
+    const rootfsName = rootfsArtifactName(rootfsMode, rootfsCodec)
     await copyFile(files.vmstate, join(dir, 'vmstate'))
-    if (rootfsCodec === 'gzip') {
-      await writeGzip(files.rootfs, join(dir, rootfsName))
+    if (rootfsCodec === 'sparse-gzip') {
+      await packSparseFile(files.rootfs, join(dir, rootfsName))
     } else {
       await copyFile(files.rootfs, join(dir, rootfsName))
     }
@@ -499,16 +542,21 @@ class FsStore implements SnapshotStore {
       mem: join(destDir, `${projectId}.mem`),
       rootfs: rootfsDest,
     }
-    const baseName = meta.rootfsMode === 'diff' ? 'rootfs.diff' : 'rootfs.ext4'
+    // The artifact NAME is derived from the codec the artifact was written
+    // under, so a snapshot pushed before SHO-594 (`gzip`) still resolves to the
+    // `rootfs.diff.gz` key its bytes live at.
+    const rootfsName = rootfsArtifactName(meta.rootfsMode ?? 'full', meta.rootfsCodec ?? 'none')
     // Materialize the three artifacts concurrently (see S3Store.pull).
     await Promise.all([
       copyFile(join(dir, 'vmstate'), files.vmstate),
       meta.memCodec === 'gzip'
         ? gunzipFile(join(dir, 'mem.gz'), files.mem)
         : copyFile(join(dir, 'mem'), files.mem),
-      meta.rootfsCodec === 'gzip'
-        ? gunzipFile(join(dir, `${baseName}.gz`), files.rootfs)
-        : copyFile(join(dir, baseName), files.rootfs),
+      meta.rootfsCodec === 'sparse-gzip'
+        ? unpackSparseFile(join(dir, rootfsName), files.rootfs)
+        : meta.rootfsCodec === 'gzip'
+          ? gunzipFile(join(dir, rootfsName), files.rootfs)
+          : copyFile(join(dir, rootfsName), files.rootfs),
       meta.workspaceDrive
         ? unpackSparseFile(join(dir, WORKSPACE_DRIVE_ARTIFACT), meta.workspaceDrive.path)
         : Promise.resolve(),
@@ -597,10 +645,10 @@ class S3Store implements SnapshotStore, ObjectSink {
   private async pushObjects(files: SnapshotFiles, meta: SnapshotMeta): Promise<void> {
     const pid = meta.projectId
     const rootfsMode = meta.rootfsMode ?? 'full'
-    // Slim + a CoW diff → gzip the sparse (mostly-zero) store so a cold pull
-    // transfers the few MiB of real divergence, not the whole ~8 GiB device.
-    const rootfsCodec: 'none' | 'gzip' = this.slim && rootfsMode === 'diff' ? 'gzip' : 'none'
-    const rootfsName = (rootfsMode === 'diff' ? 'rootfs.diff' : 'rootfs.ext4') + (rootfsCodec === 'gzip' ? '.gz' : '')
+    // Slim + a CoW diff → pack it sparse-aware: the diff is ~all holes, and a
+    // whole-device gzip reads and compresses every one of them (SHO-594).
+    const rootfsCodec: RootfsCodec = this.slim && rootfsMode === 'diff' ? 'sparse-gzip' : 'none'
+    const rootfsName = rootfsArtifactName(rootfsMode, rootfsCodec)
     // Large artifacts stream from disk — never as an in-memory or stream-bodied
     // PUT (see pushGzippedObject).
     if (this.slim) {
@@ -608,8 +656,8 @@ class S3Store implements SnapshotStore, ObjectSink {
     } else {
       await pushFileObject(this, this.key(pid, 'mem'), files.mem)
     }
-    if (rootfsCodec === 'gzip') {
-      await pushGzippedObject(this, this.key(pid, rootfsName), files.rootfs)
+    if (rootfsCodec === 'sparse-gzip') {
+      await pushPackedSparseObject(this, this.key(pid, rootfsName), files.rootfs)
     } else {
       await pushFileObject(this, this.key(pid, rootfsName), files.rootfs)
     }
@@ -662,7 +710,7 @@ class S3Store implements SnapshotStore, ObjectSink {
       mem: join(destDir, `${projectId}.mem`),
       rootfs: rootfsDest,
     }
-    const baseName = meta.rootfsMode === 'diff' ? 'rootfs.diff' : 'rootfs.ext4'
+    const rootfsName = rootfsArtifactName(meta.rootfsMode ?? 'full', meta.rootfsCodec ?? 'none')
     // Hydrate the three artifacts CONCURRENTLY. They are independent objects and
     // the wake can't proceed until all are on disk, so serial downloads just
     // stack their latencies (vmstate + mem + rootfs). In parallel the wall-clock
@@ -673,9 +721,11 @@ class S3Store implements SnapshotStore, ObjectSink {
       meta.memCodec === 'gzip'
         ? this.downloadGunzip(this.key(projectId, 'mem.gz'), files.mem)
         : this.download(this.key(projectId, 'mem'), files.mem),
-      meta.rootfsCodec === 'gzip'
-        ? this.downloadGunzip(this.key(projectId, `${baseName}.gz`), files.rootfs)
-        : this.download(this.key(projectId, baseName), files.rootfs),
+      meta.rootfsCodec === 'sparse-gzip'
+        ? this.downloadSparseFile(this.key(projectId, rootfsName), files.rootfs)
+        : meta.rootfsCodec === 'gzip'
+          ? this.downloadGunzip(this.key(projectId, rootfsName), files.rootfs)
+          : this.download(this.key(projectId, rootfsName), files.rootfs),
       meta.workspaceDrive ? this.downloadWorkspaceDrive(projectId, meta.workspaceDrive.path) : Promise.resolve(),
     ])
     if (meta.workspaceDrive) files.workspaceDrive = meta.workspaceDrive.path
@@ -683,9 +733,14 @@ class S3Store implements SnapshotStore, ObjectSink {
   }
 
   private async downloadWorkspaceDrive(projectId: string, dest: string): Promise<void> {
-    const tmp = `${dest}.pull.tgz`
+    await this.downloadSparseFile(this.key(projectId, WORKSPACE_DRIVE_ARTIFACT), dest)
+  }
+
+  /** Download a sparse-packed artifact, then extract it hole-preserving. */
+  private async downloadSparseFile(key: string, dest: string): Promise<void> {
+    const tmp = `${dest}.pull.tar.gz`
     try {
-      await this.download(this.key(projectId, WORKSPACE_DRIVE_ARTIFACT), tmp)
+      await this.download(key, tmp)
       await unpackSparseFile(tmp, dest)
     } finally {
       await rm(tmp, { force: true }).catch(() => {})
@@ -752,7 +807,7 @@ class S3Store implements SnapshotStore, ObjectSink {
     // (empty reply) even though the teardown itself succeeds and the agent keeps
     // heartbeating. Fanning out keeps the whole delete to ~one round-trip, and a
     // per-object timeout means one stuck object can't stall the rest.
-    const names = ['meta.json', 'vmstate', 'mem', 'mem.gz', 'rootfs.ext4', 'rootfs.diff', 'rootfs.diff.gz', WORKSPACE_DRIVE_ARTIFACT]
+    const names = ['meta.json', 'vmstate', 'mem', 'mem.gz', 'rootfs.ext4', 'rootfs.diff', 'rootfs.diff.gz', 'rootfs.diff.tar.gz', WORKSPACE_DRIVE_ARTIFACT]
     await Promise.all(
       names.map((name) => {
         const del = this.client.delete(this.key(projectId, name)).catch(() => {})
