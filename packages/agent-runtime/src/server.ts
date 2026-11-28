@@ -3040,6 +3040,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // ---------------------------------------------------------------------------
 
 import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
   serveDistResponse,
@@ -3395,8 +3396,7 @@ app.get('/preview/status', (c) => {
 
 app.post('/preview/restart', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 app.post('/preview/start', async (c) => {
@@ -4401,8 +4401,7 @@ app.post('/pool/rehydrate', async (c) => {
 // and 404. Keep it a thin alias so existing callers just work.
 app.post('/preview/rebuild', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 // Watcher pause/resume — used by `shogo push` to run prisma generate + db
@@ -6324,7 +6323,7 @@ app.get('/agent/ports/listening', async (c) => {
     stoppedByUserProjects.delete(projectId)
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
-    return c.json(await pm.restart())
+    return c.json(await restartPreview(pm, c))
   })
 
   app.post('/p/:projectId/preview/stop', (c) => {
