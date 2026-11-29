@@ -81,7 +81,7 @@ import { useInviteDialog } from "../../workspace/invite-dialog-context";
 import { usePermissions } from "../../../hooks/usePermissions";
 import { useBillingData } from "@shogo/shared-app/hooks";
 import { api } from "../../../lib/api";
-import { trackPurchase } from "../../../lib/tracking";
+import { trackPurchase, trackTrialStart } from "../../../lib/tracking";
 import {
   getActiveWorkspaceId,
   setActiveWorkspaceId,
@@ -318,15 +318,21 @@ export const AppSidebar = observer(function AppSidebar({
       const provision = async () => {
         try {
           const result = await api.verifyCheckout(http, sessionId);
-          trackPurchase({
-            planId: result.planId,
-            billingInterval: result.billingInterval,
-            seats: result.seats,
-            value: result.amountPaid,
-            currency: result.currency,
-            workspaceId: wsId,
-            sessionId,
-          });
+          // A $0 trial reports StartTrial, a paid checkout reports Purchase —
+          // one revenue event per sale, never both (SHO-635).
+          if (result.trialing || result.amountPaid === 0) {
+            trackTrialStart({ planId: result.planId, currency: result.currency, sessionId });
+          } else {
+            trackPurchase({
+              planId: result.planId,
+              billingInterval: result.billingInterval,
+              seats: result.seats,
+              value: result.amountPaid,
+              currency: result.currency,
+              workspaceId: wsId,
+              sessionId,
+            });
+          }
         } catch {
           /* webhook will handle it */
         }

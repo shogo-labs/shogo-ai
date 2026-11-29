@@ -24,9 +24,11 @@ import { deriveSourceTag } from '../services/analytics.service'
 import { sendCometlyEvent, splitName, COMET_TOKEN_COOKIE } from './cometly'
 import { buildMetaEvent, isMetaCapiConfigured, sendMetaEvents } from './meta-capi'
 import {
+  AD_CONSENT_COOKIE,
   META_FBC_COOKIE,
   META_FBP_COOKIE,
   SHOGO_UTM_COOKIE,
+  adConversionsAllowed,
   signupEventId,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
 
@@ -167,6 +169,11 @@ export interface RecordSignupAttributionInput {
   clientIp?: string | null
   /** The signup request's user agent, forwarded to Meta unhashed. */
   userAgent?: string | null
+  /**
+   * The visitor's edge country (`CF-IPCountry`), stored so every later ad
+   * conversion can apply the same consent rule the sign-up did (SHO-635).
+   */
+  clientCountry?: string | null
 }
 
 /**
@@ -183,6 +190,11 @@ export async function recordSignupAttribution(
 ): Promise<string | null> {
   try {
     const utm = attributionFromCookieHeader(input.cookieHeader)
+    // The banner writes its answer to a first-party cookie, so the sign-up POST
+    // carries it: 'granted' | 'denied', anything else is "never asked" (SHO-635).
+    const consentCookie = parseCookieHeader(input.cookieHeader ?? '', AD_CONSENT_COOKIE)
+    const adConsent = consentCookie === 'granted' ? true : consentCookie === 'denied' ? false : null
+    const country = input.clientCountry?.trim().toUpperCase() || null
     const sourceTag = deriveSourceTag({
       utmSource: utm.utmSource ?? null,
       utmMedium: utm.utmMedium ?? null,
@@ -208,6 +220,8 @@ export async function recordSignupAttribution(
         fbc: utm.fbc ?? null,
         fbp: utm.fbp ?? null,
         posthogDistinctId: utm.phDid ?? null,
+        adConsent,
+        country,
       },
       update: {},
     })
@@ -230,7 +244,12 @@ export async function recordSignupAttribution(
       sourceUrl: landingPageUrl(utm.landingPage),
       customData: { content_name: input.method ?? undefined },
     })
-    if (isMetaCapiConfigured()) void sendMetaEvents([metaEvent]).catch(() => {})
+    // EEA/UK/CH visitors get nothing until they accept the banner (SHO-635);
+    // the row above already carries the country and the answer, so a later
+    // acceptance (or a purchase) can be re-checked against the same rule.
+    if (isMetaCapiConfigured() && adConversionsAllowed({ country, adConsent })) {
+      void sendMetaEvents([metaEvent]).catch(() => {})
+    }
 
     // Cometly (SHO-441). One `sign_up` per new account, identified by the
     // email; the token the pixel minted on the sign-in page rides along on the

@@ -16,6 +16,7 @@ mock.module('react-native', () => ({
 
 const {
   trackPurchase,
+  trackTrialStart,
   trackSignUp,
   trackLogin,
   trackBillingView,
@@ -84,13 +85,14 @@ describe('trackPurchase', () => {
     expect(purchasePayload()?.value).toBeUndefined()
   })
 
-  test('uses the checkout session id as the dedupe id for both Meta events (SHO-611)', () => {
+  test('sends Purchase and nothing else — one revenue event per sale (SHO-635)', () => {
     trackPurchase({ planId: 'business', billingInterval: 'monthly', value: 16, currency: 'usd', sessionId: 'cs_id' })
 
-    const purchase = fbqCalls.find((c) => c[1] === 'Purchase')
-    const subscribe = fbqCalls.find((c) => c[1] === 'Subscribe')
-    expect((purchase?.[3] as any)?.eventID).toBe('cs_id')
-    expect((subscribe?.[3] as any)?.eventID).toBe('cs_id_sub')
+    expect(fbqCalls.map((c) => c[1])).toEqual(['Purchase'])
+    expect((fbqCalls[0]?.[3] as any)?.eventID).toBe('cs_id')
+    // `Subscribe` reported the same money a second time, doubling any sum.
+    expect(fbqCalls.find((c) => c[1] === 'Subscribe')).toBeUndefined()
+    expect((fbqCalls[0]?.[2] as any)?.predicted_ltv).toBeUndefined()
   })
 
   test('with no session id there is nothing to dedupe on, so no pixel event is invented', () => {
@@ -99,6 +101,37 @@ describe('trackPurchase', () => {
     // The server event still counts the purchase.
     expect(fbqCalls).toHaveLength(0)
     expect(purchasePayload()?.transaction_id).toBe('ws_1')
+  })
+})
+
+// ============================================================================
+// SHO-635 — a $0 trial is StartTrial, and Subscribe no longer exists
+// ============================================================================
+
+describe('trackTrialStart', () => {
+  test('sends one StartTrial with value 0 and the id the server uses', () => {
+    trackTrialStart({ planId: 'business', currency: 'eur', sessionId: 'cs_trial_1' })
+
+    const call = fbqCallFor('StartTrial')
+    expect(call?.[0]).toBe('track')
+    expect((call?.[2] as any)?.value).toBe(0)
+    expect((call?.[2] as any)?.currency).toBe('EUR')
+    expect((call?.[2] as any)?.content_name).toBe('business')
+    expect((call?.[3] as any)?.eventID).toBe('trial_cs_trial_1')
+  })
+
+  test('a trial never sends a Purchase, and a purchase never sends StartTrial', () => {
+    trackTrialStart({ planId: 'business', sessionId: 'cs_trial_2' })
+    expect(fbqCallFor('Purchase')).toBeUndefined()
+
+    fbqCalls = []
+    trackPurchase({ planId: 'business', billingInterval: 'monthly', value: 16, sessionId: 'cs_paid_2' })
+    expect(fbqCallFor('StartTrial')).toBeUndefined()
+  })
+
+  test('with no session id there is nothing to dedupe on, so nothing is sent', () => {
+    trackTrialStart({ planId: 'business' })
+    expect(fbqCalls).toHaveLength(0)
   })
 })
 
