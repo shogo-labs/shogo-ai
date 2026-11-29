@@ -21,6 +21,7 @@
  */
 
 import { prisma } from '../lib/prisma'
+import { sessionAgentRef } from '../lib/session-agent-ref'
 import { envInt } from './conversation-agent-chain'
 
 const db = prisma as any
@@ -335,6 +336,14 @@ export async function createTask(input: CreateTaskInput): Promise<BackgroundTask
   const existing = await db.backgroundTask.findUnique({ where: { id: input.id } })
   if (existing) return existing
   const link = normalizeTaskLink(input.link)
+  // A hand-off watch is for the card's whole life, and every runtime restart or
+  // new run minted a fresh id for it, so one chat ended up with several live
+  // rows on the same card and each of them woke it (SHO-636). One watch per chat
+  // per card instead: the live row is the watch, whatever id was asked for.
+  if (input.source === 'work_item') {
+    const live = await adoptableWatch(input)
+    if (live) return live
+  }
   const row = await db.backgroundTask.create({
     data: {
       id: input.id,
@@ -352,6 +361,50 @@ export async function createTask(input: CreateTaskInput): Promise<BackgroundTask
     },
   })
   return (await settleIfAlreadyDone(row)) ?? row
+}
+
+/**
+ * This chat's live watch on the card, when a `createTask` for the same chat and
+ * card should reuse it instead of minting another row.
+ *
+ * The hand-off watch lasts the card's life and is created again on every run
+ * and after every runtime restart — with a new id each time. Each of those
+ * rows woke the same chat for the same milestone (SHO-636). The id path above
+ * stays first, so a retried create is still idempotent.
+ */
+async function adoptableWatch(input: CreateTaskInput): Promise<BackgroundTaskRow | null> {
+  const live: BackgroundTaskRow | null = await db.backgroundTask.findFirst({
+    where: {
+      chatSessionId: input.chatSessionId,
+      source: 'work_item',
+      targetRef: input.targetRef.trim().slice(0, 500),
+      // A watch `expireStale` gave up on is dead, not a watch: it stays
+      // `failed`/`notify: false` whatever we write, so adopting it would leave
+      // this chat deaf to the card for good. `expireStale` is the only writer of
+      // `notify: false`, and it runs just above, so this is the ordinary path.
+      notify: true,
+      // Running, or finished with its wake still owed (or held) and not yet
+      // claimed: both are live. A claimed row (`notifiedAt` set) already has its
+      // wake queued for the previous milestone and only returns to `running` on
+      // delivery, so adopting it would leave the card unwatched until then —
+      // exactly what a [Task update] must not wait for. `enqueueTaskWake`'s own
+      // selection uses this same trio (SHO-636 regression, samsara P1-7).
+      OR: [{ status: 'running' }, { consumed: false, notifiedAt: null }],
+    },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  })
+  if (!live) return null
+  const link = normalizeTaskLink(input.link)
+  return db.backgroundTask.update({
+    where: { id: live.id },
+    data: {
+      // A hand-off watch (`until` set) upgrades a lazy one; a null never clears it.
+      ...(input.until ? { until: input.until } : {}),
+      ...(link && !live.link ? { link: link as any } : {}),
+      ...(!live.title ? { title: String(input.title || input.source).slice(0, 300) } : {}),
+      expiresAt: new Date(Date.now() + CARD_TASK_TTL_MS),
+    },
+  })
 }
 
 /**
@@ -761,18 +814,26 @@ export async function emitTaskEvent(source: string, targetRef: string, event: Ta
  */
 async function watchedByAgent(rows: BackgroundTaskRow[], agentRef: string | undefined): Promise<Set<string>> {
   if (!agentRef || !rows.length) return new Set()
+  const agentOf = await agentsOfSessions(rows.map((row) => row.chatSessionId))
+  return new Set(rows.filter((row) => agentOf.get(row.chatSessionId) === agentRef).map((row) => row.id))
+}
+
+/** Which agent each of these sessions speaks for, by session id. */
+async function agentsOfSessions(sessionIds: string[]): Promise<Map<string, string>> {
+  const ids = [...new Set(sessionIds)].filter(Boolean)
+  const out = new Map<string, string>()
+  if (!ids.length) return out
   const sessions: Array<{ id: string; contextType: string | null; contextId: string | null }> = await db.chatSession
     .findMany({
-      where: { id: { in: [...new Set(rows.map((row) => row.chatSessionId))] } },
+      where: { id: { in: ids } },
       select: { id: true, contextType: true, contextId: true },
     })
     .catch(() => [])
-  const mine = new Set(
-    sessions
-      .filter((s) => (s.contextType === 'project' && s.contextId ? `project:${s.contextId}` : 'workspace') === agentRef)
-      .map((s) => s.id),
-  )
-  return new Set(rows.filter((row) => mine.has(row.chatSessionId)).map((row) => row.id))
+  for (const session of sessions) {
+    const agentRef = sessionAgentRef(session)
+    if (agentRef) out.set(session.id, agentRef)
+  }
+  return out
 }
 
 export function newTaskId(): string {
@@ -999,6 +1060,54 @@ async function queueTaskWakeMessage(
 }
 
 /**
+ * One `[Task update]` per agent per card (SHO-636).
+ *
+ * A hand-off watch is held by the chat that made it, and an agent hands the
+ * same card on from several chats (its card thread, a sweep chat, status
+ * chats). Every one of those chats woke on every milestone: Samsara delivered
+ * one card's move seven times across five chats for two agents. Which chat of
+ * an agent gets the update does not matter — that the agent hears once does —
+ * so the most recent watch per agent is kept and the rest of that agent's rows
+ * are consumed here.
+ *
+ * It looks at finished-and-undelivered rows only, including ones already
+ * claimed (`notifiedAt` set, wake queued), so a sibling arriving later sees the
+ * keeper was chosen. A claim's wake for a consumed row is dropped when the
+ * queue reaches it, and `deliveredTaskWake` only re-arms ids it delivered, so
+ * the collapsed rows never come back. Rows still `running` are left alone: a
+ * chat `wait`ing with its own `until` keeps its long poll.
+ *
+ * The keeper is the newest row (`createdAt`, then `id`), which is
+ * deterministic, so two callers racing on the same card pick the same one.
+ */
+async function collapseCardWatches(itemId: string): Promise<Set<string>> {
+  const dropped = new Set<string>()
+  const rows: BackgroundTaskRow[] = await db.backgroundTask.findMany({
+    where: { source: 'work_item', targetRef: itemId, status: { not: 'running' }, notify: true, consumed: false },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: 200,
+  })
+  if (rows.length < 2) return dropped
+  const agentOf = await agentsOfSessions(rows.map((row) => row.chatSessionId))
+  const kept = new Set<string>()
+  for (const row of rows) {
+    const agentRef = agentOf.get(row.chatSessionId)
+    if (!agentRef) continue
+    if (!kept.has(agentRef)) {
+      kept.add(agentRef)
+      continue
+    }
+    dropped.add(row.id)
+  }
+  if (!dropped.size) return dropped
+  await db.backgroundTask.updateMany({
+    where: { id: { in: [...dropped] } },
+    data: { consumed: true, summary: 'sent to another chat of the same agent' },
+  })
+  return dropped
+}
+
+/**
  * Queue one wake message per finished, unseen task in the session, in finish
  * order: one `[Task update]` per row, so retry, stale-drop, release and the UI
  * chip all stay per task.
@@ -1032,6 +1141,14 @@ export async function enqueueTaskWake(chatSessionId: string, opts: { dispatch?: 
     take: 20,
   })
   if (!tasks.length) return false
+  // One update per agent per card: collapse the agent's other chats' watches on
+  // each card in this batch before anything is claimed. This one point covers
+  // every producer (settle, hold expiry, release, pause release, the sweep).
+  const collapsed = new Set<string>()
+  for (const ref of new Set(tasks.filter((t) => t.source === 'work_item').map((t) => t.targetRef))) {
+    const dropped = await collapseCardWatches(ref).catch(() => new Set<string>())
+    for (const id of dropped) collapsed.add(id)
+  }
   const userId = await wakeUserFor(session)
   if (!userId) return false
   const latest = await db.chatQueuedMessage.findFirst({
@@ -1042,8 +1159,12 @@ export async function enqueueTaskWake(chatSessionId: string, opts: { dispatch?: 
   let position = latest?.position ?? -1
   let queued = 0
   for (const task of tasks) {
+    if (collapsed.has(task.id)) continue
+    // `consumed: false` here too: a concurrent collapse may have taken this row
+    // between the batch read and the claim, and its wake would be dropped as
+    // already-delivered a moment later anyway.
     const claimed = await db.backgroundTask.updateMany({
-      where: { id: task.id, notifiedAt: null },
+      where: { id: task.id, notifiedAt: null, consumed: false },
       data: { notifiedAt: new Date() },
     })
     if (claimed.count === 0) continue
