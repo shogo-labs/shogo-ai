@@ -426,6 +426,47 @@ function commandTokens(segment: string): string[] {
   return tokens.slice(i).map(t => t.replace(/^['"]|['"]$/g, ''))
 }
 
+const COMMAND_RUNNERS = new Set(['bun', 'bunx', 'npx', 'npm', 'pnpm', 'yarn', 'node'])
+
+/** True if one simple command runs codegen in any spelling the CLI has been shipped under. */
+function isGenerateCommand(segment: string): boolean {
+  const tokens = commandTokens(segment)
+  if (!tokens.length) return false
+  const base = tokens[0].split('/').pop()!
+  // Invoked directly: `shogo generate`, `./node_modules/.bin/shogo generate`.
+  if (base === 'shogo') return tokens[1] === 'generate'
+  if (!COMMAND_RUNNERS.has(base)) return false
+  // The project's own codegen script — `bun run generate` is what every
+  // template ships and what the prompts tell the agent to run (SHO-616).
+  const run = tokens.findIndex((t, i) => i > 0 && t === 'run')
+  if (run > 0 && tokens.slice(run + 1).find(t => !t.startsWith('-')) === 'generate') return true
+  // A published spelling of the CLI: `bun x shogo generate` / `bunx shogo generate`
+  // / `npx shogo generate` (old transcripts), and the SDK entry file
+  // `bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs generate`.
+  return tokens.some((t, i) =>
+    i > 0 && tokens[i + 1] === 'generate' && (t === 'shogo' || t.endsWith('cli.mjs')),
+  )
+}
+
+/**
+ * True if the agent regenerated the project. Counts every spelling of a
+ * codegen run — `bun run generate` (current prompts), `shogo generate` /
+ * `bun x shogo generate` (older transcripts), the SDK CLI's file path — and a
+ * `server_sync` call, since that regenerates and restarts the API server too.
+ *
+ * Grading on the old literal `shogo generate` alone scored a correct agent as
+ * having skipped codegen once the prompts moved to `bun run generate`
+ * (SHO-616 → SHO-622).
+ */
+export function ranGenerate(result: { toolCalls: ToolCallRecord[] }): boolean {
+  return result.toolCalls.some(t => {
+    if (t.name === 'server_sync') return true
+    if (t.name !== 'exec' && t.name !== 'terminal_exec') return false
+    const command = (t.input as Record<string, unknown>)?.command
+    return typeof command === 'string' && splitShellCommand(command).some(isGenerateCommand)
+  })
+}
+
 const READ_COMMANDS = new Set(['cat', 'head', 'tail', 'less', 'more', 'bat', 'batcat', 'nl'])
 
 /** Paths an exec command reads (cat/head/tail/less/more/bat/nl/`sed -n`). */
