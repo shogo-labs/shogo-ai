@@ -13,8 +13,10 @@ import {
   MAX_CONVERSATION_FILE_BYTES,
   buildConversationFileKey,
   conversationFileUrl,
-  putConversationFile,
+  loadConversationFileBytes,
+  putConversationFileStream,
 } from '../lib/conversation-files'
+import { formatUploadLimit, uploadLimitBytes } from '../lib/upload-limits'
 import { ConversationError } from './conversation.service'
 import { canExtract, extractAndStoreAttachmentText } from './conversation-file-text'
 
@@ -35,8 +37,9 @@ export async function readAgentUpload(c: any): Promise<{ file: File; form: FormD
   if (!form || !file || typeof file === 'string') {
     throw new ConversationError(400, 'invalid_file', 'Attach a file in the "file" field')
   }
-  if (file.size > MAX_CONVERSATION_FILE_BYTES) {
-    throw new ConversationError(400, 'too_large', 'Files are limited to 50 MB')
+  const limit = uploadLimitBytes('agent-attachment')
+  if (limit !== null && file.size > limit) {
+    throw new ConversationError(400, 'too_large', `Files are limited to ${formatUploadLimit(limit)}`)
   }
   assertNotEmpty(file)
   return { file: file as File, form }
@@ -72,12 +75,12 @@ export async function storeAgentAttachment(input: {
 }): Promise<AgentAttachment> {
   const name = (input.file.name || 'file').slice(0, 255)
   const mimeType = input.file.type || 'application/octet-stream'
-  const key = buildConversationFileKey(input.workspaceId, input.conversationId, name)
-  const bytes = new Uint8Array(await input.file.arrayBuffer())
   // Last line of defence: a zero-byte row is a message with a file that cannot
   // ever be downloaded, so no caller may store one.
-  if (bytes.byteLength === 0) throw emptyFileError(name)
-  await putConversationFile(key, bytes, mimeType)
+  if (input.file.size === 0) throw emptyFileError(name)
+  const key = buildConversationFileKey(input.workspaceId, input.conversationId, name)
+  const size = await putConversationFileStream(key, input.file.stream(), mimeType)
+  if (size === 0) throw emptyFileError(name)
   const row = await db.conversationAttachment.create({
     data: {
       conversationId: input.conversationId,
@@ -87,11 +90,16 @@ export async function storeAgentAttachment(input: {
       storageKey: key,
       name,
       mimeType,
-      size: bytes.byteLength,
+      size,
     },
   })
-  if (canExtract(mimeType, name, bytes.byteLength)) {
-    void extractAndStoreAttachmentText(row.id, bytes, mimeType, name).catch(() => {})
+  // Extraction reads the file back, so it is bounded to sizes that would have
+  // fit the old ceiling — a 600 MB video is not worth a 600 MB read for a
+  // text preview that will never exist.
+  if (size <= MAX_CONVERSATION_FILE_BYTES && canExtract(mimeType, name, size)) {
+    void loadConversationFileBytes(key)
+      .then((bytes) => extractAndStoreAttachmentText(row.id, bytes, mimeType, name))
+      .catch(() => {})
   }
   return { id: row.id, name: row.name, mimeType: row.mimeType, size: row.size, url: conversationFileUrl(row) }
 }

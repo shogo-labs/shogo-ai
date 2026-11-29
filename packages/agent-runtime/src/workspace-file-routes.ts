@@ -22,6 +22,7 @@
 import { Hono } from 'hono'
 import {
   cpSync,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -31,7 +32,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'fs'
+import { rename, rm } from 'fs/promises'
 import { dirname, extname, join, relative, resolve } from 'path'
+import { Readable, Transform } from 'stream'
+import { pipeline } from 'stream/promises'
 import { fileRangeResponse } from '@shogo/shared-runtime'
 import { isBinaryBuffer, isBinaryFilePath } from '@shogo-ai/sdk/file-types'
 import { isWithinRoot } from './path-boundary'
@@ -247,6 +251,9 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
   // Write/create a file. Accepts either:
   //   { content: "<utf-8 string>" }                — text files
   //   { contentBase64: "<base64-encoded bytes>" } — binary files
+  // or a raw body (`content-type` other than JSON), which is streamed straight
+  // to disk — the IDE's large-drop path, so the browser never base64-encodes a
+  // 600 MB file through JSON (SHO-627).
   //
   // Refuses utf-8 `content` for any path that `isBinaryFilePath` flags, so a
   // read-as-utf-8 / write-as-utf-8 round-trip can't corrupt binary files —
@@ -259,6 +266,34 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     if (!resolved) return c.json({ error: 'Path outside workspace' }, 400)
     if (isDirectoryPath(resolved)) return c.json({ error: 'Path is a directory' }, 400)
     const eventPath = workspaceRelativePath(workspaceDir, resolved)
+
+    mkdirSync(dirname(resolved), { recursive: true })
+
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase()
+    if (!contentType.includes('application/json')) {
+      const body = c.req.raw.body
+      if (!body) return c.json({ error: 'Request body is empty' }, 400)
+      const tmp = `${resolved}.shogo-write-${process.pid}-${Date.now()}`
+      let written = 0
+      const counter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          written += chunk.length
+          callback(null, chunk)
+        },
+      })
+      try {
+        await pipeline(Readable.fromWeb(body as any), counter, createWriteStream(tmp))
+        await rename(tmp, resolved)
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => { /* best effort */ })
+        return c.json(
+          { error: err instanceof Error ? err.message : 'Could not write the file' },
+          500,
+        )
+      }
+      config.onFileWritten?.(eventPath, resolved)
+      return c.json({ ok: true, path: subPath, bytes: written, encoding: 'raw' })
+    }
 
     const body = (await c.req.json()) as { content?: unknown; contentBase64?: unknown }
     mkdirSync(dirname(resolved), { recursive: true })

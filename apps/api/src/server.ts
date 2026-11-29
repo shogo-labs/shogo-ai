@@ -4074,15 +4074,18 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   let requestBody: ArrayBuffer | ReadableStream<Uint8Array> | undefined
   if (streamUpload) {
     // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
-    // paid tiers get the 500 MB body ceiling. Refuse a declared over-cap
-    // upload before reading a byte, and hand the runtime the same cap so a
-    // chunked body with no `content-length` is still cut off on real bytes.
+    // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
+    // and then no `x-attachment-max-bytes` header goes to the runtime either.
+    // Refuse a declared over-cap upload before reading a byte, and hand the
+    // runtime the same cap so a chunked body with no `content-length` is still
+    // cut off on real bytes.
     const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
+    const capBytes = cap.capBytes
     const declaredLength = c.req.header('content-length')
-    if (declaredLength && Number(declaredLength) > cap.capBytes) {
-      return c.json(chatAttachmentTooLargeBody(cap), 413)
+    if (capBytes !== null && declaredLength && Number(declaredLength) > capBytes) {
+      return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
     }
-    headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(cap.capBytes))
+    if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
     if (declaredLength) headers.set('content-length', declaredLength)
     requestBody = c.req.raw.body ?? undefined
   } else if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {

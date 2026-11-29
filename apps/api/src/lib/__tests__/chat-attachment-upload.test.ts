@@ -8,6 +8,12 @@ import { afterEach, describe, expect, it, mock } from 'bun:test'
 const MB = 1024 * 1024
 
 /**
+ * The cap is mode-dependent (SHO-627): local mode has none. Pin the cloud
+ * branch so this suite means the same thing in a local-mode shell.
+ */
+delete process.env.SHOGO_LOCAL_MODE
+
+/**
  * `resolveChatAttachmentCap` resolves the workspace's paid/free answer through
  * the billing seam. Stub that seam here so the unit never reaches
  * `billing.service` → `resolveBillingWorkspaceId` → a live Prisma read (the

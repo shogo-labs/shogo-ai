@@ -555,7 +555,11 @@ export interface ChatInputProps {
   onTextChange?: (text: string, references: ChatReference[]) => void;
   /** Web keydown hook; return true to swallow the key. */
   onKeyPress?: (event: any, text: string) => boolean | void;
-  maxFileSizeBytes?: number;
+  /**
+   * Per-file ceiling. Omitted = the paid default; `null` = no ceiling, which is
+   * what a local-mode workspace passes (SHO-627).
+   */
+  maxFileSizeBytes?: number | null;
   inputTestID?: string;
   /** Accessible name of the text box; surfaces with their own composer (team chat) name it themselves. */
   inputAccessibilityLabel?: string;
@@ -698,13 +702,17 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
     maxFileSizeBytes,
     onReferenceDrop: (refs, skipped) => referenceDropRef.current(refs, skipped),
   });
-  const fileSizeLimit = maxFileSizeBytes ?? MAX_FILE_SIZE;
+  const fileSizeLimit = maxFileSizeBytes === undefined ? MAX_FILE_SIZE : maxFileSizeBytes;
+  /** Native pickers and sheets take a number; `Infinity` is "no ceiling". */
+  const fileSizeLimitBytes = fileSizeLimit ?? Number.POSITIVE_INFINITY;
   // A Free workspace is capped below the paid ceiling (SHO-370). When a pick is
   // refused for size on that plan, show the server's free-plan wording and an
-  // Upgrade link instead of only the bare "exceeds …MB limit" line.
-  const attachmentCapMb = Math.round(fileSizeLimit / (1024 * 1024));
+  // Upgrade link instead of only the bare "exceeds …MB limit" line. A local
+  // workspace has no ceiling at all, so there is nothing to upgrade for.
+  const attachmentCapMb = Math.round((fileSizeLimit ?? 0) / (1024 * 1024));
   const paidAttachmentCapMb = Math.round(MAX_FILE_SIZE / (1024 * 1024));
   const showAttachmentUpgrade =
+    fileSizeLimit !== null &&
     fileSizeLimit < MAX_FILE_SIZE &&
     !!onUpgradeClick &&
     !!fileError &&
@@ -1497,12 +1505,12 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
       executeNativeAttachAction(action, {
         currentCount: pendingFiles.length,
         maxFiles: MAX_FILES,
-        maxFileSizeBytes: fileSizeLimit,
+        maxFileSizeBytes: fileSizeLimitBytes,
         onFiles: applyPickedFiles,
         onError: (message) => setFileError(message),
       });
     },
-    [applyPickedFiles, pendingFiles.length, fileSizeLimit]
+    [applyPickedFiles, pendingFiles.length, fileSizeLimitBytes]
   );
 
   const {
@@ -3604,7 +3612,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
           onOpenChange={setAttachSheetOpen}
           currentCount={pendingFiles.length}
           maxFiles={MAX_FILES}
-          maxFileSizeBytes={fileSizeLimit}
+          maxFileSizeBytes={fileSizeLimitBytes}
           onFiles={applyPickedFiles}
           onError={(message) => setFileError(message)}
         />

@@ -8662,5 +8662,10 @@ export default {
   // is therefore the looser of the two limits and exists to refuse something
   // absurd; a project that genuinely cannot fit fails at extraction with a
   // legible ENOSPC instead.
-  maxRequestBodySize: 4 * 1024 * 1024 * 1024,
+  //
+  // Local mode has no upload ceiling at all (SHO-627): the bytes land on the
+  // user's own disk, and the chat-attachment route streams them straight to a
+  // file, so nothing here needs the 4 GB stop.
+  maxRequestBodySize:
+    process.env.SHOGO_LOCAL_MODE === 'true' ? Number.MAX_SAFE_INTEGER : 4 * 1024 * 1024 * 1024,
 }

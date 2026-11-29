@@ -14,7 +14,8 @@
  */
 
 import { maskMarkdownCode, workspaceMediaPath } from '../lib/chat-attachments'
-import { MAX_CONVERSATION_FILE_BYTES, conversationFileUrl } from '../lib/conversation-files'
+import { conversationFileUrl } from '../lib/conversation-files'
+import { formatUploadLimit, uploadLimitBytes } from '../lib/upload-limits'
 import { storeAgentAttachment } from './agent-attachments'
 
 const MARKDOWN_MEDIA_RE = /!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)((?:\s+"[^"\n]*")?)\s*\)/g
@@ -69,8 +70,9 @@ export async function publishReplyMedia(input: ReplyMediaInput): Promise<ReplyMe
         continue
       }
       const declared = Number(response.headers.get('content-length') || 0)
-      if (declared > MAX_CONVERSATION_FILE_BYTES) {
-        errors.push(`${path}: larger than 50 MB`)
+      const perFileLimit = uploadLimitBytes('agent-reply-media')
+      if (perFileLimit !== null && declared > perFileLimit) {
+        errors.push(`${path}: larger than ${formatUploadLimit(perFileLimit)}`)
         continue
       }
       const data = new Uint8Array(await response.arrayBuffer())

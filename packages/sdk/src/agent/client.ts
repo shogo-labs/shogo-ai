@@ -342,6 +342,29 @@ export class AgentClient {
   }
 
   /**
+   * Stream a `File`/`Blob`'s bytes to a workspace path.
+   *
+   * The runtime reads a non-JSON `content-type` as a raw write and pipes the
+   * body to disk, so a large drop never becomes a 33%-larger base64 string
+   * plus a decoded copy in memory (SHO-627). `writeFileBytes` stays the call
+   * for small in-memory buffers.
+   */
+  async uploadWorkspaceFile(path: string, file: Blob): Promise<void> {
+    const res = await this.doFetch(this.fsUrl(`/agent/workspace/files/${this.encodePath(path)}`), {
+      method: 'PUT',
+      headers: {
+        ...this.ambientHeaders,
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    })
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText)
+      throw new Error(`Agent upload ${res.status}: ${text}`)
+    }
+  }
+
+  /**
    * Delete a workspace file. Pass `{ recursive: true }` to delete a
    * directory and everything under it; without it the runtime refuses
    * directories.

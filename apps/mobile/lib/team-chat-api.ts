@@ -15,6 +15,7 @@ import { authClient } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
 import type { UploadPart } from './upload-part'
+import { clientUploadLimit } from './upload-limits'
 import { routeUrl } from './workspace-route'
 
 export type ConversationKind = 'public' | 'private' | 'dm' | 'group_dm' | 'activity'
@@ -1477,7 +1478,34 @@ export function teamChatApi() {
       file: UploadPart | File,
       /** Voice-note metadata: the server can't decode audio, so it comes from the recorder. */
       audio?: { durationMs?: number | null; peaks?: string | null },
+      /** The conversation's workspace, so a cloud workspace keeps the cloud cap. */
+      opts?: { workspaceId?: string | null },
     ): Promise<MessageAttachment> {
+      // Local mode has no upload ceiling (SHO-627), and a multipart part is
+      // buffered by the request parser — so a large file goes up as the raw
+      // request body, which the route pipes straight to disk. A cloud
+      // workspace keeps the multipart path and its cloud cap.
+      const localStream =
+        clientUploadLimit('team-chat', opts?.workspaceId) === undefined && file instanceof File
+      if (localStream) {
+        const params = new URLSearchParams({
+          name: (file as File).name || 'file',
+          type: (file as File).type || 'application/octet-stream',
+        })
+        if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
+        if (audio?.peaks) params.set('peaks', audio.peaks)
+        const res = await fetch(`${API_URL}${conv(id)}/attachments?${params.toString()}`, {
+          method: 'PUT',
+          body: file as File,
+          credentials: Platform.OS === 'web' ? 'include' : 'omit',
+          headers: nativeCookieHeader(),
+        })
+        if (!res.ok) {
+          const body = await res.json().catch(() => null)
+          throw new Error(body?.error?.message ?? `Upload failed (${res.status})`)
+        }
+        return (await res.json()).attachment
+      }
       const form = new FormData()
       form.append('file', file as any)
       if (audio?.durationMs) form.append('durationMs', String(Math.round(audio.durationMs)))

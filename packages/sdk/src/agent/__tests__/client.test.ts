@@ -596,6 +596,38 @@ describe('AgentClient — workspace files', () => {
     expect(body).toEqual({ contentBase64: 'SGk=' })
   })
 
+  test('uploadWorkspaceFile PUTs the blob itself, never base64 (SHO-627)', async () => {
+    const calls: Call[] = []
+    const f = makeFetch(() => emptyOk(), calls)
+    const c = new AgentClient({ baseUrl: 'http://x.test', fetch: f })
+    const file = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' })
+    await c.uploadWorkspaceFile('assets/logo.png', file)
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe('http://x.test/agent/workspace/files/assets/logo.png')
+    expect(calls[0]!.init!.method).toBe('PUT')
+    expect((calls[0]!.init!.headers as Record<string, string>)['Content-Type']).toBe('image/png')
+    // The body is the Blob itself: a big file is never turned into a string.
+    expect(calls[0]!.init!.body).toBe(file as any)
+  })
+
+  test('uploadWorkspaceFile scopes the path like the other file writes', async () => {
+    const calls: Call[] = []
+    const f = makeFetch(() => emptyOk(), calls)
+    const c = new AgentClient({ baseUrl: 'http://x.test', fetch: f, workspaceScope: 'project' })
+    await c.uploadWorkspaceFile('dir/a b.bin', new Blob([new Uint8Array([9])]))
+    expect(calls[0]!.url).toBe('http://x.test/agent/workspace/files/dir/a%20b.bin?scope=project')
+    expect((calls[0]!.init!.headers as Record<string, string>)['Content-Type']).toBe('application/octet-stream')
+  })
+
+  test('uploadWorkspaceFile surfaces the runtime error', async () => {
+    const f = makeFetch(() => new Response('Path outside workspace', { status: 400 }))
+    const c = new AgentClient({ baseUrl: 'http://x.test', fetch: f })
+    await expect(c.uploadWorkspaceFile('../escape.bin', new Blob([new Uint8Array([1])]))).rejects.toThrow(
+      /Agent upload 400/,
+    )
+  })
+
   test('writeFileBytes accepts ArrayBuffer and base64-encodes it', async () => {
     const calls: Call[] = []
     const f = makeFetch(() => emptyOk(), calls)

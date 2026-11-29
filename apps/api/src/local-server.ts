@@ -74,6 +74,10 @@ startCloudWorkspaceSync()
 const ptyBridge = createLocalPtyBridgeHandlers()
 const server = Bun.serve({
   port: API_PORT,
+  // This composer only ever runs local mode, where there is no upload ceiling
+  // (SHO-627). Bun's default refuses a request body over 128 MB, which used to
+  // cap every large upload before the route that wanted it saw a byte.
+  maxRequestBodySize: Number.MAX_SAFE_INTEGER,
   fetch: async (req, bunServer) => {
     // Live meeting transcript audio. Auth is a signed ticket in the URL.
     if (new URL(req.url).pathname === STREAM_WS_PATH && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {

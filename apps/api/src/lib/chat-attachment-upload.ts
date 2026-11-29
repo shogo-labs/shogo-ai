@@ -15,6 +15,7 @@
 
 import { getChatAttachmentCapForPaid } from '../config/usage-plans'
 import { hasPaidSubscription } from '../services/billing-runtime'
+import { isLocalMode } from './federated-upstream'
 
 /** The runtime route that accepts streamed attachment bytes. */
 export const CHAT_ATTACHMENT_UPLOAD_PATH = '/agent/chat/attachments'
@@ -35,18 +36,23 @@ export function isChatAttachmentUpload(method: string, path: string): boolean {
 }
 
 export interface ChatAttachmentCap {
-  /** Per-attachment cap in bytes for this workspace's plan. */
-  capBytes: number
+  /**
+   * Per-attachment cap in bytes for this workspace's plan. `null` = no cap,
+   * which is local mode (SHO-627): the bytes land on this machine.
+   */
+  capBytes: number | null
   plan: 'free' | 'paid'
 }
 
 /**
  * Resolve the per-attachment cap for a workspace. Free is a hard 100 MB; every
- * paid tier (and desktop/local, where `hasPaidSubscription` is true) gets the
- * 500 MB body ceiling. This is the API's source of truth — the runtime and the
- * client both read the same numbers from `config/usage-plans`.
+ * paid tier gets the 500 MB body ceiling. Local mode has none: the desktop
+ * writes to the user's own disk, so the proxy neither refuses a large body nor
+ * hands the runtime a cap to enforce. This is the API's source of truth — the
+ * runtime and the client both read the same numbers from `config/usage-plans`.
  */
 export async function resolveChatAttachmentCap(workspaceId: string): Promise<ChatAttachmentCap> {
+  if (isLocalMode()) return { capBytes: null, plan: 'paid' }
   let paid: boolean
   try {
     paid = await hasPaidSubscription(workspaceId)
@@ -65,7 +71,7 @@ export async function resolveChatAttachmentCap(workspaceId: string): Promise<Cha
 }
 
 /** The 413 body both proxies return when a declared upload exceeds the cap. */
-export function chatAttachmentTooLargeBody(cap: ChatAttachmentCap): {
+export function chatAttachmentTooLargeBody(cap: ChatAttachmentCap & { capBytes: number }): {
   error: {
     code: 'attachment_too_large'
     message: string
