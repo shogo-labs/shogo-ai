@@ -9,7 +9,7 @@
  * AI-only admin cannot. The counts themselves come from real rows in a stubbed
  * prisma, so the shape is checked end to end rather than by inspection.
  */
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
 import { Hono } from 'hono'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 
@@ -94,6 +94,16 @@ function createApp() {
 }
 
 const WEEKLY = '/api/admin/conversions/weekly?weeks=2'
+
+beforeAll(() => {
+  // The handler buckets against the real clock; the fixtures are built from
+  // `NOW`, so pin it or the counts fall out of the window as time passes.
+  setSystemTime(NOW)
+})
+
+afterAll(() => {
+  setSystemTime()
+})
 
 beforeEach(() => {
   currentUser = superAdmin

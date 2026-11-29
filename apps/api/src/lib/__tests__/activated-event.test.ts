@@ -8,10 +8,15 @@
  * so this suite drives both turns and the concurrent pair through it. `fetch`
  * is stubbed at the boundary — nothing leaves the test.
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
 
 const SIGNED_UP_AT = new Date('2026-11-20T10:00:00.000Z')
 const HOUR = 60 * 60 * 1000
+
+// Every call passes its own `now`, but pin the clock anyway so the seed cannot
+// drift away from the timeline the assertions describe.
+beforeAll(() => setSystemTime(new Date(SIGNED_UP_AT.getTime() + HOUR)))
+afterAll(() => setSystemTime())
 
 let userRow: { email: string | null; createdAt: Date } | null
 let attributionRow: {

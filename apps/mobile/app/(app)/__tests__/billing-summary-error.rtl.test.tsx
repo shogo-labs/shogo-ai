@@ -119,6 +119,7 @@ mock.module('../../../lib/native-active-shadow', () => ({ nativeActivePill: () =
 mock.module('../../../lib/tracking', () => ({
   trackInitiateCheckout: () => {},
   trackPurchase: () => {},
+  trackTrialStart: () => {},
   trackBillingView: () => {},
   trackPlanClick: () => {},
   trackPlanChange: () => {},

@@ -6,7 +6,7 @@
  * Pure and clock-injected: the calendar is pinned, not the wall clock, so a
  * Monday-midnight UTC boundary cannot make this suite date-dependent.
  */
-import { describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from 'bun:test'
 import {
   MAX_RECONCILIATION_WEEKS,
   buildWeeklyConversions,
@@ -16,6 +16,9 @@ import {
 
 const NOW = new Date('2026-11-25T12:00:00.000Z') // a Wednesday
 const at = (iso: string) => new Date(iso)
+
+beforeAll(() => setSystemTime(NOW))
+afterAll(() => setSystemTime())
 
 const empty = { users: [], signups: [], trials: [], paidSubscriptions: [], activations: [] }
 
