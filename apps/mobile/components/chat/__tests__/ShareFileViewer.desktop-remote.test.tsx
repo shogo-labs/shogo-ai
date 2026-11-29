@@ -195,7 +195,10 @@ describe("a file shared from a workspace hosted on another machine (SHO-630)", (
 
   test("a file genuinely outside this machine's folders says so, and keeps Reveal", async () => {
     installDesktop()
-    const path = "/Users/russell/Desktop/loose/report.pdf"
+    // A renderable type on purpose: a file the viewer cannot render at all
+    // takes the local fast path (SHO-626), so it never asks the workspace and
+    // has no refusal to show.
+    const path = "/Users/russell/Desktop/loose/photo.png"
     fetcher.setCatchAll(
       () =>
         new Response(JSON.stringify({ error: { code: "forbidden_path", message: "Path is outside the allowed folders" } }), {
