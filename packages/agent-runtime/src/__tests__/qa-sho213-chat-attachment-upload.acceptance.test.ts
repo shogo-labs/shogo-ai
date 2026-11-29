@@ -480,8 +480,12 @@ describe('wiring — every hop forwards the upload instead of buffering it (AC2,
       expect(read(rel)).toContain('isChatAttachmentUpload')
     }
     // The paired-machine tunnel cannot carry binary frames: it must say so
-    // rather than corrupt the file.
-    expect(read('apps/api/src/server.ts')).toContain('attachment_upload_unsupported')
+    // rather than corrupt the file — but only for a raw body, because an
+    // ordinary `writeFile` save is a JSON envelope on the same method+path and
+    // the tunnel carries it fine (SHO-627 regression).
+    const api = read('apps/api/src/server.ts')
+    expect(api).toContain('attachment_upload_unsupported')
+    expect(api).toContain('isRawFileUpload(c.req.method, path, contentType)')
   })
 
   test('the client persists the reference part, not the bytes', () => {

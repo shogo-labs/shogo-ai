@@ -149,6 +149,7 @@ import {
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
   isFileUpload,
+  isRawFileUpload,
   resolveChatAttachmentCap,
 } from './lib/chat-attachment-upload'
 import { techStackRoutes } from './routes/tech-stacks'
@@ -3955,11 +3956,13 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   // canonical project URL work for external webhooks regardless of
   // where the agent actually runs.
   if (resolution.kind === 'tunnel') {
-    // A file upload — a chat attachment or an IDE file write — is raw bytes, and
-    // the tunnel relays bodies as text frames, which would corrupt them. Refuse
-    // explicitly so the client can fall back to its base64-over-JSON path
-    // instead of hanging on a mangled upload.
-    if (isFileUpload(c.req.method, path)) {
+    // A raw file body — a chat attachment, or an IDE drop sent as octet-stream —
+    // is bytes, and the tunnel relays bodies as text frames, which would corrupt
+    // them. Refuse explicitly so the client can fall back to its
+    // base64-over-JSON path instead of hanging on a mangled upload. A plain
+    // `writeFile` save is the same method+path with a JSON envelope, which the
+    // tunnel carries fine, so the refusal has to look at the body's type.
+    if (isRawFileUpload(c.req.method, path, contentType)) {
       return c.json(
         {
           error: {

@@ -43,12 +43,31 @@ export function isChatAttachmentUpload(method: string, path: string): boolean {
 
 /**
  * True when this proxied request carries file bytes rather than a JSON
- * document. Those are the requests the proxies must stream (and the ones a
- * paired-machine tunnel, which relays bodies as text frames, cannot carry).
+ * document. Those are the requests the proxies must stream, and the ones a
+ * paired-machine tunnel (which relays bodies as text frames) cannot carry.
  */
 export function isFileUpload(method: string, path: string): boolean {
   if (method.toUpperCase() !== 'PUT') return false
   return path === CHAT_ATTACHMENT_UPLOAD_PATH || path.startsWith(WORKSPACE_FILE_WRITE_PREFIX)
+}
+
+/**
+ * True when an upload's body *is* the file's bytes.
+ *
+ * `isFileUpload` is method+path only, so it also matches the ordinary IDE save:
+ * `PUT /agent/workspace/files/<path>` with the `{content|contentBase64}`
+ * envelope as JSON. A paired-machine tunnel relays bodies as text frames, so
+ * only the raw form is unrelayable — treating every save as a raw upload
+ * refused every save on a paired machine.
+ */
+export function isRawFileUpload(method: string, path: string, contentType: string | undefined): boolean {
+  if (!isFileUpload(method, path)) return false
+  // The attachment route has no envelope form: its body is always the file's
+  // bytes, so a `.json` attachment goes up as `application/json` and is still raw.
+  if (path === CHAT_ATTACHMENT_UPLOAD_PATH) return true
+  const type = (contentType ?? '').split(';')[0]!.trim().toLowerCase()
+  if (!type) return true
+  return !(type === 'application/json' || type === 'text/json' || type.endsWith('+json'))
 }
 
 export interface ChatAttachmentCap {
