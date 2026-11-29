@@ -271,7 +271,6 @@ function AuthenticatedAppShell({
       )}
       {/* The island reads the look from its snapshot instead. */}
       <BuddyLookProvider enabled={!island}>
-        {/* Draws agent avatars on native; renders nothing on web or in the island. */}
         {/* Fallback for a file link clicked on a screen with no side pane: it
             opens the app's own viewer instead of a browser tab. */}
         <ShareFileHost>
