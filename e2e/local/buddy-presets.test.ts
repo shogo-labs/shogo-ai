@@ -191,4 +191,23 @@ test.describe("the buddy is the rendered 3D set", () => {
     const loops = all.filter((src) => LOOP_FILES.some((file) => src.includes(`/${file}`)))
     expect(loops, `loops painted in a channel: ${loops.join(", ")}`).toEqual([])
   })
+
+  test("the header buddy is decorative, never a control inside the profile button", async () => {
+    // The companion header is one button ("… profile and settings") and the
+    // buddy sits in it. An interactive buddy is a real `<button>` on web, so a
+    // poke control there nests a button in a button: invalid HTML, a React
+    // error in the log box, and — because that box covers the bottom of a phone
+    // screen — a tap that never lands on the tab underneath it.
+    await page.goto("/")
+
+    const profile = page.getByLabel(/profile and settings$/).first()
+    await expect(profile).toBeVisible({ timeout: 60_000 })
+    await expect(profile.locator("img").first(), "the header buddy painted no image").toBeVisible({
+      timeout: 60_000,
+    })
+    expect(
+      await profile.locator("button").count(),
+      "a buddy control is nested inside the profile button",
+    ).toBe(0)
+  })
 })

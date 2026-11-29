@@ -196,12 +196,18 @@ async function throttle(cdp: CDPSession, rate = 4): Promise<void> {
  */
 async function openHome(page: Page): Promise<void> {
   await page.goto("/")
-  // The header buddy itself: its poke button only exists once the avatar's
-  // canvas/WebView has mounted, which is the thing being measured.
+  // The header buddy itself, and its loop: the slot alone can be there while
+  // the asset is still loading, and the thing being measured is the animating
+  // image. The buddy is decorative inside the profile button (an interactive
+  // one would be a button inside a button on web), so it is found by label.
+  const headerBuddy = page.getByLabel("Shogo workspace avatar").first()
   await expect(
-    page.getByRole("button", { name: "Shogo workspace avatar. Press to poke." }).first(),
+    headerBuddy,
     "the header buddy never mounted — the readings below would be a blank screen",
   ).toBeVisible({ timeout: 120_000 })
+  await expect(headerBuddy.locator("img").first(), "the header buddy painted no image").toBeVisible({
+    timeout: 60_000,
+  })
   await expect(page.getByRole("textbox", { name: "Chat message input" }).first(), "Home has no composer").toBeVisible({
     timeout: 60_000,
   })
