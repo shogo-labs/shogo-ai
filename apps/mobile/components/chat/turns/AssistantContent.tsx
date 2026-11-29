@@ -69,7 +69,7 @@ import {
 } from "../../../lib/file-change-store"
 import { logScreencast } from "../../../lib/screencast-debug"
 import { FileViewerModal } from "../FileViewerModal"
-import { useShareFileOpener } from "../share-file-context"
+import { useChatShareFileOpener } from "../share-file-context"
 import { parseInAppFileHref } from "../../../lib/share-file-links"
 import { ChatImageContextMenu, ImagePreviewModal } from "../ImagePreviewModal"
 import { downloadImage, isShogoDesktop } from "../chatImageActions"
@@ -413,7 +413,7 @@ function FileThumbnail({
 
   // A stored attachment is a file the app already serves: open it in the app's
   // own viewer rather than a browser tab (SHO-80).
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const servedFile = useMemo(() => parseInAppFileHref(url), [url])
   const openFile = useCallback(() => {
     if (servedFile && openShareFile) openShareFile(servedFile)

@@ -153,6 +153,7 @@ mock.module("../../../../lib/agent-image-source", () => ({
     retry: () => {},
     onImageError: () => false,
   }),
+  getAgentImageSource: (url: string) => ({ uri: url }),
 }))
 mock.module("../../../../lib/file-change-store", () => ({
   useFileChangeStore: () => ({ registerChange: () => {} }),

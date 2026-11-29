@@ -27,6 +27,7 @@ mock.module("../../../../lib/agent-image-source", () => ({
     onImageError: () => false,
   }),
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  getAgentImageSource: (uri: string) => ({ uri }),
 }))
 mock.module("../../../../components/project/panels/ide/FilePreview", () => ({
   FilePreview: () => null,

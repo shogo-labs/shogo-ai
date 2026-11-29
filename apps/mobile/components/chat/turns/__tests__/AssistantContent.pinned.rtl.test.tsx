@@ -81,6 +81,7 @@ mock.module("../../../../lib/agent-image-source", () => ({
     retry: () => {},
     onImageError: () => false,
   }),
+  getAgentImageSource: (url: string) => ({ uri: url }),
 }))
 /** Every checklist snapshot the turn handed the dock's Tasks panel store. */
 const registeredTodos: Array<[string, unknown[]]> = []

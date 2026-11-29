@@ -32,9 +32,10 @@ import {
   writeFileSync,
 } from 'fs'
 import { dirname, extname, join, relative, resolve } from 'path'
+import * as nodePath from 'node:path'
 import { fileRangeResponse } from '@shogo/shared-runtime'
 import { isBinaryBuffer, isBinaryFilePath } from '@shogo-ai/sdk/file-types'
-import { isWithinRoot } from './path-boundary'
+import { isWithinRoot, type PathApi } from './path-boundary'
 import {
   walkFilesTree,
   WORKSPACE_TREE_HIDDEN_DIRS,
@@ -53,11 +54,19 @@ import {
  * Resolve `subPath` under `root`, or null if it escapes. `isWithinRoot` is
  * separator- and case-aware; a bare `startsWith(root)` accepts a sibling such
  * as `<root>-evil` and is case-sensitive on Windows.
+ *
+ * `api` is the path module to resolve with — the platform's by default, so a
+ * test can hand in `path.win32` and prove a `C:/…` path resolves as absolute
+ * and in-root on a machine that is not Windows (SHO-630).
  */
-export function resolveWithinRoot(root: string, subPath: string): string | null {
-  const base = resolve(root)
-  const resolved = resolve(base, subPath)
-  return isWithinRoot(base, resolved) ? resolved : null
+export function resolveWithinRoot(
+  root: string,
+  subPath: string,
+  api: PathApi = nodePath,
+): string | null {
+  const base = api.resolve(root)
+  const resolved = api.resolve(base, subPath)
+  return isWithinRoot(base, resolved, api) ? resolved : null
 }
 
 /**

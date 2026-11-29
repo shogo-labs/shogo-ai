@@ -29,6 +29,7 @@ mock.module("../../../lib/agent-image-source", () => ({
     onImageError: () => false,
   }),
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  getAgentImageSource: (uri: string) => ({ uri }),
 }))
 
 mock.module("react-native", () =>
@@ -59,6 +60,7 @@ mock.module("react-native", () =>
 
 const { ChatMarkdown } = await import("../ChatMarkdown")
 const { ShareFileProvider } = await import("../share-file-context")
+const { ChatContextProvider } = await import("../ChatContext")
 
 afterEach(cleanup)
 
@@ -172,5 +174,57 @@ describe("a message that links a clip", () => {
 
     fireEvent.click(container.querySelector('[data-rn-shim="chat-file-preview-video"]') as HTMLElement)
     expect(opened[0]).toMatchObject({ href, name: "demo.mp4" })
+  })
+})
+
+/**
+ * SHO-630 — a `file://` link names a path on the machine that shared it. The
+ * card previews it from the chat's own runtime, so the picture is there before
+ * anyone taps it, on every platform: `/api/local-files` only ever exists on the
+ * desktop that minted the link.
+ */
+describe("a message that links a file:// share", () => {
+  const AGENT = "http://localhost:8002/api/workspaces/ws-1/agent-proxy"
+  const PATH = "/Users/me/Shogo/out/photo.png"
+
+  function renderInChat(text: string, open: (target: unknown) => void) {
+    return render(
+      <ChatContextProvider
+        value={{
+          currentSession: null,
+          messages: [],
+          sendMessage: () => {},
+          isLoading: false,
+          error: null,
+          agentUrl: AGENT,
+          workspaceId: "ws-1",
+        }}
+      >
+        <ShareFileProvider open={open}>
+          <ChatMarkdown isStreaming={false}>{text}</ChatMarkdown>
+        </ShareFileProvider>
+      </ChatContextProvider>,
+    ).container
+  }
+
+  test("previews the picture from the chat's runtime, not this device's disk", () => {
+    const container = renderInChat(`[photo.png](file://${PATH})`, () => {})
+
+    const image = container.querySelector("img")
+    expect(image?.getAttribute("src")).toBe(`${AGENT}/agent/workspace/download//Users/me/Shogo/out/photo.png`)
+    expect(image?.getAttribute("src")).not.toContain("/api/local-files")
+  })
+
+  test("opens the viewer with that runtime attached", () => {
+    const opened: Array<Record<string, unknown>> = []
+    const container = renderInChat(`[photo.png](file://${PATH})`, (target) =>
+      opened.push(target as Record<string, unknown>),
+    )
+
+    fireEvent.click(container.querySelector('[data-rn-shim="chat-file-preview-image"]') as HTMLElement)
+
+    // The opener carries the runtime and workspace, so the viewer can read a
+    // file that is not on this machine (SHO-630).
+    expect(opened[0]).toMatchObject({ path: PATH, agentUrl: AGENT, workspaceId: "ws-1" })
   })
 })

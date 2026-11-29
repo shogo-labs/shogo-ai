@@ -9,7 +9,7 @@
  * response says `application/octet-stream` (SHO-165).
  */
 
-import { afterEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { resolve } from "node:path"
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react"
 import React from "react"
@@ -66,6 +66,11 @@ mock.module("../../project/panels/ide/CodeEditor", () => ({
 
 const { ShareFileView } = await import("../ShareFileViewer")
 
+// Every read of an app-owned URL now goes through `agentFetch` so the session
+// rides along on native (SHO-625); this suite drives the byte handling, so the
+// authed fetch delegates to whatever the test stubbed on `globalThis.fetch`.
+const { installAgentFetchMock, restoreAgentFetch } = await import("../../../test/helpers/mockAgentFetch")
+
 const target = { kind: "share" as const, href: "/api/f/signed-token", name: "q4-report.pdf" }
 const originalFetch = globalThis.fetch
 const originalCreate = URL.createObjectURL
@@ -83,12 +88,17 @@ function installDesktopBridge(overrides: Record<string, unknown> = {}) {
   return bridge
 }
 
+beforeEach(() => {
+  installAgentFetchMock((input, init) => globalThis.fetch(input as RequestInfo, init))
+})
+
 afterEach(() => {
   cleanup()
   delete (globalThis as any).window.shogoDesktop
   globalThis.fetch = originalFetch
   URL.createObjectURL = originalCreate
   URL.revokeObjectURL = originalRevoke
+  restoreAgentFetch()
 })
 
 function respondWith(body: unknown, init: ResponseInit) {
@@ -263,6 +273,10 @@ describe("a file that is on this machine (local desktop share)", () => {
   }
 
   test("reads the file through the local route, never through file://", async () => {
+    // This page is the desktop that holds the file, which is what a `file://`
+    // share means: the app offers the local route and the shell actions, and
+    // nothing is re-routed through a chat's runtime (SHO-625).
+    installDesktopBridge()
     const calls: string[] = []
     globalThis.fetch = mock(async (input: any) => {
       calls.push(typeof input === "string" ? input : String(input?.url ?? input))

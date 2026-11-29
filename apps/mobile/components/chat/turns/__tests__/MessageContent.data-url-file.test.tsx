@@ -59,7 +59,10 @@ mock.module('../../../layout/MobileWorkspaceChromeContext', () => ({
 mock.module('../../../../contexts/theme', () => ({ useResolvedTheme: () => 'light' }))
 mock.module('../../FileTypeIcon', () => ({ FileTypeIcon: () => null }))
 mock.module('../../MarkdownMediaNative', () => ({ MarkdownMediaNative: () => null }))
-mock.module('../../share-file-context', () => ({ useShareFileOpener: () => null }))
+mock.module('../../share-file-context', () => ({
+  useShareFileOpener: () => null,
+  useChatShareFileOpener: () => null,
+}))
 // The viewer is a modal with its own fetch/scroll machinery; the assertion is
 // that the decoded text reaches it.
 mock.module('../../FileViewerModal', () => ({

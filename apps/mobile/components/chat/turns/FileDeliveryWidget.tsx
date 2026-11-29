@@ -12,7 +12,7 @@ import { Check, Copy, Download } from "lucide-react-native";
 import { cn } from "@shogo/shared-ui/primitives";
 import type { ToolCallData } from "../tools/types";
 import { FileTypeIcon } from "../FileTypeIcon";
-import { useShareFileOpener } from "../share-file-context";
+import { useChatShareFileOpener } from "../share-file-context";
 import { parseInAppFileHref } from "../../../lib/share-file-links";
 import { downloadAttachment } from "../../../lib/attachment-download";
 import { fileViewKind } from "../../files/file-view-kind";
@@ -61,7 +61,7 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const openShareFile = useShareFileOpener();
+  const openShareFile = useChatShareFileOpener();
   const servedFile = useMemo(() => (url ? parseInAppFileHref(url) : null), [url]);
   const copyValue = isLocal ? path : url;
 
@@ -89,7 +89,12 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
    */
   const open = useCallback(() => {
     if (servedFile && openShareFile) {
-      openShareFile({ ...servedFile, name: servedFile.name === "Download" ? name : servedFile.name });
+      // A `file://` link is on the machine that minted it, which this chat's
+      // runtime reaches; the opener carries that runtime (SHO-625, SHO-630).
+      openShareFile({
+        ...servedFile,
+        name: servedFile.name === "Download" ? name : servedFile.name,
+      });
       return;
     }
     if (!url || typeof document === "undefined") return;

@@ -10,7 +10,9 @@ import { Redirect, useLocalSearchParams } from 'expo-router'
  *
  * The old `<Redirect href="/(auth)/sign-in" />` dropped the whole query string,
  * which is how `?utm_source=ig&plan=pro&prompt=…` — and the tab itself — never
- * reached the form.
+ * reached the form. The root layout has already captured the intent by the time
+ * this renders (SHO-614); forwarding the params keeps the URL honest for
+ * analytics and for anything that reads it after sign-up.
  */
 export default function SignUpRedirect() {
   const params = useLocalSearchParams()
