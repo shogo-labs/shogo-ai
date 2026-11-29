@@ -63,8 +63,8 @@
  * ```
  *
  * @example Named secondary agents
- * Declare additional agents in `shogo.config.json#agents`, run
- * `bunx shogo deploy`, then pick which one a component talks to via
+ * Declare additional agents in `shogo.config.json#agents`, run the SDK
+ * CLI's `deploy` command, then pick which one a component talks to via
  * `agentName`. Both `useShogoVoice({ agentName: 'architect' })` and
  * `useShogoChat({ agentName: 'architect' })` resolve to the SAME
  * `ProjectAgent` row, so voice + text can share one persona /
