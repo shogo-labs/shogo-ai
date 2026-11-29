@@ -274,8 +274,9 @@ describe('trackUsageFromStream — hosted snapshot persistence (SHO-546 step 4)'
         controller.enqueue(
           encoder.encode(dataFrame({ type: 'data-turn-seq', data: { turnId: 'turn-hosted', seq: 575 } })),
         )
-        // The turn keeps working: the coalesced snapshot gets a full interval
-        // (SNAPSHOT_MIN_INTERVAL_MS = 1 s) to land while this leg is still open.
+        // The turn keeps working: the row must exist before this leg ends. The
+        // first snapshot of a turn is written immediately (later text-only
+        // flushes wait the `text` gap — SHO-633), so 1.4 s is ample.
         await new Promise((resolve) => setTimeout(resolve, 1_400))
         rowsWhileStreaming = persistedMessages.length
         controller.enqueue(

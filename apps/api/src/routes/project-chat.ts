@@ -17,6 +17,11 @@ import { resolve } from "path"
 import { existsSync } from "fs"
 import { context, propagation, trace, SpanStatusCode } from "@opentelemetry/api"
 import { ChatLatency } from "../lib/chat-latency"
+import {
+  snapshotDelayMs,
+  strongestSnapshotReason,
+  type SnapshotReason,
+} from "../lib/chat-snapshot-cadence"
 import { takeCompleteLines } from "../lib/sse-lines"
 import { captureWake } from "../lib/wake-capture"
 
@@ -382,21 +387,28 @@ export async function trackUsageFromStream(
   let replayShorter = false
 
   /**
-   * Snapshot writes are coalesced to at most one per second per turn (SHO-277).
+   * Snapshot writes are coalesced per turn (SHO-277, SHO-633).
    *
-   * Every tool result used to force its own full write of the whole growing
-   * assistant message — 110 rewrites of up to 1.8 MB in one turn, each a
-   * `JSON.stringify` plus an `UPDATE` on the local API's *synchronous*
-   * bun:sqlite connection, i.e. blocking every other request for the duration.
-   * The latest state wins, so dropping the intermediate writes costs nothing
-   * that a reload or a hard kill needs: the pending one is written as soon as
-   * the interval elapses, the turn end and any stream error always write, and
-   * the runtime's own frame journal (SHO-274) covers the gap.
+   * Every write is a whole-row rewrite: on the desktop's SQLite the old `parts`
+   * overflow chain is freed page by page and a new one written, so a 1 MB
+   * assistant message costs hundreds of page reads *per flush*, and machine
+   * sync then reads the row again to mirror it. SHO-277 stopped serialising the
+   * whole turn on every flush; this caps the flushes themselves — a token drip
+   * waits the cadence's `text` gap, a finished tool call its `step` gap. The
+   * latest state always wins, and the turn end, a stream error and every resume
+   * path flush unconditionally, so a reload or a hard kill loses nothing the
+   * runtime's frame journal (SHO-274) cannot replay.
    */
-  const SNAPSHOT_MIN_INTERVAL_MS = 1_000
   let snapshotTimer: ReturnType<typeof setTimeout> | null = null
+  /** When {@link snapshotTimer} fires — lets a stronger reason pull it earlier. */
+  let snapshotTimerAt: number | null = null
   /** Something changed since the last write — write again when the timer fires. */
   let snapshotPending = false
+  /** The strongest reason seen since the last write: sets the next gap. */
+  let snapshotReason: SnapshotReason | null = null
+  /** The `parts` JSON and `content` last written, so an unchanged snapshot is free. */
+  let lastPersistedParts: string | undefined
+  let lastPersistedContent = ''
   /** The session row was deleted under us; stop trying to persist into it. */
   let sessionGone = false
   /** Resolved once per turn instead of one `findUnique` per flush. */
@@ -559,6 +571,12 @@ export async function trackUsageFromStream(
       await Promise.all(writes)
     }
     const partsJson = buildPersistedPartsJson()
+    // An unchanged snapshot is free: several frames (usage, turn seq, a
+    // replayed duplicate) can ask for a flush that would rewrite the same bytes.
+    if (partsJson === lastPersistedParts && accumulatedText === lastPersistedContent) {
+      lastPartialPersistAt = Date.now()
+      return
+    }
     const data = {
       role: 'assistant' as const,
       content: accumulatedText,
@@ -594,28 +612,40 @@ export async function trackUsageFromStream(
     }
     lastPartialPersistAt = Date.now()
     lastPersistedSize = snapshotSize()
+    lastPersistedParts = partsJson
+    lastPersistedContent = accumulatedText
   }
 
   /**
    * Persist a partial assistant message while the stream is alive.
    *
-   * Coalesced: at most one write per {@link SNAPSHOT_MIN_INTERVAL_MS}, latest
-   * state wins, single write in flight. A tool result used to force its own
-   * write immediately; that is what made a 110-tool turn O(n²), so "urgent" and
-   * "ordinary" both just schedule the next coalesced flush now.
+   * Coalesced: one write in flight at a time, latest state wins, and the gap
+   * between writes follows {@link SnapshotReason} — a token drip is the bulk of
+   * a long turn's writes and the least valuable to persist often, while a
+   * finished tool call is a step boundary a returning reader expects to see.
    */
-  function persistAssistantSnapshot(): void {
+  function persistAssistantSnapshot(reason: SnapshotReason = 'text'): void {
     if (foreignTurn || !chatSessionId || sessionGone) return
     if (!hasSnapshotContent()) return
     snapshotPending = true
+    snapshotReason = strongestSnapshotReason(snapshotReason, reason)
     scheduleSnapshotFlush()
   }
 
   function scheduleSnapshotFlush(): void {
-    if (snapshotTimer || partialPersistInFlight) return
-    const wait = Math.max(0, SNAPSHOT_MIN_INTERVAL_MS - (Date.now() - lastPartialPersistAt))
+    if (partialPersistInFlight) return
+    const wait = snapshotDelayMs(snapshotReason ?? 'text', lastPartialPersistAt, Date.now())
+    // A stronger reason (a tool result landing mid-wait) shortens the gap: the
+    // pending timer is moved earlier rather than left to run its full course.
+    if (snapshotTimer) {
+      if (snapshotTimerAt !== null && snapshotTimerAt <= Date.now() + wait) return
+      clearTimeout(snapshotTimer)
+      snapshotTimer = null
+    }
+    snapshotTimerAt = Date.now() + wait
     snapshotTimer = setTimeout(() => {
       snapshotTimer = null
+      snapshotTimerAt = null
       void runSnapshotFlush()
     }, wait)
     ;(snapshotTimer as { unref?: () => void }).unref?.()
@@ -625,6 +655,7 @@ export async function trackUsageFromStream(
     if (partialPersistInFlight) return
     if (!snapshotPending) return
     snapshotPending = false
+    snapshotReason = null
     const run = writeAssistantSnapshot().catch((err) => {
       console.error('[ProjectChat] Failed to persist assistant snapshot:', err)
     })
@@ -648,8 +679,10 @@ export async function trackUsageFromStream(
       clearTimeout(snapshotTimer)
       snapshotTimer = null
     }
+    snapshotTimerAt = null
     if (partialPersistInFlight) await partialPersistInFlight
     snapshotPending = false
+    snapshotReason = null
     await writeAssistantSnapshot().catch((err) => {
       console.error('[ProjectChat] Failed to persist assistant snapshot:', err)
     })
@@ -925,6 +958,9 @@ export async function trackUsageFromStream(
         part.state = 'output-available'
       }
       persistenceDirty = true
+      // A finished tool call is a step boundary: persist it on the step cadence
+      // rather than waiting for the next text flush (SHO-633).
+      persistAssistantSnapshot('step')
     }
 
     if (type === 'tool-output-error') {
@@ -942,6 +978,7 @@ export async function trackUsageFromStream(
         markPartDirty(part)
       }
       persistenceDirty = true
+      persistAssistantSnapshot('step')
     }
 
     // The runtime emits `data-inference-retry` when it re-issues a model call
