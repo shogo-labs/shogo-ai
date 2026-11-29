@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import { describe, expect, test } from 'bun:test'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { BUDDY_ANIMS, BUDDY_PRESET_IDS } from '@shogo/shared-app/buddy-assets'
 
 const ROOT = join(import.meta.dir, '../../assets/buddy')
@@ -43,14 +43,24 @@ describe('buddy assets', () => {
     expect(total).toBeLessThan(BUDGET_BYTES)
   })
 
-  test('the require map covers exactly the files on disk', () => {
-    const map = readFileSync(MAP_FILE, 'utf8')
-    for (const preset of BUDDY_PRESET_IDS) {
-      for (const anim of BUDDY_ANIMS) {
-        expect(map).toContain(`require("../../assets/buddy/${preset}/${anim}.webp")`)
-      }
-      expect(map).toContain(`require("../../assets/buddy/${preset}/still.webp")`)
-      expect(map).toContain(`require("../../assets/buddy/${preset}/avatar.webp")`)
+  /**
+   * The map is the only thing standing between the app and a broken bundle:
+   * Bun and `tsc` both accept a `require()` path that does not exist, and the
+   * test-suite mock hides it, so a path off by one directory (the map once
+   * pointed at `apps/assets/buddy/…`, which Metro cannot resolve) only shows up
+   * as a red screen in the app. Resolve every path the way Metro will.
+   */
+  test('every require in the map points at a file that exists', () => {
+    const paths = [...readFileSync(MAP_FILE, 'utf8').matchAll(/require\("([^"]+\.webp)"\)/g)].map((match) => match[1])
+    const expected = BUDDY_PRESET_IDS.flatMap((preset) => [
+      ...BUDDY_ANIMS.map((anim) => `../assets/buddy/${preset}/${anim}.webp`),
+      `../assets/buddy/${preset}/still.webp`,
+      `../assets/buddy/${preset}/avatar.webp`,
+    ])
+    // Both directions: a missing require leaves a preset short, a stray one is dead weight.
+    expect(new Set(paths)).toEqual(new Set(expected))
+    for (const path of paths) {
+      expect(existsSync(resolve(import.meta.dir, '..', path)), `${path} does not exist`).toBe(true)
     }
   })
 })
