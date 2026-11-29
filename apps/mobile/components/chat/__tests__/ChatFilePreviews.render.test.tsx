@@ -191,7 +191,6 @@ describe("a message that links a file:// share", () => {
           error: null,
           agentUrl: AGENT,
           workspaceId: "ws-1",
-          projectId: "proj-1",
         }}
       >
         <ShareFileProvider open={open}>

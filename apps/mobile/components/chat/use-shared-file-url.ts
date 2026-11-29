@@ -31,7 +31,6 @@ export interface SharedFileLike {
 export interface SharedFileOverrides {
   agentUrl?: string | null
   workspaceId?: string | null
-  projectId?: string | null
 }
 
 /**
@@ -46,7 +45,6 @@ export function useSharedFileContext(overrides: SharedFileOverrides = {}): Share
   return {
     agentUrl,
     workspaceId,
-    projectId: overrides.projectId ?? chat?.projectId ?? null,
     desktop,
     cloudWorkspace: desktop && isCloudWorkspace(workspaceId),
     apiUrl: API_URL,
@@ -60,13 +58,13 @@ export function useSharedFileUrl(
 ): SharedFileRoute | null {
   const context = useSharedFileContext(overrides)
   const { kind, href, path } = target
-  const { agentUrl, workspaceId, projectId, desktop, cloudWorkspace, apiUrl } = context
+  const { agentUrl, workspaceId, desktop, cloudWorkspace, apiUrl } = context
   return useMemo(
     () =>
       sharedFileRoute(
         { kind, href, path },
-        { agentUrl, workspaceId, projectId, desktop, cloudWorkspace, apiUrl },
+        { agentUrl, workspaceId, desktop, cloudWorkspace, apiUrl },
       ),
-    [agentUrl, apiUrl, cloudWorkspace, desktop, href, kind, path, projectId, workspaceId],
+    [agentUrl, apiUrl, cloudWorkspace, desktop, href, kind, path, workspaceId],
   )
 }

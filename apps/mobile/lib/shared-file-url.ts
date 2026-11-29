@@ -29,8 +29,6 @@ export interface SharedFileContext {
   agentUrl?: string | null
   /** The workspace the file's chat or channel belongs to. */
   workspaceId?: string | null
-  /** The project the file was shared from, when it is a project chat. */
-  projectId?: string | null
   /** True inside the desktop shell (`window.shogoDesktop`). */
   desktop?: boolean
   /**
@@ -67,13 +65,11 @@ export function sharedFileAgentBase(ctx: SharedFileContext): string | null {
   if (agent) return agent.replace(/\/+$/, '')
   const apiUrl = (ctx.apiUrl ?? '').replace(/\/+$/, '')
   if (!apiUrl) return null
-  // A project chat's files live in that project's directory, which may sit
-  // outside the workspace runtime's root; its own proxy is the way in.
-  return agentProxyBase({
-    projectId: ctx.projectId,
-    workspaceId: ctx.workspaceId,
-    apiUrl,
-  })
+  // A chat's own runtime is always preferred above: it is the one base that
+  // already knows whether this chat lives in a project or in the workspace
+  // (`ChatPanel` resolves the same choice). Without a chat — team chat's files
+  // pane — the workspace's proxy is the only base there is.
+  return agentProxyBase({ workspaceId: ctx.workspaceId, apiUrl })
 }
 
 /**

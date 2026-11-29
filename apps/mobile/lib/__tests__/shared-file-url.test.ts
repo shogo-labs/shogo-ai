@@ -64,12 +64,6 @@ describe("sharedFileAgentBase", () => {
     expect(sharedFileAgentBase({ workspaceId: "ws-1", apiUrl: API })).toBe(AGENT);
   });
 
-  test("a project chat's runtime comes from the project, not the workspace", () => {
-    expect(sharedFileAgentBase({ projectId: "proj-7", workspaceId: "ws-1", apiUrl: API })).toBe(
-      `${API}/api/projects/proj-7/agent-proxy`,
-    );
-  });
-
   test("nothing to derive from answers null", () => {
     expect(sharedFileAgentBase({ apiUrl: API })).toBeNull();
     expect(sharedFileAgentBase({})).toBeNull();
