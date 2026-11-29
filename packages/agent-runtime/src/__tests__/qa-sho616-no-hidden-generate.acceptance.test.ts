@@ -18,11 +18,17 @@
  *      untouched.
  * AC5  No agent-facing text recommends `bun x shogo generate`, and the shipped
  *      guidance does name `bun run generate` — a deletion alone must not pass.
+ * AC6  Every shipped manifest that has a `generate` script — the ten SDK
+ *      examples and the runtime template — runs the installed SDK CLI by path
+ *      (SHO-621). `bun x shogo` / `bunx shogo` / `npx shogo` in an example that
+ *      has not been installed resolves to the global `@shogo-ai/worker`, whose
+ *      `chat` default spends a paid agent turn on the word "generate".
  *
  * Fail-on-`main`: AC1/AC2/AC3 fail against main's `preview-manager.ts`
  * (it fell through to `bun x shogo generate`), AC4 fails against main's
  * `cli.ts` (exit 1 from a real agent attempt), AC5 fails on the five prompt
- * strings the fix rewrote.
+ * strings the fix rewrote, AC6 fails on all ten
+ * `packages/sdk/examples/<name>/package.json` files.
  */
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test'
 import { spawnSync } from 'node:child_process'
@@ -32,6 +38,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -288,5 +295,123 @@ describe('AC5 — agent-facing text', () => {
     expect(prompts).not.toContain('bunx shogo')
     // The replacement must actually be there — deleting the line is not a fix.
     expect(prompts).toContain('bun run generate')
+  })
+})
+
+describe('AC6 — shipped manifests run the installed SDK CLI by path', () => {
+  /**
+   * Every shipped `package.json` a user or an agent may `bun run generate` in:
+   * the ten SDK examples (plus the `_template` they are copied from) and the
+   * runtime template. SHO-621 — all ten examples shipped `bun x shogo generate`,
+   * which in a folder without `node_modules` falls through PATH to the global
+   * `@shogo-ai/worker` and spends a paid agent turn on the word "generate".
+   */
+  const MANIFEST_DIRS = ['packages/sdk/examples', 'templates']
+
+  /** Any spelling that lets `shogo` resolve from PATH instead of `node_modules`. */
+  const GLOBAL_SHOGO = /(?:^|[\s;&|()])(?:bunx|bun\s+x|npx)(?:\s+--bun)?\s+shogo(?:\s|$)/
+
+  function shippedManifests(): string[] {
+    const found: string[] = []
+    for (const dir of MANIFEST_DIRS) {
+      const root = join(REPO_ROOT, dir)
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        if (existsSync(join(root, entry.name, 'package.json'))) {
+          found.push(join(dir, entry.name, 'package.json'))
+        }
+      }
+    }
+    return found
+  }
+
+  function generateScripts(): { file: string; script: string }[] {
+    const out: { file: string; script: string }[] = []
+    for (const file of shippedManifests()) {
+      const pkg = JSON.parse(readFileSync(join(REPO_ROOT, file), 'utf-8'))
+      for (const [name, body] of Object.entries<string>(pkg.scripts ?? {})) {
+        if (name === 'generate') out.push({ file, script: body })
+      }
+    }
+    return out
+  }
+
+  it('covers all ten examples and the runtime template', () => {
+    const files = shippedManifests()
+    for (const name of [
+      '_template',
+      'ai-chat',
+      'booking-app',
+      'crm',
+      'expense-tracker',
+      'feedback-form',
+      'form-builder',
+      'inventory',
+      'kanban',
+      'todo-app',
+    ]) {
+      expect(files).toContain(join('packages/sdk/examples', name, 'package.json'))
+    }
+    expect(files).toContain(join('templates', 'runtime-template', 'package.json'))
+  })
+
+  it('no shipped script resolves `shogo` from PATH', () => {
+    const offenders = shippedManifests().flatMap((file) => {
+      const pkg = JSON.parse(readFileSync(join(REPO_ROOT, file), 'utf-8'))
+      return Object.entries<string>(pkg.scripts ?? {})
+        .filter(([, body]) => GLOBAL_SHOGO.test(body))
+        .map(([name, body]) => `${file} → ${name}: ${body}`)
+    })
+
+    expect(offenders).toEqual([])
+  })
+
+  it('every shipped generate script names the installed SDK CLI', () => {
+    const scripts = generateScripts()
+
+    // Guards against the check silently passing on a repo with no scripts left.
+    expect(scripts.length).toBeGreaterThanOrEqual(11)
+    for (const { file, script } of scripts) {
+      expect(`${file}: ${script}`).toBe(
+        `${file}: bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs generate`,
+      )
+    }
+  })
+
+  /**
+   * Runnable shell lines a user or an agent reads and types: the SDK README's
+   * `generate` / `deploy` blocks, the SDK entry point's `@example`, and the
+   * voice hooks' `deploy` instructions. Same foot-gun as the manifests — in a
+   * project that has not been installed, `shogo` comes from PATH.
+   */
+  const DOC_FILES = [
+    'packages/sdk/README.md',
+    'packages/sdk/src/index.ts',
+    'packages/voice/src/react/useShogoChat.ts',
+    'packages/voice/src/react/useShogoVoice.ts',
+    'packages/voice/src/native/useShogoVoice.ts',
+  ]
+
+  it('no doc tells the reader to resolve `shogo` from PATH', () => {
+    const offenders = DOC_FILES.flatMap((file) => {
+      const text = readFileSync(join(REPO_ROOT, file), 'utf-8')
+      return text
+        .split('\n')
+        .map((line, i) => ({ file, line: i + 1, text: line.trim() }))
+        .filter(({ text: line }) => GLOBAL_SHOGO.test(line))
+        .map(({ file: f, line, text: t }) => `${f}:${line} → ${t}`)
+    })
+
+    expect(offenders).toEqual([])
+  })
+
+  it('the SDK README still shows how to generate and deploy', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'packages/sdk/README.md'), 'utf-8')
+
+    // A deletion is not a fix: the path-form commands must be the ones shown.
+    expect(readme).toContain('bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy')
+    expect(readFileSync(join(REPO_ROOT, 'packages/sdk/src/index.ts'), 'utf-8')).toContain(
+      'bun run generate',
+    )
   })
 })

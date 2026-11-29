@@ -91,6 +91,7 @@ import { bucketApiOrigin } from './services/project-bucket.service'
 import { thumbnailRoutes, rewriteInlineThumbnails } from './routes/thumbnail'
 import { chatAttachmentRoutes } from './routes/chat-attachments'
 import { sharedFileRoutes } from './routes/shared-files'
+import { emailUnsubscribeRoutes } from './routes/email-unsubscribe'
 import { githubRoutes } from './routes/github'
 import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
@@ -216,6 +217,9 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
+import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
+import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
 import { deployedAppVersionOrUnknown } from './lib/app-version'
 import { toNativeAuthHandback } from './lib/auth-handback'
 import { isDevOriginAllowed } from './lib/dev-origins'
@@ -2879,6 +2883,9 @@ app.all('/api/published/:subdomain/api/*', publishedApiHandler)
 
 app.route('/api', chatAttachmentRoutes())
 app.route('/', sharedFileRoutes())
+// One-click lifecycle-email unsubscribe (SHO-615). Public; the HMAC-signed
+// params are the credential (see middleware/api-auth-gate.ts).
+app.route('/api/email', emailUnsubscribeRoutes())
 
 app.post('/api/projects/:projectId/thumbnail', async (c) => {
   const router = thumbnailRoutes()
@@ -8344,7 +8351,16 @@ app.post('/api/billing/checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Lets `checkout.session.expired` resolve the person without a lookup by
+      // email (SHO-615). Absent on an unauthenticated attempt; the webhook falls
+      // back to `customer_details.email` then.
+      ...(userId ? { userId } : {}),
       ...(isSoloFounder ? { offer: soloFounderService.SOLO_FOUNDER_OFFER } : {}),
+      // Meta's browser cookies, carried onto the session so the webhook can
+      // send the purchase with the click that produced it (SHO-611). The
+      // session's `metadata` is the only place the webhook can read them: it
+      // has no browser cookies of its own.
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -8428,6 +8444,9 @@ app.post('/api/billing/checkout', async (c) => {
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
+      // Keep the abandoned-checkout recovery link on the expired session so
+      // `checkout.session.expired` can offer a working resume URL (SHO-615).
+      after_expiration: { recovery: { enabled: true } },
     })
 
     return c.json({ sessionId: session.id, url: session.url }, 200)
@@ -8697,6 +8716,13 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Same reason as the plan checkout above: this session's `metadata` is
+      // the webhook's only source of the click's `_fbc`/`_fbp` (SHO-611).
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+      // The workspace is created before Stripe pays, so an expired session leaves
+      // it paid-free. `userId` lets `checkout.session.expired` still resolve the
+      // owner (SHO-615).
+      userId,
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -8731,6 +8757,9 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
+      // Keep the abandoned-checkout recovery link on the expired session so
+      // `checkout.session.expired` can offer a working resume URL (SHO-615).
+      after_expiration: { recovery: { enabled: true } },
     })
 
     return c.json({ sessionId: session.id, url: session.url, workspaceId: newWorkspaceId }, 200)
@@ -10198,6 +10227,45 @@ app.post('/api/webhooks/stripe', async (c) => {
               console.log('[Webhook] Subscription created + monthly included USD allocated for workspace:', workspaceId, 'plan:', planId, 'seats:', checkoutSeats)
             }
 
+            // Ad conversions (SHO-611): report the purchase server-side, because
+            // the browser cannot be trusted to (ad blockers, a tab closed on the
+            // redirect) and Meta trains on what it sees. The ids match the
+            // pixel's, so whatever did reach Meta is deduped, not counted twice.
+            // Fire-and-forget, and inside its own try: a conversion must never
+            // stop a plan from being provisioned. With neither vendor configured
+            // — desktop, CI, a stack with no secret — this does nothing at all,
+            // not even the two lookups (QA round 1, AC6).
+            if (isMetaCapiConfigured() || isCometlyConfigured()) {
+              try {
+                const buyerUserId = session.metadata?.userId
+                  || (await prisma.member.findFirst({
+                    where: { workspaceId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }))?.userId
+                  || null
+                const attribution = buyerUserId
+                  ? await prisma.signupAttribution.findUnique({
+                    where: { userId: buyerUserId },
+                    select: { fbclid: true, fbc: true, fbp: true },
+                  })
+                  : null
+                const conversions = buildCheckoutConversionEvents(session, {
+                  userId: buyerUserId,
+                  fbclid: attribution?.fbclid ?? null,
+                  fbc: attribution?.fbc ?? null,
+                  fbp: attribution?.fbp ?? null,
+                })
+                if (conversions.meta.length > 0) {
+                  void sendMetaEvents(conversions.meta).catch(() => {})
+                }
+                if (conversions.cometly) {
+                  void sendCometlyEvent(conversions.cometly).catch(() => {})
+                }
+              } catch (conversionErr: any) {
+                console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
+              }
+            }
+
             // Solo Founder fulfilment (SHO-428): the plan is provisioned above,
             // so now the course. The enrollment row is written synchronously and
             // the install (which creates projects) runs after this webhook has
@@ -10262,6 +10330,21 @@ app.post('/api/webhooks/stripe', async (c) => {
           } catch (err: any) {
             console.error('[Webhook] Failed to create subscription:', err.message)
           }
+        }
+        break
+      }
+      case 'checkout.session.expired': {
+        // The person opened Checkout and never paid (SHO-615). Send one recovery
+        // email with Stripe's resume link — once per user per plan, ever. The
+        // service enforces the gates and the ledger; wrap it so a failed send
+        // never 500s the webhook (Stripe would retry forever).
+        const session = event.data.object as StripeTypes.Checkout.Session
+        try {
+          const { handleCheckoutSessionExpired } = await import('./services/abandoned-checkout.service')
+          const result = await handleCheckoutSessionExpired(session)
+          console.log('[Webhook] Abandoned checkout processed:', { sessionId: session.id, ...result })
+        } catch (err: any) {
+          console.error('[Webhook] abandoned-checkout handling failed:', err.message)
         }
         break
       }
@@ -10347,6 +10430,50 @@ app.post('/api/webhooks/stripe', async (c) => {
                   invoiceId: invoice.id,
                   invoiceUrl: invoice.hosted_invoice_url ?? undefined,
                 })
+              }
+
+              // Ad conversions (SHO-618): a free trial's checkout reports no
+              // purchase (amount_total is 0), and the first real money arrives
+              // here, as the first recurring invoice after the trial. Only the
+              // first period after the trial qualifies; `isTrialConversionInvoice`
+              // is pure and checked before the buyer lookups, so a direct
+              // (non-trial) subscription's renewals and the trial's own later
+              // renewals spend no queries and send nothing. Same gate and
+              // fire-and-forget contract as the checkout path (SHO-611): with
+              // neither vendor configured this is a silent no-op, and a
+              // conversion can never stop billing.
+              if ((isMetaCapiConfigured() || isCometlyConfigured())
+                && isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
+                try {
+                  const buyerUserId = await prisma.member.findFirst({
+                    where: { workspaceId: wsId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }).then((m) => m?.userId ?? null)
+                  const attribution = buyerUserId
+                    ? await prisma.signupAttribution.findUnique({
+                      where: { userId: buyerUserId },
+                      select: { fbclid: true, fbc: true, fbp: true },
+                    })
+                    : null
+                  const conversion = buildInvoiceConversionEvents(
+                    invoice,
+                    { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
+                    {
+                      userId: buyerUserId,
+                      fbclid: attribution?.fbclid ?? null,
+                      fbc: attribution?.fbc ?? null,
+                      fbp: attribution?.fbp ?? null,
+                    },
+                  )
+                  if (conversion.meta.length > 0) {
+                    void sendMetaEvents(conversion.meta).catch(() => {})
+                  }
+                  if (conversion.cometly) {
+                    void sendCometlyEvent(conversion.cometly).catch(() => {})
+                  }
+                } catch (conversionErr: any) {
+                  console.warn('[Webhook] trial conversion lookup failed:', conversionErr?.message ?? conversionErr)
+                }
               }
             }
           } catch (err: any) {
@@ -12023,6 +12150,15 @@ setTimeout(async () => {
       startCreditsResetNotifyCron()
     } catch (err: any) {
       console.error('[CreditsReset] failed to schedule reset-notify cron (non-fatal):', err?.message ?? err)
+    }
+    // "Your idea is still waiting": once-only nudge for a signup with no project
+    // 24h after signup (SHO-615). Returns immediately when email is not
+    // configured, so local mode schedules it and it never runs a query.
+    try {
+      const { startLifecycleNurtureCron } = await import('./jobs/lifecycle-nurture')
+      startLifecycleNurtureCron()
+    } catch (err: any) {
+      console.error('[LifecycleNurture] failed to schedule cron (non-fatal):', err?.message ?? err)
     }
   })()
 }

@@ -646,6 +646,54 @@ is needed.
 No template change is needed, and agent-written `fetch('/api/…')` keeps working.
 Unset means no change at all.
 
+### Readiness: `/preview/status`
+
+`GET /preview/status` is the readiness probe. Wait for `phase: "ready"` **and**
+`apiReady: true`, then treat `errors` as a *diagnostic*, not a fatal flag.
+
+`errors.generate` describes the last `shogo generate` attempt and is cleared as
+the preview recovers: it is dropped once the API sidecar reports `healthy` (that
+sidecar is running generated code which works) and whenever a start finds
+`server.tsx` + `src/generated/` already on disk. A pod that ships a pre-built
+bundle therefore never carries a stale generate error into its `ready` state.
+`errors.install` and `errors.setup` are independent signals — a failed install
+or a terminally failed cold-boot setup stays set until the next attempt that
+changes it.
+
+```jsonc
+{ "phase": "ready", "apiServerPhase": "healthy", "apiReady": true, "errors": {} }
+```
+
+### Restarting, and forcing code generation
+
+```
+POST /preview/restart      # stop + start; reuses outputs already on disk
+POST /preview/restart?regenerate=1
+POST /preview/rebuild?regenerate=1
+```
+
+A plain restart never regenerates: if `server.tsx` and `src/generated/` exist it
+goes straight to spawning the sidecar. Pass `regenerate=1` (or a JSON body
+`{"regenerate": true}`) to run the full cycle — `shogo generate` → `prisma db
+push` → sidecar restart — and recover a workspace whose generated code is
+missing, stale or came from a bundled image. The response is the restart result
+merged with `{ ok, phase, error? }` from the generate step:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $RUNTIME_AUTH_SECRET" \
+  localhost:8080/preview/restart?regenerate=1
+# {"mode":"already-started","port":8080,"timings":{},"ok":true,"phase":"healthy"}
+```
+
+`/preview/rebuild` is an alias for `/preview/restart`. In a workspace runtime the
+per-project form is `POST /p/:projectId/preview/restart?regenerate=1`.
+
+`POST /agent/api-server/sync` does the same generate → db push → respawn cycle
+through the agent gateway (same `RUNTIME_AUTH_SECRET`, `?project=<id>` in a
+workspace runtime) and answers with the sidecar's `phase`, `buildError` and
+`routes`. Use `/preview/restart?regenerate=1` when you only have the preview
+surface; `/agent/api-server/sync` when you want the routes back.
+
 ## Starter template
 
 A new project is seeded from a starter template. The runtime picks the tech

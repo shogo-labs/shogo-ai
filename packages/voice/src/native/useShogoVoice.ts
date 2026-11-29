@@ -61,8 +61,8 @@
  * Named secondary agents
  * ----------------------
  * Same as on web: declare extra agents in `shogo.config.json#agents`,
- * run `bunx shogo deploy`, then pass `agentName` to drive a specific
- * persona. `useShogoVoice({ agentName })` and `useShogoChat({
+ * run the SDK CLI's `deploy` command, then pass `agentName` to drive a
+ * specific persona. `useShogoVoice({ agentName })` and `useShogoChat({
  * agentName })` resolve to the same `ProjectAgent` row.
  *
  * Per-user dynamic variables
