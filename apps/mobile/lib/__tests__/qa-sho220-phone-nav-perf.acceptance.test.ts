@@ -174,13 +174,16 @@ describe('the project settings card fits a phone', () => {
     const sheet = read('components/personal/BuddyLookSheet.tsx')
     expect(sheet).toMatch(/layout \?\? \(isPhone \? "compact" : "full"\)/)
     expect(sheet).toMatch(/<BuddyLookContent[^>]*\binline\b/)
-    // No nested scroller: it clipped the last rows inside a page that already scrolls.
-    expect(read('components/island/buddy/BuddyCustomizer.tsx')).toMatch(/if \(inline\) return <View>/)
+    // The picker itself never nests a vertical scroller inside a page that
+    // already scrolls: that clipped the last rows on a phone (SHO-220).
+    const customizer = read('components/island/buddy/BuddyCustomizer.tsx')
+    expect(customizer).not.toMatch(/<ScrollView(?![^>]*\bhorizontal\b)/)
   })
 
-  test('colour swatches sit in fixed rows, not one wrapping list', () => {
+  test('the presets are a fixed grid of tiles, not one wrapping list of controls', () => {
     const customizer = read('components/island/buddy/BuddyCustomizer.tsx')
-    expect(customizer).toMatch(/swatchesPerRow=\{SWATCHES_PER_ROW\}/)
+    expect(customizer).toMatch(/BUDDY_PRESETS\.map/)
+    expect(customizer).toMatch(/flex-row flex-wrap justify-center gap-2/)
   })
 
   test('the settings surface scrolls', () => {
