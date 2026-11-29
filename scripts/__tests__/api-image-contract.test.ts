@@ -76,6 +76,67 @@ describe('API image contract', () => {
     expect(dockerfile).toContain('command -v git')
   })
 
+  // `apps/api/src` also reaches into other workspace packages with relative paths
+  // (`../../../../packages/shared-app/src/lib/conversion-events`). Those are
+  // invisible to the two cases above, which follow package.json deps and `@shogo/*`
+  // imports, so a file the image never copies only surfaced when staging's new
+  // revision exited at boot with `Cannot find module` (#1144 buddy-look, then
+  // SHO-611 conversion-events). This case closes that gap.
+  const copiedPaths = [...dockerfile.matchAll(/COPY --from=workspace(?:\s+--chown=\S+)*\s+\/app\/(\S+)/g)].map((m) => m[1])
+
+  const resolveModulePath = (spec: string): string | null => {
+    for (const candidate of [spec, `${spec}.ts`, `${spec}.tsx`, `${spec}/index.ts`, `${spec}/index.tsx`]) {
+      if (existsSync(join(root, candidate))) return candidate
+    }
+    return null
+  }
+
+  const relativePackageImports = (): Map<string, string[]> => {
+    const byFile = new Map<string, string[]>()
+    const scan = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (entry.name !== '__tests__' && entry.name !== 'node_modules') scan(full)
+        } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+          const hits: string[] = []
+          for (const m of readFileSync(full, 'utf8').matchAll(/from ['"](?:\.\.\/)+packages\/([^'"]+)['"]/g)) {
+            const resolved = resolveModulePath(`packages/${m[1]}`)
+            if (resolved) hits.push(resolved)
+          }
+          if (hits.length) byFile.set(full.slice(root.length + 1), hits)
+        }
+      }
+    }
+    scan(join(root, 'apps/api/src'))
+    return byFile
+  }
+
+  it('ships every file apps/api imports out of another package by relative path', () => {
+    const byFile = relativePackageImports()
+    expect(byFile.size).toBeGreaterThan(0)
+    const missing: string[] = []
+    for (const [importer, targets] of byFile) {
+      for (const target of targets) {
+        const shipped = copiedPaths.some((cp) => target === cp || target.startsWith(`${cp}/`))
+        if (!shipped) missing.push(`${importer} -> ${target}`)
+      }
+    }
+    expect(missing).toEqual([])
+  })
+
+  it('rebuilds the API image when one of those files changes', () => {
+    const apiTrigger = read('.github/workflows/deploy.yml')
+      .split('\n')
+      .find((line) => line.includes('API_APP=$(has_match'))
+    expect(apiTrigger).toBeDefined()
+    const shipped = [...new Set([...relativePackageImports().values()].flat())].filter(
+      (p) => !copiedPaths.some((cp) => p !== cp && p.startsWith(`${cp}/`)),
+    )
+    const unbuilt = shipped.filter((file) => !apiTrigger!.includes(file.replace(/\./g, '\\.')))
+    expect(unbuilt).toEqual([])
+  })
+
   it('pins the same Bun as the images it is built from and deploys alongside', () => {
     const pins = Object.fromEntries(
       ['apps/api/Dockerfile', 'docker/workspace-deps/Dockerfile', 'packages/agent-runtime/Dockerfile.base'].map((f) => [
