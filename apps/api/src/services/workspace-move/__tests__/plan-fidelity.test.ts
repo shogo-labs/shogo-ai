@@ -176,6 +176,68 @@ describe('a resumed job keeps the identity its plan was built with', () => {
   })
 })
 
+// ── 4. A move into a workspace that already exists (SHO-631) ───────────────
+
+describe('moving into an existing workspace', () => {
+  test('a project name the target already has lands as `Name (2)`', async () => {
+    const { planProjectNames } = await import('../plan')
+    const names = planProjectNames(
+      [
+        { id: 'a', name: 'Shogo Learn' },
+        { id: 'b', name: 'Shogo Bench' },
+        { id: 'c', name: 'Shogo Learn (2)' },
+      ],
+      ['shogo learn'],
+    )
+    expect(Object.fromEntries(names)).toEqual({
+      a: 'Shogo Learn (2)',
+      b: 'Shogo Bench',
+      c: 'Shogo Learn (2) (2)',
+    })
+  })
+
+  test('two projects with the same name do not collide with each other', async () => {
+    const { planProjectNames } = await import('../plan')
+    const names = planProjectNames(
+      [
+        { id: 'a', name: 'Reel' },
+        { id: 'b', name: 'Reel' },
+      ],
+      [],
+    )
+    expect([...names.values()]).toEqual(['Reel', 'Reel (2)'])
+  })
+
+  test('workspace furniture is exactly the rows the target already owns', async () => {
+    const { isWorkspaceFurniture } = await import('../closure')
+    for (const model of ['Member', 'WorkspaceAgentProfile', 'AccessPolicy', 'Folder', 'Invitation']) {
+      expect({ model, furniture: isWorkspaceFurniture(model) }).toEqual({ model, furniture: true })
+    }
+    // A project's own rows travel: they are what the move is carrying.
+    for (const model of ['Project', 'ProjectAgent', 'AgentConfig', 'ChatSession', 'ChatSessionProject']) {
+      expect({ model, furniture: isWorkspaceFurniture(model) }).toEqual({ model, furniture: false })
+    }
+  })
+
+  test('a moved project drops its source folder instead of dangling a foreign key', async () => {
+    const { rewriteRowForMove } = await import('../records')
+    const row = { id: 'p-1', workspaceId: 'ws-source', name: 'Learn', folderId: 'folder-source' }
+    const ctx = {
+      moveId: 'move-1',
+      sourceWorkspaceId: 'ws-source',
+      targetWorkspaceId: 'ws-target',
+      movedIds: new Set(['p-1']),
+      existingTarget: true,
+      projectNames: { 'p-1': 'Learn (2)' },
+    }
+    const moved = rewriteRowForMove('Project', row, ctx)
+    expect(moved).toMatchObject({ name: 'Learn (2)', folderId: null, workspaceId: 'ws-target' })
+    // A move into a new workspace keeps the folder reference it will carry.
+    const toNew = rewriteRowForMove('Project', row, { ...ctx, existingTarget: false, projectNames: {} })
+    expect(toNew.folderId).toBe('folder-source')
+  })
+})
+
 // ── 3. The workspace root travels, and lands where it belongs ──────────────
 
 describe('the workspace root', () => {

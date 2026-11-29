@@ -428,6 +428,328 @@ describe('SHO-246 acceptance', () => {
   })
 })
 
+// ── SHO-631: a move that lands in a workspace the user already has ─────────
+
+describe('SHO-631 acceptance: publish projects into an existing workspace', () => {
+  const t = {
+    source: 'ws-631-source',
+    target: 'ws-631-target',
+    movedProject: 'p-631-learn',
+    otherProject: 'p-631-bench',
+    stayProject: 'p-631-stay',
+    targetProject: 'p-631-existing',
+    movedChat: 'chat-631-learn',
+    otherChat: 'chat-631-bench',
+    stayChat: 'chat-631-stay',
+    movedSchedule: 'sched-631-learn',
+    otherSchedule: 'sched-631-bench',
+    staySchedule: 'sched-631-stay',
+    targetSchedule: 'sched-631-target',
+    fullTarget: 'ws-631-full',
+  }
+  const TARGET_USED_BYTES = 100 * 1024 * 1024
+  const MICRO_LIMIT_BYTES = 1024 * 1024 * 1024
+
+  beforeAll(async () => {
+    await prisma.workspace.create({
+      data: { id: t.source, name: 'Desktop Studio', slug: 'desk-631', kind: 'team' } as any,
+    })
+    await prisma.workspace.create({
+      data: { id: t.target, name: 'Studio Cloud', slug: 'cloud-631', kind: 'team' } as any,
+    })
+    await prisma.member.create({ data: { userId: ids.owner, workspaceId: t.source, role: 'owner' } as any })
+    await prisma.member.create({ data: { userId: ids.owner, workspaceId: t.target, role: 'owner' } as any })
+    // The target's own furniture: it must survive the move untouched.
+    await prisma.workspaceAgentProfile.create({
+      data: { workspaceId: t.target, name: 'Ada', tagline: 'the target’s own agent' } as any,
+    })
+    await prisma.storageUsage.create({
+      data: { workspaceId: t.target, totalBytes: BigInt(TARGET_USED_BYTES), lastCalculatedAt: new Date() } as any,
+    })
+
+    // A destination with a 1 GB (micro) allowance that already holds all of it:
+    // the plan has to use the target's real usage, not a fresh workspace's zero.
+    await prisma.workspace.create({
+      data: { id: t.fullTarget, name: 'Full Cloud', slug: 'full-631', kind: 'team' } as any,
+    })
+    await prisma.member.create({ data: { userId: ids.owner, workspaceId: t.fullTarget, role: 'owner' } as any })
+    await prisma.storageUsage.create({
+      data: { workspaceId: t.fullTarget, totalBytes: BigInt(MICRO_LIMIT_BYTES), lastCalculatedAt: new Date() } as any,
+    })
+
+    // A name the source project also has: the move must land as `Reel (2)`.
+    await prisma.project.create({ data: { id: t.targetProject, workspaceId: t.target, name: 'Reel' } as any })
+    await prisma.agentSchedule.create({
+      data: {
+        id: t.targetSchedule,
+        workspaceId: t.target,
+        userId: ids.owner,
+        name: 'Target cron',
+        prompt: 'stay on',
+        cronExpression: '0 9 * * *',
+        nextRunAt: new Date(Date.now() + 86_400_000),
+        enabled: true,
+      } as any,
+    })
+
+    await prisma.project.create({ data: { id: t.movedProject, workspaceId: t.source, name: 'Reel' } as any })
+    await prisma.project.create({ data: { id: t.otherProject, workspaceId: t.source, name: 'Bench' } as any })
+    // A project the user does not select: it must keep running while the other
+    // two move, because "switch over" may only touch what was moved.
+    await prisma.project.create({ data: { id: t.stayProject, workspaceId: t.source, name: 'Stay' } as any })
+    await prisma.chatSession.create({
+      data: {
+        id: t.movedChat,
+        inferredName: 'Learn chat',
+        contextType: 'project',
+        contextId: t.movedProject,
+      } as any,
+    })
+    await prisma.chatSession.create({
+      data: { id: t.otherChat, inferredName: 'Bench chat', contextType: 'project', contextId: t.otherProject } as any,
+    })
+    await prisma.chatSession.create({
+      data: { id: t.stayChat, inferredName: 'Stay chat', contextType: 'project', contextId: t.stayProject } as any,
+    })
+    for (const [id, chat, name] of [
+      [t.movedSchedule, t.movedChat, 'Learn daily'],
+      [t.otherSchedule, t.otherChat, 'Bench daily'],
+      [t.staySchedule, t.stayChat, 'Stay daily'],
+    ] as const) {
+      await prisma.agentSchedule.create({
+        data: {
+          id,
+          workspaceId: t.source,
+          userId: ids.owner,
+          name,
+          prompt: 'p',
+          cronExpression: '0 9 * * *',
+          nextRunAt: new Date(Date.now() + 86_400_000),
+          enabled: true,
+          chatSessionId: chat,
+        } as any,
+      })
+    }
+
+    for (const [projectId, file] of [
+      [t.movedProject, 'notes.md'],
+      [t.otherProject, 'bench.md'],
+      [t.stayProject, 'stay.md'],
+    ] as const) {
+      mkdirSync(join(filesDir, projectId), { recursive: true })
+      writeFileSync(join(filesDir, projectId, file), `# ${projectId}\n`)
+    }
+  })
+
+  const selectProjects = (projectIds: string[]) => ({
+    mode: 'selected' as const,
+    conversationIds: [] as string[],
+    projectIds,
+  })
+
+  test('AC4/AC3: the plan reads the target’s real usage and shows the rename', async () => {
+    const { status, json } = await call('/plan', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetKind: 'cloud',
+      targetWorkspaceId: t.target,
+      selection: selectProjects([t.movedProject]),
+    })
+    expect(status).toBe(200)
+    expect(json.plan.target).toMatchObject({ existing: true, workspaceId: t.target, name: 'Studio Cloud' })
+    expect(json.plan.projects.map((project: any) => project.targetName)).toEqual(['Reel (2)'])
+    expect(json.plan.quota.usedBytes).toBe(TARGET_USED_BYTES)
+    // The target's own membership, agent profile and folders are not in the move.
+    const models = new Map<string, number>(json.plan.models.map((m: any) => [m.model, m.rows]))
+    expect(models.get('Member')).toBeUndefined()
+    expect(models.get('WorkspaceAgentProfile')).toBeUndefined()
+    expect(models.get('Folder')).toBeUndefined()
+    // ... and the project's own rows are.
+    expect(models.get('Project')).toBe(1)
+    expect(models.get('ChatSession')).toBe(1)
+    expect(models.get('AgentSchedule')).toBe(1)
+  })
+
+  test('AC1: channels and whole-workspace moves are refused at plan time', async () => {
+    const all = await call('/plan', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetWorkspaceId: t.target,
+      selection: { mode: 'all' },
+    })
+    expect(all.status).toBe(400)
+    expect(all.json.error.code).toBe('workspace_move_existing_projects_only')
+
+    const withChannel = await call('/plan', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetWorkspaceId: t.target,
+      selection: { mode: 'selected', conversationIds: ['c-whatever'], projectIds: [t.movedProject] },
+    })
+    expect(withChannel.status).toBe(400)
+    expect(withChannel.json.error.code).toBe('workspace_move_existing_projects_only')
+  })
+
+  test('AC4: an over-quota target is refused at plan time, on its own usage', async () => {
+    const planned = await call('/plan', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetKind: 'cloud',
+      targetWorkspaceId: t.fullTarget,
+      selection: selectProjects([t.movedProject]),
+    })
+    expect(planned.status).toBe(200)
+    expect(planned.json.plan.quota).toMatchObject({ ok: false, limitBytes: MICRO_LIMIT_BYTES, usedBytes: MICRO_LIMIT_BYTES })
+    expect(planned.json.plan.totals.bytes).toBeGreaterThan(0)
+    expect(planned.json.plan.warnings.join(' ')).toContain('already used')
+
+    const started = await call('/', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetKind: 'cloud',
+      targetWorkspaceId: t.fullTarget,
+      selection: selectProjects([t.movedProject]),
+    })
+    expect(started.status).toBe(413)
+    expect(started.json.error.code).toBe('workspace_move_over_quota')
+    // Nothing was written: no project landed in the full workspace.
+    expect(await prisma.project.count({ where: { workspaceId: t.fullTarget } })).toBe(0)
+  })
+
+  test('AC1/AC5: the move lands two projects without creating a workspace or touching the target’s own rows', async () => {
+    const workspacesBefore = await prisma.workspace.count()
+    const started = await call('/', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetKind: 'cloud',
+      targetWorkspaceId: t.target,
+      selection: selectProjects([t.movedProject, t.otherProject]),
+    })
+    if (started.status !== 201) console.error('SHO-631 START BODY', JSON.stringify(started.json))
+    expect(started.status).toBe(201)
+    const moveId = started.json.move.id as string
+    expect(started.json.move.targetWorkspaceId).toBe(t.target)
+
+    const done = await waitFor(async () => {
+      const { json } = await call(`/${moveId}`, undefined, 'GET')
+      if (json.move?.status === 'failed') throw new Error(`move failed: ${json.move.error}`)
+      return json.move?.status === 'done' ? json.move : null
+    }, 30_000)
+    expect(done.targetWorkspaceId).toBe(t.target)
+
+    // AC1: no new workspace, and the target's own furniture is exactly as it was.
+    expect(await prisma.workspace.count()).toBe(workspacesBefore)
+    expect((await prisma.workspace.findUnique({ where: { id: t.target } }))?.name).toBe('Studio Cloud')
+    expect((await prisma.workspaceAgentProfile.findUnique({ where: { workspaceId: t.target } }))?.name).toBe('Ada')
+    expect(await prisma.member.count({ where: { workspaceId: t.target } })).toBe(1)
+    expect(await prisma.workspaceAgentProfile.count({ where: { workspaceId: t.source } })).toBe(0)
+
+    // AC1/AC2: both projects are in the target; the colliding one was renamed.
+    const moved = await prisma.project.findUnique({ where: { id: derived(t.movedProject, moveId) } })
+    expect(moved).toMatchObject({ workspaceId: t.target, name: 'Reel (2)' })
+    const other = await prisma.project.findUnique({ where: { id: derived(t.otherProject, moveId) } })
+    expect(other).toMatchObject({ workspaceId: t.target, name: 'Bench' })
+    // The target's own same-named project is untouched.
+    expect(await prisma.project.findUnique({ where: { id: t.targetProject } })).toMatchObject({
+      workspaceId: t.target,
+      name: 'Reel',
+    })
+
+    // Files landed under the derived id; the source kept its own copy.
+    const { existsSync } = await import('node:fs')
+    expect(existsSync(join(filesDir, derived(t.movedProject, moveId), 'notes.md'))).toBe(true)
+    expect(existsSync(join(filesDir, t.movedProject, 'notes.md'))).toBe(true)
+
+    // AC5: nothing that runs on a timer arrived enabled.
+    expect((await prisma.agentSchedule.findUnique({ where: { id: derived(t.movedSchedule, moveId) } }))?.enabled).toBe(
+      false,
+    )
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.movedSchedule } }))?.enabled).toBe(true)
+
+    // AC5: switch over flips the automations of the projects that moved, both
+    // of them, and leaves everything else running.
+    const switched = await call(`/${moveId}/switch-over`)
+    expect(switched.status).toBe(200)
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.movedSchedule } }))?.enabled).toBe(false)
+    expect((await prisma.agentSchedule.findUnique({ where: { id: derived(t.movedSchedule, moveId) } }))?.enabled).toBe(
+      true,
+    )
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.otherSchedule } }))?.enabled).toBe(false)
+    expect((await prisma.agentSchedule.findUnique({ where: { id: derived(t.otherSchedule, moveId) } }))?.enabled).toBe(
+      true,
+    )
+    // The project the user did not pick keeps running on the source.
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.staySchedule } }))?.enabled).toBe(true)
+    expect(await prisma.agentSchedule.findUnique({ where: { id: derived(t.staySchedule, moveId) } })).toBe(null)
+    // The target's own schedule was never in scope.
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.targetSchedule } }))?.enabled).toBe(true)
+
+    // AC5: the projects are marked moved; the workspace around them is not.
+    expect((await prisma.project.findUnique({ where: { id: t.movedProject } }) as any)?.movedToWorkspaceId).toBe(t.target)
+    expect((await prisma.project.findUnique({ where: { id: t.otherProject } }) as any)?.movedToWorkspaceId).toBe(t.target)
+    expect((await prisma.project.findUnique({ where: { id: t.stayProject } }) as any)?.movedToWorkspaceId).toBe(null)
+    expect((await prisma.workspace.findUnique({ where: { id: t.source } }) as any)?.movedToWorkspaceId).toBe(null)
+
+    // AC5: switch back restores both sides.
+    const back = await call(`/${moveId}/switch-back`)
+    expect(back.status).toBe(200)
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.movedSchedule } }))?.enabled).toBe(true)
+    expect((await prisma.agentSchedule.findUnique({ where: { id: derived(t.movedSchedule, moveId) } }))?.enabled).toBe(
+      false,
+    )
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.otherSchedule } }))?.enabled).toBe(true)
+    expect((await prisma.agentSchedule.findUnique({ where: { id: t.staySchedule } }))?.enabled).toBe(true)
+    expect((await prisma.project.findUnique({ where: { id: t.movedProject } }) as any)?.movedToWorkspaceId).toBe(null)
+  }, 90_000)
+
+  test('AC7: a paused move into an existing workspace resumes to done with no duplicate rows', async () => {
+    const started = await call('/', {
+      workspaceId: t.source,
+      direction: 'desktop_to_cloud',
+      targetKind: 'cloud',
+      targetWorkspaceId: t.target,
+      selection: selectProjects([t.movedProject]),
+    })
+    expect(started.status).toBe(201)
+    const moveId = started.json.move.id as string
+
+    // Stop it while it runs (a done move answers 409, which is also fine: then
+    // there is nothing to resume and the rest of the assertions still hold).
+    const paused = await call(`/${moveId}/pause`)
+    if (paused.status === 200) {
+      const resumed = await call(`/${moveId}/resume`)
+      expect(resumed.status).toBe(200)
+    }
+
+    const done = await waitFor(async () => {
+      const { json } = await call(`/${moveId}`, undefined, 'GET')
+      if (json.move?.status === 'failed') throw new Error(`move failed: ${json.move.error}`)
+      if (json.move?.status === 'paused') await call(`/${moveId}/resume`)
+      return json.move?.status === 'done' ? json.move : null
+    }, 30_000)
+    expect(done.targetWorkspaceId).toBe(t.target)
+
+    // Replaying *this* move (it was paused and resumed) landed each project
+    // once: the rows carry the move's derived id, so a resume cannot append a
+    // second copy the way a fresh move legitimately would.
+    const mine = await prisma.project.findMany({ where: { id: derived(t.movedProject, moveId) } })
+    expect(mine.length).toBe(1)
+    expect(mine[0]!.workspaceId).toBe(t.target)
+    expect(await prisma.chatSession.count({ where: { id: derived(t.movedChat, moveId) } })).toBe(1)
+
+    // The resume reads the selection back from the row, so it has to come back
+    // as lists — not as the JSON strings a SQLite build stored inside the
+    // document (`projectIds: "[\"p-1\"]"`), which collected nothing and failed
+    // this move on its first file manifest.
+    const row = await prisma.workspaceMove.findUnique({ where: { id: moveId }, select: { selection: true } })
+    expect(row?.selection).toEqual({
+      mode: 'selected',
+      conversationIds: [],
+      projectIds: [t.movedProject],
+    })
+  }, 90_000)
+})
+
 afterAll(async () => {
   server.stop(true)
   await prisma.$disconnect()
