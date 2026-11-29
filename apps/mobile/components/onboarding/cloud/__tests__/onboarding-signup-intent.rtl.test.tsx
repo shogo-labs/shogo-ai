@@ -96,6 +96,16 @@ function freshAccount(): void {
   authUser = { id: 'u1', name: 'Ada Lovelace', createdAt: new Date().toISOString() }
 }
 
+/**
+ * The account a marketing link actually creates. Neither the email/password nor
+ * the emailed-code form has a name field, so the user arrives with `name: ''`
+ * (SHO-613's Google/Apple accounts always carry one, which is why the other
+ * fixtures — and therefore CI — never exercised this path).
+ */
+function freshNamelessAccount(): void {
+  authUser = { id: 'u1', name: '', createdAt: new Date().toISOString() }
+}
+
 function oldAccount(): void {
   authUser = {
     id: 'u1',
@@ -131,6 +141,32 @@ afterEach(() => {
 })
 
 describe('a prompt carried from the marketing site', () => {
+  test('the nameless email-signup account opens on the build step (AC1)', async () => {
+    freshNamelessAccount()
+    seedCapturedIntent({ prompt: PROMPT, intent: 'hero_prompt' })
+    render(<CloudOnboarding />)
+
+    // The email/code forms have no name field, so this user has no name. The
+    // name step must not stand in front of the build the link promised.
+    await screen.findByText('What do you want to build?')
+    expect(screen.queryByText('What should we call you?')).toBeNull()
+    expect(promptInput().value).toBe(PROMPT)
+
+    // ...and the countdown actually starts, which is what broke before.
+    const countdown = await screen.findByTestId('onboarding-auto-run')
+    expect(countdown.textContent).toContain('Building this in')
+  })
+
+  test('a nameless account without a carried prompt is still asked for a name', async () => {
+    freshNamelessAccount()
+    render(<CloudOnboarding />)
+
+    // The gate is the carried prompt, not the missing name: a plain sign-up
+    // still gets the step (and its "you can change it later" promise).
+    await screen.findByText('What should we call you?')
+    expect(screen.queryByText('What do you want to build?')).toBeNull()
+  })
+
   test('prefills the build step, skips team setup, and counts down with an escape', async () => {
     seedCapturedIntent({ prompt: PROMPT, intent: 'hero_prompt' })
     render(<CloudOnboarding />)

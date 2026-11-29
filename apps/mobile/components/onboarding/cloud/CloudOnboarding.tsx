@@ -538,7 +538,13 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
 
   const steps: StepDef[] = useMemo(() => {
     const list: StepDef[] = []
-    if (askName) {
+    // A carried prompt opens on the build step even for a nameless account
+    // (SHO-614). The email/code sign-up forms have no name field, so the
+    // marketing-link visitor arrives with `name: ''` — asking first would put
+    // "What should we call you?" in front of the thing they clicked for, and
+    // AC1 says the build step opens. The name can be set later in Settings,
+    // which is what the name step's own copy promises.
+    if (askName && !carriedPrompt) {
       list.push({
         id: 'name',
         title: localMode
@@ -659,6 +665,7 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
     askName,
     autoRunSeconds,
     cancelAutoRun,
+    carriedPrompt,
     destination,
     displayTeamName,
     draftInvalid.length,
