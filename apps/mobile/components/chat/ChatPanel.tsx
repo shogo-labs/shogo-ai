@@ -224,6 +224,7 @@ import {
   type OutgoingFilePart,
 } from "../../lib/chat-attachment-upload"
 import { decideContentSizeChange } from "../../lib/chat-scroll-follow"
+import { clientUploadLimit } from "../../lib/upload-limits"
 import { releasePreviewUrl } from "../../lib/composer-attachments"
 import { transcriptKeyboardDismissMode } from "../../lib/composer-keyboard-dismiss"
 import { usePlatformConfig } from "../../lib/platform-config"
@@ -630,8 +631,8 @@ export interface ChatPanelProps {
     hasActiveSubscription: boolean
     hasAdvancedModelAccess?: boolean
     refetchUsageWallet: () => void
-    /** Per-attachment chat upload cap in bytes (SHO-370). */
-    chatAttachmentBytes?: number
+    /** Per-attachment chat upload cap in bytes (SHO-370); `null` = no cap. */
+    chatAttachmentBytes?: number | null
   }
   /** Called whenever the streaming messages array changes (for TerminalPanel etc.) */
   onMessagesChange?: (messages: any[]) => void
@@ -1399,13 +1400,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
       : (usageWindows?.fiveHour?.utilization ?? 0) >= 1
         ? "five_hour"
         : null
-  // Per-attachment upload cap (SHO-370). Undefined when billing is off (local
-  // mode) so ChatInput falls back to the paid default — the server is the gate.
-  const chatAttachmentBytes = billingData
+  // Per-attachment upload cap (SHO-370). With billing off there is no plan to
+  // read: a local-mode workspace has no cap at all (SHO-627), and a cloud
+  // workspace opened from the desktop keeps the cloud number.
+  const chatAttachmentBytes: number | null = billingData
     ? billingData.chatAttachmentBytes
     : platformFeatureFlags.billing
       ? ownBillingData.chatAttachmentBytes
-      : undefined
+      : (clientUploadLimit("agent-chat", workspaceId) ?? null)
 
   const handleUpgradeClick = useCallback(() => {
     router.push("/(app)/billing" as any)

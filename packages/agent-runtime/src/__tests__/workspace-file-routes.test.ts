@@ -15,7 +15,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import {
@@ -561,5 +561,70 @@ describe('native copy (IDE path space)', () => {
     expect((await copy({ from: 'scratch-copy/a.txt', to: '../escape.txt' })).status).toBe(400)
     expect((await copy({ from: 'scratch-copy/nope', to: 'scratch-copy/x' })).status).toBe(404)
     expect(readFileSync(join(scratch(), 'img.bin')).length).toBe(4)
+  })
+})
+
+describe('raw-body writes (SHO-627)', () => {
+  test('a non-JSON content-type streams the request body to the file', async () => {
+    const bytes = new Uint8Array([0, 255, 128, 1, 2, 3])
+    const res = await request('/agent/workspace/files/uploads/clip.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { bytes: number; encoding: string }
+    expect(body.bytes).toBe(bytes.byteLength)
+    expect(body.encoding).toBe('raw')
+    expect([...readFileSync(join(user, 'uploads', 'clip.bin'))]).toEqual([...bytes])
+    // The file watcher / indexer is told, exactly as for a JSON write.
+    expect(written.map(([rel]) => rel)).toContain(`${ANCHOR}/uploads/clip.bin`)
+  })
+
+  test('a raw write byte-for-byte replaces an existing file and leaves no temp file', async () => {
+    writeFileSync(join(user, 'replace.bin'), 'old-content')
+    const res = await request('/agent/workspace/files/replace.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'image/png' },
+      body: new Uint8Array([9, 8, 7]),
+    })
+
+    expect(res.status).toBe(200)
+    expect([...readFileSync(join(user, 'replace.bin'))]).toEqual([9, 8, 7])
+    expect(readdirSync(user).filter((name) => name.includes('.shogo-write-'))).toEqual([])
+  })
+
+  test('a JSON content-type still takes the documented content/contentBase64 path', async () => {
+    const res = await request('/agent/workspace/files/json.txt?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'hello json' }),
+    })
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { encoding: string }
+    expect(body.encoding).toBe('utf-8')
+    expect(readFileSync(join(user, 'json.txt'), 'utf8')).toBe('hello json')
+  })
+
+  test('a body past the old 25 MB drop ceiling lands whole and reads back by size', async () => {
+    // The IDE drop in a local-mode workspace (SHO-627): no cap, streamed write.
+    // The whole point is that a file the old base64-over-JSON ceiling refused
+    // now arrives byte-for-byte.
+    const bytes = new Uint8Array(26 * 1024 * 1024).fill(0x78)
+    const res = await request('/agent/workspace/files/notes/big.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { bytes: number }).bytes).toBe(bytes.byteLength)
+    expect(statSync(join(user, 'notes', 'big.bin')).size).toBe(bytes.byteLength)
+
+    const read = await request('/agent/workspace/files/notes/big.bin?scope=project')
+    expect(read.status).toBe(200)
+    expect(((await read.json()) as { bytes: number }).bytes).toBe(bytes.byteLength)
   })
 })

@@ -266,6 +266,7 @@ import {
   resolveReferenceAttachment,
 } from './upload-attachments'
 import { chatAttachmentRoutes } from './chat-attachment-routes'
+import { maxRequestBodyBytes } from './request-body-limit'
 import { buildIdeContext, buildReferencedContext } from './reference-context'
 import { maybeRunInteractive } from './interactive/entry'
 import { evaluateServerBacked } from './published-detect'
@@ -8662,5 +8663,9 @@ export default {
   // is therefore the looser of the two limits and exists to refuse something
   // absurd; a project that genuinely cannot fit fails at extraction with a
   // legible ENOSPC instead.
-  maxRequestBodySize: 4 * 1024 * 1024 * 1024,
+  //
+  // Local mode has no upload ceiling at all (SHO-627): the bytes land on the
+  // user's own disk, and the chat-attachment route streams them straight to a
+  // file, so nothing here needs the 4 GB stop. See `request-body-limit.ts`.
+  maxRequestBodySize: maxRequestBodyBytes(),
 }

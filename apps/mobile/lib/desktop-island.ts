@@ -9,9 +9,12 @@ import type { BuddyPresetId } from "@shogo/shared-app/buddy-look"
 import { chatActivityEvents, chatSessionEvents } from "./chat-session-events"
 
 export interface IslandFileAttachment {
+  /** Inline `data:` URL, or the workspace URL of an already-uploaded file. */
   dataUrl: string
   name: string
   type: string
+  /** Present when the island already streamed the bytes to the runtime. */
+  savedPath?: string
 }
 
 export type IslandPermissionDecision =

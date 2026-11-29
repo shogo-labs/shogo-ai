@@ -157,7 +157,11 @@ export function getFileIcon(fileType: string): ReactNode {
 
 export interface UseComposerAttachmentsOptions {
   maxFiles?: number;
-  maxFileSizeBytes?: number;
+  /**
+   * Per-file ceiling. Omitted = the paid default (SHO-370). `null` = no
+   * ceiling, which is what a local-mode workspace gets (SHO-627).
+   */
+  maxFileSizeBytes?: number | null;
   /** Set false when a host owns the drop-zone event listeners. */
   enableDomEvents?: boolean;
   onError?: (message: string) => void;
@@ -178,6 +182,17 @@ export function useComposerAttachments({
   onError,
   onReferenceDrop,
 }: UseComposerAttachmentsOptions = {}) {
+  /** `null` is an explicit "no ceiling"; callers must compare through this. */
+  const sizeLimit = maxFileSizeBytes;
+  const exceedsLimit = useCallback(
+    (size: number) => sizeLimit !== null && size > sizeLimit,
+    [sizeLimit],
+  );
+  const tooLargeMessage = useCallback(
+    (name: string) =>
+      `File "${name}" exceeds ${(sizeLimit ?? 0) / (1024 * 1024)}MB limit`,
+    [sizeLimit],
+  );
   const [pendingFiles, setPendingFiles] = useState<ComposerAttachedFile[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
   const [isProcessingFiles, setIsProcessingFiles] = useState(false);
@@ -219,12 +234,10 @@ export function useComposerAttachments({
       }
 
       const accepted = picked.filter((file) => {
-        if (file.size <= maxFileSizeBytes) {
+        if (!exceedsLimit(file.size)) {
           return true;
         }
-        reportError(
-          `File "${file.name}" exceeds ${maxFileSizeBytes / (1024 * 1024)}MB limit`,
-        );
+        reportError(tooLargeMessage(file.name));
         return false;
       });
       const added = accepted.slice(0, room).map((file) => ({
@@ -248,7 +261,7 @@ export function useComposerAttachments({
         setFileError(null);
       }
     },
-    [maxFileSizeBytes, maxFiles, pendingFiles.length, reportError],
+    [exceedsLimit, maxFiles, pendingFiles.length, reportError, tooLargeMessage],
   );
 
   const processFiles = useCallback(
@@ -263,10 +276,8 @@ export function useComposerAttachments({
       };
 
       source.forEach((file) => {
-        if (file.size > maxFileSizeBytes) {
-          reportError(
-            `File "${file.name}" exceeds ${maxFileSizeBytes / (1024 * 1024)}MB limit`,
-          );
+        if (exceedsLimit(file.size)) {
+          reportError(tooLargeMessage(file.name));
           finished();
           return;
         }
@@ -332,7 +343,7 @@ export function useComposerAttachments({
         reader.readAsDataURL(file);
       });
     },
-    [maxFileSizeBytes, maxFiles, reportError],
+    [exceedsLimit, maxFiles, reportError, tooLargeMessage],
   );
 
   /**
@@ -351,10 +362,8 @@ export function useComposerAttachments({
       peaks?: string;
     }) => {
       if (!attachment.dataUrl && !attachment.uri && !attachment.file) return;
-      if (attachment.size > maxFileSizeBytes) {
-        reportError(
-          `File "${attachment.name}" exceeds ${maxFileSizeBytes / (1024 * 1024)}MB limit`,
-        );
+      if (exceedsLimit(attachment.size)) {
+        reportError(tooLargeMessage(attachment.name));
         return;
       }
       setPendingFiles((previous) => {
@@ -372,7 +381,7 @@ export function useComposerAttachments({
         ];
       });
     },
-    [maxFileSizeBytes, maxFiles, reportError],
+    [exceedsLimit, maxFiles, reportError, tooLargeMessage],
   );
 
   const handleWebFileChange = useCallback(
