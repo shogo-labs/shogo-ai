@@ -3,8 +3,10 @@
 /**
  * Saving a chat file to the device from the attachment card.
  *
- * The attachment URL already carries its own signed token, so no session or
- * cookie is involved on either platform.
+ * A capability URL (a chat attachment, a `share_file` token) carries its own
+ * signed token, so no session is involved. One behind the API's auth — a
+ * workspace download — takes the session header through `options.headers`
+ * (SHO-625).
  *
  * The route already serves pictures, video, audio and PDFs `inline` so they can
  * be previewed in place, which means following the link would open them instead
@@ -74,15 +76,29 @@ async function saveWithDesktop(url: string): Promise<boolean> {
   return false
 }
 
-async function saveToDevice(url: string, name: string): Promise<void> {
-  // The URL carries its own signed token, so no session header is needed — and
-  // the bytes go to disk on the native side, never through the JS heap
-  // (SHO-434: a large attachment asked Android for a 54 MB allocation).
-  const fileUri = await downloadFileToCache(url, { name })
+async function saveToDevice(
+  url: string,
+  name: string,
+  headers?: Record<string, string>,
+): Promise<void> {
+  // The bytes go to disk on the native side, never through the JS heap
+  // (SHO-434: a large attachment asked Android for a 54 MB allocation). A
+  // capability URL needs no credential; one behind the session (a workspace
+  // download) takes its header here, because this path has no init to put it in.
+  const fileUri = await downloadFileToCache(url, { name, headers })
   await shareCachedFile(fileUri, name)
 }
 
-export async function downloadAttachment(url: string, name: string): Promise<void> {
+export interface DownloadAttachmentOptions {
+  /** Request headers — an authenticated URL needs its session here (SHO-625). */
+  headers?: Record<string, string>
+}
+
+export async function downloadAttachment(
+  url: string,
+  name: string,
+  options: DownloadAttachmentOptions = {},
+): Promise<void> {
   const href = attachmentDownloadUrl(url)
   const filename = fileNameFrom(name)
 
@@ -95,7 +111,7 @@ export async function downloadAttachment(url: string, name: string): Promise<voi
   }
 
   try {
-    await saveToDevice(href, filename)
+    await saveToDevice(href, filename, options.headers)
   } catch {
     // The share sheet needs the file on disk; when that fails the link still
     // hands the file to the browser or the OS, which is better than nothing.

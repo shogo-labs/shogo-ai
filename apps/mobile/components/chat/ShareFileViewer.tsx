@@ -25,10 +25,26 @@ import {
   View,
 } from "react-native"
 import { Download, FolderOpen, ExternalLink, RotateCcw, X } from "lucide-react-native"
+import { agentFetch, nativeAuthHeaders } from "../../lib/agent-fetch"
+import { API_URL } from "../../lib/api-url"
+import { getAgentImageSource } from "../../lib/agent-image-source"
 import { downloadAttachment } from "../../lib/attachment-download"
 import { resolveChatAttachmentUrl } from "../../lib/chat-attachment-url"
 import { getDesktopBridge } from "../../lib/desktop-bridge"
-import { shareFileErrorFromBody, shareFileErrorText, type InAppFileRef } from "../../lib/share-file-links"
+import { isUrlOnOrigin } from "../../lib/same-origin-url"
+import {
+  desktopLocalPath,
+  desktopLoopbackShareRoute,
+  shareFileErrorFromBody,
+  shareFileErrorNamesHost,
+  shareFileErrorText,
+  type InAppFileRef,
+} from "../../lib/share-file-links"
+import {
+  useSharedFileContext,
+  useSharedFileUrl,
+} from "./use-shared-file-url"
+import { useSharedFileHostName } from "./use-shared-file-host-name"
 import { useResolvedTheme } from "../../contexts/theme"
 import { FileContentView, viewerPathKey } from "../files/FileContentView"
 import { blobMimeType, fileViewKind, type FileViewKind } from "../files/file-view-kind"
@@ -38,11 +54,19 @@ import { PhoneScreenHeader, usePhoneScreenHeaderInset } from "../layout/PhoneScr
 import { Spinner } from '@/components/ui/spinner'
 
 export type ShareFileTarget = Pick<InAppFileRef, "href" | "name"> &
-  Partial<Pick<InAppFileRef, "kind" | "path">>
+  Partial<Pick<InAppFileRef, "kind" | "path">> & {
+    /**
+     * The runtime that owns the file (the chat's agent proxy), and the
+     * workspace it belongs to. A `file://` link is fetched from that runtime,
+     * since it names a path on another machine (SHO-625, SHO-630).
+     */
+    agentUrl?: string | null
+    workspaceId?: string | null
+  }
 
 type ViewerState =
   | { status: "loading" }
-  | { status: "error"; code: string | null; text: string }
+  | { status: "error"; code: string | null; message: string | null }
   | {
       status: "ready"
       /** What the shared view renders — decided once, from the name and the response type. */
@@ -83,18 +107,88 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
 
   const source = useMemo(() => resolveChatAttachmentUrl(target.href), [target.href])
   const isDark = useResolvedTheme() === "dark"
-  // A local share is a file on this machine: the desktop can show it in
-  // Finder or hand it to the OS's default app. Nothing to reveal on web/native.
+  /**
+   * A `file://` share names a path on the machine that minted it. This app can
+   * read it from its own disk only when it *is* the desktop that hosts the
+   * workspace; everywhere else the bytes come from that workspace's runtime at
+   * `/agent/workspace/download/<absolute path>` — the route a cloud share token
+   * already uses, reached through the chat's own agent proxy (SHO-625,
+   * SHO-630). One rule, resolved once, for every surface.
+   */
+  const route = useSharedFileUrl(target, {
+    agentUrl: target.agentUrl ?? null,
+    workspaceId: target.workspaceId ?? null,
+  })
+  const fileContext = useSharedFileContext({
+    agentUrl: target.agentUrl ?? null,
+    workspaceId: target.workspaceId ?? null,
+  })
   const desktop = Platform.OS === "web" ? getDesktopBridge() : null
-  const localPath = target.kind === "local" ? target.path ?? null : null
+  const remote = !!route?.remote
+  const sharedPath = target.kind === "local" ? desktopLocalPath(target) : null
+  // A local share is a file on this machine: the desktop can show it in
+  // Finder or hand it to the OS's default app. Nothing to reveal when the
+  // bytes are on another computer.
+  const localPath = remote ? null : sharedPath
   const canReveal = !!localPath && !!desktop?.revealPath
   const canOpenExternally = !!localPath && !!desktop?.openPath
+  // A `file://` share the runtime cannot be asked for — no chat, no workspace,
+  // no host that this build can derive — says where the file is instead of
+  // falling back to this machine's disk, which is how it answered "Path is
+  // outside the allowed folders" for a file that was never here (SHO-630).
+  const unreachable = target.kind === "local" && !route
+  // A token signed on the desktop's loopback origin is only meaningful to the
+  // API that signed it: drop the host and ask our own.
+  const loopbackRoute = route ? null : desktopLoopbackShareRoute(target, API_URL)
+  const fetchUrl =
+    route?.url ?? (loopbackRoute ? `${API_URL.replace(/\/+$/, "")}${loopbackRoute}` : source)
+  // The session rides only on the app's own origin — never to a third party.
+  const sendSession = isUrlOnOrigin(fetchUrl, API_URL)
 
   useEffect(() => {
     let cancelled = false
     let objectUrl: string | null = null
     setState({ status: "loading" })
     setSaveError(null)
+
+    /**
+     * A failed read, in the API's own words. A remote file addressed by its
+     * absolute path answers 400 `Path outside workspace` when it sits outside
+     * the root that runtime may serve (a folder-linked project, say), and the
+     * tunnel in front of a paired desktop answers 502/503 while that desktop is
+     * offline: both are worth naming instead of a bare status (SHO-625).
+     */
+    const refusal = (status: number, body: unknown): ViewerState => {
+      const { code, message } = shareFileErrorFromBody(body)
+      const inferred =
+        !remote
+          ? null
+          : status === 400
+            ? "local_file_on_other_device"
+            : status === 404
+              ? "file_not_found"
+              : status === 502 || status === 503 || status === 504
+                ? "runtime_unavailable"
+                : null
+      return { status: "error", code: code ?? inferred ?? `http_${status}`, message }
+    }
+
+    // A `file://` share with no runtime to ask — a phone with no chat context,
+    // a workspace this build cannot name: say where the file is instead of
+    // asking a disk that never had it.
+    if (unreachable) {
+      setState({ status: "error", code: "local_file_on_other_device", message: null })
+      return () => {
+        cancelled = true
+      }
+    }
+
+    // Every read of an app-owned URL carries the session the way the platform
+    // needs it (web: the browser's cookie, native: a `Cookie` header), which
+    // the plain `fetch` here never did — a remote workspace's file answered
+    // 401 before any media element could mount (SHO-625).
+    const request = (init?: RequestInit) =>
+      sendSession ? agentFetch(fetchUrl, init) : fetch(fetchUrl, init)
 
     const load = async () => {
       try {
@@ -135,19 +229,11 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
           return
         }
         if (streamsInPlace || nativeDocument || deck || noPreview) {
-          const probe = await fetch(source, {
-            credentials: "include",
-            headers: { Range: "bytes=0-0" },
-          })
+          const probe = await request({ headers: { Range: "bytes=0-0" } })
           if (cancelled) return
           if (!probe.ok) {
             const body = await probe.json().catch(() => null)
-            const { code, message } = shareFileErrorFromBody(body)
-            setState({
-              status: "error",
-              code: code ?? `http_${probe.status}`,
-              text: shareFileErrorText(code, message),
-            })
+            setState(refusal(probe.status, body))
             return
           }
           // Cancel whatever body came back: a server that ignores `Range`
@@ -159,7 +245,7 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
             kind: namedKind,
             // A file with no preview has no URL to point a renderer at; the
             // header's Download is its action.
-            url: noPreview && Platform.OS === "web" ? undefined : source,
+            url: noPreview && Platform.OS === "web" ? undefined : fetchUrl,
             mime: blobMimeType(target.name, probe.headers.get("content-type")),
             size: Number.isFinite(total) ? total : 0,
             objectUrl: null,
@@ -167,16 +253,11 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
           return
         }
 
-        const response = await fetch(source, { credentials: "include" })
+        const response = await request()
         if (!response.ok) {
           const body = await response.json().catch(() => null)
-          const { code, message } = shareFileErrorFromBody(body)
           if (cancelled) return
-          setState({
-            status: "error",
-            code: code ?? `http_${response.status}`,
-            text: shareFileErrorText(code, message),
-          })
+          setState(refusal(response.status, body))
           return
         }
 
@@ -219,7 +300,7 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         setState({ status: "ready", kind, mime, size, objectUrl: null })
       } catch (error: any) {
         if (cancelled) return
-        setState({ status: "error", code: null, text: error?.message || "Could not open this file" })
+        setState({ status: "error", code: null, message: error?.message || "Could not open this file" })
       }
     }
 
@@ -231,17 +312,20 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         if (typeof revoke === "function") revoke.call(URL, objectUrl)
       }
     }
-  }, [source, target.name, reloadKey])
+  }, [fetchUrl, reloadKey, remote, sendSession, target.name, unreachable])
 
   const save = useCallback(async () => {
     if (state.status !== "ready" || saving) return
     setSaving(true)
     setSaveError(null)
+    // The same credential the viewer's own reads carry: a workspace download is
+    // behind the session, and `expo-file-system` takes headers, not an init.
+    const headers = sendSession ? nativeAuthHeaders() : undefined
     try {
       // A streamed video or audio file has no body in hand: the link is the
       // download, and the browser/OS fetches it once.
       if (state.objectUrl == null && state.text === undefined) {
-        await downloadAttachment(source, target.name)
+        await downloadAttachment(fetchUrl, target.name, { headers })
         return
       }
       if (Platform.OS === "web") {
@@ -263,13 +347,13 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
       }
       // Native has no blob URL: the shared saver writes the bytes into app
       // storage and presents the OS share sheet.
-      await downloadAttachment(source, target.name)
+      await downloadAttachment(fetchUrl, target.name, { headers })
     } catch (error: any) {
       setSaveError(error?.message || "Download failed")
     } finally {
       setSaving(false)
     }
-  }, [saving, source, state, target.name])
+  }, [fetchUrl, saving, sendSession, state, target.name])
 
   const reveal = useCallback(async () => {
     if (!localPath || !desktop?.revealPath) return
@@ -402,9 +486,11 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
 
       {state.status === "error" ? (
         <View className="flex-1 items-center justify-center gap-2 px-6 py-8">
-          <Text className="text-center text-sm text-foreground" testID="share-file-error">
-            {state.text}
-          </Text>
+          <FileErrorText
+            code={state.code}
+            message={state.message}
+            workspaceId={fileContext.workspaceId ?? null}
+          />
           {state.code ? (
             <Text className="text-center text-[10px] text-muted-foreground">{state.code}</Text>
           ) : null}
@@ -447,13 +533,61 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
 }
 
 /**
+ * Why a file would not open, in the API's own `code`.
+ *
+ * A file that cannot be reached because it lives on another computer is worth
+ * naming that computer, so the person knows where to open it — and that name
+ * costs a machine lookup, so only the codes that use one mount it (SHO-630).
+ */
+function FileErrorText({
+  code,
+  message,
+  workspaceId,
+}: {
+  code: string | null
+  message: string | null
+  workspaceId: string | null
+}) {
+  if (!shareFileErrorNamesHost(code)) {
+    return (
+      <Text className="text-center text-sm text-foreground" testID="share-file-error">
+        {shareFileErrorText(code, message)}
+      </Text>
+    )
+  }
+  return <HostNamedFileError code={code} message={message} workspaceId={workspaceId} />
+}
+
+function HostNamedFileError({
+  code,
+  message,
+  workspaceId,
+}: {
+  code: string | null
+  message: string | null
+  workspaceId: string | null
+}) {
+  const host = useSharedFileHostName(workspaceId)
+  return (
+    <Text className="text-center text-sm text-foreground" testID="share-file-error">
+      {shareFileErrorText(code, message, host)}
+    </Text>
+  )
+}
+
+/**
  * A picture on a phone, at the size the viewer gives it: fit on Android, and
  * pinch-to-zoom on iOS (which honours `maximumZoomScale` inside a ScrollView).
  * Black behind it, the way every photo viewer does it.
+ *
+ * React Native's `Image` never sends the session by itself, so a picture behind
+ * the API's own auth carries it as a header — and only for the app's own origin,
+ * never for a third-party host (SHO-625).
  */
 function NativeImagePreview({ url, name }: { url: string; name: string }) {
   const window = useWindowDimensions()
   const [size, setSize] = useState<{ width: number; height: number } | null>(null)
+  const source = isUrlOnOrigin(url, API_URL) ? getAgentImageSource(url) : { uri: url }
   // The pane's size arrives on the first layout; until then the picture gets
   // the window, so it is on screen at once instead of after a blank frame.
   const frame = size ?? {
@@ -477,7 +611,7 @@ function NativeImagePreview({ url, name }: { url: string; name: string }) {
         centerContent
       >
         <Image
-          source={{ uri: url }}
+          source={source}
           style={frame}
           resizeMode="contain"
           accessibilityRole="image"

@@ -6,6 +6,7 @@ import {
   extendTestTimeout,
   isLiveStripeEnv,
   makeTestUser,
+  onboardToBuildPrompt,
   signUpAndOnboard,
   verifyEmailViaBackdoor,
   type TestUser,
@@ -38,7 +39,6 @@ const INTENT_ENDPOINT = "/api/onboarding/intent"
 /** Fills and submits the sign-up form on whatever page is showing. */
 async function submitSignUp(page: Page, user: TestUser): Promise<void> {
   await page.getByRole("tab", { name: "Sign Up" }).click()
-  await page.getByPlaceholder("Enter your name").fill(user.name)
   await page.getByPlaceholder("you@example.com").fill(user.email)
   await page.getByPlaceholder(/Create a password/).fill(user.password)
   // The shared-ui <Button> is a Pressable on web; the form CTA is the last
@@ -197,8 +197,10 @@ test.describe("SHO-614 sign-up intent", () => {
     )
 
     await signUpFromLink(page, user, "plan=basic&trial=1")
-    // No prompt: the build step is empty, so the visitor skips it and the plan
-    // they tapped is what happens next.
+    // No prompt: onboarding asks for the name and team first (SHO-613), the
+    // build step is empty, so the visitor skips it and the plan they tapped is
+    // what happens next.
+    expect(await onboardToBuildPrompt(page, user.name)).toBe(true)
     await expect(buildPromptInput(page)).toBeVisible({ timeout: 120_000 })
     await page.getByText("I'll explore first", { exact: true }).click()
 
@@ -220,6 +222,7 @@ test.describe("SHO-614 sign-up intent", () => {
     )
 
     await signUpFromLink(page, user, "plan=business")
+    expect(await onboardToBuildPrompt(page, user.name)).toBe(true)
     await expect(buildPromptInput(page)).toBeVisible({ timeout: 120_000 })
     await page.getByText("I'll explore first", { exact: true }).click()
 
