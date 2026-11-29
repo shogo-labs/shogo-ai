@@ -15,7 +15,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -591,5 +591,25 @@ describe('raw-body writes (SHO-627)', () => {
     const body = (await res.json()) as { encoding: string }
     expect(body.encoding).toBe('utf-8')
     expect(readFileSync(join(user, 'json.txt'), 'utf8')).toBe('hello json')
+  })
+
+  test('a body past the old 25 MB drop ceiling lands whole and reads back by size', async () => {
+    // The IDE drop in a local-mode workspace (SHO-627): no cap, streamed write.
+    // The whole point is that a file the old base64-over-JSON ceiling refused
+    // now arrives byte-for-byte.
+    const bytes = new Uint8Array(26 * 1024 * 1024).fill(0x78)
+    const res = await request('/agent/workspace/files/notes/big.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { bytes: number }).bytes).toBe(bytes.byteLength)
+    expect(statSync(join(user, 'notes', 'big.bin')).size).toBe(bytes.byteLength)
+
+    const read = await request('/agent/workspace/files/notes/big.bin?scope=project')
+    expect(read.status).toBe(200)
+    expect(((await read.json()) as { bytes: number }).bytes).toBe(bytes.byteLength)
   })
 })
