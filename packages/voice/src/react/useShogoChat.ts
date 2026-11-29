@@ -37,8 +37,8 @@
  *
  * @example Named secondary agents
  * Pass `agentName` to drive a project-specific persona declared in
- * `shogo.config.json#agents` and reconciled to the cloud via
- * `bunx shogo deploy`. Voice + text share one row per name — the
+ * `shogo.config.json#agents` and reconciled to the cloud by the SDK
+ * CLI's `deploy` command. Voice + text share one row per name — the
  * same `agentName` reaches the same record from
  * `useShogoVoice({ agentName })`.
  *

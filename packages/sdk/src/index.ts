@@ -27,7 +27,7 @@
  * @example Code Generation
  * ```bash
  * # Generate routes, types, and stores from Prisma schema
- * npx shogo generate
+ * bun run generate
  * ```
  */
 
