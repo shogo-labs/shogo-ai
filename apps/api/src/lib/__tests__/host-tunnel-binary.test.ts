@@ -127,7 +127,7 @@ describe('handleHostTunnel — binary bodies', () => {
     expect(sha(new Uint8Array(await res.arrayBuffer()))).toBe(sha(PNG))
   })
 
-  test('a whole clip comes back byte-exact in one frame', async () => {
+  test('a clip larger than one window comes back byte-exact in window-sized frames', async () => {
     const res = await app().request(
       tunnelPath('/api/workspaces/ws-1/agent-proxy/agent/workspace/download/clip.mp4'),
       { method: 'GET' },
@@ -135,15 +135,41 @@ describe('handleHostTunnel — binary bodies', () => {
 
     expect(res.status).toBe(200)
     const body = new Uint8Array(await res.arrayBuffer())
+
+    // One frame per window, never a whole file: 9 MiB is three 4 MiB windows,
+    // and base64 pushes one frame of that size past the 16 MiB socket limit.
+    const WINDOW = 4 * 1024 * 1024
+    expect(state.forwarded).toHaveLength(Math.ceil(CLIP.byteLength / WINDOW))
+    for (const { payload } of state.forwarded) {
+      expect(payload.acceptBodyEncoding).toEqual(['base64'])
+      // The target stays in the path: the desktop names the runtime from it and
+      // mints its token. A clean `/agent/workspace/download/…` frame left the
+      // runtime unauthenticated and answered 401, which is what broke the
+      // hosted file-share downloads (`remote-workspace/files.e2e`).
+      expect(payload.path.startsWith('/api/workspaces/ws-1/agent-proxy/agent/workspace/download/')).toBe(true)
+      const range = /^bytes=(\d+)-(\d+)$/.exec(payload.headers.range)
+      expect(range).not.toBeNull()
+      expect(Number(range![2]) - Number(range![1]) + 1).toBeLessThanOrEqual(WINDOW)
+    }
+    expect(state.forwarded[0].payload.headers.range).toBe(`bytes=0-${WINDOW - 1}`)
+
+    expect(res.headers.get('content-length')).toBe(String(CLIP.byteLength))
     expect(body.byteLength).toBe(CLIP.byteLength)
     expect(sha(body)).toBe(sha(CLIP))
-    // One round trip for the file, and no `Range` the client did not ask for:
-    // the desktop's generic agent proxy drops it before the runtime sees it, and
-    // sending one anyway is what broke the hosted file-share downloads
-    // (`remote-workspace/files.e2e`, 401 `auth_mismatch`).
+  })
+
+  test("a client's open-ended range is answered with one window, not the whole file", async () => {
+    const res = await app().request(
+      tunnelPath('/api/workspaces/ws-1/agent-proxy/agent/workspace/download/clip.mp4'),
+      { method: 'GET', headers: { range: 'bytes=0-' } },
+    )
+
+    const WINDOW = 4 * 1024 * 1024
+    expect(res.status).toBe(206)
+    expect(res.headers.get('content-range')).toBe(`bytes 0-${WINDOW - 1}/${CLIP.byteLength}`)
+    expect((await res.arrayBuffer()).byteLength).toBe(WINDOW)
     expect(state.forwarded).toHaveLength(1)
-    expect(state.forwarded[0].payload.headers.range).toBeUndefined()
-    expect(state.forwarded[0].payload.acceptBodyEncoding).toEqual(['base64'])
+    expect(state.forwarded[0].payload.headers.range).toBe(`bytes=0-${WINDOW - 1}`)
   })
 
   test("the client's range is forwarded untouched, so a hosted workspace's video can be seeked", async () => {
