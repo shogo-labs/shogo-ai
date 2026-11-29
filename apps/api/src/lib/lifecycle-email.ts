@@ -24,6 +24,7 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { prisma } from './prisma'
+import { getFrontendUrl } from './cloud-urls'
 import { isEmailConfigured } from '../services/email.service'
 
 /** Domain separator so an unsubscribe token can never be replayed elsewhere. */
@@ -40,9 +41,18 @@ function signUnsubscribe(userId: string): string {
   return createHmac('sha256', signingSecret()).update(`${UNSUBSCRIBE_KIND}.${userId}`).digest('base64url')
 }
 
-/** Where the app lives, for links inside lifecycle email. */
+/**
+ * Where the app lives, for links inside lifecycle email.
+ *
+ * `getFrontendUrl()` is the single source of truth (APP_URL → first
+ * ALLOWED_ORIGINS entry → localhost:VITE_PORT) and is the host that proxies
+ * `/api/*` through to this API, which is what makes the unsubscribe link
+ * resolvable. A private copy of this expression used to fall back to a
+ * hardcoded `https://app.shogo.ai`; that host serves no `/api/*` at all, so
+ * every unsubscribe link built during a deploy without APP_URL 404'd.
+ */
 function appBaseUrl(): string {
-  return (process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || 'https://app.shogo.ai').replace(/\/$/, '')
+  return getFrontendUrl().replace(/\/+$/, '')
 }
 
 /**
