@@ -48,6 +48,11 @@ import {
 } from './fs-tree-walker'
 import type { CanvasEvent } from './canvas-file-watcher'
 import { grepWorkspace, GrepError, listWorkspaceFiles, type GrepRequest } from './workspace-grep'
+import {
+  buildWorkspacePreview,
+  canPreviewImage,
+  clampPreviewWidth,
+} from './workspace-image-preview'
 
 /**
  * Resolve `subPath` under `root`, or null if it escapes. `isWithinRoot` is
@@ -504,7 +509,7 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     return c.json({ ok: true, path: dirPath })
   })
 
-  app.get('/agent/workspace/download/*', (c) => {
+  app.get('/agent/workspace/download/*', async (c) => {
     const subPath = c.req.path.replace('/agent/workspace/download/', '')
     if (!subPath) return c.json({ error: 'Path required' }, 400)
 
@@ -526,21 +531,61 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     const ext = extname(fileName).toLowerCase()
     const contentType = DOWNLOAD_MIME_TYPES[ext] || 'application/octet-stream'
     const isInline = contentType.startsWith('image/') || contentType.startsWith('video/') || contentType === 'application/pdf'
+    const stat = statSync(resolved)
+    const headers: Record<string, string> = {
+      'Content-Type': contentType,
+      'Content-Disposition': `${isInline ? 'inline' : 'attachment'}; filename="${fileName}"`,
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+    }
+
+    // `?w=<px>` asks for a small JPEG instead of the original — what a chat
+    // thumbnail needs (SHO-620). Never an error: an unsupported type, a decode
+    // we cannot do or a bad width all serve the original bytes, marked so the
+    // client can tell.
+    const previewWidth = clampPreviewWidth(c.req.query('w'))
+    if (previewWidth !== null) {
+      // A preview of a preview is pure waste: `.previews/` files are already
+      // small (and uploads' own previews live there, SHO-407).
+      const alreadyPreview = subPath.startsWith('.previews/') || subPath.includes('/.previews/')
+      if (!alreadyPreview && canPreviewImage(ext)) {
+        const preview = await buildWorkspacePreview({
+          source: resolved,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          width: previewWidth,
+          cacheDir: join(workspaceDir, '.previews'),
+        })
+        if (preview) {
+          return new Response(Bun.file(preview.path), {
+            headers: {
+              'Content-Type': 'image/jpeg',
+              'Content-Length': String(preview.bytes),
+              'Content-Disposition': `inline; filename="${fileName}"`,
+              'X-Shogo-Preview': 'resized',
+              // The name carries the source's mtime, but the URL does not, so
+              // keep this short: an edited image must not stay stale for long.
+              'Cache-Control': 'private, max-age=60',
+              'Cross-Origin-Resource-Policy': 'cross-origin',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges, X-Shogo-Preview',
+            },
+          })
+        }
+      }
+      headers['X-Shogo-Preview'] = 'original'
+      headers['Access-Control-Expose-Headers'] = 'Content-Range, Content-Length, Accept-Ranges, X-Shogo-Preview'
+    }
 
     // Streamed, and ranged: a `<video>`/AVPlayer asks for `bytes=…` before it
     // will play, and seeking is a range request. Reading the whole file here
     // made every video download in full first.
     return fileRangeResponse({
       file: Bun.file(resolved),
-      size: statSync(resolved).size,
+      size: stat.size,
       rangeHeader: c.req.header('range'),
-      headers: {
-        'Content-Type': contentType,
-        'Content-Disposition': `${isInline ? 'inline' : 'attachment'}; filename="${fileName}"`,
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
-      },
+      headers,
     })
   })
 

@@ -36,7 +36,8 @@ import { downloadImage, isShogoDesktop } from "../chatImageActions"
 import { usePhoneLayout, usePhoneLayoutOverride } from "../../../lib/native-phone-layout"
 import { useMobileWorkspaceChrome } from "../../layout/MobileWorkspaceChromeContext"
 import { resolveChatAttachmentUrl } from "../../../lib/chat-attachment-url"
-import { useAgentImageSource } from "../../../lib/agent-image-source"
+import { agentThumbnailUrl, useAgentImage } from "../../../lib/agent-image-source"
+import { useNearViewport } from "../../../lib/near-viewport"
 import { CHAT_IMAGE_MAX_WIDTH, fitChatImage } from "./image-sizing"
 import { stripAskUserAnswerMarker } from "./askUserAnswers"
 import { stripBuildBriefMarker } from "./buildBrief"
@@ -173,8 +174,11 @@ function ImageThumbnail({
   // original is still served from chat-attachment storage. Falling back keeps
   // the photo visible instead of leaving a broken box.
   const [previewFailed, setPreviewFailed] = useState(false)
-  const displayUrl = previewUrl && !previewFailed ? previewUrl : url
-  const imageSource = useAgentImageSource(displayUrl)
+  const displayUrl = previewUrl && !previewFailed ? previewUrl : agentThumbnailUrl(url)
+  // A workspace image asks the runtime for a 640 px preview of the original
+  // (SHO-620); an uploaded photo points at its own preview already.
+  const gate = useNearViewport()
+  const image = useAgentImage(displayUrl, { visible: gate.visible })
   // The box is decided from the stored size alone. A message sent before sizes
   // were stored gets a fixed box that never resizes: measuring it would change
   // the content height after the first layout, which is what made a resumed
@@ -222,25 +226,35 @@ function ImageThumbnail({
       setPreviewFailed(true)
       return
     }
+    // A dead cached blob is retried once before the tile gives up.
+    if (image.onImageError()) return
     setHasError(true)
-  }, [previewFailed, previewUrl])
+  }, [image.onImageError, previewFailed, previewUrl])
 
-  if (hasError) {
+  if (hasError || image.failed) {
     return (
-      <View
+      <Pressable
+        onPress={() => {
+          setHasError(false)
+          setPreviewFailed(false)
+          image.retry()
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={`Retry image attachment ${index + 1}`}
         className="rounded-lg border border-border bg-muted items-center justify-center"
         style={{ width: 72, height: 72 }}
       >
         <Text className="text-[10px] text-muted-foreground text-center">
-          Failed to load
+          Tap to retry
         </Text>
-      </View>
+      </Pressable>
     )
   }
 
   return (
     <>
       <Pressable
+        ref={gate.ref as any}
         onPress={handlePress}
         {...(Platform.OS === "web"
           ? ({ onContextMenu: handleContextMenu } as any)
@@ -263,9 +277,9 @@ function ImageThumbnail({
             aspectRatio: box.width / box.height,
           }}
         >
-          {imageSource ? (
+          {image.source ? (
             <Image
-              source={imageSource}
+              source={image.source}
               resizeMode={box.cropped ? "cover" : "contain"}
               accessibilityLabel={`Image attachment ${index + 1}`}
               onError={handleImageError}

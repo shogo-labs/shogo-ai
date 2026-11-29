@@ -13,7 +13,7 @@ import { Platform } from "react-native"
 import { agentFetch } from "../../lib/agent-fetch"
 import { buildAgentWorkspaceUrl } from "../../lib/agent-workspace-url"
 import { resolveChatAttachmentUrl } from "../../lib/chat-attachment-url"
-import { useAgentImageSource } from "../../lib/agent-image-source"
+import { agentThumbnailUrl, useAgentImage, type AgentImageHandle } from "../../lib/agent-image-source"
 import { useChatContextSafe } from "./ChatContext"
 import { isVideoSrc, normalizeWorkspaceMediaPath, pathFromImageSrc } from "./file-links"
 
@@ -72,10 +72,22 @@ export function useMarkdownMedia(
   return resolveMarkdownMedia(src, alt, agentUrlOverride ?? contextAgentUrl)
 }
 
+/**
+ * The loader handle for an image inside markdown, so a caller can gate the load
+ * to the viewport and offer "tap to retry". A workspace image asks for its 640
+ * px preview here; the full-screen viewer opens the original.
+ */
+export function useMarkdownImage(
+  target: MarkdownMediaTarget,
+  options: { visible?: boolean } = {},
+): AgentImageHandle {
+  const url = target.kind === "image" ? agentThumbnailUrl(target.url) : null
+  return useAgentImage(url, options)
+}
+
 /** Image URI ready for `<img>` / `<Image>`; null while loading. */
 export function useMarkdownImageUri(target: MarkdownMediaTarget): string | null {
-  const source = useAgentImageSource(target.kind === "image" ? target.url : null)
-  return source?.uri ?? null
+  return useMarkdownImage(target).source?.uri ?? null
 }
 
 /**
