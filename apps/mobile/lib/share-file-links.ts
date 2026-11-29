@@ -313,6 +313,10 @@ export function parseLocalFileHref(href: string | undefined | null): InAppFileRe
  * A desktop's `share_file` answers with a `file://` URL (SHO-302), which
  * `parseLocalFileHref` turns into `/api/local-files?path=…`; the path travels in
  * the query, both already decoded on the ref and here from the href.
+ *
+ * A Windows host mints `file:///C:/Users/…`, so a drive-letter path is
+ * absolute too; `\` is normalised to `/` because every consumer — the URL
+ * builder, the runtime's route — reads it as one path space (SHO-630).
  */
 export function desktopLocalPath(target: {
   kind?: InAppFileKind | null
@@ -320,17 +324,24 @@ export function desktopLocalPath(target: {
   path?: string | null
 }): string | null {
   if (target.kind !== 'local') return null
-  if (target.path && target.path.startsWith('/')) return target.path
-  const query = target.href.slice(target.href.indexOf('?') + 1)
-  const encoded = /(?:^|&)path=([^&]*)/.exec(query)?.[1]
-  if (!encoded) return null
-  let decoded: string
-  try {
-    decoded = decodeURIComponent(encoded)
-  } catch {
-    return null
+  let candidate: string | null = target.path?.length ? target.path : null
+  // The href itself, while it is still a `file://` or `/shogo-local-file` link.
+  if (!candidate) candidate = localFilePath(target.href)
+  // …or the rewritten `/api/local-files?path=…` the viewer is handed.
+  if (!candidate) {
+    const query = target.href.slice(target.href.indexOf('?') + 1)
+    const encoded = /(?:^|&)path=([^&]*)/.exec(query)?.[1]
+    if (encoded) {
+      try {
+        candidate = decodeURIComponent(encoded)
+      } catch {
+        return null
+      }
+    }
   }
-  return decoded.startsWith('/') ? decoded : null
+  if (!candidate) return null
+  const normalised = candidate.replace(/\\/g, '/')
+  return /^(?:\/|[A-Za-z]:\/)/.test(normalised) ? normalised : null
 }
 
 /**
@@ -383,8 +394,17 @@ export function parseInAppFileHref(
  * rather than a generic "could not load". The route answers `expired`,
  * `invalid_link`, `file_not_found`, `runtime_unavailable`, `rate_limited` and
  * `download_failed`; anything else falls back to its message.
+ *
+ * `host` is the name of the machine that holds the file, when the app knows it
+ * (`GET /machines`), so a file that cannot be reached says which computer to
+ * open it on instead of naming no one (SHO-630).
  */
-export function shareFileErrorText(code?: string | null, message?: string | null): string {
+export function shareFileErrorText(
+  code?: string | null,
+  message?: string | null,
+  host?: string | null,
+): string {
+  const machine = host?.trim() || null
   switch (code) {
     case 'expired':
       return 'Link expired — ask for a new one'
@@ -396,9 +416,13 @@ export function shareFileErrorText(code?: string | null, message?: string | null
     case 'empty_file':
       return 'This file was uploaded empty (0 bytes). Ask whoever shared it to attach it again.'
     case 'runtime_unavailable':
-      return 'Runtime unavailable, retry'
+      return machine ? `${machine} is offline, retry` : 'Runtime unavailable, retry'
     case 'local_file_on_other_device':
-      return 'This file is on the desktop that hosts this workspace — open it there'
+      return machine
+        ? `This file is on ${machine}, outside its workspace. Open it there`
+        : 'This file is on the desktop that hosts this workspace — open it there'
+    case 'forbidden_path':
+      return 'This file is outside your Shogo folders on this computer'
     case 'rate_limited':
       return 'Too many downloads, retry shortly'
     case 'download_failed':
@@ -406,6 +430,11 @@ export function shareFileErrorText(code?: string | null, message?: string | null
     default:
       return message && message.trim().length > 0 ? message : 'Could not open this file'
   }
+}
+
+/** Codes that read better with the machine that holds the file named. */
+export function shareFileErrorNamesHost(code?: string | null): boolean {
+  return code === 'local_file_on_other_device' || code === 'runtime_unavailable'
 }
 
 /** Reads `{ error: { code, message } }` out of a failed download response. */

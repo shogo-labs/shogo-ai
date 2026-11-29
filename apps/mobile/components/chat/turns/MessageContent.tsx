@@ -28,7 +28,7 @@ import { ChatMentionText, chatMentionSince } from "../ChatMentionChip"
 import { FileViewerModal } from "../FileViewerModal"
 import { ChatImageContextMenu, ImagePreviewModal } from "../ImagePreviewModal"
 import { VideoPreviewModal } from "../VideoPreviewModal"
-import { useShareFileOpener } from "../share-file-context"
+import { useChatShareFileOpener } from "../share-file-context"
 import { parseInAppFileHref } from "../../../lib/share-file-links"
 import { decodeDataUrlText } from "../../../lib/data-url"
 import { openExternalLink } from "../../../lib/open-external-link"
@@ -325,7 +325,7 @@ function DocumentThumbnail({
 
   // A stored attachment is a file the app already serves: open it in the app's
   // own viewer rather than a browser tab (SHO-80).
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const servedFile = useMemo(() => parseInAppFileHref(url), [url])
   const openFile = useCallback(() => {
     if (servedFile && openShareFile) openShareFile(servedFile)

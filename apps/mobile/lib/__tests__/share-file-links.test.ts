@@ -194,6 +194,41 @@ describe("a desktop-implicit link (SHO-625)", () => {
     expect(desktopLocalPath({ kind: "local", href: "/api/local-files" })).toBeNull()
   })
 
+  test("desktopLocalPath takes a Windows drive path, and normalises its separators (SHO-630)", () => {
+    // A Windows host mints `file:///C:/…`: the drive letter is the anchor, so
+    // it is absolute without a leading separator.
+    expect(desktopLocalPath(parseLocalFileHref("file:///C:/Users/me/out/clip.mp4")!)).toBe(
+      "C:/Users/me/out/clip.mp4",
+    )
+    expect(
+      desktopLocalPath({ kind: "local", href: "/api/local-files?path=C%3A%5CUsers%5Cme%5Ca%20b.png" }),
+    ).toBe("C:/Users/me/a b.png")
+    expect(desktopLocalPath({ kind: "local", href: "x", path: "C:\\Users\\me\\a b.png" })).toBe(
+      "C:/Users/me/a b.png",
+    )
+    // A bare drive name is not a path.
+    expect(desktopLocalPath({ kind: "local", href: "/api/local-files?path=C%3A" })).toBeNull()
+  })
+
+  test("a file outside the folders on this computer says so, not 'Path is outside'", () => {
+    expect(shareFileErrorText("forbidden_path")).toBe(
+      "This file is outside your Shogo folders on this computer",
+    )
+  })
+
+  test("an unreachable file names the machine that holds it, when known", () => {
+    expect(shareFileErrorText("local_file_on_other_device", null, "Russell's PC")).toBe(
+      "This file is on Russell's PC, outside its workspace. Open it there",
+    )
+    expect(shareFileErrorText("local_file_on_other_device")).toContain(
+      "desktop that hosts this workspace",
+    )
+    expect(shareFileErrorText("runtime_unavailable", null, "Russell's PC")).toBe(
+      "Russell's PC is offline, retry",
+    )
+    expect(shareFileErrorText("runtime_unavailable")).toBe("Runtime unavailable, retry")
+  })
+
   test("desktopLoopbackShareRoute answers the route of a token signed on a loopback host", () => {
     expect(desktopLoopbackShareRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}?dl=1` })).toBe(
       `/api/f/${token()}?dl=1`,
