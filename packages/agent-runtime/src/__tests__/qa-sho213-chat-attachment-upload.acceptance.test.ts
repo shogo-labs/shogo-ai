@@ -23,6 +23,7 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import { Hono } from 'hono'
 import { chatAttachmentRoutes } from '../chat-attachment-routes'
+import { maxRequestBodyBytes } from '../request-body-limit'
 import {
   MAX_INLINE_ATTACHMENT_BYTES,
   parseFileAttachments,
@@ -444,11 +445,21 @@ describe('wiring — every hop forwards the upload instead of buffering it (AC2,
   test('the runtime raises Bun\'s request-body cap above the attachment cap', () => {
     // Bun's own default is 128 MB and it answers with a bodiless 413 before any
     // handler runs, so a 200 MB attachment (AC1) would never reach the route.
+    // The cap is a function of the mode (SHO-627), so assert the value the
+    // server hands Bun rather than re-parsing the source expression.
     const src = read('packages/agent-runtime/src/server.ts')
-    const declared = src.match(/maxRequestBodySize:\s*([0-9*\s]+),/)
-    expect(declared).not.toBeNull()
-    const bytes = (declared?.[1] ?? '0').split('*').reduce((acc, part) => acc * Number(part.trim()), 1)
-    expect(bytes).toBeGreaterThanOrEqual(2 * 1024 * 1024 * 1024)
+    expect(src).toContain('maxRequestBodySize: maxRequestBodyBytes()')
+
+    const original = process.env.SHOGO_LOCAL_MODE
+    try {
+      delete process.env.SHOGO_LOCAL_MODE
+      expect(maxRequestBodyBytes()).toBeGreaterThanOrEqual(2 * 1024 * 1024 * 1024)
+      process.env.SHOGO_LOCAL_MODE = 'true'
+      expect(maxRequestBodyBytes()).toBeGreaterThanOrEqual(2 * 1024 * 1024 * 1024)
+    } finally {
+      if (original === undefined) delete process.env.SHOGO_LOCAL_MODE
+      else process.env.SHOGO_LOCAL_MODE = original
+    }
   })
 
   test('all three API agent-proxy hops stream the attachment path', () => {
