@@ -29,7 +29,7 @@ import { prisma } from '../lib/prisma'
 import { normalizePublicModelId } from './public-models.service'
 
 /** Where a grant came from. Stored as a plain string (validated here). */
-export type ShogoCreditSource = 'signup' | 'learn_reward' | 'admin'
+export type ShogoCreditGrantSource = 'signup' | 'learn_reward' | 'admin'
 
 /**
  * The slice of the Prisma client this service needs, so callers can hand in
@@ -120,7 +120,7 @@ export async function soonestShogoCreditExpiry(
 export interface GrantShogoCreditParams {
   workspaceId: string
   amountUsd: number
-  source: ShogoCreditSource
+  source: ShogoCreditGrantSource
   /**
    * Idempotency key within `source`: `signup:<workspaceId>:stage1`, a LinkedIn
    * share ref, and so on. Granting the same key twice pays once.
@@ -220,7 +220,7 @@ export async function spendShogoCredit(
  * can grant again (the "owed" maths reads the sum of unrevoked grants).
  */
 export async function revokeShogoCredit(
-  params: { workspaceId: string; source: ShogoCreditSource; now?: Date },
+  params: { workspaceId: string; source: ShogoCreditGrantSource; now?: Date },
   tx: ShogoCreditClient = prisma,
 ): Promise<number> {
   const now = params.now ?? new Date()
@@ -244,7 +244,7 @@ export async function revokeShogoCredit(
 export async function grantedShogoCreditUsd(
   client: ShogoCreditClient,
   workspaceId: string,
-  source: ShogoCreditSource,
+  source: ShogoCreditGrantSource,
 ): Promise<number> {
   const sum = await client.shogoCreditGrant.aggregate({
     _sum: { amountUsd: true },
