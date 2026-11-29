@@ -315,6 +315,33 @@ describe('createTask keeps one live watch per chat per card', () => {
     expect(dead.notify).toBe(false)
   })
 
+  test('a watch whose wake is already claimed does not stand in for the next one', async () => {
+    const card = await newCard()
+    const chat = await workspaceSession('a chat')
+    const first = await tasks.createTask({
+      id: 't_claim0001', chatSessionId: chat, source: 'work_item', targetRef: card.id, title: 'DEV card', until: HANDOFF_UNTIL,
+    })
+    // Settled by the engineer's finish, then claimed by `enqueueTaskWake` and not
+    // delivered: its wake is queued for this milestone and the row only returns
+    // to `running` when that wake runs.
+    expect(await tasks.emitTaskEvent('work_item', card.id, moveEvent('QA & Review', 'review'))).toBe(1)
+    tasks._testing.clearTimers()
+    expect(await tasks.enqueueTaskWake(chat, { dispatch: false })).toBe(true)
+    const claimed = await db.backgroundTask.findUnique({ where: { id: first.id } })
+    expect(claimed.notifiedAt).not.toBeNull()
+    expect(claimed.consumed).toBe(false)
+
+    // The card moves again before that wake lands (samsara replay P1-7): the
+    // next create has to mint a watch, or the card goes unwatched until the
+    // older wake is delivered, and a tag in the card thread runs no one.
+    const fresh = await tasks.createTask({
+      id: 't_claim0002', chatSessionId: chat, source: 'work_item', targetRef: card.id, title: 'DEV card', until: HANDOFF_UNTIL,
+    })
+    expect(fresh.id).toBe('t_claim0002')
+    expect(fresh.status).toBe('running')
+    expect(fresh.notifiedAt).toBeNull()
+  })
+
   test('a watch that is consumed or cancelled does get a new row', async () => {
     const card = await newCard()
     const chat = await workspaceSession('a chat')

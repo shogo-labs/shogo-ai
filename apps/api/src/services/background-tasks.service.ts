@@ -383,8 +383,13 @@ async function adoptableWatch(input: CreateTaskInput): Promise<BackgroundTaskRow
       // this chat deaf to the card for good. `expireStale` is the only writer of
       // `notify: false`, and it runs just above, so this is the ordinary path.
       notify: true,
-      // Running, or finished with its wake still owed (or held): both are live.
-      OR: [{ status: 'running' }, { consumed: false }],
+      // Running, or finished with its wake still owed (or held) and not yet
+      // claimed: both are live. A claimed row (`notifiedAt` set) already has its
+      // wake queued for the previous milestone and only returns to `running` on
+      // delivery, so adopting it would leave the card unwatched until then —
+      // exactly what a [Task update] must not wait for. `enqueueTaskWake`'s own
+      // selection uses this same trio (SHO-636 regression, samsara P1-7).
+      OR: [{ status: 'running' }, { consumed: false, notifiedAt: null }],
     },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
   })
