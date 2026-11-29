@@ -6,7 +6,7 @@
  * `/api/conversation-messages/:id`).
  */
 import type { LearnProfileSummary } from './learn-badge-art'
-import type { BuddyLook } from '@shogo/shared-app/buddy-look'
+import type { BuddyLookWire, BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import type { HttpClient } from '@shogo-ai/sdk'
 import { getSDKHttpClient } from '@shogo/shared-app/domain'
 import { Platform } from 'react-native'
@@ -293,7 +293,7 @@ export type PresenceStatus = 'active' | 'away' | 'offline'
 export interface Mentionables {
   people: Array<{ id: string; name: string; email: string; image: string | null; role: string }>
   /** `boards` is false for agents with the Boards capability off; they can't be given cards. */
-  agents: Array<{ key: string; projectId: string | null; name: string; description: string | null; image: string | null; buddyLook?: BuddyLook | null; boards?: boolean }>
+  agents: Array<{ key: string; projectId: string | null; name: string; description: string | null; image: string | null; buddyLook?: BuddyLookWire | null; boards?: boolean }>
   statuses?: Record<string, UserStatus>
   groups?: UserGroup[]
 }
@@ -318,7 +318,7 @@ export interface AgentCard {
   name: string
   iconUrl: string | null
   /** The look saved on the agent; null means the one generated from its id. */
-  buddyLook?: BuddyLook | null
+  buddyLook?: BuddyLookWire | null
   /** The viewer may change the agent's look. */
   canEdit?: boolean
   role: string | null
@@ -1151,10 +1151,10 @@ export function teamChatApi() {
     async userCard(workspaceId: string, userId: string): Promise<UserCard> {
       return (await http.get<{ card: UserCard }>(`${ws(workspaceId)}/user-card?userId=${encodeURIComponent(userId)}`)).data.card
     },
-    /** Save an agent's buddy look; `null` goes back to the look generated from its id. */
-    async setAgentBuddyLook(workspaceId: string, projectId: string | null, look: BuddyLook | null): Promise<BuddyLook | null> {
+    /** Save an agent's buddy preset; `null` goes back to the preset generated from its id. */
+    async setAgentBuddyLook(workspaceId: string, projectId: string | null, preset: BuddyPresetId | null): Promise<BuddyLookWire | null> {
       const key = projectId ?? 'ws'
-      const res = await http.request<{ buddyLook: BuddyLook | null }>(`${ws(workspaceId)}/agents/${encodeURIComponent(key)}/buddy`, { method: 'PUT', body: { look } })
+      const res = await http.request<{ buddyLook: BuddyLookWire | null }>(`${ws(workspaceId)}/agents/${encodeURIComponent(key)}/buddy`, { method: 'PUT', body: { look: preset === null ? null : { preset } } })
       return res.data.buddyLook
     },
     async mentionables(workspaceId: string): Promise<Mentionables> {

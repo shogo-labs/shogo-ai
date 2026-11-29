@@ -20,7 +20,7 @@ import { useMobileWorkspaceChrome } from "../layout/MobileWorkspaceChromeContext
 import { BuddyLookSheet } from "./BuddyLookSheet"
 import { PersonalAgentMobileHeader } from "./PersonalAgentMobileHeader"
 import { buildDefaultProfileActions } from "./ProfileActionMenu"
-import type { BuddyState } from "../island/buddy/engine"
+import type { BuddyState } from "../island/buddy/buddy-state"
 
 export const SideChatScreen = observer(function SideChatScreen() {
   const { id } = useLocalSearchParams<{ id: string }>()

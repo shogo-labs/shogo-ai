@@ -8,6 +8,7 @@ import { authClient } from './auth-client'
 import { errorMessage } from './error-message'
 import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
 import { routeUrl } from './workspace-route'
+import type { BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import { usageLogCsvUrl } from './usage-log-csv'
 import { billingApiBase } from '@shogo/shared-app/hooks'
 import type { SignupIntent } from '@shogo/shared-app/signup-intent'
@@ -3441,22 +3442,9 @@ export const api = {
     return res.data
   },
 
-  /** Saves the Shogo buddy look; the server rejects unknown accessories. */
-  async setBuddyLook(
-    http: HttpClient,
-    look: {
-      topper: string
-      face: string
-      tail: string
-      eyewear: string
-      neck: string
-      bolts: boolean
-      blush: boolean
-      color: string | null
-      finish: string
-    },
-  ) {
-    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: look })
+  /** Saves the Shogo buddy preset; the server rejects an unknown id. */
+  async setBuddyLook(http: HttpClient, preset: BuddyPresetId) {
+    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: { preset } })
     return res.data
   },
 
