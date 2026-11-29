@@ -330,6 +330,19 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     const headers = new Headers()
     const contentType = c.req.header('content-type')
     if (contentType) headers.set('content-type', contentType)
+    // Conditional reads and media playback: the IDE asks "is this still the
+    // version I have?" with `If-None-Match`, and AVPlayer asks for a byte range
+    // before it will play or seek. Neither reached the runtime, so a video was
+    // pulled in full (one 16 MiB-capped tunnel frame) and could never seek —
+    // the project sibling forwards these since SHO-526 (SHO-625).
+    const accept = c.req.header('accept')
+    if (accept) headers.set('accept', accept)
+    const ifNoneMatch = c.req.header('if-none-match')
+    if (ifNoneMatch) headers.set('if-none-match', ifNoneMatch)
+    const rangeHeader = c.req.header('range')
+    if (rangeHeader) headers.set('range', rangeHeader)
+    const ifRangeHeader = c.req.header('if-range')
+    if (ifRangeHeader) headers.set('if-range', ifRangeHeader)
     headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
 
     try {
@@ -368,15 +381,17 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         body,
         ...(streamUpload ? { duplex: 'half' } : {}),
       } as RequestInit)
+      // Every upstream header the client needs, like the project sibling
+      // (`server.ts` agent-proxy): dropping `content-range`/`accept-ranges`
+      // turns a 206 into an unusable one and hides the file's size from the
+      // viewer's probe. Hop-by-hop framing and runtime cookies never cross.
       const responseHeaders = new Headers()
-      const respContentType = response.headers.get('content-type')
-      if (respContentType) responseHeaders.set('content-type', respContentType)
-      const respContentLength = response.headers.get('content-length')
-      if (respContentLength) responseHeaders.set('content-length', respContentLength)
-      // A waking host's refusal says when to come back here as well as in the
-      // body, and the client's retry reads both (SHO-538).
-      const respRetryAfter = response.headers.get('retry-after')
-      if (respRetryAfter) responseHeaders.set('retry-after', respRetryAfter)
+      response.headers.forEach((value, key) => {
+        const k = key.toLowerCase()
+        if (k === 'transfer-encoding' || k === 'connection') return
+        if (k === 'set-cookie') return
+        responseHeaders.set(key, value)
+      })
       return new Response(response.body, { status: response.status, headers: responseHeaders })
     } catch (err: any) {
       console.warn(`[WorkspaceAgentProxy] proxy error for ${workspaceId}${path}:`, err?.message || err)

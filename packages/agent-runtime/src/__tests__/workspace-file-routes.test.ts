@@ -17,7 +17,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import {
   projectScopeRoot,
   resolveWithinRoot,
@@ -466,6 +466,21 @@ describe('resolveWithinRoot', () => {
       expect(resolveWithinRoot(merged.toUpperCase(), 'files/upload.txt')).not.toBeNull()
     },
   )
+
+  // A Windows host mints `file:///C:/Users/…`, and a chat opened on another
+  // machine hands that path to `/agent/workspace/download/*` exactly as it is.
+  // `path.win32` proves the resolution here, on whatever OS the suite runs.
+  test('resolves a drive path as absolute, and only inside a root on the same drive', () => {
+    const win = win32
+    const root = 'C:\\Users\\me\\Shogo\\workspaces\\proj'
+    expect(resolveWithinRoot(root, 'C:/Users/me/Shogo/workspaces/proj/out/clip 1.mp4', win)).toBe(
+      'C:\\Users\\me\\Shogo\\workspaces\\proj\\out\\clip 1.mp4',
+    )
+    // Outside the root the runtime may serve: the viewer says the file is on
+    // its host instead of answering "File not found" (SHO-630).
+    expect(resolveWithinRoot(root, 'C:/Users/me/Pictures/clip.mp4', win)).toBeNull()
+    expect(resolveWithinRoot(root, 'D:/Users/me/Shogo/workspaces/proj/out/clip.mp4', win)).toBeNull()
+  })
 })
 
 describe('projectScopeRoot', () => {
