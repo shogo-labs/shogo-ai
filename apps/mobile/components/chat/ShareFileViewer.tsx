@@ -36,10 +36,15 @@ import {
   desktopLocalPath,
   desktopLoopbackShareRoute,
   shareFileErrorFromBody,
+  shareFileErrorNamesHost,
   shareFileErrorText,
   type InAppFileRef,
 } from "../../lib/share-file-links"
-import { buildAgentWorkspaceAbsoluteUrl } from "../../lib/agent-workspace-url"
+import {
+  useSharedFileContext,
+  useSharedFileUrl,
+} from "./use-shared-file-url"
+import { useSharedFileHostName } from "./use-shared-file-host-name"
 import { useResolvedTheme } from "../../contexts/theme"
 import { FileContentView, viewerPathKey } from "../files/FileContentView"
 import { blobMimeType, fileViewKind, type FileViewKind } from "../files/file-view-kind"
@@ -51,15 +56,17 @@ import { Spinner } from '@/components/ui/spinner'
 export type ShareFileTarget = Pick<InAppFileRef, "href" | "name"> &
   Partial<Pick<InAppFileRef, "kind" | "path">> & {
     /**
-     * The runtime that owns the file (the chat's agent proxy). A link only a
-     * desktop can serve is fetched there instead of the cloud API (SHO-625).
+     * The runtime that owns the file (the chat's agent proxy), and the
+     * workspace it belongs to. A `file://` link is fetched from that runtime,
+     * since it names a path on another machine (SHO-625, SHO-630).
      */
     agentUrl?: string | null
+    workspaceId?: string | null
   }
 
 type ViewerState =
   | { status: "loading" }
-  | { status: "error"; code: string | null; text: string }
+  | { status: "error"; code: string | null; message: string | null }
   | {
       status: "ready"
       /** What the shared view renders — decided once, from the name and the response type. */
@@ -100,31 +107,41 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
 
   const source = useMemo(() => resolveChatAttachmentUrl(target.href), [target.href])
   const isDark = useResolvedTheme() === "dark"
-  // A local share is a file on this machine: the desktop can show it in
-  // Finder or hand it to the OS's default app. Nothing to reveal on web/native.
+  /**
+   * A `file://` share names a path on the machine that minted it. This app can
+   * read it from its own disk only when it *is* the desktop that hosts the
+   * workspace; everywhere else the bytes come from that workspace's runtime at
+   * `/agent/workspace/download/<absolute path>` — the route a cloud share token
+   * already uses, reached through the chat's own agent proxy (SHO-625,
+   * SHO-630). One rule, resolved once, for every surface.
+   */
+  const route = useSharedFileUrl(target, {
+    agentUrl: target.agentUrl ?? null,
+    workspaceId: target.workspaceId ?? null,
+  })
+  const fileContext = useSharedFileContext({
+    agentUrl: target.agentUrl ?? null,
+    workspaceId: target.workspaceId ?? null,
+  })
   const desktop = Platform.OS === "web" ? getDesktopBridge() : null
-  const localPath = target.kind === "local" ? target.path ?? null : null
+  const remote = !!route?.remote
+  const sharedPath = target.kind === "local" ? desktopLocalPath(target) : null
+  // A local share is a file on this machine: the desktop can show it in
+  // Finder or hand it to the OS's default app. Nothing to reveal when the
+  // bytes are on another computer.
+  const localPath = remote ? null : sharedPath
   const canReveal = !!localPath && !!desktop?.revealPath
   const canOpenExternally = !!localPath && !!desktop?.openPath
-  /**
-   * A `file://` share is a file on the machine that minted it, and that machine
-   * answers it at `/agent/workspace/download/<absolute path>` — the route that
-   * resolves an in-root absolute path, is range-windowed by the cloud, and is
-   * what a cloud share token already uses (SHO-526, SHO-625). Fetching the
-   * desktop's own `/api/local-files` through a **workspace** chat's proxy does
-   * not reach it: that transport forwards the whole path to the agent runtime,
-   * which has no such route. When this app *is* the desktop, its own API serves
-   * the file directly and nothing is rewritten.
-   */
-  const agentUrl = target.agentUrl ? target.agentUrl.replace(/\/+$/, "") : null
-  const desktopPath = desktop ? null : desktopLocalPath(target)
-  const downloadUrl =
-    desktopPath && agentUrl ? buildAgentWorkspaceAbsoluteUrl(agentUrl, desktopPath) : null
+  // A `file://` share the runtime cannot be asked for — no chat, no workspace,
+  // no host that this build can derive — says where the file is instead of
+  // falling back to this machine's disk, which is how it answered "Path is
+  // outside the allowed folders" for a file that was never here (SHO-630).
+  const unreachable = target.kind === "local" && !route
   // A token signed on the desktop's loopback origin is only meaningful to the
   // API that signed it: drop the host and ask our own.
-  const loopbackRoute = desktopLoopbackShareRoute(target, API_URL)
+  const loopbackRoute = route ? null : desktopLoopbackShareRoute(target, API_URL)
   const fetchUrl =
-    downloadUrl ?? (loopbackRoute ? `${API_URL.replace(/\/+$/, "")}${loopbackRoute}` : source)
+    route?.url ?? (loopbackRoute ? `${API_URL.replace(/\/+$/, "")}${loopbackRoute}` : source)
   // The session rides only on the app's own origin — never to a third party.
   const sendSession = isUrlOnOrigin(fetchUrl, API_URL)
 
@@ -135,16 +152,16 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
     setSaveError(null)
 
     /**
-     * A failed read, in the API's own words. A desktop file addressed by its
-     * absolute path answers 400 `Path outside workspace` when it sits outside the
-     * root that runtime may serve (a folder-linked project, say), and the tunnel
-     * in front of a paired desktop answers 502/503 while that desktop is
+     * A failed read, in the API's own words. A remote file addressed by its
+     * absolute path answers 400 `Path outside workspace` when it sits outside
+     * the root that runtime may serve (a folder-linked project, say), and the
+     * tunnel in front of a paired desktop answers 502/503 while that desktop is
      * offline: both are worth naming instead of a bare status (SHO-625).
      */
     const refusal = (status: number, body: unknown): ViewerState => {
       const { code, message } = shareFileErrorFromBody(body)
       const inferred =
-        !desktopPath
+        !remote
           ? null
           : status === 400
             ? "local_file_on_other_device"
@@ -153,15 +170,14 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
               : status === 502 || status === 503 || status === 504
                 ? "runtime_unavailable"
                 : null
-      const resolved = code ?? inferred ?? `http_${status}`
-      return { status: "error", code: resolved, text: shareFileErrorText(resolved, message) }
+      return { status: "error", code: code ?? inferred ?? `http_${status}`, message }
     }
 
-    // A phone has no route to a file sitting on a paired desktop's disk, and no
-    // runtime to ask: say where the file is instead of a 404 from the cloud API.
-    if (desktopPath && !agentUrl && Platform.OS !== "web") {
-      const code = "local_file_on_other_device"
-      setState({ status: "error", code, text: shareFileErrorText(code) })
+    // A `file://` share with no runtime to ask — a phone with no chat context,
+    // a workspace this build cannot name: say where the file is instead of
+    // asking a disk that never had it.
+    if (unreachable) {
+      setState({ status: "error", code: "local_file_on_other_device", message: null })
       return () => {
         cancelled = true
       }
@@ -265,7 +281,7 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         setState({ status: "ready", kind, mime, size, objectUrl: null })
       } catch (error: any) {
         if (cancelled) return
-        setState({ status: "error", code: null, text: error?.message || "Could not open this file" })
+        setState({ status: "error", code: null, message: error?.message || "Could not open this file" })
       }
     }
 
@@ -277,7 +293,7 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         if (typeof revoke === "function") revoke.call(URL, objectUrl)
       }
     }
-  }, [agentUrl, desktopPath, fetchUrl, reloadKey, sendSession, target.name])
+  }, [fetchUrl, reloadKey, remote, sendSession, target.name, unreachable])
 
   const save = useCallback(async () => {
     if (state.status !== "ready" || saving) return
@@ -451,9 +467,11 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
 
       {state.status === "error" ? (
         <View className="flex-1 items-center justify-center gap-2 px-6 py-8">
-          <Text className="text-center text-sm text-foreground" testID="share-file-error">
-            {state.text}
-          </Text>
+          <FileErrorText
+            code={state.code}
+            message={state.message}
+            workspaceId={fileContext.workspaceId ?? null}
+          />
           {state.code ? (
             <Text className="text-center text-[10px] text-muted-foreground">{state.code}</Text>
           ) : null}
@@ -492,6 +510,49 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
       ) : null}
       </View>
     </View>
+  )
+}
+
+/**
+ * Why a file would not open, in the API's own `code`.
+ *
+ * A file that cannot be reached because it lives on another computer is worth
+ * naming that computer, so the person knows where to open it — and that name
+ * costs a machine lookup, so only the codes that use one mount it (SHO-630).
+ */
+function FileErrorText({
+  code,
+  message,
+  workspaceId,
+}: {
+  code: string | null
+  message: string | null
+  workspaceId: string | null
+}) {
+  if (!shareFileErrorNamesHost(code)) {
+    return (
+      <Text className="text-center text-sm text-foreground" testID="share-file-error">
+        {shareFileErrorText(code, message)}
+      </Text>
+    )
+  }
+  return <HostNamedFileError code={code} message={message} workspaceId={workspaceId} />
+}
+
+function HostNamedFileError({
+  code,
+  message,
+  workspaceId,
+}: {
+  code: string | null
+  message: string | null
+  workspaceId: string | null
+}) {
+  const host = useSharedFileHostName(workspaceId)
+  return (
+    <Text className="text-center text-sm text-foreground" testID="share-file-error">
+      {shareFileErrorText(code, message, host)}
+    </Text>
   )
 }
 

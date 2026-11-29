@@ -449,6 +449,49 @@ describe('forwardToUpstream', () => {
     expect(res.headers.get('content-type')).toBe('text/event-stream')
     expect(await res.text()).toBe('chunk-1chunk-2')
   })
+
+  // The desktop reaches a cloud workspace through `/api/cloud/<ws>/…`, which is
+  // this relay. A `<video>` asks for a byte range before it plays and re-asks
+  // with `if-range` when it seeks; without the range in the allow-list every
+  // read came back 200 with the whole file, so a clip could not seek and a
+  // one-byte probe pulled the entire file over the host tunnel (SHO-630).
+  test('forwards Range and if-range, and passes a 206 through untouched', async () => {
+    const body = 'abcdefghij'
+    installFetch(() =>
+      new Response(body.slice(2, 6), {
+        status: 206,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-range': 'bytes 2-5/10',
+          'accept-ranges': 'bytes',
+        },
+      }),
+    )
+
+    const app = appWith(async (c) => {
+      const upstream = await forwardToUpstream(c)
+      return new Response(upstream.body, {
+        status: upstream.status,
+        headers: copyResponseHeaders(upstream),
+      })
+    })
+    const res = await app.request('/api/cloud/ws-1/agent/workspace/download//Users/me/clip.mp4', {
+      headers: {
+        range: 'bytes=2-5',
+        'if-range': '"v1"',
+        'if-none-match': '"v1"',
+      },
+    })
+
+    expect(res.status).toBe(206)
+    const sent = new Headers(fetchCalls[0].init?.headers as any)
+    expect(sent.get('range')).toBe('bytes=2-5')
+    expect(sent.get('if-range')).toBe('"v1"')
+    expect(sent.get('if-none-match')).toBe('"v1"')
+    expect(res.headers.get('content-range')).toBe('bytes 2-5/10')
+    expect(res.headers.get('accept-ranges')).toBe('bytes')
+    expect(await res.text()).toBe('cdef')
+  })
 })
 
 describe('copyResponseHeaders', () => {
