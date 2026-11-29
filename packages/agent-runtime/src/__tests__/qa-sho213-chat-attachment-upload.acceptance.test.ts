@@ -462,15 +462,22 @@ describe('wiring — every hop forwards the upload instead of buffering it (AC2,
     }
   })
 
-  test('all three API agent-proxy hops stream the attachment path', () => {
+  test('all three API agent-proxy hops stream a file upload instead of buffering it', () => {
     for (const rel of [
       'apps/api/src/routes/workspace-chat.ts',
       'apps/api/src/routes/local-agent-proxy.ts',
       'apps/api/src/server.ts',
     ]) {
       const src = read(rel)
-      expect(src).toContain('isChatAttachmentUpload')
+      // `isFileUpload` is the superset that must decide this: a chat attachment
+      // and an IDE file write are both "these bytes are the file" (SHO-627).
+      expect(src).toContain('isFileUpload')
       expect(src).toContain("duplex: 'half'")
+    }
+    // The plan cap still belongs to the chat-attachment route only: an IDE
+    // write in local mode has no ceiling, and a cloud one is capped elsewhere.
+    for (const rel of ['apps/api/src/routes/workspace-chat.ts', 'apps/api/src/server.ts']) {
+      expect(read(rel)).toContain('isChatAttachmentUpload')
     }
     // The paired-machine tunnel cannot carry binary frames: it must say so
     // rather than corrupt the file.

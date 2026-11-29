@@ -13,6 +13,7 @@ import {
   MAX_CONVERSATION_FILE_BYTES,
   buildConversationFileKey,
   conversationFileUrl,
+  deleteConversationFile,
   loadConversationFileBytes,
   putConversationFileStream,
 } from '../lib/conversation-files'
@@ -28,6 +29,19 @@ export interface AgentAttachment {
   mimeType: string
   size: number
   url: string
+}
+
+/**
+ * What storing an attachment needs from its bytes. A `File` satisfies it, and
+ * so does a streamed HTTP response — which is what keeps a large agent reply
+ * media file out of memory now that local mode has no ceiling (SHO-627).
+ */
+export interface AgentAttachmentSource {
+  name: string
+  type: string
+  /** Declared size, when the transport knows it. */
+  size?: number
+  stream(): ReadableStream<Uint8Array>
 }
 
 /** Reads the multipart `file` field an agent runtime sends. */
@@ -69,7 +83,7 @@ export async function storeAgentAttachment(input: {
   workspaceId: string
   conversationId: string
   agentRef: string
-  file: File
+  file: AgentAttachmentSource
   /** Message the file belongs to, when it is published with one (an agent reply). */
   messageId?: string
 }): Promise<AgentAttachment> {
@@ -80,7 +94,13 @@ export async function storeAgentAttachment(input: {
   if (input.file.size === 0) throw emptyFileError(name)
   const key = buildConversationFileKey(input.workspaceId, input.conversationId, name)
   const size = await putConversationFileStream(key, input.file.stream(), mimeType)
-  if (size === 0) throw emptyFileError(name)
+  if (size === 0) {
+    // The stream ended before writing a byte, and a local-mode write renames
+    // the temp file into place whatever its size. Drop the object the writer
+    // left behind so the failure costs no orphan.
+    await deleteConversationFile(key).catch(() => { /* best effort */ })
+    throw emptyFileError(name)
+  }
   const row = await db.conversationAttachment.create({
     data: {
       conversationId: input.conversationId,

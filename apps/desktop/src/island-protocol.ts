@@ -140,13 +140,23 @@ export interface IslandFileRef {
   path: string
   name: string
   type: string
+  /**
+   * Set when the island already streamed the bytes to its runtime: the main
+   * process hands this reference on instead of reading the file (SHO-627).
+   */
+  savedPath?: string
+  /** Download URL of an already-uploaded file. */
+  url?: string
 }
 
 /** A file after the main process has read and size-checked it. */
 export interface IslandAttachment {
+  /** Inline `data:` URL, or the workspace URL of an already-uploaded file. */
   dataUrl: string
   name: string
   type: string
+  /** Present when the bytes are already on the runtime. */
+  savedPath?: string
 }
 
 export type IslandReadFilesResult = { ok: true; attachments: IslandAttachment[] } | { ok: false; error: string }
@@ -285,7 +295,15 @@ export function parseIslandFileRef(value: unknown): IslandFileRef | null {
   const path = nonEmpty(value.path)
   const name = nonEmpty(value.name)
   if (!path || !name) return null
-  return { path, name, type: str(value.type) ?? '' }
+  const ref: IslandFileRef = { path, name, type: str(value.type) ?? '' }
+  // Kept only together: a path with no URL cannot be handed on as a reference.
+  const savedPath = nonEmpty(value.savedPath)
+  const url = nonEmpty(value.url)
+  if (savedPath && url) {
+    ref.savedPath = savedPath
+    ref.url = url
+  }
+  return ref
 }
 
 export function parseIslandFileRefs(value: unknown): IslandFileRef[] | null {

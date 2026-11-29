@@ -606,9 +606,21 @@ describe('AgentClient — workspace files', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]!.url).toBe('http://x.test/agent/workspace/files/assets/logo.png')
     expect(calls[0]!.init!.method).toBe('PUT')
-    expect((calls[0]!.init!.headers as Record<string, string>)['Content-Type']).toBe('image/png')
+    expect((calls[0]!.init!.headers as Record<string, string>)['Content-Type']).toBe('application/octet-stream')
     // The body is the Blob itself: a big file is never turned into a string.
     expect(calls[0]!.init!.body).toBe(file as any)
+  })
+
+  test('uploadWorkspaceFile never sends a JSON content-type, whatever the file is (SHO-627)', async () => {
+    const calls: Call[] = []
+    const f = makeFetch(() => emptyOk(), calls)
+    const c = new AgentClient({ baseUrl: 'http://x.test', fetch: f })
+    // A dropped `data.json` used to go up as `application/json`, and the route
+    // read that as the `{content|contentBase64}` envelope — 400, nothing on disk.
+    const json = new Blob([new Uint8Array([123, 125])], { type: 'application/json' })
+    await c.uploadWorkspaceFile('data.json', json)
+    expect((calls[0]!.init!.headers as Record<string, string>)['Content-Type']).toBe('application/octet-stream')
+    expect(calls[0]!.init!.body).toBe(json as any)
   })
 
   test('uploadWorkspaceFile scopes the path like the other file writes', async () => {

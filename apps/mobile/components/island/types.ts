@@ -33,12 +33,29 @@ export interface IslandFileRef {
   path: string
   name: string
   type: string
+  /** Bytes on disk, when the drop or picker knew them. */
+  size?: number
+  /**
+   * The dropped/picked file itself. Renderer-only: it is never sent over IPC
+   * (a `File` cannot cross it), which is why the island uploads these bytes
+   * itself before the turn is sent (SHO-627).
+   */
+  file?: File
+  /** Already uploaded: the workspace path and its download URL. */
+  savedPath?: string
+  url?: string
 }
 
 export interface IslandAttachment {
+  /**
+   * Inline `data:` URL for a small file the main process read, or the
+   * workspace download URL for a file the island uploaded itself.
+   */
   dataUrl: string
   name: string
   type: string
+  /** Present when the bytes are already on the runtime. */
+  savedPath?: string
 }
 
 export type IslandTarget =

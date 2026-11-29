@@ -20,7 +20,10 @@ export function fileRefsFromFileList(bridge: IslandBridge, files: FileList | Fil
   const out: IslandFileRef[] = []
   for (const file of Array.from(files ?? [])) {
     const path = bridge.getPathForFile(file)
-    if (path) out.push({ path, name: file.name, type: file.type })
+    // The `File` rides along so the island can stream these bytes to the
+    // runtime itself; a path alone would make the main process read the whole
+    // file into a data URL (SHO-627).
+    if (path) out.push({ path, name: file.name, type: file.type, size: file.size, file })
   }
   return out
 }
