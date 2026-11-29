@@ -14,6 +14,9 @@ import { TEMPLATE_EVALS } from './test-cases-template'
 import { PREVIEW_URL_EVALS } from './test-cases-preview-url'
 import { CANVAS_V2_LINT_EVALS } from './test-cases-canvas-v2-lint'
 import { SUBAGENT_COORDINATION_EVALS } from './test-cases-subagent-coordination'
+import { CODE_AGENT_V2_EVALS } from './test-cases-code-agent-v2'
+import { BUSINESS_USER_EVALS } from './test-cases-business-user'
+import { STARTUP_CTO_EVALS } from './test-cases-startup-cto'
 
 function call(name: string, input: Record<string, unknown>, output: unknown = null): ToolCallRecord {
   return { name, input, output }
@@ -175,5 +178,39 @@ describe('coord-chain ordering looks at this phase only', () => {
     const parallel = [phase[0]!, phase[2]!, phase[1]!]
     const r = { ...result([...earlierPhases, ...parallel]), phaseToolCalls: parallel } as EvalResult
     expect(sequential(r)).toBe(false)
+  })
+})
+
+describe('generate grading follows the prompt spelling', () => {
+  const schemaEdit = call('edit_file', { path: 'prisma/schema.prisma', old_string: 'model A {}', new_string: 'model B {}' })
+
+  // SHO-616 changed the prompts to `bun run generate`; a grader that only
+  // accepted the old literal scored correct runs as having skipped codegen.
+  const runsGenerate = criterion(CODE_AGENT_V2_EVALS, 'code-agent-v2-prisma-workflow', 'runs-generate')
+
+  test('code-agent-v2 runs-generate passes for `bun run generate`', () => {
+    expect(runsGenerate(result([schemaEdit, call('exec', { command: 'bun run generate' })]))).toBe(true)
+  })
+
+  test('code-agent-v2 runs-generate still passes for the old spellings and server_sync', () => {
+    expect(runsGenerate(result([schemaEdit, call('exec', { command: 'bunx shogo generate' })]))).toBe(true)
+    expect(runsGenerate(result([schemaEdit, call('exec', { command: 'shogo generate' })]))).toBe(true)
+    expect(runsGenerate(result([schemaEdit, call('server_sync', {})]))).toBe(true)
+  })
+
+  test('code-agent-v2 runs-generate fails a run with no generate step', () => {
+    expect(runsGenerate(result([schemaEdit, call('exec', { command: 'bun run build' })]))).toBe(false)
+    expect(runsGenerate(result([schemaEdit]))).toBe(false)
+  })
+
+  test('business-user and startup-cto accept `bun run generate` on its own', () => {
+    const biz = criterion(BUSINESS_USER_EVALS, 'biz-core-apps', 'ran-prisma-generate')
+    const cto = criterion(STARTUP_CTO_EVALS, 'cto-eng-management', 'ran-prisma')
+    const generate = [call('exec', { command: 'bun run generate' })]
+    expect(biz(result(generate))).toBe(true)
+    expect(cto(result(generate))).toBe(true)
+    const noGenerate = [call('exec', { command: 'bun install' })]
+    expect(biz(result(noGenerate))).toBe(false)
+    expect(cto(result(noGenerate))).toBe(false)
   })
 })
