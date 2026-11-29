@@ -7,7 +7,8 @@
 
 import { describe, expect, test } from "bun:test"
 import {
-  desktopLocalRoute,
+  desktopLocalPath,
+  desktopLoopbackShareRoute,
   localFileHref,
   parseInAppFileHref,
   parseLocalFileHref,
@@ -179,32 +180,39 @@ describe("local file links (desktop share_file)", () => {
   })
 })
 
-describe("desktopLocalRoute (SHO-625)", () => {
-  test("a file:// share answers the desktop's own local route", () => {
+describe("a desktop-implicit link (SHO-625)", () => {
+  test("desktopLocalPath answers the absolute path of a file:// share", () => {
     const ref = parseLocalFileHref("file:///Users/me/out/report.pdf")!
-    expect(desktopLocalRoute(ref)).toBe(ref.href)
+    expect(desktopLocalPath(ref)).toBe("/Users/me/out/report.pdf")
+    // From the href alone, when the ref no longer carries the decoded path.
+    expect(desktopLocalPath({ kind: "local", href: ref.href })).toBe("/Users/me/out/report.pdf")
   })
 
-  test("a share token minted on the desktop's loopback host answers its path and query", () => {
-    expect(desktopLocalRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}?dl=1` })).toBe(
+  test("desktopLocalPath ignores every other kind, and a relative path", () => {
+    expect(desktopLocalPath({ kind: "share", href: `/api/f/${token()}`, path: "/x/y.png" })).toBeNull()
+    expect(desktopLocalPath({ kind: "local", href: "/api/local-files?path=relative.png" })).toBeNull()
+    expect(desktopLocalPath({ kind: "local", href: "/api/local-files" })).toBeNull()
+  })
+
+  test("desktopLoopbackShareRoute answers the route of a token signed on a loopback host", () => {
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}?dl=1` })).toBe(
       `/api/f/${token()}?dl=1`,
     )
-    expect(desktopLocalRoute({ kind: "share", href: `http://127.0.0.1:39100/f/${token()}` })).toBe(
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `http://127.0.0.1:39100/f/${token()}` })).toBe(
       `/f/${token()}`,
     )
   })
 
-  test("every other link is served by the API the app talks to", () => {
-    // The cloud's own token, a stored file, a lookalike host.
-    expect(desktopLocalRoute({ kind: "share", href: `https://studio.shogo.ai/api/f/${token()}` })).toBeNull()
-    expect(desktopLocalRoute({ kind: "share", href: `https://api.test/api/f/${token()}` })).toBeNull()
-    expect(desktopLocalRoute({ kind: "stored", href: "/api/chat-attachments/k/f.txt" })).toBeNull()
-    expect(desktopLocalRoute({ kind: "share", href: `https://localhost.evil.test/api/f/${token()}` })).toBeNull()
-    expect(desktopLocalRoute({ href: `http://localhost:39100/api/conversation-files/x` })).toBeNull()
-  })
-
-  test("a local target whose href was not rewritten has no route", () => {
-    expect(desktopLocalRoute({ kind: "local", href: "file:///Users/me/report.pdf" })).toBeNull()
+  test("desktopLoopbackShareRoute leaves every link our own API serves alone", () => {
+    // The cloud's own token, a stored file, a lookalike host, a file:// share.
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `https://studio.shogo.ai/api/f/${token()}` })).toBeNull()
+    expect(desktopLoopbackShareRoute({ kind: "stored", href: "/api/chat-attachments/k/f.txt" })).toBeNull()
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `https://localhost.evil.test/api/f/${token()}` })).toBeNull()
+    expect(desktopLoopbackShareRoute({ kind: "local", href: "/api/local-files?path=%2Fx.png" })).toBeNull()
+    // Same origin as the API this app talks to: it is already the machine.
+    expect(
+      desktopLoopbackShareRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}` }, "http://localhost:39100"),
+    ).toBeNull()
   })
 
   test("the message for a file that only another machine can read", () => {

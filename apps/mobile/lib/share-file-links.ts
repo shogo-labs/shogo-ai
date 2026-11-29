@@ -307,26 +307,46 @@ export function parseLocalFileHref(href: string | undefined | null): InAppFileRe
 }
 
 /**
- * The path only the *desktop that minted the link* can serve: its `file://`
- * share (`/api/local-files?path=…`, SHO-302) and an absolute `/api/f/<token>`
- * share signed on its own loopback origin. Anything the app resolves against its
- * own API answers null — a relative href is always that API's, and so is a
- * loopback link when `apiUrl` is the machine we are already talking to.
+ * The absolute path a `file://` share points at — a file on the machine that
+ * minted the link — or null for any other link.
  *
- * A remote chat resolves this against its runtime instead of `API_URL` — the
- * desktop's tunnel forwards the path to the local API that can read the file
- * (SHO-625).
+ * A desktop's `share_file` answers with a `file://` URL (SHO-302), which
+ * `parseLocalFileHref` turns into `/api/local-files?path=…`; the path travels in
+ * the query, both already decoded on the ref and here from the href.
  */
-export function desktopLocalRoute(
+export function desktopLocalPath(target: {
+  kind?: InAppFileKind | null
+  href: string
+  path?: string | null
+}): string | null {
+  if (target.kind !== 'local') return null
+  if (target.path && target.path.startsWith('/')) return target.path
+  const query = target.href.slice(target.href.indexOf('?') + 1)
+  const encoded = /(?:^|&)path=([^&]*)/.exec(query)?.[1]
+  if (!encoded) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(encoded)
+  } catch {
+    return null
+  }
+  return decoded.startsWith('/') ? decoded : null
+}
+
+/**
+ * The route of a share token signed on the desktop's own loopback origin, e.g.
+ * `/api/f/<token>`. Null for every other link: a relative href belongs to the
+ * API this app resolves against, and so does a loopback link when `apiUrl` is the
+ * machine we are already talking to.
+ *
+ * The token is only meaningful to the API that signed it, so the host is
+ * dropped and the same path is asked of ours (SHO-625).
+ */
+export function desktopLoopbackShareRoute(
   target: { kind?: InAppFileKind | null; href: string },
   apiUrl?: string | null,
 ): string | null {
-  if (target.kind === 'local') {
-    return target.href.startsWith('/api/local-files?') ? target.href : null
-  }
-  // `resolveChatAttachmentUrl` prefixes a relative href with the API the app is
-  // talking to, so it is never another machine's path.
-  if (isRelativeHref(target.href)) return null
+  if (target.kind === 'local' || isRelativeHref(target.href)) return null
   const origin = currentHost()
   let url: URL
   try {

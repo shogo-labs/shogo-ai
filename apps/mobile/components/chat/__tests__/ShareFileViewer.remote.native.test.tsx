@@ -199,7 +199,7 @@ describe("a remote workspace's file on a phone (SHO-625)", () => {
     expect(agentFetchCalls).toHaveLength(0)
   })
 
-  test("a desktop file:// link is fetched from the chat's runtime, not the cloud API", async () => {
+  test("a desktop file:// link is fetched through the runtime's workspace download", async () => {
     probeResponse()
     const agentUrl = `${API}/api/workspaces/ws-1/agent-proxy`
     const path = "/Users/me/Library/Application Support/Shogo/out/photo.png"
@@ -216,12 +216,54 @@ describe("a remote workspace's file on a phone (SHO-625)", () => {
       />,
     )
 
+    // `/agent/workspace/download//<absolute path>` — the doubled separator keeps
+    // the path absolute when the runtime strips the route prefix, and the cloud
+    // range-windows it through the tunnel. A workspace-scoped proxy does not
+    // forward `/api/local-files` to the desktop's local API, which is why the
+    // viewer asks for this route instead (SHO-625).
+    const expected =
+      `${agentUrl}/agent/workspace/download/` +
+      "/Users/me/Library/Application%20Support/Shogo/out/photo.png"
     await waitFor(() => expect(container.querySelector('[data-testid="rn-image"]')).toBeTruthy())
-    expect(agentFetchCalls[0]!.url).toBe(`${agentUrl}/api/local-files?path=${encodeURIComponent(path)}`)
+    expect(agentFetchCalls[0]!.url).toBe(expected)
     expect(headers(agentFetchCalls[0]!.init).Cookie).toBe(COOKIE)
-    expect(container.querySelector('[data-testid="rn-image"]')?.getAttribute("data-uri")).toBe(
-      `${agentUrl}/api/local-files?path=${encodeURIComponent(path)}`,
+    expect(container.querySelector('[data-testid="rn-image"]')?.getAttribute("data-uri")).toBe(expected)
+  })
+
+  test("a path outside the workspace root says the file is not shared", async () => {
+    probeResponse({ status: 400, headers: { "content-type": "application/json" } })
+    const path = "/Users/me/code/linked-repo/photo.png"
+
+    const { container } = render(
+      <ShareFileView
+        target={{
+          kind: "local",
+          href: `/api/local-files?path=${encodeURIComponent(path)}`,
+          name: "photo.png",
+          path,
+          agentUrl: `${API}/api/workspaces/ws-1/agent-proxy`,
+        }}
+      />,
     )
+
+    const error = await waitFor(() => {
+      const node = container.querySelector('[data-rn-shim="share-file-error"]')
+      expect(node).toBeTruthy()
+      return node!
+    })
+    expect(error.textContent).toContain("desktop that hosts this workspace")
+  })
+
+  test("a loopback share token is asked of our own API, host dropped", async () => {
+    probeResponse()
+
+    const { container } = render(
+      <ShareFileView target={{ kind: "share", href: "http://localhost:39100/api/f/tok", name: "photo.png" }} />,
+    )
+
+    await waitFor(() => expect(container.querySelector('[data-testid="rn-image"]')).toBeTruthy())
+    expect(agentFetchCalls[0]!.url).toBe(`${API}/api/f/tok`)
+    expect(container.querySelector('[data-testid="rn-image"]')?.getAttribute("data-uri")).toBe(`${API}/api/f/tok`)
   })
 
   test("with no runtime to reach it, a desktop link says where the file is", async () => {
@@ -270,19 +312,16 @@ describe("a remote workspace's file on a phone (SHO-625)", () => {
 
   test("a download asks for the file with the same session", async () => {
     probeResponse()
-    const agentUrl = `${API}/api/workspaces/ws-1/agent-proxy`
 
     const { container } = render(
-      <ShareFileView
-        target={{ kind: "share", href: "http://localhost:39100/api/f/tok", name: "photo.png", agentUrl }}
-      />,
+      <ShareFileView target={{ kind: "share", href: "http://localhost:39100/api/f/tok", name: "photo.png" }} />,
     )
 
     await waitFor(() => expect(container.querySelector('[data-rn-shim="share-file-download"]')).toBeTruthy())
     fireEvent.click(container.querySelector('[data-rn-shim="share-file-download"]')!)
 
     await waitFor(() => expect(downloads).toHaveLength(1))
-    expect(downloads[0]!.url).toBe(`${agentUrl}/api/f/tok`)
+    expect(downloads[0]!.url).toBe(`${API}/api/f/tok`)
     expect(downloads[0]!.headers).toEqual({ Cookie: COOKIE })
   })
 })

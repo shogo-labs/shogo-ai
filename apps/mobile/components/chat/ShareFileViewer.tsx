@@ -32,7 +32,14 @@ import { downloadAttachment } from "../../lib/attachment-download"
 import { resolveChatAttachmentUrl } from "../../lib/chat-attachment-url"
 import { getDesktopBridge } from "../../lib/desktop-bridge"
 import { isUrlOnOrigin } from "../../lib/same-origin-url"
-import { desktopLocalRoute, shareFileErrorFromBody, shareFileErrorText, type InAppFileRef } from "../../lib/share-file-links"
+import {
+  desktopLocalPath,
+  desktopLoopbackShareRoute,
+  shareFileErrorFromBody,
+  shareFileErrorText,
+  type InAppFileRef,
+} from "../../lib/share-file-links"
+import { buildAgentWorkspaceAbsoluteUrl } from "../../lib/agent-workspace-url"
 import { useResolvedTheme } from "../../contexts/theme"
 import { FileContentView, viewerPathKey } from "../files/FileContentView"
 import { blobMimeType, fileViewKind, type FileViewKind } from "../files/file-view-kind"
@@ -100,18 +107,24 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
   const canReveal = !!localPath && !!desktop?.revealPath
   const canOpenExternally = !!localPath && !!desktop?.openPath
   /**
-   * A `file://` share and a token signed on the desktop's own loopback host are
-   * served by the machine that minted them, not by the API this app talks to.
-   * A phone resolving one against the cloud API got a 404 for a file sitting on
-   * a paired desktop's disk (SHO-625), so those go through the chat's runtime
-   * instead: the desktop's tunnel forwards the path to the local API that can
-   * read it. When this app *is* that desktop, its own API answers the same
-   * path, and nothing is rewritten.
+   * A `file://` share is a file on the machine that minted it, and that machine
+   * answers it at `/agent/workspace/download/<absolute path>` — the route that
+   * resolves an in-root absolute path, is range-windowed by the cloud, and is
+   * what a cloud share token already uses (SHO-526, SHO-625). Fetching the
+   * desktop's own `/api/local-files` through a **workspace** chat's proxy does
+   * not reach it: that transport forwards the whole path to the agent runtime,
+   * which has no such route. When this app *is* the desktop, its own API serves
+   * the file directly and nothing is rewritten.
    */
   const agentUrl = target.agentUrl ? target.agentUrl.replace(/\/+$/, "") : null
-  const localRoute = desktopLocalRoute({ kind: target.kind, href: target.href }, API_URL)
-  const remoteRoute = agentUrl && !desktop ? localRoute : null
-  const fetchUrl = remoteRoute ? `${agentUrl}${remoteRoute}` : source
+  const desktopPath = desktop ? null : desktopLocalPath(target)
+  const downloadUrl =
+    desktopPath && agentUrl ? buildAgentWorkspaceAbsoluteUrl(agentUrl, desktopPath) : null
+  // A token signed on the desktop's loopback origin is only meaningful to the
+  // API that signed it: drop the host and ask our own.
+  const loopbackRoute = desktopLoopbackShareRoute(target, API_URL)
+  const fetchUrl =
+    downloadUrl ?? (loopbackRoute ? `${API_URL.replace(/\/+$/, "")}${loopbackRoute}` : source)
   // The session rides only on the app's own origin — never to a third party.
   const sendSession = isUrlOnOrigin(fetchUrl, API_URL)
 
@@ -122,27 +135,31 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
     setSaveError(null)
 
     /**
-     * A failed read, in the API's own words. A desktop-only link answers 403
-     * for a file outside the folders it shares, and the tunnel in front of a
-     * paired desktop answers 502/503 while that desktop is offline: both are
-     * worth naming instead of surfacing a bare status (SHO-625).
+     * A failed read, in the API's own words. A desktop file addressed by its
+     * absolute path answers 400 `Path outside workspace` when it sits outside the
+     * root that runtime may serve (a folder-linked project, say), and the tunnel
+     * in front of a paired desktop answers 502/503 while that desktop is
+     * offline: both are worth naming instead of a bare status (SHO-625).
      */
     const refusal = (status: number, body: unknown): ViewerState => {
       const { code, message } = shareFileErrorFromBody(body)
-      const localCode =
-        status === 403 || (status === 404 && !code)
-          ? "local_file_on_other_device"
-          : status === 502 || status === 503 || status === 504
-            ? "runtime_unavailable"
-            : null
-      const resolved = code ?? (localRoute ? localCode : null) ?? `http_${status}`
+      const inferred =
+        !desktopPath
+          ? null
+          : status === 400
+            ? "local_file_on_other_device"
+            : status === 404
+              ? "file_not_found"
+              : status === 502 || status === 503 || status === 504
+                ? "runtime_unavailable"
+                : null
+      const resolved = code ?? inferred ?? `http_${status}`
       return { status: "error", code: resolved, text: shareFileErrorText(resolved, message) }
     }
 
-    // A phone has no `/api/local-files` at all — the route exists on the desktop
-    // holding the file. With no runtime to reach that desktop, say where the
-    // file is instead of asking the cloud API for a route it never had.
-    if (localRoute && !desktop && Platform.OS !== "web" && !agentUrl) {
+    // A phone has no route to a file sitting on a paired desktop's disk, and no
+    // runtime to ask: say where the file is instead of a 404 from the cloud API.
+    if (desktopPath && !agentUrl && Platform.OS !== "web") {
       const code = "local_file_on_other_device"
       setState({ status: "error", code, text: shareFileErrorText(code) })
       return () => {
@@ -260,7 +277,7 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         if (typeof revoke === "function") revoke.call(URL, objectUrl)
       }
     }
-  }, [agentUrl, desktop, fetchUrl, localRoute, reloadKey, sendSession, target.name])
+  }, [agentUrl, desktopPath, fetchUrl, reloadKey, sendSession, target.name])
 
   const save = useCallback(async () => {
     if (state.status !== "ready" || saving) return
