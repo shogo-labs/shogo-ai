@@ -15,6 +15,8 @@ import {
   POSTHOG_DISTINCT_ID_PARAM,
   SHOGO_UTM_COOKIE,
   buildFbcFromFbclid,
+  invoicePurchaseEventId,
+  invoiceSubscribeEventId,
   purchaseEventId,
   signupEventId,
   subscribeEventId,
@@ -30,6 +32,17 @@ describe('conversion event ids', () => {
     expect(subscribeEventId('cs_test_1')).toBe('cs_test_1_sub')
     // The two can never collide: Meta dedupes per event name + id.
     expect(purchaseEventId('cs_test_1')).not.toBe(subscribeEventId('cs_test_1'))
+  })
+
+  test('a trial conversion is keyed on the subscription, never a session id', () => {
+    expect(invoicePurchaseEventId('sub_1')).toBe('inv_sub_1')
+    expect(invoiceSubscribeEventId('sub_1')).toBe('inv_sub_1_sub')
+    // A retried invoice and the original conversion share one id...
+    expect(invoicePurchaseEventId('sub_1')).toBe(invoicePurchaseEventId('sub_1'))
+    // ...and it can never equal a `cs_…` checkout id (the trial's $0 checkout
+    // is what stops it counting twice; the prefix keeps the ids distinct).
+    expect(invoicePurchaseEventId('sub_1')).not.toBe(purchaseEventId('cs_test_1'))
+    expect(invoiceSubscribeEventId('sub_1')).not.toBe(subscribeEventId('cs_test_1'))
   })
 })
 
