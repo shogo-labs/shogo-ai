@@ -91,6 +91,9 @@ export default function ConversationScreen() {
     card?: string
     profile?: string
     file?: string
+    /** Runtime that owns an open file — how the viewer reaches a `file://` link. */
+    fileAgent?: string
+    fileWorkspace?: string
     from?: string
   }>()
   const conversationId = first(params.conversationId) ?? null
@@ -104,7 +107,15 @@ export default function ConversationScreen() {
   const profilePaneId = first(params.profile) ?? null
   const memberFrom = first(params.from) ?? null
   const fileHref = first(params.file) ?? null
-  const openFile = fileHref ? parseInAppFileHref(fileHref) : null
+  const openFileRef = fileHref ? parseInAppFileHref(fileHref) : null
+  // The pane re-parses the href out of the URL, so the runtime that owns the
+  // file travels beside it — without it a `file://` link shared by a remote
+  // workspace is resolved against the cloud API and 404s (SHO-625).
+  const fileAgentUrl = first(params.fileAgent) ?? null
+  const fileWorkspace = first(params.fileWorkspace) ?? null
+  const openFile = openFileRef
+    ? { ...openFileRef, agentUrl: fileAgentUrl, workspaceId: fileWorkspace }
+    : null
   const router = useRouter()
   const navigation = useNavigation()
   const activeToken = useRef({}).current
@@ -332,10 +343,20 @@ export default function ConversationScreen() {
    */
   const openShareFile = useCallback(
     (target: ShareFileTarget) =>
-      router.setParams({ file: target.href, project: undefined, files: undefined, doc: undefined } as any),
+      router.setParams({
+        file: target.href,
+        fileAgent: target.agentUrl ?? undefined,
+        fileWorkspace: target.workspaceId ?? undefined,
+        project: undefined,
+        files: undefined,
+        doc: undefined,
+      } as any),
     [router],
   )
-  const closeShareFile = useCallback(() => router.setParams({ file: undefined } as any), [router])
+  const closeShareFile = useCallback(
+    () => router.setParams({ file: undefined, fileAgent: undefined, fileWorkspace: undefined } as any),
+    [router],
+  )
   /**
    * Open a person's profile. Wide screens get the side pane and narrow ones
    * push the full page, the same split every other pane uses.

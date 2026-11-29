@@ -7,6 +7,8 @@
 
 import { describe, expect, test } from "bun:test"
 import {
+  desktopLocalPath,
+  desktopLoopbackShareRoute,
   localFileHref,
   parseInAppFileHref,
   parseLocalFileHref,
@@ -175,5 +177,80 @@ describe("local file links (desktop share_file)", () => {
     expect(parseInAppFileHref("file:///Users/me/report.pdf", HOSTS)?.kind).toBe("local")
     expect(parseInAppFileHref(`/api/f/${token()}`, HOSTS)?.kind).toBe("share")
     expect(parseInAppFileHref("/api/chat-attachments/k/f.txt", HOSTS)?.kind).toBe("stored")
+  })
+})
+
+describe("a desktop-implicit link (SHO-625)", () => {
+  test("desktopLocalPath answers the absolute path of a file:// share", () => {
+    const ref = parseLocalFileHref("file:///Users/me/out/report.pdf")!
+    expect(desktopLocalPath(ref)).toBe("/Users/me/out/report.pdf")
+    // From the href alone, when the ref no longer carries the decoded path.
+    expect(desktopLocalPath({ kind: "local", href: ref.href })).toBe("/Users/me/out/report.pdf")
+  })
+
+  test("desktopLocalPath ignores every other kind, and a relative path", () => {
+    expect(desktopLocalPath({ kind: "share", href: `/api/f/${token()}`, path: "/x/y.png" })).toBeNull()
+    expect(desktopLocalPath({ kind: "local", href: "/api/local-files?path=relative.png" })).toBeNull()
+    expect(desktopLocalPath({ kind: "local", href: "/api/local-files" })).toBeNull()
+  })
+
+  test("desktopLocalPath takes a Windows drive path, and normalises its separators (SHO-630)", () => {
+    // A Windows host mints `file:///C:/…`: the drive letter is the anchor, so
+    // it is absolute without a leading separator.
+    expect(desktopLocalPath(parseLocalFileHref("file:///C:/Users/me/out/clip.mp4")!)).toBe(
+      "C:/Users/me/out/clip.mp4",
+    )
+    expect(
+      desktopLocalPath({ kind: "local", href: "/api/local-files?path=C%3A%5CUsers%5Cme%5Ca%20b.png" }),
+    ).toBe("C:/Users/me/a b.png")
+    expect(desktopLocalPath({ kind: "local", href: "x", path: "C:\\Users\\me\\a b.png" })).toBe(
+      "C:/Users/me/a b.png",
+    )
+    // A bare drive name is not a path.
+    expect(desktopLocalPath({ kind: "local", href: "/api/local-files?path=C%3A" })).toBeNull()
+  })
+
+  test("a file outside the folders on this computer says so, not 'Path is outside'", () => {
+    expect(shareFileErrorText("forbidden_path")).toBe(
+      "This file is outside your Shogo folders on this computer",
+    )
+  })
+
+  test("an unreachable file names the machine that holds it, when known", () => {
+    expect(shareFileErrorText("local_file_on_other_device", null, "Russell's PC")).toBe(
+      "This file is on Russell's PC, outside its workspace. Open it there",
+    )
+    expect(shareFileErrorText("local_file_on_other_device")).toContain(
+      "desktop that hosts this workspace",
+    )
+    expect(shareFileErrorText("runtime_unavailable", null, "Russell's PC")).toBe(
+      "Russell's PC is offline, retry",
+    )
+    expect(shareFileErrorText("runtime_unavailable")).toBe("Runtime unavailable, retry")
+  })
+
+  test("desktopLoopbackShareRoute answers the route of a token signed on a loopback host", () => {
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}?dl=1` })).toBe(
+      `/api/f/${token()}?dl=1`,
+    )
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `http://127.0.0.1:39100/f/${token()}` })).toBe(
+      `/f/${token()}`,
+    )
+  })
+
+  test("desktopLoopbackShareRoute leaves every link our own API serves alone", () => {
+    // The cloud's own token, a stored file, a lookalike host, a file:// share.
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `https://studio.shogo.ai/api/f/${token()}` })).toBeNull()
+    expect(desktopLoopbackShareRoute({ kind: "stored", href: "/api/chat-attachments/k/f.txt" })).toBeNull()
+    expect(desktopLoopbackShareRoute({ kind: "share", href: `https://localhost.evil.test/api/f/${token()}` })).toBeNull()
+    expect(desktopLoopbackShareRoute({ kind: "local", href: "/api/local-files?path=%2Fx.png" })).toBeNull()
+    // Same origin as the API this app talks to: it is already the machine.
+    expect(
+      desktopLoopbackShareRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}` }, "http://localhost:39100"),
+    ).toBeNull()
+  })
+
+  test("the message for a file that only another machine can read", () => {
+    expect(shareFileErrorText("local_file_on_other_device")).toContain("desktop")
   })
 })

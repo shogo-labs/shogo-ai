@@ -146,6 +146,7 @@ mock.module("../../chatImageActions", () => ({
 }))
 mock.module("../../../../lib/agent-image-source", () => ({
   useAgentImageSource: (url: string) => ({ uri: url }),
+  getAgentImageSource: (url: string) => ({ uri: url }),
 }))
 mock.module("../../../../lib/file-change-store", () => ({
   useFileChangeStore: () => ({ registerChange: () => {} }),
