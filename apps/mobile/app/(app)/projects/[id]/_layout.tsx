@@ -60,10 +60,7 @@ import { useDomainHttp } from "../../../../contexts/domain";
 import { authClient } from "../../../../lib/auth-client";
 import { API_URL, api, type RemoteHostStatus } from "../../../../lib/api";
 import { openWebAppSession } from "../../../../lib/openWebAppSession";
-import {
-  useWorkspaceBudgetToast,
-  WorkspaceCapacityCard,
-} from "../../../../components/project/WorkspaceBudgetNotice";
+import { useWorkspaceBudgetToast } from "../../../../components/project/WorkspaceBudgetNotice";
 import {
   chatSessionEvents,
   chatActivityEvents,
@@ -71,6 +68,13 @@ import {
 import { deliverPendingDesktopIslandNewChat } from "../../../../lib/desktop-island";
 import { onChatInsertRequested } from "../../../../lib/chat-insert-bus";
 import { workspaceProjectFilter } from "../../../../lib/project-load";
+import {
+  cachedProjectKey,
+  firstPaintProject,
+  peekCachedProject,
+  readCachedProject,
+  writeCachedProject,
+} from "../../../../lib/projects-cache";
 import { lifecycleNotificationKind } from "../../../../lib/notifications/lifecycle-click";
 import { canvasDisabledRedirect } from "../../../../lib/project-preview-tab";
 import { resolveActiveWorkspaceId } from "../../../../lib/workspace-store";
@@ -153,7 +157,11 @@ import { CanvasWebView } from "../../../../components/canvas/CanvasWebView";
 import { ComposePortPreview } from "../../../../components/project/ComposePortPreview";
 import { ExternalPreviewWebView } from "../../../../components/canvas/ExternalPreviewWebView";
 import { ProjectTopBar } from "../../../../components/project/ProjectTopBar";
-import { ProjectSurfaceHeader } from "../../../../components/project/ProjectSurfaceHeader";
+import { ProjectLoadingSurface } from "../../../../components/project/ProjectLoadingSurface";
+import {
+  RuntimeStartingPane,
+  isRuntimeBooting,
+} from "../../../../components/project/RuntimeStartingPane";
 import { SessionBreadcrumb } from "../../../../components/team-chat/SessionBreadcrumb";
 import { useTeamChatNav } from "../../../../components/team-chat/TeamChatSidebarProvider";
 import { useOpenAgentChat } from "../../../../lib/use-open-agent-chat";
@@ -514,6 +522,24 @@ export default observer(function ProjectLayout() {
   // Project state
   const [project, setProject] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
+  /**
+   * The row this device already holds for the project (SHO-581): the one the
+   * list just filled the collection with, or the copy kept from the last time
+   * the project was opened. It paints the header and the surface while
+   * `GET /api/projects/:id` is in flight, and never replaces the network
+   * answer — `firstPaintProject` prefers the loaded row.
+   */
+  const projectRowCacheKey = cachedProjectKey(user?.id, API_URL, projectId);
+  const [cachedProjectRow, setCachedProjectRow] = useState<any>(() =>
+    peekCachedProject<any>(projectRowCacheKey)
+  );
+  /**
+   * A load that ran out of retries. The screen keeps drawing its surface and
+   * offers a retry here instead of bouncing home (SHO-581).
+   */
+  const [projectLoadError, setProjectLoadError] = useState<string | null>(null);
+  /** Bumped by the retry button, which re-runs the load effect. */
+  const [loadRetryNonce, setLoadRetryNonce] = useState(0);
 
   // "Message agent": the project is an agent in the workspace's team chat, so
   // from here you can jump to a DM with it (the same thread as the DMs tab).
@@ -1491,6 +1517,7 @@ export default observer(function ProjectLayout() {
     const loadProject = async (attempt = 1): Promise<void> => {
       if (cancelled) return;
       setIsLoading(true);
+      setProjectLoadError(null);
       csMark("project:load:start", { attempt });
 
       try {
@@ -1527,15 +1554,18 @@ export default observer(function ProjectLayout() {
         if (proj) {
           setProject(proj);
           setIsLoading(false);
+          writeCachedProject(projectRowCacheKey, proj);
         } else if (attempt < MAX_RETRIES) {
           await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * attempt));
           return loadProject(attempt + 1);
         } else {
+          // The row never answered. Keep the surface and offer a retry here
+          // rather than dropping the person back on the list (SHO-581).
           console.warn(
-            "[ProjectLayout] Project not found after retries, redirecting home:",
+            "[ProjectLayout] Project not found after retries:",
             projectId
           );
-          router.replace("/(app)");
+          setProjectLoadError("The project didn't load. Check your connection and try again.");
         }
       } catch (err: any) {
         if (cancelled) return;
@@ -1555,7 +1585,11 @@ export default observer(function ProjectLayout() {
           return loadProject(attempt + 1);
         }
         console.error("[ProjectLayout] Failed to load project:", err);
-        router.replace("/(app)");
+        setProjectLoadError(
+          err?.message?.includes("Network request failed")
+            ? "We couldn't reach the server. Check your connection and try again."
+            : "We couldn't load this project. Try again in a moment."
+        );
       }
     };
 
@@ -1563,7 +1597,30 @@ export default observer(function ProjectLayout() {
     return () => {
       cancelled = true;
     };
-  }, [projectId, domainsReady, store, user?.id]);
+  }, [projectId, domainsReady, store, user?.id, loadRetryNonce, projectRowCacheKey]);
+
+  // Paint from the row already on the device while the network answers
+  // (SHO-581). `peek` is the same-session mirror; `read` is what an earlier run
+  // of the app left behind (a relaunch offline). The network answer is written
+  // back by the load effect above.
+  useEffect(() => {
+    setCachedProjectRow(peekCachedProject<any>(projectRowCacheKey));
+    if (!projectRowCacheKey) return;
+    let cancelled = false;
+    void readCachedProject<any>(projectRowCacheKey).then((row) => {
+      if (!cancelled && row) setCachedProjectRow(row);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectRowCacheKey]);
+
+  /** Retry re-runs the load effect; the surface keeps drawing while it does. */
+  const retryProjectLoad = useCallback(() => {
+    setProjectLoadError(null);
+    setIsLoading(true);
+    setLoadRetryNonce((nonce) => nonce + 1);
+  }, []);
 
   // Persist last chat session to AsyncStorage
   useEffect(() => {
@@ -3637,17 +3694,36 @@ export default observer(function ProjectLayout() {
     [projectId]
   );
 
-  // Loading state. We also gate on `runtimeReady` so the panels never
-  // render with stale URLs — see `useAgentUrl` for the polling contract.
+  // Loading state. Only the project row gates the whole page now (SHO-605):
+  // the chat reads its history straight from the API and its turns go through
+  // the API's agent-proxy, which waits for a cold runtime itself — so the
+  // runtime gate belongs to the panels that take `agentUrl` (canvas, preview,
+  // IDE, files, …). Those are replaced by `RuntimeStartingPane` in the right
+  // panel area while the runtime boots; the chat and the header draw now.
+  // See `useAgentUrl` for the polling contract.
+  //
   // Keep this as data for the final render branch instead of returning here:
   // direct new-window loads start in this state, and returning before later
   // hooks causes React hook-order error #310 when the project finishes loading.
-  const projectRouteLoading =
-    isLoading || !project || (!remoteProjectAgentBaseUrl && !runtimeReady);
-  const stillBootingRuntime =
-    !isLoading && !!project && !remoteProjectAgentBaseUrl && !runtimeReady;
-  const showStalledRecovery =
-    stillBootingRuntime && (runtimeStalled || !!runtimeError);
+  const projectRouteLoading = isLoading || !project;
+  const runtimeBooting =
+    !isLoading &&
+    !!project &&
+    isRuntimeBooting({
+      remoteAgentBaseUrl: remoteProjectAgentBaseUrl,
+      runtimeReady,
+    });
+  /**
+   * The row the loading surface draws from (SHO-581): the network answer once it
+   * is in, otherwise the collection the projects list just filled, otherwise
+   * the copy kept on the device from the last time this project was opened.
+   */
+  const firstPaintRow = firstPaintProject<any>(
+    cachedProjectRow ??
+      projects?.all?.find((candidate: any) => candidate.id === projectId) ??
+      null,
+    project
+  );
 
   /**
    * No tabs are open and we've finished hydrating from storage. This is the
@@ -3742,6 +3818,11 @@ export default observer(function ProjectLayout() {
                 })}
                 isActive={isActive}
                 localAgentUrl={remoteProjectAgentBaseUrl ?? undefined}
+                // A cold runtime: the chat's history is API-only, but its turns
+                // and probes go through the agent-proxy and would sit for the
+                // whole boot, so sends queue in the panel until it is ready
+                // (SHO-605).
+                runtimeStarting={runtimeBooting}
                 initialMessage={
                   isInitialSession
                     ? capturedInitialMessage
@@ -3979,83 +4060,20 @@ export default observer(function ProjectLayout() {
     return (
       <>
         <Stack.Screen options={HIDDEN_HEADER_OPTIONS} />
-        {/* A phone enters the project on this page, so keep the way back and
-            the name on screen while it loads instead of a bare spinner. */}
-        <ProjectSurfaceHeader projectId={projectId} />
-        <View className="flex-1 bg-background items-center justify-center px-6">
-          {!showStalledRecovery && (
-            <>
-              <Spinner size="large" />
-              <Text className="text-muted-foreground mt-3 text-sm">
-                {stillBootingRuntime
-                  ? "Starting your project…"
-                  : "Loading project..."}
-              </Text>
-            </>
-          )}
-          {showStalledRecovery && runtimeCapacity && (
-            <WorkspaceCapacityCard
-              capacity={runtimeCapacity}
-              onRetry={() => retryAgentUrl()}
-              onBack={() =>
-                router.canGoBack() ? router.back() : router.replace("/(app)")
-              }
-            />
-          )}
-          {showStalledRecovery && !runtimeCapacity && (
-            <View className="w-full max-w-sm gap-3 items-center">
-              <Spinner size="small" />
-              <Text className="text-foreground text-base font-semibold text-center">
-                This is taking longer than expected
-              </Text>
-              <Text className="text-muted-foreground text-sm text-center">
-                {runtimeError
-                  ? `We couldn't reach your project's runtime${
-                      runtimeLastStatus ? ` (${runtimeLastStatus})` : ""
-                    }. Check your connection or try again.`
-                  : "Your project runtime is still warming up. You can keep waiting, retry, or open it on the web."}
-              </Text>
-              <View className="flex-row flex-wrap gap-2 mt-2 justify-center">
-                <Pressable
-                  onPress={() => retryAgentUrl()}
-                  className="px-4 py-2 rounded-md border border-border active:bg-muted"
-                  accessibilityLabel="Retry connecting to your project"
-                >
-                  <Text className="text-foreground text-sm font-medium">
-                    Try again
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() =>
-                    router.canGoBack()
-                      ? router.back()
-                      : router.replace("/(app)")
-                  }
-                  className="px-4 py-2 rounded-md border border-border active:bg-muted"
-                  accessibilityLabel="Go back to projects list"
-                >
-                  <Text className="text-foreground text-sm font-medium">
-                    Go back
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    void openWebAppSession(`/projects/${projectId}`).catch(
-                      (err) =>
-                        console.warn("[ProjectLayout] open-on-web failed:", err)
-                    );
-                  }}
-                  className="px-4 py-2 rounded-md bg-primary active:bg-primary/80"
-                  accessibilityLabel="Open this project on the web"
-                >
-                  <Text className="text-primary-foreground text-sm font-medium">
-                    Open on web
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          )}
-        </View>
+        {/* A phone enters the project on this page, so the way back, the name,
+            the tab strip and the chat panel are all drawn while the row is
+            still in flight (SHO-581). The runtime is no longer part of this
+            wait: it gates the right panel only, through
+            `RuntimeStartingPane` (SHO-605). */}
+        <ProjectLoadingSurface
+          projectId={projectId}
+          title={firstPaintRow?.name}
+          loadError={projectLoadError}
+          onRetryLoad={retryProjectLoad}
+          onBack={() =>
+            router.canGoBack() ? router.back() : router.replace("/(app)")
+          }
+        />
       </>
     );
   }
@@ -4582,6 +4600,32 @@ export default observer(function ProjectLayout() {
                 )}
                 style={nativePhoneCanvasFrame ? nativePhoneFill : undefined}
               >
+                {runtimeBooting ? (
+                  // Every panel under the drawer takes `agentUrl`, so none of
+                  // them may mount against a runtime that is still booting.
+                  // The chat beside this column does not need it and is drawn
+                  // (SHO-605).
+                  <RuntimeStartingPane
+                    capacity={runtimeCapacity}
+                    stalled={runtimeStalled}
+                    error={runtimeError}
+                    lastStatus={runtimeLastStatus}
+                    onRetry={() => retryAgentUrl()}
+                    onBack={() =>
+                      router.canGoBack() ? router.back() : router.replace("/(app)")
+                    }
+                    onOpenWeb={() => {
+                      void openWebAppSession(`/projects/${projectId}`).catch(
+                        (err) => {
+                          console.warn(
+                            "[ProjectLayout] open-on-web failed:",
+                            err
+                          );
+                        }
+                      );
+                    }}
+                  />
+                ) : (
                 <DrawerHost
                   projectId={projectId ?? null}
                   agentUrl={agentUrl ?? null}
@@ -5061,6 +5105,7 @@ export default observer(function ProjectLayout() {
                     </PanelErrorBoundary>
                   </View>
                 </DrawerHost>
+                )}
               </View>
 
               {nativePhonePlansOverlay && (

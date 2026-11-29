@@ -34,10 +34,13 @@ import { DataDriveProvisioner, WORKSPACE_DRIVE_SUFFIX } from './data-drive'
 import { hostFullness, resolveMemReserveMiB, selectEvictionVictim } from './evict'
 import { FcApi } from './fc-api'
 import { FirecrackerVMManager, readSerialTail, serialLastLine, type FcVmHandle, type FcSnapshot } from './firecracker-vm-manager'
-import { planEvictions, type EvictionCandidate } from './gc-policy'
+import { headroomPctFor, planEvictions, type EvictionCandidate } from './gc-policy'
 import { hostMemory } from './host-memory'
 import { hostKsm, type KsmCounters } from './host-ksm'
 import { LiveRegistry, pidAlive, type MemberDataState } from './live-registry'
+import type { BunFile } from 'bun'
+import { archiveBodySize, type ArchiveBody } from './archive-body'
+import { memProbe } from './mem-probe'
 import { M, metrics } from './metrics'
 import { tapIndex, existingTapIndices, TAP_NET_CAPACITY, type VmNet } from './net'
 import {
@@ -97,6 +100,7 @@ import {
 import { getRootfsPrev, getRootfsWatch, keptRootfsImage, reportColdBoot, stagedRootfsPath, type KeptImageName } from './self-update'
 import type { ArchiveRef } from './archive-ref'
 import { describeHomeStateArchive, uploadHomeStateGuarded } from './home-state-archive'
+import type { QuarantineBookkeeping, QuarantineState } from './quarantine'
 
 /**
  * How long a presigned hydrate URL stays valid.
@@ -147,6 +151,39 @@ export class RepoBundleLfsPushError extends Error {}
  * (SHO-442). Never a reason to fall back to the tarball.
  */
 export class RepoBundleLfsPendingError extends Error {}
+
+/**
+ * The guest's `.git` is CORRUPT (`bad object` / `missing blob` on the export's
+ * rev-list). Distinct from a transient LFS/network failure because no retry
+ * repairs it: the same objects are still missing next time. Retrying it every
+ * ten minutes re-exported and re-quarantined 525 MB for six days (SHO-584), so
+ * the pool blocks rotation on it instead (see `noteRepoCorrupt`).
+ */
+export class RepoCorruptError extends Error {}
+
+/** The guest's own code for that state, in the export's 503 body. */
+export const REPO_CORRUPT_CODE = 'repo-corrupt'
+
+/** The guest's `code`/`reason` from a failed export body, best-effort. */
+function exportFailureCode(body: string): { code?: string; reason?: string } {
+  try {
+    const parsed = JSON.parse(body) as { code?: unknown; reason?: unknown }
+    return {
+      code: typeof parsed.code === 'string' ? parsed.code : undefined,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+    }
+  } catch {
+    return {}
+  }
+}
+
+/** True when a failed export body says the repository itself is corrupt. */
+function isRepoCorrupt(body: string): boolean {
+  const { code, reason } = exportFailureCode(body)
+  if (code === REPO_CORRUPT_CODE || reason === REPO_CORRUPT_CODE) return true
+  // A guest too old to send the code still names the damage in the message.
+  return /\bbad object\b|\bmissing blob\b|\bcorrupt\b/i.test(body)
+}
 
 /**
  * A stop was refused because the VM's current HEAD is not in the durable repo
@@ -1057,6 +1094,31 @@ export interface AssignedVm {
   apiUnhealthyProjects?: string[]
   /** Observe-mode watchdog already logged this unhealthy episode. */
   apiWatchdogObserved?: boolean
+  /**
+   * `conflict/` bookkeeping: the last copy per archive kind (for dedupe) and the
+   * number written today against this project's daily cap. Persisted so an agent
+   * restart does not reset the cap — twelve restarts a day would otherwise mean
+   * twelve fresh caps and the same unbounded loop (SHO-584).
+   */
+  quarantine?: QuarantineState
+  /**
+   * Whether the open that created this VM ever finished hydrating (SHO-584).
+   * `'opening'` is written BEFORE any hydrate runs, so an entry still carrying
+   * it was cut off — its source/data/home/repo are a partial tree, never a
+   * workspace to back up over the durable one.
+   */
+  openState?: 'opening' | 'ready'
+  /**
+   * The guest reported its `.git` as corrupt (`bad object` / `missing blob` on
+   * the export's rev-list). Permanent for this VM: no retry repairs it, so
+   * rotation is blocked instead of re-exporting 525 MB every ten minutes
+   * (SHO-584). Persisted so an adopt does not reset the retry clock.
+   */
+  repoCorruptFailure?: { code: string; message: string; since: number; attempts: number; retryAt: number }
+  /** Rollout rotation waits until then after an aborted attempt. Persisted (SHO-584). */
+  rotateRetryAt?: number
+  /** Rotation has given up on this VM's rootfs, and why. Persisted (SHO-584). */
+  rotationBlocked?: { reason: string; since: number }
 }
 
 /**
@@ -1149,7 +1211,7 @@ export interface GuestExportError extends Error {
 }
 
 /** What `/pool/export-data` gave back: bytes, or why it gave none. */
-type DataExportResult = { bytes: Uint8Array; tag: string | null } | 'unchanged' | 'unsupported' | null
+type DataExportResult = { body: ArchiveBody; tag: string | null } | 'unchanged' | 'unsupported' | null
 
 /**
  * Turn a failed `/pool/export-data` reply into an error, keeping the guest's
@@ -1243,6 +1305,14 @@ export interface SuspendedVm {
    * Absent on snapshots taken before this shipped.
    */
   suspendReason?: SuspendReason
+  /**
+   * A *final* backup (source, writable data, home, published data) failed while
+   * this snapshot was being taken. The snapshot is still the primary resume
+   * path, so it was kept — but it may then be the only copy of the last few
+   * seconds of work, which is why the GC will not evict it on a host with no
+   * durable snapshot store.
+   */
+  durableBackupIncomplete?: boolean
 }
 
 export interface GcReport {
@@ -1665,6 +1735,7 @@ export class MetalWarmPool {
       partBytes: cfg.hydrateProxyPartBytes,
       concurrency: cfg.s3GetConcurrency,
       maxConcurrent: cfg.hydrateProxyMaxConcurrent,
+      maxInFlightBytes: cfg.hydrateProxyMaxInFlightBytes,
       // Only the window to REDEEM, which the guest does within a second of
       // being handed the URL; the transfer itself is unbounded by this because
       // redeeming consumes the grant. Deliberately far shorter than the
@@ -2098,6 +2169,7 @@ export class MetalWarmPool {
   async adopt(): Promise<{ adopted: string[]; reaped: number }> {
     const adoptedIds = new Set<string>()
     const adoptedProjects: string[] = []
+    const midOpen: AssignedVm[] = []
     for (const e of this.live.all()) {
       if (this.assigned.has(e.projectId)) continue // already tracked (defensive)
       if (!pidAlive(e.pid) || !existsSync(e.socketPath)) {
@@ -2197,9 +2269,28 @@ export class MetalWarmPool {
         stateSince: e.stateSince ?? e.assignedAt,
         repoLinked: e.repoLinked,
         lastHealthOk: healthy,
+        quarantine: e.quarantine,
+        openState: e.openState,
+        // A person's activity before the restart decides whether a mid-open VM
+        // may be retired (SHO-584): their work exists only in that guest.
+        userSeenSinceAssign: e.userSeenSinceAssign,
+        repoCorruptFailure: e.repoCorruptFailure,
+        rotateRetryAt: e.rotateRetryAt,
+        rotationBlocked: e.rotationBlocked,
+        refuseCount: e.refuseCount,
+        refusedSince: e.refusedSince,
+        refuseRetryAt: e.refuseRetryAt,
+        refusalLogged: e.refusalLogged,
       })
       adoptedIds.add(e.vmId)
       adoptedProjects.push(e.projectId)
+      // The assign that created this VM never finished hydrating (SHO-584). Its
+      // tree is a partial hydrate — source, database, home and `.git` are only
+      // some of what they should be, and it carries no lineage. Adopting it as a
+      // normal assigned VM is how one 525 MB half-open VM spent six days writing
+      // 10,391 quarantine copies because it could never back up and therefore
+      // could never stop.
+      if (e.openState === 'opening') midOpen.push(this.assigned.get(e.projectId)!)
     }
     // Every id the pool owns, not just the adopted ones: a fill that started
     // while these health probes were running (a claim, the reaper tick's
@@ -2212,7 +2303,61 @@ export class MetalWarmPool {
     if (adoptedProjects.length) {
       console.log(`[pool] adopted ${adoptedProjects.length} live microVM(s) across restart: ${adoptedProjects.join(', ')}`)
     }
+    for (const a of midOpen) await this.handleAdoptedMidOpen(a)
     return { adopted: adoptedProjects, reaped }
+  }
+
+  /**
+   * An adopted VM whose open never finished (SHO-584).
+   *
+   * Every archive it would write is marked untrusted FIRST, so nothing it holds
+   * can reach the durable backups however this ends. Then:
+   *   - no person has used it → retire it without a snapshot, after one
+   *     quarantine copy. The durable backup is the truth (that is what the
+   *     interrupted open was hydrating when it was cut off), so the next open
+   *     cold-boots from it instead of resuming a half tree.
+   *   - a person has used it → keep it running and alert. Their work exists only
+   *     in this guest, so destroying it is not ours to decide.
+   */
+  private async handleAdoptedMidOpen(a: AssignedVm): Promise<void> {
+    const reason =
+      'adopted mid-open: the assign that created this VM was cut off by a restart, so its tree is a partial hydrate'
+    metrics.inc(M.midOpenAdopted)
+    this.distrustSource(a, reason)
+    this.distrustData(a, reason)
+    this.distrustHome(a, reason)
+    this.distrustRepo(a, reason)
+    // `ws:` runtimes keep their writable state per member, not on the VM.
+    for (const id of a.workspaceMemberIds ?? []) {
+      const member = this.memberDataState(a, id)
+      member.sourceUntrustedReason ??= reason
+      member.untrustedReason ??= reason
+    }
+    a.repoHydratePending = false
+    a.openState = undefined
+    this.writeLive(a)
+    if (a.userSeenSinceAssign) {
+      console.error(
+        `[pool] adopted ${a.projectId} MID-OPEN but a person has used it since — keeping it running and NOT ` +
+          `retiring it. Every one of its exports goes to conflict/ until it is healed; the durable backups ` +
+          `are untouched.`,
+      )
+      return
+    }
+    const steps: RecycleStep[] = []
+    try {
+      await this.backupForRecycle(a, steps, { reason: 'adopted-mid-open' })
+    } catch (err: any) {
+      console.error(`[pool] mid-open retirement of ${a.projectId}: backup pass ended early:`, err?.message ?? err)
+    }
+    this.closeMeter(a)
+    this.assigned.delete(a.projectId)
+    this.live.remove(a.projectId)
+    await this.mgr.stopVM(a.handle).catch(() => {})
+    console.error(
+      `[pool] RETIRED ${a.projectId} (adopted mid-open, no user activity): stopped without a snapshot so its ` +
+        `next open cold-boots from the durable backup. Steps: ${JSON.stringify(steps)}`,
+    )
   }
 
   /**
@@ -2228,6 +2373,17 @@ export class MetalWarmPool {
     for (const vm of this.available) await this.mgr.stopVM(vm.handle).catch(() => {})
     this.available = []
     return { releasedWarm, keptAssigned: this.assigned.size }
+  }
+
+  /**
+   * A person used this VM since its assign: record it, and persist it so an
+   * adopt-after-restart can still tell "a person's work exists only here" from
+   * "nobody has touched it" (SHO-584).
+   */
+  private noteUserSeen(a: AssignedVm): void {
+    if (a.userSeenSinceAssign) return
+    a.userSeenSinceAssign = true
+    this.writeLive(a)
   }
 
   /** Persist an assigned VM's connection info so the next instance can adopt it. */
@@ -2269,8 +2425,33 @@ export class MetalWarmPool {
       sourceUntrustedReason: a.sourceUntrustedReason,
       stateSince: a.stateSince,
       repoLinked: a.repoLinked,
+      quarantine: a.quarantine,
+      openState: a.openState,
+      userSeenSinceAssign: a.userSeenSinceAssign,
+      repoCorruptFailure: a.repoCorruptFailure,
+      rotateRetryAt: a.rotateRetryAt,
+      rotationBlocked: a.rotationBlocked,
+      refuseCount: a.refuseCount,
+      refusedSince: a.refusedSince,
+      refuseRetryAt: a.refuseRetryAt,
+      refusalLogged: a.refusalLogged,
       v: 1,
     })
+  }
+
+  /**
+   * The dedupe slots + daily cap for this VM's `conflict/` writes (SHO-584).
+   * One bookkeeping object, persisted with the live entry, shared by all four
+   * archive writers so a project's cap counts them together.
+   */
+  private quarantineFor(a: AssignedVm): QuarantineBookkeeping {
+    return {
+      state: a.quarantine,
+      onChange: (state: QuarantineState) => {
+        a.quarantine = state
+        this.writeLive(a)
+      },
+    }
   }
 
   /**
@@ -2458,19 +2639,23 @@ export class MetalWarmPool {
     const bytes = await this.fetchExport(assigned.handle, assigned.runtimeToken, destDir)
     let outcome: 'exported' | 'conflict' | 'empty' = 'empty'
     let detail: string | undefined
-    if (bytes) {
-      const stored = await this.storeMemberSource(assigned, projectId, bytes)
-      if (stored.ok) {
-        outcome = 'exported'
-        detail = stored.outcome.status
-      } else if (stored.outcome.status === 'conflict' && stored.outcome.quarantineKey) {
-        outcome = 'conflict'
-        detail = `quarantined at ${stored.outcome.quarantineKey}`
-      } else {
-        throw new Error(
-          `source export of ${projectId} from ${assigned.projectId} is not durable (${stored.outcome.status}); left mounted`,
-        )
+    try {
+      if (bytes) {
+        const stored = await this.storeMemberSource(assigned, projectId, bytes)
+        if (stored.ok) {
+          outcome = 'exported'
+          detail = stored.outcome.status
+        } else if (stored.outcome.status === 'conflict' && stored.outcome.quarantineKey) {
+          outcome = 'conflict'
+          detail = `quarantined at ${stored.outcome.quarantineKey}`
+        } else {
+          throw new Error(
+            `source export of ${projectId} from ${assigned.projectId} is not durable (${stored.outcome.status}); left mounted`,
+          )
+        }
       }
+    } finally {
+      this.disposeExport(bytes)
     }
     const slot = this.memberDataSlot(assigned, projectId, destDir)
     await this.dataFlight
@@ -2923,6 +3108,11 @@ export class MetalWarmPool {
       // below iff hydrate applies real source; a hydrate that CAN'T confirm the
       // template is correct fails the open rather than leave a mislabeled VM.
       workspaceOrigin: 'template',
+      // Written BEFORE any hydrate runs, and cleared only when the open is
+      // complete. A restart that adopts this entry with `'opening'` still on it
+      // therefore knows the tree is a partial hydrate, not a workspace — the
+      // 525 MB half-open VM that could never back up or suspend (SHO-584).
+      openState: 'opening',
     }
     this.assigned.set(projectId, a)
     this.writeLive(a)
@@ -3120,6 +3310,11 @@ export class MetalWarmPool {
         ),
       )
     }
+    // The open is complete: every archive this VM may ever write over has been
+    // hydrated (or explicitly distrusted), so an adopt from here on is a normal
+    // VM. Anything that adopts the entry BEFORE this line sees a partial tree.
+    a.openState = 'ready'
+    this.writeLive(a)
     return a
   }
 
@@ -3198,7 +3393,7 @@ export class MetalWarmPool {
     destDir?: string,
   ): Promise<void> {
     const token = env.RUNTIME_AUTH_SECRET
-    const auth = token ? { Authorization: `Bearer ${token}` } : {}
+    const auth: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
     const budgetMs = this.hydrateBudgetMs(ref.bytes)
 
     const proxied = this.hydrateProxy.mint({
@@ -3301,8 +3496,10 @@ export class MetalWarmPool {
    * `protected` seam so tests can inject bytes (or null) without a live guest.
    * Returns null when the guest reports nothing to back up (204, empty project).
    */
-  protected async fetchExport(handle: FcVmHandle, token?: string, dir?: string): Promise<Uint8Array | null> {
+  protected async fetchExport(handle: FcVmHandle, token?: string, dir?: string): Promise<ArchiveBody | null> {
     const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const mem = memProbe.begin('spool:source', handle.id)
+    let bytes = 0
     try {
       const res = await fetch(`${handle.agentUrl}/pool/export`, {
         method: 'POST',
@@ -3315,8 +3512,16 @@ export class MetalWarmPool {
       })
       if (res.status === 204) return null
       if (!res.ok) throw new Error(`/pool/export failed (${res.status}): ${await res.text()}`)
-      const buf = await res.arrayBuffer()
-      return buf.byteLength ? new Uint8Array(buf) : null
+      memProbe.held(mem, Number(res.headers.get('content-length')) || 0)
+      const body = await this.spoolExport(
+        res,
+        handle,
+        'source',
+        `source ${handle.id}${dir ? ` ${dir}` : ''}`,
+        this.cfg.exportSourceMaxBytes,
+      )
+      bytes = body ? archiveBodySize(body) : 0
+      return body
     } catch (err) {
       // A read that stopped early — deadline, or a body the guest is still
       // sending — must be torn down, not merely abandoned: the guest only
@@ -3325,6 +3530,7 @@ export class MetalWarmPool {
       throw err
     } finally {
       dl.dispose()
+      memProbe.end(mem, bytes)
     }
   }
 
@@ -3344,8 +3550,13 @@ export class MetalWarmPool {
    */
   protected uploadBackupGuarded(
     projectId: string,
-    bytes: Uint8Array,
-    opts: { parentEtag?: string; adoptWhenUnknown?: boolean; untrusted?: boolean },
+    bytes: ArchiveBody,
+    opts: {
+      parentEtag?: string
+      adoptWhenUnknown?: boolean
+      untrusted?: boolean
+      quarantine?: QuarantineBookkeeping
+    },
   ): Promise<BackupWriteOutcome> {
     return uploadWorkspaceArchiveGuarded(projectId, bytes, opts, this.cfg)
   }
@@ -3368,26 +3579,101 @@ export class MetalWarmPool {
     if (publishedSourceId(a.projectId)) return 'empty'
     return this.sourceLock.run(a.projectId, async () => {
       const bytes = await this.fetchExport(a.handle, a.runtimeToken)
-      if (!bytes) {
-        console.log(`[pool] no source to back up for ${a.projectId} (empty/new workspace)`)
-        return 'empty'
+      try {
+        if (!bytes) {
+          console.log(`[pool] no source to back up for ${a.projectId} (empty/new workspace)`)
+          return 'empty'
+        }
+        const outcome = await this.storeSource(a, bytes)
+        return outcome
+      } finally {
+        this.disposeExport(bytes)
       }
-      return this.storeSource(a, bytes)
     })
+  }
+
+  /**
+   * Spool one guest export to disk and hand back the file, or null when the
+   * guest produced nothing.
+   *
+   * Every export goes through here (SHO-593). The guest packs its archive into
+   * a file and streams it, so writing it back out to a file costs one chunk of
+   * memory at a time however large it is — the same shape the repo export has
+   * always used. `spoolResponse` enforces a ceiling while it writes, and cancels
+   * the read the moment that ceiling is passed, so a runaway guest is cut off
+   * rather than buffered. The ceiling is per kind: `exportSourceMaxBytes` for a
+   * source archive (workspace storage, no store limit — the biggest real one is
+   * 4.33 GiB) and `exportMaxBytes` for writable state and home, which is the
+   * store's own 4 GiB.
+   */
+  private async spoolExport(
+    res: Response,
+    handle: FcVmHandle,
+    kind: string,
+    label: string,
+    capBytes: number = this.cfg.exportMaxBytes,
+  ): Promise<BunFile | null> {
+    const path = this.exportSpoolPath(handle.id, kind)
+    let spooled: { size: number; sha256: string }
+    try {
+      spooled = await spoolResponse(res, path, capBytes)
+    } catch (err) {
+      rmSync(path, { force: true })
+      if (err instanceof ExportTooLargeError) {
+        metrics.inc(M.exportTooLarge)
+        console.error(
+          `[pool] refusing ${label}: ${err.message} — nothing was held; the durable backup is left in place`,
+        )
+      }
+      throw err
+    }
+    if (!spooled.size) {
+      rmSync(path, { force: true })
+      return null
+    }
+    return Bun.file(path)
+  }
+
+  /**
+   * Drop a spooled export once its bytes are durable. In-memory bodies (tests,
+   * and the pre-spool callers) have nothing to clean up.
+   */
+  private disposeExport(body: ArchiveBody | null | undefined): void {
+    if (!body || body instanceof Uint8Array) return
+    const path = (body as BunFile).name
+    if (typeof path === 'string' && path.startsWith(this.exportSpoolDir)) rmSync(path, { force: true })
   }
 
   /**
    * Upload source bytes under the lineage guard. Returns true when the bytes
    * are durable somewhere — written, or diverted to a quarantine key.
    */
-  private async storeSourceBytes(a: AssignedVm, bytes: Uint8Array): Promise<boolean> {
+  private async storeSourceBytes(a: AssignedVm, bytes: ArchiveBody): Promise<boolean> {
     return (await this.storeSource(a, bytes)) !== 'lost'
   }
 
-  private async storeSource(a: AssignedVm, bytes: Uint8Array): Promise<'written' | 'quarantined' | 'lost'> {
+  /**
+   * Rescue path: the guest is gone and the source was extracted to disk. The
+   * file is read whole (there is no stream into the lineage guard), so the read
+   * is tracked — this is the one hold that has no size cap at all.
+   */
+  private async storeSourceBytesFromDisk(a: AssignedVm, path: string): Promise<boolean> {
+    const mem = memProbe.begin('rescue:disk', a.projectId)
+    let bytes = 0
+    try {
+      const buf = readFileSync(path)
+      bytes = buf.byteLength
+      return (await this.storeSource(a, new Uint8Array(buf))) !== 'lost'
+    } finally {
+      memProbe.end(mem, bytes)
+    }
+  }
+
+  private async storeSource(a: AssignedVm, bytes: ArchiveBody): Promise<'written' | 'quarantined' | 'lost'> {
     // Its source is the project's archive, which is already durable.
     if (publishedSourceId(a.projectId)) return 'written'
     const outcome = await this.uploadBackupGuarded(a.projectId, bytes, {
+      quarantine: this.quarantineFor(a),
       parentEtag: a.backupParentEtag,
       // Only a resumed legacy snapshot (origin 'snapshot' with no stamped ETag)
       // may overwrite an object it can't prove it descends from. A template
@@ -3400,7 +3686,7 @@ export class MetalWarmPool {
         metrics.inc(M.backupTemplatePromotion)
         console.log(
           `[pool] promoted real source over a template-shaped backup for ${a.projectId} ` +
-            `(${bytes.byteLength} bytes); replaced placeholder kept at ${outcome.supersededKey}`,
+            `(${archiveBodySize(bytes)} bytes); replaced placeholder kept at ${outcome.supersededKey}`,
         )
       // falls through — a promotion anchors lineage exactly like a normal write
       case 'created':
@@ -3411,14 +3697,14 @@ export class MetalWarmPool {
         a.backupParentEtag = outcome.etag ?? a.backupParentEtag
         a.workspaceOrigin = 'backup'
         this.writeLive(a)
-        console.log(`[pool] saved source backup for ${a.projectId} (${bytes.byteLength} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`)
+        console.log(`[pool] saved source backup for ${a.projectId} (${archiveBodySize(bytes)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`)
         return 'written'
       case 'conflict': {
         metrics.inc(M.backupConflict)
         if (outcome.reason === 'size-regression') metrics.inc(M.backupSizeRegression)
         const why =
           outcome.reason === 'size-regression'
-            ? `SIZE BACKSTOP tripped — this ${bytes.byteLength}-byte (template-shaped) export would have ` +
+            ? `SIZE BACKSTOP tripped — this ${archiveBodySize(bytes)}-byte (template-shaped) export would have ` +
               `collapsed a real durable backup; refusing to adopt/overwrite`
             : outcome.reason === 'untrusted'
               ? `its source tree is untrusted (${a.sourceUntrustedReason})`
@@ -3427,7 +3713,7 @@ export class MetalWarmPool {
               `(etag=${outcome.currentEtag ?? 'none'})`
         console.error(
           `[pool] REFUSED to overwrite durable backup for ${a.projectId} — ${why}. ` +
-            `Export quarantined at ${outcome.quarantineKey} (${bytes.byteLength} bytes) — ` +
+            `Export quarantined at ${outcome.quarantineKey} (${archiveBodySize(bytes)} bytes) — ` +
             `durable backup left intact.`,
         )
         return outcome.quarantineKey ? 'quarantined' : 'lost'
@@ -3506,8 +3792,9 @@ export class MetalWarmPool {
     const failed: Array<{ projectId: string; reason: string }> = []
     const { ids } = await this.workspaceMembersForBackup(a)
     for (const projectId of ids) {
+      let bytes: ArchiveBody | null = null
       try {
-        const bytes = await this.fetchExport(
+        bytes = await this.fetchExport(
           a.handle,
           a.runtimeToken,
           `/app/workspace/${projectId}`,
@@ -3520,13 +3807,15 @@ export class MetalWarmPool {
         }
         const { ok, outcome } = await this.storeMemberSource(a, projectId, bytes)
         if (ok) {
-          console.log(`[pool] saved workspace member backup for ${projectId} (${bytes.byteLength} bytes)`)
+          console.log(`[pool] saved workspace member backup for ${projectId} (${archiveBodySize(bytes)} bytes)`)
         } else {
           failed.push({ projectId, reason: `not promoted (${outcome.status})` })
         }
       } catch (error: any) {
         failed.push({ projectId, reason: error?.message ?? String(error) })
         console.error(`[pool] workspace member backup failed for ${projectId}:`, error?.message ?? error)
+      } finally {
+        this.disposeExport(bytes)
       }
     }
     return failed
@@ -3540,10 +3829,11 @@ export class MetalWarmPool {
   private async storeMemberSource(
     a: AssignedVm,
     memberId: string,
-    bytes: Uint8Array,
+    bytes: ArchiveBody,
   ): Promise<{ ok: boolean; outcome: BackupWriteOutcome }> {
     const state = this.memberDataState(a, memberId)
     const outcome = await this.uploadBackupGuarded(memberId, bytes, {
+      quarantine: this.quarantineFor(a),
       parentEtag: state.sourceParentEtag,
       // Unknown lineage is trusted only for the runtime's own project restored
       // from a snapshot that predates member stamping. A member this VM merely
@@ -3573,7 +3863,7 @@ export class MetalWarmPool {
               ? `this member's tree is untrusted (${state.sourceUntrustedReason})`
               : `lineage (parentEtag=${state.sourceParentEtag ?? 'none'}) does not match current ` +
                 `backup (etag=${outcome.currentEtag ?? 'none'})`) +
-            `. Export quarantined at ${outcome.quarantineKey} (${bytes.byteLength} bytes) — durable backup left intact.`,
+            `. Export quarantined at ${outcome.quarantineKey} (${archiveBodySize(bytes)} bytes) — durable backup left intact.`,
         )
         return { ok: false, outcome }
       default:
@@ -3741,6 +4031,8 @@ export class MetalWarmPool {
     dir?: string,
   ): Promise<DataExportResult> {
     const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const mem = memProbe.begin('spool:data', handle.id)
+    let bytes = 0
     try {
       const res = await fetch(`${handle.agentUrl}/pool/export-data`, {
         method: 'POST',
@@ -3758,22 +4050,30 @@ export class MetalWarmPool {
       // failure because it is permanent for this VM and must not be retried.
       if (res.status === 404) return 'unsupported'
       if (!res.ok) throw await exportError(res)
-      const buf = await res.arrayBuffer()
-      if (!buf.byteLength) return null
-      return { bytes: new Uint8Array(buf), tag: res.headers.get('etag') }
+      memProbe.held(mem, Number(res.headers.get('content-length')) || 0)
+      const body = await this.spoolExport(
+        res,
+        handle,
+        'data',
+        `writable state ${handle.id}${dir ? ` ${dir}` : ''}`,
+      )
+      bytes = body ? archiveBodySize(body) : 0
+      if (!body) return null
+      return { body, tag: res.headers.get('etag') }
     } catch (err) {
       dl.abort(err)
       throw err
     } finally {
       dl.dispose()
+      memProbe.end(mem, bytes)
     }
   }
 
   /** Guarded (conditional) upload of writable state. `protected` for tests. */
   protected uploadDataGuarded(
     projectId: string,
-    bytes: Uint8Array,
-    opts: { lineage: DataLineage; preserveOnRefusal?: boolean },
+    bytes: ArchiveBody,
+    opts: { lineage: DataLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
   ): Promise<DataWriteOutcome> {
     return uploadProjectDataGuarded(projectId, bytes, opts, this.cfg)
   }
@@ -3910,7 +4210,15 @@ export class MetalWarmPool {
     })
     if (res.status === 204) return null
     if (res.status === 404) return null
-    if (!res.ok) throw new Error(`/pool/export-repo failed (${res.status}): ${await res.text()}`)
+    if (!res.ok) {
+      // Both export paths classify here or nowhere: a corrupt `.git` must
+      // become RepoCorruptError whichever endpoint the guest answered on, or
+      // the pool would keep re-exporting 525 MB every sweep (SHO-584).
+      const text = await res.text()
+      const message = `/pool/export-repo failed (${res.status}): ${text}`
+      if (isRepoCorrupt(text)) throw new RepoCorruptError(message)
+      throw new Error(message)
+    }
     const path = this.exportSpoolPath(handle.id, 'repo')
     const dispose = () => rmSync(path, { force: true })
     let spooled: { size: number; sha256: string }
@@ -3947,17 +4255,84 @@ export class MetalWarmPool {
   protected uploadRepoGuarded(
     projectId: string,
     bytes: RepoBody,
-    opts: { lineage: RepoLineage; preserveOnRefusal?: boolean },
+    opts: { lineage: RepoLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
   ): Promise<RepoWriteOutcome> {
     return uploadRepoArchiveGuarded(projectId, bytes, opts, this.cfg)
   }
 
   async saveRepoToStore(a: AssignedVm): Promise<boolean> {
-    return this.repoFlight.run(a.projectId, () => this.saveRepoInner(a))
+    try {
+      const saved = await this.repoFlight.run(a.projectId, () => this.saveRepoInner(a))
+      // A repo that saves again is no longer corrupt: a heal (or the guest's own
+      // gc) can repair it, and keeping the block would pin the VM to its old
+      // rootfs for six hours at a time.
+      if (saved && a.repoCorruptFailure) {
+        a.repoCorruptFailure = undefined
+        this.writeLive(a)
+      }
+      return saved
+    } catch (err) {
+      // A corrupt `.git` is permanent for this VM, not a slow guest: record it so
+      // rotation blocks (SHO-584) instead of re-exporting every ten minutes.
+      if (err instanceof RepoCorruptError) this.noteRepoCorrupt(a, err.message)
+      throw err
+    }
+  }
+
+  /**
+   * Record that this VM's `.git` cannot be exported because the repository
+   * itself is corrupt (`bad object` / `missing blob`).
+   *
+   * Only the first failure of a streak alerts: a corrupt repo does not heal by
+   * being retried, and the fleet-wide signal (the counter, one journal line
+   * naming the project) is what a human acts on. The state is persisted so an
+   * adopt does not restart the clock, and `rotateStale` reads it to block
+   * rotation for {@link ROTATE_BLOCKED_RETRY_MS}.
+   */
+  private noteRepoCorrupt(a: AssignedVm, message: string, now = Date.now()): void {
+    const prev = a.repoCorruptFailure
+    a.repoCorruptFailure = {
+      code: REPO_CORRUPT_CODE,
+      message: message.slice(0, 500),
+      since: prev?.since ?? now,
+      attempts: (prev?.attempts ?? 0) + 1,
+      // Not tried again until this passes, even across a restart: retrying a
+      // corrupt repo is what produced the 525 MB-every-ten-minutes loop.
+      retryAt: now + ROTATE_BLOCKED_RETRY_MS,
+    }
+    this.writeLive(a)
+    if (prev) return
+    metrics.inc(M.repoCorrupt)
+    console.error(
+      `[pool] repo of ${a.projectId} is CORRUPT (${REPO_CORRUPT_CODE}): ${a.repoCorruptFailure.message}. ` +
+        `Its git history cannot be exported until the guest's .git is repaired; rotation will not retry it ` +
+        `every pass, and its exports are not re-attempted until then.`,
+    )
+  }
+
+  /**
+   * Export this VM's `.git`, classifying a CORRUPT repository on the way out.
+   *
+   * The single funnel for both export paths (the tarball/bundle writer and a
+   * recycle's final backup), so whichever one meets `bad object` records the
+   * same persistent block instead of only the tarball path noticing (SHO-584).
+   */
+  private async exportRepoOf(a: AssignedVm, opts: { skipLfsPush?: boolean } = {}): Promise<RepoExport | null> {
+    try {
+      return await this.fetchRepoExport(a.handle, a.runtimeToken, opts)
+    } catch (err) {
+      if (err instanceof RepoCorruptError) this.noteRepoCorrupt(a, err.message)
+      throw err
+    }
   }
 
   private async saveRepoInner(a: AssignedVm): Promise<boolean> {
     if (publishedSourceId(a.projectId)) return false
+    // A corrupt `.git` is permanent until something repairs it, so it is not
+    // re-exported inside the block window. One attempt is made when the window
+    // expires: a guest-side heal (or gc) can fix it, and a success clears the
+    // mark in `saveRepoToStore` (SHO-584).
+    if (a.repoCorruptFailure && Date.now() < a.repoCorruptFailure.retryAt) return false
     // No root repo in the guest: there are no commits to make durable, and
     // asking for an export only produced a 500 `not a git repository` every
     // sweep (SHO-540).
@@ -3982,7 +4357,7 @@ export class MetalWarmPool {
     }
     let exported: RepoExport | null
     try {
-      exported = await this.fetchRepoExport(a.handle, a.runtimeToken)
+      exported = await this.exportRepoOf(a)
     } catch (err) {
       if (err instanceof ExportTooLargeError) metrics.inc(M.repoTooLarge)
       throw err
@@ -4029,7 +4404,7 @@ export class MetalWarmPool {
   protected async quarantineRepo(a: AssignedVm): Promise<boolean> {
     let exported: RepoExport | null
     try {
-      exported = await this.fetchRepoExport(a.handle, a.runtimeToken, { skipLfsPush: true })
+      exported = await this.exportRepoOf(a, { skipLfsPush: true })
     } catch (err: any) {
       console.error(`[pool] quarantine export for ${a.projectId} failed:`, err?.message ?? err)
       return false
@@ -4230,6 +4605,7 @@ export class MetalWarmPool {
   ): Promise<'written' | 'quarantined' | 'lost'> {
     if (publishedSourceId(a.projectId)) return 'written'
     const outcome = await this.uploadRepoGuarded(a.projectId, bytes, {
+      quarantine: this.quarantineFor(a),
       lineage: this.repoLineageOf(a),
       preserveOnRefusal: true,
     })
@@ -4285,7 +4661,7 @@ export class MetalWarmPool {
   private async promoteUnlinkedRepo(a: AssignedVm, bytes: RepoBody, rootCommitAt: number | null): Promise<boolean> {
     return this.promoteUnlinkedWith(a, rootCommitAt, {
       preserve: () => this.preserveDurableRepo(a.projectId),
-      write: (lineage) => this.uploadRepoGuarded(a.projectId, bytes, { lineage }),
+      write: (lineage) => this.uploadRepoGuarded(a.projectId, bytes, { lineage, quarantine: this.quarantineFor(a) }),
     })
   }
 
@@ -4436,6 +4812,7 @@ export class MetalWarmPool {
     if (!res.ok) {
       const text = await res.text()
       const message = `/pool/export-repo-bundle failed (${res.status}): ${text}`
+      if (isRepoCorrupt(text)) throw new RepoCorruptError(message)
       if (res.status === 503 && isLfsPushFailure(text)) throw new RepoBundleLfsPushError(message)
       throw new Error(message)
     }
@@ -4478,6 +4855,7 @@ export class MetalWarmPool {
 
   private async writeRepoManifest(a: AssignedVm, manifest: RepoManifest): Promise<RepoPersist> {
     const outcome = await this.uploadManifestGuarded(a.projectId, manifest, {
+      quarantine: this.quarantineFor(a),
       lineage: this.repoLineageOf(a),
       preserveOnRefusal: true,
     })
@@ -4535,14 +4913,15 @@ export class MetalWarmPool {
   private promoteUnlinkedManifest(a: AssignedVm, manifest: RepoManifest): Promise<boolean> {
     return this.promoteUnlinkedWith(a, manifest.rootCommitAt, {
       preserve: () => this.preserveDurableManifest(a.projectId),
-      write: (lineage) => this.uploadManifestGuarded(a.projectId, manifest, { lineage }),
+      write: (lineage) =>
+        this.uploadManifestGuarded(a.projectId, manifest, { lineage, quarantine: this.quarantineFor(a) }),
     })
   }
 
   protected uploadManifestGuarded(
     projectId: string,
     manifest: RepoManifest,
-    opts: { lineage: RepoLineage; preserveOnRefusal?: boolean },
+    opts: { lineage: RepoLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
   ): Promise<RepoWriteOutcome> {
     return uploadRepoManifestGuarded(projectId, manifest, opts, this.cfg)
   }
@@ -5177,7 +5556,7 @@ export class MetalWarmPool {
       return false
     }
     if (!exported) return false
-    const { bytes, tag } = exported
+    const { body, tag } = exported
     // A snapshot arrived, so whatever the last failure was, it is over. Cleared
     // before the upload, not after: the guest producing a snapshot is the fact
     // the rotation rule and the alert care about, and a refused upload
@@ -5187,12 +5566,19 @@ export class MetalWarmPool {
       this.writeLive(a)
     }
 
-    if (lineage.kind === 'descends') await this.ensureDailyRestorePoint(slot, now)
-
-    const outcome = await this.uploadDataGuarded(slot.storageId, bytes, {
-      lineage,
-      preserveOnRefusal: opts.final === true,
-    })
+    let outcome
+    try {
+      if (lineage.kind === 'descends') await this.ensureDailyRestorePoint(slot, now)
+      outcome = await this.uploadDataGuarded(slot.storageId, body, {
+        quarantine: this.quarantineFor(a),
+        lineage,
+        preserveOnRefusal: opts.final === true,
+      })
+    } finally {
+      // In a finally, not after the upload: a throw from the restore point or the
+      // PUT used to strand a multi-GiB temp file until the agent restarted.
+      this.disposeExport(body)
+    }
     switch (outcome.status) {
       case 'created':
       case 'written': {
@@ -5201,7 +5587,7 @@ export class MetalWarmPool {
         state.parentEtag = outcome.etag ?? state.parentEtag
         state.untrustedReason = undefined
         state.lastUploadAt = now
-        state.lastBytes = bytes.byteLength
+        state.lastBytes = archiveBodySize(body)
         slot.commit()
         if (tag) this.dataTags.set(slot.flightKey, tag)
         metrics.inc(
@@ -5213,7 +5599,7 @@ export class MetalWarmPool {
         )
         console.log(
           `[pool] saved writable state for ${slot.label} ` +
-            `(${bytes.byteLength} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
+            `(${archiveBodySize(body)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
         )
         return true
       }
@@ -5255,6 +5641,12 @@ export class MetalWarmPool {
             `${outcome.limit}-byte durability limit — NOT persisted. This project's data is ` +
             `only as durable as its VM snapshot; it needs a real storage backend.`,
         )
+        // A FINAL export that could not be persisted fails the recycle/suspend
+        // step, or the VM would be rotated on data that exists only in its own
+        // snapshot (SHO-584). Periodic sweeps still return quietly.
+        if (opts.final) {
+          throw new Error(`writable state is ${outcome.bytes} bytes, over the ${outcome.limit}-byte durability limit`)
+        }
         return false
       case 'skipped':
         return false
@@ -5498,8 +5890,8 @@ export class MetalWarmPool {
   /** Guarded (conditional) upload of the home archive. `protected` for tests. */
   protected uploadHomeGuarded(
     projectId: string,
-    bytes: Uint8Array,
-    opts: { lineage: DataLineage; preserveOnRefusal?: boolean },
+    bytes: ArchiveBody,
+    opts: { lineage: DataLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
   ): Promise<DataWriteOutcome> {
     return uploadHomeStateGuarded(projectId, bytes, opts, this.cfg)
   }
@@ -5542,23 +5934,31 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     token?: string,
     knownTag?: string,
-  ): Promise<{ bytes: Uint8Array; tag: string | null } | 'unchanged' | 'unsupported' | 'too-large' | null> {
-    const res = await fetch(`${handle.agentUrl}/pool/export-home`, {
-      method: 'POST',
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(knownTag ? { 'If-None-Match': knownTag } : {}),
-      },
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
-    })
-    if (res.status === 304) return 'unchanged'
-    if (res.status === 204) return null
-    if (res.status === 404) return 'unsupported'
-    if (res.status === 413) return 'too-large'
-    if (!res.ok) throw new Error(`/pool/export-home failed (${res.status}): ${await res.text()}`)
-    const buf = await res.arrayBuffer()
-    if (!buf.byteLength) return null
-    return { bytes: new Uint8Array(buf), tag: res.headers.get('etag') }
+  ): Promise<{ body: ArchiveBody; tag: string | null } | 'unchanged' | 'unsupported' | 'too-large' | null> {
+    const mem = memProbe.begin('spool:home', handle.id)
+    let bytes = 0
+    try {
+      const res = await fetch(`${handle.agentUrl}/pool/export-home`, {
+        method: 'POST',
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(knownTag ? { 'If-None-Match': knownTag } : {}),
+        },
+        signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+      })
+      if (res.status === 304) return 'unchanged'
+      if (res.status === 204) return null
+      if (res.status === 404) return 'unsupported'
+      if (res.status === 413) return 'too-large'
+      if (!res.ok) throw new Error(`/pool/export-home failed (${res.status}): ${await res.text()}`)
+      memProbe.held(mem, Number(res.headers.get('content-length')) || 0)
+      const body = await this.spoolExport(res, handle, 'home', `home ${handle.id}`)
+      bytes = body ? archiveBodySize(body) : 0
+      if (!body) return null
+      return { body, tag: res.headers.get('etag') }
+    } finally {
+      memProbe.end(mem, bytes)
+    }
   }
 
   private trustedHomeEtag(a: AssignedVm): string | undefined {
@@ -5608,14 +6008,24 @@ export class MetalWarmPool {
     if (exported === 'too-large') {
       metrics.inc(M.homeTooLarge)
       console.error(`[pool] home directory for ${a.projectId} is over the guest's limit — NOT persisted`)
+      // A final export that did not persist fails the step: the cold boot would
+      // hydrate an older home than the one this VM holds (SHO-584).
+      if (opts.final) throw new Error("home directory is over the guest's export limit")
       return false
     }
     if (!exported) return false
 
-    const outcome = await this.uploadHomeGuarded(a.projectId, exported.bytes, {
-      lineage,
-      preserveOnRefusal: opts.final === true,
-    })
+    let outcome
+    try {
+      outcome = await this.uploadHomeGuarded(a.projectId, exported.body, {
+        quarantine: this.quarantineFor(a),
+        lineage,
+        preserveOnRefusal: opts.final === true,
+      })
+    } finally {
+      // See saveDataInner: a failed upload must not leave the spool on disk.
+      this.disposeExport(exported.body)
+    }
     switch (outcome.status) {
       case 'created':
       case 'written':
@@ -5626,7 +6036,7 @@ export class MetalWarmPool {
         metrics.inc(opts.final ? M.homeUploadFinal : M.homeUploadPeriodic)
         console.log(
           `[pool] saved home directory for ${a.projectId} ` +
-            `(${exported.bytes.byteLength} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
+            `(${archiveBodySize(exported.body)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
         )
         return true
       case 'conflict': {
@@ -5654,6 +6064,7 @@ export class MetalWarmPool {
       case 'too-large':
         metrics.inc(M.homeTooLarge)
         console.error(`[pool] home archive for ${a.projectId} is ${outcome.bytes} bytes, over ${outcome.limit} — NOT persisted`)
+        if (opts.final) throw new Error(`home archive is ${outcome.bytes} bytes, over the ${outcome.limit}-byte limit`)
         return false
       case 'skipped':
         return false
@@ -5709,6 +6120,37 @@ export class MetalWarmPool {
       // Best-effort — the snapshot below is the primary cross-host resume path.
       let finalBackupFailed = false
       if (!untouchedPrewarm) {
+        // The repo goes FIRST because it is the only step that can make a
+        // non-durable HEAD durable. If it cannot, this suspend is going to be
+        // REFUSED (SHO-442), and every step after it — data, home, source, the
+        // published state — would export bytes that then get quarantined for a
+        // lineage this VM cannot prove. That ordering is how one VM re-wrote 525
+        // MB into `conflict/` every ten minutes for six days (SHO-584).
+        //
+        // A repo the guest already reported as CORRUPT is not asked again: the
+        // failure is permanent for this VM (see `noteRepoCorrupt`), so the export
+        // would only burn the guest's CPU to fail the same way.
+        if (a.repoCorruptFailure) {
+          finalBackupFailed = true
+        } else {
+          await this.saveRepoToStore(a).catch((err) => {
+            finalBackupFailed = true
+            console.error(`[pool] repo backup for ${a.projectId} failed:`, err?.message ?? err)
+          })
+        }
+
+        // Never stop a VM whose current HEAD is not in the durable repo: a cold
+        // boot restores the durable copy, so suspending here is how a day and a
+        // half of work disappeared (SHO-442). The VM keeps running and the next
+        // sweep retries; the alert fires on the unsaved age. Checked HERE, before
+        // the remaining exports, so a refused suspend does no more of them.
+        if (!this.repoDurable(a)) {
+          this.refuseUndurable(a, 'suspend')
+          throw new RepoNotDurableError(
+            `refusing to suspend ${a.projectId}: its current HEAD is not in the durable repo`,
+          )
+        }
+
         if (a.projectId.startsWith('ws:')) {
           // A legacy VM's foreign members are only in this guest; once suspended,
           // its snapshot is never resumed (see foreignStampedMembers).
@@ -5742,11 +6184,6 @@ export class MetalWarmPool {
           console.error(`[pool] home-directory backup for ${a.projectId} failed:`, err?.message ?? err)
         })
 
-        await this.saveRepoToStore(a).catch((err) => {
-          finalBackupFailed = true
-          console.error(`[pool] repo backup for ${a.projectId} failed:`, err?.message ?? err)
-        })
-
         // Server-backed published VM: also flush the live writable state to the
         // published-data bucket so a resume on a DIFFERENT host (snapshot miss)
         // — or a republish/data-push — sees the latest end-user data.
@@ -5755,17 +6192,6 @@ export class MetalWarmPool {
             console.error(`[pool] published-data export for ${a.publishedSubdomain} failed (snapshot still durable):`, err?.message ?? err),
           )
         }
-      }
-
-      // Never stop a VM whose current HEAD is not in the durable repo: a cold
-      // boot restores the durable copy, so suspending here is how a day and a
-      // half of work disappeared (SHO-442). The VM keeps running and the next
-      // sweep retries; the alert fires on the unsaved age.
-      if (!untouchedPrewarm && !this.repoDurable(a)) {
-        this.refuseUndurable(a, 'suspend')
-        throw new RepoNotDurableError(
-          `refusing to suspend ${a.projectId}: its current HEAD is not in the durable repo`,
-        )
       }
       // A snapshot from a superseded rootfs can never be pushed, so the final
       // backups are the only copy. If any of them failed, stopping would drop
@@ -5809,6 +6235,7 @@ export class MetalWarmPool {
         repoEtag: this.trustedRepoEtag(a),
         workspaceOrigin: a.workspaceOrigin,
         suspendReason: opts.reason,
+        durableBackupIncomplete: finalBackupFailed || undefined,
       }
       const untrustedSource = this.sourceUntrustedReason(a)
 
@@ -6420,6 +6847,10 @@ export class MetalWarmPool {
       memberData: resumedMemberData(s),
       repoParentEtag: s.repoEtag,
       stateSince: s.suspendedAt,
+      // A restore is an open too: the guest hooks below (rehydrate, drift
+      // repair, drive growth) have not run yet, so an adopt before they finish
+      // must not treat this as a normal VM (SHO-584).
+      openState: 'opening',
     }
     this.assigned.set(projectId, a)
     this.writeLive(a)
@@ -6455,6 +6886,9 @@ export class MetalWarmPool {
         )
     }
     metrics.inc(source === 'local' ? M.resumeLocalHits : M.resumeStoreHits)
+    // The restore is complete, so an adopt from here on is a normal VM (SHO-584).
+    a.openState = 'ready'
+    this.writeLive(a)
     return { assigned: a, apiMs, readyMs: apiMs + readyMs, source, suspendReason: s.suspendReason, drive: wantDriveMiB ?? null }
   }
 
@@ -6708,7 +7142,7 @@ export class MetalWarmPool {
               a.lastTouchedAt = now
               a.lastRealActivityAt = now // an end user hit the app
               a.lastUserActivityAt = now
-              a.userSeenSinceAssign = true
+              this.noteUserSeen(a)
             }
           }
           if (typeof agentAt === 'number') {
@@ -6718,7 +7152,7 @@ export class MetalWarmPool {
               a.lastTouchedAt = now
               a.lastRealActivityAt = now // someone talked to the agent
               a.lastUserActivityAt = now
-              a.userSeenSinceAssign = true
+              this.noteUserSeen(a)
             }
           }
           // The one clock the reaper, the meter and the fleet gauges share
@@ -6764,7 +7198,7 @@ export class MetalWarmPool {
           if (!a.perClassActivity && catchAllAdvanced) {
             a.lastRealActivityAt = now
             a.lastUserActivityAt = now
-            a.userSeenSinceAssign = true
+            this.noteUserSeen(a)
           }
         } catch {
           a.lastTouchedAt = now // fail open: never evict on missing data
@@ -7091,13 +7525,18 @@ export class MetalWarmPool {
   private noteSuspendRefused(a: AssignedVm, reason: string, now: number): void {
     a.refuseCount = (a.refuseCount ?? 0) + 1
     a.refusedSince ??= now
-    a.refuseRetryAt = now + this.refuseBackoffMs(a.refuseCount)
+    // A corrupt `.git` will not be durable no matter how often this is retried,
+    // so it backs off like a blocked rotation (six hours), not like a HEAD that
+    // simply has not been exported yet (SHO-584).
+    const backoff = a.repoCorruptFailure ? ROTATE_BLOCKED_RETRY_MS : this.refuseBackoffMs(a.refuseCount)
+    a.refuseRetryAt = now + backoff
+    this.writeLive(a)
     metrics.inc(M.idleSuspendRefused)
     if (!a.refusalLogged) {
       a.refusalLogged = true
       console.warn(
         `[pool] idle-suspend is HELD for ${a.projectId} by a non-durable HEAD: ${reason}. ` +
-          `Backing off ${Math.round(this.refuseBackoffMs(a.refuseCount) / 60_000)}m per attempt ` +
+          `Backing off ${Math.round(backoff / 60_000)}m per attempt ` +
           `(refused since ${new Date(a.refusedSince).toISOString()}); counted in ${M.idleSuspendRefused}.`,
       )
     }
@@ -7108,6 +7547,9 @@ export class MetalWarmPool {
     a.refusedSince = undefined
     a.refuseRetryAt = undefined
     a.refusalLogged = undefined
+    // Deliberately no `writeLive`: this runs after the VM left the assigned set,
+    // and writing an entry back would resurrect it in the adopt-on-restart
+    // registry for a process that is gone.
   }
 
   /**
@@ -7293,11 +7735,12 @@ export class MetalWarmPool {
     for (const id of this.staleSince.keys()) if (!staleIds.has(id)) this.staleSince.delete(id)
     for (const a of stale) if (!this.staleSince.has(a.projectId)) this.staleSince.set(a.projectId, now)
 
-    for (const id of this.rotateRetryAt.keys()) if (!staleIds.has(id)) this.rotateRetryAt.delete(id)
-    for (const id of this.rotationBlocked.keys()) if (!staleIds.has(id)) this.rotationBlocked.delete(id)
-
     const due = stale.filter((a) => {
-      if (now < (this.rotateRetryAt.get(a.projectId) ?? 0)) return false
+      if (now < (a.rotateRetryAt ?? 0)) return false
+      // A corrupt `.git` blocks rotation on its own clock, persisted with the VM:
+      // a rotation that cannot back up must not be retried after every deploy
+      // just because `rotateRetryAt` was in memory (SHO-584).
+      if (a.repoCorruptFailure && now < a.repoCorruptFailure.retryAt) return false
       const idleFor = now - (a.lastRealActivityAt ?? a.assignedAt)
       const pastDeadline = now - this.staleSince.get(a.projectId)! >= this.cfg.rolloutDeadlineMs
       // Past the deadline a turn is the only thing that still blocks rotation:
@@ -7327,19 +7770,29 @@ export class MetalWarmPool {
           // once, and stop burning a 1.7 GB source export every ten minutes on a
           // rotation that cannot succeed (SHO-541: four days of exactly that).
           const dataOnly = failed.length > 0 && failed.every((s) => s.step === 'data') && !!a.dataSnapshotFailure
-          if (dataOnly) {
+          // A corrupt `.git` is the same shape of dead end as an un-snapshottable
+          // database: no retry repairs it, and every attempt runs the backup (and
+          // used to re-quarantine the source) before aborting. Block it for the
+          // same six hours instead of every ten minutes (SHO-584).
+          const repoCorrupt = !!a.repoCorruptFailure && failed.some((s) => s.step === 'repo')
+          if (dataOnly || repoCorrupt) {
             this.markRotationBlocked(
               a,
-              `its database cannot be snapshotted (${a.dataSnapshotFailure!.message}), so the final backup ` +
-                `rotation requires will not happen; the VM stays on its current runtime`,
+              dataOnly
+                ? `its database cannot be snapshotted (${a.dataSnapshotFailure!.message}), so the final backup ` +
+                    `rotation requires will not happen; the VM stays on its current runtime`
+                : `its git repository is corrupt (${a.repoCorruptFailure!.message}), so the final repo backup ` +
+                    `rotation requires will not happen; the VM stays on its current runtime`,
             )
-            this.rotateRetryAt.set(a.projectId, now + ROTATE_BLOCKED_RETRY_MS)
+            a.rotateRetryAt = now + ROTATE_BLOCKED_RETRY_MS
+            this.writeLive(a)
             console.warn(
               `[pool] rollout rotation of ${a.projectId} BLOCKED (${detail}); ` +
                 `retrying in ${ROTATE_BLOCKED_RETRY_MS / 3_600_000}h`,
             )
           } else {
-            this.rotateRetryAt.set(a.projectId, now + ROTATE_RETRY_MS)
+            a.rotateRetryAt = now + ROTATE_RETRY_MS
+            this.writeLive(a)
             console.warn(
               `[pool] rollout rotation of ${a.projectId} aborted (${detail}); ` +
                 `retrying in ${ROTATE_RETRY_MS / 60_000}m`,
@@ -7348,13 +7801,15 @@ export class MetalWarmPool {
           continue
         }
       } catch (err: any) {
-        this.rotateRetryAt.set(a.projectId, now + ROTATE_RETRY_MS)
+        a.rotateRetryAt = now + ROTATE_RETRY_MS
+        this.writeLive(a)
         console.error(`[pool] rollout rotation failed for ${a.projectId}:`, err?.message ?? err)
         continue
       }
       this.staleSince.delete(a.projectId)
-      this.rotateRetryAt.delete(a.projectId)
-      this.rotationBlocked.delete(a.projectId)
+      a.rotateRetryAt = undefined
+      a.rotationBlocked = undefined
+      this.writeLive(a)
       metrics.inc(M.rolloutRotated)
       ;(alwaysOn ? out.alwaysOn : out.retired).push(a.projectId)
     }
@@ -7372,16 +7827,16 @@ export class MetalWarmPool {
 
   /** Why rotation gave up on this project's VM, if it did. */
   private rotationBlockedOf(projectId: string): RotationBlocked | undefined {
-    const b = this.rotationBlocked.get(projectId)
+    const b = this.assigned.get(projectId)?.rotationBlocked
     return b ? { code: 'stale_rootfs_blocked', reason: b.reason, since: b.since } : undefined
   }
 
   /** When this host first saw each assigned VM on a superseded rootfs (see `rotateStale`). */
   private staleSince = new Map<string, number>()
-  /** A rotation that aborted (a backup failed) waits until then: each attempt re-runs every backup. */
-  private rotateRetryAt = new Map<string, number>()
-  /** VMs on a superseded rootfs that rotation has given up on, and why. */
-  private rotationBlocked = new Map<string, { reason: string; since: number }>()
+  // `rotateRetryAt` and `rotationBlocked` live on the AssignedVm (and in its live
+  // registry entry), not in maps: a restart used to reset them to "retry now",
+  // which is why a rotation that could never succeed retried on every deploy —
+  // ~12 times a day (SHO-584).
 
   /**
    * Record — and report once — that a VM cannot leave a superseded rootfs.
@@ -7389,9 +7844,10 @@ export class MetalWarmPool {
    * the status field is what the pool and Ops views read (SHO-541).
    */
   private markRotationBlocked(a: AssignedVm, reason: string): void {
-    const prev = this.rotationBlocked.get(a.projectId)
+    const prev = a.rotationBlocked
     if (prev && prev.reason === reason) return
-    this.rotationBlocked.set(a.projectId, { reason, since: prev?.since ?? Date.now() })
+    a.rotationBlocked = { reason, since: prev?.since ?? Date.now() }
+    this.writeLive(a)
     metrics.inc(M.rotationBlocked)
     console.error(
       `[pool] stale_rootfs_blocked: ${a.projectId} is on a superseded rootfs and rotation cannot take it — ` +
@@ -7532,7 +7988,7 @@ export class MetalWarmPool {
       )
       let ok = true
       if (repo) ok = (await this.storeRepoBytes(a, Bun.file(repo), null)) !== 'lost' && ok
-      if (source) ok = (await this.storeSourceBytes(a, new Uint8Array(readFileSync(source)))) && ok
+      if (source) ok = (await this.storeSourceBytesFromDisk(a, source)) && ok
       return ok
     } finally {
       rmSync(outDir, { recursive: true, force: true })
@@ -7800,10 +8256,17 @@ export class MetalWarmPool {
   }
 
   /**
-   * The full GC sweep: reclaim orphaned files, then (if over the high watermark
-   * or the byte cap, or forced) evict least-recently-used durably-backed
-   * suspended snapshots down to the low watermark. Never touches running VMs,
-   * never evicts an un-backed snapshot, never evicts an in-flight project.
+   * The full GC sweep: reclaim orphaned files, then (if over the high watermark,
+   * the headroom watermark, or the byte cap, or forced) evict least-recently-used
+   * durably-backed suspended snapshots. Never touches running VMs, never evicts
+   * an in-flight project.
+   *
+   * On a host with no durable snapshot store the local snapshot is the only
+   * snapshot, so nothing is evictable — which is how a store=none host can sit at
+   * 84% forever without ever reclaiming. `METAL_GC_EVICT_WITHOUT_STORE` opts such
+   * a host in: the cost is one cold boot from the project's durable git/S3
+   * backups, and `suspend()` guarantees a snapshot exists only for a project
+   * whose source was already pushed there (SHO-442).
    */
   async gcSweep(opts: { force?: boolean } = {}): Promise<GcReport> {
     metrics.inc(M.gcRuns)
@@ -7815,13 +8278,16 @@ export class MetalWarmPool {
     const durableRemoved: string[] = []
     let bytesReclaimed = 0
 
-    const canEvictDurably = this.store.kind !== 'none'
+    const hasStore = this.store.kind !== 'none'
     const candidates: EvictionCandidate[] = [...this.suspended.values()].map((s) => ({
       projectId: s.projectId,
       bytes: this.entryBytes(s),
       lastAccessAt: s.lastAccessAt,
-      // With no durable store we must not evict live snapshots (only orphans).
-      durableBacked: canEvictDurably,
+      // With no durable store a live snapshot is the only snapshot copy: it may
+      // be evicted only under the explicit policy, and never when its final
+      // backups did not complete — then the snapshot may hold the only copy of
+      // the last few seconds of work.
+      durableBacked: hasStore || (this.cfg.gcEvictWithoutStore && !s.durableBackupIncomplete),
       inFlight: this.openFlight.has(s.projectId) || this.suspendFlight.has(s.projectId),
     }))
 
@@ -7832,6 +8298,8 @@ export class MetalWarmPool {
       candidates,
       highPct: this.cfg.diskHighPct,
       lowPct: this.cfg.diskLowPct,
+      headroomPct: headroomPctFor(this.cfg),
+      headroomBudgetBytes: this.cfg.gcHeadroomBudgetBytes,
       cacheMaxBytes: this.cfg.cacheMaxBytes,
       force: opts.force,
     })
@@ -7854,7 +8322,7 @@ export class MetalWarmPool {
       // boot from git/S3 workspace), keeping the durable tier small.
       const stale = Date.now() - s.lastAccessAt > this.cfg.durableActiveWindowMs
       const bytes = this.entryBytes(s)
-      const ok = await this.evictForGc(projectId, { alsoDurable: stale })
+      const ok = await this.evictForGc(projectId, { alsoDurable: stale, allowWithoutDurable: !hasStore })
       if (!ok) continue
       evict.push(projectId)
       bytesReclaimed += bytes
@@ -7868,9 +8336,21 @@ export class MetalWarmPool {
     metrics.inc(M.gcOrphansRemoved, orphansRemoved)
     metrics.inc(M.gcDurableRemoved, durableRemoved.length)
     metrics.inc(M.gcStaleReclaimed, staleReclaim.projectIds.length)
+    if (decision.trigger) metrics.inc(`${M.gcEvictedByTrigger}{trigger="${decision.trigger}"}`, evict.length)
     this.publishGauges()
 
     const after = this.disk()
+    // One greppable line per TRIGGER, including a trigger that found nothing to
+    // evict. A 1 TB reclaim used to leave no log at all; the opposite case —
+    // paging at 84% with 694 suspended snapshots that could never be evicted —
+    // was invisible too, which is why it took a report from outside to notice.
+    if (decision.trigger) {
+      console.log(
+        `[gc] trigger=${decision.trigger} evicted=${evict.length} reclaimed=${bytesReclaimed} ` +
+          `used=${after.usedPct.toFixed(2)}% suspended=${this.suspended.size} ` +
+          `evictable=${decision.evictableCount} store=${this.store.kind}`,
+      )
+    }
     if (evict.length || orphansRemoved || staleReclaim.projectIds.length) {
       console.log(
         `[pool] gc: evicted=${evict.length} durableDropped=${durableRemoved.length} orphans=${orphansRemoved} ` +
@@ -7964,7 +8444,7 @@ export class MetalWarmPool {
    * durable copy exists (verified fresh) — else the local copy is the only one
    * and we'd lose it. Optionally also removes the durable copy (durable tiering).
    */
-  async evictForGc(projectId: string, opts: { alsoDurable?: boolean } = {}): Promise<boolean> {
+  async evictForGc(projectId: string, opts: { alsoDurable?: boolean; allowWithoutDurable?: boolean } = {}): Promise<boolean> {
     const s = this.suspended.get(projectId)
     if (!s) return false
     if (this.assigned.has(projectId)) return false // running — never evict
@@ -7973,10 +8453,18 @@ export class MetalWarmPool {
     }
 
     if (!opts.alsoDurable) {
-      // Must be durably backed & fresh before we drop the only local copy.
-      if (this.store.kind === 'none') return false
-      const head = await this.store.head(projectId)
-      if (!head || head.rootfsIdentity !== this.classRootfsIdentity(head.vmClass ?? 'standard')) return false
+      if (this.store.kind === 'none') {
+        // No snapshot store: this local snapshot is the only snapshot, so
+        // dropping it means the next open cold-boots from the project's durable
+        // git/S3 backups. Allowed only under the explicit policy, and never for
+        // a snapshot whose final backups did not complete (it may then be the
+        // only copy of the last few seconds of work).
+        if (!opts.allowWithoutDurable || s.durableBackupIncomplete) return false
+      } else {
+        // Must be durably backed & fresh before we drop the only local copy.
+        const head = await this.store.head(projectId)
+        if (!head || head.rootfsIdentity !== this.classRootfsIdentity(head.vmClass ?? 'standard')) return false
+      }
     }
 
     await this.deleteLocalArtifacts(s.snapshot)
@@ -8254,6 +8742,22 @@ export class MetalWarmPool {
   }
 
   private publishGauges(): void {
+    // The agent's own memory (SHO-593): a control-plane burst that reaches
+    // tens of GiB has to be visible on a dashboard before it is visible in
+    // dmesg. `arrayBuffers` is the one that names a buffered export or S3 read.
+    const own = memProbe.read()
+    metrics.gauge(M.agentRssBytes, own.rss)
+    metrics.gauge(M.agentExternalBytes, own.external)
+    metrics.gauge(M.agentArrayBuffersBytes, own.arrayBuffers)
+    // Exports are spooled to disk now, not buffered (SHO-593), so the number
+    // that matters is how many bytes are crossing the spool — not how much is
+    // queued for memory, which there is no queue for any more.
+    metrics.gauge(
+      M.exportInflightBytes,
+      memProbe
+        .inFlight()
+        .reduce((sum, site) => sum + (site.kind.startsWith('spool:') ? site.bytes : 0), 0),
+    )
     const disk = this.disk()
     metrics.gauge(M.diskUsedPct, +disk.usedPct.toFixed(2))
     metrics.gauge(M.diskFreeBytes, disk.freeBytes)
@@ -8299,7 +8803,7 @@ export class MetalWarmPool {
     }
     metrics.gauge(M.dataSnapshotFailedVms, snapshotFailing)
     metrics.gauge(M.dataSnapshotFailedOldestSec, oldestSnapshotFailingSec)
-    metrics.gauge(M.rotationBlockedVms, this.rotationBlocked.size)
+    metrics.gauge(M.rotationBlockedVms, [...this.assigned.values()].filter((v) => v.rotationBlocked).length)
 
     // Idle reclaim + host memory (SHO-534). Emitted BEFORE the dm-only early
     // return below, because a reflink host (every prod host today) is exactly
@@ -8723,8 +9227,6 @@ export class MetalWarmPool {
     let removedLocal = false
     let removedDurable = false
 
-    this.rotationBlocked.delete(projectId)
-    this.rotateRetryAt.delete(projectId)
     const a = this.assigned.get(projectId)
     if (a) {
       await this.mgr.stopVM(a.handle).catch(() => {})
@@ -8876,6 +9378,7 @@ export class MetalWarmPool {
         stopBackgroundTasks: opts.stopBackgroundTasks,
         reason: opts.reason,
         noteTmp,
+        force,
       })
       if (!ok && !force) {
         console.error(`[pool] recycle ${runtimeKey} ABORTED — a backup step failed; nothing removed`)
@@ -8902,14 +9405,32 @@ export class MetalWarmPool {
       stopBackgroundTasks?: boolean
       reason?: string
       noteTmp?: (tmp: DroppedTmpReport) => void
+      /**
+       * Run every step even after one fails, keeping today's behaviour for an
+       * operator-initiated force recycle. A non-forced recycle STOPS at the
+       * first failure (SHO-584): it is going to abort, and each remaining export
+       * is a full pull-and-upload whose refusal would land in `conflict/` again.
+       */
+      force?: boolean
     } = {},
   ): Promise<boolean> {
+    // The first step that failed. Once set, a non-forced pass records every
+    // remaining step as skipped and does no more work: after the repo export
+    // failed on a corrupt `.git`, running data → home → source anyway is how one
+    // VM re-quarantined 525 MB every ten minutes for six days (SHO-584).
+    let failed: string | null = null
     const run = async (step: string, fn: () => Promise<string | null>) => {
+      if (failed && !opts.force) {
+        steps.push({ step, ok: false, detail: `skipped: ${failed} failed` })
+        return
+      }
       try {
         const problem = await fn()
         steps.push(problem ? { step, ok: false, detail: problem } : { step, ok: true })
+        if (problem && !failed) failed = step
       } catch (err: any) {
         steps.push({ step, ok: false, detail: err?.message ?? String(err) })
+        if (!failed) failed = step
       }
     }
     const isWorkspace = a.projectId.startsWith('ws:')
@@ -8958,7 +9479,7 @@ export class MetalWarmPool {
             out = bundled === 'unchanged' ? 'written' : bundled
             return out === 'written'
           }
-          const exported = await this.fetchRepoExport(a.handle, a.runtimeToken)
+          const exported = await this.exportRepoOf(a)
           try {
             out = exported ? await this.storeRepoBytes(a, exported.bytes, exported.rootCommitAt) : 'empty'
           } finally {

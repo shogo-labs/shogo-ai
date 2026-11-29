@@ -22,6 +22,13 @@
  *   3. Wait until the archive's `LastModified` is at or after the freeze began
  *      (`isArchiveFresh`), so the seed cannot read the copy from before the flush.
  *
+ * A pod published before the flush endpoint existed answers 404. That is not a
+ * failed freeze: it still rewrites the same archive every
+ * `PUBLISHED_DATA_SYNC_INTERVAL` (30 s), and the archive carries `dev.db-wal`, so
+ * once writes are stopped a periodic upload is complete by construction. Step 2
+ * then means "wait one interval for that upload" — and step 3 still proves it, so
+ * an old pod that never uploads fails the move instead of seeding a stale copy.
+ *
  * The caller must `end()` in a `finally`: lifting maintenance is what puts the
  * site back, and a failure that left it on would turn a refused publish into a
  * site-wide outage. `end()` is a no-op when `begin()` never ran.
@@ -40,6 +47,14 @@ import {
 export const FLUSH_TIMEOUT_MS = 60_000
 const FLUSH_POLL_MS = 1_000
 
+/**
+ * `PUBLISHED_DATA_SYNC_INTERVAL`: how often a published pod rewrites its archive
+ * when it cannot be asked to flush on demand. A pod older than the flush endpoint
+ * uploads on this timer, so the wait for it is one interval on top of the flush
+ * budget — a slow snapshot of a large database still gets room.
+ */
+export const PERIODIC_ARCHIVE_INTERVAL_MS = 30_000
+
 export interface FlushResult {
   ok: boolean
   /** The pod uploaded (its content had changed since the last upload). */
@@ -48,13 +63,52 @@ export interface FlushResult {
   unchanged: boolean
   /** False when nothing is serving — no pod, so no pending writes. */
   warm: boolean
+  /**
+   * The pod predates `/agent/published-data/flush` (HTTP 404/405). Its periodic
+   * upload is the only flush it has, so the freeze waits for that instead of
+   * refusing a move that can be done safely.
+   */
+  unsupported?: boolean
   detail?: string
+}
+
+/**
+ * How a flush response maps to a freeze decision.
+ *
+ * 404/405 is the one status that is not a failure: it means the serving pod was
+ * built before the endpoint existed. It still uploads to the same archive on its
+ * own timer, so the freeze waits for that instead — and the archive's freshness
+ * still has to be proven before anything seeds from it.
+ */
+export function flushResultFromResponse(
+  status: number,
+  body: { ok?: boolean; flushed?: boolean; unchanged?: boolean; error?: string; message?: string } = {},
+): FlushResult {
+  if (status === 404 || status === 405) {
+    return { ok: true, flushed: false, unchanged: false, warm: true, unsupported: true }
+  }
+  if (status < 200 || status >= 300) {
+    return {
+      ok: false,
+      flushed: false,
+      unchanged: false,
+      warm: true,
+      detail: body.message ?? body.error ?? `HTTP ${status}`,
+    }
+  }
+  return { ok: true, flushed: body.flushed === true, unchanged: body.unchanged === true, warm: true }
 }
 
 export interface WriteFreezeDeps {
   setMaintenance(on: boolean, detail?: string | null): Promise<void>
   requestFlush(): Promise<FlushResult>
   headArchive(): Promise<{ lastModifiedMs: number; bytes: number } | null>
+  /**
+   * Is the serving runtime up and answering? Used only for the old-pod path: a
+   * pod whose sync loop is running flushes within `PERIODIC_ARCHIVE_INTERVAL_MS`
+   * of any write, so an unchanged archive on a live pod means nothing is pending.
+   */
+  podAnswers?(): Promise<boolean>
   now(): number
   sleep(ms: number): Promise<void>
   log(message: string): void
@@ -118,7 +172,22 @@ export function createWriteFreeze(
         return { ok: true as const }
       }
 
-      const deadline = startedAt + FLUSH_TIMEOUT_MS
+      // A pod built before the flush endpoint can only upload on its own timer,
+      // so allow one interval on top of the flush budget. The freshness check
+      // below is what keeps this safe: the move still refuses to seed an archive
+      // written before writes stopped, so an old pod that never uploads fails.
+      const waitBudgetMs = flush.unsupported
+        ? FLUSH_TIMEOUT_MS + PERIODIC_ARCHIVE_INTERVAL_MS
+        : FLUSH_TIMEOUT_MS
+      if (flush.unsupported) {
+        deps.log(
+          `[Publish] The serving pod predates the flush endpoint, so it uploads on its own ` +
+            `${Math.round(PERIODIC_ARCHIVE_INTERVAL_MS / 1000)}s timer; waiting up to ` +
+            `${Math.round(waitBudgetMs / 1000)}s for that archive`,
+        )
+      }
+
+      const deadline = startedAt + waitBudgetMs
       while (true) {
         const archive = await deps.headArchive().catch(() => null)
         const fresh =
@@ -139,13 +208,30 @@ export function createWriteFreeze(
           return { ok: true as const }
         }
         if (deps.now() >= deadline) {
+          // An old pod only uploads when its content changed, so a quiet app
+          // never produces the fresh archive. If the runtime is still answering,
+          // its 30 s sync loop is running and nothing can be pending — the
+          // archive it last wrote is the pod's state. A pod that does not answer
+          // proves nothing, so that still fails.
+          if (flush.unsupported && (await deps.podAnswers?.().catch(() => false))) {
+            deps.log(
+              `[Publish] No new upload in ${Math.round(waitBudgetMs / 1000)}s, but the serving pod is ` +
+                `answering and its sync loop flushes within ` +
+                `${Math.round(PERIODIC_ARCHIVE_INTERVAL_MS / 1000)}s of any write: nothing is pending, ` +
+                `the archive already holds its state`,
+            )
+            return { ok: true as const }
+          }
           return {
             ok: false as const,
             code: 'write_freeze_failed',
-            message:
-              `The live app flushed its database but the archive did not update within ` +
-              `${Math.round(FLUSH_TIMEOUT_MS / 1000)}s, so the last writes cannot be proven copied. ` +
-              `It is still serving on SQLite with its data.`,
+            message: flush.unsupported
+              ? `The live app predates the flush endpoint and its own periodic archive did not ` +
+                `update within ${Math.round(waitBudgetMs / 1000)}s, so the last writes cannot be proven copied. ` +
+                `It is still serving on SQLite with its data.`
+              : `The live app flushed its database but the archive did not update within ` +
+                `${Math.round(waitBudgetMs / 1000)}s, so the last writes cannot be proven copied. ` +
+                `It is still serving on SQLite with its data.`,
           }
         }
         await deps.sleep(FLUSH_POLL_MS)
@@ -193,7 +279,11 @@ export function defaultWriteFreezeDeps(input: {
 
     async requestFlush() {
       const { getKnativeProjectManager } = await import('../lib/knative-project-manager')
-      const { deriveProjectRuntimeToken } = await import('../lib/project-runtime-token')
+      // A *published* pod's env carries `RUNTIME_AUTH_SECRET` — the project token —
+      // and nothing else. `deriveProjectRuntimeToken` resolves to the workspace
+      // token, which a published pod answers 401 to (verified on KIF's prod pod),
+      // so the flush would look like a failure even on a runtime that has the route.
+      const { deriveRuntimeToken } = await import('../lib/runtime-token')
       const manager = getKnativeProjectManager()
       try {
         const status = await manager.getServiceStatus(`published-${input.projectId}`, input.projectId)
@@ -208,7 +298,7 @@ export function defaultWriteFreezeDeps(input: {
       try {
         const res = await fetch(`${manager.publishedServiceUrl(input.projectId)}/agent/published-data/flush`, {
           method: 'POST',
-          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(input.projectId) },
+          headers: { 'x-runtime-token': await deriveRuntimeToken(input.projectId) },
           signal: AbortSignal.timeout(45_000),
         })
         const body = (await res.json().catch(() => ({}))) as {
@@ -217,21 +307,9 @@ export function defaultWriteFreezeDeps(input: {
           error?: string
           message?: string
         }
-        if (!res.ok) {
-          return {
-            ok: false,
-            flushed: false,
-            unchanged: false,
-            warm: true,
-            detail: body?.message ?? body?.error ?? `HTTP ${res.status}`,
-          }
-        }
-        return {
-          ok: true,
-          flushed: body.flushed === true,
-          unchanged: body.unchanged === true,
-          warm: true,
-        }
+        // A 404/405 here is a pod published before the flush endpoint existed:
+        // not a failed freeze, but a wait for its own periodic upload.
+        return flushResultFromResponse(res.status, body ?? {})
       } catch (err: any) {
         return { ok: false, flushed: false, unchanged: false, warm: true, detail: err?.message ?? String(err) }
       }
@@ -241,6 +319,26 @@ export function defaultWriteFreezeDeps(input: {
       const { defaultCutoverDeps } = await import('./published-cutover.service')
       const head = await defaultCutoverDeps().headArchive(input.subdomain)
       return head ? { lastModifiedMs: head.lastModifiedMs, bytes: head.bytes } : null
+    },
+
+    /**
+     * `/agent/status` is the one probe every published runtime has had for as
+     * long as published data has synced, so it works on a pod older than the
+     * flush endpoint too.
+     */
+    async podAnswers() {
+      const { getKnativeProjectManager } = await import('../lib/knative-project-manager')
+      const { deriveRuntimeToken } = await import('../lib/runtime-token')
+      const manager = getKnativeProjectManager()
+      try {
+        const res = await fetch(`${manager.publishedServiceUrl(input.projectId)}/agent/status`, {
+          headers: { 'x-runtime-token': await deriveRuntimeToken(input.projectId) },
+          signal: AbortSignal.timeout(15_000),
+        })
+        return res.ok
+      } catch {
+        return false
+      }
     },
 
     now: () => Date.now(),

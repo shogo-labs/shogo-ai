@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
 import { withPrismaExports } from '../../__tests__/helpers/prisma-mock-exports'
 
 // ============================================================================
@@ -229,6 +229,11 @@ const db = prismaStub as any
 
 const NOW = new Date('2026-11-25T12:00:00.000Z')
 const inDays = (days: number) => new Date(NOW.getTime() + days * 24 * 60 * 60 * 1000)
+
+// The service reads the clock when a caller does not pass `now`, so the seeds
+// below are only meaningful while the system clock agrees with `NOW`.
+beforeAll(() => setSystemTime(NOW))
+afterAll(() => setSystemTime())
 
 beforeEach(() => {
   grants.rows.length = 0

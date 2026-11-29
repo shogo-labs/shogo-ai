@@ -27,6 +27,15 @@ import { config } from './config'
 import { RootfsProvisioner } from './rootfs'
 
 const MiB = 1024 * 1024
+
+/**
+ * The shape of the copy is binary: a synchronous one lets through exactly zero
+ * immediates, an asynchronous one at least one. Anything higher measures how
+ * long the copy took rather than whether it yielded — APFS clones 64 MiB inside
+ * a tick or two, so a `> 10` threshold reds on an idle disk even though the copy
+ * yields (SHO-619). The sync control below is what keeps this honest.
+ */
+const MIN_ASYNC_TURNS = 1
 const dirs: string[] = []
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
@@ -84,7 +93,7 @@ test('a full-mode rootfs copy yields the event loop (the 8 GiB copyFileSync a bo
 
   expect(dst).toBe(join(runDir, 'fcvm-qa-1.rootfs.ext4'))
   expect(statSync(dst).size).toBe(statSync(baseRootfs).size)
-  expect(asyncTurns).toBeGreaterThan(10)
+  expect(asyncTurns).toBeGreaterThanOrEqual(MIN_ASYNC_TURNS)
 })
 
 test('parallel boots each keep yielding while the others copy', async () => {
@@ -104,7 +113,7 @@ test('parallel boots each keep yielding while the others copy', async () => {
   // waiter — the real failure mode (`FC API socket never appeared`).
   expect([...perBoot.keys()].sort()).toEqual([...ids].sort())
   for (const id of ids) {
-    expect(perBoot.get(id)!).toBeGreaterThan(10)
+    expect(perBoot.get(id)!).toBeGreaterThanOrEqual(MIN_ASYNC_TURNS)
     expect(statSync(join(runDir, `${id}.rootfs.ext4`)).size).toBeGreaterThan(0)
   }
 })
@@ -117,5 +126,5 @@ test('a docker-class override copies asynchronously too', async () => {
   writeFileSync(dockerBase, Buffer.alloc(48 * MiB, 3))
 
   const turns = await loopTurnsDuring(() => prov.provision('fcvm-qa-6', dockerBase))
-  expect(turns).toBeGreaterThan(10)
+  expect(turns).toBeGreaterThanOrEqual(MIN_ASYNC_TURNS)
 })
