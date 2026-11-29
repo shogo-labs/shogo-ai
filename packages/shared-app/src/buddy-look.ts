@@ -307,8 +307,13 @@ export function seededBuddyPreset(seed: string): BuddyPresetId {
 /**
  * The preset an agent shows: the one saved on it, else one generated from its
  * project id. The workspace agent (no project) keeps the classic Shogo.
+ *
+ * `stored` is a preset id when the app's look store holds one, and the wire or
+ * legacy shape when it comes from an API card — both have to resolve, or every
+ * saved look would fall back to the seeded preset (SHO-628 QA).
  */
 export function resolveAgentLook(stored: unknown, projectId: string | null): BuddyPresetId {
+  if (isBuddyPresetId(stored)) return stored
   if (isRecord(stored)) return presetIdForLook(stored)
   return projectId ? seededBuddyPreset(projectId) : DEFAULT_BUDDY_PRESET
 }

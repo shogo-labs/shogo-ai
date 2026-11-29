@@ -128,6 +128,10 @@ describe('seededBuddyPreset', () => {
 describe('resolveAgentLook', () => {
   test('prefers a stored preset', () => {
     expect(resolveAgentLook({ preset: 'party' }, 'p1')).toBe('party')
+    // The app's look store hands the hook a bare preset id, not the wire shape.
+    expect(resolveAgentLook('party', 'p1')).toBe('party')
+    expect(resolveAgentLook('snow-day', null)).toBe('snow-day')
+    expect(resolveAgentLook('terminal', 'p1')).toBe(seededBuddyPreset('p1'))
   })
 
   test('reads a stored legacy look', () => {
