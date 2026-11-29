@@ -52,4 +52,8 @@ SELECT
 FROM "usage_wallets" w
 WHERE w."promoCreditUsd" > 0
   AND w."promoCreditExpiresAt" IS NOT NULL
-  AND w."promoCreditExpiresAt" > CURRENT_TIMESTAMP;
+  -- Prisma stores SQLite DateTimes as ISO-8601 text ('2026-06-02T21:35:02.330+00:00'),
+  -- and that string sorts ABOVE a same-day CURRENT_TIMESTAMP ('…-02 21:35:02')
+  -- because 'T' > ' '. Compare parsed times, or credit that lapsed earlier
+  -- today would be copied in as if it were still live.
+  AND datetime(w."promoCreditExpiresAt") > datetime('now');

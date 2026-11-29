@@ -19,6 +19,7 @@
  */
 
 import { prisma, SubscriptionStatus, BillingInterval } from '../lib/prisma';
+import type { Prisma } from '../lib/prisma';
 import { notifyOverageCharged, evaluateUsageAlerts } from './billing-alerts.service';
 import {
   FREE_DAILY_INCLUDED_USD,
@@ -1800,10 +1801,9 @@ async function _consumeUsageTransaction(
         actionType,
         // `source: 'promo'` stays the analytics bucket for credit spend; the
         // grant ids say which credit it was.
-        actionMetadata:
-          shogoCreditGrantIds.length > 0
-            ? { ...(actionMetadata ?? {}), shogoCreditGrantIds, shogoCreditUsd: promoCharged }
-            : actionMetadata ?? null,
+        actionMetadata: (shogoCreditGrantIds.length > 0
+          ? { ...(actionMetadata ?? {}), shogoCreditGrantIds, shogoCreditUsd: promoCharged }
+          : actionMetadata ?? null) as Prisma.InputJsonValue,
         rawUsd,
         billedUsd,
         source,
