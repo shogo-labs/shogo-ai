@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
-import { existsSync, readdirSync, readFileSync } from 'fs'
-import { join, resolve } from 'path'
+import { existsSync, readdirSync, readFileSync, statSync } from 'fs'
+import { dirname, join, resolve } from 'path'
 
 const root = resolve(import.meta.dir, '../..')
 const read = (p: string) => readFileSync(join(root, p), 'utf8')
@@ -125,13 +125,54 @@ describe('API image contract', () => {
     expect(missing).toEqual([])
   })
 
+  // The scan above only follows apps/api's `../packages/...` specifiers, so a
+  // relative import *inside* a copied file is invisible to it: `buddy-look.ts`
+  // gaining `./buddy-assets` (#2331) shipped the importer without the import and
+  // the API pod crash-looped on boot. This walk starts at every copied path and
+  // follows relative imports transitively, so a sibling that is not copied fails.
+  const isFile = (p: string) => existsSync(p) && statSync(p).isFile()
+
+  // Every file the image ends up with by following relative imports out of the
+  // files it copies, plus the siblings it reaches but was not given.
+  const transitiveCopiedFiles = (): { walked: Set<string>; missing: string[] } => {
+    const resolveSibling = (from: string, spec: string): string | null => {
+      const base = join(dirname(join(root, from)), spec)
+      for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}/index.tsx`]) {
+        if (isFile(candidate)) return candidate.slice(root.length + 1)
+      }
+      return null
+    }
+    const walked = new Set<string>()
+    const missing: string[] = []
+    const walk = (file: string, importer: string) => {
+      if (walked.has(file) || !isFile(join(root, file))) return
+      walked.add(file)
+      if (!copiedPaths.some((cp) => file === cp || file.startsWith(`${cp}/`))) {
+        missing.push(`${importer} -> ${file}`)
+        return
+      }
+      for (const m of readFileSync(join(root, file), 'utf8').matchAll(/from ['"](\.[^'"]+)['"]/g)) {
+        const next = resolveSibling(file, m[1])
+        if (next) walk(next, file)
+      }
+    }
+    for (const cp of copiedPaths) walk(cp, 'apps/api/Dockerfile')
+    return { walked, missing }
+  }
+
+  it('ships the sibling files a copied file imports, transitively', () => {
+    const { walked, missing } = transitiveCopiedFiles()
+    expect(walked.size).toBeGreaterThan(0)
+    expect(missing).toEqual([])
+  })
+
   it('rebuilds the API image when one of those files changes', () => {
     const apiTrigger = read('.github/workflows/deploy.yml')
       .split('\n')
       .find((line) => line.includes('API_APP=$(has_match'))
     expect(apiTrigger).toBeDefined()
-    const shipped = [...new Set([...relativePackageImports().values()].flat())].filter(
-      (p) => !copiedPaths.some((cp) => p !== cp && p.startsWith(`${cp}/`)),
+    const shipped = [...transitiveCopiedFiles().walked].filter(
+      (p) => /\.(ts|tsx|js|mjs|cjs)$/.test(p) && !copiedPaths.some((cp) => p !== cp && p.startsWith(`${cp}/`)),
     )
     const unbuilt = shipped.filter((file) => !apiTrigger!.includes(file.replace(/\./g, '\\.')))
     expect(unbuilt).toEqual([])
