@@ -84,6 +84,13 @@ mock.module("react-native-webview", () => ({
   ),
 }))
 mock.module("../../../lib/api-url", () => ({ API_URL: API }))
+// The host-named error line reads the paired machines through the domain
+// collection. No workspace is in view in this harness, so the name stays null
+// and the generic sentence is what a person sees — and mocking it keeps the
+// shared-app React copy out of a mobile component test (SHO-630).
+mock.module("../../../contexts/domain", () => ({
+  useWorkspaceCollectionOptional: () => null,
+}))
 mock.module(resolve(import.meta.dir, "../../../lib/auth-client"), () => ({
   authClient: { getCookie: () => COOKIE },
 }))
@@ -282,7 +289,11 @@ describe("a remote workspace's file on a phone (SHO-625)", () => {
       return node!
     })
     expect(error.textContent).toContain("desktop that hosts this workspace")
-    expect(agentFetchCalls).toHaveLength(0)
+    // No file was asked for — the only read here is the machines lookup behind
+    // the machine name in the error text.
+    expect(
+      agentFetchCalls.filter((call) => call.url.includes("/agent/workspace/download/")),
+    ).toHaveLength(0)
   })
 
   test("an offline desktop says to retry, not 502", async () => {

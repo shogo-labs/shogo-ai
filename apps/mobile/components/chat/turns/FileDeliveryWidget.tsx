@@ -12,8 +12,7 @@ import { Check, Copy, Download } from "lucide-react-native";
 import { cn } from "@shogo/shared-ui/primitives";
 import type { ToolCallData } from "../tools/types";
 import { FileTypeIcon } from "../FileTypeIcon";
-import { useShareFileOpener } from "../share-file-context";
-import { useChatContextSafe } from "../ChatContext";
+import { useChatShareFileOpener } from "../share-file-context";
 import { parseInAppFileHref } from "../../../lib/share-file-links";
 import { downloadAttachment } from "../../../lib/attachment-download";
 import { fileViewKind } from "../../files/file-view-kind";
@@ -62,8 +61,7 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const openShareFile = useShareFileOpener();
-  const chatAgentUrl = useChatContextSafe()?.agentUrl ?? null;
+  const openShareFile = useChatShareFileOpener();
   const servedFile = useMemo(() => (url ? parseInAppFileHref(url) : null), [url]);
   const copyValue = isLocal ? path : url;
 
@@ -91,12 +89,11 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
    */
   const open = useCallback(() => {
     if (servedFile && openShareFile) {
-      // A `file://` link is on the desktop that minted it, which a phone
-      // reaches through this chat's runtime (SHO-625).
+      // A `file://` link is on the machine that minted it, which this chat's
+      // runtime reaches; the opener carries that runtime (SHO-625, SHO-630).
       openShareFile({
         ...servedFile,
         name: servedFile.name === "Download" ? name : servedFile.name,
-        agentUrl: chatAgentUrl,
       });
       return;
     }
@@ -107,7 +104,7 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
-  }, [chatAgentUrl, name, openShareFile, servedFile, url]);
+  }, [name, openShareFile, servedFile, url]);
 
   const download = useCallback(async () => {
     if (!url || busy) return;
