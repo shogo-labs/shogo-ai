@@ -88,6 +88,14 @@ export interface DesktopBridge {
    */
   revealPath?: (path: string) => Promise<{ ok: boolean; error?: string }>
   openPath?: (path: string) => Promise<{ ok: boolean; error?: string }>
+  /**
+   * Save a file the API serves to this machine. Main hands the URL to the
+   * session's download manager, so the bytes go straight to disk with the
+   * session's cookies and Electron's own Save flow — an `<a download>` is
+   * ignored across origins, and following the link would re-open the viewer
+   * (SHO-626).
+   */
+  downloadUrl?: (url: string) => Promise<{ ok: boolean; error?: string }>
   permissions?: {
     getStatus: () => Promise<PermissionStatus>
     request: (kind: PermissionKind) => Promise<PermissionRequestResult>
