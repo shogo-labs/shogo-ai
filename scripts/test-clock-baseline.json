@@ -139,7 +139,7 @@
     "apps/api/src/services/__tests__/published-site-sweep.test.ts": 1,
     "apps/api/src/services/__tests__/qa-sho137-durable-context.acceptance.test.ts": 1,
     "apps/api/src/services/__tests__/qa-sho137-outage-coverage.acceptance.test.ts": 2,
-    "apps/api/src/services/__tests__/signup-credit.service.test.ts": 13,
+    "apps/api/src/services/__tests__/signup-credit.service.test.ts": 19,
     "apps/api/src/services/__tests__/storage.service.test.ts": 24,
     "apps/api/src/services/__tests__/workspace-activity-chat-rows.test.ts": 1,
     "apps/api/src/services/__tests__/workspace-session.service.test.ts": 2,
