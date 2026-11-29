@@ -9,8 +9,8 @@
  *
  * Nothing here navigates. The bytes come back through the app's own fetch, so
  * a dead link shows the API's `code` in words instead of raw JSON in a tab,
- * and the download action saves the blob it already has instead of re-opening
- * the URL.
+ * and the download action hands the link to the platform's downloader (or, for
+ * text, saves the blob it already has) instead of re-opening the URL.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react"
@@ -201,6 +201,10 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         // seeks included.
         const namedKind = fileViewKind(target.name, null)
         const streamsInPlace = namedKind === "video" || namedKind === "audio"
+        // Nothing here renders a zip, a dmg or an exe: the body would be read
+        // only to be thrown away, and a 50 MB archive must not sit in the JS
+        // heap for a pane that shows a name and a Download button (SHO-626).
+        const noPreview = namedKind === "binary"
         // Native never needs the bytes of anything but text: the blob below was
         // only read for its size, and a 100 MB download buffered into the JS
         // heap is the Android OOM / iOS watchdog kill (Sentry
@@ -211,7 +215,22 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         // under its own size cap, so a 300 MB file is refused before it lands
         // in memory (SHO-426 slides, SHO-467 documents).
         const deck = namedKind === "slides" || namedKind === "document"
-        if (streamsInPlace || nativeDocument || deck) {
+        // A local share this desktop hosts is a file on this disk: Show in
+        // Finder and Open act on the real thing, so the viewer reads nothing at
+        // all for a file it cannot render (SHO-626). A share relayed from
+        // another machine is still that machine's to answer for, so it gets the
+        // range probe and its refusal is surfaced (SHO-625, SHO-630).
+        if (noPreview && target.kind === "local" && !remote) {
+          setState({
+            status: "ready",
+            kind: namedKind,
+            mime: blobMimeType(target.name, null),
+            size: 0,
+            objectUrl: null,
+          })
+          return
+        }
+        if (streamsInPlace || nativeDocument || deck || noPreview) {
           const probe = await request({ headers: { Range: "bytes=0-0" } })
           if (cancelled) return
           if (!probe.ok) {
@@ -226,7 +245,9 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
           setState({
             status: "ready",
             kind: namedKind,
-            url: fetchUrl,
+            // A file with no preview has no URL to point a renderer at; the
+            // header's Download is its action.
+            url: noPreview && Platform.OS === "web" ? undefined : fetchUrl,
             mime: blobMimeType(target.name, probe.headers.get("content-type")),
             size: Number.isFinite(total) ? total : 0,
             objectUrl: null,

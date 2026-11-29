@@ -71,6 +71,7 @@ import { describeLiveActivity, liveActivityTotal, setApiDrain } from './live-act
 import { IdleRestart } from './restart-when-idle'
 type RecordingModule = typeof import('./recording')
 import { registerFsIpcHandlers } from './fs-ipc'
+import { registerFileDownloadIpcHandlers } from './file-download-ipc'
 import { registerGitIpcHandlers, disposeGitIpc } from './git/ipc'
 import { registerRunIpcHandlers, disposeRunIpc } from './run-ipc'
 import { DEBUG_IPC_CHANNELS } from './debug-channels'
@@ -2083,6 +2084,7 @@ app.whenReady().then(async () => {
   // root that isn't under the local workspaces dir, so cloud-only sessions
   // simply never invoke them.
   registerFsIpcHandlers()
+  registerFileDownloadIpcHandlers()
   registerGitIpcHandlers()
   registerRunIpcHandlers()
   registerTerminalIpcHandlers()

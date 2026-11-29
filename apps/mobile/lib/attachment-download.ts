@@ -16,10 +16,12 @@
  * served from another origin, where the attribute is ignored.
  *
  * Native streams the file straight to app storage (`download-to-file`, SHO-434)
- * and then presents the share sheet.
+ * and then presents the share sheet. The desktop shell saves it through its own
+ * session (`downloadUrl`), because a cross-origin anchor cannot (SHO-626).
  */
 
 import { Platform } from 'react-native'
+import { getDesktopBridge } from './desktop-bridge'
 import { downloadFileToCache, shareCachedFile } from './download-to-file'
 import { openExternalLink } from './open-external-link'
 
@@ -45,6 +47,33 @@ function clickDownloadLink(href: string, filename: string): void {
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
+}
+
+/**
+ * The desktop shell's own saver, when it has one. Chromium ignores `download`
+ * on a link that crosses origins, so a click on `/api/f/<token>` becomes a
+ * navigation the shell then turns back into the viewer (SHO-626). Main streams
+ * it to disk through the session that already has the cookies.
+ *
+ * Returns false when there is no bridge (web, native) or the shell refused the
+ * URL, so the caller keeps its anchor.
+ */
+async function saveWithDesktop(url: string): Promise<boolean> {
+  const bridge = getDesktopBridge()
+  if (!bridge?.downloadUrl) return false
+  let absolute = url
+  try {
+    if (typeof window !== 'undefined') absolute = new URL(url, window.location.origin).toString()
+  } catch {
+    // Not resolvable here; the shell re-checks what it is given.
+  }
+  try {
+    const result = await bridge.downloadUrl(absolute)
+    if (result.ok) return true
+  } catch {
+    // A bridge too old to answer: fall through to the link.
+  }
+  return false
 }
 
 async function saveToDevice(
@@ -74,6 +103,9 @@ export async function downloadAttachment(
   const filename = fileNameFrom(name)
 
   if (Platform.OS === 'web') {
+    // The desktop shell saves it itself, so the click never becomes a
+    // navigation the shell turns back into the viewer (SHO-626).
+    if (await saveWithDesktop(href)) return
     if (typeof document !== 'undefined') clickDownloadLink(href, filename)
     return
   }
