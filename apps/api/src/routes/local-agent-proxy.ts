@@ -78,7 +78,13 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
       const path = c.req.path.replace(`/api/projects/${projectId}/agent-proxy`, '') || '/'
       const target = `${resolved.url.replace(/\/$/, '')}${path}${new URL(c.req.url).search}`
       const headers = new Headers()
-      for (const name of ['content-type', 'accept', 'x-chat-session-id', 'if-none-match']) {
+      // Conditional reads and media playback: the IDE asks "is this still the
+      // version I have?" with `If-None-Match`, and a player asks for a byte
+      // range before it will play or seek. A `Range` that stops here makes the
+      // runtime answer the whole file — over a paired desktop's tunnel that is
+      // one frame past the socket's limit, which drops every request for that
+      // machine (SHO-629).
+      for (const name of ['content-type', 'accept', 'x-chat-session-id', 'if-none-match', 'range', 'if-range']) {
         const value = c.req.header(name)
         if (value) headers.set(name, value)
       }
