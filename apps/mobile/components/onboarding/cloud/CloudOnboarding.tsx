@@ -62,7 +62,9 @@ const AUTO_RUN_SECONDS = 5
 
 /** Names the local bootstrap seeds before the user has told us theirs. */
 const PLACEHOLDER_USER_NAMES = new Set(['', 'local', 'local user'])
-const PLACEHOLDER_TEAM_NAMES = new Set(['my workspace', 'local user team', "local's workspace"])
+// "User's Workspace" is what the API names the team workspace of an email
+// sign-up, which has no name (auth.ts falls back to "User", SHO-613).
+const PLACEHOLDER_TEAM_NAMES = new Set(['my workspace', 'local user team', "local's workspace", "user's workspace"])
 const PLACEHOLDER_PERSONAL_NAMES = new Set(['local user personal', 'user personal'])
 
 function isPlaceholder(set: Set<string>, name?: string | null): boolean {
