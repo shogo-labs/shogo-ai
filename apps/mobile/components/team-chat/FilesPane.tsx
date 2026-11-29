@@ -15,7 +15,7 @@ import { formatFileSize } from '../../lib/composer-attachments'
 import { absoluteApiUrl, type ConversationFile, type ConversationFileKind } from '../../lib/team-chat-api'
 import { downloadAttachment } from '../../lib/attachment-download'
 import { parseInAppFileHref, shareFileErrorText } from '../../lib/share-file-links'
-import { useShareFileOpener } from '../chat/share-file-context'
+import { useChatShareFileOpener } from '../chat/share-file-context'
 import { fileTypeMeta } from '../../lib/file-type'
 import { openExternalLink } from '../../lib/open-external-link';
 import { PhoneScreenHeader, usePhoneScreenHeaderInset } from '../layout/PhoneScreenHeader';
@@ -94,7 +94,9 @@ export function FilesPane({ workspaceId, conversationId, title, onClose, onShowI
       <FlatList
         data={files}
         keyExtractor={(f) => f.id}
-        renderItem={({ item }) => <FileRow file={item} onShowInChat={() => onShowInChat(item)} />}
+        renderItem={({ item }) => (
+          <FileRow file={item} workspaceId={workspaceId} onShowInChat={() => onShowInChat(item)} />
+        )}
         onEndReached={hasMore ? () => void loadMore() : undefined}
         onEndReachedThreshold={0.5}
         ListEmptyComponent={
@@ -112,9 +114,18 @@ export function FilesPane({ workspaceId, conversationId, title, onClose, onShowI
   )
 }
 
-function FileRow({ file, onShowInChat }: { file: ConversationFile; onShowInChat: () => void }) {
+function FileRow({
+  file,
+  workspaceId,
+  onShowInChat,
+}: {
+  file: ConversationFile
+  /** The channel's workspace: a `file://` row is read from its runtime (SHO-630). */
+  workspaceId: string
+  onShowInChat: () => void
+}) {
   const url = absoluteApiUrl(file.url)
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const meta = fileTypeMeta(file.name, file.mimeType)
   const date = new Date(file.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   // A row stored at 0 bytes never really arrived: opening or downloading it
@@ -126,9 +137,9 @@ function FileRow({ file, onShowInChat }: { file: ConversationFile; onShowInChat:
   const openFile = useCallback(() => {
     if (empty) return
     const served = parseInAppFileHref(url)
-    if (served && openShareFile) openShareFile({ ...served, name: file.name })
+    if (served && openShareFile) openShareFile({ ...served, name: file.name, workspaceId })
     else void openExternalLink(url)
-  }, [empty, file.name, openShareFile, url])
+  }, [empty, file.name, openShareFile, url, workspaceId])
   return (
     <View className="flex-row items-center gap-3 border-b border-border/60 px-3 py-2" testID={`file-row-${file.id}`}>
       <Pressable

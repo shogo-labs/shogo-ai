@@ -93,6 +93,7 @@ export default function ConversationScreen() {
     file?: string
     /** Runtime that owns an open file — how the viewer reaches a `file://` link. */
     fileAgent?: string
+    fileWorkspace?: string
     from?: string
   }>()
   const conversationId = first(params.conversationId) ?? null
@@ -111,7 +112,10 @@ export default function ConversationScreen() {
   // file travels beside it — without it a `file://` link shared by a remote
   // workspace is resolved against the cloud API and 404s (SHO-625).
   const fileAgentUrl = first(params.fileAgent) ?? null
-  const openFile = openFileRef ? { ...openFileRef, agentUrl: fileAgentUrl } : null
+  const fileWorkspace = first(params.fileWorkspace) ?? null
+  const openFile = openFileRef
+    ? { ...openFileRef, agentUrl: fileAgentUrl, workspaceId: fileWorkspace }
+    : null
   const router = useRouter()
   const navigation = useNavigation()
   const activeToken = useRef({}).current
@@ -342,6 +346,7 @@ export default function ConversationScreen() {
       router.setParams({
         file: target.href,
         fileAgent: target.agentUrl ?? undefined,
+        fileWorkspace: target.workspaceId ?? undefined,
         project: undefined,
         files: undefined,
         doc: undefined,
@@ -349,7 +354,7 @@ export default function ConversationScreen() {
     [router],
   )
   const closeShareFile = useCallback(
-    () => router.setParams({ file: undefined, fileAgent: undefined } as any),
+    () => router.setParams({ file: undefined, fileAgent: undefined, fileWorkspace: undefined } as any),
     [router],
   )
   /**

@@ -280,6 +280,14 @@ const HEADER_ALLOWLIST = new Set([
   'accept-encoding',
   'accept-language',
   'cache-control',
+  // Media reads: a `<video>` asks for a byte range before it plays, re-asking
+  // with `if-range` when it seeks, and a picture re-asks with `if-none-match`.
+  // Without these the relay answered `200` with the whole file every time, so
+  // a clip could not seek and a probe over the host tunnel pulled all of it
+  // (SHO-630).
+  'range',
+  'if-range',
+  'if-none-match',
   'x-remote-control',
   'x-remote-protocol-version',
   'x-sync-version',
