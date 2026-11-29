@@ -1310,7 +1310,8 @@ Two things to know:
 
 A project can have multiple named agents — one record per
 `(projectId, agentName)` — declared in `shogo.config.json#agents`
-and reconciled to the cloud with `bunx shogo deploy`. Voice and
+and reconciled to the cloud with the SDK CLI's `deploy` command
+(the exact invocation is in the block below). Voice and
 chat share the SAME row per name, so:
 
 ```ts
@@ -1365,14 +1366,20 @@ descriptors freely.
 
 ```bash
 # Preview the diff:
-bunx shogo deploy --dry-run
+bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy --dry-run
 
 # Apply (creates / updates rows; does NOT prune by default):
-bunx shogo deploy
+bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy
 
 # Apply + delete cloud rows that are no longer in the manifest:
-bunx shogo deploy --prune
+bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy --prune
 ```
+
+The `./node_modules/...` form is deliberate: it cannot fall through to a
+global `shogo`. When the project has not been installed, a global `shogo` on
+PATH wins — and on a machine with the Shogo worker installed, that worker's
+default command is `chat`, which starts a paid agent turn instead of running
+`deploy`.
 
 Inside a warm pod (`shogo dev`), the deploy step runs automatically
 on every preflight using the pod's runtime token — so iterating on
