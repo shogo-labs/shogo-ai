@@ -1583,6 +1583,12 @@ export class PreviewManager {
    * "already done" without re-awaiting a resolved promise.
    */
   private _depsSettled = false
+  /**
+   * The `installDepsIfNeeded()` call currently running, if any. `depsSettled`
+   * only flips once an install has *finished*; this is the promise a codegen
+   * caller waits on when the install is still running (SHO-617).
+   */
+  private depsGate: Promise<void> | null = null
 
   constructor(config: PreviewManagerConfig) {
     this.workspaceDir = config.workspaceDir
@@ -1834,6 +1840,19 @@ export class PreviewManager {
   /** Last error from `bun run generate` (or its fallback), or null on success. */
   get apiLastGenerateError(): string | null {
     return this.lastGenerateError
+  }
+
+  /**
+   * Flip the sidecar to `healthy` and drop any earlier generate failure. A
+   * sidecar that answered its health check is running generated code that
+   * works, so a `lastGenerateError` from before it came up is stale — and
+   * readiness probes that treat any non-empty `errors.generate` as fatal would
+   * wedge on it forever (Odin's v2.6.8 report, SHO-617). `lastSetupError` and
+   * `lastApiStderr` are separate signals and stay put.
+   */
+  private markApiServerHealthy(): void {
+    this.apiPhase = 'healthy'
+    this.lastGenerateError = null
   }
 
   /**
@@ -2140,8 +2159,33 @@ export class PreviewManager {
     return true
   }
 
+  /**
+   * Codegen needs `node_modules` (the SDK CLI, prisma, the generated client).
+   * On a fresh pod `start()` flips `started` before its background install
+   * finishes, so any on-demand path that reaches codegen first — the gateway's
+   * startup ensure, the `/api/*` proxy, an agent turn — used to spawn
+   * `shogo generate` against an empty `node_modules` and fail instantly with
+   * `Module not found "./node_modules/@shogo-ai/sdk/bin/cli.mjs"`. The message
+   * then stuck on `/preview/status` long after the preview was healthy while a
+   * second, concurrent generate seeded the real outputs (SHO-617).
+   *
+   * Waiting here, at the single entry point every generate call site funnels
+   * through, fixes all of them at once. Resolves immediately when nothing is
+   * installing; a failed install still settles the gate, so we surface the real
+   * generate error instead of hanging. A published boot installs nothing, so
+   * its gate is never set and this returns at once.
+   */
+  private async awaitDepsBeforeGenerate(): Promise<void> {
+    if (this.depsSettled) return
+    const gate = this.depsGate
+    if (!gate) return
+    console.log(`[${LOG_PREFIX}] Dependency install in flight — waiting for it to finish before running shogo generate`)
+    await gate.catch(() => {})
+  }
+
   private async runShogoGenerate(): Promise<boolean> {
     const cwd = this.bundlerCwd
+    await this.awaitDepsBeforeGenerate()
     // Protect the generator+datasource header before the codegen pipeline
     // (which runs `prisma generate`) reads the schema.
     this.healSchemaHeader()
@@ -3161,7 +3205,22 @@ export class PreviewManager {
     this.started = true
   }
 
-  private async installDepsIfNeeded(timings: Record<string, number>, cwd?: string): Promise<void> {
+  /**
+   * Publish the in-flight install as {@link depsGate} for its whole body — not
+   * just the `runWorkspaceInstall` window — so codegen triggered before the
+   * install starts waits instead of racing it. Cleared on settle; a throwing
+   * install still clears it (the failure is captured in `lastInstallError`).
+   */
+  private installDepsIfNeeded(timings: Record<string, number>, cwd?: string): Promise<void> {
+    const run = this._installDepsIfNeeded(timings, cwd)
+    const gate = run.finally(() => {
+      if (this.depsGate === gate) this.depsGate = null
+    })
+    this.depsGate = gate
+    return gate
+  }
+
+  private async _installDepsIfNeeded(timings: Record<string, number>, cwd?: string): Promise<void> {
     const installCwd = cwd ?? this.bundlerCwd
 
     // Run the legacy-SDK migration before any hash/install gating. Two
@@ -4249,6 +4308,13 @@ export class PreviewManager {
         return
       }
 
+      // A fresh pod reaches here from the gateway's boot-time ensure (or an
+      // `/api/*` proxy, an agent turn) while `start()`'s background install is
+      // still writing `node_modules`. Wait for it: generating first fails in
+      // 0.0s with "Module not found …/cli.mjs" and leaves a sticky
+      // `errors.generate` (SHO-617). `runShogoGenerate()` is gated too, so
+      // `sync()` and the schema watcher get the same protection.
+      await this.awaitDepsBeforeGenerate()
       const ok = await this.runShogoGenerate()
       if (isStaleAttempt()) {
         console.log(`[${LOG_PREFIX}] Abandoning stale API server start attempt (superseded by a stop()/restart())`)
@@ -4272,6 +4338,14 @@ export class PreviewManager {
         this.hasApiServer = false
         return
       }
+    } else {
+      // Both outputs are already on disk, so this attempt skips codegen —
+      // nothing would ever clear a `lastGenerateError` left by an earlier,
+      // raced-too-early run, and `/preview/status` kept reporting a failure
+      // for outputs that are demonstrably present (Odin, SHO-617). Clearing it
+      // here covers every caller that reaches the sidecar without generating:
+      // `restart()`, a rehydrate, a bundled workspace that ships `src/generated`.
+      this.lastGenerateError = null
     }
 
     // Drift check: a `server.tsx` that exists on disk but predates the
@@ -4491,7 +4565,7 @@ export class PreviewManager {
     }
 
     if (healthy) {
-      this.apiPhase = 'healthy'
+      this.markApiServerHealthy()
       this.lastApiStderr = null
       this.apiReloadedAt = Date.now()
       // First positive evidence the spawned process has bound the
@@ -4512,7 +4586,7 @@ export class PreviewManager {
       // /health entirely, prior behaviour was the same fixed-delay return).
       // Flip `apiListening` here too so a template that intentionally
       // skips /health doesn't permanently 503 every /api/* request.
-      this.apiPhase = 'healthy'
+      this.markApiServerHealthy()
       this.apiListening = true
       this.crashCount = 0
       this.recoveryAttempts = 0
@@ -4870,7 +4944,7 @@ export class PreviewManager {
         const health = await this.probeApiServer(port)
         if (health !== 'down') {
           if (this.apiPhase !== 'healthy') {
-            this.apiPhase = 'healthy'
+            this.markApiServerHealthy()
             this.apiListening = true
             this.crashCount = 0
             this.recoveryAttempts = 0
