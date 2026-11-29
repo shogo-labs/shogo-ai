@@ -36,6 +36,11 @@ import { prisma } from '../lib/prisma'
 import * as storageService from '../services/storage.service'
 import { RAW_REGION_ID } from '../lib/region'
 import { analyticsCacheKey, withAnalyticsCache } from '../lib/analytics-cache'
+import {
+  buildWeeklyConversions,
+  reconciliationWindowStart,
+  type DatedFact,
+} from '../lib/conversion-reconciliation'
 
 /** Human-readable message for a failed {@link payoutAffiliate} outcome. */
 function payoutReasonMessage(reason: Extract<PayoutAffiliateResult, { ok: false }>['reason']): string {
@@ -120,6 +125,8 @@ export function adminRoutes(): Hono {
     '/analytics/activity-timeseries',
     '/analytics/ai-digest',
     '/analytics/ai-digest/*',
+    '/conversions',
+    '/conversions/*',
   ]) {
     router.use(p, requireAnyScope('analytics:read', 'marketing:read'))
   }
@@ -162,6 +169,106 @@ export function adminRoutes(): Hono {
   // --------------------------------------------------------------------------
   // Platform Analytics (scope-free = platform-wide)
   // --------------------------------------------------------------------------
+
+  /**
+   * GET /conversions/weekly?weeks=8 — ad conversions, one row per ISO week
+   * (SHO-635).
+   *
+   * Answers "did the ad platforms see what we charged for?" without exporting
+   * anything: per week, the accounts created, the attribution rows written (the
+   * `CompleteRegistration` cohort), trials started, subscriptions whose first
+   * payment landed, and first agent turns (`Activated`) — each with the count
+   * that carried an `fbc`. Counts only: no email, no id, no PII.
+   *
+   * Gated by `marketing:read` (super_admin passes everything), so the ads agent
+   * reads it with a `shogo_sk_*` key minted by an admin.
+   */
+  router.get('/conversions/weekly', async (c) => {
+    const requested = Number(c.req.query('weeks') ?? 8)
+    const weeks = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : 8
+    const now = new Date()
+    const since = reconciliationWindowStart(weeks, now)
+
+    try {
+      const [users, signups, trials, subscriptions, activations] = await Promise.all([
+        prisma.user.findMany({
+          where: { createdAt: { gte: since } },
+          select: { id: true, createdAt: true },
+        }),
+        prisma.signupAttribution.findMany({
+          where: { createdAt: { gte: since } },
+          select: { userId: true, createdAt: true, fbc: true },
+        }),
+        prisma.trialRedemption.findMany({
+          where: { createdAt: { gte: since } },
+          select: { userId: true, createdAt: true, status: true },
+        }),
+        prisma.subscription.findMany({
+          where: { firstPaidAt: { gte: since } },
+          select: { workspaceId: true, firstPaidAt: true },
+        }),
+        prisma.signupAttribution.findMany({
+          where: { activatedAt: { gte: since } },
+          select: { userId: true, activatedAt: true, fbc: true },
+        }),
+      ])
+
+      // `fbc` lives on the person, so every count joins back to it: a purchase
+      // is worth counting with its click id or it is invisible to Meta.
+      const ownerByWorkspace = new Map<string, string>()
+      if (subscriptions.length > 0) {
+        const owners = await prisma.member.findMany({
+          where: {
+            workspaceId: { in: subscriptions.map((sub) => sub.workspaceId) },
+            projectId: null,
+            role: 'owner',
+          },
+          select: { workspaceId: true, userId: true },
+        })
+        // `workspaceId` is nullable on Member; a row without one owns nothing.
+        for (const owner of owners) {
+          if (owner.workspaceId) ownerByWorkspace.set(owner.workspaceId, owner.userId)
+        }
+      }
+
+      const wanted = new Set<string>(users.map((user) => user.id))
+      for (const signup of signups) wanted.add(signup.userId)
+      for (const owner of ownerByWorkspace.values()) wanted.add(owner)
+      const fbcByUser = new Map<string, string | null>()
+      if (wanted.size > 0) {
+        const rows = await prisma.signupAttribution.findMany({
+          where: { userId: { in: [...wanted] } },
+          select: { userId: true, fbc: true },
+        })
+        for (const row of rows) fbcByUser.set(row.userId, row.fbc)
+      }
+
+      const withFbc = (userId: string | null | undefined, at: Date | null): DatedFact | null =>
+        at ? { at, fbc: userId ? fbcByUser.get(userId) ?? null : null } : null
+
+      const paidSubscriptions = subscriptions
+        .map((sub) => withFbc(ownerByWorkspace.get(sub.workspaceId), sub.firstPaidAt))
+        .filter((fact): fact is DatedFact => fact !== null)
+
+      const data = buildWeeklyConversions({
+        users: users.map((user) => ({ at: user.createdAt, fbc: fbcByUser.get(user.id) ?? null })),
+        signups: signups.map((signup) => ({ at: signup.createdAt, fbc: signup.fbc })),
+        // A blocked trial is not a trial: the card was refused, nothing started.
+        trials: trials
+          .filter((trial) => !trial.status.startsWith('blocked'))
+          .map((trial) => ({ at: trial.createdAt, fbc: fbcByUser.get(trial.userId) ?? null })),
+        paidSubscriptions,
+        activations: activations
+          .map((activation) => withFbc(activation.userId, activation.activatedAt))
+          .filter((fact): fact is DatedFact => fact !== null),
+      }, weeks, now)
+
+      return c.json({ ok: true, weeks, from: since.toISOString(), data })
+    } catch (error: any) {
+      console.error('[Admin] weekly conversions error:', error?.message ?? error)
+      return c.json({ error: { code: 'conversions_failed', message: error.message } }, 500)
+    }
+  })
 
   /**
    * GET /analytics/overview - Platform overview stats

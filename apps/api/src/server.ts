@@ -211,6 +211,7 @@ import { historyRoutes } from './routes/history'
 // desktop/local mode serves /api/voice/tts and /api/voice/music too.
 import { voiceMediaRoutes } from './routes/voice-media'
 import { chatMentionRoutes } from './routes/chat-mentions'
+import { analyticsConsentRoutes } from './routes/analytics-consent'
 // Note: Manual routes (workspaces, projects, folders, starred) removed in favor of generated v2 routes
 import { createRuntimeManager, resolveRuntimeMaxCount, setRuntimeManager, type IRuntimeManager } from './lib/runtime'
 // Generated routes (v2 API)
@@ -219,7 +220,8 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
-import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
 import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
 import { deployedAppVersionOrUnknown } from './lib/app-version'
@@ -1906,6 +1908,8 @@ startChannelWorkers()
 startConversationRelay()
 app.route('/api', historyRoutes({ resolveUserId: getAuthUserId }))
 app.route('/api', chatMentionRoutes({ resolveUserId: getAuthUserId }))
+// The cookie banner's public region/consent endpoints (SHO-635).
+app.route('/api/analytics', analyticsConsentRoutes())
 // Workspace-level Slack base agent. Slack's Events API must terminate at one
 // stable API URL, then route each request to an enabled project runtime.
 app.route('/api', slackAgentRoutes({ resolveUserId: getAuthUserId, runtimeManager: getRuntimeManager() }))
@@ -8940,7 +8944,19 @@ app.post('/api/billing/verify-checkout', async (c) => {
 
     const existing = await billingService.getSubscription(workspaceId)
     if (existing?.stripeSubscriptionId === (session.subscription as string)) {
-      return c.json({ ok: true, workspaceId, planId, seats, billingInterval, amountPaid, currency, alreadyProvisioned: true }, 200)
+      // `trialing` tells the app which conversion this checkout was: a $0
+      // trial sends StartTrial, a paid one sends Purchase (SHO-635).
+      return c.json({
+        ok: true,
+        workspaceId,
+        planId,
+        seats,
+        billingInterval,
+        amountPaid,
+        currency,
+        trialing: existing.status === 'trialing',
+        alreadyProvisioned: true,
+      }, 200)
     }
 
     const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
@@ -9030,7 +9046,16 @@ app.post('/api/billing/verify-checkout', async (c) => {
       }
     }
 
-    return c.json({ ok: true, workspaceId, planId, seats, billingInterval, amountPaid, currency }, 200)
+    return c.json({
+      ok: true,
+      workspaceId,
+      planId,
+      seats,
+      billingInterval,
+      amountPaid,
+      currency,
+      trialing: stripeSubscription.status === 'trialing',
+    }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
     return c.json({ error: { code: 'verify_error', message: error.message } }, 500)
@@ -10292,20 +10317,39 @@ app.post('/api/webhooks/stripe', async (c) => {
                 const attribution = buyerUserId
                   ? await prisma.signupAttribution.findUnique({
                     where: { userId: buyerUserId },
-                    select: { fbclid: true, fbc: true, fbp: true },
+                    select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
                   })
                   : null
-                const conversions = buildCheckoutConversionEvents(session, {
-                  userId: buyerUserId,
-                  fbclid: attribution?.fbclid ?? null,
-                  fbc: attribution?.fbc ?? null,
-                  fbp: attribution?.fbp ?? null,
-                })
-                if (conversions.meta.length > 0) {
-                  void sendMetaEvents(conversions.meta).catch(() => {})
-                }
-                if (conversions.cometly) {
-                  void sendCometlyEvent(conversions.cometly).catch(() => {})
+                // EEA/UK/CH buyers get no Meta event until they accept the
+                // cookie banner (SHO-635). Cometly is a separate vendor and is
+                // not gated here.
+                const metaAllowed = adConversionsAllowed(attribution)
+                if (trialing) {
+                  // A $0 trial charges nothing, so it is not a Purchase: it is
+                  // one StartTrial, with `trial_<session>` — the id the success
+                  // page fires too, so the two dedupe (SHO-635).
+                  const trialEvent = buildStartTrialEvent(session, {
+                    userId: buyerUserId,
+                    fbclid: attribution?.fbclid ?? null,
+                    fbc: attribution?.fbc ?? null,
+                    fbp: attribution?.fbp ?? null,
+                  })
+                  if (trialEvent && metaAllowed) {
+                    void sendMetaEvents([trialEvent]).catch(() => {})
+                  }
+                } else {
+                  const conversions = buildCheckoutConversionEvents(session, {
+                    userId: buyerUserId,
+                    fbclid: attribution?.fbclid ?? null,
+                    fbc: attribution?.fbc ?? null,
+                    fbp: attribution?.fbp ?? null,
+                  })
+                  if (conversions.meta.length > 0 && metaAllowed) {
+                    void sendMetaEvents(conversions.meta).catch(() => {})
+                  }
+                  if (conversions.cometly) {
+                    void sendCometlyEvent(conversions.cometly).catch(() => {})
+                  }
                 }
               } catch (conversionErr: any) {
                 console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
@@ -10498,7 +10542,7 @@ app.post('/api/webhooks/stripe', async (c) => {
                   const attribution = buyerUserId
                     ? await prisma.signupAttribution.findUnique({
                       where: { userId: buyerUserId },
-                      select: { fbclid: true, fbc: true, fbp: true },
+                      select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
                     })
                     : null
                   const conversion = buildInvoiceConversionEvents(
@@ -10511,7 +10555,7 @@ app.post('/api/webhooks/stripe', async (c) => {
                       fbp: attribution?.fbp ?? null,
                     },
                   )
-                  if (conversion.meta.length > 0) {
+                  if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
                     void sendMetaEvents(conversion.meta).catch(() => {})
                   }
                   if (conversion.cometly) {

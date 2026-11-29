@@ -51,9 +51,26 @@ export function purchaseEventId(checkoutSessionId: string): string {
   return checkoutSessionId
 }
 
-/** The subscription event shares the session id with a `_sub` suffix. */
-export function subscribeEventId(checkoutSessionId: string): string {
-  return `${checkoutSessionId}_sub`
+/**
+ * A free trial's id, anchored to the *checkout session* (SHO-635).
+ *
+ * The browser reaches the success page with `session_id` and the server sees
+ * the same session in `checkout.session.completed`, so this is the one id both
+ * sides can compute — a subscription id would not be available to the browser.
+ * The `trial_` prefix keeps it from ever colliding with the session id a
+ * Purchase uses for the same session (a $0 trial sends no Purchase at all).
+ */
+export function trialEventId(checkoutSessionId: string): string {
+  return `trial_${checkoutSessionId}`
+}
+
+/**
+ * The server-only `Activated` custom event's id (SHO-635): one per user, ever.
+ * Anchoring on the user — not the first turn — is what makes a retried or
+ * concurrent first turn dedupe in Meta even if two sends escaped.
+ */
+export function activatedEventId(userId: string): string {
+  return `activated_${userId}`
 }
 
 /**
@@ -71,9 +88,46 @@ export function invoicePurchaseEventId(subscriptionId: string): string {
   return `inv_${subscriptionId}`
 }
 
-/** The `Subscribe` event for a trial→paid conversion: the invoice id + `_sub`. */
-export function invoiceSubscribeEventId(subscriptionId: string): string {
-  return `inv_${subscriptionId}_sub`
+/**
+ * Countries whose visitors must opt in before any ad tracking (EEA 27 + UK +
+ * Switzerland), by ISO-3166 alpha-2 (SHO-635).
+ *
+ * `studio.shogo.ai` is one bundle for every region, so the gate cannot be a
+ * separate build: it is decided per visitor from the edge country the API reads
+ * off `CF-IPCountry`. Keep this list in one place — the browser gate, the signup
+ * attribution row and every server CAPI send read it from here.
+ */
+export const AD_CONSENT_REQUIRED_COUNTRIES: readonly string[] = [
+  'AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR',
+  'HU', 'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK',
+  'SI', 'ES', 'SE',
+  'GB', 'CH',
+]
+
+/** First-party cookie the app writes the visitor's ad-consent choice to. */
+export const AD_CONSENT_COOKIE = '__shogo_ad_consent'
+/** First-party cookie the app writes the last edge country it was told. */
+export const AD_COUNTRY_COOKIE = '__shogo_ad_country'
+
+/** Is this an EEA/UK/CH visitor, i.e. one who must consent before ad tracking? */
+export function isAdConsentRequiredCountry(country: string | null | undefined): boolean {
+  const code = country?.trim().toUpperCase()
+  return !!code && AD_CONSENT_REQUIRED_COUNTRIES.includes(code)
+}
+
+/**
+ * Whether the server may send an ad conversion for this person.
+ *
+ * A visitor outside the consent blocklist is fine as before; one inside it is
+ * only fine once they have accepted the banner. `null` consent means "never
+ * asked", which is not consent.
+ */
+export function adConversionsAllowed(attribution: {
+  country?: string | null
+  adConsent?: boolean | null
+} | null | undefined): boolean {
+  if (!isAdConsentRequiredCountry(attribution?.country)) return true
+  return attribution?.adConsent === true
 }
 
 /**

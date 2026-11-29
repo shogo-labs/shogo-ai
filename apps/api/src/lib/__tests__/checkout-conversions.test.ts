@@ -10,8 +10,10 @@ import { describe, test, expect } from 'bun:test'
 import {
   buildCheckoutConversionEvents,
   buildInvoiceConversionEvents,
+  buildStartTrialEvent,
   isPaidSubscriptionCheckout,
   isTrialConversionInvoice,
+  isTrialSubscriptionCheckout,
   metaBrowserCookies,
   type CheckoutSessionLike,
   type InvoiceLike,
@@ -59,15 +61,12 @@ describe('isPaidSubscriptionCheckout', () => {
 })
 
 describe('buildCheckoutConversionEvents', () => {
-  test('builds exactly one Purchase and one Subscribe, with the browser\u2019s ids', () => {
+  test('builds exactly one Purchase — the only revenue event — with the browser\u2019s id (SHO-635)', () => {
     const { meta } = buildCheckoutConversionEvents(paidSession(), { userId: 'user-1' }, NOW)
 
-    expect(meta).toHaveLength(2)
-    expect(meta[0]!.event_name).toBe('Purchase')
-    expect(meta[0]!.event_id).toBe('cs_test_123')
-    expect(meta[1]!.event_name).toBe('Subscribe')
-    expect(meta[1]!.event_id).toBe('cs_test_123_sub')
-    // The same ids `trackPurchase` sends from the browser.
+    expect(meta).toHaveLength(1)
+    expect(meta.map((event) => event.event_name)).toEqual(['Purchase'])
+    // The same id `trackPurchase` sends from the browser.
     expect(meta[0]!.event_id).toBe('cs_test_123')
   })
 
@@ -146,13 +145,13 @@ describe('buildCheckoutConversionEvents', () => {
     )
     expect(cometly).toBeNull()
     // Meta still gets the purchase, matched on the hashed user id.
-    expect(meta).toHaveLength(2)
+    expect(meta).toHaveLength(1)
     expect(meta[0]!.user_data.external_id).toEqual([hashEmail('user-1')])
   })
 
   test('a session with no metadata still reports the purchase', () => {
     const { meta } = buildCheckoutConversionEvents(paidSession({ metadata: null }), null, NOW)
-    expect(meta.map((e) => e.event_name)).toEqual(['Purchase', 'Subscribe'])
+    expect(meta.map((e) => e.event_name)).toEqual(['Purchase'])
   })
 })
 
@@ -165,6 +164,45 @@ describe('metaBrowserCookies', () => {
   test('a visitor who blocked the pixel contributes nothing', () => {
     expect(metaBrowserCookies('theme=dark; better-auth.session=abc')).toEqual({})
     expect(metaBrowserCookies(null)).toEqual({})
+  })
+})
+
+describe('StartTrial on a $0 trial checkout (SHO-635)', () => {
+  function trialSession(overrides: Partial<CheckoutSessionLike> = {}): CheckoutSessionLike {
+    return paidSession({ amount_total: 0, metadata: { workspaceId: 'ws_1', planId: 'business', billingInterval: 'monthly', trial: 'true' }, ...overrides })
+  }
+
+  test('a $0 subscription checkout is the trial, a paid one is not', () => {
+    expect(isTrialSubscriptionCheckout(trialSession())).toBe(true)
+    expect(isTrialSubscriptionCheckout(paidSession())).toBe(false)
+    expect(isTrialSubscriptionCheckout(trialSession({ mode: 'payment' }))).toBe(false)
+    expect(isTrialSubscriptionCheckout(trialSession({ metadata: { checkoutType: 'instance' } }))).toBe(false)
+  })
+
+  test('builds exactly one StartTrial, value 0, keyed on the checkout session', () => {
+    const event = buildStartTrialEvent(trialSession(), { userId: 'user-1' }, NOW)
+
+    expect(event).not.toBeNull()
+    expect(event!.event_name).toBe('StartTrial')
+    expect(event!.event_id).toBe('trial_cs_test_123')
+    expect(event!.custom_data?.value).toBe(0)
+    expect(event!.custom_data?.currency).toBe('USD')
+    expect(event!.custom_data?.content_name).toBe('business')
+    expect(event!.user_data.external_id).toEqual([hashEmail('user-1')])
+  })
+
+  test('a paid checkout never also sends a trial', () => {
+    expect(buildStartTrialEvent(paidSession(), { userId: 'user-1' }, NOW)).toBeNull()
+  })
+
+  test('carries the fbc/fbp the create-checkout route put on the session', () => {
+    const event = buildStartTrialEvent(
+      trialSession({ metadata: { planId: 'business', fbc: 'fb.1.1.click', fbp: 'fb.1.1.browser' } }),
+      null,
+      NOW,
+    )
+    expect(event!.user_data.fbc).toBe('fb.1.1.click')
+    expect(event!.user_data.fbp).toBe('fb.1.1.browser')
   })
 })
 
@@ -190,14 +228,12 @@ describe('trial→paid conversion on invoice.payment_succeeded (SHO-618)', () =>
     expect(isTrialConversionInvoice(trialInvoice(), trialSub)).toBe(true)
   })
 
-  test('builds exactly one Purchase and one Subscribe, keyed on the subscription (AC1)', () => {
+  test('builds exactly one Purchase, keyed on the subscription (AC1, SHO-635)', () => {
     const { meta } = buildInvoiceConversionEvents(trialInvoice(), trialSub, { userId: 'user-1' }, NOW)
 
-    expect(meta).toHaveLength(2)
-    expect(meta[0]!.event_name).toBe('Purchase')
+    expect(meta).toHaveLength(1)
+    expect(meta.map((event) => event.event_name)).toEqual(['Purchase'])
     expect(meta[0]!.event_id).toBe('inv_sub_trial_1')
-    expect(meta[1]!.event_name).toBe('Subscribe')
-    expect(meta[1]!.event_id).toBe('inv_sub_trial_1_sub')
   })
 
   test('carries value and currency from the invoice, and the period start', () => {
@@ -259,7 +295,7 @@ describe('trial→paid conversion on invoice.payment_succeeded (SHO-618)', () =>
       NOW,
     )
     expect(cometly).toBeNull()
-    expect(meta).toHaveLength(2)
+    expect(meta).toHaveLength(1)
     expect(meta[0]!.user_data.external_id).toEqual([hashEmail('user-1')])
   })
 

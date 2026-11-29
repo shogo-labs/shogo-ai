@@ -490,6 +490,12 @@ export const PUBLIC_PATTERNS: RegExp[] = [
   // tenant data. Matching the exact path keeps the rest of `/api/social/*`
   // (accounts, posts, inbox) behind `requireAuth`.
   /^\/api\/social\/connect\/return$/,
+  // The cookie banner's two endpoints (SHO-635). A visitor has to be able to
+  // learn whether their country requires consent, and to give it, before they
+  // have an account — so both are public and both are exact paths, which keeps
+  // the rest of `/api/analytics/*` closed.
+  /^\/api\/analytics\/region$/,
+  /^\/api\/analytics\/ad-consent$/,
   // Office viewers are static pages with an opaque origin and no network:
   // they render the bytes the app posts into them, so there is no tenant data
   // to gate (SHO-426, SHO-467). Exact-path matching keeps `/api/viewers/*` closed.
