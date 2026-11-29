@@ -373,7 +373,7 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     key: 'ShogoCreditGrant.(source,sourceRef)',
     category: 'request_scoped',
     reason:
-      'SHO-572: the ref embeds the workspace id (`signup:<workspaceId>:stage1`, a LinkedIn share ref), so a duplicate key can only ever collide inside one workspace\'s own grants — never across tenants. Debits are home-routed inside the billing transaction that already home-routed the wallet, and a grant writer in another region inserts the same key into the same workspace, which `grantShogoCredit` treats as the same grant (P2002 → existing row) instead of a second payout.',
+      'SHO-572, corrected by SHO-639: the ref embeds the workspace id (`signup:<workspaceId>:stage1`, a LinkedIn share ref), so a duplicate key can only ever collide inside one workspace\'s own grants — never across tenants. Every writer now goes to the workspace\'s home region (signup, verification, admin approve/revoke and ban forward through `POST /api/internal/shogo-credit`; debits are home-routed inside the billing transaction that already home-routed the wallet), and `grantShogoCredit` refuses to run outside it, so two regions cannot race the same key at all. Within the home region a repeat insert hits the unique index and `grantShogoCredit` treats it as the same grant (P2002 → existing row) instead of a second payout.',
   },
   // --- random secrets / cryptographically-unique tokens --------------------
   {

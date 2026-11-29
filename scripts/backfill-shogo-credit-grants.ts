@@ -15,6 +15,8 @@
  * machine, so its migration carries the copy directly.
  *
  * So: run this ONCE against the US primary. The grants then replicate out.
+ * Workspaces homed in another region are skipped, not written from here
+ * (`grantShogoCredit` refuses), so run it in each region if one has any.
  *
  * What it copies
  * --------------
@@ -40,6 +42,7 @@
 
 import { prisma } from '../apps/api/src/lib/prisma'
 import { grantShogoCredit } from '../apps/api/src/services/shogo-credit.service'
+import { ShogoCreditNotInHomeRegionError } from '../apps/api/src/services/shogo-credit-home-region'
 
 const PRIMARY_REGION = 'us-ashburn-1'
 const BATCH = 500
@@ -81,6 +84,7 @@ async function main() {
   let granted = 0
   let skipped = 0
   let totalUsd = 0
+  const elsewhere: string[] = []
 
   for (;;) {
     const wallets = await dueWallets(now, cursor)
@@ -97,14 +101,22 @@ async function main() {
         granted += 1
         continue
       }
-      await grantShogoCredit({
-        workspaceId: wallet.workspaceId,
-        amountUsd,
-        source: 'signup',
-        sourceRef: grantRef(wallet.workspaceId),
-        expiresAt: wallet.promoCreditExpiresAt,
-      })
-      granted += 1
+      try {
+        await grantShogoCredit({
+          workspaceId: wallet.workspaceId,
+          amountUsd,
+          source: 'signup',
+          sourceRef: grantRef(wallet.workspaceId),
+          expiresAt: wallet.promoCreditExpiresAt,
+        })
+        granted += 1
+      } catch (err) {
+        // A workspace homed in another region may only be granted there
+        // (`grantShogoCredit` refuses otherwise). Run this in that region too —
+        // never write its credit from here.
+        if (!(err instanceof ShogoCreditNotInHomeRegionError)) throw err
+        elsewhere.push(wallet.workspaceId)
+      }
     }
     cursor = wallets[wallets.length - 1].workspaceId
     if (wallets.length < BATCH) break
@@ -114,6 +126,12 @@ async function main() {
   console.log(`  grants ${APPLY ? 'written' : 'to write'}: ${granted}`)
   console.log(`  credit migrated:  $${totalUsd.toFixed(2)}`)
   if (skipped > 0) console.log(`  skipped (no live amount): ${skipped}`)
+  if (elsewhere.length > 0) {
+    console.log(
+      `  left to their home region: ${elsewhere.length} ` +
+        '(their credit may only be written where the workspace is homed — run this there)',
+    )
+  }
 
   if (!APPLY && granted > 0) {
     console.log('\n[shogo-credit-backfill] dry run — re-run with --apply to write these grants.')

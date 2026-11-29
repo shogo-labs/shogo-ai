@@ -171,7 +171,11 @@ mock.module('../../lib/prisma', () => ({ prisma: prismaDouble }))
 mock.module('../billing.service', () => ({
   allocateFreeWallet: async (workspaceId: string) => wallets.get(workspaceId) ?? newWallet(workspaceId),
 }))
+// Keep the real module's other exports: `shogo-credit.service` reaches the
+// home-region writer, which also imports `getPeer` / `isMultiRegionActive`.
+const regionReal = await import('../../lib/region')
 mock.module('../../lib/region', () => ({
+  ...regionReal,
   homeWorkspaceIds: async (ids: string[]) =>
     homeFilter === null ? null : new Set(ids.filter((id) => homeFilter!.has(id))),
 }))
