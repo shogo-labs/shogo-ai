@@ -29,6 +29,15 @@ mock.module("@shogo/shared-ui/primitives", () => ({
 mock.module("../../../lib/agent-image-source", () => ({
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
   getAgentImageSource: (uri: string) => ({ uri }),
+  // The viewer's media path reads these too (SHO-620); a partial mock makes
+  // Bun refuse the module outright, so every export its importers use is here.
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
 }))
 mock.module("../../../lib/api-url", () => ({ API_URL: API }))
 
