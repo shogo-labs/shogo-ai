@@ -15,6 +15,7 @@
  */
 
 import { prisma } from '../lib/prisma'
+import { agentRefOf, sessionAgentRef } from '../lib/session-agent-ref'
 import { checkCourseLessonMove, lessonIdFromFields, recordLessonDone } from './lesson-checks.service'
 import { publishConversationEvent } from '../lib/conversation-bus'
 import { getFrontendUrl } from '../lib/cloud-urls'
@@ -2747,8 +2748,7 @@ export function escalationChoice(answer: string): 'retry' | 'take' | 'dismiss' |
 
 /** Agent key (`agentKey`) of the agent a chat session belongs to. */
 function sessionAgentKey(session: { contextType?: string; contextId?: string | null } | null): string | null {
-  if (!session) return null
-  return session.contextType === 'project' && session.contextId ? `p:${session.contextId}` : 'ws'
+  return sessionAgentRef(session)
 }
 
 /** Live watches on a card (running, or finished and not yet delivered), by the agent watching. */
@@ -2788,7 +2788,7 @@ export async function watchesThreadCard(threadRootId: string | null, target: { p
 }
 
 function agentKeyOf(target: { projectId: string | null }): string {
-  return target.projectId ? `p:${target.projectId}` : 'ws'
+  return agentRefOf(target)
 }
 
 /**

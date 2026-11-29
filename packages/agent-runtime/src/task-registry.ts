@@ -682,6 +682,42 @@ export class TaskRegistry {
     this.aliases.set(ref, id)
   }
 
+  /**
+   * Re-key a task under the id the API actually holds for it.
+   *
+   * A create the API deduped answers with the row it kept, which can be an id
+   * this runtime never minted (SHO-636). Every later `get`, `cancel` and
+   * `consume` names that id, so the entry follows it; the id we asked for stays
+   * an alias so a handle the agent already has keeps resolving.
+   */
+  adoptId(from: string, to: string): void {
+    if (!from || !to || from === to) return
+    const entry = this.entries.get(from)
+    if (!entry || this.entries.has(to)) return
+    this.entries.delete(from)
+    entry.id = to
+    if (entry.runId === from) entry.runId = to
+    this.entries.set(to, entry)
+    const writer = this.writers.get(from)
+    if (writer) {
+      this.writers.delete(from)
+      this.writers.set(to, writer)
+    }
+    const client = this.clients.get(from)
+    if (client) {
+      this.clients.delete(from)
+      this.clients.set(to, client)
+    }
+    const resolver = this.resolvers.get(from)
+    if (resolver) {
+      this.resolvers.delete(from)
+      this.resolvers.set(to, resolver)
+    }
+    for (const [ref, id] of this.aliases) if (id === from) this.aliases.set(ref, to)
+    this.aliases.set(from, to)
+    this.emitChange()
+  }
+
   /** Mirror an API-tracked task. Its status is refreshed through `remote`. */
   registerRemote(opts: {
     id: string
