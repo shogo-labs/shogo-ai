@@ -378,6 +378,11 @@ async function adoptableWatch(input: CreateTaskInput): Promise<BackgroundTaskRow
       chatSessionId: input.chatSessionId,
       source: 'work_item',
       targetRef: input.targetRef.trim().slice(0, 500),
+      // A watch `expireStale` gave up on is dead, not a watch: it stays
+      // `failed`/`notify: false` whatever we write, so adopting it would leave
+      // this chat deaf to the card for good. `expireStale` is the only writer of
+      // `notify: false`, and it runs just above, so this is the ordinary path.
+      notify: true,
       // Running, or finished with its wake still owed (or held): both are live.
       OR: [{ status: 'running' }, { consumed: false }],
     },

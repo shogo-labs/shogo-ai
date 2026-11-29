@@ -689,6 +689,13 @@ export class TaskRegistry {
    * this runtime never minted (SHO-636). Every later `get`, `cancel` and
    * `consume` names that id, so the entry follows it; the id we asked for stays
    * an alias so a handle the agent already has keeps resolving.
+   *
+   * Only the id-keyed maps that name a task's transport move with it. The wait
+   * bookkeeping (`pendingWaits`, `completionNotes`) captures the id it resolved
+   * when the wait started and releases under that same key, so moving it would
+   * strand the release; and an entry already sitting under `to` is left alone
+   * rather than folded, which cannot happen on the hand-off path (one chat's
+   * create) and keeps this a rename rather than a merge.
    */
   adoptId(from: string, to: string): void {
     if (!from || !to || from === to) return

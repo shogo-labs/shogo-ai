@@ -292,6 +292,29 @@ describe('createTask keeps one live watch per chat per card', () => {
     expect(third.until).toBe(HANDOFF_UNTIL)
   })
 
+  test('a watch that ran past its time limit is dead, not adopted', async () => {
+    const card = await newCard()
+    const chat = await workspaceSession('a chat')
+    const first = await tasks.createTask({
+      id: 't_stale0001', chatSessionId: chat, source: 'work_item', targetRef: card.id, title: 'DEV card', until: HANDOFF_UNTIL,
+    })
+    // Past its 7-day limit: the next create's `expireStale` gives up on it
+    // (`failed`, `notify: false`). Adopting that row would leave the chat deaf
+    // to the card for good, since nothing settles or re-arms it again.
+    await db.backgroundTask.update({ where: { id: first.id }, data: { expiresAt: new Date(Date.now() - 60_000) } })
+
+    const fresh = await tasks.createTask({
+      id: 't_stale0002', chatSessionId: chat, source: 'work_item', targetRef: card.id, title: 'DEV card', until: HANDOFF_UNTIL,
+    })
+    expect(fresh.id).toBe('t_stale0002')
+    expect(fresh.status).toBe('running')
+    expect(fresh.notify).toBe(true)
+
+    const dead = await db.backgroundTask.findUnique({ where: { id: first.id } })
+    expect(dead.status).toBe('failed')
+    expect(dead.notify).toBe(false)
+  })
+
   test('a watch that is consumed or cancelled does get a new row', async () => {
     const card = await newCard()
     const chat = await workspaceSession('a chat')
