@@ -678,6 +678,18 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
       "Awarded inside the learner's own learn request (progress, import, certificate, /me) after recomputing from their rows; insert-if-missing with P2002 ignored, so a duplicate award from a retry is a no-op. No cron writes it.",
   },
   {
+    key: 'LearnReward.(courseId,userId)',
+    category: 'request_scoped',
+    reason:
+      "Written only by the learner's own GET /api/learn/linkedin/callback, in the transaction that also grants the credit. One row per learner per course is the payout idempotency key: the second insert gets P2002 and the route reads the existing row instead of paying again. No cron touches it.",
+  },
+  {
+    key: 'LearnReward.(courseId,linkedinMemberHash)',
+    category: 'request_scoped',
+    reason:
+      "Same write path. One reward per LinkedIn account per course stops a second Shogo account claiming the same share; the hash is keyed on the OIDC sub and the check happens before the post is published, so a race narrows to the one row two callbacks can both read. No cron touches it.",
+  },
+  {
     key: 'LiveSessionMeter.sessionId',
     category: 'external_global_id',
     reason:
