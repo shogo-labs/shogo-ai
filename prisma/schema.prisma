@@ -44,6 +44,13 @@ model User {
   onboardingCompleted         Boolean  @default(false)
   lastSeenAnnouncementVersion String?
   onboardingIntent            String?
+  // What the marketing site sent the visitor to build (SHO-614): a JSON
+  // snapshot of the `__shogo_intent` cookie captured at sign-up, so a person
+  // who verifies their email on another device still lands on onboarding with
+  // their prompt filled in. Cleared by `POST /api/onboarding/complete` and
+  // read only for a just-created account. Text, not Json, so the PostgreSQL
+  // and SQLite tracks share one read/write path (like `buddyLook`).
+  signupIntent                String?
   // JSON-encoded Shogo buddy look ({ topper, face, bolts, blush }). Stored as
   // text so the PostgreSQL and SQLite tracks share one read/write path.
   buddyLook                   String?
@@ -64,6 +71,12 @@ model User {
   // null for users who never got that far.
   firstCapHitAt               DateTime?
   firstPreviewSeenAt          DateTime?
+  // Lifecycle email opt-out (SHO-615). Set by the one-click / RFC 8058
+  // unsubscribe in a lifecycle email (build-ready, credits-reset,
+  // abandoned-checkout, first-build nudge). Transactional mail — receipts,
+  // payment failures, trial-ending — ignores it. Cloud-only in effect (desktop
+  // never sends lifecycle email), but stored on both tracks for schema parity.
+  lifecycleEmailOptOutAt      DateTime?
   // Abuse ban (SHO-459). Set by banUser(); checked by signup-trust and authMiddleware.
   // null = not banned. Cloud-only: desktop never runs the abuse job or enforces this.
   bannedAt                    DateTime?
@@ -1784,6 +1797,12 @@ model UsageEvent {
   // planner either scans every event of the window or heap-fetches through
   // `usage_events_memberId_idx` and sorts (measured: 44 s on one usage log).
   @@index([memberId, createdAt])
+  // The usage log and the dashboard's count read "one workspace, one set of
+  // action types, one date window" (SHO-598). With only `(workspaceId,
+  // createdAt)` the planner walks every action type in the window — for a
+  // workspace that is 34 % of all events that was 7.9 s on prod data; leading
+  // with `actionType` makes it an index-only range scan per type.
+  @@index([workspaceId, actionType, createdAt])
   @@map("usage_events")
 }
 
@@ -1793,6 +1812,10 @@ enum UsageSource {
   overage
   window
   promo
+  /// The provider charged us but the debit did not happen (refused, or a
+  /// discarded partial turn); `billedUsd` is 0 and `rawUsd` keeps the real
+  /// cost (SHO-599).
+  refused
 }
 
 /**
@@ -2326,6 +2349,9 @@ model BackgroundTask {
   /// Where the task's work is happening, so the chat dock can open that thread
   /// instead of an empty log: channel thread, card, project session, subagent.
   link          Json?
+  /// `wake: "alone"`: this task's wake runs in its own turn instead of being
+  /// merged with the other updates waiting in the queue.
+  wakeAlone     Boolean   @default(false)
   finishedAt    DateTime?
   expiresAt     DateTime
   createdAt     DateTime  @default(now())
@@ -2430,7 +2456,13 @@ model ToolCallLog {
   // Relations
   chatSession ChatSession @relation(fields: [chatSessionId], references: [id], onDelete: Cascade)
 
-  @@index([chatSessionId])
+  // Analytics reach this table as `"chatSessionId" IN (<the workspace's session
+  // ids>) AND "createdAt" >= … AND "status" = …` (SHO-598). Leading with the
+  // session id lets the nested loop answer that from the index; the old
+  // single-column index then sent every candidate to the heap to check the
+  // window and the status. Cascade deletes and per-session reads still use the
+  // leading column.
+  @@index([chatSessionId, createdAt, status])
   @@index([messageId])
   @@index([userId, createdAt])
   // Tool-call analytics is a date-window aggregate over the whole table; the
@@ -3232,6 +3264,14 @@ model SignupAttribution {
   landingPage  String?
   signupMethod String?
   sourceTag    String?
+  // Ad-platform click ids and Meta's browser cookies (SHO-611): meta-capi
+  // needs `fbclid`/`fbc`/`fbp` to send a conversion the ad can be matched to.
+  fbclid             String?
+  gclid              String?
+  fbc                String?
+  fbp                String?
+  // The website's PostHog anonymous id, carried to studio links as `ph_did`.
+  posthogDistinctId  String?
   createdAt    DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -7104,4 +7144,22 @@ model ProjectBucketObject {
   @@index([projectId])
   @@index([createdAt])
   @@map("project_bucket_objects")
+}
+
+/// Exactly-once ledger for lifecycle (non-transactional) email (SHO-615).
+///
+/// `id` is deterministic — `"<kind>:<userId>:<key>"` — so dedupe rides the
+/// PRIMARY KEY. There is deliberately no secondary unique index: a non-PK
+/// unique index poison-pills the US/EU logical replication apply worker (see
+/// scripts/check-multiregion-cron-locks.ts). `userId` is a plain column, not a
+/// FK, so a deleted user never cascades the audit trail away.
+model LifecycleEmailSend {
+  id       String   @id
+  userId   String
+  kind     String
+  sentAt   DateTime @default(now())
+  metadata Json?
+
+  @@index([userId])
+  @@map("lifecycle_email_sends")
 }

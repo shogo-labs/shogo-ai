@@ -293,9 +293,14 @@ METAL_IDLE_SUSPEND_MS=900000
 METAL_SNAP_STORE=none
 METAL_SNAP_STORE_DIR=$WORK/durable-snapshots
 # Phase 5 NVMe garbage collection / cache. The GC loop runs by default and
-# reclaims orphans + evicts LRU suspended snapshots under disk pressure. Eviction
-# of live snapshots requires a durable store (METAL_SNAP_STORE=fs|s3); with
-# store=none only orphans are reclaimed. reflink CoW is the safe default.
+# reclaims orphans + evicts LRU suspended snapshots. There are two disk
+# watermarks: METAL_GC_HEADROOM_PCT reclaims a trim just BELOW the alert line
+# (MetalHostDiskPressure pages at METAL_DISK_HIGH_PCT, 85) and the high watermark
+# reclaims down to METAL_DISK_LOW_PCT once the line is crossed. With
+# METAL_SNAP_STORE=none the local snapshot is the only snapshot, so only orphans
+# are reclaimed unless METAL_GC_EVICT_WITHOUT_STORE=1 is set deliberately — the
+# cost of evicting there is one cold boot from the project's durable git/S3
+# workspace. reflink CoW is the safe default.
 METAL_ROOTFS_COW=reflink
 METAL_DM_COW_DIR=$WORK/cow
 METAL_BASE_CACHE_DIR=$WORK/base-cache
@@ -305,6 +310,13 @@ METAL_WORKSPACE_DRIVE_MIB=20480
 METAL_GC_INTERVAL_MS=30000
 METAL_DISK_HIGH_PCT=85
 METAL_DISK_LOW_PCT=70
+# Reclaim at this used% before the alert line. Ignored unless it sits between
+# METAL_DISK_LOW_PCT and METAL_DISK_HIGH_PCT; 0 disables it.
+METAL_GC_HEADROOM_PCT=80
+# Most bytes one headroom trim may reclaim; 0 = no limit.
+METAL_GC_HEADROOM_BUDGET_BYTES=5368709120
+# 1 = let the GC evict a suspended snapshot on a host with no durable store.
+METAL_GC_EVICT_WITHOUT_STORE=
 METAL_CACHE_MAX_BYTES=0
 METAL_DURABLE_ACTIVE_WINDOW_MS=1209600000
 METAL_SNAP_SLIM=0
@@ -337,9 +349,13 @@ RestartSec=2
 # never cold-restarts live projects. Without this, systemd's default
 # KillMode=control-group would SIGTERM the whole cgroup and take the VMs down.
 KillMode=process
-# On SIGTERM the agent releases only warm VMs and exits fast; give it room but
-# don't let a hang wedge the deploy.
-TimeoutStopSec=30
+# On SIGTERM the agent drains in-flight calls before it exits: 10 s for short
+# requests, and up to 180 s for an /assign or /resume that is still cold-opening
+# a workspace (a 812 MB hydrate takes about a minute). TimeoutStopSec must be
+# LONGER than that drain, or systemd SIGKILLs the agent mid-open and cuts off the
+# very call the drain exists to finish — that is how SHO-584's half-open VM was
+# created. 210 s = the 180 s open deadline + 30 s of headroom.
+TimeoutStopSec=210
 # microVMs + KVM need broad privileges; this host is single-tenant.
 User=root
 LimitNOFILE=1048576
@@ -362,6 +378,178 @@ if [ "$METAL_KSM" = "1" ]; then
   fi
 fi
 systemctl daemon-reload
+
+# --- Agent memory guard (SHO-593) --------------------------------------------
+# On 2026-11-26 the node-agent's own RSS reached 63 GiB and the kernel OOM-killed
+# it mid-suspend. A systemd MemoryMax cannot guard this: the firecracker guests
+# are children of the agent, so they share its cgroup (148 processes and 335 GB
+# of guest memory on staging), and any MemoryMax tight enough to catch the agent
+# would start OOM-killing live projects' VMs. OOMScoreAdjust= has the mirror
+# problem — children inherit it at fork, so every guest would become the
+# preferred victim.
+#
+# VmRSS of the agent PROCESS is per-process, so it excludes the guests, and it is
+# the number that ran away. This timer watches it and restarts the agent when it
+# crosses METAL_AGENT_RSS_GUARD_MIB (default 12 GiB, 0 disables). That restart is
+# the routine rolling-deploy path — KillMode=process kills only the agent and the
+# next instance re-adopts every guest — so a runaway costs one drain, not a host.
+# >>> memguard-setup
+install -m0755 /dev/stdin /usr/local/bin/metal-agent-memguard <<'MEMGUARD_SCRIPT'
+#!/usr/bin/env bash
+# =============================================================================
+# metal-agent-memguard — restart the node-agent before its own memory takes the
+# host down with it.
+# =============================================================================
+# Why a watchdog and not a systemd memory limit (SHO-593):
+#
+#   `memory.max` on metal-agent.service would cap the WRONG processes. The
+#   firecracker guests are children of the agent, so they sit in the agent's own
+#   cgroup: on staging that cgroup holds 148 processes and 335 GB of guest
+#   memory. Any MemoryMax small enough to catch the agent's runaway (tens of
+#   GiB) would start OOM-killing live projects' VMs instead. `OOMScoreAdjust=`
+#   has the same problem in reverse — children inherit it at fork, so every
+#   guest would become the preferred victim.
+#
+#   The number that actually ran away is the agent PROCESS's own RSS (63 GiB
+#   before the kernel OOM-killed it on 2026-11-26), and VmRSS is per-process, so
+#   it excludes the guests. When it crosses the cap, a restart is safe and is
+#   already the routine path: KillMode=process kills only the agent, the guests
+#   are reparented and the next agent re-adopts them (pool.adopt). That is what
+#   every code deploy does, with live projects staying up.
+#
+# So: watch, log, restart, cool down. Never touch the guests.
+#
+# Usage:
+#   metal-agent-memguard              # check once (what the timer runs)
+#   metal-agent-memguard --decide RSS_KB CAP_MIB LAST_EPOCH NOW_EPOCH
+#                                     # pure decision, printed as `ok <why>` or
+#                                     # `restart <why>`; unit-tested
+#
+# Env (from /etc/metal-agent.env):
+#   METAL_AGENT_RSS_GUARD_MIB        restart threshold, MiB; 0 disables (49152)
+#   METAL_AGENT_RSS_GUARD_WARN_MIB   log-only threshold, MiB (32768)
+#   METAL_AGENT_RSS_GUARD_COOLDOWN_S minimum seconds between restarts (1800)
+#
+# Two thresholds, not one: a busy host legitimately holds a lot of agent heap.
+# dal-2 sat at 26-29 GiB RSS for 14 days with no OOM, so a cap near that number
+# would restart a healthy host every cooldown. The measured runaways are 63 GiB
+# (the OOM) and 94 GiB (one snapshot burst), so the cap sits above the healthy
+# plateau and the warn line records the climb before anything is restarted.
+# =============================================================================
+set -euo pipefail
+
+ENV_FILE=/etc/metal-agent.env
+STATE_FILE=/run/metal-agent-memguard.last
+UNIT=metal-agent.service
+
+# --- pure decision, so a test can drive it without a host --------------------
+decide() {
+  local rss_kb="$1" cap_mib="$2" last_epoch="$3" now_epoch="$4" warn_mib="${5:-0}"
+  local cooldown_s="${METAL_AGENT_RSS_GUARD_COOLDOWN_S:-1800}"
+  local cap_kb=$(( cap_mib * 1024 ))
+  local warn_kb=$(( warn_mib * 1024 ))
+
+  if [ "$cap_mib" -le 0 ]; then
+    echo "ok disabled"
+    return
+  fi
+  if [ "$rss_kb" -le 0 ]; then
+    echo "ok no-rss"
+    return
+  fi
+  if [ "$rss_kb" -le "$cap_kb" ]; then
+    if [ "$warn_kb" -gt 0 ] && [ "$rss_kb" -gt "$warn_kb" ]; then
+      echo "warn over-warn=$(( rss_kb / 1024 ))MiB warn=$(( warn_kb / 1024 ))MiB cap=$(( cap_kb / 1024 ))MiB"
+      return
+    fi
+    echo "ok below-cap $(( rss_kb / 1024 ))MiB/$(( cap_kb / 1024 ))MiB"
+    return
+  fi
+  # Over the cap: still respect the cooldown, or a restart loop would hammer a
+  # host that is only over because it is still adopting its VMs back.
+  if [ "$(( now_epoch - last_epoch ))" -lt "$cooldown_s" ]; then
+    echo "ok cooling-down $(( now_epoch - last_epoch ))s/${cooldown_s}s over=$(( rss_kb / 1024 ))MiB"
+    return
+  fi
+  echo "restart over=$(( rss_kb / 1024 ))MiB cap=$(( cap_kb / 1024 ))MiB"
+}
+
+if [ "${1:-}" = "--decide" ]; then
+  [ $# -ge 5 ] || { echo "usage: $0 --decide RSS_KB CAP_MIB LAST_EPOCH NOW_EPOCH [WARN_MIB]" >&2; exit 2; }
+  decide "$2" "$3" "$4" "$5" "${6:-0}"
+  exit 0
+fi
+
+# --- the timer path ----------------------------------------------------------
+if [ -r "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  set -a; . "$ENV_FILE"; set +a
+fi
+CAP_MIB="${METAL_AGENT_RSS_GUARD_MIB:-49152}"
+WARN_MIB="${METAL_AGENT_RSS_GUARD_WARN_MIB:-32768}"
+COOLDOWN_S="${METAL_AGENT_RSS_GUARD_COOLDOWN_S:-1800}"
+
+if [ "$CAP_MIB" -le 0 ]; then
+  exit 0
+fi
+
+pid="$(systemctl show "$UNIT" -p MainPID --value 2>/dev/null || echo 0)"
+if [ -z "$pid" ] || [ "$pid" = "0" ] || [ ! -r "/proc/$pid/status" ]; then
+  exit 0
+fi
+rss_kb="$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)"
+last=0
+[ -r "$STATE_FILE" ] && last="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
+now="$(date +%s)"
+
+verdict="$(decide "$rss_kb" "$CAP_MIB" "$last" "$now" "$WARN_MIB")"
+case "$verdict" in
+  warn\ *)
+    logger -t metal-agent-memguard "WARN ${verdict#warn } (pid $pid)" || true
+    ;;
+  restart\ *)
+    # Restart BEFORE the kernel OOM-kills us: a restart is graceful (drain, VMs
+    # re-adopted), an OOM kill is not, and the host keeps its guests either way.
+    echo "$now" > "$STATE_FILE"
+    logger -t metal-agent-memguard "RESTARTING $UNIT: ${verdict#restart } (pid $pid) — guests survive via KillMode=process + pool.adopt" || true
+    systemctl restart "$UNIT"
+    logger -t metal-agent-memguard "restart issued; new MainPID $(systemctl show "$UNIT" -p MainPID --value)" || true
+    ;;
+  *over=*)
+    # Over the cap but cooling down: say so every tick, so the journal shows the
+    # climb rather than just the restart.
+    logger -t metal-agent-memguard "over cap, waiting out cooldown: ${verdict#ok }" || true
+    ;;
+esac
+MEMGUARD_SCRIPT
+
+cat > /etc/systemd/system/metal-agent-memguard.service <<'MEMGUARD_UNIT'
+[Unit]
+Description=Shogo metal-agent memory guard (restart the agent before its own RSS takes the host down)
+After=metal-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/metal-agent-memguard
+MEMGUARD_UNIT
+
+cat > /etc/systemd/system/metal-agent-memguard.timer <<'MEMGUARD_TIMER'
+[Unit]
+Description=Check the metal-agent's own RSS every 30 s
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+MEMGUARD_TIMER
+
+systemctl daemon-reload
+systemctl enable --now metal-agent-memguard.timer || log "WARN: metal-agent-memguard.timer failed to start (check: systemctl status metal-agent-memguard.timer)"
+# <<< memguard-setup
 
 # --- Host log shipper: otelcol-contrib (journald -> SigNoz) ------------------
 # The metal-agent is a dependency-free `bun run` and deliberately carries no OTel

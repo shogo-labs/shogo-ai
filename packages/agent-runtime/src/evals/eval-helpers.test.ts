@@ -24,6 +24,7 @@ import {
   builtCanvasV2Only,
   listWorkspaceFiles,
   pathMatches,
+  ranGenerate,
   readFileAnyRoute,
   searchedAnyRoute,
   splitShellCommand,
@@ -90,6 +91,35 @@ describe('shell parsing', () => {
     expect(execFileWrites('echo x | tee -a log.md')).toEqual([{ path: 'log.md', content: ' tee -a log.md' }])
     expect(execFileWrites('ls 2>/dev/null')).toEqual([])
     expect(execFileWrites('cmd 2>&1')).toEqual([])
+  })
+})
+
+describe('ranGenerate', () => {
+  test('accepts every spelling the prompts, templates and runtime have used', () => {
+    // `bun run generate` is what the templates ship and the prompts name (SHO-616).
+    expect(ranGenerate(result([exec('bun run generate')]))).toBe(true)
+    expect(ranGenerate(result([exec('cd app && bun run generate 2>&1')]))).toBe(true)
+    expect(ranGenerate(result([exec('CI=1 bun run --silent generate')]))).toBe(true)
+    expect(ranGenerate(result([exec('npm run generate')]))).toBe(true)
+    // Older transcripts: the CLI invoked under its published bin name.
+    expect(ranGenerate(result([exec('shogo generate')]))).toBe(true)
+    expect(ranGenerate(result([exec('bun x shogo generate')]))).toBe(true)
+    expect(ranGenerate(result([exec('bunx shogo generate')]))).toBe(true)
+    expect(ranGenerate(result([exec('npx shogo generate')]))).toBe(true)
+    expect(ranGenerate(result([exec('./node_modules/.bin/shogo generate')]))).toBe(true)
+    // The SDK CLI's file path — PreviewManager's fallback when there is no script.
+    expect(ranGenerate(result([exec('bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs generate')]))).toBe(true)
+    // `server_sync` regenerates and restarts the API server, so it counts too.
+    expect(ranGenerate(result([call('server_sync', {})]))).toBe(true)
+  })
+
+  test('rejects a run with no generate step, and commands that merely mention it', () => {
+    expect(ranGenerate(result([]))).toBe(false)
+    expect(ranGenerate(result([exec('bun run build'), exec('bun x tsc --noEmit')]))).toBe(false)
+    expect(ranGenerate(result([exec('bun test')]))).toBe(false)
+    expect(ranGenerate(result([exec('rg "shogo generate"')]))).toBe(false)
+    expect(ranGenerate(result([exec("cat > .tmp/notes.md <<'EOF'\nbun run generate\nEOF")]))).toBe(false)
+    expect(ranGenerate(result([call('read_file', { path: 'package.json' })]))).toBe(false)
   })
 })
 

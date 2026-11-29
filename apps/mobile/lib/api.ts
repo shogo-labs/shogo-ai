@@ -10,6 +10,7 @@ import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
 import { routeUrl } from './workspace-route'
 import { usageLogCsvUrl } from './usage-log-csv'
 import { billingApiBase } from '@shogo/shared-app/hooks'
+import type { SignupIntent } from '@shogo/shared-app/signup-intent'
 
 export { API_URL } from './api-url'
 
@@ -19,13 +20,16 @@ function getNativeAuthCookie(): string | null {
 }
 
 /**
- * How long a GET may wait for an answer on mobile.
+ * How long a GET may go without an answer on mobile.
  *
  * A phone on a dying connection can leave a request open indefinitely: the
  * socket is still up, the answer never comes, and the screen sits on a spinner
  * that looks like the app has frozen (SHO-580). 20 s is well past a slow 3G
  * round trip and short enough that a person sees an error and a retry instead of
- * waiting. Non-GET requests, streams and uploads keep no deadline.
+ * waiting. It measures silence, not slowness: the SDK clock only runs while the
+ * JS thread can watch the request, and it stops the moment the answer arrives,
+ * so a busy or cold-starting phone is never cut off (SHO-582). Non-GET requests,
+ * streams and uploads keep no deadline.
  */
 export const MOBILE_REQUEST_TIMEOUT_MS = 20_000
 
@@ -3543,6 +3547,18 @@ export const api = {
   async completeOnboarding(http: HttpClient, body?: { intent?: OnboardingIntent }) {
     const res = await http.post<{ ok: boolean }>('/api/onboarding/complete', body)
     return res.data
+  },
+
+  /**
+   * The sign-up intent the server stored at sign-up (SHO-614). The app's own
+   * copy lives in localStorage; this covers verifying the email on a device
+   * that never opened the marketing link.
+   */
+  async getOnboardingIntent(http: HttpClient): Promise<SignupIntent | null> {
+    const res = await http.get<{ ok: boolean; data?: { intent?: SignupIntent | null } }>(
+      '/api/onboarding/intent',
+    )
+    return res.data?.data?.intent ?? null
   },
 
   async getGettingStarted(http: HttpClient): Promise<GettingStartedProgress | null> {

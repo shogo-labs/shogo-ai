@@ -22,6 +22,7 @@ import { prisma } from "../lib/prisma"
 import { removePublishedCustomDomainMapping } from "../lib/published-custom-domain-mapping"
 import { deriveProjectRuntimeToken } from "../lib/project-runtime-token"
 import { resolvePublishCommitSha as resolvePublishCommitFromHead } from "../lib/publish-commit"
+import { seedNoticeWrite } from "../lib/publish-notice"
 import {
   PUBLISH_BUCKET,
   PUBLISH_DATA_BUCKET,
@@ -715,14 +716,28 @@ async function triggerBuild(
       signal: AbortSignal.timeout(timeoutMs),
     })
 
-    if (!response.ok) {
-      const errorText = await response.text()
-      return { success: false, code: 'build_failed', error: `Build failed: ${response.status} - ${errorText}` }
+    // The runtime answers a failed build with 500 *and* JSON
+    // (`{ ok: false, code, error }`), so the body is read once and parsed
+    // regardless of status — a 500 must not swallow the reason the runtime
+    // gave for it.
+    const rawBody = await response.text()
+    let result: { ok?: boolean; error?: string; code?: string } | null = null
+    try {
+      result = JSON.parse(rawBody)
+    } catch {
+      /* not the runtime's JSON (a proxy error page) — reported as-is below */
     }
 
-    const result = await response.json() as { ok?: boolean; error?: string }
-    if (result.ok !== true) {
-      return { success: false, code: 'build_failed', error: result.error || 'Publish build failed' }
+    if (!response.ok) {
+      return {
+        success: false,
+        code: result?.code || 'build_failed',
+        error: result?.error || `Build failed: ${response.status} - ${rawBody.slice(0, 400)}`,
+      }
+    }
+
+    if (result?.ok !== true) {
+      return { success: false, code: result?.code || 'build_failed', error: result?.error || 'Publish build failed' }
     }
     console.log(`[Publish] Root-based publish build complete`)
     return { success: true }
@@ -1283,25 +1298,26 @@ async function configurePublishedService(
         )
       }
       currentDbProvider = "postgres"
-      if (prepared.value.orphans.length > 0) {
-        const totalOrphaned = prepared.value.orphans.reduce((sum, o) => sum + o.count, 0)
-        const tableList = prepared.value.orphans
-          .map((o) => `${o.table} (${o.count})`)
-          .join(', ')
-        seedNotice =
-          `${totalOrphaned} row(s) referencing deleted records were not copied to Postgres ` +
-          `(${tableList}). They are still in the SQLite archive and can be recovered.`
+      // A republish of an environment whose schema already exists copies no
+      // rows, so it must not touch the record an earlier seed wrote.
+      const notice = seedNoticeWrite({
+        seeded: prepared.value.seeded,
+        orphans: prepared.value.orphans,
+      })
+      if (notice.notice) {
+        seedNotice = notice.notice
         console.log(`[Publish] ${seedNotice}`)
       }
       // The response body cannot carry this: a publish answers 202 and finishes
       // in the background (SHO-542), so without persisting it the report reaches
-      // nobody but the log. Writing it on every Postgres publish also clears a
-      // stale notice from an earlier seed that had orphans.
-      await prisma.publishedEnvironment
-        .update({ where: { id: environment.id }, data: { publishNotice: seedNotice ?? null } })
-        .catch((err: any) => {
-          console.warn("[Publish] could not record the seed notice:", err?.message ?? err)
-        })
+      // nobody but the log.
+      if (notice.write) {
+        await prisma.publishedEnvironment
+          .update({ where: { id: environment.id }, data: { publishNotice: notice.notice } })
+          .catch((err: any) => {
+            console.warn("[Publish] could not record the seed notice:", err?.message ?? err)
+          })
+      }
     }
 
     // SHO-551 §F: a Postgres environment is not pinned to one replica. 1 at rest
@@ -2049,7 +2065,16 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
           await setPublishStatus(projectId, 'building')
           const buildResult = await triggerBuildWithRetry(projectId)
           if (!buildResult.success) {
-            await setPublishStatus(projectId, 'failed', buildResult.code || 'build_failed')
+            // The detail is the real cause (`expo export failed (exit 7) — out
+            // of memory…`): `setPublishStatus` stores it as `code: detail` and
+            // every reader surfaces it, so a failed publish stops being a bare
+            // code with no explanation.
+            await setPublishStatus(
+              projectId,
+              'failed',
+              buildResult.code || 'build_failed',
+              buildResult.error ?? null,
+            )
             return { ok: false, status: 500, code: buildResult.code || "build_failed", message: buildResult.error || "Build failed" }
           }
 
