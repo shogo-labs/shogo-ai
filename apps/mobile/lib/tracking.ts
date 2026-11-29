@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { Platform } from 'react-native'
 import { PLAN_PRICING } from './billing-config'
-import { signupEventId } from '@shogo/shared-app/conversion-events'
+import { signupEventId, trialEventId } from '@shogo/shared-app/conversion-events'
 
 declare global {
   interface Window {
@@ -112,8 +112,12 @@ export function trackInitiateCheckout(params: {
 
 /**
  * A checkout was paid. `sessionId` is the Stripe checkout session id, which is
- * also the server's event id (`Purchase` = the id, `Subscribe` = the id +
- * `_sub`), so Stripe's webhook and this pixel event dedupe to one conversion.
+ * also the server's event id, so Stripe's webhook and this pixel event dedupe
+ * to one conversion (SHO-611).
+ *
+ * `Purchase` is the only revenue event (SHO-635): Meta was shown `Purchase`
+ * *and* `Subscribe` for the same money, so any report that sums conversions
+ * doubled revenue. The browser sends nothing else.
  *
  * With no session id there is no id to dedupe on, so the pixel events are
  * skipped entirely — the server event still counts the purchase.
@@ -146,14 +150,6 @@ export function trackPurchase(params: {
       value,
       num_items: 1,
     }, { eventID: eventId })
-
-    // Subscription-specific event for Meta reporting
-    fbq('track', 'Subscribe', {
-      content_name: params.planId,
-      currency,
-      value,
-      predicted_ltv: value != null ? value * 12 : undefined,
-    }, { eventID: `${eventId}_sub` })
   }
 
   gtag('event', 'purchase', {
@@ -168,6 +164,32 @@ export function trackPurchase(params: {
       quantity: 1,
     }],
   })
+}
+
+/**
+ * A free trial started (SHO-635). A $0 trial checkout charges nothing, so it
+ * never reported a purchase: an account that had already given a card looked
+ * exactly like one that had not, which is a worse signal to optimize on than
+ * the sign-up itself.
+ *
+ * `StartTrial` is Meta's standard event for it. The id is the checkout session
+ * (`trial_<cs_…>`), which the server sends from the webhook with the same id,
+ * so the two dedupe into one conversion.
+ */
+export function trackTrialStart(params: {
+  planId?: string
+  currency?: string
+  sessionId?: string
+}) {
+  if (!params.sessionId) return
+
+  fbq('track', 'StartTrial', {
+    content_ids: params.planId ? [params.planId] : undefined,
+    content_name: params.planId,
+    content_category: 'subscription',
+    currency: (params.currency ?? 'USD').toUpperCase(),
+    value: 0,
+  }, { eventID: trialEventId(params.sessionId) })
 }
 
 /**

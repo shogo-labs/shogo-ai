@@ -15,6 +15,8 @@ export interface RuntimeEnv {
   appEnv?: string
   apiUrl?: string
   appVersion?: string
+  /** Meta pixel id, injected at container start (SHO-635). */
+  fbPixelId?: string
 }
 
 declare global {
@@ -42,4 +44,16 @@ export function getRuntimeApiUrl(): string | undefined {
 /** The release a promoted image is serving; differs from the version baked at build time. */
 export function getRuntimeAppVersion(): string | undefined {
   return nonEmpty(injected().appVersion) ?? nonEmpty(process.env.EXPO_PUBLIC_APP_VERSION)
+}
+
+/**
+ * The Meta pixel id (SHO-635).
+ *
+ * Deployed studio images get it from the container's `FB_PIXEL_ID` at start
+ * (`shogo-runtime-env.sh`); local and desktop builds from
+ * `EXPO_PUBLIC_FB_PIXEL_ID`. Without one there is no pixel at all, which is the
+ * normal case locally.
+ */
+export function getRuntimeFbPixelId(): string | undefined {
+  return nonEmpty(injected().fbPixelId) ?? nonEmpty(process.env.EXPO_PUBLIC_FB_PIXEL_ID)
 }

@@ -45,6 +45,7 @@ import { resolveAgentRunModelFor } from '../services/agent-run-model.service'
 import { getWorkspaceKind, loadWorkspaceContext, type WorkspaceKind } from '../services/workspace.service'
 import { autoCheckpointWorkspaceProjects } from '../services/workspace-checkpoint.service'
 import { persistUserMessageForTurn } from '../services/chat-user-message'
+import { readClientIp } from '../services/signup-risk.service'
 import { TurnJournalWriter } from '../services/chat-turn-journal'
 import { createJournalledForwarder } from '../lib/journalled-forwarder'
 import {
@@ -978,7 +979,12 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     const persistedUserMessage = await persistUserMessageForTurn(
       sessionId,
       parsedBody as Record<string, unknown>,
-      { model: requestedAgentMode },
+      {
+        model: requestedAgentMode,
+        userId: auth.userId,
+        clientIp: readClientIp(c.req.raw.headers),
+        userAgent: c.req.header('user-agent') ?? null,
+      },
     )
 
     // A hosted workspace whose desktop is offline queues the turn instead of

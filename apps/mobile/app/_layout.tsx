@@ -88,6 +88,9 @@ import { UpdateBanner } from "../components/UpdateBanner";
 import { LocalApiStatusBanner } from "../components/LocalApiStatusBanner";
 import { GlobalDictationListener } from "../components/dictation/GlobalDictationListener";
 import { captureAttribution } from "../lib/attribution";
+import { bootstrapAdTracking, initPixelAdvancedMatching } from "../lib/ad-tracking";
+import { AdConsentBanner } from "../components/consent/AdConsentBanner";
+import { useAuth } from "../contexts/auth";
 import { captureSignupIntent } from "../lib/signup-intent";
 import { setPendingLicenseCode } from "../lib/pending-license";
 import * as ExpoLinking from "expo-linking";
@@ -236,6 +239,18 @@ function AuthenticatedAppShell({
   statusBarScheme: "light" | "dark";
 }) {
   const whatsNew = useWhatsNew();
+  const { user: adUser } = useAuth();
+  // Meta pixel: consent first, then load + init (SHO-635). The injected
+  // index.html snippet only defines the `fbq` stub — nothing is fetched or
+  // sent until this has a country and a choice.
+  useEffect(() => {
+    void bootstrapAdTracking();
+  }, []);
+  // Advanced matching once we know who is signed in (and again after a
+  // session restore), so browser events carry em + external_id.
+  useEffect(() => {
+    initPixelAdvancedMatching({ email: adUser?.email, userId: adUser?.id });
+  }, [adUser?.id, adUser?.email]);
   // The desktop island overlay renders only its own route: app-wide banners
   // and modals would draw into the transparent notch window.
   const island = isIslandWindow();
@@ -262,6 +277,7 @@ function AuthenticatedAppShell({
           <GlobalDictationListener />
           <UpdateBanner />
           <LocalApiStatusBanner />
+          <AdConsentBanner />
           <WhatsNewModal
             release={whatsNew.release}
             visible={whatsNew.visible}

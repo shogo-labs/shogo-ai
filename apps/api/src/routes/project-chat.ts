@@ -62,6 +62,7 @@ import {
 import { historySeedForTurn, lastUserPromptText } from "../services/chat-history-seed.service"
 import { deleteTurnFrames, TurnJournalWriter } from "../services/chat-turn-journal"
 import { persistUserMessageForTurn } from "../services/chat-user-message"
+import { readClientIp } from "../services/signup-risk.service"
 import { createJournalledForwarder } from "../lib/journalled-forwarder"
 import { compactChatSession } from "../services/chat-compact.service"
 import { resolveAgentRunModelFor } from "../services/agent-run-model.service"
@@ -2237,7 +2238,12 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
       const persistedUserMessage = await persistUserMessageForTurn(
         incomingChatSessionId,
         parsedBody as Record<string, unknown>,
-        { model: requestedAgentMode },
+        {
+          model: requestedAgentMode,
+          userId: requesterUserId ?? null,
+          clientIp: readClientIp(c.req.raw.headers),
+          userAgent: c.req.header('user-agent') ?? null,
+        },
       )
 
       // A hosted workspace whose desktop is offline queues the turn instead of

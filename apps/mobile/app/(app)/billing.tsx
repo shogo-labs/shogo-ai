@@ -44,7 +44,7 @@ import type { IapPurchaseResult } from '../../lib/iap'
 import type { RegionalPricingResponse } from '../../lib/api'
 import { getRewardfulReferral } from '../../lib/rewardful'
 import { nativeActivePill } from '../../lib/native-active-shadow'
-import { trackInitiateCheckout, trackPurchase, trackBillingView, trackPlanClick, trackPlanChange, trackCancel } from '../../lib/tracking'
+import { trackInitiateCheckout, trackPurchase, trackTrialStart, trackBillingView, trackPlanClick, trackPlanChange, trackCancel } from '../../lib/tracking'
 import { resolveActiveWorkspaceId, setActiveWorkspaceId } from '../../lib/workspace-store'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import { usePlatformConfig } from '../../lib/platform-config'
@@ -729,7 +729,13 @@ export default observer(function BillingPage() {
         } else {
           const { checkout, sessionId, verifiedCheckout } = await completeNativeCheckout(http, data.url)
           if (checkout === 'success' && sessionId && verifiedCheckout) {
-            trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId })
+            // A $0 trial reports StartTrial, a paid checkout reports Purchase —
+            // one revenue event per sale, never both (SHO-635).
+            if (verifiedCheckout.trialing || verifiedCheckout.amountPaid === 0) {
+              trackTrialStart({ planId: verifiedCheckout.planId, currency: verifiedCheckout.currency, sessionId })
+            } else {
+              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId })
+            }
           }
           console.log('[Billing] refetching billing data...')
           refetchSubscription()

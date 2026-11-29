@@ -9,9 +9,10 @@
  * call: given the session (or invoice) and the buyer's attribution row, which
  * events go where.
  *
- * A checkout's ids are the ones the browser already used (`Purchase` = the
- * checkout session id, `Subscribe` = the session id + `_sub`), so a Stripe
- * redelivery and the pixel event both dedupe to one conversion in Meta. A
+ * A checkout's id is the one the browser already used (`Purchase` = the
+ * checkout session id), so a Stripe redelivery and the pixel event both dedupe
+ * to one conversion in Meta. Since SHO-635 `Purchase` is the only revenue
+ * event — a second `Subscribe` event per sale made every sum double. A
  * trial→paid conversion has no paid checkout — the money arrives as an
  * `invoice.payment_succeeded` — so it keys on the *subscription* (`inv_<sub>`),
  * which dedupes every retried invoice to one conversion and can never equal a
@@ -20,9 +21,8 @@
  */
 import {
   purchaseEventId,
-  subscribeEventId,
+  trialEventId,
   invoicePurchaseEventId,
-  invoiceSubscribeEventId,
   META_FBC_COOKIE,
   META_FBP_COOKIE,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
@@ -106,8 +106,6 @@ interface ConversionFacts {
   cometToken?: string | null
   /** Meta `event_id` for the Purchase. */
   purchaseId: string
-  /** Meta `event_id` for the Subscribe (shares the purchase id + `_sub`). */
-  subscribeId: string
   /** Cometly's dedupe key. */
   cometlyKey: string
 }
@@ -138,14 +136,10 @@ function buildConversionEvents(
     eventTime,
     customData,
   }
+  // `Purchase` is the only revenue event (SHO-635): `Subscribe` reported the
+  // same money a second time, so any report summing conversions doubled it.
   const meta = [
     buildMetaEvent({ ...base, eventName: 'Purchase', eventId: facts.purchaseId }, now),
-    buildMetaEvent({
-      ...base,
-      eventName: 'Subscribe',
-      eventId: facts.subscribeId,
-      customData: { ...customData, predicted_ltv: value * 12 },
-    }, now),
   ]
 
   // Cometly keys its events on the email; without one there is nothing to send.
@@ -182,8 +176,55 @@ export function buildCheckoutConversionEvents(
     eventTime: session.created ? session.created * 1000 : now,
     cometToken: metadata.comet_token ?? null,
     purchaseId: purchaseEventId(session.id),
-    subscribeId: subscribeEventId(session.id),
     cometlyKey: session.id,
+  }, now)
+}
+
+/**
+ * A free trial's checkout: a subscription session that charged nothing
+ * (SHO-635). `isPaidSubscriptionCheckout` is false for it, which is exactly why
+ * the trial used to report nothing at all — the account had given a card, but
+ * no event marked it.
+ */
+export function isTrialSubscriptionCheckout(session: CheckoutSessionLike): boolean {
+  if (session.mode && session.mode !== 'subscription') return false
+  const checkoutType = session.metadata?.checkoutType
+  if (checkoutType === 'instance' || checkoutType === 'capacity') return false
+  return session.amount_total === 0
+}
+
+/**
+ * The `StartTrial` a $0 trial checkout produces (SHO-635): one server event,
+ * `value: 0`, the currency and the plan, with `trial_<sessionId>` as its id —
+ * the same id the success page fires, so the two dedupe into one conversion.
+ *
+ * Null for anything that is not a $0 subscription checkout, so a paid checkout
+ * (which sends `Purchase`) can never also send a trial.
+ */
+export function buildStartTrialEvent(
+  session: CheckoutSessionLike,
+  attribution: CheckoutAttribution | null,
+  now: number = Date.now(),
+): MetaServerEvent | null {
+  if (!isTrialSubscriptionCheckout(session)) return null
+
+  const planId = session.metadata?.planId ?? null
+  return buildMetaEvent({
+    eventName: 'StartTrial',
+    eventId: trialEventId(session.id),
+    email: session.customer_details?.email ?? null,
+    externalId: attribution?.userId ?? session.metadata?.userId ?? null,
+    fbc: session.metadata?.fbc ?? attribution?.fbc ?? null,
+    fbp: session.metadata?.fbp ?? attribution?.fbp ?? null,
+    fbclid: attribution?.fbclid ?? null,
+    eventTime: session.created ? session.created * 1000 : now,
+    customData: {
+      value: 0,
+      currency: (session.currency ?? 'usd').toUpperCase(),
+      ...(planId ? { content_ids: [planId], content_name: planId } : {}),
+      content_type: 'product',
+      num_items: 1,
+    },
   }, now)
 }
 
@@ -233,9 +274,9 @@ export function isTrialConversionInvoice(
 
 /**
  * The conversion a trial's first paid invoice produces (SHO-618): exactly one
- * `Purchase` and one `Subscribe` (and one Cometly `purchase`), with the value
- * and currency from the invoice. Empty for anything that is not a trial
- * conversion, so a non-trial renewal reports nothing.
+ * `Purchase` (and one Cometly `purchase`), with the value and currency from the
+ * invoice. Empty for anything that is not a trial conversion, so a non-trial
+ * renewal reports nothing.
  */
 export function buildInvoiceConversionEvents(
   invoice: InvoiceLike,
@@ -258,7 +299,6 @@ export function buildInvoiceConversionEvents(
     eventTime,
     cometToken: null,
     purchaseId: invoicePurchaseEventId(subscription.id),
-    subscribeId: invoiceSubscribeEventId(subscription.id),
     cometlyKey: `inv_${subscription.id}`,
   }, now)
 }

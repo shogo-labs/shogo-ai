@@ -960,6 +960,7 @@ export const auth = betterAuth({
               name: user.name,
               clientIp: readClientIp(headers),
               userAgent: headers?.get?.('user-agent') ?? null,
+              clientCountry: headers?.get?.('cf-ipcountry') ?? headers?.get?.('x-forwarded-country') ?? null,
             })
           } catch (err) {
             console.warn('[Attribution] signup attribution on signup failed', err)

@@ -422,3 +422,108 @@ describe('recordSignupAttribution → Meta CAPI', () => {
     }
   })
 })
+
+/**
+ * Ad consent (SHO-635): the CompleteRegistration send is skipped for an
+ * EEA/UK/CH visitor who has not accepted, and the row records both facts so
+ * every later conversion applies the same rule.
+ */
+describe('recordSignupAttribution → Meta consent gate (SHO-635)', () => {
+  const realFetch = globalThis.fetch
+  let metaCalls: Array<{ url: string; body: any }> = []
+  /** The CAPI send is fire-and-forget, so let its microtasks land. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  beforeEach(() => {
+    metaCalls = []
+    process.env.META_CAPI_ACCESS_TOKEN = 'test-token'
+    process.env.FB_PIXEL_ID = '1234567890'
+    globalThis.fetch = mock(async (url: string, init: RequestInit) => {
+      metaCalls.push({ url: String(url), body: JSON.parse(String(init.body)) })
+      return new Response('{"events_received":1}', { status: 200 })
+    }) as unknown as typeof fetch
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    delete process.env.META_CAPI_ACCESS_TOKEN
+    delete process.env.FB_PIXEL_ID
+  })
+
+  test('a German signup with no answer stores the country and sends nothing', async () => {
+    const tag = await recordSignupAttribution({
+      userId: 'user-de-1',
+      cookieHeader: '',
+      method: 'credential',
+      email: 'ada@example.com',
+      clientCountry: 'de',
+    })
+    await settle()
+
+    expect(tag).toBe('direct')
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create.country).toBe('DE')
+    expect(call.create.adConsent).toBeNull()
+    expect(metaCalls).toHaveLength(0)
+  })
+
+  test('a German signup that accepted the banner sends one CompleteRegistration', async () => {
+    await recordSignupAttribution({
+      userId: 'user-de-2',
+      cookieHeader: '__shogo_ad_consent=granted',
+      method: 'credential',
+      email: 'ada@example.com',
+      clientCountry: 'DE',
+    })
+    await settle()
+
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create).toMatchObject({ country: 'DE', adConsent: true })
+    expect(metaCalls).toHaveLength(1)
+    const events = metaCalls[0]!.body.data
+    expect(events.map((event: any) => event.event_name)).toEqual(['CompleteRegistration'])
+    expect(events[0].event_id).toBe('signup_user-de-2')
+  })
+
+  test('a declined German signup is recorded as declined and sends nothing', async () => {
+    await recordSignupAttribution({
+      userId: 'user-de-3',
+      cookieHeader: '__shogo_ad_consent=denied',
+      method: 'credential',
+      email: 'ada@example.com',
+      clientCountry: 'DE',
+    })
+    await settle()
+
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create.adConsent).toBe(false)
+    expect(metaCalls).toHaveLength(0)
+  })
+
+  test('a US signup is unaffected: one event, with or without an answer', async () => {
+    await recordSignupAttribution({
+      userId: 'user-us-1',
+      cookieHeader: '',
+      method: 'credential',
+      email: 'ada@example.com',
+      clientCountry: 'US',
+    })
+    await settle()
+
+    expect(metaCalls).toHaveLength(1)
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create).toMatchObject({ country: 'US', adConsent: null })
+  })
+
+  test('with no country at all (local dev, a header-less proxy) nothing is gated', async () => {
+    await recordSignupAttribution({
+      userId: 'user-none-1',
+      cookieHeader: '',
+      method: 'credential',
+      email: 'ada@example.com',
+    })
+    await settle()
+
+    expect(metaCalls).toHaveLength(1)
+  })
+})

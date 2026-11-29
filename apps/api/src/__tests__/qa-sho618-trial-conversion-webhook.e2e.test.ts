@@ -17,9 +17,10 @@
  * `fetch` boundary (that is where they leave the process).
  *
  * Covered:
- *  - AC1 a trial's first paid invoice reports exactly one `Purchase` and one
- *    `Subscribe` (plus one Cometly `purchase`), keyed on the subscription, with
- *    `value`/`currency` from the invoice and the buyer's attribution joined in;
+ *  - AC1 a trial's first paid invoice reports exactly one `Purchase` (plus one
+ *    Cometly `purchase`), keyed on the subscription, with `value`/`currency`
+ *    from the invoice and the buyer's attribution joined in. `Subscribe` was
+ *    dropped in SHO-635 — it reported the same money twice;
  *  - AC3 a redelivery of that invoice sends the same `event_id`s, so Meta keeps
  *    one conversion;
  *  - AC2 a non-trial subscription's renewal, a converted trial's later renewal
@@ -259,18 +260,15 @@ afterAll(async () => {
 })
 
 describe('SHO-618 a trial→paid conversion is reported from invoice.payment_succeeded', () => {
-  test('AC1: exactly one Purchase and one Subscribe, keyed on the subscription', async () => {
+  test('AC1: exactly one Purchase, keyed on the subscription, and no Subscribe (SHO-635)', async () => {
     const { user } = await buyer({ subscriptionId: 'sub_sho618_trial_convert' })
 
     await deliver(invoiceEvent({ subscriptionId: 'sub_sho618_trial_convert' }))
 
     const events = metaEvents()
-    expect(events.map((event) => event.event_name)).toEqual(['Purchase', 'Subscribe'])
+    expect(events.map((event) => event.event_name)).toEqual(['Purchase'])
     // The id is the subscription, not the invoice: a re-sent invoice dedupes.
-    expect(events.map((event) => event.event_id)).toEqual([
-      'inv_sub_sho618_trial_convert',
-      'inv_sub_sho618_trial_convert_sub',
-    ])
+    expect(events.map((event) => event.event_id)).toEqual(['inv_sub_sho618_trial_convert'])
     for (const event of events) {
       expect(event.custom_data?.value).toBe(48)
       expect(event.custom_data?.currency).toBe('USD')
@@ -302,7 +300,9 @@ describe('SHO-618 a trial→paid conversion is reported from invoice.payment_suc
     await deliver(invoiceEvent({ subscriptionId: 'sub_sho618_retry' }))
     const second = metaEvents().map((event) => event.event_id)
 
-    expect(first).toEqual(['inv_sub_sho618_retry', 'inv_sub_sho618_retry_sub'])
+    // One event since SHO-635: the money moving is a Purchase, and the old
+    // Subscribe twin is gone.
+    expect(first).toEqual(['inv_sub_sho618_retry'])
     expect(second).toEqual(first)
     expect(cometlyCalls()[0]?.body.idempotency_key).toBe(firstCometly)
   })
@@ -353,10 +353,9 @@ describe('SHO-618 a trial→paid conversion is reported from invoice.payment_suc
 
     await deliver(invoiceEvent({ subscriptionId: 'sub_sho618_legacy', shape: 'legacy' }))
 
-    expect(metaEvents().map((event) => event.event_id)).toEqual([
-      'inv_sub_sho618_legacy',
-      'inv_sub_sho618_legacy_sub',
-    ])
+    // Both invoice shapes resolve to the same subscription, so the purchase is
+    // reported once — and only once, now that Subscribe is gone (SHO-635).
+    expect(metaEvents().map((event) => event.event_id)).toEqual(['inv_sub_sho618_legacy'])
   })
 
   test('AC4: with no vendor secret there is no request and no log', async () => {
