@@ -27,5 +27,15 @@ export default defineConfig({
       name: "pixel-7",
       use: { ...devices["Pixel 7"], hasTouch: true, isMobile: true },
     },
+    {
+      // The auth screen is the one spec that also needs a desktop-width
+      // viewport: at >=768px the web app renders `DesktopFormPanel`, a different
+      // layout from the two phone ones, and SHO-613's acceptance criteria are
+      // per layout. `testMatch` keeps every other spec in this directory on the
+      // two devices it was written for.
+      name: "desktop-chrome",
+      testMatch: /auth-signup-front-door\.test\.ts$/,
+      use: { ...devices["Desktop Chrome"] },
+    },
   ],
 });

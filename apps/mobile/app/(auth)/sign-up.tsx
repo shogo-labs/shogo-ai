@@ -3,15 +3,25 @@
 import { Redirect, useLocalSearchParams } from 'expo-router'
 
 /**
- * `/sign-up` has always been the Sign In page. Forward every query param with
- * it: a marketing link arrives as
- * `/sign-up?mode=signup&prompt=…&intent=hero_prompt`, and a bare redirect to
- * `/sign-in` rebuilt the href without the query, dropping the intent from the
- * address bar. The capture in the root layout has already stored it by the
- * time this renders; keeping the params keeps the URL honest for analytics
- * and for anything that reads it after sign-up.
+ * `/sign-up` is the URL a marketing link, an ad or a QR code points at. It
+ * shares the one auth screen with `/sign-in` (one form pair, one route), so the
+ * only thing this screen does is forward the visitor there **on the Sign Up
+ * tab** with everything the link carried (SHO-613).
+ *
+ * The old `<Redirect href="/(auth)/sign-in" />` dropped the whole query string,
+ * which is how `?utm_source=ig&plan=pro&prompt=…` — and the tab itself — never
+ * reached the form. The root layout has already captured the intent by the time
+ * this renders (SHO-614); forwarding the params keeps the URL honest for
+ * analytics and for anything that reads it after sign-up.
  */
 export default function SignUpRedirect() {
   const params = useLocalSearchParams()
-  return <Redirect href={{ pathname: '/(auth)/sign-in', params } as never} />
+  return (
+    <Redirect
+      href={{
+        pathname: '/(auth)/sign-in',
+        params: { ...params, mode: 'signup' },
+      }}
+    />
+  )
 }
