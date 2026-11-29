@@ -450,11 +450,10 @@ describe('SEC-631: a move may only land in a workspace the caller owns or admini
   })
 
   test('the picker lists the workspaces the caller administers, and nothing else', async () => {
-    // `cloud_to_desktop` is the direction this instance answers itself; for
-    // `desktop_to_cloud` the picker is the cloud's list, which this process has
-    // no cloud key for. Both must never show a workspace the caller does not
-    // administer, and the local one is the list that can be checked here.
-    const res = await call('/targets', { direction: 'cloud_to_desktop' })
+    // The picker is answered by the instance that holds the workspaces, from its
+    // own membership list — never delegated onwards (a receiving instance that
+    // delegated answered `[]`, see the QA gate spec).
+    const res = await call('/targets', {})
     expect(res.status).toBe(200)
     const ids = (res.json.workspaces as Array<{ workspaceId: string }>).map((workspace) => workspace.workspaceId)
     expect(ids).toContain(mine.workspace)
@@ -462,9 +461,9 @@ describe('SEC-631: a move may only land in a workspace the caller owns or admini
     // A workspace they are only a member of would 403 at plan time: not offered.
     expect(ids).not.toContain(onlyMember.workspace)
 
-    const delegated = await call('/targets', {})
-    expect(delegated.status).toBe(200)
-    expect(Array.isArray(delegated.json.workspaces)).toBe(true)
+    // ... and the same answer whatever direction the caller says it is moving in.
+    const other = await call('/targets', { direction: 'cloud_to_desktop' })
+    expect((other.json.workspaces as Array<{ workspaceId: string }>).map((row) => row.workspaceId)).toEqual(ids)
   })
 
   test('describe refuses someone else’s workspace, and a member’s own by role', async () => {

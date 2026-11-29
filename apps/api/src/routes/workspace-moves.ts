@@ -38,6 +38,7 @@ import {
   describeTargetWorkspace,
   flushTargetProject,
   initTargetWorkspace,
+  listMoveTargets,
   receiveFile,
   relinkTargetProject,
   setEnabledAtTarget,
@@ -159,6 +160,14 @@ export function workspaceMoveRoutes(): Hono {
   /**
    * The destination picker's own list, for an agent driving the API.
    *
+   * Answered from **this** instance's database, always. The request arrives from
+   * the driver (a desktop, or an agent posting directly), and the desktop asks
+   * its own cloud for this list — so a receiving instance that delegated again
+   * answered with nothing. On Shogo Cloud there is no `SHOGO_API_KEY` in the
+   * API process, so `cloudMoveClient()` is null and the picker was empty for a
+   * user who owns workspaces; on an instance that does have a key it asked its
+   * own `SHOGO_CLOUD_URL` and returned someone else's list (SHO-631 QA).
+   *
    * `workspace:move` is authorised on the *source*; this is the caller's own
    * membership list, so a stranger's workspace is not in it.
    */
@@ -166,10 +175,8 @@ export function workspaceMoveRoutes(): Hono {
     const principal = principalOf(c)
     const userId = String(principal?.userId ?? '')
     if (!userId) return errorResponse(c, 401, 'unauthorized', 'Authentication required')
-    const body = await c.req.json().catch(() => ({}))
-    const direction = body?.direction === 'cloud_to_desktop' ? 'cloud_to_desktop' : 'desktop_to_cloud'
     try {
-      return c.json({ workspaces: await moveTargetsFor({ requesterId: userId, direction }) })
+      return c.json({ workspaces: await listMoveTargets(prisma, userId) })
     } catch (err) {
       return failure(c, err)
     }
