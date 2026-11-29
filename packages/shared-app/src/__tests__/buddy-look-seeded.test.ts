@@ -3,56 +3,142 @@
 
 import { describe, expect, test } from 'bun:test'
 import {
+  BUDDY_FACE_IDS,
+  BUDDY_PRESET_LOOKS,
+  BUDDY_TOPPER_IDS,
   DEFAULT_BUDDY_LOOK,
+  DEFAULT_BUDDY_PRESET,
+  legacyLookForPreset,
   parseBuddyLook,
+  presetIdForLook,
   resolveAgentLook,
-  sameLook,
-  seededBuddyLook,
+  seededBuddyPreset,
 } from '../buddy-look'
+import { BUDDY_PRESET_IDS } from '../buddy-assets'
 
 const ids = Array.from({ length: 60 }, (_, i) => `project-${i}-${(i * 7919).toString(16)}`)
 
-describe('seededBuddyLook', () => {
-  test('is deterministic', () => {
-    for (const id of ids) expect(seededBuddyLook(id)).toEqual(seededBuddyLook(id))
+describe('presetIdForLook', () => {
+  test('maps every old preset to a rendered preset', () => {
+    for (const entry of BUDDY_PRESET_LOOKS) expect(presetIdForLook(entry.look)).toBe(entry.preset)
   })
 
-  test('always passes strict validation', () => {
-    for (const id of ids) {
-      const parsed = parseBuddyLook(seededBuddyLook(id))
-      expect(parsed.ok).toBe(true)
+  test('keeps the 12 kept presets exactly as they were', () => {
+    for (const id of BUDDY_PRESET_IDS) expect(presetIdForLook({ preset: id })).toBe(id)
+  })
+
+  test('maps the three dropped screen-face presets', () => {
+    const byId = new Map(BUDDY_PRESET_LOOKS.map((entry) => [entry.id, entry.look]))
+    expect(presetIdForLook(byId.get('terminal'))).toBe('visor-bot')
+    expect(presetIdForLook(byId.get('hacker-cat'))).toBe('kitty')
+    expect(presetIdForLook(byId.get('robot-pet'))).toBe('visor-bot')
+  })
+
+  test('a screen face with ears is a kitty in any mix', () => {
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, face: 'screen', topper: 'ears', neck: 'scarf' })).toBe('kitty')
+  })
+
+  test('the topper decides a custom mix', () => {
+    const expected: Record<string, string> = {
+      ears: 'kitty',
+      bear: 'kitty',
+      fox: 'fox',
+      bunny: 'bunny',
+      horns: 'dragon',
+      wizard: 'wizard',
+      crown: 'dapper',
+      party: 'party',
+      beanie: 'snow-day',
+      headphones: 'dj',
+    }
+    for (const [topper, preset] of Object.entries(expected)) {
+      expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper, blush: false })).toBe(preset as never)
     }
   })
 
-  test('gives agents visibly different looks', () => {
-    const keys = new Set(ids.map((id) => JSON.stringify(seededBuddyLook(id))))
-    expect(keys.size).toBeGreaterThan(ids.length * 0.9)
-    expect(new Set(ids.map((id) => seededBuddyLook(id).color)).size).toBeGreaterThan(5)
-    expect(new Set(ids.map((id) => seededBuddyLook(id).topper)).size).toBeGreaterThan(5)
+  test('eyewear decides only when no topper does', () => {
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper: 'none', eyewear: 'sunglasses' })).toBe('cool')
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper: 'none', eyewear: 'nerd' })).toBe('wizard')
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper: 'none', eyewear: 'monocle' })).toBe('dapper')
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper: 'none', eyewear: 'stars' })).toBe('party')
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper: 'none', eyewear: 'goggles' })).toBe('snow-day')
+    // Crown plus shades keeps the crown.
+    expect(presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper: 'crown', eyewear: 'sunglasses' })).toBe('dapper')
   })
 
-  test('does not put classic-only parts on other faces', () => {
-    for (const id of ids) {
-      const look = seededBuddyLook(id)
-      if (look.face !== 'classic') {
-        expect(look.eyewear).toBe('none')
-        expect(look.blush).toBe(false)
+  test('everything else is the classic Shogo', () => {
+    expect(presetIdForLook(DEFAULT_BUDDY_LOOK)).toBe('classic')
+    expect(presetIdForLook({ topper: 'halo', color: '#123456' })).toBe('classic')
+    expect(presetIdForLook(null)).toBe('classic')
+    expect(presetIdForLook('nonsense')).toBe('classic')
+  })
+
+  test('every topper and every face lands on a real preset', () => {
+    for (const topper of BUDDY_TOPPER_IDS) {
+      for (const face of BUDDY_FACE_IDS) {
+        const preset = presetIdForLook({ ...DEFAULT_BUDDY_LOOK, topper, face })
+        expect(BUDDY_PRESET_IDS).toContain(preset)
       }
     }
   })
 })
 
-describe('resolveAgentLook', () => {
-  test('prefers a stored look', () => {
-    const stored = { ...DEFAULT_BUDDY_LOOK, topper: 'wizard', color: '#112233' }
-    expect(resolveAgentLook(stored, 'p1')).toEqual({ ...stored })
+describe('parseBuddyLook', () => {
+  test('accepts the preset shape', () => {
+    for (const id of BUDDY_PRESET_IDS) expect(parseBuddyLook({ preset: id })).toEqual({ ok: true, look: { preset: id } })
   })
 
-  test('falls back to the seeded look for project agents', () => {
-    expect(sameLook(resolveAgentLook(null, 'p1'), seededBuddyLook('p1'))).toBe(true)
+  test('rejects an unknown preset', () => {
+    const parsed = parseBuddyLook({ preset: 'terminal' })
+    expect(parsed.ok).toBe(false)
+  })
+
+  test('accepts a legacy shape and stores the mapped preset', () => {
+    const parsed = parseBuddyLook({ ...DEFAULT_BUDDY_LOOK, topper: 'fox', tail: 'fox' })
+    expect(parsed).toEqual({ ok: true, look: { preset: 'fox' } })
+  })
+
+  test('rejects an unknown field and a bad colour', () => {
+    expect(parseBuddyLook({ preset: 'fox', nope: 1 }).ok).toBe(false)
+    expect(parseBuddyLook({ ...DEFAULT_BUDDY_LOOK, color: 'orange' }).ok).toBe(false)
+  })
+})
+
+describe('legacyLookForPreset', () => {
+  test('returns the accessory shape older clients can draw', () => {
+    expect(legacyLookForPreset('fox')).toEqual(BUDDY_PRESET_LOOKS.find((entry) => entry.id === 'fox')!.look)
+    expect(legacyLookForPreset('classic')).toEqual(DEFAULT_BUDDY_LOOK)
+  })
+})
+
+describe('seededBuddyPreset', () => {
+  test('is deterministic', () => {
+    for (const id of ids) expect(seededBuddyPreset(id)).toBe(seededBuddyPreset(id))
+  })
+
+  test('spreads agents across most of the set', () => {
+    expect(new Set(ids.map(seededBuddyPreset)).size).toBeGreaterThan(8)
+  })
+
+  test('always names a real preset', () => {
+    for (const id of ids) expect(BUDDY_PRESET_IDS).toContain(seededBuddyPreset(id))
+  })
+})
+
+describe('resolveAgentLook', () => {
+  test('prefers a stored preset', () => {
+    expect(resolveAgentLook({ preset: 'party' }, 'p1')).toBe('party')
+  })
+
+  test('reads a stored legacy look', () => {
+    expect(resolveAgentLook({ ...DEFAULT_BUDDY_LOOK, topper: 'headphones' }, 'p1')).toBe('dj')
+  })
+
+  test('falls back to the seeded preset for project agents', () => {
+    expect(resolveAgentLook(null, 'p1')).toBe(seededBuddyPreset('p1'))
   })
 
   test('keeps the classic Shogo for the workspace agent', () => {
-    expect(resolveAgentLook(null, null)).toEqual(DEFAULT_BUDDY_LOOK)
+    expect(resolveAgentLook(null, null)).toBe(DEFAULT_BUDDY_PRESET)
   })
 })
