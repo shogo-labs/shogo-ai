@@ -25,6 +25,8 @@ const apiCalls: ApiCall[] = []
 const rows = new Map<string, any>()
 /** How many task creates the stub refuses before accepting them. */
 let createFailures = 0
+/** When set, a create answers with this row (the API deduped it to an existing watch). */
+let dedupeTo: string | null = null
 const savedEnv: Record<string, string | undefined> = {}
 
 const TASKS = '/api/internal/tasks'
@@ -43,8 +45,17 @@ beforeAll(() => {
           createFailures--
           return Response.json({ error: 'boom' }, { status: 500 })
         }
+        if (dedupeTo) {
+          const kept = rows.get(dedupeTo) ?? { ...body, id: dedupeTo, status: 'running' }
+          rows.set(dedupeTo, kept)
+          return Response.json({ task: kept })
+        }
         if (body?.id && !rows.has(body.id)) rows.set(body.id, { ...body, status: 'running' })
         return Response.json({ task: rows.get(body?.id) })
+      }
+      if (url.pathname.startsWith(`${TASKS}/`) && req.method === 'GET') {
+        const row = rows.get(url.pathname.slice(TASKS.length + 1))
+        return row ? Response.json({ task: row }) : Response.json({ error: 'not found' }, { status: 404 })
       }
       if (url.pathname === `${TASKS}/consume`) return Response.json({ ok: true })
       if (url.pathname === `${TASKS}/notify`) return Response.json({ queued: true })
@@ -73,6 +84,7 @@ beforeEach(() => {
   apiCalls.length = 0
   rows.clear()
   createFailures = 0
+  dedupeTo = null
   // Tight schedule: the attempt *count* is what matters, not the wall time.
   restoreDelays = __setCreateRetryDelaysForTest([10, 10, 10, 10, 10])
   testDir = join(tmpdir(), `test-remote-tasks-${process.pid}-${++counter}`)
@@ -207,6 +219,45 @@ describe('trackRemoteTask', () => {
     expect(createPosts()).toHaveLength(1)
     expect(rows.size).toBe(1)
     expect(registry.get(task!.task_id)?.apiTracked).toBe(true)
+  })
+
+  test('a create the API deduped to an existing watch is tracked under the API id (SHO-636)', async () => {
+    dedupeTo = 't_serverside'
+    const task = await trackRemoteTask(registry, 'chat-dedupe', {
+      source: 'work_item',
+      targetRef: 'card-dedupe',
+      title: 'SHO-636 a card',
+    })
+
+    const askedFor = createPosts()[0]!.body.id as string
+    expect(askedFor).not.toBe('t_serverside')
+    // The agent must hold the row the API kept, or its get/cancel misses.
+    expect(task!.task_id).toBe('t_serverside')
+    expect(registry.get('t_serverside')?.status).toBe('running')
+    // One task in the dock, under the API's id — not a second copy under ours.
+    expect(registry.size()).toBe(1)
+    expect(registry.get(askedFor)).toBeUndefined()
+  })
+
+  test('a lazy task deduped on its first wait adopts the API id and asks for it (SHO-636)', async () => {
+    dedupeTo = 't_lazyrow'
+    const task = await trackRemoteTask(registry, 'chat-lazy', {
+      source: 'work_item',
+      targetRef: 'card-lazy',
+      title: 'SHO-636 another card',
+      lazy: true,
+    })
+    const askedFor = task!.task_id
+    expect(createPosts()).toHaveLength(0) // reading a card starts nothing
+    expect(registry.get(askedFor)?.dormant).toBe(true)
+
+    await registry.wait([askedFor], { timeoutMs: 0 })
+
+    expect(createPosts()).toHaveLength(1)
+    expect(registry.get('t_lazyrow')?.id).toBe('t_lazyrow')
+    expect(registry.get(askedFor)?.id).toBe('t_lazyrow')
+    // The follow-up read named the API's row, not the id we invented.
+    expect(apiCalls.some((c) => c.method === 'GET' && c.path === `${TASKS}/t_lazyrow`)).toBe(true)
   })
 
   test('without API credentials the call still returns undefined and touches nothing', async () => {
