@@ -31,7 +31,8 @@ import type { ToolCallData } from "../tools/types"
 import { useChatContextSafe } from "../ChatContext"
 import { ChatImageContextMenu, ImagePreviewModal } from "../ImagePreviewModal"
 import { downloadImage, isShogoDesktop } from "../chatImageActions"
-import { useAgentImageSource } from "../../../lib/agent-image-source"
+import { agentThumbnailUrl, useAgentImage } from "../../../lib/agent-image-source"
+import { useNearViewport } from "../../../lib/near-viewport"
 import { buildAgentWorkspaceUrl } from "../../../lib/agent-workspace-url"
 import { useChatImageWidth } from "./use-chat-image-width"
 import { clampAspectRatio, parseImageSize } from "./image-sizing"
@@ -78,7 +79,9 @@ export function GenerateImageWidget({ tool }: GenerateImageWidgetProps) {
     if (!result?.path || !chatContext?.agentUrl) return null
     return buildAgentWorkspaceUrl(chatContext.agentUrl, result.path)
   }, [result?.path, chatContext?.agentUrl])
-  const imageSource = useAgentImageSource(imageUrl)
+  // The tile paints a 640 px preview; the viewer opens the original (SHO-620).
+  const gate = useNearViewport()
+  const image = useAgentImage(agentThumbnailUrl(imageUrl), { visible: gate.visible })
 
   useEffect(() => {
     if (tool.state !== "streaming") {
@@ -222,7 +225,8 @@ export function GenerateImageWidget({ tool }: GenerateImageWidgetProps) {
   return (
     <View testID="generated-image-card" className="mx-3 my-1.5">
       <Pressable
-        onPress={handlePress}
+        ref={gate.ref as any}
+        onPress={hasError || image.failed ? image.retry : handlePress}
         {...(Platform.OS === "web"
           ? ({ onContextMenu: handleContextMenu } as any)
           : {})}
@@ -238,8 +242,8 @@ export function GenerateImageWidget({ tool }: GenerateImageWidgetProps) {
           className="items-center justify-center bg-muted/50"
           style={{ width: imageWidth, aspectRatio }}
         >
-          {!isLoaded && !hasError ? <Spinner size="small" /> : null}
-          {hasError ? (
+          {!isLoaded && !hasError && !image.failed ? <Spinner size="small" /> : null}
+          {hasError || image.failed ? (
             <>
               <ImageIcon size={24} className="text-muted-foreground" />
               <Text className="mt-2 text-xs text-muted-foreground">
@@ -250,6 +254,7 @@ export function GenerateImageWidget({ tool }: GenerateImageWidgetProps) {
                   setHasError(false)
                   setIsLoaded(false)
                   setImageAttempt((attempt) => attempt + 1)
+                  image.retry()
                 }}
                 className="mt-2 min-h-11 flex-row items-center gap-1 rounded-lg border border-border px-3 active:bg-muted"
               >
@@ -260,14 +265,17 @@ export function GenerateImageWidget({ tool }: GenerateImageWidgetProps) {
               </Pressable>
             </>
           ) : null}
-          {imageSource ? (
+          {image.source ? (
             <Image
               key={imageAttempt}
-              source={imageSource}
+              source={image.source}
               className="rounded-t-lg"
               resizeMode="contain"
               accessibilityLabel={`Generated image: ${result.revised_prompt || prompt}`}
-              onError={() => setHasError(true)}
+              onError={() => {
+                // A dead cached blob is retried once before the tile gives up.
+                if (!image.onImageError()) setHasError(true)
+              }}
               onLoad={(event) => {
                 const source = event.nativeEvent?.source
                 if (source?.width && source?.height) {

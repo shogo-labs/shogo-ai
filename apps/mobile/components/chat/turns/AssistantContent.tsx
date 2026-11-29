@@ -73,7 +73,8 @@ import { useChatShareFileOpener } from "../share-file-context"
 import { parseInAppFileHref } from "../../../lib/share-file-links"
 import { ChatImageContextMenu, ImagePreviewModal } from "../ImagePreviewModal"
 import { downloadImage, isShogoDesktop } from "../chatImageActions"
-import { useAgentImageSource } from "../../../lib/agent-image-source"
+import { agentThumbnailUrl, useAgentImage } from "../../../lib/agent-image-source"
+import { useNearViewport } from "../../../lib/near-viewport"
 import {
   remoteProjectPathMap,
   resolveTurnFilePath,
@@ -278,8 +279,11 @@ function ImageThumbnail({
 }) {
   const [hasError, setHasError] = useState(false)
   const [showModal, setShowModal] = useState(false)
-  const imageSource = useAgentImageSource(url)
-  const naturalSize = useNaturalImageSize(imageSource?.uri ?? url)
+  // A workspace image paints its 640 px preview; the viewer below opens the
+  // original (SHO-620). Loading waits until the tile is near the screen.
+  const gate = useNearViewport()
+  const image = useAgentImage(agentThumbnailUrl(url), { visible: gate.visible })
+  const naturalSize = useNaturalImageSize(image.source?.uri ?? url)
   // The message column's width, not the window's: a side pane is narrower.
   const column = useMeasuredWidth()
   const box = fitChatImage({
@@ -313,19 +317,27 @@ function ImageThumbnail({
     void downloadImage(url, `image-attachment-${index + 1}`, mediaType)
   }, [index, mediaType, url])
 
-  if (hasError) {
+  if (hasError || image.failed) {
     return (
-      <View className="max-w-[200px] rounded-md border border-border bg-muted p-2">
+      <Pressable
+        onPress={() => {
+          setHasError(false)
+          image.retry()
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={`Retry image attachment ${index + 1}`}
+        className="max-w-[200px] rounded-md border border-border bg-muted p-2"
+      >
         <Text className="text-xs text-muted-foreground">
-          Failed to load image
+          Failed to load image — tap to retry
         </Text>
-      </View>
+      </Pressable>
     )
   }
 
   return (
     <>
-      <View onLayout={column.onLayout}>
+      <View ref={gate.ref as any} onLayout={column.onLayout}>
         <Pressable
           onPress={handlePress}
           {...(Platform.OS === "web"
@@ -340,13 +352,15 @@ function ImageThumbnail({
             Platform.OS === "web" && "cursor-zoom-in",
           )}
         >
-          {imageSource ? (
+          {image.source ? (
             <Image
-              source={imageSource}
+              source={image.source}
               className="rounded-md"
               resizeMode={box.cropped ? "cover" : "contain"}
               accessibilityLabel={`Image attachment ${index + 1}`}
-              onError={() => setHasError(true)}
+              onError={() => {
+                if (!image.onImageError()) setHasError(true)
+              }}
               onLoad={naturalSize.onLoad}
               style={{ width: box.width, height: box.height }}
             />

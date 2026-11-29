@@ -14,6 +14,13 @@ import * as lucideStub from "../../../test/stubs/lucide-react-native"
 
 mock.module("lucide-react-native", () => lucideStub)
 mock.module("../../../lib/agent-image-source", () => ({
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
   getAgentImageSource: (uri: string) => ({ uri }),
 }))
