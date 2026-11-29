@@ -45,13 +45,20 @@ const WIN_PATH = "C:/Users/russell/Pictures/clip.mp4";
 
 describe("sharedFileIsRemote", () => {
   test("a phone or a browser never has the file", () => {
-    expect(sharedFileIsRemote({ desktop: false })).toBe(true);
+    expect(sharedFileIsRemote({ localMode: false })).toBe(true);
     expect(sharedFileIsRemote({})).toBe(true);
   });
 
-  test("the desktop has only the workspaces it hosts", () => {
-    expect(sharedFileIsRemote({ desktop: true, cloudWorkspace: false })).toBe(false);
-    expect(sharedFileIsRemote({ desktop: true, cloudWorkspace: true })).toBe(true);
+  test("a local build has the workspaces it hosts, and relays the rest", () => {
+    expect(sharedFileIsRemote({ localMode: true, cloudWorkspace: false })).toBe(false);
+    expect(sharedFileIsRemote({ localMode: true, cloudWorkspace: true })).toBe(true);
+  });
+
+  test("a local-mode build with no desktop bridge still has the file (SHO-492)", () => {
+    // The web build served by this machine's own API: no `window.shogoDesktop`,
+    // but `/api/local-files` is answered by the disk the link names. Calling
+    // "no bridge" remote sent this build to an agent route nothing served.
+    expect(sharedFileIsRemote({ localMode: true })).toBe(false);
   });
 });
 
@@ -74,14 +81,14 @@ describe("sharedFileRoute", () => {
   const route = local(`/api/local-files?path=${encodeURIComponent(MAC_PATH)}`, MAC_PATH);
 
   test("a phone reads a Mac path from the workspace runtime", () => {
-    expect(sharedFileRoute(route, { agentUrl: AGENT, desktop: false })).toEqual({
+    expect(sharedFileRoute(route, { agentUrl: AGENT, localMode: false })).toEqual({
       url: `${AGENT}/agent/workspace/download//Users/me/Library/Application%20Support/Shogo/out/photo.png`,
       remote: true,
     });
   });
 
   test("a browser with no agentUrl still reaches the workspace's own proxy", () => {
-    expect(sharedFileRoute(route, { workspaceId: "ws-1", desktop: false, apiUrl: API })).toEqual({
+    expect(sharedFileRoute(route, { workspaceId: "ws-1", localMode: false, apiUrl: API })).toEqual({
       url: `${AGENT}/agent/workspace/download//Users/me/Library/Application%20Support/Shogo/out/photo.png`,
       remote: true,
     });
@@ -91,7 +98,7 @@ describe("sharedFileRoute", () => {
     desktopRelaying("ws-1");
     const resolved = sharedFileRoute(route, {
       workspaceId: "ws-1",
-      desktop: true,
+      localMode: true,
       cloudWorkspace: true,
       apiUrl: API,
     });
@@ -101,22 +108,30 @@ describe("sharedFileRoute", () => {
     );
   });
 
+  test("a local-mode build without a bridge keeps its own /api/local-files", () => {
+    // `e2e/local/chat-local-file-links` renders exactly this shape (SHO-492):
+    // local-mode web, no bridge, a workspace this machine hosts.
+    expect(
+      sharedFileRoute(route, { workspaceId: "local-1", localMode: true, apiUrl: API }),
+    ).toEqual({ url: `${API}/api/local-files?path=${encodeURIComponent(MAC_PATH)}`, remote: false });
+  });
+
   test("the desktop keeps its own /api/local-files for a workspace it hosts", () => {
     expect(
-      sharedFileRoute(route, { workspaceId: "local-1", desktop: true, cloudWorkspace: false, apiUrl: API }),
+      sharedFileRoute(route, { workspaceId: "local-1", localMode: true, cloudWorkspace: false, apiUrl: API }),
     ).toEqual({ url: `${API}/api/local-files?path=${encodeURIComponent(MAC_PATH)}`, remote: false });
   });
 
   test("a Windows path from a Windows host is a drive path, not a doubled separator", () => {
     const win = local(`/api/local-files?path=${encodeURIComponent(WIN_PATH)}`, WIN_PATH);
-    expect(sharedFileRoute(win, { agentUrl: AGENT, desktop: false })?.url).toBe(
+    expect(sharedFileRoute(win, { agentUrl: AGENT, localMode: false })?.url).toBe(
       `${AGENT}/agent/workspace/download/C%3A/Users/russell/Pictures/clip.mp4`,
     );
     desktopRelaying("ws-1");
     expect(
       sharedFileRoute(win, {
         workspaceId: "ws-1",
-        desktop: true,
+        localMode: true,
         cloudWorkspace: true,
         apiUrl: API,
       })?.url,
@@ -127,25 +142,25 @@ describe("sharedFileRoute", () => {
 
   test("backslashes are one path space", () => {
     const win = local(`/api/local-files?path=${encodeURIComponent("C:\\Users\\me\\a b.png")}`);
-    expect(sharedFileRoute(win, { agentUrl: AGENT, desktop: false })?.url).toBe(
+    expect(sharedFileRoute(win, { agentUrl: AGENT, localMode: false })?.url).toBe(
       `${AGENT}/agent/workspace/download/C%3A/Users/me/a%20b.png`,
     );
   });
 
   test("a file:// href resolves the same as the rewritten /api/local-files one", () => {
-    expect(sharedFileRoute(local(`file://${MAC_PATH}`), { agentUrl: AGENT, desktop: false })?.url).toBe(
+    expect(sharedFileRoute(local(`file://${MAC_PATH}`), { agentUrl: AGENT, localMode: false })?.url).toBe(
       `${AGENT}/agent/workspace/download//Users/me/Library/Application%20Support/Shogo/out/photo.png`,
     );
   });
 
   test("a remote file with nothing to fetch it from has no route", () => {
-    expect(sharedFileRoute(route, { desktop: false })).toBeNull();
+    expect(sharedFileRoute(route, { localMode: false })).toBeNull();
   });
 
   test("a share token or a stored attachment is not this resolver's job", () => {
-    expect(sharedFileRoute({ kind: "share", href: "/api/f/tok" }, { desktop: false })).toBeNull();
+    expect(sharedFileRoute({ kind: "share", href: "/api/f/tok" }, { localMode: false })).toBeNull();
     expect(
-      sharedFileRoute({ kind: "stored", href: "/api/chat-attachments/k/a.png" }, { desktop: false }),
+      sharedFileRoute({ kind: "stored", href: "/api/chat-attachments/k/a.png" }, { localMode: false }),
     ).toBeNull();
   });
 });

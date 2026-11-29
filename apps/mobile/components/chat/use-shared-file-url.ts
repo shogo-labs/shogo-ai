@@ -10,7 +10,7 @@
  */
 import { useMemo } from 'react'
 import { API_URL } from '../../lib/api-url'
-import { getDesktopBridge } from '../../lib/desktop-bridge'
+import { isLocalMode } from '../../lib/local-mode'
 import type { InAppFileKind } from '../../lib/share-file-links'
 import {
   sharedFileRoute,
@@ -41,12 +41,14 @@ export function useSharedFileContext(overrides: SharedFileOverrides = {}): Share
   const chat = useChatContextSafe()
   const workspaceId = overrides.workspaceId ?? chat?.workspaceId ?? getActiveWorkspaceId() ?? null
   const agentUrl = overrides.agentUrl ?? chat?.agentUrl ?? null
-  const desktop = !!getDesktopBridge()
   return {
     agentUrl,
     workspaceId,
-    desktop,
-    cloudWorkspace: desktop && isCloudWorkspace(workspaceId),
+    // A local-mode build reads a `file://` share from its own disk; a hosted
+    // one never can (SHO-492, SHO-630). The cloud check is what picks the
+    // relay: a workspace this build only proxies to must go through its host.
+    localMode: isLocalMode(),
+    cloudWorkspace: isCloudWorkspace(workspaceId),
     apiUrl: API_URL,
   }
 }
@@ -58,13 +60,13 @@ export function useSharedFileUrl(
 ): SharedFileRoute | null {
   const context = useSharedFileContext(overrides)
   const { kind, href, path } = target
-  const { agentUrl, workspaceId, desktop, cloudWorkspace, apiUrl } = context
+  const { agentUrl, workspaceId, localMode, cloudWorkspace, apiUrl } = context
   return useMemo(
     () =>
       sharedFileRoute(
         { kind, href, path },
-        { agentUrl, workspaceId, desktop, cloudWorkspace, apiUrl },
+        { agentUrl, workspaceId, localMode, cloudWorkspace, apiUrl },
       ),
-    [agentUrl, apiUrl, cloudWorkspace, desktop, href, kind, path, workspaceId],
+    [agentUrl, apiUrl, cloudWorkspace, href, kind, localMode, path, workspaceId],
   )
 }

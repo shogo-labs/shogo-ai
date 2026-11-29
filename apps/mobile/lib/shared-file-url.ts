@@ -15,8 +15,9 @@
  * runtime, at `/agent/workspace/download/<absolute path>` — the route a cloud
  * share token already uses (SHO-526, SHO-625).
  *
- * Pure: the caller says whether it is the desktop shell and whether the
- * workspace is one that desktop merely relays to the cloud.
+ * Pure: the caller says whether this build talks to the machine that minted
+ * the link (`isLocalMode`) and whether the workspace it is showing lives in the
+ * cloud.
  */
 import { agentProxyBase } from './agent-proxy-base'
 import { buildAgentWorkspaceAbsoluteUrl } from './agent-workspace-url'
@@ -29,12 +30,16 @@ export interface SharedFileContext {
   agentUrl?: string | null
   /** The workspace the file's chat or channel belongs to. */
   workspaceId?: string | null
-  /** True inside the desktop shell (`window.shogoDesktop`). */
-  desktop?: boolean
   /**
-   * Desktop only: this workspace lives in the cloud and this desktop relays
-   * its calls (`isCloudWorkspace`). A workspace this desktop hosts is a local
-   * SQLite row, so it is not one of these.
+   * True when the app is talking to the API running on the machine that minted
+   * the link — the desktop shell, or the local-mode web build it serves
+   * (`isLocalMode()`). A hosted build has no such machine behind it.
+   */
+  localMode?: boolean
+  /**
+   * This workspace lives in the cloud and the app relays its calls
+   * (`isCloudWorkspace`). A workspace this machine hosts is a local SQLite row,
+   * so it is not one of these.
    */
   cloudWorkspace?: boolean
   /** The API origin the app talks to. */
@@ -49,13 +54,17 @@ export interface SharedFileRoute {
 }
 
 /**
- * True when a `file://` share cannot be read from this device's disk.
+ * True when a `file://` share cannot be read from this app's own disk.
  *
- * A phone or a browser has no route to a desktop's files at all; the desktop
- * shell reads its own disk only for the workspaces it hosts.
+ * The question is not "is there a desktop bridge" but "am I talking to the
+ * machine that has the file". A local-mode build — the desktop shell, or the
+ * web build served by its API — asks its own `/api/local-files`, which reads
+ * exactly the disk the link names (SHO-492). The hosted app has no route to a
+ * desktop at all, and a local build showing a **cloud** workspace has to go
+ * through that host: its bytes were never on this machine.
  */
 export function sharedFileIsRemote(ctx: SharedFileContext): boolean {
-  if (!ctx.desktop) return true
+  if (!ctx.localMode) return true
   return !!ctx.cloudWorkspace
 }
 
@@ -94,9 +103,10 @@ export function sharedFileRoute(
   const base = sharedFileAgentBase(ctx)
   if (!base) return null
   const url = buildAgentWorkspaceAbsoluteUrl(base, path)
-  // A media element skips the global fetch router: on the desktop it would ask
-  // this machine's API for `/api/workspaces/<id>/agent-proxy`, which only the
-  // `/api/cloud/<id>` relay knows how to reach (SHO-630).
+  // A media element skips the global fetch router: it would ask this machine's
+  // API for `/api/workspaces/<id>/agent-proxy`, which only the `/api/cloud/<id>`
+  // relay knows how to reach. A no-op when the build has no cloud workspaces
+  // (SHO-630).
   const apiUrl = (ctx.apiUrl ?? '').replace(/\/+$/, '')
-  return { url: ctx.desktop && apiUrl ? routeUrl(url, apiUrl) : url, remote: true }
+  return { url: ctx.localMode && apiUrl ? routeUrl(url, apiUrl) : url, remote: true }
 }
