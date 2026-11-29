@@ -7,6 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import {
+  desktopLocalRoute,
   localFileHref,
   parseInAppFileHref,
   parseLocalFileHref,
@@ -175,5 +176,38 @@ describe("local file links (desktop share_file)", () => {
     expect(parseInAppFileHref("file:///Users/me/report.pdf", HOSTS)?.kind).toBe("local")
     expect(parseInAppFileHref(`/api/f/${token()}`, HOSTS)?.kind).toBe("share")
     expect(parseInAppFileHref("/api/chat-attachments/k/f.txt", HOSTS)?.kind).toBe("stored")
+  })
+})
+
+describe("desktopLocalRoute (SHO-625)", () => {
+  test("a file:// share answers the desktop's own local route", () => {
+    const ref = parseLocalFileHref("file:///Users/me/out/report.pdf")!
+    expect(desktopLocalRoute(ref)).toBe(ref.href)
+  })
+
+  test("a share token minted on the desktop's loopback host answers its path and query", () => {
+    expect(desktopLocalRoute({ kind: "share", href: `http://localhost:39100/api/f/${token()}?dl=1` })).toBe(
+      `/api/f/${token()}?dl=1`,
+    )
+    expect(desktopLocalRoute({ kind: "share", href: `http://127.0.0.1:39100/f/${token()}` })).toBe(
+      `/f/${token()}`,
+    )
+  })
+
+  test("every other link is served by the API the app talks to", () => {
+    // The cloud's own token, a stored file, a lookalike host.
+    expect(desktopLocalRoute({ kind: "share", href: `https://studio.shogo.ai/api/f/${token()}` })).toBeNull()
+    expect(desktopLocalRoute({ kind: "share", href: `https://api.test/api/f/${token()}` })).toBeNull()
+    expect(desktopLocalRoute({ kind: "stored", href: "/api/chat-attachments/k/f.txt" })).toBeNull()
+    expect(desktopLocalRoute({ kind: "share", href: `https://localhost.evil.test/api/f/${token()}` })).toBeNull()
+    expect(desktopLocalRoute({ href: `http://localhost:39100/api/conversation-files/x` })).toBeNull()
+  })
+
+  test("a local target whose href was not rewritten has no route", () => {
+    expect(desktopLocalRoute({ kind: "local", href: "file:///Users/me/report.pdf" })).toBeNull()
+  })
+
+  test("the message for a file that only another machine can read", () => {
+    expect(shareFileErrorText("local_file_on_other_device")).toContain("desktop")
   })
 })

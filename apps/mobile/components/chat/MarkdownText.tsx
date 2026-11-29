@@ -27,6 +27,7 @@ import {
   type MentionTarget,
 } from "./file-links";
 import { MarkdownMediaNative } from "./MarkdownMediaNative";
+import { useChatContextSafe } from "./ChatContext";
 import { useShareFileOpener, type ShareFileTarget } from "./share-file-context";
 import { parseInAppFileHref } from "../../lib/share-file-links";
 import { openExternalLink } from "../../lib/open-external-link";
@@ -592,7 +593,15 @@ export const MarkdownText = memo(function MarkdownText({
   onShareFilePress,
 }: MarkdownTextProps) {
   const contextOpener = useShareFileOpener();
-  const shareFileOpener = onShareFilePress ?? contextOpener ?? undefined;
+  const chatAgentUrl = useChatContextSafe()?.agentUrl ?? null;
+  // A chat in a workspace hosted on a paired desktop leaves `file://` links: the
+  // viewer needs that chat's runtime to reach them from a phone (SHO-625).
+  const shareFileOpener = useMemo(() => {
+    const open = onShareFilePress ?? contextOpener ?? null;
+    if (!open) return undefined;
+    if (!chatAgentUrl) return open;
+    return (target: ShareFileTarget) => open({ ...target, agentUrl: chatAgentUrl });
+  }, [onShareFilePress, contextOpener, chatAgentUrl]);
   const { colorScheme } = useColorScheme();
   const { width } = useWindowDimensions();
   const isPhoneLayout = usePhoneLayout();

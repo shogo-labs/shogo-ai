@@ -306,6 +306,45 @@ export function parseLocalFileHref(href: string | undefined | null): InAppFileRe
   }
 }
 
+/**
+ * The path only the *desktop that minted the link* can serve: its `file://`
+ * share (`/api/local-files?path=…`, SHO-302) and an absolute `/api/f/<token>`
+ * share signed on its own loopback origin. Anything the app resolves against its
+ * own API answers null — a relative href is always that API's, and so is a
+ * loopback link when `apiUrl` is the machine we are already talking to.
+ *
+ * A remote chat resolves this against its runtime instead of `API_URL` — the
+ * desktop's tunnel forwards the path to the local API that can read the file
+ * (SHO-625).
+ */
+export function desktopLocalRoute(
+  target: { kind?: InAppFileKind | null; href: string },
+  apiUrl?: string | null,
+): string | null {
+  if (target.kind === 'local') {
+    return target.href.startsWith('/api/local-files?') ? target.href : null
+  }
+  // `resolveChatAttachmentUrl` prefixes a relative href with the API the app is
+  // talking to, so it is never another machine's path.
+  if (isRelativeHref(target.href)) return null
+  const origin = currentHost()
+  let url: URL
+  try {
+    url = new URL(trimTrailing(target.href), origin ? `http://${origin}` : 'http://shogo.local')
+  } catch {
+    return null
+  }
+  if (!LOCAL_HOST_RE.test(url.hostname)) return null
+  if (!SHARE_FILE_PATH_RE.test(url.pathname)) return null
+  if (apiUrl) {
+    try {
+      const api = new URL(apiUrl)
+      if (api.host === url.host && api.protocol === url.protocol) return null
+    } catch {}
+  }
+  return `${url.pathname}${url.search}`
+}
+
 /** Either kind of file the app can serve itself, or null for a real web link. */
 export function parseInAppFileHref(
   href: string | undefined | null,
@@ -338,6 +377,8 @@ export function shareFileErrorText(code?: string | null, message?: string | null
       return 'This file was uploaded empty (0 bytes). Ask whoever shared it to attach it again.'
     case 'runtime_unavailable':
       return 'Runtime unavailable, retry'
+    case 'local_file_on_other_device':
+      return 'This file is on the desktop that hosts this workspace — open it there'
     case 'rate_limited':
       return 'Too many downloads, retry shortly'
     case 'download_failed':

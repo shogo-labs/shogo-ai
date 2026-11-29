@@ -13,6 +13,7 @@ import { cn } from "@shogo/shared-ui/primitives";
 import type { ToolCallData } from "../tools/types";
 import { FileTypeIcon } from "../FileTypeIcon";
 import { useShareFileOpener } from "../share-file-context";
+import { useChatContextSafe } from "../ChatContext";
 import { parseInAppFileHref } from "../../../lib/share-file-links";
 import { downloadAttachment } from "../../../lib/attachment-download";
 import { fileViewKind } from "../../files/file-view-kind";
@@ -62,6 +63,7 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const openShareFile = useShareFileOpener();
+  const chatAgentUrl = useChatContextSafe()?.agentUrl ?? null;
   const servedFile = useMemo(() => (url ? parseInAppFileHref(url) : null), [url]);
   const copyValue = isLocal ? path : url;
 
@@ -89,7 +91,13 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
    */
   const open = useCallback(() => {
     if (servedFile && openShareFile) {
-      openShareFile({ ...servedFile, name: servedFile.name === "Download" ? name : servedFile.name });
+      // A `file://` link is on the desktop that minted it, which a phone
+      // reaches through this chat's runtime (SHO-625).
+      openShareFile({
+        ...servedFile,
+        name: servedFile.name === "Download" ? name : servedFile.name,
+        agentUrl: chatAgentUrl,
+      });
       return;
     }
     if (!url || typeof document === "undefined") return;
@@ -99,7 +107,7 @@ export function FileDeliveryWidget({ tool, className }: FileDeliveryWidgetProps)
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
-  }, [name, openShareFile, servedFile, url]);
+  }, [chatAgentUrl, name, openShareFile, servedFile, url]);
 
   const download = useCallback(async () => {
     if (!url || busy) return;
