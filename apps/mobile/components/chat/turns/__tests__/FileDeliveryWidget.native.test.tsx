@@ -19,6 +19,13 @@ mock.module("@shogo/shared-ui/primitives", () => ({
 }))
 mock.module("../../FileTypeIcon", () => ({ FileTypeIcon: () => null }))
 mock.module("../../../../lib/agent-image-source", () => ({
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
 }))
 mock.module("../../../../components/project/panels/ide/FilePreview", () => ({

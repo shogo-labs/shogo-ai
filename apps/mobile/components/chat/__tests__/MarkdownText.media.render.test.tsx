@@ -26,6 +26,13 @@ mock.module("../../../lib/agent-fetch", () => ({
 }))
 mock.module("../../../lib/agent-image-source", () => ({
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
 }))
 mock.module("../../../lib/api-url", () => ({ API_URL: "https://api.test" }))
 

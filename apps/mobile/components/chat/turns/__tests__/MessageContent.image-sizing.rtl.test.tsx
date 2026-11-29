@@ -97,6 +97,13 @@ mock.module('expo-clipboard', () => ({ setStringAsync: async () => {} }))
 // straight through so the sizing is observable synchronously.
 mock.module('../../../../lib/agent-image-source', () => ({
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
   getAgentImageSource: (uri: string) => ({ uri }),
   createAgentImageSource: (uri: string) => ({ uri }),
   needsAgentImageLoad: () => false,
