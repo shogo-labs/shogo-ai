@@ -5,18 +5,13 @@ import { describe, expect, test } from 'bun:test'
 import {
   BUDDY_EYEWEAR_IDS,
   BUDDY_FACE_IDS,
-  BUDDY_FINISH_IDS,
-  BUDDY_NECK_IDS,
-  BUDDY_TAIL_IDS,
+  BUDDY_PRESET_LOOKS,
   BUDDY_TOPPER_IDS,
+  presetIdForLook,
 } from '../../../../packages/shared-app/src/buddy-look'
+import { BUDDY_PRESET_IDS } from '../../../../packages/shared-app/src/buddy-assets'
 import {
-  ISLAND_BUDDY_EYEWEAR,
-  ISLAND_BUDDY_FACES,
-  ISLAND_BUDDY_FINISHES,
-  ISLAND_BUDDY_NECKS,
-  ISLAND_BUDDY_TAILS,
-  ISLAND_BUDDY_TOPPERS,
+  ISLAND_BUDDY_PRESETS,
   ISLAND_MAX_PARAM_CHARS,
   ISLAND_WORKSPACE_AGENT_PROJECT_ID,
   mergeIslandSnapshots,
@@ -177,52 +172,42 @@ describe('parseIslandSnapshot', () => {
     expect(parsed.sessions[0].pendingPlan).toBeUndefined()
   })
 
-  test('keeps a valid buddy look and drops a malformed one', () => {
-    const look = {
-      topper: 'fox',
-      face: 'classic',
-      tail: 'fox',
-      eyewear: 'sunglasses',
-      neck: 'scarf',
-      bolts: false,
-      blush: false,
-      color: '#0D9488',
-      finish: 'modern',
+  test('keeps a valid buddy preset and drops an unknown one', () => {
+    for (const preset of BUDDY_PRESET_IDS) {
+      expect(parseIslandSnapshot({ sessions: [], buddyPreset: preset }).buddyPreset).toBe(preset)
+      expect(parseIslandSnapshot({ sessions: [], buddyPreset: { preset } }).buddyPreset).toBe(preset)
     }
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: look }).buddyLook).toEqual(look)
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: { ...look, color: '#0d9488' } }).buddyLook?.color).toBe('#0D9488')
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: { ...look, color: 'teal' } }).buddyLook?.color).toBeNull()
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: { ...look, topper: 'unicorn' } }).buddyLook).toBeUndefined()
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: { ...look, tail: 'lion' } }).buddyLook).toBeUndefined()
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: { ...look, bolts: 'yes' } }).buddyLook).toBeUndefined()
-    expect(parseIslandSnapshot({ sessions: [], buddyLook: 'kitty' }).buddyLook).toBeUndefined()
+    expect(parseIslandSnapshot({ sessions: [], buddyPreset: 'terminal' }).buddyPreset).toBeUndefined()
+    expect(parseIslandSnapshot({ sessions: [], buddyPreset: { preset: 'terminal' } }).buddyPreset).toBeUndefined()
+    expect(parseIslandSnapshot({ sessions: [], buddyPreset: 7 }).buddyPreset).toBeUndefined()
   })
 
-  test('defaults newer accessories for looks from older app windows', () => {
+  test('maps the old accessory payload from a window that has not updated', () => {
+    const fox = { topper: 'fox', face: 'classic', tail: 'fox', eyewear: 'none', neck: 'none', bolts: false, blush: true, color: null, finish: 'classic' }
+    expect(parseIslandSnapshot({ sessions: [], buddyLook: fox }).buddyPreset).toBe('fox')
     expect(
-      parseIslandSnapshot({ sessions: [], buddyLook: { topper: 'ears', face: 'screen', bolts: false, blush: false } })
-        .buddyLook,
-    ).toEqual({
-      topper: 'ears',
-      face: 'screen',
-      tail: 'none',
-      eyewear: 'none',
-      neck: 'none',
-      bolts: false,
-      blush: false,
-      color: null,
-      finish: 'classic',
-    })
+      parseIslandSnapshot({ sessions: [], buddyLook: { topper: 'ears', face: 'screen', bolts: false, blush: false } }).buddyPreset,
+    ).toBe('kitty')
+    expect(parseIslandSnapshot({ sessions: [], buddyLook: null }).buddyPreset).toBeUndefined()
   })
 
   // The desktop build can't import outside src/, so it keeps its own copy.
-  test('buddy accessories match the shared look definition', () => {
-    expect([...ISLAND_BUDDY_TOPPERS]).toEqual([...BUDDY_TOPPER_IDS])
-    expect([...ISLAND_BUDDY_FACES]).toEqual([...BUDDY_FACE_IDS])
-    expect([...ISLAND_BUDDY_TAILS]).toEqual([...BUDDY_TAIL_IDS])
-    expect([...ISLAND_BUDDY_EYEWEAR]).toEqual([...BUDDY_EYEWEAR_IDS])
-    expect([...ISLAND_BUDDY_NECKS]).toEqual([...BUDDY_NECK_IDS])
-    expect([...ISLAND_BUDDY_FINISHES]).toEqual([...BUDDY_FINISH_IDS])
+  test('buddy presets match the shared set', () => {
+    expect([...ISLAND_BUDDY_PRESETS]).toEqual([...BUDDY_PRESET_IDS])
+  })
+
+  test('the legacy mapping agrees with the shared one', () => {
+    for (const entry of BUDDY_PRESET_LOOKS) {
+      expect(parseIslandSnapshot({ sessions: [], buddyLook: entry.look }).buddyPreset).toBe(presetIdForLook(entry.look))
+    }
+    for (const topper of BUDDY_TOPPER_IDS) {
+      for (const face of BUDDY_FACE_IDS) {
+        for (const eyewear of BUDDY_EYEWEAR_IDS) {
+          const look = { topper, face, eyewear, tail: 'none', neck: 'none', bolts: false, blush: true, color: null, finish: 'classic' }
+          expect(parseIslandSnapshot({ sessions: [], buddyLook: look }).buddyPreset).toBe(presetIdForLook(look))
+        }
+      }
+    }
   })
 })
 
@@ -244,14 +229,11 @@ describe('mergeIslandSnapshots', () => {
     expect(merged.updatedAt).toBe(2)
   })
 
-  test('takes the buddy look from the most recently updated window that has one', () => {
-    const base = { tail: 'none', eyewear: 'none', neck: 'none', color: null, finish: 'classic' } as const
-    const kitty = { ...base, topper: 'ears', face: 'classic', bolts: false, blush: true } as const
-    const visor = { ...base, topper: 'stubby', face: 'visor', bolts: true, blush: false } as const
-    const older: IslandSnapshot = { sessions: [], recentProjects: [], buddyLook: kitty, updatedAt: 1 }
-    const newer: IslandSnapshot = { sessions: [], recentProjects: [], buddyLook: visor, updatedAt: 2 }
+  test('takes the buddy preset from the most recently updated window that has one', () => {
+    const older: IslandSnapshot = { sessions: [], recentProjects: [], buddyPreset: 'kitty', updatedAt: 1 }
+    const newer: IslandSnapshot = { sessions: [], recentProjects: [], buddyPreset: 'visor-bot', updatedAt: 2 }
     const bare: IslandSnapshot = { sessions: [], recentProjects: [], updatedAt: 3 }
-    expect(mergeIslandSnapshots([older, newer, bare]).buddyLook).toEqual(visor)
+    expect(mergeIslandSnapshots([older, newer, bare]).buddyPreset).toBe('visor-bot')
   })
 
   test("keeps only the focused window's focused session", () => {

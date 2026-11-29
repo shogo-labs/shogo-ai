@@ -191,6 +191,7 @@ import { DeploymentSection } from "../../../../components/project/DeploymentSect
 import { DiskSettings } from "../../../../components/settings/DiskSettings";
 import { MachineSettings } from "../../../../components/settings/MachineSettings";
 import { ProjectAgentLookSection } from "../../../../components/settings/ProjectAgentLookSection";
+import { WorkspaceMovedBanner } from "../../../../components/settings/WorkspaceMovedBanner";
 import { CheckpointGraphNative } from "../../../../components/project/panels/ide/graph/CheckpointGraphNative";
 import {
   TrustPrompt,
@@ -4287,6 +4288,12 @@ export default observer(function ProjectLayout() {
           }
         >
           <View className="flex-1 bg-background">
+            {project?.movedToWorkspaceId ? (
+              <WorkspaceMovedBanner
+                movedToWorkspaceId={project.movedToWorkspaceId}
+                scope="project"
+              />
+            ) : null}
             {isWide ? (
               <View>
                 <SessionBreadcrumb params={params} />

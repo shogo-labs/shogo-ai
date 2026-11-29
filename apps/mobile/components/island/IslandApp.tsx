@@ -170,7 +170,7 @@ export const IslandApp = observer(function IslandApp({
   useEffect(() => {
     lastMode.current = layout.mode
   }, [layout.mode])
-  const buddyLook = useMemo(() => normalizeBuddyLook(snapshot.buddyLook), [snapshot.buddyLook])
+  const buddyPreset = useMemo(() => normalizeBuddyLook(snapshot.buddyPreset), [snapshot.buddyPreset])
   const buddyState = peek ? "finished" : buddyStateForSnapshot(snapshot)
   const accent = useIslandAccent()
   const openEntrance: IslandBuddyEntrance =
@@ -614,7 +614,7 @@ export const IslandApp = observer(function IslandApp({
         <IslandIdle
           layout={layout}
           reducedMotion={reducedMotion}
-          look={buddyLook}
+          look={buddyPreset}
           buddyState={buddyState}
           entrance={arrivedFrom === "hidden" ? "logo" : "fold"}
           onExpand={() => requestMode("expanded")}
@@ -632,7 +632,7 @@ export const IslandApp = observer(function IslandApp({
           layout={layout}
           peek={peek}
           reducedMotion={reducedMotion}
-          look={buddyLook}
+          look={buddyPreset}
           buddyState={buddyState}
           entrance={openEntrance}
           questionsWaiting={questionsWaiting}
@@ -663,7 +663,7 @@ export const IslandApp = observer(function IslandApp({
           height={layout.notched ? layout.topInset : 40}
           state={buddyState}
           color={accent}
-          look={buddyLook}
+          look={buddyPreset}
           entrance={openEntrance}
           followPointer
           reducedMotion={reducedMotion}

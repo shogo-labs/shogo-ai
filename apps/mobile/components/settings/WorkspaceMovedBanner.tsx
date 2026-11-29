@@ -23,7 +23,18 @@ import { useDomainHttp, useWorkspaceCollection, useProjectCollection } from '../
 import { api } from '../../lib/api'
 import { openInWorkspace } from '../../lib/switch-workspace'
 
-export function WorkspaceMovedBanner() {
+export function WorkspaceMovedBanner({
+  movedToWorkspaceId,
+  scope = 'workspace',
+}: {
+  /**
+   * Overrides the active workspace's own marker. A project inside a workspace
+   * that is still live can have been handed over on its own (SHO-631), and then
+   * it is the project — not the workspace around it — that points at a target.
+   */
+  movedToWorkspaceId?: string | null
+  scope?: 'workspace' | 'project'
+} = {}) {
   const workspace = useActiveWorkspace()
   const workspaces = useWorkspaceCollection()
   const projects = useProjectCollection()
@@ -32,7 +43,7 @@ export function WorkspaceMovedBanner() {
   const [switching, setSwitching] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const targetId = (workspace as any)?.movedToWorkspaceId as string | undefined
+  const targetId = (movedToWorkspaceId ?? (workspace as any)?.movedToWorkspaceId) as string | undefined
 
   const switchBack = useCallback(async () => {
     if (!workspace) return
@@ -58,21 +69,22 @@ export function WorkspaceMovedBanner() {
     }
   }, [http, workspace, workspaces])
 
-  if (!workspace || !targetId) return null
+  if (!targetId) return null
 
   const target = (workspaces?.all ?? []).find((candidate: any) => candidate.id === targetId)
   const targetName = target?.name ?? 'the new workspace'
+  const moved = scope === 'project' ? 'This project moved' : 'Moved'
 
   return (
     <View
       accessibilityRole="alert"
-      testID="workspace-moved-banner"
+      testID={scope === 'project' ? 'project-moved-banner' : 'workspace-moved-banner'}
       className="border-b border-border bg-muted/50 px-4 py-2"
     >
       <View className="flex-row items-center gap-2">
         <ArrowRightLeft size={14} className="text-muted-foreground" />
         <Text className="flex-1 text-xs text-foreground" numberOfLines={2}>
-          Moved to {targetName}. This copy is kept, with its schedules and triggers off.
+          {moved} to {targetName}. This copy is kept, with its schedules and triggers off.
         </Text>
       </View>
       <View className="mt-2 flex-row flex-wrap gap-2">

@@ -76,46 +76,27 @@ export interface IslandSnapshot {
   /** `${projectId}:${sessionId}` of the chat visible in a focused app window. */
   focusedSessionKey?: string
   notice?: string
-  /** The signed-in user's Shogo buddy accessories. */
-  buddyLook?: IslandBuddyLook
+  /** The signed-in user's rendered Shogo buddy preset. */
+  buddyPreset?: IslandBuddyPreset
   updatedAt: number
 }
 
-export const ISLAND_BUDDY_TOPPERS = [
-  'orb',
-  'stubby',
-  'ears',
+export const ISLAND_BUDDY_PRESETS = [
+  'classic',
+  'kitty',
   'fox',
+  'cool',
   'bunny',
-  'bear',
-  'horns',
-  'halo',
-  'sprout',
-  'crown',
-  'party',
-  'beanie',
+  'dragon',
   'wizard',
-  'headphones',
-  'none',
+  'dapper',
+  'party',
+  'snow-day',
+  'dj',
+  'visor-bot',
 ] as const
-export const ISLAND_BUDDY_FACES = ['classic', 'visor', 'screen'] as const
-export const ISLAND_BUDDY_TAILS = ['none', 'fox', 'cat', 'bunny', 'dragon', 'cable'] as const
-export const ISLAND_BUDDY_EYEWEAR = ['none', 'sunglasses', 'nerd', 'monocle', 'stars', '3d', 'goggles'] as const
-export const ISLAND_BUDDY_NECKS = ['none', 'scarf', 'bandana', 'bowtie'] as const
-export const ISLAND_BUDDY_FINISHES = ['classic', 'modern'] as const
 
-export interface IslandBuddyLook {
-  topper: (typeof ISLAND_BUDDY_TOPPERS)[number]
-  face: (typeof ISLAND_BUDDY_FACES)[number]
-  tail: (typeof ISLAND_BUDDY_TAILS)[number]
-  eyewear: (typeof ISLAND_BUDDY_EYEWEAR)[number]
-  neck: (typeof ISLAND_BUDDY_NECKS)[number]
-  bolts: boolean
-  blush: boolean
-  /** `#RRGGBB`, or null to follow the accent colour. */
-  color: string | null
-  finish: (typeof ISLAND_BUDDY_FINISHES)[number]
-}
+export type IslandBuddyPreset = (typeof ISLAND_BUDDY_PRESETS)[number]
 
 export const EMPTY_ISLAND_SNAPSHOT: IslandSnapshot = { sessions: [], recentProjects: [], updatedAt: 0 }
 
@@ -512,44 +493,59 @@ export function parseIslandSnapshot(value: unknown): IslandSnapshot {
     : []
   const notice = nonEmpty(value.notice)
   const focusedSessionKey = nonEmpty(value.focusedSessionKey)
-  const buddyLook = parseIslandBuddyLook(value.buddyLook)
+  const buddyPreset = parseIslandBuddyPreset(value.buddyPreset ?? value.buddyLook)
   return {
     sessions,
     recentProjects,
     ...(focusedSessionKey ? { focusedSessionKey } : {}),
     ...(notice ? { notice } : {}),
-    ...(buddyLook ? { buddyLook } : {}),
+    ...(buddyPreset ? { buddyPreset } : {}),
     updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : Date.now(),
   }
 }
 
-export function parseIslandBuddyLook(value: unknown): IslandBuddyLook | undefined {
-  if (!isRecord(value)) return undefined
-  const { topper, face, bolts, blush } = value
-  const tail = value.tail ?? 'none'
-  const eyewear = value.eyewear ?? 'none'
-  const neck = value.neck ?? 'none'
-  if (!ISLAND_BUDDY_TOPPERS.includes(topper as IslandBuddyLook['topper'])) return undefined
-  if (!ISLAND_BUDDY_FACES.includes(face as IslandBuddyLook['face'])) return undefined
-  if (!ISLAND_BUDDY_TAILS.includes(tail as IslandBuddyLook['tail'])) return undefined
-  if (!ISLAND_BUDDY_EYEWEAR.includes(eyewear as IslandBuddyLook['eyewear'])) return undefined
-  if (!ISLAND_BUDDY_NECKS.includes(neck as IslandBuddyLook['neck'])) return undefined
-  if (typeof bolts !== 'boolean' || typeof blush !== 'boolean') return undefined
-  const color = typeof value.color === 'string' && /^#[0-9a-f]{6}$/i.test(value.color) ? value.color.toUpperCase() : null
-  const finish = ISLAND_BUDDY_FINISHES.includes(value.finish as IslandBuddyLook['finish'])
-    ? (value.finish as IslandBuddyLook['finish'])
-    : 'classic'
-  return {
-    topper: topper as IslandBuddyLook['topper'],
-    face: face as IslandBuddyLook['face'],
-    tail: tail as IslandBuddyLook['tail'],
-    eyewear: eyewear as IslandBuddyLook['eyewear'],
-    neck: neck as IslandBuddyLook['neck'],
-    bolts,
-    blush,
-    color,
-    finish,
+const LEGACY_TOPPER_PRESET: Record<string, IslandBuddyPreset> = {
+  ears: 'kitty',
+  bear: 'kitty',
+  fox: 'fox',
+  bunny: 'bunny',
+  horns: 'dragon',
+  wizard: 'wizard',
+  crown: 'dapper',
+  party: 'party',
+  beanie: 'snow-day',
+  headphones: 'dj',
+}
+
+const LEGACY_EYEWEAR_PRESET: Record<string, IslandBuddyPreset> = {
+  sunglasses: 'cool',
+  '3d': 'cool',
+  nerd: 'wizard',
+  monocle: 'dapper',
+  stars: 'party',
+  goggles: 'snow-day',
+}
+
+/**
+ * The buddy preset a window announced. Windows that still send the old
+ * accessory shape (`buddyLook`) are mapped the same way the API maps them, so a
+ * mixed-version desktop keeps showing the same buddy. The parity test pins this
+ * against the shared mapping.
+ */
+export function parseIslandBuddyPreset(value: unknown): IslandBuddyPreset | undefined {
+  if (typeof value === 'string') {
+    return (ISLAND_BUDDY_PRESETS as readonly string[]).includes(value) ? (value as IslandBuddyPreset) : undefined
   }
+  if (!isRecord(value)) return undefined
+  if (typeof value.preset === 'string') {
+    return (ISLAND_BUDDY_PRESETS as readonly string[]).includes(value.preset) ? (value.preset as IslandBuddyPreset) : undefined
+  }
+  const face = typeof value.face === 'string' ? value.face : 'classic'
+  const topper = typeof value.topper === 'string' ? value.topper : 'orb'
+  const eyewear = typeof value.eyewear === 'string' ? value.eyewear : 'none'
+  if (face === 'visor') return 'visor-bot'
+  if (face === 'screen') return topper === 'ears' || topper === 'bear' ? 'kitty' : 'visor-bot'
+  return LEGACY_TOPPER_PRESET[topper] ?? LEGACY_EYEWEAR_PRESET[eyewear] ?? 'classic'
 }
 
 /** Merge per-window snapshots, most recently updated window first. Only the
@@ -565,7 +561,7 @@ export function mergeIslandSnapshots(
   for (const snapshot of ordered) {
     merged.updatedAt = Math.max(merged.updatedAt, snapshot.updatedAt)
     if (!merged.notice && snapshot.notice) merged.notice = snapshot.notice
-    if (!merged.buddyLook && snapshot.buddyLook) merged.buddyLook = snapshot.buddyLook
+    if (!merged.buddyPreset && snapshot.buddyPreset) merged.buddyPreset = snapshot.buddyPreset
     for (const session of snapshot.sessions) {
       const key = islandSessionKey(session.projectId, session.sessionId)
       if (seenSessions.has(key)) continue

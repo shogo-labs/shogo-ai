@@ -14,6 +14,7 @@
     "./services": "./src/services/index.ts",
     "./chat": "./src/chat/index.ts",
     "./buddy-look": "./src/buddy-look.ts",
+    "./buddy-assets": "./src/buddy-assets.ts",
     "./signup-intent": "./src/signup-intent.ts",
     "./lib/app-activity": "./src/lib/app-activity.ts",
     "./conversion-events": "./src/lib/conversion-events.ts"

@@ -109,6 +109,20 @@ mock.module(require.resolve('lucide-react-native'), () => lucideStub)
 // all.
 mock.module('react-native-svg', () => svgStub)
 
+// `lib/buddy-assets` is 120 static `require('…​.webp')` calls, which Metro turns
+// into asset ids and Bun simply cannot resolve. Mock the resolved file so any
+// suite that renders a buddy gets stable numbers instead of a load error.
+import * as buddyAssetsStub from './stubs/buddy-assets'
+mock.module(resolve(import.meta.dir, '../lib/buddy-assets.ts'), () => buddyAssetsStub)
+
+// `expo-image` is a native view: its module graph reaches Flow-typed React
+// Native internals that Bun's parser rejects. Every buddy render and every list
+// avatar goes through it, so an unstubbed copy failed each suite that rendered
+// one. The stub renders an <img> carrying the source.
+import * as expoImageStub from './stubs/expo-image'
+mock.module('expo-image', () => expoImageStub)
+mock.module(require.resolve('expo-image'), () => expoImageStub)
+
 // `@sentry/react-native` cannot be evaluated under happy-dom: its graph reaches
 // Flow-typed React Native internals and evaluates `Easing.in(Easing.quad)` at
 // load time. `contexts/auth.tsx` reports auth failures to Sentry (SHO-414) and
