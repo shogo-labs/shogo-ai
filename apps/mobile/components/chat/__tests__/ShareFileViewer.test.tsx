@@ -328,3 +328,81 @@ describe("a file that is on this machine (local desktop share)", () => {
     expect(document.querySelector('[data-rn-shim="share-file-open-external"]')).toBeNull()
   })
 })
+
+/**
+ * A zip (or a dmg, an exe) has nothing to render, so the pane must not read its
+ * body: one one-byte range probe gives the size and the dead-link code, and the
+ * Download streams the file when it is clicked (SHO-626).
+ */
+describe("a file with no preview", () => {
+  function probeOnce(total: number, mime = "application/zip") {
+    const requests: Array<{ url: string; range: string | null }> = []
+    globalThis.fetch = mock(async (input: any, init?: RequestInit) => {
+      requests.push({ url: String(input), range: new Headers(init?.headers ?? {}).get("range") })
+      return new Response(null, {
+        status: 206,
+        headers: { "content-type": mime, "content-range": `bytes 0-0/${total}` },
+      })
+    }) as unknown as typeof fetch
+    return requests
+  }
+
+  test("opens on one range probe and never downloads the archive", async () => {
+    const requests = probeOnce(50 * 1024 * 1024)
+    const blobs = stubBlobUrl()
+
+    render(<ShareFileView target={{ ...target, name: "renders.zip", href: "/api/f/zip" }} />)
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-rn-shim="share-file-download"]')).toBeTruthy(),
+    )
+    expect(requests.length).toBe(1)
+    expect(requests[0]!.range).toBe("bytes=0-0")
+    expect(blobs.length).toBe(0)
+    expect(document.body.textContent).toContain("renders.zip")
+    expect(document.body.textContent).toContain("50.0 MB")
+  })
+
+  test("a dead zip link still shows the API's code, not raw JSON", async () => {
+    respondWith({ error: { code: "expired", message: "This download link has expired" } }, {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    })
+
+    render(<ShareFileView target={{ ...target, name: "gone.zip", href: "/api/f/gone" }} />)
+
+    const error = await waitFor(() => {
+      const node = document.querySelector('[data-rn-shim="share-file-error"]')
+      expect(node).toBeTruthy()
+      return node!
+    })
+    expect(error.textContent).toBe("Link expired — ask for a new one")
+    expect(document.querySelector('[data-rn-shim="share-file-download"]')).toBeNull()
+  })
+
+  test("a local zip on desktop reads nothing and keeps Show in Finder / Open", async () => {
+    const bridge = installDesktopBridge()
+    const requests: string[] = []
+    globalThis.fetch = mock(async (input: any) => {
+      requests.push(String(input))
+      return new Response("zip-bytes", { status: 200 })
+    }) as unknown as typeof fetch
+
+    const local = {
+      kind: "local" as const,
+      href: "/api/local-files?path=%2FUsers%2Fme%2Fout%2Frenders.zip",
+      name: "renders.zip",
+      path: "/Users/me/out/renders.zip",
+    }
+    render(<ShareFileView target={local} />)
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-rn-shim="share-file-download"]')).toBeTruthy(),
+    )
+    expect(document.querySelector('[data-rn-shim="share-file-reveal"]')).toBeTruthy()
+    expect(document.querySelector('[data-rn-shim="share-file-open-external"]')).toBeTruthy()
+    // The real file is on this disk: nothing is read to describe it.
+    expect(requests).toEqual([])
+    expect(bridge.revealPath).not.toHaveBeenCalled()
+  })
+})
