@@ -19,12 +19,7 @@ import { prisma } from './prisma'
 import { sendPushToUser } from './push-notifications'
 import { createNotification } from '../services/notification.service'
 import { sendBuildReadyEmail, sendCreditsResetEmail } from '../services/email.service'
-import { lifecycleEmailAllowed, unsubscribeUrl } from './lifecycle-email'
-
-/** Where the app lives, for links inside email. */
-function appBaseUrl(): string {
-  return process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || 'https://app.shogo.ai'
-}
+import { appBaseUrl, lifecycleEmailAllowed, unsubscribeUrl } from './lifecycle-email'
 
 /** Deep link to a project's chat, and to the notification preferences. */
 function projectChatUrl(projectId: string): string {

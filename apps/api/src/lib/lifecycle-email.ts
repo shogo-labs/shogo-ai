@@ -55,6 +55,9 @@ function appBaseUrl(): string {
   return getFrontendUrl().replace(/\/+$/, '')
 }
 
+/** The app's base URL for links in lifecycle email, without a trailing slash. */
+export { appBaseUrl }
+
 /**
  * True when a lifecycle email may be sent to this user: email is configured and
  * the person has not opted out. `user` is the caller's already-fetched row (or a
