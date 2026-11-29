@@ -215,10 +215,12 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
         // under its own size cap, so a 300 MB file is refused before it lands
         // in memory (SHO-426 slides, SHO-467 documents).
         const deck = namedKind === "slides" || namedKind === "document"
-        // A local share is a file on this disk: Show in Finder and Open act on
-        // the real thing, so the viewer reads nothing at all for a file it
-        // cannot render (SHO-626).
-        if (noPreview && target.kind === "local") {
+        // A local share this desktop hosts is a file on this disk: Show in
+        // Finder and Open act on the real thing, so the viewer reads nothing at
+        // all for a file it cannot render (SHO-626). A share relayed from
+        // another machine is still that machine's to answer for, so it gets the
+        // range probe and its refusal is surfaced (SHO-625, SHO-630).
+        if (noPreview && target.kind === "local" && !remote) {
           setState({
             status: "ready",
             kind: namedKind,
