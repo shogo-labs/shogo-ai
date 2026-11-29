@@ -390,8 +390,8 @@ export function publicApiRoutes() {
             request,
             apiKey,
             modelConfig,
-            (inTok, outTok, cachedTok, cacheWriteTok) =>
-              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, 0, publicId),
+            (inTok, outTok, cachedTok, cacheWriteTok, options) =>
+              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, 0, options, publicId),
             c.req.raw.signal,
           )
         } else {
@@ -399,8 +399,8 @@ export function publicApiRoutes() {
             request,
             apiKey,
             modelConfig,
-            (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok) =>
-              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, reasoningTok, publicId),
+            (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok, options) =>
+              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, reasoningTok, options, publicId),
             c.req.raw.signal,
           )
         }
@@ -433,6 +433,7 @@ export function publicApiRoutes() {
         null,
         null,
         completion.reasoningTokens,
+        undefined,
         publicId,
       )
 
@@ -599,7 +600,7 @@ export function publicApiRoutes() {
           },
           flush() {
             if (inputTokens || outputTokens || cachedInputTokens) {
-              recordUsage(payload, backingId, inputTokens, outputTokens, cachedInputTokens, 0, null, null, 0, publicId)
+              recordUsage(payload, backingId, inputTokens, outputTokens, cachedInputTokens, 0, null, null, 0, undefined, publicId)
             }
           },
         })
@@ -631,6 +632,7 @@ export function publicApiRoutes() {
           null,
           null,
           0,
+          undefined,
           publicId,
         )
       }
