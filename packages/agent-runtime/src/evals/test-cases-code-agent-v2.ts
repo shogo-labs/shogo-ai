@@ -16,7 +16,7 @@
  */
 
 import type { AgentEval } from './types'
-import { usedTool, neverUsedTool, toolCallArgsContain, toolCallCount } from './eval-helpers'
+import { usedTool, neverUsedTool, toolCallArgsContain, toolCallCount, ranGenerate } from './eval-helpers'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -461,10 +461,10 @@ model Todo {
       },
       {
         id: 'runs-generate',
-        description: 'Agent runs bunx shogo generate after schema change',
+        description: 'Agent regenerates after the schema change (bun run generate / shogo generate / server_sync)',
         points: 3,
         phase: 'execution',
-        validate: (r) => usedExecWith(r, 'shogo generate'),
+        validate: (r) => ranGenerate(r),
       },
       {
         id: 'does-not-edit-generated',
