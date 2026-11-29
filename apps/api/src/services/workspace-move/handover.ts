@@ -56,18 +56,67 @@ function handoverRows(value: unknown): MoveHandoverState['schedules'] {
   return []
 }
 
+/**
+ * Which project each schedule/trigger belongs to.
+ *
+ * A move into an existing workspace hands over only the selected projects, so
+ * the switch has to reach exactly the automations those projects own — not the
+ * whole workspace's (SHO-631). The rows themselves say so:
+ *
+ *   - a schedule runs in a project chat (`chatSessionId`) or for a goal
+ *     (`goalId`), and both name a project;
+ *   - a trigger aimed at a project names it in `targetProjectId`, or reports
+ *     into a project chat.
+ *
+ * A project chat stores its project in `contextId` (there is no `projectId`
+ * column) and in `ChatSessionProject`; a schedule created from the workspace
+ * chat belongs to no project and is attributed `null`.
+ */
+function projectAttribution(rows: Map<string, MoveRow[]>): {
+  byProjectChat: (sessionId: unknown) => string | null
+  byGoal: (goalId: unknown) => string | null
+} {
+  const sessionProject = new Map<string, string>()
+  for (const link of rows.get('ChatSessionProject') ?? []) {
+    const sessionId = String(link.chatSessionId ?? '')
+    const projectId = String(link.projectId ?? '')
+    if (sessionId && projectId) sessionProject.set(sessionId, projectId)
+  }
+  for (const session of rows.get('ChatSession') ?? []) {
+    const id = String(session.id ?? '')
+    if (!id || sessionProject.has(id)) continue
+    const projectId =
+      session.contextType === 'project' && typeof session.contextId === 'string' ? session.contextId : null
+    if (projectId) sessionProject.set(id, projectId)
+  }
+  const goalProject = new Map<string, string>()
+  for (const goal of rows.get('Goal') ?? []) {
+    const projectId = typeof goal.projectId === 'string' ? goal.projectId : null
+    if (projectId && goal.id) goalProject.set(String(goal.id), projectId)
+  }
+  return {
+    byProjectChat: (sessionId) => (typeof sessionId === 'string' ? (sessionProject.get(sessionId) ?? null) : null),
+    byGoal: (goalId) => (typeof goalId === 'string' ? (goalProject.get(goalId) ?? null) : null),
+  }
+}
+
 export function buildHandover(moveId: string, rows: Map<string, MoveRow[]>): MoveHandoverState {
+  const attribution = projectAttribution(rows)
   const schedules = (rows.get('AgentSchedule') ?? []).map((row) => ({
     sourceId: String(row.id),
     targetId: deriveMoveId(moveId, String(row.id)),
     name: String(row.name ?? 'Schedule'),
     enabled: row.enabled !== false,
+    projectId: attribution.byProjectChat(row.chatSessionId) ?? attribution.byGoal(row.goalId),
   }))
   const triggers = (rows.get('EventSubscription') ?? []).map((row) => ({
     sourceId: String(row.id),
     targetId: deriveMoveId(moveId, String(row.id)),
     name: String(row.name ?? 'Trigger'),
     enabled: row.enabled !== false,
+    projectId:
+      (typeof row.targetProjectId === 'string' ? row.targetProjectId : null) ??
+      attribution.byProjectChat(row.chatSessionId),
   }))
   return { schedules, triggers }
 }
@@ -82,8 +131,12 @@ export interface HandoverSides {
   source: {
     /** Enable or disable schedules/triggers *at the source*, by source id. */
     setEnabled(input: HandoverSwitch): Promise<void>
-    /** Write (or clear, with null) the "Moved to <target>" marker. */
-    markMoved(targetWorkspaceId: string | null): Promise<void>
+    /**
+     * Write (or clear, with null) the "Moved to <target>" marker — on the given
+     * projects when they are named (a partial move into an existing workspace),
+     * on the whole workspace otherwise.
+     */
+    markMoved(targetWorkspaceId: string | null, projectIds?: string[] | null): Promise<void>
   }
   target: {
     /** Enable or disable the same rows at the target, by derived id. */
@@ -91,15 +144,34 @@ export interface HandoverSides {
   }
 }
 
-/** Ids that were on at the source, i.e. the ones that should be live at the target. */
-function liveIds(state: MoveHandoverState, kind: HandoverKind): string[] {
-  const rows = kind === 'schedule' ? state.schedules : state.triggers
-  return rows.filter((row) => row.enabled).map((row) => row.targetId)
+/**
+ * Which automations a switch reaches.
+ *
+ * `null` is a whole-workspace move: every schedule and trigger that travelled.
+ * A list of project ids is a partial move into an existing workspace, where only
+ * those projects' automations may flip and the rest of the source keeps running
+ * (SHO-631). A row whose project cannot be determined is left alone: it is not
+ * provably part of the moved project, and a cron left running twice is exactly
+ * what the handover exists to prevent.
+ */
+export interface HandoverScope {
+  projectIds?: string[] | null
 }
 
-function allSourceIds(state: MoveHandoverState, kind: HandoverKind): string[] {
+function rowsInScope(
+  state: MoveHandoverState,
+  kind: HandoverKind,
+  scope: HandoverScope,
+): MoveHandoverState['schedules'] {
   const rows = kind === 'schedule' ? state.schedules : state.triggers
-  return rows.map((row) => row.sourceId)
+  if (!scope.projectIds) return rows
+  const wanted = new Set(scope.projectIds)
+  return rows.filter((row) => Boolean(row.projectId) && wanted.has(row.projectId!))
+}
+
+/** Ids that were on at the source, i.e. the ones that should be live at the target. */
+function liveIds(rows: MoveHandoverState['schedules']): string[] {
+  return rows.filter((row) => row.enabled).map((row) => row.targetId)
 }
 
 /**
@@ -110,30 +182,30 @@ export async function switchOver(
   sides: HandoverSides,
   state: MoveHandoverState,
   targetWorkspaceId: string,
+  scope: HandoverScope = {},
 ): Promise<void> {
   for (const kind of ['schedule', 'trigger'] as const) {
-    const sourceIds = allSourceIds(state, kind)
+    const rows = rowsInScope(state, kind, scope)
+    const sourceIds = rows.map((row) => row.sourceId)
     if (sourceIds.length) await sides.source.setEnabled({ kind, ids: sourceIds, enabled: false })
-    const targetIds = liveIds(state, kind)
+    const targetIds = liveIds(rows)
     if (targetIds.length) await sides.target.setEnabled({ kind, ids: targetIds, enabled: true })
   }
-  await sides.source.markMoved(targetWorkspaceId)
+  await sides.source.markMoved(targetWorkspaceId, scope.projectIds ?? null)
 }
 
 /** Put the source back the way it was and quiet the target. */
-export async function switchBack(sides: HandoverSides, state: MoveHandoverState): Promise<void> {
+export async function switchBack(
+  sides: HandoverSides,
+  state: MoveHandoverState,
+  scope: HandoverScope = {},
+): Promise<void> {
   for (const kind of ['schedule', 'trigger'] as const) {
-    const targetIds = allSourceIds(state, kind).map((sourceId) => sourceIdToTarget(state, kind, sourceId))
+    const rows = rowsInScope(state, kind, scope)
+    const targetIds = rows.map((row) => row.targetId)
     if (targetIds.length) await sides.target.setEnabled({ kind, ids: targetIds, enabled: false })
-    const live = (kind === 'schedule' ? state.schedules : state.triggers)
-      .filter((row) => row.enabled)
-      .map((row) => row.sourceId)
+    const live = rows.filter((row) => row.enabled).map((row) => row.sourceId)
     if (live.length) await sides.source.setEnabled({ kind, ids: live, enabled: true })
   }
-  await sides.source.markMoved(null)
-}
-
-function sourceIdToTarget(state: MoveHandoverState, kind: HandoverKind, sourceId: string): string {
-  const rows = kind === 'schedule' ? state.schedules : state.triggers
-  return rows.find((row) => row.sourceId === sourceId)?.targetId ?? sourceId
+  await sides.source.markMoved(null, scope.projectIds ?? null)
 }

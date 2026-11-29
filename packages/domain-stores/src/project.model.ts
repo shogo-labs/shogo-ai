@@ -37,6 +37,8 @@ export const ProjectModel = types
     createdAt: types.optional(types.number, 0),
     updatedAt: types.number,
     folderId: types.optional(types.string, ""),
+    movedToWorkspaceId: types.optional(types.string, ""),
+    movedAt: types.optional(types.number, 0),
     publishedSubdomain: types.optional(types.string, ""),
     publishedAt: types.optional(types.number, 0),
     publishStatus: types.optional(types.enumeration("PublishStatus", ["idle", "building", "uploading", "configuring", "live", "failed"]), "idle"),

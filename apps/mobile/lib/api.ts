@@ -1351,13 +1351,28 @@ export const api = {
   // ─── Desktop <-> cloud workspace move (SHO-246) ───────────────────
 
   /** Channels and projects the move picker offers. No file walk, so it is cheap. */
-  async getWorkspaceMoveOptions(http: HttpClient, workspaceId: string) {
+  async getWorkspaceMoveOptions(
+    http: HttpClient,
+    workspaceId: string,
+    direction: 'desktop_to_cloud' | 'cloud_to_desktop' = 'desktop_to_cloud',
+  ) {
     const res = await http.get<{
       conversations: Array<{ id: string; name: string; kind: string }>
       projects: Array<{ id: string; name: string }>
       /** The caller's own linked desktop (Settings → My Machines), if any. */
       desktop: { linked: boolean; name: string | null; lastSeenAt: string | null }
-    }>(`/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}`)
+      /** Workspaces this move could land in — the ones the caller owns/admins (SHO-631). */
+      targets: Array<{
+        workspaceId: string
+        name: string
+        region: string | null
+        usedBytes: number
+        limitBytes: number | null
+        kind: string
+      }>
+    }>(
+      `/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}&direction=${direction}`,
+    )
     return res.data
   },
 
@@ -1370,6 +1385,8 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      /** Land in a workspace the caller already has instead of a new one (SHO-631). */
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ plan: any }>('/api/workspace-moves/plan', input)
@@ -1384,6 +1401,7 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ move: any; plan: any }>('/api/workspace-moves', input)
