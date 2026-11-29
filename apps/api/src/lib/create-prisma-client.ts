@@ -217,13 +217,29 @@ export async function createPrismaClient(): Promise<PrismaClient> {
   if (isLocalMode) {
     const { PrismaClient: SqliteClient } = await import('../generated/prisma-sqlite/client')
     const { PrismaBunSqlite } = await import('prisma-adapter-bun-sqlite')
+    const { formatSlowQueryLine, slowQueryThresholdMs } = await import('./slow-query-log')
     const url = getSqliteUrl()
     const wal = await enableSqliteWal(url)
     const adapter = new PrismaBunSqlite({
       url,
       ...(wal ? { wal: { enabled: true, synchronous: 'NORMAL' as const, busyTimeout: 5000 } } : {}),
     })
-    const client = new SqliteClient({ adapter, log: [...logConfig] })
+    // `SHOGO_SLOW_QUERY_MS` opts in to per-query timing (SHO-633): a desktop has
+    // neither `pg_stat_statements` nor SigNoz, and the driver is synchronous, so
+    // the only way to name the query behind a machine's page reads is to log it.
+    const slowMs = slowQueryThresholdMs()
+    const client = new SqliteClient({
+      adapter,
+      log: slowMs > 0 ? [...logConfig, { emit: 'event', level: 'query' }] : [...logConfig],
+    })
+    if (slowMs > 0) {
+      ;(client as unknown as { $on: (event: 'query', cb: (e: { query: string; duration: number }) => void) => void }).$on(
+        'query',
+        (event) => {
+          if (event.duration >= slowMs) console.warn(formatSlowQueryLine(event.duration, event.query))
+        },
+      )
+    }
     return wrapForSqlite(client as unknown as PrismaClient)
   }
 

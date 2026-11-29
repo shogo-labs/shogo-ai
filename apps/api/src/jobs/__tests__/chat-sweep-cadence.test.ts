@@ -20,6 +20,8 @@ const state = {
   settings: new Map<string, string>(),
   sweeps: 0,
   indexCalls: [] as number[],
+  /** Inserts attempted. A steady-state lost claim must never add one (SHO-633). */
+  creates: 0,
 }
 
 const platformSetting = {
@@ -29,7 +31,13 @@ const platformSetting = {
     state.settings.set(where.key, data.value)
     return { count: 1 }
   },
+  findUnique: async ({ where }: any) => {
+    state.reads++
+    const value = state.settings.get(where.key)
+    return value === undefined ? null : { value }
+  },
   create: async ({ data }: any) => {
+    state.creates++
     if (state.settings.has(data.key)) {
       const err: any = new Error('Unique constraint failed on the fields: (`key`)')
       err.code = 'P2002'
@@ -85,6 +93,7 @@ beforeEach(() => {
   state.settings.clear()
   state.sweeps = 0
   state.indexCalls = []
+  state.creates = 0
   setSystemTime(T0)
 })
 
@@ -115,6 +124,27 @@ describe('claimRegionPeriod', () => {
   it('a claim of a different period length does not block the minute claim', async () => {
     expect(await claimRegionPeriod('channels-indexer-full', 60 * MINUTE, T0, 'us-ashburn-1')).toBe(true)
     expect(await claimRegionPeriod('channels-indexer', MINUTE, T0, 'us-ashburn-1')).toBe(true)
+  })
+
+  it('a lost claim in a later tick attempts no insert, so no P2002 reaches the log', async () => {
+    expect(await claimRegionPeriod('channels-indexer-full', 60 * MINUTE, T0, 'us-ashburn-1')).toBe(true)
+    const createsAfterFirstTick = state.creates
+    expect(createsAfterFirstTick).toBe(1)
+
+    // The hourly pass loses its claim 59 times an hour on every pod. Before
+    // SHO-633 each loss was an insert that collided on the primary key, and the
+    // Prisma client logged `prisma:error … Unique constraint failed` before our
+    // catch could turn it into a quiet `false`.
+    expect(
+      await claimRegionPeriod('channels-indexer-full', 60 * MINUTE, new Date(T0.getTime() + MINUTE), 'us-ashburn-1'),
+    ).toBe(false)
+    expect(state.creates).toBe(createsAfterFirstTick)
+  })
+
+  it('still claims a bucket when the marker is behind it', async () => {
+    const older = new Date(Date.UTC(2026, 10, 5, 10, 0, 0)).toISOString()
+    state.settings.set('channels-indexer-full:last-claimed:us-ashburn-1', older)
+    expect(await claimRegionPeriod('channels-indexer-full', 60 * MINUTE, T0, 'us-ashburn-1')).toBe(true)
   })
 })
 
