@@ -5,7 +5,7 @@ import { Hono } from 'hono'
 import { prisma } from '../lib/prisma'
 import { normalizeAdminScopes } from '../lib/admin-scopes'
 import { parseStoredSignupIntent } from '../lib/signup-intent'
-import { parseBuddyLook, type BuddyLook } from '../../../../packages/shared-app/src/buddy-look'
+import { buddyLookWire, normalizeBuddyLook, parseBuddyLook, type BuddyLookWire } from '../../../../packages/shared-app/src/buddy-look'
 import {
   AVATAR_CONTENT_KEY_PATTERN,
   AVATAR_MAX_BYTES,
@@ -39,11 +39,10 @@ function userIdFrom(c: any): string | null {
 const ONBOARDING_INTENTS = ['personal', 'team'] as const
 type OnboardingIntent = (typeof ONBOARDING_INTENTS)[number]
 
-function storedBuddyLook(raw: string | null | undefined): BuddyLook | null {
+function storedBuddyLook(raw: string | null | undefined): BuddyLookWire | null {
   if (!raw) return null
   try {
-    const parsed = parseBuddyLook(JSON.parse(raw))
-    return parsed.ok ? parsed.look : null
+    return buddyLookWire(normalizeBuddyLook(JSON.parse(raw)))
   } catch {
     return null
   }
@@ -147,7 +146,7 @@ export function userProfileRoutes(): Hono {
       where: { id: userId },
       data: { buddyLook: JSON.stringify(parsed.look) },
     })
-    return c.json({ ok: true, data: parsed.look })
+    return c.json({ ok: true, data: buddyLookWire(parsed.look.preset) })
   })
 
   router.post('/me/announcements/seen', async (c) => {

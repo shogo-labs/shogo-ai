@@ -30,6 +30,14 @@ export interface RewriteContext {
   targetWorkspaceId: string
   /** Every source id that is being moved, so FKs can be told from user ids. */
   movedIds: ReadonlySet<string>
+  /**
+   * The move lands in a workspace that already exists (SHO-631), so the rows
+   * the target wrote for itself must not be re-created and a source-only
+   * folder cannot be referenced.
+   */
+  existingTarget?: boolean
+  /** Source project id -> the name it lands under at that target. */
+  projectNames?: Readonly<Record<string, string>>
 }
 
 /** Columns that name an account or an outside system, never a moved row. */
@@ -67,6 +75,24 @@ export function rewriteRowForMove(model: string, row: MoveRow, ctx: RewriteConte
     next.lastError = null
   }
   if (model === 'EventSubscription') next.enabled = false
+  if (model === 'Project') {
+    const renamed = ctx.projectNames?.[sourceId]
+    if (renamed && renamed !== next.name) next.name = renamed
+    // The copy at the destination is *live*: any "Moved to <workspace>" marker
+    // on the source row belongs to the copy that stayed behind. Carrying it over
+    // made a project that had already been handed over once arrive pointing at a
+    // workspace — its own target, after a second move — with a banner and a
+    // "Switch back" the destination could not honour (SHO-631 QA).
+    next.movedToWorkspaceId = null
+    next.movedAt = null
+    if (ctx.existingTarget) {
+      // Folders are workspace furniture and never travel into a workspace that
+      // already exists (SHO-631), so a source folder id would be a foreign key
+      // to a row the target does not have. The project lands at the top level
+      // instead of failing the whole move on its last column.
+      next.folderId = null
+    }
+  }
   if (model === 'Workspace') {
     // Move bookkeeping belongs to the source copy: it is the one that stayed
     // behind and points at the workspace that took over. The target is live and
