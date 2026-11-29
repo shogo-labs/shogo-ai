@@ -5,7 +5,7 @@ import { View } from "react-native"
 import { useBuddyLook } from "../../contexts/buddy-look"
 import { useBuddyStill } from "../../hooks/useBuddyStill"
 import { ShogoBuddy } from "../island/buddy/ShogoBuddy"
-import type { BuddyState } from "../island/buddy/engine"
+import type { BuddyState } from "../island/buddy/buddy-state"
 import { useIslandAccent } from "../island/island-accent"
 
 interface WorkspaceAgentAvatarProps {

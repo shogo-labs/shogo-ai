@@ -81,7 +81,6 @@ import { nativePhoneCanvas } from "../lib/native-phone-layout";
 import { AccentThemeProvider } from "../contexts/accent-theme";
 import { AppearanceProvider } from "../contexts/appearance";
 import { BuddyLookProvider } from "../contexts/buddy-look";
-import { BuddySnapshotHost } from "../components/team-chat/BuddySnapshotHost";
 import { RootErrorBoundary } from "../components/RootErrorBoundary";
 import { ShareFileHost } from "../components/chat/share-file-context";
 import { UpdateBanner } from "../components/UpdateBanner";
@@ -273,7 +272,6 @@ function AuthenticatedAppShell({
       {/* The island reads the look from its snapshot instead. */}
       <BuddyLookProvider enabled={!island}>
         {/* Draws agent avatars on native; renders nothing on web or in the island. */}
-        {!bare && <BuddySnapshotHost />}
         {/* Fallback for a file link clicked on a screen with no side pane: it
             opens the app's own viewer instead of a browser tab. */}
         <ShareFileHost>

@@ -13,7 +13,7 @@ import { useState } from "react"
 import { Pressable, Text, View } from "react-native"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import type { PersonalAgentProfile } from "../../lib/api"
-import type { BuddyState } from "../island/buddy/engine"
+import type { BuddyState } from "../island/buddy/buddy-state"
 import { WorkspaceAgentAvatar } from "./WorkspaceAgentAvatar"
 import {
   ProfileActionMenu,
