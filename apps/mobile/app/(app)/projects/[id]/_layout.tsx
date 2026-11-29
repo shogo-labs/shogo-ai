@@ -4687,6 +4687,7 @@ export default observer(function ProjectLayout() {
                       <IDEPanel
                         visible={effectiveTab === "ide"}
                         projectId={projectId!}
+                        workspaceId={project.workspaceId}
                         projectName={project.name}
                         agentUrl={agentUrl}
                         isExternalProject={isExternalProject}

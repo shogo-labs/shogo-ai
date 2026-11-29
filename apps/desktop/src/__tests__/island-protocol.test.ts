@@ -51,6 +51,44 @@ describe('parseIslandAction', () => {
     expect(parseIslandAction('open')).toBeNull()
   })
 
+  test('keeps an already-uploaded file reference, and only as a pair (SHO-627)', () => {
+    const base = { type: 'send', target: { kind: 'new', projectId: 'p1' }, text: 'hi' }
+    expect(
+      parseIslandAction({
+        ...base,
+        files: [
+          {
+            path: '/tmp/a.bin',
+            name: 'a.bin',
+            type: 'application/octet-stream',
+            savedPath: 'files/a.bin',
+            url: 'http://agent.test/agent/workspace/download/files/a.bin',
+          },
+        ],
+      }),
+    ).toEqual({
+      type: 'send',
+      target: { kind: 'new', projectId: 'p1' },
+      text: 'hi',
+      files: [
+        {
+          path: '/tmp/a.bin',
+          name: 'a.bin',
+          type: 'application/octet-stream',
+          savedPath: 'files/a.bin',
+          url: 'http://agent.test/agent/workspace/download/files/a.bin',
+        },
+      ],
+    })
+
+    // Half a reference is no reference: the file would be read again instead.
+    const [half] = (parseIslandAction({
+      ...base,
+      files: [{ path: '/tmp/a.bin', name: 'a.bin', type: '', savedPath: 'files/a.bin' }],
+    }) as { files: Array<Record<string, unknown>> }).files
+    expect(half).toEqual({ path: '/tmp/a.bin', name: 'a.bin', type: '' })
+  })
+
   test('parses stop and plan decisions', () => {
     expect(parseIslandAction({ type: 'stop', projectId: 'p1', sessionId: 's1' })).toEqual({
       type: 'stop',

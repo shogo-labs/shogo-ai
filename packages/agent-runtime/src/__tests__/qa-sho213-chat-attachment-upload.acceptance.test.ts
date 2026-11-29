@@ -23,6 +23,7 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import { Hono } from 'hono'
 import { chatAttachmentRoutes } from '../chat-attachment-routes'
+import { maxRequestBodyBytes } from '../request-body-limit'
 import {
   MAX_INLINE_ATTACHMENT_BYTES,
   parseFileAttachments,
@@ -444,26 +445,47 @@ describe('wiring — every hop forwards the upload instead of buffering it (AC2,
   test('the runtime raises Bun\'s request-body cap above the attachment cap', () => {
     // Bun's own default is 128 MB and it answers with a bodiless 413 before any
     // handler runs, so a 200 MB attachment (AC1) would never reach the route.
+    // The cap is a function of the mode (SHO-627), so assert the value the
+    // server hands Bun rather than re-parsing the source expression.
     const src = read('packages/agent-runtime/src/server.ts')
-    const declared = src.match(/maxRequestBodySize:\s*([0-9*\s]+),/)
-    expect(declared).not.toBeNull()
-    const bytes = (declared?.[1] ?? '0').split('*').reduce((acc, part) => acc * Number(part.trim()), 1)
-    expect(bytes).toBeGreaterThanOrEqual(2 * 1024 * 1024 * 1024)
+    expect(src).toContain('maxRequestBodySize: maxRequestBodyBytes()')
+
+    const original = process.env.SHOGO_LOCAL_MODE
+    try {
+      delete process.env.SHOGO_LOCAL_MODE
+      expect(maxRequestBodyBytes()).toBeGreaterThanOrEqual(2 * 1024 * 1024 * 1024)
+      process.env.SHOGO_LOCAL_MODE = 'true'
+      expect(maxRequestBodyBytes()).toBeGreaterThanOrEqual(2 * 1024 * 1024 * 1024)
+    } finally {
+      if (original === undefined) delete process.env.SHOGO_LOCAL_MODE
+      else process.env.SHOGO_LOCAL_MODE = original
+    }
   })
 
-  test('all three API agent-proxy hops stream the attachment path', () => {
+  test('all three API agent-proxy hops stream a file upload instead of buffering it', () => {
     for (const rel of [
       'apps/api/src/routes/workspace-chat.ts',
       'apps/api/src/routes/local-agent-proxy.ts',
       'apps/api/src/server.ts',
     ]) {
       const src = read(rel)
-      expect(src).toContain('isChatAttachmentUpload')
+      // `isFileUpload` is the superset that must decide this: a chat attachment
+      // and an IDE file write are both "these bytes are the file" (SHO-627).
+      expect(src).toContain('isFileUpload')
       expect(src).toContain("duplex: 'half'")
     }
+    // The plan cap still belongs to the chat-attachment route only: an IDE
+    // write in local mode has no ceiling, and a cloud one is capped elsewhere.
+    for (const rel of ['apps/api/src/routes/workspace-chat.ts', 'apps/api/src/server.ts']) {
+      expect(read(rel)).toContain('isChatAttachmentUpload')
+    }
     // The paired-machine tunnel cannot carry binary frames: it must say so
-    // rather than corrupt the file.
-    expect(read('apps/api/src/server.ts')).toContain('attachment_upload_unsupported')
+    // rather than corrupt the file — but only for a raw body, because an
+    // ordinary `writeFile` save is a JSON envelope on the same method+path and
+    // the tunnel carries it fine (SHO-627 regression).
+    const api = read('apps/api/src/server.ts')
+    expect(api).toContain('attachment_upload_unsupported')
+    expect(api).toContain('isRawFileUpload(c.req.method, path, contentType)')
   })
 
   test('the client persists the reference part, not the bytes', () => {

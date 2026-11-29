@@ -216,6 +216,15 @@ export class SdkFs implements WorkspaceService {
     this.etags.delete(path)
   }
 
+  /**
+   * Stream a dropped file to the runtime instead of base64-encoding it through
+   * JSON — the only way a drop larger than the old 25 MB cap can land (SHO-627).
+   */
+  async uploadFile(path: string, file: Blob): Promise<void> {
+    await retry429(() => this.client.uploadWorkspaceFile(path, file))
+    this.etags.delete(path)
+  }
+
   async mkdir(path: string): Promise<void> {
     await this.client.mkdirWorkspace(path)
   }

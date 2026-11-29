@@ -12,9 +12,11 @@
  */
 
 import { createHmac, timingSafeEqual } from 'crypto'
-import { mkdirSync } from 'fs'
-import { readFile, writeFile, rm } from 'fs/promises'
+import { createWriteStream, mkdirSync } from 'fs'
+import { readFile, rename, writeFile, rm } from 'fs/promises'
 import { dirname, join, normalize } from 'path'
+import { Readable, Transform } from 'stream'
+import { pipeline } from 'stream/promises'
 import { homedir } from 'os'
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getArtifactBucket, getArtifactPresignedReadUrl, getArtifactS3Client } from './s3'
@@ -139,6 +141,49 @@ export async function putConversationFile(key: string, bytes: Uint8Array, mimeTy
     Body: bytes,
     ContentType: mimeType,
   }))
+}
+
+/**
+ * Write a request body straight to storage without holding it in memory.
+ *
+ * Local mode (which has no upload ceiling, SHO-627) streams the body into a
+ * sibling temp file and renames it into place: a 3 GB upload costs a socket
+ * read and a file write instead of two in-memory copies, and an aborted upload
+ * leaves no truncated file behind. Cloud callers are bounded by the plan cap,
+ * so they are read into memory and handed to the object store.
+ *
+ * Returns the number of bytes written.
+ */
+export async function putConversationFileStream(
+  key: string,
+  body: ReadableStream<Uint8Array> | null,
+  mimeType: string,
+): Promise<number> {
+  if (!body) throw new Error('Empty request body')
+  if (!isLocalMode()) {
+    const bytes = new Uint8Array(await new Response(body).arrayBuffer())
+    await putConversationFile(key, bytes, mimeType)
+    return bytes.byteLength
+  }
+
+  const path = localPath(key)
+  mkdirSync(dirname(path), { recursive: true })
+  const tmp = `${path}.partial-${process.pid}-${Date.now()}`
+  let written = 0
+  const counter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      written += chunk.length
+      callback(null, chunk)
+    },
+  })
+  try {
+    await pipeline(Readable.fromWeb(body as any), counter, createWriteStream(tmp))
+    await rename(tmp, path)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => { /* best effort */ })
+    throw err
+  }
+  return written
 }
 
 export type ConversationFileRead =

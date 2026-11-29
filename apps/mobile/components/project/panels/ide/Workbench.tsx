@@ -17,6 +17,7 @@ import { attachGitDecorations, maybeAutoStageIfConflictResolved } from "./git/ed
 import { MergeEditorModal } from "./git/MergeEditorModal";
 import { getDesktopGitBridge } from "./git/bridge";
 import { getDesktopFsBridge } from "./workspace/desktopFs";
+import { clientUploadLimit } from "../../../../lib/upload-limits";
 import { languageFor } from "./workspace/language";
 import { EditorGroupView } from "./EditorGroup";
 import { applyEditorChange } from "./editor-change-apply";
@@ -113,9 +114,14 @@ import {
 let groupSeq = 1;
 const newGroupId = () => `g${groupSeq++}`;
 
-/** Per-file cap for OS drops. `writeFileBytes` is base64-over-JSON, so a big
- *  file is also a big request — 25 MB is the ceiling we've always used. */
-const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+/**
+ * Per-file cap for OS drops, from the one upload switch: 25 MB on cloud (the
+ * base64-over-JSON write ceiling), none in a local-mode workspace, where the
+ * bytes are streamed straight to this machine's disk (SHO-627).
+ */
+function dropFileLimit(workspaceId?: string | null): number | undefined {
+  return clientUploadLimit("ide-drop", workspaceId);
+}
 /** How many files upload at once (see `handleUploadFiles`). */
 const UPLOAD_CONCURRENCY = 4;
 
@@ -215,6 +221,7 @@ export function Workbench({
   agentService,
   agentLabel = "agent-workspace",
   projectId,
+  workspaceId,
   paneVisible = true,
   agentUrl,
   fetchImpl,
@@ -227,6 +234,8 @@ export function Workbench({
   agentService: WorkspaceService;
   agentLabel?: string;
   projectId?: string | null;
+  /** The project's workspace, so a cloud workspace keeps the cloud drop cap. */
+  workspaceId?: string | null;
   /**
    * Whether the IDE pane is currently visible to the user. The Workbench
    * stays mounted under `display: none` when the user is on another tab so
@@ -1433,25 +1442,31 @@ export function Workbench({
         roots[0]?.id;
       if (!rootId) return;
       const svc = svcOf(rootId);
-      if (!svc?.writeFileBytes) {
+      if (!svc?.writeFileBytes && !svc?.uploadFile) {
         showToast("Uploading files isn't supported for this workspace", 2500);
         return;
       }
-      const writeBytes = svc.writeFileBytes.bind(svc);
+      const writeBytes = svc.writeFileBytes?.bind(svc);
       const dir = dest?.rootId === rootId ? (dest?.path ?? "") : "";
       const destLabel = dir || roots.find((r) => r.id === rootId)?.label || "the workspace root";
 
-      const oversized = entries.filter((e) => e.file.size > UPLOAD_MAX_BYTES);
-      const queue = entries
-        .filter((e) => e.file.size <= UPLOAD_MAX_BYTES)
-        .map((e) => ({ path: dir ? `${dir}/${e.path}` : e.path, file: e.file }));
+      const uploadLimit = dropFileLimit(workspaceId);
+      const oversized =
+        uploadLimit === undefined ? [] : entries.filter((e) => e.file.size > uploadLimit);
+      const queue =
+        uploadLimit === undefined
+          ? entries.map((e) => ({ path: dir ? `${dir}/${e.path}` : e.path, file: e.file }))
+          : entries
+              .filter((e) => e.file.size <= uploadLimit)
+              .map((e) => ({ path: dir ? `${dir}/${e.path}` : e.path, file: e.file }));
 
       if (oversized.length > 0) {
         const names = oversized.slice(0, 2).map((e) => e.path).join(", ");
+        const limitMb = Math.round((uploadLimit ?? 0) / (1024 * 1024));
         showToast(
           oversized.length === 1
-            ? `${names} is larger than 25 MB — skipped`
-            : `${oversized.length} files are larger than 25 MB — skipped (${names}${
+            ? `${names} is larger than ${limitMb} MB — skipped`
+            : `${oversized.length} files are larger than ${limitMb} MB — skipped (${names}${
                 oversized.length > 2 ? ` and ${oversized.length - 2} more` : ""
               })`,
           4000,
@@ -1507,7 +1522,24 @@ export function Workbench({
 
       const uploadOne = async (item: { path: string; file: File }) => {
         try {
-          await writeBytes(item.path, new Uint8Array(await item.file.arrayBuffer()));
+          // Streamed write when the backend has one (SHO-627): the bytes go to
+          // disk path-side without a base64 copy in this tab.
+          if (svc.uploadFile) {
+            try {
+              await svc.uploadFile(item.path, item.file);
+            } catch (err) {
+              // A paired-machine tunnel relays bodies as text frames, so the raw
+              // write is refused there (it would corrupt the bytes). The
+              // base64-over-JSON write is text and goes through.
+              const refused = String((err as Error)?.message ?? "").includes(
+                "attachment_upload_unsupported",
+              );
+              if (!writeBytes || !refused) throw err;
+              await writeBytes(item.path, new Uint8Array(await item.file.arrayBuffer()));
+            }
+          } else if (writeBytes) {
+            await writeBytes(item.path, new Uint8Array(await item.file.arrayBuffer()));
+          }
           uploaded.push(item.path);
         } catch (err) {
           failures.push({

@@ -27,6 +27,7 @@ import type { Mentionables } from '../../lib/team-chat-api'
 import { teamChatApi } from '../../lib/team-chat-api'
 import { sendTyping } from '../../lib/team-chat-connection'
 import { composerUploadSource } from '../../lib/composer-upload-source'
+import { clientUploadLimit } from '../../lib/upload-limits'
 import { useVoiceNoteRecorder } from '../../lib/use-voice-note'
 import { RecordingBar } from './RecordingBar'
 import {
@@ -52,7 +53,6 @@ import { PresenceDot } from './PresenceDot'
 import { EmojiPicker, rememberEmoji } from './EmojiPicker'
 
 const api = teamChatApi()
-const MAX_FILE_BYTES = 50 * 1024 * 1024
 /**
  * How often a typist re-sends the typing signal. The receiving side drops an
  * indicator after `TYPING_TTL_MS` (5 s) of silence, so this must stay under it
@@ -291,7 +291,7 @@ const ComposerImpl = forwardRef<ComposerHandle, ComposerProps>(function Composer
                 api.upload(conversationId, await composerUploadSource(f, Platform.OS === 'web'), {
                   durationMs: f.durationMs ?? null,
                   peaks: f.peaks ?? null,
-                }),
+                }, { workspaceId }),
               ),
             )
             attachmentIds = uploaded.map((a) => a.id)
@@ -503,7 +503,7 @@ const ComposerImpl = forwardRef<ComposerHandle, ComposerProps>(function Composer
           onTextChange={onTextChange}
           onKeyPress={onKeyPress}
           restoreDraftRequest={restore?.draftKey === draftKey ? restore : null}
-          maxFileSizeBytes={MAX_FILE_BYTES}
+          maxFileSizeBytes={clientUploadLimit('team-chat', workspaceId) ?? null}
           leadingControls={leadingControls}
           trailingControls={trailingControls}
           plusMenuExtras={plusMenuExtras}
