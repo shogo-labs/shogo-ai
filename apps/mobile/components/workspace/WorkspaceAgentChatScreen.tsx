@@ -87,7 +87,7 @@ import { PersonalAgentMobileHeader } from "../personal/PersonalAgentMobileHeader
 import { BuddyLookSheet } from "../personal/BuddyLookSheet"
 import { useWelcomeMessage } from "../personal/useWelcomeMessage"
 import { buildDefaultProfileActions } from "../personal/ProfileActionMenu"
-import type { BuddyState } from "../island/buddy/engine"
+import type { BuddyState } from "../island/buddy/buddy-state"
 import { useMobileWorkspaceChrome } from "../layout/MobileWorkspaceChromeContext"
 import {
   publishCurrentWorkspaceSession,

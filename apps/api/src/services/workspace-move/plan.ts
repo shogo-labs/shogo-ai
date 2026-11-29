@@ -15,7 +15,7 @@ import { prisma } from '../../lib/prisma'
 import { INSTANCE_SIZES, type InstanceSizeName } from '../../config/instance-sizes'
 import { collectWorkspaceSnapshot } from '../workspace-export/export'
 import { workspacesDir } from '../workspace-export/files'
-import { applySelectionClosure, closureRuleFor } from './closure'
+import { applySelectionClosure, closureRuleFor, isWorkspaceFurniture } from './closure'
 import { walkMoveFiles, moveDirFor } from './files'
 import { inspectFolderLinkedProject } from './git'
 import { describeIgnoreRules, moveIgnoreRules } from './ignores'
@@ -26,6 +26,7 @@ import type {
   MovePlanProject,
   MoveRow,
   MoveSelection,
+  MoveTargetSnapshot,
 } from './types'
 import { WORKSPACE_ROOT_ID, WorkspaceMoveError } from './types'
 
@@ -45,6 +46,13 @@ export interface BuildMovePlanInput {
   /** Where the move lands. A desktop target has no storage cap. */
   targetKind?: 'cloud' | 'desktop'
   targetName?: string
+  /**
+   * A workspace the user already has, which this move lands in instead of
+   * minting `<source> (moved)` (SHO-631).
+   */
+  targetWorkspaceId?: string
+  /** That workspace, as the receiving instance described it. */
+  targetSnapshot?: MoveTargetSnapshot
   db?: any
   /** Test seam: base directory that holds `<projectId>` directories. */
   projectsDirOverride?: string
@@ -75,6 +83,27 @@ export interface MovePlanResult {
   rows: Map<string, MoveRow[]>
 }
 
+/**
+ * A list of ids from a selection payload.
+ *
+ * Also accepts a JSON string: builds before `selection` was treated as one JSON
+ * document on SQLite stored each list stringified inside it
+ * (`projectIds: "[\"p-1\"]"`), and a move paused by one of those must resume
+ * instead of collecting nothing.
+ */
+function idList(value: unknown): string[] {
+  let list: unknown = value
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list)
+    } catch {
+      return []
+    }
+  }
+  if (!Array.isArray(list)) return []
+  return list.filter((id): id is string => typeof id === 'string' && !!id)
+}
+
 export function normaliseSelection(raw: unknown): MoveSelection {
   if (!raw || typeof raw !== 'object') return { mode: 'all' }
   const value = raw as any
@@ -82,12 +111,8 @@ export function normaliseSelection(raw: unknown): MoveSelection {
   if (value.mode !== 'selected') {
     throw new WorkspaceMoveError(`Unknown selection mode "${String(value.mode)}"`, 400, 'workspace_move_bad_selection')
   }
-  const conversationIds: string[] = Array.isArray(value.conversationIds)
-    ? value.conversationIds.filter((id: unknown): id is string => typeof id === 'string' && !!id)
-    : []
-  const projectIds: string[] = Array.isArray(value.projectIds)
-    ? value.projectIds.filter((id: unknown): id is string => typeof id === 'string' && !!id)
-    : []
+  const conversationIds = idList(value.conversationIds)
+  const projectIds = idList(value.projectIds)
   if (!conversationIds.length && !projectIds.length) {
     throw new WorkspaceMoveError(
       'Pick at least one channel or project to move, or move the whole workspace.',
@@ -108,12 +133,19 @@ export interface MoveRowsResult {
 /**
  * The workspace snapshot, narrowed to the selection. One collection, so the
  * plan step and the records phase cannot disagree about what is in the move.
+ *
+ * `existingTarget` drops the workspace furniture (SHO-631): a move into a
+ * workspace that already exists adds projects, never a second membership, agent
+ * profile or access policy. Filtering here — the single place both the plan and
+ * the stream collect rows — is what keeps the numbers the user approved equal
+ * to the rows that actually land.
  */
 export async function collectMoveRows(input: {
   workspaceId: string
   requesterId: string
   isOwner: boolean
   selection: MoveSelection
+  existingTarget?: boolean
   db?: any
 }): Promise<MoveRowsResult> {
   const snapshot = await collectWorkspaceSnapshot({
@@ -124,9 +156,14 @@ export async function collectMoveRows(input: {
     db: input.db,
   } as any)
   const closure = applySelectionClosure(snapshot.rows, input.selection)
-  await attachReferencedUsers(input.db ?? prisma, closure.rows)
+  const kept = new Map<string, MoveRow[]>()
+  for (const [model, rows] of closure.rows) {
+    if (input.existingTarget && isWorkspaceFurniture(model)) continue
+    kept.set(model, rows)
+  }
+  await attachReferencedUsers(input.db ?? prisma, kept)
   return {
-    rows: closure.rows,
+    rows: kept,
     credentials: snapshot.credentials,
     warnings: snapshot.warnings,
     droppedDms: snapshot.droppedDms,
@@ -232,16 +269,48 @@ async function projectFolderPaths(db: any, projectIds: string[]): Promise<Map<st
 /**
  * The storage a cloud target will actually have.
  *
- * A move creates its target workspace at the default instance size — the same
- * row `POST /api/workspaces` produces — and never at the source's size (SHO-256).
- * So the quota the plan shows has to be the default's too: reading the source's
- * size here approved moves into a target that could not hold them.
+ * A move that mints its target creates it at the default instance size — the
+ * same row `POST /api/workspaces` produces — and never at the source's size
+ * (SHO-256). So the quota the plan shows has to be the default's too: reading
+ * the source's size here approved moves into a target that could not hold them.
+ *
+ * A move into an existing workspace reads the target's own allowance instead
+ * (SHO-631): that workspace was sized by whoever owns it, not by this move.
  */
 const DEFAULT_NEW_WORKSPACE_SIZE: InstanceSizeName = 'micro'
 
 async function targetStorageLimit(input: BuildMovePlanInput): Promise<number | null> {
   if (input.targetKind === 'desktop') return null
+  if (input.targetSnapshot) return input.targetSnapshot.limitBytes
   return INSTANCE_SIZES[DEFAULT_NEW_WORKSPACE_SIZE]?.storageLimitBytes ?? null
+}
+
+/**
+ * The name each project lands under at a target that may already hold one with
+ * the same name (SHO-631).
+ *
+ * `Shogo Learn` becomes `Shogo Learn (2)` rather than replacing — or silently
+ * merging into — the project the target already has. The comparison is
+ * case-insensitive and trims, because two projects a person reads as the same
+ * name are the same name to them.
+ */
+export function planProjectNames(
+  projects: readonly { id: string; name: string }[],
+  taken: readonly string[],
+): Map<string, string> {
+  const used = new Set(taken.map((name) => name.trim().toLowerCase()))
+  const names = new Map<string, string>()
+  for (const project of projects) {
+    let name = project.name
+    if (used.has(name.trim().toLowerCase())) {
+      let suffix = 2
+      while (used.has(`${project.name} (${suffix})`.trim().toLowerCase())) suffix++
+      name = `${project.name} (${suffix})`
+    }
+    used.add(name.trim().toLowerCase())
+    names.set(project.id, name)
+  }
+  return names
 }
 
 /**
@@ -250,6 +319,21 @@ async function targetStorageLimit(input: BuildMovePlanInput): Promise<number | n
  */
 export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlanResult> {
   const db: any = input.db ?? prisma
+  const existingTarget = Boolean(input.targetWorkspaceId)
+  if (existingTarget && input.targetWorkspaceId === input.workspaceId) {
+    throw new WorkspaceMoveError(
+      'A workspace cannot be moved into itself.',
+      400,
+      'workspace_move_same_target',
+    )
+  }
+  if (existingTarget && !input.targetSnapshot) {
+    throw new WorkspaceMoveError(
+      'The destination workspace could not be read.',
+      404,
+      'workspace_move_target_not_found',
+    )
+  }
   // A remote source *is* the workspace: this instance holds neither its rows
   // nor its files. Building the plan locally planned an empty move (zero
   // projects, zero bytes) and then reported success with an empty target.
@@ -283,7 +367,7 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
 
   const collected = remoteRows
     ? { rows: remoteRows, credentials: [] as any[], warnings: [] as string[], droppedDms: 0 }
-    : await collectMoveRows({ ...input, db })
+    : await collectMoveRows({ ...input, existingTarget, db })
   const rows = collected.rows
   const models = [...rows.entries()].map(([model, list]) => ({ model, rows: list.length }))
   const totalRows = models.reduce((sum, entry) => sum + entry.rows, 0)
@@ -305,6 +389,13 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
   const warnings: string[] = []
   const planProjects: MovePlanProject[] = []
   const projectsBase = input.projectsDirOverride ?? workspacesDir()
+  // A target that already has a project by this name gets `Name (2)` rather than
+  // a second project with the same name (SHO-631). Computed once, here, so the
+  // plan text, the rename, and the row the records phase writes all agree.
+  const targetNames =
+    existingTarget && input.targetSnapshot
+      ? planProjectNames(projects, input.targetSnapshot.projectNames)
+      : null
   let totalFiles = 0
   let totalBytes = 0
   let ignoredFiles = 0
@@ -316,6 +407,10 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
       const sourceDir = folderPath ?? join(projectsBase, project.id)
       const gitState = folderPath ? inspectFolderLinkedProject(folderPath) : null
       const mode = gitState?.isRepo && gitState.remote ? 'git-relink' : 'copy'
+      const targetName = targetNames?.get(project.id)
+      if (targetName && targetName !== project.name) {
+        warnings.push(`${project.name} already exists at the destination, so it lands as ${targetName}.`)
+      }
 
       if (mode === 'git-relink' && gitState) {
         if (gitState.dirty > 0) {
@@ -356,6 +451,7 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
       planProjects.push({
         id: project.id,
         name: project.name,
+        ...(targetName && targetName !== project.name ? { targetName } : {}),
         mode,
         folderPath: folderPath ?? undefined,
         git: gitState?.remote
@@ -377,32 +473,38 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
     // outside a project), as the `WORKSPACE_ROOT_ID` pseudo-project. It was left
     // out of the plan entirely, so its bytes were missing from the totals and
     // from the quota check — the one number the user approves before starting.
-    const rootDir = moveDirFor({ projectId: WORKSPACE_ROOT_ID, workspaceId: input.workspaceId, base: projectsBase })
-    const rootWalk = input.remote
-      ? await input.remote
-          .fileManifest({ workspaceId: input.workspaceId, projectId: WORKSPACE_ROOT_ID })
-          .then((manifest) => ({ entries: manifest.entries, ignored: manifest.ignored, errors: [] as string[] }))
-      : await walkMoveFiles(rootDir, { rules: moveIgnoreRules(rootDir), hash: false })
-    const rootBytes = rootWalk.entries.reduce((sum, entry) => sum + entry.bytes, 0)
-    totalFiles += rootWalk.entries.length
-    totalBytes += rootBytes
-    ignoredFiles += rootWalk.ignored.files
-    ignoredBytes += rootWalk.ignored.bytes
-    if (rootWalk.errors.length) {
-      warnings.push(`The workspace root: ${rootWalk.errors.length} path(s) could not be read and will be skipped.`)
-    }
-    // Only listed when it has something in it: an empty root is not a project,
-    // and a permanent "(workspace root) — 0 bytes" row is noise in the plan.
-    if (rootWalk.entries.length) {
-      planProjects.push({
-        id: WORKSPACE_ROOT_ID,
-        name: '(workspace root)',
-        mode: 'copy',
-        files: rootWalk.entries.length,
-        bytes: rootBytes,
-        filesIgnored: rootWalk.ignored.files,
-        bytesIgnored: rootWalk.ignored.bytes,
-      })
+    //
+    // It never travels into a workspace that already exists (SHO-631): that root
+    // is the target's own, and a moved source's `CLAUDE.md` / `.shogo/` would
+    // silently overwrite instructions the destination workspace runs on.
+    if (!existingTarget) {
+      const rootDir = moveDirFor({ projectId: WORKSPACE_ROOT_ID, workspaceId: input.workspaceId, base: projectsBase })
+      const rootWalk = input.remote
+        ? await input.remote
+            .fileManifest({ workspaceId: input.workspaceId, projectId: WORKSPACE_ROOT_ID })
+            .then((manifest) => ({ entries: manifest.entries, ignored: manifest.ignored, errors: [] as string[] }))
+        : await walkMoveFiles(rootDir, { rules: moveIgnoreRules(rootDir), hash: false })
+      const rootBytes = rootWalk.entries.reduce((sum, entry) => sum + entry.bytes, 0)
+      totalFiles += rootWalk.entries.length
+      totalBytes += rootBytes
+      ignoredFiles += rootWalk.ignored.files
+      ignoredBytes += rootWalk.ignored.bytes
+      if (rootWalk.errors.length) {
+        warnings.push(`The workspace root: ${rootWalk.errors.length} path(s) could not be read and will be skipped.`)
+      }
+      // Only listed when it has something in it: an empty root is not a project,
+      // and a permanent "(workspace root) — 0 bytes" row is noise in the plan.
+      if (rootWalk.entries.length) {
+        planProjects.push({
+          id: WORKSPACE_ROOT_ID,
+          name: '(workspace root)',
+          mode: 'copy',
+          files: rootWalk.entries.length,
+          bytes: rootBytes,
+          filesIgnored: rootWalk.ignored.files,
+          bytesIgnored: rootWalk.ignored.bytes,
+        })
+      }
     }
   }
 
@@ -410,11 +512,14 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
   const handoverTriggers = (rows.get('EventSubscription') ?? []).length
 
   const limitBytes = await targetStorageLimit(input)
-  const usedBytes = 0
-  const quotaOk = limitBytes === null || totalBytes <= limitBytes
+  // The target's real usage, not zero: a workspace that already holds 800 MB
+  // only has room for the rest of its allowance (SHO-631).
+  const usedBytes = input.targetSnapshot?.usedBytes ?? 0
+  const quotaOk = limitBytes === null || usedBytes + totalBytes <= limitBytes
   if (!quotaOk) {
     warnings.push(
-      `The move needs ${formatBytes(totalBytes)} and the target allows ${formatBytes(limitBytes ?? 0)}. Free space in the source before starting, or upgrade the destination workspace's plan.`,
+      `The move needs ${formatBytes(totalBytes)} and the target allows ${formatBytes(limitBytes ?? 0)}` +
+        `${usedBytes > 0 ? ` (${formatBytes(usedBytes)} already used)` : ''}. Free space in the source before starting, or upgrade the destination workspace's plan.`,
     )
   }
 
@@ -432,9 +537,11 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
   const plan: MovePlan = {
     direction: input.direction,
     source: { workspaceId: workspace.id, name: workspace.name, kind: String(workspace.kind ?? 'team') },
-    target: {
-      name: input.targetName?.trim() || `${workspace.name} (moved)`,
-    },
+    target: input.targetSnapshot
+      ? { workspaceId: input.targetSnapshot.workspaceId, name: input.targetSnapshot.name, existing: true }
+      : {
+          name: input.targetName?.trim() || `${workspace.name} (moved)`,
+        },
     selection: {
       mode: input.selection.mode,
       conversations: conversations.map((conversation) => ({

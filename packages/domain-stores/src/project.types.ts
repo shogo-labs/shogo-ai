@@ -33,6 +33,8 @@ export interface ProjectType {
   createdAt: Date
   updatedAt: Date
   folderId?: string
+  movedToWorkspaceId?: string
+  movedAt?: Date
   publishedSubdomain?: string
   publishedAt?: Date
   publishStatus: PublishStatus
@@ -76,6 +78,8 @@ export interface ProjectCreateInput {
   schemas?: string[]
   createdBy?: string
   folderId?: string
+  movedToWorkspaceId?: string
+  movedAt?: Date
   publishedSubdomain?: string
   publishedAt?: Date
   publishStatus?: PublishStatus
@@ -118,6 +122,8 @@ export interface ProjectUpdateInput {
   schemas?: string[]
   createdBy?: string
   folderId?: string
+  movedToWorkspaceId?: string
+  movedAt?: Date
   publishedSubdomain?: string
   publishedAt?: Date
   publishStatus?: PublishStatus

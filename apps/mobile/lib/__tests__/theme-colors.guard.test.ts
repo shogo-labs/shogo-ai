@@ -82,12 +82,8 @@ const LITERAL_ALLOW_LIST: Record<string, string> = {
   'apps/mobile/components/settings/MemberUsageDetail.tsx': 'chart series colour, not UI colour',
   'apps/mobile/components/layout/MobileWorkspaceShell.tsx': 'black letterbox behind the shell',
   'apps/mobile/components/island/IslandIdle.tsx': 'island look is always a black surface',
-  'apps/mobile/components/island/lab/BrandLab.tsx': 'brand lab renders the brand palette',
-  'apps/mobile/components/island/buddy/webview-entry.ts': 'buddy look defaults',
-  'apps/mobile/components/island/buddy/look.ts': 'buddy look palette',
   'apps/mobile/components/canvas/canvas-themes.ts': 'user-selectable canvas themes',
   'apps/mobile/components/canvas/CanvasThemePicker.tsx': 'previews user-selectable canvas themes',
-  'apps/mobile/app/dev/island-demo.tsx': 'dev-only demo screen for the island look',
   'packages/shared-ui/src/branding/ShogoWordmark.tsx': 'the wordmark artwork itself',
 }
 

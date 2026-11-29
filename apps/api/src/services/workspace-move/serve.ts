@@ -39,6 +39,15 @@ export interface SourceScope {
   requesterId: string
   isOwner: boolean
   selection: MoveSelection
+  /**
+   * The move lands in a workspace that already exists, so the workspace
+   * furniture stays behind (SHO-631). Part of the scope, not of the move row,
+   * because the side that collects the rows is the one that has to agree with
+   * the plan the user approved.
+   */
+  existingTarget?: boolean
+  /** Source project id -> the name it lands under at that target. */
+  projectNames?: Record<string, string>
 }
 
 export interface RecordsChunk {
@@ -60,7 +69,11 @@ export async function* streamSourceRecords(
   scope: SourceScope & { moveId: string; targetWorkspaceId: string },
   from: { model?: string; cursor?: number } = {},
 ): AsyncGenerator<RecordsChunk> {
-  const { rows } = await collectMoveRows({ ...scope, db })
+  const { rows } = await collectMoveRows({
+    ...scope,
+    existingTarget: scope.existingTarget,
+    db,
+  })
   // `User` leads: `Member` rows reference it by foreign key, and the export
   // manifest deliberately leaves `User` out, so it has to be prepended here or
   // the target writes a member before the account it points at exists.
@@ -83,6 +96,8 @@ export async function* streamSourceRecords(
     sourceWorkspaceId: scope.workspaceId,
     targetWorkspaceId: scope.targetWorkspaceId,
     movedIds,
+    existingTarget: scope.existingTarget,
+    projectNames: scope.projectNames,
   }
   const startIndex = from.model ? Math.max(0, order.indexOf(from.model)) : 0
   let doneAny = false
@@ -237,12 +252,25 @@ export async function setEnabledAtSource(
 /**
  * The "Moved to <target>" marker. The source is kept (decision D1), so this is
  * the only thing a switch over writes on this side apart from `enabled = false`.
+ *
+ * A partial move into an existing workspace marks only the projects it handed
+ * over (SHO-631). The workspace around them is still live — its other projects
+ * and schedules run — so marking it moved would put a banner on a workspace that
+ * has not moved and hide the projects that never left.
  */
 export async function markSourceMoved(
   db: any,
   sourceWorkspaceId: string,
   targetWorkspaceId: string | null,
+  projectIds?: string[] | null,
 ): Promise<void> {
+  if (projectIds && projectIds.length) {
+    await db.project.updateMany({
+      where: { id: { in: projectIds }, workspaceId: sourceWorkspaceId },
+      data: { movedToWorkspaceId: targetWorkspaceId, movedAt: targetWorkspaceId ? new Date() : null },
+    })
+    return
+  }
   await db.workspace.update({
     where: { id: sourceWorkspaceId },
     data: { movedToWorkspaceId: targetWorkspaceId, movedAt: targetWorkspaceId ? new Date() : null },

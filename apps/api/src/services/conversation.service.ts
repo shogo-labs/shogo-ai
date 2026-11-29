@@ -19,7 +19,7 @@ import { assertNativeChat } from './chat-mode'
 import type { AgentChain } from './conversation-agent-chain'
 import { publicBlocks } from './conversation-message-kind'
 import { publicPreview } from './conversation-file-preview'
-import { normalizeBuddyLook, type BuddyLook } from '../../../../packages/shared-app/src/buddy-look'
+import { buddyLookWire, normalizeBuddyLook, type BuddyLookWire } from '../../../../packages/shared-app/src/buddy-look'
 import { normalizeCapabilitySettings } from '@shogo/shared-runtime/capability-settings'
 import { parseProjectSettings } from '../lib/project-settings'
 import { unreadInboxSnapshot } from './chat-inbox'
@@ -28,11 +28,11 @@ import { cancelDelayedPushes } from './push-delay-queue'
 const db = prisma as any
 
 /** A stored look (JSON text) read leniently; null when nothing usable is saved. */
-export function storedAgentBuddyLook(raw: string | null | undefined): BuddyLook | null {
+export function storedAgentBuddyLook(raw: string | null | undefined): BuddyLookWire | null {
   if (!raw) return null
   try {
     const value = JSON.parse(raw)
-    return value && typeof value === 'object' && !Array.isArray(value) ? normalizeBuddyLook(value) : null
+    return value && typeof value === 'object' && !Array.isArray(value) ? buddyLookWire(normalizeBuddyLook(value)) : null
   } catch {
     return null
   }

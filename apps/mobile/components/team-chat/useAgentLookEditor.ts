@@ -7,7 +7,7 @@
  * into the newest), and a failed save rolls back to the last saved look.
  */
 import { useCallback, useRef, useState } from 'react'
-import { sameLook, type BuddyLook } from '@shogo/shared-app/buddy-look'
+import { normalizeBuddyLook, type BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import { teamChatApi } from '../../lib/team-chat-api'
 import { setAgentLookLocal } from '../../hooks/useTeamChat'
 
@@ -20,13 +20,14 @@ const api = teamChatApi()
 export function useAgentLookEditor(
   workspaceId: string,
   projectId: string | null,
-  look: BuddyLook,
-  savedLook: BuddyLook | null,
+  look: BuddyPresetId,
+  /** The agent's card value: a preset id, the old accessory wire shape, or null. */
+  savedLook: unknown,
 ) {
   const [error, setError] = useState('')
-  const confirmed = useRef<BuddyLook | null | undefined>(undefined)
+  const confirmed = useRef<BuddyPresetId | null | undefined>(undefined)
   const sending = useRef(false)
-  const queued = useRef<{ look: BuddyLook | null } | null>(null)
+  const queued = useRef<{ look: BuddyPresetId | null } | null>(null)
   const lookRef = useRef(look)
   lookRef.current = look
 
@@ -48,9 +49,9 @@ export function useAgentLookEditor(
       })
   }, [workspaceId, projectId])
 
-  const save = useCallback((next: BuddyLook | null) => {
-    if (confirmed.current === undefined) confirmed.current = savedLook
-    if (next && sameLook(next, lookRef.current)) return
+  const save = useCallback((next: BuddyPresetId | null) => {
+    if (confirmed.current === undefined) confirmed.current = savedLook ? normalizeBuddyLook(savedLook) : null
+    if (next && next === lookRef.current) return
     setError('')
     setAgentLookLocal(workspaceId, projectId, next)
     queued.current = { look: next }

@@ -7,7 +7,7 @@
  * it current and triggers a backfill after every reconnect.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { resolveAgentLook, type BuddyLook } from '@shogo/shared-app/buddy-look'
+import { normalizeBuddyLook, resolveAgentLook, type BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import { useWorkspaceUser } from './useWorkspaceUser'
 import {
   newClientMsgId,
@@ -293,7 +293,7 @@ const mentionablesInflight = new Map<string, Promise<Mentionables>>()
 
 // Each agent's saved buddy look, by workspace then agent key (`ws` or project id).
 // Message rows read this without each holding their own mentionables fetch.
-const agentLooks = new Map<string, Map<string, BuddyLook | null>>()
+const agentLooks = new Map<string, Map<string, BuddyPresetId | null>>()
 const agentLookListeners = new Set<() => void>()
 
 function agentLookKey(projectId: string | null): string {
@@ -305,14 +305,14 @@ function notifyAgentLooks() {
 }
 
 function publishAgentLooks(workspaceId: string, data: Mentionables) {
-  const next = new Map<string, BuddyLook | null>()
-  for (const agent of data.agents) next.set(agentLookKey(agent.projectId), agent.buddyLook ?? null)
+  const next = new Map<string, BuddyPresetId | null>()
+  for (const agent of data.agents) next.set(agentLookKey(agent.projectId), agent.buddyLook ? normalizeBuddyLook(agent.buddyLook) : null)
   agentLooks.set(workspaceId, next)
   notifyAgentLooks()
 }
 
 /** Reflect a look change straight away (before the next mentionables fetch). */
-export function setAgentLookLocal(workspaceId: string, projectId: string | null, look: BuddyLook | null) {
+export function setAgentLookLocal(workspaceId: string, projectId: string | null, look: BuddyPresetId | null) {
   const forWorkspace = new Map(agentLooks.get(workspaceId) ?? [])
   forWorkspace.set(agentLookKey(projectId), look)
   agentLooks.set(workspaceId, forWorkspace)
@@ -331,7 +331,7 @@ function subscribeAgentLooks(listener: () => void) {
  * from its project id, so every agent looks different. `projectId` is null for
  * the workspace agent, which stays the classic Shogo.
  */
-export function useAgentLook(workspaceId: string | null | undefined, projectId: string | null): BuddyLook {
+export function useAgentLook(workspaceId: string | null | undefined, projectId: string | null): BuddyPresetId {
   const key = agentLookKey(projectId)
   const stored = useSyncExternalStore(
     subscribeAgentLooks,
