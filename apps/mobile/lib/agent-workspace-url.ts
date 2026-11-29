@@ -16,3 +16,23 @@ export function buildAgentWorkspaceUrl(agentUrl: string, path: string): string {
     .join("/");
   return `${agentUrl.replace(/\/+$/, "")}/agent/workspace/download/${encodedPath}`;
 }
+
+/**
+ * Build a URL for a file addressed by its **absolute** path on the machine that
+ * owns the workspace.
+ *
+ * `/agent/workspace/download/*` hands the rest of the URL to `resolveWithinRoot`,
+ * which accepts an absolute path that is inside its root. The route strips
+ * `/agent/workspace/download/` before resolving, so an absolute path is passed
+ * with a **doubled** separator (`.…/download//Users/me/x.png`) — that is what the
+ * cloud's own share route builds for an absolute path, and what keeps the
+ * leading `/` that makes it absolute (SHO-625).
+ */
+export function buildAgentWorkspaceAbsoluteUrl(agentUrl: string, absolutePath: string): string {
+  const encoded = absolutePath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  const route = encoded.startsWith("/") ? encoded : `/${encoded}`;
+  return `${agentUrl.replace(/\/+$/, "")}/agent/workspace/download/${route}`;
+}

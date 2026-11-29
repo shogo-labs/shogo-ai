@@ -22,6 +22,7 @@ mock.module("@shogo/shared-ui/primitives", () => ({
 // native module set in. A card only needs the URI the hook would hand it.
 mock.module("../../../lib/agent-image-source", () => ({
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  getAgentImageSource: (uri: string) => ({ uri }),
 }))
 
 mock.module("react-native", () =>

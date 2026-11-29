@@ -306,6 +306,65 @@ export function parseLocalFileHref(href: string | undefined | null): InAppFileRe
   }
 }
 
+/**
+ * The absolute path a `file://` share points at — a file on the machine that
+ * minted the link — or null for any other link.
+ *
+ * A desktop's `share_file` answers with a `file://` URL (SHO-302), which
+ * `parseLocalFileHref` turns into `/api/local-files?path=…`; the path travels in
+ * the query, both already decoded on the ref and here from the href.
+ */
+export function desktopLocalPath(target: {
+  kind?: InAppFileKind | null
+  href: string
+  path?: string | null
+}): string | null {
+  if (target.kind !== 'local') return null
+  if (target.path && target.path.startsWith('/')) return target.path
+  const query = target.href.slice(target.href.indexOf('?') + 1)
+  const encoded = /(?:^|&)path=([^&]*)/.exec(query)?.[1]
+  if (!encoded) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(encoded)
+  } catch {
+    return null
+  }
+  return decoded.startsWith('/') ? decoded : null
+}
+
+/**
+ * The route of a share token signed on the desktop's own loopback origin, e.g.
+ * `/api/f/<token>`. Null for every other link: a relative href belongs to the
+ * API this app resolves against, and so does a loopback link when `apiUrl` is the
+ * machine we are already talking to.
+ *
+ * The token is only meaningful to the API that signed it, so the host is
+ * dropped and the same path is asked of ours (SHO-625).
+ */
+export function desktopLoopbackShareRoute(
+  target: { kind?: InAppFileKind | null; href: string },
+  apiUrl?: string | null,
+): string | null {
+  if (target.kind === 'local' || isRelativeHref(target.href)) return null
+  const origin = currentHost()
+  let url: URL
+  try {
+    url = new URL(trimTrailing(target.href), origin ? `http://${origin}` : 'http://shogo.local')
+  } catch {
+    return null
+  }
+  if (!LOCAL_HOST_RE.test(url.hostname)) return null
+  if (!SHARE_FILE_PATH_RE.test(url.pathname)) return null
+  if (apiUrl) {
+    try {
+      const api = new URL(apiUrl)
+      if (api.host === url.host && api.protocol === url.protocol) return null
+    } catch {}
+  }
+  return `${url.pathname}${url.search}`
+}
+
 /** Either kind of file the app can serve itself, or null for a real web link. */
 export function parseInAppFileHref(
   href: string | undefined | null,
@@ -338,6 +397,8 @@ export function shareFileErrorText(code?: string | null, message?: string | null
       return 'This file was uploaded empty (0 bytes). Ask whoever shared it to attach it again.'
     case 'runtime_unavailable':
       return 'Runtime unavailable, retry'
+    case 'local_file_on_other_device':
+      return 'This file is on the desktop that hosts this workspace — open it there'
     case 'rate_limited':
       return 'Too many downloads, retry shortly'
     case 'download_failed':
