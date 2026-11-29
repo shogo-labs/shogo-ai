@@ -1524,8 +1524,22 @@ export function Workbench({
         try {
           // Streamed write when the backend has one (SHO-627): the bytes go to
           // disk path-side without a base64 copy in this tab.
-          if (svc.uploadFile) await svc.uploadFile(item.path, item.file);
-          else if (writeBytes) await writeBytes(item.path, new Uint8Array(await item.file.arrayBuffer()));
+          if (svc.uploadFile) {
+            try {
+              await svc.uploadFile(item.path, item.file);
+            } catch (err) {
+              // A paired-machine tunnel relays bodies as text frames, so the raw
+              // write is refused there (it would corrupt the bytes). The
+              // base64-over-JSON write is text and goes through.
+              const refused = String((err as Error)?.message ?? "").includes(
+                "attachment_upload_unsupported",
+              );
+              if (!writeBytes || !refused) throw err;
+              await writeBytes(item.path, new Uint8Array(await item.file.arrayBuffer()));
+            }
+          } else if (writeBytes) {
+            await writeBytes(item.path, new Uint8Array(await item.file.arrayBuffer()));
+          }
           uploaded.push(item.path);
         } catch (err) {
           failures.push({

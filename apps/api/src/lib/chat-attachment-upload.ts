@@ -2,15 +2,18 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 /**
- * Chat attachment uploads (`PUT /agent/chat/attachments`) are the one proxied
- * request whose body is a file rather than a JSON document. Every other proxy
- * route buffers the body (`c.req.text()` / `c.req.arrayBuffer()`) before
- * forwarding, which is fine for a chat turn and fatal for a 200 MB archive:
- * the API would hold one copy in memory and hand the runtime another, which is
- * exactly what made large attachments time out (SHO-213).
+ * Uploads whose body is a file rather than a JSON document are streamed
+ * through the proxies instead of buffered: a chat attachment
+ * (`PUT /agent/chat/attachments`) and a write into the IDE file tree
+ * (`PUT /agent/workspace/files/*`). Every other proxy route buffers the body
+ * (`c.req.text()` / `c.req.arrayBuffer()`) before forwarding, which is fine for
+ * a chat turn and fatal for a 200 MB archive: the API would hold one copy in
+ * memory and hand the runtime another, which is exactly what made large
+ * attachments time out (SHO-213). A local-mode IDE drop has no ceiling at all
+ * (SHO-627), so the same rule has to cover it.
  *
- * So the proxies stream this one path's body straight through. The runtime
- * pipes the bytes to disk as they arrive, so neither side ever holds the file.
+ * The proxies stream these paths' bodies straight through. The runtime pipes
+ * the bytes to disk as they arrive, so neither side ever holds the file.
  */
 
 import { getChatAttachmentCapForPaid } from '../config/usage-plans'
@@ -20,6 +23,9 @@ import { isLocalMode } from './federated-upstream'
 /** The runtime route that accepts streamed attachment bytes. */
 export const CHAT_ATTACHMENT_UPLOAD_PATH = '/agent/chat/attachments'
 
+/** The runtime routes that accept raw bytes for a file in the IDE tree. */
+export const WORKSPACE_FILE_WRITE_PREFIX = '/agent/workspace/files/'
+
 /**
  * Header the API proxy sets on a streamed upload so the runtime can enforce the
  * same cap on the real byte count when `content-length` is missing or lies
@@ -28,11 +34,21 @@ export const CHAT_ATTACHMENT_UPLOAD_PATH = '/agent/chat/attachments'
 export const CHAT_ATTACHMENT_MAX_BYTES_HEADER = 'x-attachment-max-bytes'
 
 /**
- * True when this proxied request is an attachment upload, i.e. its body must
- * be streamed instead of buffered.
+ * True when this proxied request is an attachment upload, i.e. its body is
+ * subject to the plan's attachment cap.
  */
 export function isChatAttachmentUpload(method: string, path: string): boolean {
   return method.toUpperCase() === 'PUT' && path === CHAT_ATTACHMENT_UPLOAD_PATH
+}
+
+/**
+ * True when this proxied request carries file bytes rather than a JSON
+ * document. Those are the requests the proxies must stream (and the ones a
+ * paired-machine tunnel, which relays bodies as text frames, cannot carry).
+ */
+export function isFileUpload(method: string, path: string): boolean {
+  if (method.toUpperCase() !== 'PUT') return false
+  return path === CHAT_ATTACHMENT_UPLOAD_PATH || path.startsWith(WORKSPACE_FILE_WRITE_PREFIX)
 }
 
 export interface ChatAttachmentCap {

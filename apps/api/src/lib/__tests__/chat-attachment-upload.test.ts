@@ -32,6 +32,7 @@ const {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
   resolveChatAttachmentCap,
 } = await import('../chat-attachment-upload')
 
@@ -45,6 +46,19 @@ describe('chat attachment upload cap (SHO-370)', () => {
     expect(isChatAttachmentUpload('PUT', '/agent/chat/attachments')).toBe(true)
     expect(isChatAttachmentUpload('POST', '/agent/chat/attachments')).toBe(false)
     expect(isChatAttachmentUpload('PUT', '/agent/chat')).toBe(false)
+  })
+
+  it('streams an IDE file write as well, without putting it under the attachment cap', () => {
+    // SHO-627: a local-mode drop has no ceiling, so the IDE's raw write must not
+    // be buffered by the proxy either — but it is not an attachment, so the
+    // plan cap never applies to it.
+    expect(isFileUpload('PUT', '/agent/workspace/files/notes/big.bin')).toBe(true)
+    expect(isFileUpload('PUT', '/agent/chat/attachments')).toBe(true)
+    expect(isChatAttachmentUpload('PUT', '/agent/workspace/files/notes/big.bin')).toBe(false)
+    expect(isFileUpload('POST', '/agent/workspace/files/notes/big.bin')).toBe(false)
+    expect(isFileUpload('PUT', '/agent/workspace/files')).toBe(false)
+    expect(isFileUpload('PUT', '/agent/chat')).toBe(false)
+    expect(isFileUpload('PUT', '/agent/workspace/upload')).toBe(false)
   })
 
   it('exposes the header the runtime reads', () => {

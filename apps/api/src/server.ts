@@ -148,6 +148,7 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
   resolveChatAttachmentCap,
 } from './lib/chat-attachment-upload'
 import { techStackRoutes } from './routes/tech-stacks'
@@ -3954,11 +3955,11 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   // canonical project URL work for external webhooks regardless of
   // where the agent actually runs.
   if (resolution.kind === 'tunnel') {
-    // An attachment upload is raw file bytes, and the tunnel relays bodies as
-    // text frames — which would corrupt them. Refuse explicitly so the client
-    // can fall back to the inline (data URL) path it used before SHO-213
+    // A file upload — a chat attachment or an IDE file write — is raw bytes, and
+    // the tunnel relays bodies as text frames, which would corrupt them. Refuse
+    // explicitly so the client can fall back to its base64-over-JSON path
     // instead of hanging on a mangled upload.
-    if (isChatAttachmentUpload(c.req.method, path)) {
+    if (isFileUpload(c.req.method, path)) {
       return c.json(
         {
           error: {
@@ -4067,25 +4068,28 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
     headers.set('x-chat-session-id', chatSessionIdHeader)
   }
 
-  // Attachment bytes are streamed, never buffered: a 200 MB archive would
-  // otherwise sit in this process's memory twice (SHO-213). A stream can only
-  // be forwarded once, so that path also skips the cold-start retry loop.
-  const streamUpload = isChatAttachmentUpload(c.req.method, path)
+  // A file upload's bytes are streamed, never buffered: a 200 MB archive would
+  // otherwise sit in this process's memory twice (SHO-213), and a local-mode
+  // IDE drop has no ceiling at all (SHO-627). A stream can only be forwarded
+  // once, so that path also skips the cold-start retry loop.
+  const streamUpload = isFileUpload(c.req.method, path)
   let requestBody: ArrayBuffer | ReadableStream<Uint8Array> | undefined
   if (streamUpload) {
-    // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
-    // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
-    // and then no `x-attachment-max-bytes` header goes to the runtime either.
-    // Refuse a declared over-cap upload before reading a byte, and hand the
-    // runtime the same cap so a chunked body with no `content-length` is still
-    // cut off on real bytes.
-    const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
-    const capBytes = cap.capBytes
     const declaredLength = c.req.header('content-length')
-    if (capBytes !== null && declaredLength && Number(declaredLength) > capBytes) {
-      return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
+    if (isChatAttachmentUpload(c.req.method, path)) {
+      // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
+      // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
+      // and then no `x-attachment-max-bytes` header goes to the runtime either.
+      // Refuse a declared over-cap upload before reading a byte, and hand the
+      // runtime the same cap so a chunked body with no `content-length` is still
+      // cut off on real bytes.
+      const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
+      const capBytes = cap.capBytes
+      if (capBytes !== null && declaredLength && Number(declaredLength) > capBytes) {
+        return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
+      }
+      if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
     }
-    if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
     if (declaredLength) headers.set('content-length', declaredLength)
     requestBody = c.req.raw.body ?? undefined
   } else if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {

@@ -27,6 +27,7 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
   resolveChatAttachmentCap,
 } from '../lib/chat-attachment-upload'
 import { captureWake, type WakeInfo } from '../lib/wake-capture'
@@ -333,13 +334,14 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
 
     try {
       const method = c.req.method
-      // Attachment bytes are streamed, never buffered — see
-      // `chat-attachment-upload.ts` (SHO-213).
-      const streamUpload = isChatAttachmentUpload(method, path)
-      if (streamUpload) {
+      // A body that is a file — a chat attachment or an IDE file write — is
+      // streamed, never buffered; see `chat-attachment-upload.ts` (SHO-213,
+      // SHO-627).
+      const streamUpload = isFileUpload(method, path)
+      if (isChatAttachmentUpload(method, path)) {
         // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
         // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
-        // and then no `x-attachment-max-bytes` header goes to the runtime.
+        // and then no `x-attachment-max-bytes` header goes to the runtime either.
         // Refuse a declared over-cap upload before reading a byte, and hand the
         // runtime the same cap so a chunked body with no `content-length` is
         // still cut off on real bytes.
@@ -350,6 +352,9 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
           return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
         }
         if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
+      }
+      if (streamUpload) {
+        const declared = c.req.header('content-length')
         if (declared) headers.set('content-length', declared)
       }
       const body = streamUpload

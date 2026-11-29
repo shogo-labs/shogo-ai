@@ -6,7 +6,7 @@ import type { IRuntimeManager } from '../lib/runtime'
 import { prisma } from '../lib/prisma'
 import { resolveProjectPodUrl } from '../lib/resolve-pod-url'
 import { deriveProjectRuntimeToken } from '../lib/project-runtime-token'
-import { isChatAttachmentUpload } from '../lib/chat-attachment-upload'
+import { isFileUpload } from '../lib/chat-attachment-upload'
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -86,11 +86,13 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
         workspaceId: project.workspaceId,
       }))
 
-      // An attachment upload is a file, not a JSON document: buffer it and a
-      // large archive costs two full copies in memory before the runtime even
-      // starts writing (SHO-213). Stream it instead, and forward the declared
-      // length so the runtime can refuse an over-cap upload up front.
-      const streamUpload = isChatAttachmentUpload(c.req.method, path)
+      // A body that is a file rather than a JSON document — a chat attachment or
+      // an IDE file write — must not be buffered: a large archive costs two full
+      // copies in memory before the runtime even starts writing (SHO-213), and a
+      // local-mode IDE drop has no ceiling at all (SHO-627). Stream it instead,
+      // and forward the declared length so the runtime can refuse an over-cap
+      // upload up front.
+      const streamUpload = isFileUpload(c.req.method, path)
       if (streamUpload) {
         const declared = c.req.header('content-length')
         if (declared) headers.set('content-length', declared)
