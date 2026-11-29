@@ -25,6 +25,7 @@ import {
   setEnabledAtTarget,
   targetFileManifest,
   writeRecordChunk,
+  type MoveTargetSummary,
 } from './receive'
 import {
   markSourceMoved,
@@ -35,7 +36,7 @@ import {
   type RecordsChunk,
   type SourceScope,
 } from './serve'
-import type { MoveFileManifest, MoveRow, MoveSelection } from './types'
+import type { MoveFileManifest, MoveRow, MoveSelection, MoveTargetSnapshot } from './types'
 import { WorkspaceMoveError } from './types'
 
 export interface MoveSource {
@@ -48,7 +49,16 @@ export interface MoveSource {
   fileManifest(input: { workspaceId: string; projectId: string }): Promise<MoveFileManifest>
   readFile(input: { workspaceId: string; projectId: string; path: string }): Promise<Uint8Array>
   setEnabled(input: { workspaceId: string; kind: HandoverKind; ids: string[]; enabled: boolean }): Promise<void>
-  markMoved(input: { workspaceId: string; targetWorkspaceId: string | null }): Promise<void>
+  /**
+   * Mark the source as handed over: the workspace itself for a whole-workspace
+   * move, or just these projects when the move landed in an existing workspace
+   * (SHO-631). An empty/null `projectIds` marks the workspace.
+   */
+  markMoved(input: {
+    workspaceId: string
+    targetWorkspaceId: string | null
+    projectIds?: string[] | null
+  }): Promise<void>
 }
 
 export interface MoveTarget {
@@ -113,8 +123,8 @@ export class LocalMoveSource implements MoveSource {
     return setEnabledAtSource(this.db, input)
   }
 
-  markMoved(input: { workspaceId: string; targetWorkspaceId: string | null }) {
-    return markSourceMoved(this.db, input.workspaceId, input.targetWorkspaceId)
+  markMoved(input: { workspaceId: string; targetWorkspaceId: string | null; projectIds?: string[] | null }) {
+    return markSourceMoved(this.db, input.workspaceId, input.targetWorkspaceId, input.projectIds ?? null)
   }
 }
 
@@ -253,7 +263,7 @@ export class HttpMoveSource implements MoveSource {
     await this.post('/api/workspace-moves/serve/enabled', input)
   }
 
-  async markMoved(input: { workspaceId: string; targetWorkspaceId: string | null }) {
+  async markMoved(input: { workspaceId: string; targetWorkspaceId: string | null; projectIds?: string[] | null }) {
     await this.post('/api/workspace-moves/serve/moved', input)
   }
 }
@@ -327,6 +337,41 @@ export class HttpMoveTarget implements MoveTarget {
 
   async relink(input: { workspaceId: string; projectId: string; name: string; remote: string; branch: string }) {
     await this.post('/api/workspace-moves/receive/relink', input)
+  }
+}
+
+/**
+ * The destination picker's list, and the facts a plan needs about a target that
+ * already exists (SHO-631).
+ *
+ * Separate from `HttpMoveTarget` because neither call belongs to a move yet:
+ * they run before the move row exists, from the desktop, against the cloud that
+ * holds the workspaces the person could land in.
+ */
+export class HttpMoveTargets {
+  private readonly fetchImpl: typeof fetch
+
+  constructor(private readonly opts: { apiUrl: string; apiKey: string; fetchImpl?: typeof fetch }) {
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis)
+  }
+
+  private async post<T>(path: string, body: unknown): Promise<T> {
+    const res = await this.fetchImpl(joinUrl(this.opts.apiUrl, path), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${this.opts.apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (!res.ok) throw new WorkspaceMoveError(await describe(res, path), res.status, 'workspace_move_remote_failed')
+    return (await res.json()) as T
+  }
+
+  async list(): Promise<MoveTargetSummary[]> {
+    const body = await this.post<{ workspaces?: MoveTargetSummary[] }>('/api/workspace-moves/targets', {})
+    return body?.workspaces ?? []
+  }
+
+  async describe(workspaceId: string): Promise<MoveTargetSnapshot> {
+    return this.post<MoveTargetSnapshot>('/api/workspace-moves/targets/describe', { workspaceId })
   }
 }
 

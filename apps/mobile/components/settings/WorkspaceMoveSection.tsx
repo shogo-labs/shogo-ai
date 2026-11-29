@@ -26,9 +26,18 @@ type Direction = 'desktop_to_cloud' | 'cloud_to_desktop'
 
 interface Plan {
   source: { workspaceId: string; name: string }
-  target: { name: string }
+  target: { name: string; workspaceId?: string; existing?: boolean }
   totals: { models: number; rows: number; files: number; bytes: number; filesIgnored: number; bytesIgnored: number }
-  projects: Array<{ id: string; name: string; mode: 'copy' | 'git-relink'; files: number; bytes: number; git?: { remote: string; branch: string } }>
+  projects: Array<{
+    id: string
+    name: string
+    /** The name it lands under when the destination already has one (SHO-631). */
+    targetName?: string
+    mode: 'copy' | 'git-relink'
+    files: number
+    bytes: number
+    git?: { remote: string; branch: string }
+  }>
   ignores: { rules: string[]; files: number; bytes: number }
   quota: { limitBytes: number | null; neededBytes: number; ok: boolean }
   credentials: Array<{ channel: string; field: string; label: string }>
@@ -84,6 +93,8 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
   const workspaceId = workspace?.id
 
   const [direction, setDirection] = useState<Direction>('desktop_to_cloud')
+  const [destination, setDestination] = useState<'new' | 'existing'>('new')
+  const [targetWorkspaceId, setTargetWorkspaceId] = useState<string | null>(null)
   const [mode, setMode] = useState<'all' | 'selected'>('all')
   const [conversationIds, setConversationIds] = useState<string[]>([])
   const [projectIds, setProjectIds] = useState<string[]>([])
@@ -91,6 +102,14 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
     conversations: Plan['selection']['conversations']
     projects: Plan['selection']['projects']
     desktop: { linked: boolean; name: string | null; lastSeenAt: string | null }
+    targets: Array<{
+      workspaceId: string
+      name: string
+      region: string | null
+      usedBytes: number
+      limitBytes: number | null
+      kind: string
+    }>
   } | null>(null)
   const [plan, setPlan] = useState<Plan | null>(null)
   const [move, setMove] = useState<Move | null>(null)
@@ -99,16 +118,23 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
   const poll = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const selection = useMemo(
-    () => (mode === 'all' ? { mode: 'all' as const } : { mode: 'selected' as const, conversationIds, projectIds }),
+    () =>
+      mode === 'all'
+        ? { mode: 'all' as const }
+        : { mode: 'selected' as const, conversationIds, projectIds },
     [mode, conversationIds, projectIds],
   )
+
+  // A move into an existing workspace carries projects only (SHO-631), so the
+  // picker refuses to pretend otherwise: no whole-workspace mode, no channels.
+  const projectsOnly = destination === 'existing'
 
   useEffect(() => {
     if (!workspaceId) return
     let cancelled = false
     void (async () => {
       try {
-        const data = await api.getWorkspaceMoveOptions(http, workspaceId)
+        const data = await api.getWorkspaceMoveOptions(http, workspaceId, direction)
         if (!cancelled) setOptions(data)
       } catch (err: any) {
         if (!cancelled) setError(err?.message || 'Could not list channels and projects.')
@@ -117,7 +143,7 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
     return () => {
       cancelled = true
     }
-  }, [http, workspaceId])
+  }, [direction, http, workspaceId])
 
   const stopPolling = useCallback(() => {
     if (poll.current) {
@@ -154,6 +180,7 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
         direction,
         selection,
         targetKind: direction === 'cloud_to_desktop' ? 'desktop' : 'cloud',
+        targetWorkspaceId: destination === 'existing' ? (targetWorkspaceId ?? undefined) : undefined,
       })) as Plan
       setPlan(next)
     } catch (err: any) {
@@ -162,7 +189,7 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
     } finally {
       setBusy(null)
     }
-  }, [direction, http, selection, workspaceId])
+  }, [destination, direction, http, selection, targetWorkspaceId, workspaceId])
 
   const start = useCallback(async () => {
     if (!workspaceId) return
@@ -174,6 +201,7 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
         direction,
         selection,
         targetKind: direction === 'cloud_to_desktop' ? 'desktop' : 'cloud',
+        targetWorkspaceId: destination === 'existing' ? (targetWorkspaceId ?? undefined) : undefined,
       })
       setMove(created.move as Move)
       setPlan(created.plan as Plan)
@@ -183,7 +211,7 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
     } finally {
       setBusy(null)
     }
-  }, [direction, http, selection, watch, workspaceId])
+  }, [destination, direction, http, selection, targetWorkspaceId, watch, workspaceId])
 
   const act = useCallback(
     async (action: 'pause' | 'resume' | 'cancel' | 'switch-over' | 'switch-back') => {
@@ -213,6 +241,10 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
   // can never run (plan §4).
   const needsDesktop =
     direction === 'cloud_to_desktop' && Platform.OS === 'web' && !(options?.desktop?.linked ?? false)
+
+  // A move into an existing workspace needs a destination picked and at least
+  // one project selected before it can be reviewed or started (SHO-631).
+  const destinationReady = destination !== 'existing' || Boolean(targetWorkspaceId && projectIds.length > 0)
 
   return (
     <Card>
@@ -246,32 +278,106 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
           ))}
         </View>
 
-        <View className="flex-row gap-2">
-          {(
-            [
-              ['all', 'Whole workspace'],
-              ['selected', 'Channels & agents'],
-            ] as const
-          ).map(([value, label]) => (
-            <Pressable
-              key={value}
-              onPress={() => {
-                setMode(value)
-                setPlan(null)
-              }}
-              className={`flex-1 rounded-lg border px-3 py-2 ${
-                mode === value ? 'border-primary bg-primary/10' : 'border-border'
-              }`}
-            >
-              <Text className="text-center text-sm">{label}</Text>
-            </Pressable>
-          ))}
+        <View className="gap-2">
+          <Text className="text-xs font-medium">Destination</Text>
+          <View className="flex-row gap-2">
+            {(
+              [
+                ['new', 'New workspace'],
+                ['existing', 'An existing workspace'],
+              ] as const
+            ).map(([value, label]) => (
+              <Pressable
+                key={value}
+                onPress={() => {
+                  setDestination(value)
+                  setPlan(null)
+                  setTargetWorkspaceId(null)
+                  if (value === 'existing') {
+                    // Projects only (SHO-631): a destination that already has
+                    // channels and boards cannot take another copy of them.
+                    setMode('selected')
+                    setConversationIds([])
+                  }
+                }}
+                className={`flex-1 rounded-lg border px-3 py-2 ${
+                  destination === value ? 'border-primary bg-primary/10' : 'border-border'
+                }`}
+              >
+                <Text className="text-center text-sm">{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+
+          {destination === 'existing' ? (
+            options?.targets?.length ? (
+              <View className="gap-2">
+                {options.targets.map((target) => {
+                  const chosen = targetWorkspaceId === target.workspaceId
+                  return (
+                    <Pressable
+                      key={target.workspaceId}
+                      onPress={() => {
+                        setPlan(null)
+                        setTargetWorkspaceId(target.workspaceId)
+                      }}
+                      className={`rounded-lg border px-3 py-2 ${
+                        chosen ? 'border-primary bg-primary/10' : 'border-border'
+                      }`}
+                    >
+                      <Text className="text-sm">{target.name}</Text>
+                      <Text className="text-xs text-muted-foreground">
+                        {target.region ? `${target.region} · ` : ''}
+                        {formatBytes(target.usedBytes)} used
+                        {target.limitBytes ? ` of ${formatBytes(target.limitBytes)}` : ''}
+                      </Text>
+                    </Pressable>
+                  )
+                })}
+              </View>
+            ) : (
+              <Text className="text-xs text-amber-400">
+                {direction === 'cloud_to_desktop'
+                  ? 'No desktop workspace to land in was found on this machine.'
+                  : 'No cloud workspace you own or administer was found. Sign in to Shogo Cloud, or create one there first.'}
+              </Text>
+            )
+          ) : null}
         </View>
+
+        {!projectsOnly ? (
+          <View className="flex-row gap-2">
+            {(
+              [
+                ['all', 'Whole workspace'],
+                ['selected', 'Channels & agents'],
+              ] as const
+            ).map(([value, label]) => (
+              <Pressable
+                key={value}
+                onPress={() => {
+                  setMode(value)
+                  setPlan(null)
+                }}
+                className={`flex-1 rounded-lg border px-3 py-2 ${
+                  mode === value ? 'border-primary bg-primary/10' : 'border-border'
+                }`}
+              >
+                <Text className="text-center text-sm">{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : (
+          <Text className="text-xs text-muted-foreground">
+            Projects only: the destination keeps its own channels, boards, members and agent profile.
+          </Text>
+        )}
 
         {mode === 'selected' && options ? (
           <View className="gap-2">
-            <Text className="text-xs font-medium">Channels</Text>
-            {options.conversations.map((conversation) => {
+            {!projectsOnly ? <Text className="text-xs font-medium">Channels</Text> : null}
+            {!projectsOnly
+              ? options.conversations.map((conversation) => {
               const checked = conversationIds.includes(conversation.id)
               return (
                 <Pressable
@@ -290,7 +396,8 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
                   <Text className="text-xs text-muted-foreground">{checked ? 'included' : 'skipped'}</Text>
                 </Pressable>
               )
-            })}
+            })
+              : null}
             <Text className="mt-1 text-xs font-medium">Projects (and their agents)</Text>
             {options.projects.map((project) => {
               const checked = projectIds.includes(project.id)
@@ -315,7 +422,11 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
           </View>
         ) : null}
 
-        <Button variant="outline" onPress={review} disabled={busy !== null || running || needsDesktop}>
+        <Button
+          variant="outline"
+          onPress={review}
+          disabled={busy !== null || running || needsDesktop || !destinationReady}
+        >
           <Text className="text-sm font-medium">{busy === 'plan' ? 'Reviewing…' : 'Review what will move'}</Text>
         </Button>
 
@@ -357,6 +468,13 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
                   {project.name}: re-linked from {project.git?.remote} ({project.git?.branch}), no files copied.
                 </Text>
               ))}
+            {shown.projects
+              .filter((project) => project.targetName)
+              .map((project) => (
+                <Text key={`rename-${project.id}`} className="text-xs text-muted-foreground">
+                  {project.name} already exists there, so it lands as {project.targetName}.
+                </Text>
+              ))}
             {!shown.quota.ok ? (
               <Text className="text-xs text-red-400">
                 The target needs {formatBytes(shown.quota.neededBytes)} and allows{' '}
@@ -382,7 +500,10 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
         ) : null}
 
         {!move ? (
-          <Button onPress={start} disabled={busy !== null || !shown || !shown.quota.ok || needsDesktop}>
+          <Button
+            onPress={start}
+            disabled={busy !== null || !shown || !shown.quota.ok || needsDesktop || !destinationReady}
+          >
             <Text className="text-sm font-medium text-primary-foreground">
               {busy === 'start' ? 'Starting…' : 'Start move'}
             </Text>

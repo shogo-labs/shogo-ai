@@ -656,6 +656,12 @@ model Project {
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
   folderId           String?
+  /// Set on the copy a partial move left behind when the move landed in an
+  /// existing workspace (SHO-631): this project was switched over to
+  /// `movedToWorkspaceId`, its schedules and triggers are off, and the rest of
+  /// the source workspace keeps running. Null on a project that never moved.
+  movedToWorkspaceId String?
+  movedAt            DateTime?
   publishedSubdomain String?           @unique
   publishedAt        DateTime?
   // Tracks where in the publish pipeline this project currently is.

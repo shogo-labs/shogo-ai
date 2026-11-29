@@ -4,18 +4,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useAuth } from './auth'
 import { api, createHttpClient } from '../lib/api'
-import { setIslandBuddyLook } from '../lib/desktop-island'
+import { setIslandBuddyPreset } from '../lib/desktop-island'
 import { safeGetItem, safeSetItem } from '../lib/safe-storage'
-import {
-  DEFAULT_BUDDY_LOOK,
-  normalizeBuddyLook,
-  sameLook,
-  type BuddyLook,
-} from '../components/island/buddy/look'
+import { DEFAULT_BUDDY_PRESET, normalizeBuddyLook, type BuddyPresetId } from '../components/island/buddy/look'
 
-const CACHE_PREFIX = 'shogo-buddy-look-v1:'
+const CACHE_PREFIX = 'shogo-buddy-look-v2:'
 
-function readCache(userId: string): BuddyLook | null {
+function readCache(userId: string): BuddyPresetId | null {
   try {
     const raw = safeGetItem(CACHE_PREFIX + userId)
     return raw ? normalizeBuddyLook(JSON.parse(raw)) : null
@@ -24,59 +19,59 @@ function readCache(userId: string): BuddyLook | null {
   }
 }
 
-function writeCache(userId: string, look: BuddyLook) {
+function writeCache(userId: string, preset: BuddyPresetId) {
   try {
-    safeSetItem(CACHE_PREFIX + userId, JSON.stringify(look))
+    safeSetItem(CACHE_PREFIX + userId, JSON.stringify({ preset }))
   } catch {}
 }
 
 interface BuddyLookCtx {
-  look: BuddyLook
-  setLook: (look: BuddyLook) => void
+  look: BuddyPresetId
+  setLook: (preset: BuddyPresetId) => void
   saving: boolean
   error: string
 }
 
 const BuddyLookContext = createContext<BuddyLookCtx>({
-  look: DEFAULT_BUDDY_LOOK,
+  look: DEFAULT_BUDDY_PRESET,
   setLook: () => {},
   saving: false,
   error: '',
 })
 
 /**
- * The signed-in user's Shogo buddy look. Saved on the account, cached per user
- * so the island shows the right Shogo before `/api/me` answers, and published
- * to the desktop island whenever it changes.
+ * The signed-in user's Shogo buddy. Saved on the account, cached per user so
+ * the island shows the right buddy before `/api/me` answers, and published to
+ * the desktop island whenever it changes.
  */
 export function BuddyLookProvider({ enabled = true, children }: { enabled?: boolean; children: ReactNode }) {
   const { user, isAuthenticated } = useAuth()
   const userId = enabled && isAuthenticated ? user?.id ?? null : null
-  const [look, setLookState] = useState<BuddyLook>(DEFAULT_BUDDY_LOOK)
+  const [look, setLookState] = useState<BuddyPresetId>(DEFAULT_BUDDY_PRESET)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  /** Set once the user picks a look, so a slow `/api/me` can't overwrite it. */
+  /** Set once the user picks a buddy, so a slow `/api/me` can't overwrite it. */
   const touched = useRef(false)
   const lookRef = useRef(look)
   lookRef.current = look
   const userIdRef = useRef(userId)
   userIdRef.current = userId
-  /** The look the server last acknowledged; a failed save rolls back to it. */
-  const confirmed = useRef<BuddyLook>(DEFAULT_BUDDY_LOOK)
+  /** The buddy the server last acknowledged; a failed save rolls back to it. */
+  const confirmed = useRef<BuddyPresetId>(DEFAULT_BUDDY_PRESET)
   /** Only one save is in flight; picks made meanwhile collapse into the newest. */
   const sending = useRef(false)
-  const queued = useRef<BuddyLook | null>(null)
+  const queued = useRef<BuddyPresetId | null>(null)
 
   useEffect(() => {
     touched.current = false
     queued.current = null
     setError('')
     if (!userId) {
-      confirmed.current = DEFAULT_BUDDY_LOOK
-      setLookState(DEFAULT_BUDDY_LOOK)
+      confirmed.current = DEFAULT_BUDDY_PRESET
+      setLookState(DEFAULT_BUDDY_PRESET)
       return
     }
-    const cached = readCache(userId) ?? DEFAULT_BUDDY_LOOK
+    const cached = readCache(userId) ?? DEFAULT_BUDDY_PRESET
     confirmed.current = cached
     setLookState(cached)
 
@@ -87,7 +82,7 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
         if (cancelled || touched.current) return
         const next = normalizeBuddyLook(res?.data?.buddyLook)
         confirmed.current = next
-        setLookState((prev) => (sameLook(prev, next) ? prev : next))
+        setLookState((prev) => (prev === next ? prev : next))
         writeCache(userId, next)
       })
       .catch(() => {})
@@ -96,7 +91,7 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
     }
   }, [userId])
 
-  // Another app window changed the look.
+  // Another app window changed the buddy.
   useEffect(() => {
     // React Native defines `window` (it aliases `global`) but not its DOM
     // event methods, so feature-check the listener API itself.
@@ -105,7 +100,7 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
       if (event.key !== CACHE_PREFIX + userId || !event.newValue) return
       try {
         const next = normalizeBuddyLook(JSON.parse(event.newValue))
-        setLookState((prev) => (sameLook(prev, next) ? prev : next))
+        setLookState((prev) => (prev === next ? prev : next))
       } catch {}
     }
     window.addEventListener('storage', onStorage)
@@ -113,7 +108,7 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
   }, [userId])
 
   useEffect(() => {
-    if (enabled) setIslandBuddyLook(look)
+    if (enabled) setIslandBuddyPreset(look)
   }, [enabled, look])
 
   const flush = useCallback((owner: string) => {
@@ -128,7 +123,7 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
         if (userIdRef.current === owner) confirmed.current = next
       })
       .catch(() => {
-        if (userIdRef.current !== owner || queued.current || !sameLook(lookRef.current, next)) return
+        if (userIdRef.current !== owner || queued.current || lookRef.current !== next) return
         const fallback = confirmed.current
         setLookState(fallback)
         writeCache(owner, fallback)
@@ -142,8 +137,8 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
   }, [])
 
   const setLook = useCallback(
-    (next: BuddyLook) => {
-      if (!userId || sameLook(lookRef.current, next)) return
+    (next: BuddyPresetId) => {
+      if (!userId || lookRef.current === next) return
       touched.current = true
       setLookState(next)
       writeCache(userId, next)
