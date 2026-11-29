@@ -1,29 +1,65 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * The marketing intent a sign-up link carries through auth (SHO-613).
+ * The marketing intent a sign-up link carries through auth (SHO-613, plus
+ * SHO-614's cookie and template fold-in).
  *
- * An Instagram ad lands on `/sign-up?utm_source=ig&plan=pro&prompt=…`; the tab
- * redirect, the sign-in form and the OAuth round trip all rewrote that URL. This
- * proves the allow-list, first-touch-wins, and the replay onto the post-auth
- * destination.
+ * An Instagram ad lands on `/sign-up?utm_source=ig&plan=basic&prompt=…`; the
+ * tab redirect, the sign-in form and the OAuth round trip all rewrote that
+ * URL. This proves the allow-list, first-touch-wins, the replay onto the
+ * post-auth destination, and the two copies that survive a device switch.
+ *
+ * `Platform.OS` is a mutable object so the file also proves the capture is
+ * web-only: the app runs on iOS/Android too, and those must never touch
+ * `document` or read a stale storage entry.
  */
-import { beforeEach, describe, expect, test, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 const platform = { OS: 'web' as string }
 mock.module('react-native', () => ({ Platform: platform }))
 
 const {
+  SIGNUP_INTENT_COOKIE,
   SIGNUP_INTENT_KEYS,
+  SIGNUP_INTENT_STORAGE_KEY,
+  SIGNUP_INTENT_MAX_AGE_MS,
+  PENDING_TEMPLATE_KEY,
   captureSignupIntent,
   clearSignupIntent,
+  getSignupIntent,
   pickSignupIntent,
   readSignupIntent,
   withSignupIntent,
 } = await import('../signup-intent')
 
+function goTo(pathAndQuery: string): void {
+  window.history.replaceState({}, '', pathAndQuery)
+}
+
+function clearCookies(): void {
+  for (const part of document.cookie.split(';')) {
+    const name = part.split('=')[0]?.trim()
+    if (name) document.cookie = `${name}=; Path=/; Max-Age=0`
+  }
+}
+
+function intentCookie(): string | null {
+  for (const part of document.cookie.split(';')) {
+    const [name, ...rest] = part.trim().split('=')
+    if (name === SIGNUP_INTENT_COOKIE) return decodeURIComponent(rest.join('=')) || null
+  }
+  return null
+}
+
 beforeEach(() => {
-  clearSignupIntent()
+  platform.OS = 'web'
+  window.localStorage.clear()
+  clearCookies()
+  goTo('/')
+})
+
+afterEach(() => {
+  goTo('/')
 })
 
 describe('pickSignupIntent', () => {
@@ -52,6 +88,39 @@ describe('pickSignupIntent', () => {
 })
 
 describe('captureSignupIntent', () => {
+  test('stores the hero link in localStorage and in the cookie, then strips it from the URL', () => {
+    goTo('/sign-up?mode=signup&prompt=A+booking+page+for+my+salon&intent=hero_prompt&utm_source=x')
+
+    const intent = captureSignupIntent()
+
+    expect(intent).toEqual({ prompt: 'A booking page for my salon', intent: 'hero_prompt' })
+    // The browser copy, stamped so it can expire.
+    const stored = JSON.parse(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)!)
+    expect(stored.prompt).toBe('A booking page for my salon')
+    expect(typeof stored.capturedAt).toBe('number')
+    // The server copy, for verifying on another device.
+    expect(JSON.parse(intentCookie()!)).toEqual({
+      prompt: 'A booking page for my salon',
+      intent: 'hero_prompt',
+    })
+    // Params the other cards own survive; ours are consumed.
+    expect(window.location.search).toBe('?mode=signup&utm_source=x')
+  })
+
+  test('keeps the old template slots working alongside the new intent', () => {
+    goTo('/sign-up?template=invoice-generator&app_template=finance')
+    captureSignupIntent()
+    expect(window.localStorage.getItem(PENDING_TEMPLATE_KEY)).toBe('invoice-generator')
+    expect(window.localStorage.getItem('pending_app_template')).toBe('finance')
+    expect(getSignupIntent()).toMatchObject({ template: 'invoice-generator' })
+  })
+
+  test('reads a pricing link', () => {
+    goTo('/sign-up?plan=business&trial=1')
+    expect(captureSignupIntent()).toEqual({ plan: 'business', trial: true })
+    expect(window.location.search).toBe('')
+  })
+
   test('stores what the landing URL carried', () => {
     captureSignupIntent({ utm_source: 'ig', utm_campaign: 'launch', plan: 'pro' })
     expect(readSignupIntent()).toEqual({
@@ -59,6 +128,16 @@ describe('captureSignupIntent', () => {
       utm_campaign: 'launch',
       plan: 'pro',
     })
+  })
+
+  test('a campaign-only link is kept for replay but never sent to the server', () => {
+    goTo('/sign-up?mode=signup&utm_campaign=launch')
+
+    // Nothing onboarding could act on, so there is no typed intent...
+    expect(captureSignupIntent()).toBeNull()
+    expect(intentCookie()).toBeNull()
+    // ...but the campaign still rides the post-auth redirect (SHO-613).
+    expect(readSignupIntent()).toEqual({ utm_campaign: 'launch' })
   })
 
   test('first touch wins per key, and a later hop can add a missing one', () => {
@@ -71,6 +150,46 @@ describe('captureSignupIntent', () => {
     captureSignupIntent({ plan: 'pro' })
     captureSignupIntent({ next: '/auth/cli-link' })
     expect(readSignupIntent()).toEqual({ plan: 'pro' })
+  })
+
+  test('is idle on native', () => {
+    platform.OS = 'ios'
+    goTo('/sign-up?prompt=A+booking+page')
+    expect(captureSignupIntent()).toBeNull()
+    expect(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)).toBeNull()
+  })
+})
+
+describe('getSignupIntent', () => {
+  test('returns the captured intent for a week', () => {
+    goTo('/?prompt=A+job+tracker+for+my+crew')
+    const capturedAt = captureSignupIntent()
+    expect(capturedAt).not.toBeNull()
+    expect(getSignupIntent()).toMatchObject({ prompt: 'A job tracker for my crew' })
+  })
+
+  test('drops an entry older than the cookie', () => {
+    goTo('/?prompt=A+job+tracker')
+    captureSignupIntent()
+    expect(getSignupIntent(Date.now() + SIGNUP_INTENT_MAX_AGE_MS + 1000)).toBeNull()
+    expect(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)).toBeNull()
+  })
+
+  test('drops garbage instead of throwing', () => {
+    window.localStorage.setItem(SIGNUP_INTENT_STORAGE_KEY, '{not json')
+    expect(getSignupIntent()).toBeNull()
+    expect(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)).toBeNull()
+  })
+})
+
+describe('clearSignupIntent', () => {
+  test('removes both copies once the first build has started', () => {
+    goTo('/?prompt=A+client+intake+form')
+    captureSignupIntent()
+    clearSignupIntent()
+    expect(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)).toBeNull()
+    expect(intentCookie()).toBeNull()
+    expect(readSignupIntent()).toEqual({})
   })
 })
 
