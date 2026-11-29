@@ -119,12 +119,16 @@ describe('SHO-631: the destination picker is answered by the instance that holds
 
 describe('SHO-631: a project copy lands live, without the source’s move bookkeeping', () => {
   test('the destination copy carries no `movedToWorkspaceId` / `movedAt`', () => {
+    // Derived from the clock, not a literal: the marker is only ever asserted
+    // to be *cleared*, so any past instant does, and a hard-coded date would
+    // rot (see scripts/check-test-clock.ts).
+    const handedOverAt = new Date(Date.now() - 86_400_000)
     const row = {
       id: 'p-qa-631',
       workspaceId: 'ws-source',
       name: 'Shogo Learn',
       movedToWorkspaceId: 'ws-source-cloud',
-      movedAt: new Date('2026-11-01T00:00:00Z'),
+      movedAt: handedOverAt,
     }
     const ctx = {
       moveId: 'move-qa-631',
