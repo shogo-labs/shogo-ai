@@ -185,6 +185,32 @@ describe('scanForTerminalEvent (split-frame safe)', () => {
       'age_stop"}\n\n'
     expect(scanForTerminalEvent(buffered)).toBe(true)
   })
+
+  test('openai-responses: the Responses API end events end the stream', () => {
+    for (const end of ['response.completed', 'response.incomplete', 'response.failed']) {
+      expect(
+        scanForTerminalEvent(`event: ${end}\ndata: {"type":"${end}"}\n\n`, 'openai-responses'),
+      ).toBe(true)
+      // …and the Chat Completions scan does not know them, which is the bug:
+      // every finished GPT-5.x turn looked truncated (SHO-644).
+      expect(scanForTerminalEvent(`event: ${end}\n`, 'openai')).toBe(false)
+    }
+  })
+
+  test('openai-responses: created / in_progress / a delta quoting the name is not the end', () => {
+    expect(
+      scanForTerminalEvent('event: response.created\ndata: {"type":"response.created"}\n\n', 'openai-responses'),
+    ).toBe(false)
+    expect(
+      scanForTerminalEvent('event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n', 'openai-responses'),
+    ).toBe(false)
+    expect(
+      scanForTerminalEvent(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"response.completed"}\n\n',
+        'openai-responses',
+      ),
+    ).toBe(false)
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -465,6 +491,119 @@ describe('wrapSseForErrorVisibility', () => {
     expect(payload.error.code).toBe('idle_timeout')
     expect(payload.error.retryable).toBe(true)
     expect(payload.error.message).toContain('No data from anthropic')
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────────────
+// SHO-644 — the Responses API (/v1/responses, GPT-5.x) closes a body with
+// `event: response.completed|incomplete|failed`, never `[DONE]`, and its
+// `data:` line carries the whole response (100 KB+). The guard only knew the
+// Chat Completions endings and only scanned an 8 KB tail, so every finished
+// GPT-5.x turn got a retryable `upstream_truncated` frame appended in prod.
+// ──────────────────────────────────────────────────────────────────────────────
+
+describe('Responses API streams are not flagged truncated (SHO-644)', () => {
+  /** A Responses body: created → two deltas → `end` (if any) with a big data line. */
+  function responsesSse(
+    end: 'response.completed' | 'response.incomplete' | 'response.failed' | null,
+    opts: { bigDataLine?: boolean } = {},
+  ): string {
+    let sse =
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n' +
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hello"}\n\n' +
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":" world"}\n\n'
+    if (end) {
+      const response = { id: 'resp_1', status: end.slice('response.'.length), output_text: 'Hello world' }
+      const padding = opts.bigDataLine ? `,"padding":"${'x'.repeat(24_000)}"` : ''
+      sse += `event: ${end}\ndata: {"type":"${end}","response":${JSON.stringify(response)}${padding}}\n\n`
+    }
+    return sse
+  }
+
+  // Exactly what the Responses route passes: OpenAI error-frame shape, Responses
+  // end-of-stream vocabulary.
+  const responsesOptions = {
+    providerLabel: 'openai-responses',
+    dialect: 'openai' as const,
+    terminal: 'openai-responses' as const,
+  }
+
+  async function runGuard(chunks: string[]) {
+    let outcome: string | undefined
+    const res = await proxySseWithEarlyHeaders(
+      async () =>
+        new Response(sseStreamFrom(chunks), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      { ...responsesOptions, onStreamEnd: (o) => { outcome = o } },
+    )
+    const out = await collect(res.body!)
+    return { out, outcome }
+  }
+
+  function injectedFrames(sse: string): string[] {
+    return sse.split('\n\n').filter((block) => block.includes('"stream_error"'))
+  }
+
+  test('AC1: a finished response.completed stream (data line > 8 KB) passes through untouched', async () => {
+    const upstream = responsesSse('response.completed', { bigDataLine: true })
+    expect(upstream.length).toBeGreaterThan(8_192)
+
+    const { out, outcome } = await runGuard([upstream])
+
+    expect(out).toBe(upstream)
+    expect(injectedFrames(out)).toHaveLength(0)
+    expect(out).not.toContain('upstream_truncated')
+    expect(outcome).toBe('complete')
+  })
+
+  test('AC2: response.incomplete and response.failed also close the stream', async () => {
+    for (const end of ['response.incomplete', 'response.failed'] as const) {
+      const upstream = responsesSse(end, { bigDataLine: true })
+      const { out } = await runGuard([upstream])
+      expect(out).toBe(upstream)
+      expect(injectedFrames(out)).toHaveLength(0)
+    }
+  })
+
+  test('AC3: an end event split across two chunks is still detected', async () => {
+    const body = responsesSse('response.completed', { bigDataLine: true })
+    const cut = body.indexOf('event: response.completed') + 'event: response.compl'.length
+    const head = body.slice(0, cut)
+    const tail = body.slice(cut)
+
+    const { out } = await runGuard([head, tail])
+
+    expect(out).toBe(head + tail)
+    expect(injectedFrames(out)).toHaveLength(0)
+  })
+
+  test('AC4: a Responses stream with no end event still gets exactly one truncated frame', async () => {
+    const truncated = responsesSse(null)
+    const { out } = await runGuard([truncated])
+
+    expect(out).toStartWith(truncated)
+    const frames = injectedFrames(out)
+    expect(frames).toHaveLength(1)
+    expect(frames[0]).toContain('upstream_truncated')
+    // The OpenAI error-frame shape the Responses client parses.
+    expect(frames[0]).toStartWith('data: {"type":"error"')
+  })
+
+  test('AC5: a Chat Completions finish_reason inside a > 8 KB chunk is detected', async () => {
+    // The old 8 KB tail sliced this marker away and called a completed stream
+    // truncated — the same class of bug, in the dialect that was already known.
+    const bigChunk =
+      'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"padding":"' +
+      'y'.repeat(24_000) +
+      '"}\n\n'
+    const out = await collect(
+      wrapSseForErrorVisibility(sseStreamFrom([bigChunk]), 'openai', { dialect: 'openai' }),
+    )
+
+    expect(out).toBe(bigChunk)
+    expect(injectedFrames(out)).toHaveLength(0)
   })
 })
 
