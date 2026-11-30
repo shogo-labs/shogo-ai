@@ -791,6 +791,24 @@ spec:
                   name: api-secrets
                   key: WHATSAPP_WEBHOOK_VERIFY_TOKEN
                   optional: true
+            # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Optional so
+            # the pod boots before the secrets exist; until all three are set the
+            # reward offer stays off. The redirect URI must be registered on the
+            # LinkedIn app's Auth tab.
+            - name: LINKEDIN_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_ID
+                  optional: true
+            - name: LINKEDIN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_SECRET
+                  optional: true
+            - name: LINKEDIN_REDIRECT_URI
+              value: "https://studio.staging.shogo.ai/api/learn/linkedin/callback"
             # OpenRouter key for the model-provider fallback. Every deploy job
             # writes it into api-secrets; without this reader the cloud never
             # saw it (SHO-453).
