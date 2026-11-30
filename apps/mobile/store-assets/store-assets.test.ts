@@ -115,15 +115,36 @@ describe('store-assets spec', () => {
     expect(spec.featureGraphic.height).toBe(500)
     expect(spec.featureGraphic.dir).toBe('play')
   })
+
+  test('every slide in the store order has a seeded chat to shoot', () => {
+    // A slide whose screen the seed cannot produce is the bug QA found on the
+    // first round (build named a preview pane, trip a generate-image widget):
+    // the capture run then shoots something other than what the README claims.
+    const seedSrc = readFileSync(join(HERE, 'seed.ts'), 'utf8')
+    const seeded = new Set([...seedSrc.matchAll(/^ {4}id: '([a-z]+)',$/gm)].map((m) => m[1]))
+    expect(seeded.size).toBeGreaterThan(0)
+    for (const order of Object.values(spec.storeOrder)) {
+      for (const id of order) {
+        if (byId.get(id)!.kind === 'hero') continue
+        expect({ id, seeded: seeded.has(id) }).toEqual({ id, seeded: true })
+      }
+    }
+  })
 })
 
 describe('rendered store assets', () => {
   for (const [name, slot] of Object.entries(STORE_SLOTS)) {
     const dir = join(HERE, 'out', name)
+    const captureDir = join(HERE, 'captures', name)
     const expected = spec.storeOrder[spec.devices[name].store]
+    const hasCaptures =
+      existsSync(captureDir) && readdirSync(captureDir).some((f) => f.endsWith('.png'))
 
-    test(`${name}: out/ is a complete set at ${slot.width}×${slot.height}`, () => {
-      if (!existsSync(dir)) return // not rendered on this checkout (needs native captures)
+    // Skipped, not passed, while the captures do not exist: a test that returns
+    // early reports success and hides the fact that nothing was rendered.
+    test.skipIf(!hasCaptures)(`${name}: out/ is a complete set at ${slot.width}×${slot.height}`, () => {
+      // Captures on disk mean the render was due, so a missing set is a failure.
+      expect({ device: name, rendered: existsSync(dir) }).toEqual({ device: name, rendered: true })
       const files = readdirSync(dir).filter((f) => f.endsWith('.png')).sort()
       expect(files).toEqual(expected.map((_, i) => `${String(i + 1).padStart(2, '0')}.png`))
       expect(files.length).toBeLessThanOrEqual(slot.max)
@@ -134,8 +155,10 @@ describe('rendered store assets', () => {
   }
 
   test('play: the feature graphic is 1024×500', () => {
+    // No capture feeds this one, so it is rendered on every checkout: a missing
+    // or wrong-sized feature graphic is a real failure, never a skip.
     const file = join(HERE, 'out', spec.featureGraphic.dir, `${spec.featureGraphic.file}.png`)
-    if (!existsSync(file)) return
+    expect(existsSync(file)).toBe(true)
     expect(pngSize(file)).toEqual({ width: 1024, height: 500 })
   })
 

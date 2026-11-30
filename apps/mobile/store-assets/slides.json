@@ -47,8 +47,8 @@
       "id": "build",
       "kind": "capture",
       "headline": "Build apps\njust by asking",
-      "screen": "Project chat: the ask, \"Worked for …\", the reply, then the project's live preview pane.",
-      "component": "components/chat/ChatPanel.tsx, components/canvas/CanvasWebView.tsx"
+      "screen": "Personal chat: the ask, the tool rows folded into \"Worked for 2m 14s\", and the reply saying the studio page is built and running. No preview pane in this set — the seed writes chats, not a running project.",
+      "component": "components/chat/ChatPanel.tsx, components/chat/turns/WorkGroup.tsx, components/chat/MarkdownText.tsx"
     },
     {
       "id": "week",
@@ -75,8 +75,8 @@
       "id": "trip",
       "kind": "capture",
       "headline": "Plan the trip.\nSkip the 40 tabs.",
-      "screen": "Chat: an agent reply with the itinerary in markdown and a GenerateImageWidget image of the city.",
-      "component": "components/chat/turns/GenerateImageWidget.tsx, components/chat/MarkdownText.tsx"
+      "screen": "Chat: the agent's itinerary in markdown, then the Alfama photo the seeded `file` part renders as a chat image — the same photo part the composer's attachment produces, not the generate-image widget (which needs a live generation).",
+      "component": "components/chat/turns/messageParts.ts, components/chat/MarkdownText.tsx"
     },
     {
       "id": "numbers",

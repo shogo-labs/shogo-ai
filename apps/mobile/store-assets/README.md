@@ -34,7 +34,7 @@ Order is `storeOrder` in `slides.json`; both stores use the same eight.
 | # | Slide | Headline | What the capture shows | Component |
 |---|---|---|---|---|
 | 1 | `hero` | — | No phone: the rendered 3D buddy on the slide's own background | `assets/buddy/classic/*.webp` (same art) |
-| 2 | `build` | Build apps\just by asking | Personal chat: the ask, "Worked for 2m 14s", the reply, the changed-files dock | `components/workspace/WorkspaceAgentChatScreen.tsx`, `chat/ChatPanel.tsx` |
+| 2 | `build` | Build apps\just by asking | Personal chat: the ask, the tool rows folded into "Worked for 2m 14s", the reply that says the page is built | `components/chat/ChatPanel.tsx`, `chat/turns/WorkGroup.tsx`, `chat/MarkdownText.tsx` |
 | 3 | `week` | Your whole week,\nsorted in one ask | Agent reply with the week as a markdown table + real Google Calendar tool rows | `chat/MarkdownText.tsx`, `chat/ToolCallDisplay.tsx` |
 | 4 | `receipt` | Snap a receipt.\nIt's filed. | User message with a photo attachment, then the table/Markdown reply and its Sheets tool row | `chat/ChatPanel.tsx`, `chat/MarkdownText.tsx` |
 | 5 | `trip` | Plan the trip.\nSkip the 40 tabs. | Itinerary in markdown and the city image under it | `chat/turns/messageParts.ts` (image part), `chat/MarkdownText.tsx` |
