@@ -208,7 +208,7 @@ import { createLinkedInShareApi, unconfiguredLinkedInShareApi } from './services
 import { LEARN_REWARDS_SETTING_KEY, LINKEDIN_TIMEOUT_MS } from './config/learn-rewards'
 import { learnRewardThumbnailUrl } from './services/learn-reward.service'
 import { learnSiteOrigin } from './lib/learn-token'
-import { grantLearnRewardLocal } from './services/learn-reward-grant.service'
+import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
 import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
 import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
 import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
@@ -1089,14 +1089,23 @@ const learnDeps: LearnRoutesDeps = {
     findRewardByMember: (linkedinMemberHash, courseId) =>
       prisma.learnReward.findUnique({ where: { linkedinMemberHash_courseId: { linkedinMemberHash, courseId } } }) as any,
     listRewards: (userId) => prisma.learnReward.findMany({ where: { userId } }) as any,
-    grantReward: (input) =>
+    grantReward: async (input) => {
       // The reward row and its credit are home-region owned (SHO-639): this runs
       // the write here only when this region is the wallet's home region, and
       // otherwise forwards it. It never falls back to a local write, so a
       // forwarding failure surfaces as grant_failed rather than a second copy.
-      runInCreditHomeRegion(input.workspaceId, 'learn_reward', { reward: input }, () =>
-        grantLearnRewardLocal(input),
-      ),
+      const reply = await runInCreditHomeRegion<LearnRewardGrantReply>(
+        input.workspaceId,
+        'learn_reward',
+        { reward: input },
+        () => grantLearnRewardLocal(input),
+      )
+      // The reply crosses the wire with ISO dates; hand the callback real ones.
+      return {
+        reward: { ...reply.reward, createdAt: new Date(reply.reward.createdAt) },
+        created: reply.created,
+      }
+    },
     thumbnail: async (courseId) => {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), LINKEDIN_TIMEOUT_MS)
