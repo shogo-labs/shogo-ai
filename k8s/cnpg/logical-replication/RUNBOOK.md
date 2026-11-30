@@ -643,18 +643,68 @@ reader happens to be in. To rejoin one:
    unchanged from before the deploy.
 
 `copy_data` decides whether the peer re-`COPY`s a table's existing rows — not
-whether a region keeps its own history. `.github/workflows/deploy.yml` mostly
-issues a plain `REFRESH PUBLICATION` (default `copy_data = true`, L1768/L2248);
-only the EU→US step pins `WITH (copy_data = false)` (L2294). A plain refresh pulls
-the peer's already-replicated rows into the new table, which is how a key that two
-regions computed identically aborts the sync. Since `20261022120000` the
-device-version keys are region-scoped, so that `COPY` now **succeeds** — but each
-region also imports the peer's ~226 pre-region rows as extra `region IS NULL`
-copies (EU 226 → 454 measured on a scratch PG). Harmless only because the adoption
-reader collapses by `deviceId`, so do not read it as licence to copy freely. When
-refreshing by hand, prefer
+whether a region keeps its own history. `.github/workflows/deploy.yml` refreshes
+EU's `sub_from_us` with the default `copy_data = true` (a plain
+`REFRESH PUBLICATION`) and US's `sub_from_eu` with `copy_data = false`. A plain
+refresh pulls the peer's already-replicated rows into the new table, which is how
+a key that two regions computed identically aborts the sync. Since `20261022120000`
+the device-version keys are region-scoped, so that `COPY` now **succeeds** — but
+each region also imports the peer's ~226 pre-region rows as extra
+`region IS NULL` copies (EU 226 → 454 measured on a scratch PG). Harmless only
+because the adoption reader collapses by `deviceId`, so do not read it as licence
+to copy freely. When refreshing by hand, prefer
 `ALTER SUBSCRIPTION sub_from_us REFRESH PUBLICATION WITH (copy_data = false)`
 unless the peer genuinely has no rows for that table yet.
+
+#### Why US uses `copy_data = false` + a reconcile (SHO-648, 2026-12-01)
+
+US cannot use a plain refresh: the copy would bring US's own rows back from EU
+and fail on the primary key (the 2026-09-29 incident). But `copy_data = false`
+means an EU row written **before** the refresh is never copied — 537
+`shogo_credit_grants` lived only in EU after the v2.7.0 deploy. So the deploy now
+does three things, in this order, in `deploy-eu`:
+
+1. **EU, before its own refresh:** `check-eu-prerefresh-rows.sh` lists the
+   relations `REFRESH PUBLICATION` would newly add to `sub_from_us` and fails if
+   any of them already holds rows here. A copy would collide and leave
+   `sub_from_us` **disabled** (that is what the 20 `lifecycle_email_sends` rows
+   from EU's own `lifecycle-nurture` did on v2.7.0). The check runs while the
+   subscription is still enabled, so a blocked deploy leaves the mesh intact.
+2. **EU rollout waits:** the api ksvc is pinned to the image it already runs
+   during `Apply Kubernetes manifests`, so no region serves a new migration and
+   its crons until `Apply release images` — after the EU refresh, the EU tablesync
+   verify, the US refresh and the reconcile.
+3. **US, after the refresh:** the step snapshots `pg_subscription_rel` before and
+   after, then `reconcile-new-replicated-tables.sh` streams every EU row of each
+   newly added relation into `shogo_reconcile.stage` (UNLOGGED, outside `public`,
+   so it is in no publication) and merges it with
+   `INSERT … SELECT … ON CONFLICT (<pk>) DO NOTHING` inside a session that called
+   `pg_replication_origin_session_setup('pg_' || sub_from_eu.oid)`. That origin is
+   what makes `origin = none` on EU's `sub_from_us` decline to send the rows
+   straight back. It then asserts zero staged primary keys are missing on US.
+
+Re-running the reconcile by hand (safe, idempotent — it only inserts rows whose
+primary key is absent):
+
+```bash
+# 1. What did the last refresh add? (on US)
+kubectl --kubeconfig "$US_KUBECONFIG" exec -n "$NS" "$US_PRIMARY" -c postgres -- \
+  psql -U postgres -d shogo -tAc "
+    SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+    FROM pg_subscription_rel sr
+    JOIN pg_class c ON c.oid = sr.srrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE sr.srsubid = (SELECT oid FROM pg_subscription WHERE subname = 'sub_from_eu')
+    ORDER BY 1;" > /tmp/relations.txt
+
+# 2. Reconcile them (one schema.table per line; inspect the list first)
+US_KUBECONFIG="$US_KUBECONFIG" US_NS_SYSTEM="$NS" \
+EU_NS_SYSTEM="$NS" EU_PG_PRIMARY="<eu primary pod>" \
+  .github/scripts/reconcile-new-replicated-tables.sh /tmp/relations.txt
+```
+
+Both the refresh and the reconcile are fatal now — with `continue-on-error`
+removed, a failed reconcile stops the deploy before EU rolls out.
 
 ### 4. The 2026-10-22 incident (three lines)
 

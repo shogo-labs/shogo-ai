@@ -16,7 +16,11 @@
  *
  * Exactly-once: the lifecycle ledger claims `no_project_24h:<userId>:1`; a second
  * run (or a second pod) is a no-op. The body is wrapped in `withGlobalJobLock`
- * (`lifecycle-nurture`) so only one region runs the sweep per tick.
+ * (`lifecycle-nurture`) and registered `global`, so only the primary region
+ * runs the sweep while a mesh is active — the ledger alone is not enough,
+ * because it only dedupes once replication has caught up: on 2026-12-01
+ * (v2.7.0 deploy) EU ran the sweep before US's 20 `lifecycle_email_sends` rows
+ * had replicated and re-sent those same 20 emails.
  *
  * Local mode: `isEmailConfigured()` is false, so `runLifecycleNurture` returns
  * `{ skipped: 'email_not_configured' }` before any query or claim. No desktop
