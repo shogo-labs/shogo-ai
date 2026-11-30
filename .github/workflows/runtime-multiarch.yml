@@ -65,6 +65,30 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # Wait for this tag's Publish SDK run before building a tag's runtime chain
+  # (SHO-647): the workspace-deps build installs `@shogo-ai/*@<tag version>`, and
+  # on v2.7.0 that started while publish-sdk.yml was still uploading — the
+  # tarball 404'd, `bun install` failed. Skipped on main pushes, so the
+  # non-release graph is unchanged.
+  # ---------------------------------------------------------------------------
+  wait-for-sdk-publish:
+    name: Wait for Publish SDK
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Wait for the tag's Publish SDK run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/wait-for-sdk-publish.sh "${{ github.ref_name }}" "${{ github.sha }}"
+
+  # ---------------------------------------------------------------------------
   # Build the runtime chain natively, once per arch, and push the runtime image
   # BY DIGEST (no shared tag yet — the merge job assembles the manifest list).
   # base + workspace-deps are pushed under arch-suffixed intermediate tags so
@@ -72,6 +96,11 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: Build ${{ matrix.arch }}
+    needs: [wait-for-sdk-publish]
+    # `skipped` is every main push and every manual dispatch: only a tag waits.
+    if: |
+      always() &&
+      (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped')
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     strategy:
       fail-fast: false

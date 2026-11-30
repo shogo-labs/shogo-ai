@@ -565,6 +565,46 @@ jobs:
           cache-to: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:runtime-base,mode=max,image-manifest=true,oci-mediatypes=true
 
   # ===========================================================================
+  # Stage 1.4: Wait for this tag's Publish SDK run (SHO-647)
+  # ===========================================================================
+  # `publish-sdk.yml` and `deploy.yml` both trigger independently on the `v*`
+  # tag push, so on v2.7.0 the runtime rebuild started while the SDK was still
+  # publishing: `sdk-2.7.0.tgz` 404'd and `@shogo-ai/{cli,agent,voice}@2.7.0`
+  # did not exist yet, so `bun install` failed and every prod job after it was
+  # skipped.
+  #
+  # Every job that passes SHOGO_SDK_PIN_VERSION now waits for that publish run
+  # to finish successfully first. The gate is skipped (and the jobs accept
+  # `skipped`) whenever there is no release pin — staging/main pushes, dry
+  # runs — so their graph is unchanged.
+  #
+  # The registry probe in scripts/materialize-runtime-template.ts still waits
+  # for the tarballs and dependent packages: defence in depth for the last few
+  # seconds of CDN lag, and for anything else that pins a release SDK.
+  # ===========================================================================
+  wait-for-sdk-publish:
+    name: Wait for Publish SDK
+    runs-on: ubuntu-latest
+    needs: [resolve-config, detect-changes]
+    if: |
+      needs.resolve-config.result == 'success' &&
+      needs.detect-changes.result == 'success' &&
+      needs.detect-changes.outputs.release_sdk_pin != '' &&
+      needs.resolve-config.outputs.dry_run != 'true'
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Wait for the tag's Publish SDK run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/wait-for-sdk-publish.sh "${{ github.ref_name }}" "${{ github.sha }}"
+
+  # ===========================================================================
   # Stage 1.7: Build Workspace Deps Image
   # ===========================================================================
   # Bakes the JS workspace once per CI run: full `bun install` (uid 1001),
@@ -580,12 +620,20 @@ jobs:
   build-workspace-deps:
     name: Build Workspace Deps Image
     runs-on: ubuntu-24.04-arm
-    needs: [resolve-config, detect-changes]
+    needs: [resolve-config, detect-changes, wait-for-sdk-publish]
     # Runs whenever any matrix image is set to build. Docs doesn't consume
     # workspace-deps, but on a cache hit this rebuild is ~30s and we'd need
     # the matrix `if:` to special-case docs (matrix context isn't available
     # at job level), which gets ugly. Pay the small cost.
-    if: needs.detect-changes.outputs.has_changes == 'true'
+    #
+    # `skipped` from the publish gate is normal: it only runs on a release tag,
+    # and a main/staging push still builds this image exactly as before. A
+    # failed gate skips this job — and therefore the deploy — on purpose: the
+    # image pins the tag's SDK, which is not installable yet (SHO-647).
+    if: |
+      always() &&
+      (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped') &&
+      needs.detect-changes.outputs.has_changes == 'true'
     environment: ${{ needs.resolve-config.outputs.environment == 'production' && 'production-us' || needs.resolve-config.outputs.environment }}
     timeout-minutes: 30
 
@@ -655,16 +703,22 @@ jobs:
   # present) by that job. Running the two in parallel would race a pull of a
   # tag that does not exist yet; `skipped` is fine (has_changes=false, so the
   # tag already exists).
+  #
+  # It waits on wait-for-sdk-publish too (SHO-647): on v2.7.0 this job started
+  # while publish-sdk.yml was still uploading, so `sdk-2.7.0.tgz` 404'd and
+  # `bun install` failed the release. The gate waits for that publish run to
+  # finish successfully; `skipped` is fine (no release pin).
   # ===========================================================================
   rebuild-release-runtime:
     name: Rebuild runtime images pinned to the release SDK
     runs-on: ubuntu-24.04-arm
-    needs: [resolve-config, detect-changes, build-base-image]
+    needs: [resolve-config, detect-changes, build-base-image, wait-for-sdk-publish]
     if: |
       always() &&
       needs.resolve-config.result == 'success' &&
       needs.detect-changes.result == 'success' &&
       (needs.build-base-image.result == 'success' || needs.build-base-image.result == 'skipped') &&
+      (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped') &&
       needs.detect-changes.outputs.promote == 'true' &&
       needs.detect-changes.outputs.release_sdk_pin != '' &&
       needs.resolve-config.outputs.dry_run != 'true'

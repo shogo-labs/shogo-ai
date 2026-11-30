@@ -27,6 +27,18 @@
 # --wait-for`) — `npm publish` returning does not mean npm serves the version,
 # and that gap is what made v2.6.0/v2.6.1's runs red on ETARGET (SHO-522).
 #
+# "Serves the version" means INSTALLABLE, not listed (SHO-647): the version
+# document, its tarball, and every exactly-pinned `@shogo-ai/*` dependency.
+# On v2.7.0 all seven version documents answered 200 while `sdk-2.7.0.tgz`
+# still 404'd and `@shogo-ai/agent@2.7.0` did not exist, so this smoke check
+# went red on ETARGET/E404.
+#
+# deploy.yml and runtime-multiarch.yml now also wait for THIS workflow's run
+# for a `vX.Y.Z` tag to finish successfully before any release image pins the
+# tag's SDK (`.github/scripts/wait-for-sdk-publish.sh`). So if this run goes
+# red on a release: re-run its failed job, then re-run the deploy's failed
+# jobs — not the other way round.
+#
 # Why lockstep on the SDK tag?
 #   The packages were just split out and the surfaces are still
 #   moving in tandem. Independent versioning becomes worthwhile only
