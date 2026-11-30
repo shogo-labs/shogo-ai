@@ -1,5 +1,41 @@
 [
   {
+    "version": "2.7",
+    "slug": "v2-7",
+    "title": "Shogo 2.7",
+    "date": "2026-11-30",
+    "announce": true,
+    "intro": "Shogo 2.7 brings together everything shipped since 2.6.0. Every project gets its own storage with a CDN. Gemini 4 models join the list and can watch video. Desktop and cloud workspaces work together more smoothly, and the app opens and responds faster everywhere.",
+    "highlights": [
+      {
+        "title": "Storage and a CDN for every project",
+        "description": "Each project gets its own bucket with a CDN in front, so big images and videos stay out of your code and load fast.",
+        "icon": "server"
+      },
+      {
+        "title": "Gemini 4 models that watch video",
+        "description": "Carbon, Neon and Hydrogen join the model list, and Gemini models can now watch the videos you send them.",
+        "icon": "sparkles"
+      },
+      {
+        "title": "Desktop and cloud work as one",
+        "description": "A menu-bar icon for your chats, moving projects into a cloud workspace you already have, and remote chats that don't drop mid-turn.",
+        "icon": "layers"
+      },
+      {
+        "title": "Shogo credit",
+        "description": "Sign-up credit now has its own balance and pays for Hoshi models. When you pick another model, Shogo offers to switch you to Hoshi.",
+        "icon": "activity"
+      },
+      {
+        "title": "Faster to open, smoother to use",
+        "description": "The app opens faster on web and phone, publishing runs in the background, and team chat gets a Files tab and resizable panes.",
+        "icon": "rocket"
+      }
+    ],
+    "url": "https://docs.shogo.ai/changelog/v2-7"
+  },
+  {
     "version": "2.4",
     "slug": "v2-4",
     "title": "Shogo 2.4",
