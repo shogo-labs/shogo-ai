@@ -9,7 +9,13 @@ import { BUDDY_ANIMS, BUDDY_PRESET_IDS } from '@shogo/shared-app/buddy-assets'
 
 const ROOT = join(import.meta.dir, '../../assets/buddy')
 const MAP_FILE = join(import.meta.dir, '../buddy-assets.ts')
-/** The set must stay comfortably inside the app download. */
+/**
+ * The set must stay comfortably inside the app download. The main buddy is exported at 1080 px
+ * (SHO-646; ~11 MB) because the app and shogo.ai show it large, so it has its own allowance; the
+ * other presets stay on the 256 px export.
+ */
+const MAIN_PRESET = 'classic'
+const MAIN_BUDGET_BYTES = 14 * 1024 * 1024
 const BUDGET_BYTES = 30 * 1024 * 1024
 /**
  * How far the transparent rim may sit above the body beside it, in luminance (median over every
@@ -146,9 +152,16 @@ describe('buddy assets', () => {
     expect(readdirSync(ROOT).sort()).toEqual([...BUDDY_PRESET_IDS].sort())
   })
 
-  test('stays under the 30 MB budget', () => {
+  test('the main buddy stays under its 14 MB budget', () => {
+    let total = 0
+    for (const file of readdirSync(join(ROOT, MAIN_PRESET))) total += size(join(ROOT, MAIN_PRESET, file))
+    expect(total).toBeLessThan(MAIN_BUDGET_BYTES)
+  })
+
+  test('the other presets stay under the 30 MB budget', () => {
     let total = 0
     for (const preset of BUDDY_PRESET_IDS) {
+      if (preset === MAIN_PRESET) continue
       for (const file of readdirSync(join(ROOT, preset))) total += size(join(ROOT, preset, file))
     }
     expect(total).toBeLessThan(BUDGET_BYTES)
