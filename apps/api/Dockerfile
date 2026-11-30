@@ -160,6 +160,7 @@ RUN --mount=type=cache,target=/home/appuser/.bun/install/cache,uid=1001,gid=1001
 # import appears without a copy here — and without a copy the API exits at boot
 # with `Cannot find module` and the pod crash-loops:
 #   routes/local-user.ts, services/conversation*.ts -> src/buddy-look.ts
+#                                                  -> src/buddy-assets.ts
 #   lib/{meta-capi,checkout-conversions,signup-attribution}.ts
 #                                                  -> src/lib/conversion-events.ts
 #   lib/signup-intent.ts                           -> src/signup-intent.ts
@@ -167,6 +168,7 @@ RUN --mount=type=cache,target=/home/appuser/.bun/install/cache,uid=1001,gid=1001
 # earlier COPY would be root-owned and `bun install` (running as appuser) could
 # not link into them.
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/buddy-look.ts ./packages/shared-app/src/buddy-look.ts
+COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/buddy-assets.ts ./packages/shared-app/src/buddy-assets.ts
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/signup-intent.ts ./packages/shared-app/src/signup-intent.ts
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/lib/conversion-events.ts ./packages/shared-app/src/lib/conversion-events.ts
 
