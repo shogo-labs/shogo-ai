@@ -1055,6 +1055,42 @@ app.post('/shogo-credit', async (c) => {
   const signup = await import('../services/signup-credit.service')
   try {
     switch (body.op) {
+      case 'learn_reward': {
+        const reward = body.reward as Record<string, any> | undefined
+        if (
+          !reward ||
+          typeof reward.userId !== 'string' ||
+          typeof reward.courseId !== 'string' ||
+          typeof reward.amountUsd !== 'number' ||
+          typeof reward.workspaceId !== 'string' ||
+          typeof reward.linkedinMemberHash !== 'string' ||
+          typeof reward.linkedinPostUrn !== 'string'
+        ) {
+          return c.json(
+            {
+              error:
+                'reward { userId, courseId, amountUsd, workspaceId, linkedinMemberHash, linkedinPostUrn } required',
+            },
+            400,
+          )
+        }
+        // The reward belongs to the wallet we routed for; a different id would
+        // write one workspace's credit while claiming another's.
+        if (reward.workspaceId !== workspaceId) {
+          return c.json({ error: 'reward.workspaceId must match workspaceId' }, 400)
+        }
+        const learn = await import('../services/learn-reward-grant.service')
+        return c.json(
+          await learn.grantLearnRewardLocal({
+            userId: reward.userId,
+            courseId: reward.courseId,
+            amountUsd: reward.amountUsd,
+            workspaceId: reward.workspaceId,
+            linkedinMemberHash: reward.linkedinMemberHash,
+            linkedinPostUrn: reward.linkedinPostUrn,
+          }),
+        )
+      }
       case 'signup_grant': {
         if (typeof body.amountUsd !== 'number' || (body.toStage !== 1 && body.toStage !== 2)) {
           return c.json({ error: 'amountUsd (number) and toStage (1|2) required' }, 400)

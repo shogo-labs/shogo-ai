@@ -66,6 +66,7 @@ model User {
   starredProjects            StarredProject[]
   learnLessonCompletions     LearnLessonCompletion[]
   learnBadges                LearnBadge[]
+  learnRewards               LearnReward[]
   apiKeys                    ApiKey[]
   creatorProfile             CreatorProfile?
   signupAttribution          SignupAttribution?
@@ -5720,6 +5721,33 @@ model LearnBadge {
   @@unique([userId, badgeId])
   @@index([userId])
   @@map("learn_badges")
+}
+
+/// One LinkedIn share of a finished course, and the Shogo credit it paid
+/// (SHO-573). Mirrors `prisma/schema.prisma`.
+model LearnReward {
+  id                 String   @id @default(uuid())
+  userId             String
+  /// Course id from `LEARN_LESSONS`; `learnRewardUsd()` decides what it pays.
+  courseId           String
+  amountUsd          Float
+  /// The wallet the credit went to: `findSignupCreditWorkspaceId(userId)`.
+  workspaceId        String
+  /// Keyed handle of the LinkedIn member (OIDC `sub`) — never the raw id.
+  linkedinMemberHash String
+  linkedinPostUrn    String
+  /// `granted` or `revoked` (manual ops). Never spent/paid twice either way.
+  status             String   @default("granted")
+  createdAt          DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// One reward per learner per course, and one per LinkedIn account per course.
+  @@unique([userId, courseId])
+  @@unique([linkedinMemberHash, courseId])
+  @@index([userId])
+  @@index([workspaceId])
+  @@map("learn_rewards")
 }
 
 // =============================================================================

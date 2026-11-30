@@ -67,6 +67,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  // The stub writers read this at call time; leaving it set would make the
+  // module mock throw for every later file in the same test process.
+  localThrows = null
   if (previous === undefined) delete process.env.SHOGO_INTERNAL_SECRET
   else process.env.SHOGO_INTERNAL_SECRET = previous
 })
@@ -137,6 +140,24 @@ describe('POST /internal/shogo-credit', () => {
     expect(await res.json()).toEqual({ revokedUsd: 2 })
     expect(calls[0].fn).toBe('revokeSignupGrantLocal')
     expect(routed).toBe(0)
+  })
+
+  test('learn_reward validates the reward payload', async () => {
+    const reward = {
+      userId: 'u-1',
+      courseId: 'agents-for-everyone',
+      amountUsd: 5,
+      workspaceId: 'ws-1',
+      linkedinMemberHash: 'hash-1',
+      linkedinPostUrn: 'urn:li:share:1',
+    }
+    expect((await post({ op: 'learn_reward', workspaceId: 'ws-1' })).status).toBe(400)
+    expect((await post({ op: 'learn_reward', workspaceId: 'ws-1', reward: { userId: 'u-1' } })).status).toBe(400)
+    // The reward must be the wallet we routed for.
+    expect(
+      (await post({ op: 'learn_reward', workspaceId: 'ws-1', reward: { ...reward, workspaceId: 'ws-2' } })).status,
+    ).toBe(400)
+    expect(calls).toHaveLength(0)
   })
 
   test('answers 409 when this region is not the workspace home', async () => {

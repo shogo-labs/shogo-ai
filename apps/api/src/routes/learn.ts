@@ -59,6 +59,7 @@ import {
   XP,
   computeLearnStats,
   learnBadgeById,
+  learnCourseTitle,
   learnerDay,
   qualifyingBadges,
   type CompletionRow,
@@ -70,6 +71,7 @@ import {
   cleanCertificateName,
   learnCookieDomain,
   learnCookieHeader,
+  learnSiteOrigin,
   learnTokenFromHeaders,
   learnTokenNeedsRenewal,
   mintLearnBadgeShare,
@@ -81,6 +83,17 @@ import {
   verifyLearnCertificate,
   verifyLearnToken,
 } from '../lib/learn-token'
+import { learnRewardUsd } from '../config/learn-rewards'
+import {
+  completeLearnReward,
+  learnRewardRedirectUrl,
+  learnRewardSummary,
+  startLearnReward,
+  type LearnRewardEnv,
+  type LearnRewardRow,
+  type LinkedInShareApi,
+  type NewLearnReward,
+} from '../services/learn-reward.service'
 
 export const LEARN_COACH_USAGE_TAG = 'learn_coach'
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -127,7 +140,32 @@ export interface LearnRoutesDeps {
   listBadges: (userId: string) => Promise<Array<{ badgeId: string; earnedAt: Date }>>
   /** Insert badges; ones the learner already holds are left as they are. */
   awardBadges: (userId: string, badgeIds: string[]) => Promise<void>
+  /**
+   * LinkedIn share rewards (SHO-573). Absent = the offer is not mounted on this
+   * deployment (every reward route answers as if the switch were off).
+   */
+  rewards?: LearnRewardDeps
   now?: () => number
+}
+
+/**
+ * The I/O half of a reward claim. Everything policy-shaped (eligibility order,
+ * state signing, what gets posted) lives in `learn-reward.service.ts`; this is
+ * what the route file has to supply, and what the acceptance tests fake.
+ */
+export interface LearnRewardDeps {
+  isEnabled: () => Promise<boolean>
+  getLearner: (userId: string) => Promise<{ id: string; emailVerified: boolean } | null>
+  creditWorkspaceId: (userId: string) => Promise<string | null>
+  trustHold: (workspaceId: string, userId: string) => Promise<string | null>
+  findReward: (userId: string, courseId: string) => Promise<LearnRewardRow | null>
+  findRewardByMember: (memberHash: string, courseId: string) => Promise<LearnRewardRow | null>
+  listRewards: (userId: string) => Promise<LearnRewardRow[]>
+  grantReward: (input: NewLearnReward) => Promise<{ reward: LearnRewardRow; created: boolean }>
+  /** The 1200×627 badge preview for the course, or null when it cannot be read. */
+  thumbnail: (courseId: string) => Promise<Uint8Array | null>
+  linkedin: LinkedInShareApi
+  log?: (event: string, detail: Record<string, unknown>) => void
 }
 
 export interface CoachMessage {
@@ -468,7 +506,7 @@ export function learnRoutes(deps: LearnRoutesDeps) {
     }
     const { planId, enrollments } = await learnerState(learner.user.id)
     const g = await gamification(learner.user.id, enrollments, cleanTz(c.req.query('tz')))
-    type CourseState = LearnAccessDecision & { unlockedLessons?: string[]; progress?: { completedLessons: string[]; completedAt: string | null } }
+    type CourseState = LearnAccessDecision & { unlockedLessons?: string[]; progress?: { completedLessons: string[]; completedAt: string | null }; rewardUsd?: number }
     const courses: Record<string, CourseState> = {}
     for (const course of LEARN_COURSES) {
       const decision: CourseState = decideLearnAccess(course.access, { signedIn: true, level: g.level })
@@ -481,6 +519,15 @@ export function learnRoutes(deps: LearnRoutesDeps) {
         }
       }
       courses[course.id] = decision
+    }
+    // What each finished, unclaimed course pays while the offer is switched on.
+    const rewardRows = deps.rewards ? await deps.rewards.listRewards(learner.user.id) : []
+    const rewards = learnRewardSummary(rewardRows)
+    if (deps.rewards && (await deps.rewards.isEnabled())) {
+      for (const course of LEARN_COURSES) {
+        const rewardUsd = learnRewardUsd(course.id)
+        if (rewardUsd !== null && !rewards[course.id]) courses[course.id].rewardUsd = rewardUsd
+      }
     }
     const next = learnLevel(g.level + 1)
     return c.json({
@@ -501,8 +548,87 @@ export function learnRoutes(deps: LearnRoutesDeps) {
         perks: { freeExpertAttempt: g.soloFounderBuyer },
       },
       levelUp: g.levelUp,
+      rewards,
       catalog: { badges: LEARN_BADGES, ranks: RANKS, levels: LEARN_LEVELS },
     })
+  })
+
+  /**
+   * The reward claim's I/O, with the learning-state part filled in here: the
+   * same `computeLearnStats(...).coursesCompleted` that awards the badge decides
+   * eligibility, so a learner can never be paid for a course they did not finish.
+   */
+  function rewardEnv(): LearnRewardEnv | null {
+    const rewards = deps.rewards
+    if (!rewards) return null
+    const env: LearnRewardEnv = {
+      now,
+      isEnabled: rewards.isEnabled,
+      getLearner: rewards.getLearner,
+      creditWorkspaceId: rewards.creditWorkspaceId,
+      trustHold: rewards.trustHold,
+      coursesCompleted: async (userId) => {
+        const { enrollments } = await learnerState(userId)
+        const g = await gamification(userId, enrollments, null)
+        return g.stats.coursesCompleted
+      },
+      courseTitle: (courseId) => learnCourseTitle(courseId),
+      findReward: rewards.findReward,
+      findRewardByMember: rewards.findRewardByMember,
+      listRewards: rewards.listRewards,
+      grantReward: rewards.grantReward,
+      badgeShareUrl: async (userId, courseId) => {
+        // The server builds the link the post points at: the course's graduate
+        // badge share page, minted here so the browser never supplies a URL.
+        const badgeId = `course-${courseId}`
+        const held = (await deps.listBadges(userId)).find((b) => b.badgeId === badgeId)
+        const user = await deps.getUser(userId)
+        const name = cleanCertificateName(user?.name) || 'Shogo learner'
+        const id = mintLearnBadgeShare({
+          userId,
+          badgeId,
+          name,
+          earnedAt: Math.floor((held?.earnedAt ?? new Date(now())).getTime() / 1000),
+        })
+        return new URL(`/share/b/${id}`, learnSiteOrigin()).toString()
+      },
+      thumbnail: rewards.thumbnail,
+      linkedin: rewards.linkedin,
+      log: rewards.log ?? (() => {}),
+    }
+    return env
+  }
+
+  app.post('/reward/start', async (c) => {
+    c.header('Cache-Control', 'no-store')
+    const learner = await resolveLearner(c)
+    if (!learner) return c.json({ error: 'Sign in with your Shogo account to claim this reward.' }, 401)
+    const env = rewardEnv()
+    if (!env) return c.json({ error: 'Sharing rewards are not available right now.' }, 503)
+    const body = (await c.req.json().catch(() => null)) as { courseId?: unknown; text?: unknown } | null
+    const result = await startLearnReward(env, {
+      userId: learner.user.id,
+      courseId: body?.courseId,
+      text: body?.text,
+    })
+    if (!result.ok) return c.json({ error: result.message, code: result.code }, result.status)
+    return c.json({ url: result.url })
+  })
+
+  app.get('/linkedin/callback', async (c) => {
+    c.header('Cache-Control', 'no-store')
+    const origin = learnSiteOrigin()
+    const learner = await resolveLearner(c)
+    if (!learner) return c.redirect(learnRewardRedirectUrl(origin, 'bad_state', ''))
+    const env = rewardEnv()
+    if (!env) return c.redirect(learnRewardRedirectUrl(origin, 'off', ''))
+    const result = await completeLearnReward(env, {
+      userId: learner.user.id,
+      code: c.req.query('code') ?? null,
+      state: c.req.query('state') ?? null,
+      error: c.req.query('error') ?? null,
+    })
+    return c.redirect(learnRewardRedirectUrl(origin, result.reason, result.courseId))
   })
 
   app.post('/coach', async (c) => {
