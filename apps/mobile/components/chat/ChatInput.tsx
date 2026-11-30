@@ -668,6 +668,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
   const ezActive = bridge?.ezModeActive ?? false;
 
   const textInputRef = useRef<TextInput>(null);
+  const mentionOverlayRef = useRef<View>(null);
   const inputValueRef = useRef("");
   // Set below once `insertReferences` exists; the drop zone calls the latest one.
   const referenceDropRef = useRef<(refs: ChatReferenceInput[], skipped: string[]) => void>(() => {});
@@ -2676,6 +2677,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
               mirror MUST match the TextInput's font/line-height/padding or the
               pills drift off the words. */}
               <View
+                ref={mentionOverlayRef}
                 pointerEvents="none"
                 className={cn(
                   "absolute top-0 bottom-0 left-0 right-0 overflow-hidden px-4",
@@ -2688,14 +2690,18 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                   style={[
                     {
                       color: "transparent",
-                      transform: [{ translateY: -overlayScrollY }],
+                      transform:
+                        Platform.OS === "web"
+                          ? undefined
+                          : [{ translateY: -overlayScrollY }],
                       fontSize: composerFontSize,
                       lineHeight: composerLineHeight,
                     },
                     Platform.OS === "web"
                       ? ({
                           whiteSpace: "pre-wrap",
-                          wordBreak: "break-word",
+                          wordBreak: "normal",
+                          overflowWrap: "break-word",
                         } as any)
                       : null,
                   ]}
@@ -2736,6 +2742,10 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                       </Text>
                     )
                   )}
+                  {/* Preserve the web textarea's trailing blank line in the mirror. */}
+                  {Platform.OS === "web" &&
+                    composerDisplayValue.endsWith("\n") &&
+                    "\u200b"}
                 </Text>
               </View>
 
@@ -2753,10 +2763,21 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                   );
                 }}
                 onScroll={(e) => {
-                  // Keep the inline-mention overlay aligned once the box scrolls.
-                  setOverlayScrollY(
-                    (e.nativeEvent as any)?.contentOffset?.y ?? 0
-                  );
+                  if (Platform.OS === "web") {
+                    // Mirror scrolling on the overlay itself so its highlight
+                    // stays attached to the same text without waiting for React.
+                    const input = textInputRef.current as unknown as
+                      | HTMLTextAreaElement
+                      | null;
+                    const overlay = mentionOverlayRef.current as unknown as
+                      | HTMLDivElement
+                      | null;
+                    if (input && overlay) overlay.scrollTop = input.scrollTop;
+                  } else {
+                    setOverlayScrollY(
+                      (e.nativeEvent as any)?.contentOffset?.y ?? 0
+                    );
+                  }
                 }}
                 onSubmitEditing={handleSubmitEditing}
                 onKeyPress={(e: any) => {
