@@ -59,4 +59,5 @@ done
 wait
 
 python3 "$HERE/stills.py" "$OUT"
+python3 "$HERE/check_edges.py" "$OUT"
 echo "exported $(find "$OUT" -name '*.webp' | wc -l | tr -d ' ') files, $(du -sh "$OUT" | cut -f1)"
