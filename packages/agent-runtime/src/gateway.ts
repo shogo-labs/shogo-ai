@@ -4269,7 +4269,7 @@ export class AgentGateway {
     // Multi-layer context compaction pipeline (Layers 1-4)
     //
     // One cap, in one place: the resolved model's real window minus the
-    // output/buffer reserve, capped at AGENT_AUTOCOMPACT_TOKENS (235k). Until
+    // output/buffer reserve, capped at AGENT_AUTOCOMPACT_TOKENS (300k). Until
     // SHO-96 nothing ever set the window, so a 1M-window haiku/opus turn was
     // budgeted at 200k while the provider accepted 400k, and summarization —
     // which could only run at a turn boundary anyway — never fired mid-turn.
@@ -4301,8 +4301,9 @@ export class AgentGateway {
     // if the turn is resuming after a wait long enough that the prompt cache
     // is already cold (SHO-259) — summarizing then costs no cache and makes
     // the full write the next request pays smaller. The idle path keeps a
-    // floor: below it the kept tail is the whole context, so a summary would
-    // fold nothing and only lose detail.
+    // floor (`idleCompactFloorTokens`: 150k, and never below the kept tail):
+    // an idle conversation under it is never summarized, because folding it
+    // would only lose detail (SHO-641).
     const contextBeforeLayer4 = this.sessionManager.estimateTokens(session)
     // Live status for a compaction whose summarizer calls are running. Without
     // it a 350k head is 2–5 minutes of a turn that has visibly not started
@@ -4330,7 +4331,7 @@ export class AgentGateway {
     const idleCompaction =
       idleCompactAfterMs > 0 &&
       idleGapMs > idleCompactAfterMs &&
-      contextBeforeLayer4 > this.sessionManager.compactionTailBudgetTokens
+      contextBeforeLayer4 > this.sessionManager.idleCompactFloorTokens
     if (contextBeforeLayer4 > this.sessionManager.autocompactThreshold || idleCompaction) {
       const compactionTrigger = idleCompaction ? 'idle' : 'pre-turn'
       const fileStateSummary = this.fileStateCache.size > 0
@@ -5145,10 +5146,11 @@ export class AgentGateway {
         // A gap longer than this between two model calls means the loop was off
         // the model (a `wait`, a blocking subagent/project call, a long `exec`)
         // and the prompt cache is cold, so summarizing costs no cache and makes
-        // the next full write smaller (SHO-259). Floor: below it the kept tail
-        // is the whole context, so a summary would only lose detail.
+        // the next full write smaller (SHO-259). Floor: an idle conversation
+        // under 150k (or the kept tail, if larger) is never summarized — there
+        // is nothing to save and the summary would only lose detail (SHO-641).
         idleCompactAfterMs: resolveIdleCompactAfterMs(),
-        idleCompactFloorTokens: this.sessionManager.compactionTailBudgetTokens,
+        idleCompactFloorTokens: this.sessionManager.idleCompactFloorTokens,
         summarize: (head, previousSummary) => this.sessionManager.summarizeHead(head, previousSummary),
         // Say "Summarizing…" before the calls run, with how many calls are
         // coming, so the user sees the reason the turn has not answered yet.

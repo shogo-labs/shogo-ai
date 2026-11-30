@@ -114,6 +114,7 @@ const PURPOSE: Record<string, string> = {
   READONLY_ROOTS: 'JSON array of roots mounted read-only.',
   AGENT_THINKING_LEVEL: 'Default reasoning effort for turns.',
   AGENT_BASIC_THINKING_LEVEL: 'Reasoning effort for `basic` agent mode.',
+  AGENT_IDLE_COMPACT_FLOOR_TOKENS: 'Smallest context the idle rule will summarize, in tokens. Defaults to `150000`: an idle conversation under it is never summarized.',
   SHOGO_RUNTIME_REVISION: 'Commit the image was built from. Baked in at build time.',
   DRAIN_TIMEOUT_MS: 'How long SIGTERM waits for in-flight streams. See [Lifecycle](#lifecycle).',
   SHOGO_LFS_CONCURRENT_TRANSFERS: 'In-flight `git lfs push` transfers. Defaults to `2` (capped at `16`) so a small VM does not buffer eight objects at once.',

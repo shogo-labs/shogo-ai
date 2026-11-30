@@ -157,7 +157,7 @@ the table does not list, or the table lists one the code no longer reads.
 
 <!-- BEGIN GENERATED ENV TABLE -->
 
-The runtime reads 183 environment variables. This table is generated from the source by
+The runtime reads 184 environment variables. This table is generated from the source by
 `scripts/gen-runtime-env-doc.ts`; a test fails when the code and the table disagree.
 
 | Variable | Standalone | Default | Purpose |
@@ -169,6 +169,7 @@ The runtime reads 183 environment variables. This table is generated from the so
 | `AGENT_BASIC_THINKING_LEVEL` | off unless set | — | Reasoning effort for `basic` agent mode. |
 | `AGENT_DIR` | optional | `/app/workspace` | — |
 | `AGENT_EMBEDDING_MODEL` | off unless set | — | Embedding model your endpoint serves. Unset means the index and memory use FTS only. |
+| `AGENT_IDLE_COMPACT_FLOOR_TOKENS` | optional | — | Smallest context the idle rule will summarize, in tokens. Defaults to `150000`: an idle conversation under it is never summarized. |
 | `AGENT_IDLE_COMPACT_MINUTES` | optional | — | — |
 | `AGENT_INLOOP_CONTEXT_BUDGET_TOKENS` | optional | — | — |
 | `AGENT_MAX_AUTO_CONTINUATIONS` | optional | `3` | — |

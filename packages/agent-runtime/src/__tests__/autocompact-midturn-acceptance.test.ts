@@ -219,7 +219,9 @@ describe('SHO-96 acceptance', () => {
 
   // ---------------------------------------------------------------- AC 4
   test('AC4: one transcript row per compaction, and the session is really compacted', async () => {
-    const r = await runTurn({ name: 'ac4', toolCalls: 60 })
+    // Sized for two compactions at the 300k cap (SHO-641): the turn has to
+    // refill ~180k after the first one (300k cap, ~120k kept tail).
+    const r = await runTurn({ name: 'ac4', toolCalls: 120, charsPerResult: 60_000 })
     const autoFrames = r.compactionFrames.filter((f: any) => f.data.trigger === 'auto')
     // A long turn compacts more than once now that the cap is enforced on every
     // call; each one must be its own row.
@@ -262,7 +264,8 @@ describe('SHO-96 acceptance', () => {
 
   // ---------------------------------------------------------------- AC 7
   test('AC7: one prefix rewrite per compaction, byte-identical in between', async () => {
-    const r = await runTurn({ name: 'ac7', toolCalls: 60 })
+    // Same 300k-cap sizing as AC4: at least two compactions in one turn.
+    const r = await runTurn({ name: 'ac7', toolCalls: 120, charsPerResult: 60_000 })
     const prefixOf = (json: string) => JSON.stringify(JSON.parse(json).slice(0, 2))
     const prefixes = r.payloads.map(prefixOf)
     const compactions = r.compactionFrames.filter((f: any) => f.data.trigger === 'auto').length
