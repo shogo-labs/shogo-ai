@@ -672,6 +672,22 @@ export const OPENAI_TERMINAL_EVENT_RE =
   /(?:^|\n)data:\s*\[DONE\]|(?:^|\n)data:\s*\{\s*"error"|(?:^|\n)data:[^\n]*"finish_reason"\s*:\s*"(?!null)[a-zA-Z_]+"/
 
 /**
+ * Terminal markers on OpenAI's **Responses** API (`/v1/responses`), which ends
+ * with a named event rather than `[DONE]`:
+ *
+ *     event: response.completed
+ *     data: {"type":"response.completed","response":{…whole response…}}
+ *
+ * `response.incomplete` (a `max_output_tokens` stop) and `response.failed` are
+ * the other two ways it closes a body. Without this dialect every finished
+ * GPT-5.x turn looked truncated and got a retryable error frame appended
+ * (SHO-644). The `data:` line carries the entire response, which is why the
+ * scan has to see each chunk rather than an 8 KB tail.
+ */
+export const OPENAI_RESPONSES_TERMINAL_EVENT_RE =
+  /(?:^|\n)event:\s*response\.(?:completed|incomplete|failed)|(?:^|\n)data:[^\n]*"type"\s*:\s*"response\.(?:completed|incomplete|failed)"/
+
+/**
  * The ways Google's *native* `generateContent` SSE ends a body on its own
  * terms. There are three, and the OpenAI markers match none of them — which
  * made a completed native video turn look truncated and get retried:
@@ -689,7 +705,7 @@ export const GOOGLE_NATIVE_TERMINAL_EVENT_RE =
   /(?:^|\n)data:\s*\{\s*"error"|(?:^|\n)data:[^\n]*"finishReason"\s*:\s*"(?!FINISH_REASON_UNSPECIFIED)[A-Z_]+"|(?:^|\n)data:[^\n]*"blockReason"\s*:\s*"[A-Z_]+"/
 
 /** How an upstream SSE body announces the end of its stream. */
-export type SseTerminalDialect = 'anthropic' | 'openai' | 'google-native'
+export type SseTerminalDialect = 'anthropic' | 'openai' | 'openai-responses' | 'google-native'
 
 export function scanForTerminalEvent(
   buffer: string,
@@ -699,6 +715,11 @@ export function scanForTerminalEvent(
     return GOOGLE_NATIVE_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
   }
   if (dialect === 'openai') return OPENAI_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  if (dialect === 'openai-responses') {
+    // The Responses API names its own end events; TERMINAL_EVENT_RE keeps a
+    // mid-stream `{"type":"error"}` counting as an end, as it does elsewhere.
+    return OPENAI_RESPONSES_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  }
   return TERMINAL_EVENT_RE.test(buffer)
 }
 
@@ -904,6 +925,14 @@ function sseErrorFrame(dialect: 'anthropic' | 'openai', payload: StreamErrorPayl
 }
 
 /**
+ * Characters carried over from the previous chunk when scanning for a terminal
+ * event. It only has to cover the longest marker (an `event:` / `data:` prefix
+ * plus a response event name), so a marker split across a chunk boundary is
+ * still seen; keep it small so the scan stays linear in the stream's length.
+ */
+const TERMINAL_SCAN_CARRY_CHARS = 512
+
+/**
  * Wrap an upstream SSE body so that (a) mid-stream disconnects surface as
  * explicit `event: error` frames, and (b) an idle upstream does not cause
  * intermediate proxies to drop the TCP connection.
@@ -936,6 +965,7 @@ export function wrapSseForErrorVisibility(
   const dialect = options.dialect ?? 'anthropic'
   const terminal = options.terminal ?? dialect
   let tailBuffer = ''
+  let scanCarry = ''
   let sawTerminalEvent = false
   let chunkCount = 0
   let totalBytes = 0
@@ -1029,10 +1059,16 @@ export function wrapSseForErrorVisibility(
             totalBytes += value.byteLength
             lastChunkAt = Date.now()
             const text = decoder.decode(value, { stream: true })
-            tailBuffer = (tailBuffer + text).slice(-8192)
-            if (!sawTerminalEvent && scanForTerminalEvent(tailBuffer, terminal)) {
-              sawTerminalEvent = true
+            // Scan the new chunk plus a short carry-over from the previous one,
+            // *before* any trimming: a terminal marker at the start of a single
+            // 100 KB+ line (a Responses API `response.completed` carries the
+            // whole response) would otherwise be sliced away unseen (SHO-644).
+            if (!sawTerminalEvent) {
+              const scanned = scanCarry + text
+              if (scanForTerminalEvent(scanned, terminal)) sawTerminalEvent = true
+              else scanCarry = scanned.slice(-TERMINAL_SCAN_CARRY_CHARS)
             }
+            tailBuffer = (tailBuffer + text).slice(-8192)
             controller.enqueue(value)
           }
         }
@@ -7109,6 +7145,11 @@ export function aiProxyRoutes() {
         {
           providerLabel: 'openai-responses',
           dialect: 'openai',
+          // The wire shape of the frames we write is OpenAI's, but the upstream
+          // ends on `response.completed` / `response.incomplete` / `response.failed`
+          // — not `[DONE]` — so the truncation guard needs the Responses dialect
+          // or every finished GPT-5.x turn is flagged truncated (SHO-644).
+          terminal: 'openai-responses',
           signal: c.req.raw.signal,
           headers: {
             'X-Proxy-Provider': modelConfig.provider,
