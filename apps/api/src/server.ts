@@ -208,7 +208,8 @@ import { createLinkedInShareApi, unconfiguredLinkedInShareApi } from './services
 import { LEARN_REWARDS_SETTING_KEY, LINKEDIN_TIMEOUT_MS } from './config/learn-rewards'
 import { learnRewardThumbnailUrl } from './services/learn-reward.service'
 import { learnSiteOrigin } from './lib/learn-token'
-import { grantShogoCredit } from './services/shogo-credit.service'
+import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
+import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
 import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
 import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
@@ -1089,32 +1090,20 @@ const learnDeps: LearnRoutesDeps = {
       prisma.learnReward.findUnique({ where: { linkedinMemberHash_courseId: { linkedinMemberHash, courseId } } }) as any,
     listRewards: (userId) => prisma.learnReward.findMany({ where: { userId } }) as any,
     grantReward: async (input) => {
-      try {
-        // The row and the ledger entry land together or not at all: a reward with
-        // no credit, or credit with no proof of the post, is the worse failure.
-        const reward = await prisma.$transaction(async (tx) => {
-          const row = await tx.learnReward.create({ data: input })
-          await grantShogoCredit(
-            {
-              workspaceId: row.workspaceId,
-              amountUsd: row.amountUsd,
-              source: 'learn_reward',
-              sourceRef: row.id,
-              expiresAt: null,
-            },
-            tx,
-          )
-          return row
-        })
-        return { reward: reward as any, created: true }
-      } catch (err: any) {
-        if (err?.code !== 'P2002') throw err
-        // A racing callback got there first; that claim already paid.
-        const existing = await prisma.learnReward.findUnique({
-          where: { userId_courseId: { userId: input.userId, courseId: input.courseId } },
-        })
-        if (!existing) throw err
-        return { reward: existing as any, created: false }
+      // The reward row and its credit are home-region owned (SHO-639): this runs
+      // the write here only when this region is the wallet's home region, and
+      // otherwise forwards it. It never falls back to a local write, so a
+      // forwarding failure surfaces as grant_failed rather than a second copy.
+      const reply = await runInCreditHomeRegion<LearnRewardGrantReply>(
+        input.workspaceId,
+        'learn_reward',
+        { reward: input },
+        () => grantLearnRewardLocal(input),
+      )
+      // The reply crosses the wire with ISO dates; hand the callback real ones.
+      return {
+        reward: { ...reply.reward, createdAt: new Date(reply.reward.createdAt) },
+        created: reply.created,
       }
     },
     thumbnail: async (courseId) => {

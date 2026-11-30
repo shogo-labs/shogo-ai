@@ -1029,6 +1029,108 @@ app.post('/billing/provision', async (c) => {
   }
 })
 
+/**
+ * POST /api/internal/shogo-credit
+ *
+ * Single-writer Shogo credit for a workspace, performed in the region that owns
+ * `shogo_credit_grants` and `usage_wallets`. Called by a region that is NOT the
+ * workspace's `homeRegion` for the writers that can terminate anywhere: the
+ * LinkedIn reward callback, the email-verification release, and admin
+ * approve/revoke (pinned to the primary).
+ *
+ * Each op runs only the *local* writer — it never routes again, so a forwarded
+ * write cannot ping-pong. Every op is idempotent (grant refs, stage markers), so
+ * a retried forward pays once. Authenticated by `SHOGO_INTERNAL_SECRET`.
+ */
+app.post('/shogo-credit', async (c) => {
+  if (!hasInternalSecret(c)) return c.json({ error: 'Unauthorized' }, 401)
+
+  const body = (await c.req.json().catch(() => null)) as Record<string, any> | null
+  if (!body || typeof body.op !== 'string' || typeof body.workspaceId !== 'string') {
+    return c.json({ error: 'Invalid shogo-credit params' }, 400)
+  }
+  const workspaceId: string = body.workspaceId
+  const now = internalDate(body.now)
+
+  const signup = await import('../services/signup-credit.service')
+  try {
+    switch (body.op) {
+      case 'learn_reward': {
+        const reward = body.reward as Record<string, any> | undefined
+        if (
+          !reward ||
+          typeof reward.userId !== 'string' ||
+          typeof reward.courseId !== 'string' ||
+          typeof reward.amountUsd !== 'number' ||
+          typeof reward.workspaceId !== 'string' ||
+          typeof reward.linkedinMemberHash !== 'string' ||
+          typeof reward.linkedinPostUrn !== 'string'
+        ) {
+          return c.json(
+            {
+              error:
+                'reward { userId, courseId, amountUsd, workspaceId, linkedinMemberHash, linkedinPostUrn } required',
+            },
+            400,
+          )
+        }
+        // The reward belongs to the wallet we routed for; a different id would
+        // write one workspace's credit while claiming another's.
+        if (reward.workspaceId !== workspaceId) {
+          return c.json({ error: 'reward.workspaceId must match workspaceId' }, 400)
+        }
+        const learn = await import('../services/learn-reward-grant.service')
+        return c.json(
+          await learn.grantLearnRewardLocal({
+            userId: reward.userId,
+            courseId: reward.courseId,
+            amountUsd: reward.amountUsd,
+            workspaceId: reward.workspaceId,
+            linkedinMemberHash: reward.linkedinMemberHash,
+            linkedinPostUrn: reward.linkedinPostUrn,
+          }),
+        )
+      }
+      case 'signup_grant': {
+        if (typeof body.amountUsd !== 'number' || (body.toStage !== 1 && body.toStage !== 2)) {
+          return c.json({ error: 'amountUsd (number) and toStage (1|2) required' }, 400)
+        }
+        const granted = await signup.grantPromoCreditLocal({
+          workspaceId,
+          amountUsd: body.amountUsd,
+          toStage: body.toStage,
+          now,
+        })
+        return c.json({ granted })
+      }
+      case 'signup_approve':
+        return c.json(await signup.approveSignupGrantLocal({ workspaceId, now }))
+      case 'signup_revoke':
+        return c.json(await signup.revokeSignupGrantLocal({ workspaceId }))
+      default:
+        return c.json({ error: `Unknown shogo-credit op: ${body.op}` }, 400)
+    }
+  } catch (err: any) {
+    if (err?.code === 'shogo_credit_not_in_home_region') {
+      // The write belongs to another region: this pod is not the single writer
+      // for that workspace, so it must not touch the rows. 409, not 500 — the
+      // caller's data is fine, its routing is not.
+      return c.json({ error: 'shogo_credit_not_in_home_region', workspaceId }, 409)
+    }
+    console.error('[Internal] shogo-credit failed:', err?.message ?? err)
+    return c.json({ error: 'shogo_credit_failed' }, 500)
+  }
+})
+
+/** An ISO `now` from a forwarding peer, or the current time when absent/invalid. */
+function internalDate(value: unknown): Date {
+  if (typeof value === 'string') {
+    const parsed = new Date(value)
+    if (!Number.isNaN(parsed.getTime())) return parsed
+  }
+  return new Date()
+}
+
 /** Constant-time check of the shared cross-region secret (`SHOGO_INTERNAL_SECRET`). */
 function hasInternalSecret(c: { req: { header(name: string): string | undefined } }): boolean {
   const expected = process.env.SHOGO_INTERNAL_SECRET

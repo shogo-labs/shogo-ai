@@ -22,6 +22,10 @@ import {
   approveSignupCredit,
   revokeSignupCredit,
 } from '../services/signup-credit.service'
+import {
+  isShogoCreditHomeRegionUnavailable,
+  ShogoCreditHomeRegionRejectedError,
+} from '../services/shogo-credit-home-region'
 import { banUser, unbanUser } from '../services/abuse/ban'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -43,6 +47,22 @@ function linkKinds(
 function adminUserIdOf(c: Context): string | null {
   const id = (c.get('auth') as { userId?: unknown } | undefined)?.userId
   return typeof id === 'string' && id ? id : null
+}
+
+/**
+ * A credit write the admin is waiting on failed. The workspace lives in one
+ * region (usually not this one, which is pinned to the primary), so say when
+ * that region is down: nothing was written and the click can be retried, which a
+ * generic 500 hides. A definitive refusal is surfaced with its own status.
+ */
+function creditWriteFailure(c: Context, err: unknown) {
+  if (isShogoCreditHomeRegionUnavailable(err)) {
+    return c.json({ ok: false, error: 'home_region_unavailable' }, 503)
+  }
+  if (err instanceof ShogoCreditHomeRegionRejectedError) {
+    return c.json({ ok: false, error: 'home_region_rejected', status: err.status, detail: err.detail }, 502)
+  }
+  return null
 }
 
 export function adminSignupRiskRoutes() {
@@ -200,8 +220,14 @@ export function adminSignupRiskRoutes() {
     const adminUserId = adminUserIdOf(c)
     if (!adminUserId) return c.json({ ok: false, error: 'unauthorized' }, 401)
     const userId = c.req.param('userId')
-    const result = await approveSignupCredit({ userId, adminUserId })
-    return c.json({ ok: true, ...result })
+    try {
+      const result = await approveSignupCredit({ userId, adminUserId })
+      return c.json({ ok: true, ...result })
+    } catch (err) {
+      const failure = creditWriteFailure(c, err)
+      if (failure) return failure
+      throw err
+    }
   })
 
   /** POST /api/admin/signup-risk/:userId/revoke — zero remaining credit, stop releases. */
@@ -209,8 +235,14 @@ export function adminSignupRiskRoutes() {
     const adminUserId = adminUserIdOf(c)
     if (!adminUserId) return c.json({ ok: false, error: 'unauthorized' }, 401)
     const userId = c.req.param('userId')
-    const result = await revokeSignupCredit({ userId, adminUserId, reviewDecision: 'revoked' })
-    return c.json({ ok: true, ...result })
+    try {
+      const result = await revokeSignupCredit({ userId, adminUserId, reviewDecision: 'revoked' })
+      return c.json({ ok: true, ...result })
+    } catch (err) {
+      const failure = creditWriteFailure(c, err)
+      if (failure) return failure
+      throw err
+    }
   })
 
   /**
