@@ -1489,6 +1489,10 @@ jobs:
           if [ -n "${{ secrets.WHATSAPP_META_APP_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_SECRET="${{ secrets.WHATSAPP_META_APP_SECRET }}"); fi
           if [ -n "${{ secrets.WHATSAPP_ES_CONFIG_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_ES_CONFIG_ID="${{ secrets.WHATSAPP_ES_CONFIG_ID }}"); fi
           if [ -n "${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_WEBHOOK_VERIFY_TOKEN="${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}"); fi
+          # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Unset keeps
+          # the reward offer off; LINKEDIN_REDIRECT_URI is a plain overlay value.
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_ID="${{ secrets.LINKEDIN_CLIENT_ID }}"); fi
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_SECRET="${{ secrets.LINKEDIN_CLIENT_SECRET }}"); fi
 
           kubectl create secret generic api-secrets \
             --namespace=${{ env.NS_SYSTEM }} \
@@ -2242,6 +2246,10 @@ jobs:
           if [ -n "${{ secrets.WHATSAPP_META_APP_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_SECRET="${{ secrets.WHATSAPP_META_APP_SECRET }}"); fi
           if [ -n "${{ secrets.WHATSAPP_ES_CONFIG_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_ES_CONFIG_ID="${{ secrets.WHATSAPP_ES_CONFIG_ID }}"); fi
           if [ -n "${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_WEBHOOK_VERIFY_TOKEN="${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}"); fi
+          # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Unset keeps
+          # the reward offer off; LINKEDIN_REDIRECT_URI is a plain overlay value.
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_ID="${{ secrets.LINKEDIN_CLIENT_ID }}"); fi
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_SECRET="${{ secrets.LINKEDIN_CLIENT_SECRET }}"); fi
 
           kubectl create secret generic api-secrets \
             --namespace=${{ env.NS_SYSTEM }} \
