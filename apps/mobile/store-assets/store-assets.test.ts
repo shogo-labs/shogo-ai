@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Shogo Technologies, Inc.
+/**
+ * The store set has hard limits: a wrong pixel size or an eleventh slot is a
+ * rejection at upload, not a style note. These tests check the spec in
+ * slides.json and, when the PNGs are present, the files themselves.
+ */
+import { describe, expect, test } from 'bun:test'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+
+interface Device {
+  width: number
+  height: number
+  store: 'ios' | 'play'
+  capture: string
+  head: string
+  bezel: string
+  radius: string
+}
+interface Slide {
+  id: string
+  kind: 'hero' | 'capture'
+  headline: string
+  spare?: boolean
+  screen?: string
+  component?: string
+}
+interface SlidesFile {
+  devices: Record<string, Device>
+  slides: Slide[]
+  storeOrder: Record<'ios' | 'play', string[]>
+  blocked: Array<{ id: string; reason: string }>
+  featureGraphic: { file: string; width: number; height: number; dir: string }
+}
+
+const spec: SlidesFile = JSON.parse(readFileSync(join(HERE, 'slides.json'), 'utf8'))
+const byId = new Map(spec.slides.map((s) => [s.id, s]))
+
+/** App Store Connect / Play console limits, per device slot. */
+const STORE_SLOTS: Record<string, { width: number; height: number; max: number }> = {
+  'ios-6.9': { width: 1290, height: 2796, max: 10 },
+  'ipad-13': { width: 2064, height: 2752, max: 10 },
+  'play-phone': { width: 1080, height: 1920, max: 8 },
+}
+
+function pngSize(path: string): { width: number; height: number } {
+  const buf = readFileSync(path)
+  if (buf.toString('latin1', 1, 4) !== 'PNG') throw new Error(`${path} is not a PNG`)
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+}
+
+describe('store-assets spec', () => {
+  test('every device renders at the size its store requires', () => {
+    expect(Object.keys(spec.devices).sort()).toEqual(Object.keys(STORE_SLOTS).sort())
+    for (const [name, device] of Object.entries(spec.devices)) {
+      const slot = STORE_SLOTS[name]
+      expect({ name, width: device.width, height: device.height }).toEqual({ name, width: slot.width, height: slot.height })
+      // A capture's own size differs from the canvas (1290×2796 phone inside a
+      // 1290×2796 slide), so the capture folder name is the only thing tied to
+      // the simulator, not the canvas.
+      expect(device.capture).toBe(name)
+      expect(device.store === 'ios' || device.store === 'play').toBe(true)
+    }
+  })
+
+  test('each store gets no more slides than it accepts, in the approved order', () => {
+    for (const [store, order] of Object.entries(spec.storeOrder)) {
+      const max = store === 'ios' ? 10 : 8
+      expect(order.length).toBeGreaterThan(0)
+      expect(order.length).toBeLessThanOrEqual(max)
+      expect(new Set(order).size).toBe(order.length)
+      for (const id of order) expect(byId.has(id)).toBe(true)
+      for (const id of order) expect(byId.get(id)!.spare).toBeUndefined()
+    }
+  })
+
+  test('both stores open on the buddy hero', () => {
+    expect(byId.get(spec.storeOrder.ios[0])!.kind).toBe('hero')
+    expect(byId.get(spec.storeOrder.play[0])!.kind).toBe('hero')
+  })
+
+  test('every non-hero slide says which real screen a capture shows', () => {
+    for (const slide of spec.slides) {
+      if (slide.kind === 'hero') continue
+      expect({ id: slide.id, screen: !!slide.screen }).toEqual({ id: slide.id, screen: true })
+      expect({ id: slide.id, component: !!slide.component }).toEqual({ id: slide.id, component: true })
+      expect(slide.component).toMatch(/^(apps\/mobile\/)?(components|app)\//)
+    }
+  })
+
+  test('spares are marked as such and stay out of the order', () => {
+    const inOrder = new Set([...spec.storeOrder.ios, ...spec.storeOrder.play])
+    for (const slide of spec.slides) {
+      if (!slide.spare) continue
+      expect({ id: slide.id, inOrder: inOrder.has(slide.id) }).toEqual({ id: slide.id, inOrder: false })
+      expect(slide.headline.trim().length).toBeGreaterThan(0)
+    }
+  })
+
+  test('a slide held out of the set says why, and is not in the order', () => {
+    // Nothing is dropped silently: the reason is what the next re-shoot needs.
+    for (const hold of spec.blocked) {
+      expect({ id: hold.id, known: byId.has(hold.id) }).toEqual({ id: hold.id, known: true })
+      expect(hold.reason.length).toBeGreaterThan(40)
+      for (const order of Object.values(spec.storeOrder)) expect(order).not.toContain(hold.id)
+    }
+  })
+
+  test('the feature graphic is Play’s 1024×500', () => {
+    expect(spec.featureGraphic.width).toBe(1024)
+    expect(spec.featureGraphic.height).toBe(500)
+    expect(spec.featureGraphic.dir).toBe('play')
+  })
+})
+
+describe('rendered store assets', () => {
+  for (const [name, slot] of Object.entries(STORE_SLOTS)) {
+    const dir = join(HERE, 'out', name)
+    const expected = spec.storeOrder[spec.devices[name].store]
+
+    test(`${name}: out/ is a complete set at ${slot.width}×${slot.height}`, () => {
+      if (!existsSync(dir)) return // not rendered on this checkout (needs native captures)
+      const files = readdirSync(dir).filter((f) => f.endsWith('.png')).sort()
+      expect(files).toEqual(expected.map((_, i) => `${String(i + 1).padStart(2, '0')}.png`))
+      expect(files.length).toBeLessThanOrEqual(slot.max)
+      for (const file of files) {
+        expect({ file, ...pngSize(join(dir, file)) }).toEqual({ file, width: slot.width, height: slot.height })
+      }
+    })
+  }
+
+  test('play: the feature graphic is 1024×500', () => {
+    const file = join(HERE, 'out', spec.featureGraphic.dir, `${spec.featureGraphic.file}.png`)
+    if (!existsSync(file)) return
+    expect(pngSize(file)).toEqual({ width: 1024, height: 500 })
+  })
+
+  test('the hero art is the matted cut-out, not a full-page render', () => {
+    // Slide 1 composites this PNG on the slide's own background, which is how
+    // the studio floor shadow and light halo stay out of the frame: only a
+    // transparent cut-out can do that, and only the cut-out is small enough to
+    // keep the 30 MB PNG set out of the repo.
+    const hero = join(HERE, 'assets', 'buddy-hero.png')
+    expect(existsSync(hero)).toBe(true)
+    const buf = readFileSync(hero)
+    expect(buf.length).toBeLessThan(1_500_000)
+    const { width, height } = pngSize(hero)
+    expect(height).toBeGreaterThanOrEqual(1200)
+    // A standing buddy: taller than it is wide.
+    expect(height).toBeGreaterThan(width * 1.5)
+  })
+})

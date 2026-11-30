@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shogo store frames</title>
+<link rel="stylesheet" href="../assets/fonts/skema-pro-display/stylesheet.css">
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100vw; height: 100vh; overflow: hidden; background: #050505; }
+body { font-family: 'Skema Pro Display', system-ui, -apple-system, 'Helvetica Neue', sans-serif; -webkit-font-smoothing: antialiased; color: #fff; }
+
+/* One slide = headline above, one real capture below. Nothing else. */
+.frame { position: relative; width: 100vw; height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  background: radial-gradient(110vw 70vh at 50% 75%, #1a1612 0%, #050505 75%); }
+.head { flex: none; padding: 9.4vh 7vw 0; text-align: center; }
+.head h1 { font-weight: 600; font-size: var(--head, 9.4vw); line-height: 1.06; letter-spacing: -0.03em; }
+.stage { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; padding: 4.4vh 0 4.8vh; }
+
+/* The capture is the whole screen, so the shell is only a bezel + shadow. */
+.device { position: relative; flex: none; padding: var(--bezel, 0.9vw); background: linear-gradient(160deg, #3a3a3c, #0b0b0b 55%, #2a2a2c);
+  border-radius: var(--radius, 5.4vw); box-shadow: 0 4vw 14vw rgba(0,0,0,.72), 0 0 0 1px rgba(255,255,255,.06); }
+.device img { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: calc(var(--radius, 5.4vw) - var(--bezel, 0.9vw)); background: #0c0c0c; }
+
+/* Slide 1 — the 3D buddy, matted onto the dark background. No phone. */
+.hero { position: relative; width: 100vw; height: 100vh; overflow: hidden;
+  background: radial-gradient(90vw 60vh at 50% 62%, #2b1a08 0%, #070605 72%); }
+.hero .mark { position: absolute; top: 10.4vh; left: 50%; transform: translateX(-50%); height: 9.5vh; z-index: 3; }
+.hero .bud { position: absolute; left: 50%; transform: translateX(-50%); bottom: -5.5vh; height: 79vh; z-index: 2;
+  filter: drop-shadow(0 2.4vw 6vw rgba(0,0,0,.55)); }
+.hero .bloom { position: absolute; left: 50%; width: 46vw; height: 46vw; top: 13vh; transform: translateX(-50%);
+  background: radial-gradient(circle, rgba(255,170,70,.42) 0%, rgba(255,150,60,.14) 42%, transparent 70%); z-index: 1; }
+
+/* Play feature graphic — 1024×500, same art direction as slide 1. */
+.fg { position: relative; width: 100vw; height: 100vh; overflow: hidden;
+  background: radial-gradient(60vw 130vh at 78% 70%, #2b1a08 0%, #070605 74%); }
+.fg .bloom { position: absolute; right: 15vw; top: 2vh; width: 34vw; height: 34vw;
+  background: radial-gradient(circle, rgba(255,170,70,.34) 0%, rgba(255,150,60,.1) 44%, transparent 72%); z-index: 1; }
+.fg .bud { position: absolute; right: 9vw; bottom: 4vh; height: 84vh; z-index: 2;
+  filter: drop-shadow(0 1.6vw 4vw rgba(0,0,0,.5)); }
+.fg .mark { position: absolute; left: 7vw; top: 50%; transform: translateY(-50%); height: 11vh; z-index: 3; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const q = new URLSearchParams(location.search);
+const slide = q.get('slide') || 'hero';
+const device = q.get('device') || 'ios-6.9';
+const shot = q.get('shot') || '';
+const arw = Number(q.get('arw') || 1290);
+const arh = Number(q.get('arh') || 2796);
+
+const headline = q.get('headline') || '';
+const headSize = q.get('head') || '';
+const bezel = q.get('bezel') || '';
+const radius = q.get('radius') || '';
+
+const root = document.getElementById('root');
+const escape = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+
+if (slide === 'hero') {
+  root.innerHTML = `<div class="hero">
+    <div class="bloom"></div>
+    <img class="bud" src="assets/buddy-hero.png" alt="">
+    <img class="mark" src="assets/shogo-logo-words-white.svg" alt="Shogo">
+  </div>`;
+} else if (slide === 'feature') {
+  root.innerHTML = `<div class="fg">
+    <div class="bloom"></div>
+    <img class="bud" src="assets/buddy-hero.png" alt="">
+    <img class="mark" src="assets/shogo-logo-words-white.svg" alt="Shogo">
+  </div>`;
+} else {
+  root.innerHTML = `<div class="frame" ${headSize ? `style="--head:${headSize}"` : ''}>
+    <div class="head"><h1>${escape(headline).replace(/\n/g, '<br>')}</h1></div>
+    <div class="stage"><div class="device" ${[bezel && `--bezel:${bezel}`, radius && `--radius:${radius}`].filter(Boolean).join(';')}>
+      <img src="${shot}" alt="">
+    </div></div>
+  </div>`;
+}
+
+/**
+ * Size the device from the actual stage box, so one frame works for a 9:19.5
+ * phone and a 3:4 tablet without hard-coding either. Width is capped at 84vw
+ * (the bezel + shadow stay inside the canvas); height fills what the headline
+ * left over, minus the bezel.
+ */
+function layout() {
+  const stage = document.querySelector('.stage');
+  const el = document.querySelector('.device');
+  if (!stage || !el) return;
+  const bezelPx = parseFloat(getComputedStyle(el).paddingLeft) || 0;
+  const maxW = innerWidth * 0.84 - bezelPx * 2;
+  const maxH = stage.clientHeight - parseFloat(getComputedStyle(stage).paddingTop) - parseFloat(getComputedStyle(stage).paddingBottom) - bezelPx * 2;
+  let w = maxW;
+  let h = (w * arh) / arw;
+  if (h > maxH) { h = maxH; w = (h * arw) / arh; }
+  el.style.width = `${Math.round(w + bezelPx * 2)}px`;
+  el.style.height = `${Math.round(h + bezelPx * 2)}px`;
+}
+layout();
+addEventListener('resize', layout);
+document.fonts && document.fonts.ready.then(layout);
+</script>
+</body>
+</html>

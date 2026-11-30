@@ -1,0 +1,165 @@
+{
+  "$comment": "One entry per slide: the headline that sits above the capture, the app screen it shows, and the raw capture file per device. Captures are native simulator/emulator screenshots (see .maestro/store-captures.yaml + .github/workflows/store-captures.yml); this file never points at a web build or a mock-up. Output numbering follows storeOrder.",
+  "devices": {
+    "ios-6.9": {
+      "width": 1290,
+      "height": 2796,
+      "head": "9.2vw",
+      "bezel": "0.95vw",
+      "radius": "5.6vw",
+      "store": "ios",
+      "capture": "ios-6.9"
+    },
+    "ipad-13": {
+      "width": 2064,
+      "height": 2752,
+      "head": "8.4vw",
+      "bezel": "1.1vw",
+      "radius": "3.4vw",
+      "store": "ios",
+      "capture": "ipad-13"
+    },
+    "play-phone": {
+      "width": 1080,
+      "height": 1920,
+      "head": "9.2vw",
+      "bezel": "0.95vw",
+      "radius": "5.6vw",
+      "store": "play",
+      "capture": "play-phone"
+    }
+  },
+  "featureGraphic": {
+    "file": "feature-graphic",
+    "width": 1024,
+    "height": 500,
+    "dir": "play"
+  },
+  "slides": [
+    {
+      "id": "hero",
+      "kind": "hero",
+      "headline": "",
+      "screen": "No phone. The rendered 3D buddy the app ships, matted onto the slide's own background.",
+      "component": "apps/mobile/assets/buddy/classic/*.webp (rendered from the same set)"
+    },
+    {
+      "id": "build",
+      "kind": "capture",
+      "headline": "Build apps\njust by asking",
+      "screen": "Project chat: the ask, \"Worked for …\", the reply, then the project's live preview pane.",
+      "component": "components/chat/ChatPanel.tsx, components/canvas/CanvasWebView.tsx"
+    },
+    {
+      "id": "week",
+      "kind": "capture",
+      "headline": "Your whole week,\nsorted in one ask",
+      "screen": "Personal chat: an agent reply with the week as a markdown table, plus the real Google Calendar tool rows.",
+      "component": "components/chat/MarkdownText.tsx, components/chat/ToolCallDisplay.tsx"
+    },
+    {
+      "id": "approve",
+      "kind": "capture",
+      "headline": "Nothing goes out\nwithout your OK",
+      "screen": "Team chat: an agent's drafted email in EmailCard — \"Nothing is sent until someone approves it\" with Send / Edit / Discard.",
+      "component": "components/team-chat/EmailCard.tsx"
+    },
+    {
+      "id": "receipt",
+      "kind": "capture",
+      "headline": "Snap a receipt.\nIt's filed.",
+      "screen": "Chat: a user message with a photo attachment, then the agent's markdown table reply and its Google Sheets tool row.",
+      "component": "components/chat/ChatPanel.tsx (photo attachment), components/chat/MarkdownText.tsx"
+    },
+    {
+      "id": "trip",
+      "kind": "capture",
+      "headline": "Plan the trip.\nSkip the 40 tabs.",
+      "screen": "Chat: an agent reply with the itinerary in markdown and a GenerateImageWidget image of the city.",
+      "component": "components/chat/turns/GenerateImageWidget.tsx, components/chat/MarkdownText.tsx"
+    },
+    {
+      "id": "numbers",
+      "kind": "capture",
+      "headline": "Know your numbers\nbefore coffee",
+      "screen": "Chat: an agent reply with last week's numbers as a markdown table and the one-line insight.",
+      "component": "components/chat/MarkdownText.tsx"
+    },
+    {
+      "id": "voice",
+      "kind": "capture",
+      "headline": "Just say\nwhat you need",
+      "screen": "Chat with the composer mid-dictation: VoiceWaveform while text is being spoken (no voice-mode orb — that overlay is web-only).",
+      "component": "components/chat/useVoiceInput.ts, components/chat/VoiceWaveform.tsx"
+    },
+    {
+      "id": "leads",
+      "kind": "capture",
+      "headline": "Every lead answered\nin minutes",
+      "screen": "Chat: the agent's message, then real Gmail send and Calendar create tool rows and its markdown follow-up.",
+      "component": "components/chat/ToolCallDisplay.tsx, components/chat/MarkdownText.tsx"
+    },
+    {
+      "id": "connect",
+      "kind": "capture",
+      "headline": "Connects to the\napps you use",
+      "screen": "Settings → Integrations with the demo workspace's connections really connected.",
+      "component": "components/settings/IntegrationsTab.tsx"
+    },
+    {
+      "id": "wake",
+      "kind": "capture",
+      "headline": "Wake up to\nfinished work",
+      "screen": "Personal chat: the overnight summary as a markdown table.",
+      "component": "components/chat/MarkdownText.tsx"
+    },
+    {
+      "id": "buddy",
+      "kind": "capture",
+      "headline": "Pick the buddy\nthat's you",
+      "spare": true,
+      "screen": "The \"Dress up your Shogo\" sheet with the 12 presets.",
+      "component": "components/island/buddy/BuddyCustomizer.tsx via components/personal/BuddyLookSheet.tsx"
+    }
+  ],
+  "storeOrder": {
+    "ios": [
+      "hero",
+      "build",
+      "week",
+      "receipt",
+      "trip",
+      "numbers",
+      "leads",
+      "wake"
+    ],
+    "play": [
+      "hero",
+      "build",
+      "week",
+      "receipt",
+      "trip",
+      "numbers",
+      "leads",
+      "wake"
+    ]
+  },
+  "blocked": [
+    {
+      "id": "approve",
+      "reason": "The drafted-email card lives on a mailbox conversation (components/team-chat/EmailCard.tsx renders blocks.email off the mail API). Seeding a mailbox + its domain is its own task; the slide returns once the seed can write one."
+    },
+    {
+      "id": "connect",
+      "reason": "Needs the demo workspace's real integration connections (Settings → Integrations), which means seeded credential rows the app resolves through the integration gateway — not something a capture run can fake."
+    },
+    {
+      "id": "voice",
+      "reason": "Dictation only reads in a still if the composer is mid-utterance, which needs real microphone input on the simulator. Dropped in favour of the overnight slide."
+    },
+    {
+      "id": "buddy",
+      "reason": "The 'Dress up your Shogo' sheet is worth a slide once a capture run can navigate Profile → buddy. Keep it as the spare for the next re-shoot."
+    }
+  ]
+}

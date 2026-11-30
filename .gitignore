@@ -161,6 +161,12 @@ apps/mobile/ios/
 !apps/desktop/resources/tray/*.png
 # PWA install icons the web manifest points at (/manifest.json, SHO-405).
 !apps/mobile/public/icon-*.png
+# App Store / Play screenshots (SHO-645). The raw captures are gitignored (see
+# `captures/` above); the rendered, store-sized PNGs and slide 1's buddy cut-out
+# are the artefact the listing is built from, so they are committed on purpose.
+!apps/mobile/store-assets/assets/*.png
+!apps/mobile/store-assets/out/
+!apps/mobile/store-assets/out/**/*.png
 tests/
 
 .dynamic-app-runtimes/
@@ -203,6 +209,11 @@ load-tests/results/
 load-tests/reports/
 load-tests/.env
 load-tests/venv/
+
+# Raw native screenshots for the store listing (SHO-645). The Maestro run
+# writes them; only the rendered, store-sized PNGs under
+# apps/mobile/store-assets/out/ are committed.
+apps/mobile/store-assets/captures/
 
 # Code signing certificates
 *.p12
