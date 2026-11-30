@@ -50,6 +50,13 @@ Run it on its own after touching the keyer:
 python3 apps/mobile/scripts/buddy-assets/check_edges.py apps/mobile/assets/buddy
 ```
 
+`check_edges.py` only runs while exporting, so `lib/__tests__/buddy-assets.test.ts`
+carries the same measurement into CI: it decodes every shipped still and avatar
+(Bun cannot decode an animated WebP, so the stills — keyed from the same idle
+frame — stand in for the loops) and fails when the rim is more than +6 above the
+body it borders. It fails on the pre-SHO-642 set, so a hand-edited or stale
+export cannot land unnoticed.
+
 `--lossy 0` is required: the package's `bin/gifsicle` is a Linux binary and dies
 with `Exec format error` on macOS, so `clip2gif.py` must run without it and only
 the `.webp` is kept. Needs `ffmpeg`, `python3` with `pillow`, `numpy`, `scipy`.
