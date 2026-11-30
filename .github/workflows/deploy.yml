@@ -630,8 +630,15 @@ jobs:
     # and a main/staging push still builds this image exactly as before. A
     # failed gate skips this job — and therefore the deploy — on purpose: the
     # image pins the tag's SDK, which is not installable yet (SHO-647).
+    #
+    # `always()` opts out of the implicit success() gate, so the two needs this
+    # job actually reads are re-stated: without them a failed resolve-config
+    # would no longer stop it, and it would run with an empty `environment:` and
+    # ocir_registry. Same shape as rebuild-release-runtime (SHO-647 QA).
     if: |
       always() &&
+      needs.resolve-config.result == 'success' &&
+      needs.detect-changes.result == 'success' &&
       (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped') &&
       needs.detect-changes.outputs.has_changes == 'true'
     environment: ${{ needs.resolve-config.outputs.environment == 'production' && 'production-us' || needs.resolve-config.outputs.environment }}

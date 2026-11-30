@@ -209,6 +209,29 @@ describe('a release deploy waits for its own SDK publish (SHO-647)', () => {
     }
   })
 
+  test('a job that opts out of success() still guards the config it reads', () => {
+    // `always()` replaces the implicit success() gate, so every other need the
+    // job reads has to be re-stated. `build-workspace-deps` shipped without them
+    // and would have run on a failed resolve-config with an empty
+    // `environment:` and ocir_registry (SHO-647 QA) — the same shape
+    // rebuild-release-runtime already had.
+    const jobs = workflowJobs(deploy)
+    for (const name of ['build-workspace-deps', 'rebuild-release-runtime']) {
+      const head = jobHead(jobs[name])
+      expect(head).toContain('always()')
+      expect(head).toContain("needs.resolve-config.result == 'success'")
+      expect(head).toContain("needs.detect-changes.result == 'success'")
+    }
+  })
+
+  test('runtime-multiarch never starts a build on a cancelled run', () => {
+    // `concurrency: cancel-in-progress` cancels superseded runs; `always()`
+    // would ignore that and start the big arm-runners build anyway.
+    const build = jobHead(workflowJobs(multiarch).build)
+    expect(build).toContain('!cancelled()')
+    expect(build).not.toContain('always()')
+  })
+
   test('runtime-multiarch gates its tag build on the same publish run', () => {
     const jobs = workflowJobs(multiarch)
     expect(Object.keys(jobs)).toContain('wait-for-sdk-publish')

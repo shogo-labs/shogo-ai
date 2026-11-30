@@ -98,8 +98,12 @@ jobs:
     name: Build ${{ matrix.arch }}
     needs: [wait-for-sdk-publish]
     # `skipped` is every main push and every manual dispatch: only a tag waits.
+    # This opts out of the implicit success() gate so a skipped need is fine,
+    # but still honours cancellation: `concurrency: cancel-in-progress` above
+    # supersedes older runs and a cancelled run must not start the big arm
+    # builds (SHO-647 QA note).
     if: |
-      always() &&
+      !cancelled() &&
       (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped')
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     strategy:
