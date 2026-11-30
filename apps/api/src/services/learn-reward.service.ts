@@ -31,6 +31,12 @@ import {
 } from '../config/learn-rewards'
 import { learnLinkedinMemberHash, mintLearnRewardState, verifyLearnRewardState } from '../lib/learn-token'
 
+/**
+ * `ShogoCreditHomeRegionUnavailableError.code` (SHO-639), matched by value so
+ * this module keeps its injected-everything shape and never imports prisma.
+ */
+const HOME_REGION_UNAVAILABLE = 'shogo_credit_home_region_unavailable'
+
 export interface LearnRewardRow {
   id: string
   userId: string
@@ -340,6 +346,10 @@ export async function completeLearnReward(
       courseId,
       postUrn,
       error: err?.message ?? String(err),
+      // The wallet's home region could not take the write: nothing was written
+      // anywhere (a forwarding caller never falls back locally), so ops can tell
+      // this apart from a DB failure and retry it once the region is back.
+      ...(err?.code === HOME_REGION_UNAVAILABLE ? { homeRegion: 'unavailable' } : {}),
     })
     return { reason: 'grant_failed', courseId, postUrl: postUrlFor(postUrn), amountUsd: null }
   }

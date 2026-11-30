@@ -27,6 +27,7 @@
 
 import { prisma } from '../lib/prisma'
 import { normalizePublicModelId } from './public-models.service'
+import { assertShogoCreditHomeRegion } from './shogo-credit-home-region'
 
 /** Where a grant came from. Stored as a plain string (validated here). */
 export type ShogoCreditGrantSource = 'signup' | 'learn_reward' | 'admin'
@@ -136,6 +137,10 @@ export interface GrantShogoCreditParams {
  * twice (unique index → P2002).
  *
  * Pass `tx` to grant inside a caller's transaction (SHO-573 does).
+ *
+ * Only the workspace's home region may write its grants, so this refuses to run
+ * elsewhere (`ShogoCreditNotInHomeRegionError`) — callers route the write to
+ * the home region instead of falling back to a local one.
  */
 export async function grantShogoCredit(
   params: GrantShogoCreditParams,
@@ -146,6 +151,7 @@ export async function grantShogoCredit(
   if (amount <= 0) {
     throw new Error('grantShogoCredit: amountUsd must be positive')
   }
+  await assertShogoCreditHomeRegion(workspaceId)
   try {
     return await tx.shogoCreditGrant.create({
       data: { workspaceId, source, sourceRef, amountUsd: amount, remainingUsd: amount, expiresAt },
@@ -218,12 +224,15 @@ export async function spendShogoCredit(
  * Zero every live grant from one source and mark it revoked. Used by the
  * signup-risk admin path: a revoked signup cannot spend, and a later approval
  * can grant again (the "owed" maths reads the sum of unrevoked grants).
+ *
+ * Home-region owned like a grant: refused outside it.
  */
 export async function revokeShogoCredit(
   params: { workspaceId: string; source: ShogoCreditGrantSource; now?: Date },
   tx: ShogoCreditClient = prisma,
 ): Promise<number> {
   const now = params.now ?? new Date()
+  await assertShogoCreditHomeRegion(params.workspaceId)
   const live = await tx.shogoCreditGrant.findMany({
     where: { workspaceId: params.workspaceId, source: params.source, revokedAt: null, remainingUsd: { gt: 0 } },
     select: { id: true, remainingUsd: true },

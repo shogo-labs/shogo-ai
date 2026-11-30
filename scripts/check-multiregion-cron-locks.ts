@@ -373,7 +373,7 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     key: 'ShogoCreditGrant.(source,sourceRef)',
     category: 'request_scoped',
     reason:
-      'SHO-572: the ref embeds the workspace id (`signup:<workspaceId>:stage1`, a LinkedIn share ref), so a duplicate key can only ever collide inside one workspace\'s own grants — never across tenants. Debits are home-routed inside the billing transaction that already home-routed the wallet, and a grant writer in another region inserts the same key into the same workspace, which `grantShogoCredit` treats as the same grant (P2002 → existing row) instead of a second payout.',
+      'SHO-572, corrected by SHO-639: the ref embeds the workspace id (`signup:<workspaceId>:stage1`, a LinkedIn share ref), so a duplicate key can only ever collide inside one workspace\'s own grants — never across tenants. Every writer now goes to the workspace\'s home region (signup, verification, admin approve/revoke and ban forward through `POST /api/internal/shogo-credit`; debits are home-routed inside the billing transaction that already home-routed the wallet), and `grantShogoCredit` refuses to run outside it, so two regions cannot race the same key at all. Within the home region a repeat insert hits the unique index and `grantShogoCredit` treats it as the same grant (P2002 → existing row) instead of a second payout.',
   },
   // --- random secrets / cryptographically-unique tokens --------------------
   {
@@ -681,13 +681,13 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     key: 'LearnReward.(courseId,userId)',
     category: 'request_scoped',
     reason:
-      "Written only by the learner's own GET /api/learn/linkedin/callback, in the transaction that also grants the credit. One row per learner per course is the payout idempotency key: the second insert gets P2002 and the route reads the existing row instead of paying again. No cron touches it.",
+      "Written only in the wallet workspace's home region, by `grantLearnRewardLocal`: the LinkedIn callback runs it directly when it is served there and otherwise forwards it via `POST /api/internal/shogo-credit` (`routeToHomeRegion`), so a peer region never inserts. One row per learner per course is the payout idempotency key: the second insert gets P2002 and the route reads the existing row instead of paying again. No cron touches it.",
   },
   {
     key: 'LearnReward.(courseId,linkedinMemberHash)',
     category: 'request_scoped',
     reason:
-      "Same write path. One reward per LinkedIn account per course stops a second Shogo account claiming the same share; the hash is keyed on the OIDC sub and the check happens before the post is published, so a race narrows to the one row two callbacks can both read. No cron touches it.",
+      "Same write path, same home region. One reward per LinkedIn account per course stops a second Shogo account claiming the same share; the hash is keyed on the OIDC sub and the check happens before the post is published, so a race narrows to the one row two callbacks can both read. No cron touches it.",
   },
   {
     key: 'LiveSessionMeter.sessionId',

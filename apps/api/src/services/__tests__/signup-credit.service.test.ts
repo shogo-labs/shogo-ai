@@ -12,7 +12,7 @@
  * hits the same unique-key path production does. `usage_wallets` keeps only the
  * stage marker and the expiry anchor.
  */
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 type Row = Record<string, any>
 const DAY = 24 * 60 * 60 * 1000
@@ -171,7 +171,11 @@ mock.module('../../lib/prisma', () => ({ prisma: prismaDouble }))
 mock.module('../billing.service', () => ({
   allocateFreeWallet: async (workspaceId: string) => wallets.get(workspaceId) ?? newWallet(workspaceId),
 }))
+// Keep the real module's other exports: `shogo-credit.service` reaches the
+// home-region writer, which also imports `getPeer` / `isMultiRegionActive`.
+const regionReal = await import('../../lib/region')
 mock.module('../../lib/region', () => ({
+  ...regionReal,
   homeWorkspaceIds: async (ids: string[]) =>
     homeFilter === null ? null : new Set(ids.filter((id) => homeFilter!.has(id))),
 }))
@@ -220,6 +224,12 @@ beforeEach(() => {
   riskState.features = { ...CLEAN }
   members.push({ id: 'm-1', userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
   users.set('u-1', { id: 'u-1', email: 'alice@company.io', emailVerified: false })
+})
+
+// `homeFilter` is a module-level mock: leaving it set after the last test would
+// make every later file in the same `bun test` process look multi-region.
+afterAll(() => {
+  homeFilter = null
 })
 
 function seedAssessment(decision: string, email = 'alice@company.io') {

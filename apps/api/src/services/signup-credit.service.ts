@@ -28,6 +28,7 @@ import {
   grantedShogoCreditUsd,
   revokeShogoCredit,
 } from './shogo-credit.service'
+import { runInCreditHomeRegion } from './shogo-credit-home-region'
 import { homeWorkspaceIds } from '../lib/region'
 import { invalidateSignupTrustHold } from '../lib/signup-trust'
 import {
@@ -79,11 +80,36 @@ function signupExpiry(now: Date): Date {
 
 /**
  * Add the signup credit for a stage as a Shogo credit grant and advance the
+ * stage marker, in the workspace's home region.
+ *
+ * `usage_wallets.promoCreditStage` (the stage marker) and the grant row are both
+ * home-region owned, so the whole operation moves — not only the insert. The
+ * signup hook runs in the region that just created the workspace, so it usually
+ * writes locally; a verification link can be served anywhere and is forwarded.
+ */
+export async function grantPromoCredit(params: {
+  workspaceId: string
+  amountUsd: number
+  toStage: typeof STAGE_INITIAL | typeof STAGE_FULL
+  now?: Date
+}): Promise<boolean> {
+  const now = params.now ?? new Date()
+  const reply = await runInCreditHomeRegion<{ granted: boolean }>(
+    params.workspaceId,
+    'signup_grant',
+    { amountUsd: params.amountUsd, toStage: params.toStage, now: now.toISOString() },
+    async () => ({ granted: await grantPromoCreditLocal({ ...params, now }) }),
+  )
+  return reply.granted === true
+}
+
+/**
+ * Add the signup credit for a stage as a Shogo credit grant and advance the
  * stage marker. The expiry is anchored to the first grant (stage 0 -> n) and is
  * not extended by later stages.
  * Returns true if this call granted anything.
  */
-export async function grantPromoCredit(params: {
+export async function grantPromoCreditLocal(params: {
   workspaceId: string
   amountUsd: number
   toStage: typeof STAGE_INITIAL | typeof STAGE_FULL
@@ -273,6 +299,9 @@ export async function releaseSignupCreditOnVerification(params: {
  * of revokes, so the amount owed is simply the total minus what is already
  * granted; once approved it is 0 and a repeat approval is a no-op. Expired
  * credit gets a fresh expiry.
+ *
+ * The workspace half (wallet + grant) is home-region owned and routed; the
+ * user-scoped writes stay here, on whichever region took the admin request.
  */
 export async function approveSignupCredit(params: {
   userId: string
@@ -281,38 +310,15 @@ export async function approveSignupCredit(params: {
 }): Promise<{ granted: boolean; grantedUsd: number }> {
   const now = params.now ?? new Date()
   const workspaceId = await findSignupCreditWorkspaceId(params.userId)
-  let grantedUsd = 0
-  if (workspaceId) {
-    await allocateFreeWallet(workspaceId)
-    const wallet = await prisma.usageWallet.findUnique({
-      where: { workspaceId },
-      select: { promoCreditExpiresAt: true },
-    })
-    const alreadyGranted = await grantedShogoCreditUsd(prisma, workspaceId, 'signup')
-    const owed = Math.max(0, SIGNUP_CREDIT_TOTAL_USD - alreadyGranted)
-    if (owed > 0) {
-      const live = wallet?.promoCreditExpiresAt && new Date(wallet.promoCreditExpiresAt).getTime() > now.getTime()
-      const expiresAt = live ? new Date(wallet!.promoCreditExpiresAt!) : signupExpiry(now)
-      // One grant per approval slot: the ref counts the signup grants already on
-      // this workspace, so two concurrent approvals compute the same ref and
-      // `grantShogoCredit` pays once (P2002 → existing row).
-      const priorGrants = await prisma.shogoCreditGrant.count({
-        where: { workspaceId, source: 'signup' },
-      })
-      const grant = await grantShogoCredit({
+  const result = workspaceId
+    ? await runInCreditHomeRegion<{ granted: boolean; grantedUsd: number }>(
         workspaceId,
-        amountUsd: owed,
-        source: 'signup',
-        sourceRef: `signup:${workspaceId}:admin:${priorGrants}`,
-        expiresAt,
-      })
-      if (grant.amountUsd > 0) grantedUsd = grant.amountUsd
-      await prisma.usageWallet.update({
-        where: { workspaceId },
-        data: { promoCreditStage: STAGE_FULL, promoCreditExpiresAt: expiresAt },
-      })
-    }
-  }
+        'signup_approve',
+        { now: now.toISOString() },
+        () => approveSignupGrantLocal({ workspaceId, now }),
+      )
+    : { granted: false, grantedUsd: 0 }
+
   await prisma.signupRiskAssessment.updateMany({
     where: { userId: params.userId },
     data: {
@@ -325,6 +331,45 @@ export async function approveSignupCredit(params: {
   })
   // An approval releases the trust hold too (SHO-416).
   invalidateSignupTrustHold(params.userId)
+  return { granted: result.granted === true, grantedUsd: result.grantedUsd ?? 0 }
+}
+
+/** The workspace half of an approval: run only in the workspace's home region. */
+export async function approveSignupGrantLocal(params: {
+  workspaceId: string
+  now?: Date
+}): Promise<{ granted: boolean; grantedUsd: number }> {
+  const now = params.now ?? new Date()
+  const { workspaceId } = params
+  await allocateFreeWallet(workspaceId)
+  const wallet = await prisma.usageWallet.findUnique({
+    where: { workspaceId },
+    select: { promoCreditExpiresAt: true },
+  })
+  const alreadyGranted = await grantedShogoCreditUsd(prisma, workspaceId, 'signup')
+  const owed = Math.max(0, SIGNUP_CREDIT_TOTAL_USD - alreadyGranted)
+  if (owed <= 0) return { granted: false, grantedUsd: 0 }
+
+  const live = wallet?.promoCreditExpiresAt && new Date(wallet.promoCreditExpiresAt).getTime() > now.getTime()
+  const expiresAt = live ? new Date(wallet!.promoCreditExpiresAt!) : signupExpiry(now)
+  // One grant per approval slot: the ref counts the signup grants already on
+  // this workspace, so two concurrent approvals compute the same ref and
+  // `grantShogoCredit` pays once (P2002 → existing row).
+  const priorGrants = await prisma.shogoCreditGrant.count({
+    where: { workspaceId, source: 'signup' },
+  })
+  const grant = await grantShogoCredit({
+    workspaceId,
+    amountUsd: owed,
+    source: 'signup',
+    sourceRef: `signup:${workspaceId}:admin:${priorGrants}`,
+    expiresAt,
+  })
+  const grantedUsd = grant.amountUsd > 0 ? grant.amountUsd : 0
+  await prisma.usageWallet.update({
+    where: { workspaceId },
+    data: { promoCreditStage: STAGE_FULL, promoCreditExpiresAt: expiresAt },
+  })
   return { granted: grantedUsd > 0, grantedUsd }
 }
 
@@ -332,6 +377,9 @@ export async function approveSignupCredit(params: {
  * Admin: zero every live `signup` grant and stop any future release. The
  * revoked amount comes off the granted total (so a later approval can restore
  * it) and is recorded as a zero-cost audit event.
+ *
+ * The grant rows and the audit event are home-region owned and routed; the
+ * user-scoped writes stay here.
  */
 export async function revokeSignupCredit(params: {
   userId: string
@@ -339,15 +387,15 @@ export async function revokeSignupCredit(params: {
   reviewDecision?: 'revoked' | 'banned'
 }): Promise<{ revokedUsd: number }> {
   const workspaceId = await findSignupCreditWorkspaceId(params.userId)
-  let revokedUsd = 0
-  if (workspaceId) {
-    revokedUsd = await prisma.$transaction(async (tx) => {
-      const balance = await revokeShogoCredit({ workspaceId, source: 'signup' }, tx)
-      if (balance <= 0) return 0
-      await recordPromoAuditEvent(tx, workspaceId, 'signup_credit_revoked', balance)
-      return balance
-    })
-  }
+  const result = workspaceId
+    ? await runInCreditHomeRegion<{ revokedUsd: number }>(
+        workspaceId,
+        'signup_revoke',
+        {},
+        () => revokeSignupGrantLocal({ workspaceId }),
+      )
+    : { revokedUsd: 0 }
+
   await prisma.signupRiskAssessment.updateMany({
     where: { userId: params.userId },
     data: {
@@ -359,6 +407,20 @@ export async function revokeSignupCredit(params: {
   })
   // A revoke can change the hold (a revoked account is no longer approved).
   invalidateSignupTrustHold(params.userId)
+  return { revokedUsd: result.revokedUsd ?? 0 }
+}
+
+/** The workspace half of a revoke: run only in the workspace's home region. */
+export async function revokeSignupGrantLocal(params: {
+  workspaceId: string
+}): Promise<{ revokedUsd: number }> {
+  const { workspaceId } = params
+  const revokedUsd = await prisma.$transaction(async (tx) => {
+    const balance = await revokeShogoCredit({ workspaceId, source: 'signup' }, tx)
+    if (balance <= 0) return 0
+    await recordPromoAuditEvent(tx, workspaceId, 'signup_credit_revoked', balance)
+    return balance
+  })
   return { revokedUsd }
 }
 
