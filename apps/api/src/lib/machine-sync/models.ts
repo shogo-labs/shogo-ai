@@ -184,6 +184,9 @@ const NEVER_BILLING = [
   // Shogo credit (SHO-572): the balance is server money, granted and spent on
   // the workspace's home region; a desktop's copy would be a second ledger.
   'ShogoCreditGrant',
+  // Learn rewards (SHO-573): minted by the LinkedIn callback, which also grants
+  // the credit. A desktop must never push a payout row.
+  'LearnReward',
   'UsageEvent',
   'InstanceSubscription',
   'StorageUsage',

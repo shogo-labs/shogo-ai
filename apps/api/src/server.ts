@@ -199,6 +199,18 @@ import { cloudProjectsRoutes } from './routes/cloud-projects'
 import { publishedSiteSweepRoutes } from './routes/internal-published-sites'
 import { requireSuperAdmin } from './middleware/super-admin'
 import { SANDBOX_EXEC_SETTING_KEY, setSandboxExecOverride, loadSandboxExecOverride } from './lib/sandbox-exec-setting'
+import {
+  linkedinConfigured,
+  setLearnRewardsEnabled,
+  learnRewardsEnabled,
+} from './services/learn-reward-settings.service'
+import { createLinkedInShareApi, unconfiguredLinkedInShareApi } from './services/linkedin.service'
+import { LEARN_REWARDS_SETTING_KEY, LINKEDIN_TIMEOUT_MS } from './config/learn-rewards'
+import { learnRewardThumbnailUrl } from './services/learn-reward.service'
+import { learnSiteOrigin } from './lib/learn-token'
+import { grantShogoCredit } from './services/shogo-credit.service'
+import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
+import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
 import {
   WORKSPACE_BUDGET_SETTING_KEY,
@@ -1058,6 +1070,75 @@ const learnDeps: LearnRoutesDeps = {
     }
   },
   frontendUrl: getFrontendUrl,
+  /**
+   * LinkedIn share rewards (SHO-573). The offer is off unless an admin turns the
+   * `learn.rewards_enabled` setting on *and* the LinkedIn app's keys are set, so
+   * staging can ship this dark and be switched on without a deploy.
+   */
+  rewards: {
+    isEnabled: () => learnRewardsEnabled(),
+    getLearner: async (userId) => {
+      const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, emailVerified: true } })
+      return user ? { id: user.id, emailVerified: !!user.emailVerified } : null
+    },
+    creditWorkspaceId: findSignupCreditWorkspaceId,
+    trustHold: (workspaceId, userId) => getBillingWorkspaceTrustHold(workspaceId, userId),
+    findReward: (userId, courseId) =>
+      prisma.learnReward.findUnique({ where: { userId_courseId: { userId, courseId } } }) as any,
+    findRewardByMember: (linkedinMemberHash, courseId) =>
+      prisma.learnReward.findUnique({ where: { linkedinMemberHash_courseId: { linkedinMemberHash, courseId } } }) as any,
+    listRewards: (userId) => prisma.learnReward.findMany({ where: { userId } }) as any,
+    grantReward: async (input) => {
+      try {
+        // The row and the ledger entry land together or not at all: a reward with
+        // no credit, or credit with no proof of the post, is the worse failure.
+        const reward = await prisma.$transaction(async (tx) => {
+          const row = await tx.learnReward.create({ data: input })
+          await grantShogoCredit(
+            {
+              workspaceId: row.workspaceId,
+              amountUsd: row.amountUsd,
+              source: 'learn_reward',
+              sourceRef: row.id,
+              expiresAt: null,
+            },
+            tx,
+          )
+          return row
+        })
+        return { reward: reward as any, created: true }
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err
+        // A racing callback got there first; that claim already paid.
+        const existing = await prisma.learnReward.findUnique({
+          where: { userId_courseId: { userId: input.userId, courseId: input.courseId } },
+        })
+        if (!existing) throw err
+        return { reward: existing as any, created: false }
+      }
+    },
+    thumbnail: async (courseId) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), LINKEDIN_TIMEOUT_MS)
+      try {
+        const res = await fetch(learnRewardThumbnailUrl(learnSiteOrigin(), courseId), { signal: controller.signal })
+        if (!res.ok) return null
+        return new Uint8Array(await res.arrayBuffer())
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+    linkedin: linkedinConfigured()
+      ? createLinkedInShareApi({
+          clientId: String(process.env.LINKEDIN_CLIENT_ID),
+          clientSecret: String(process.env.LINKEDIN_CLIENT_SECRET),
+          redirectUri: String(process.env.LINKEDIN_REDIRECT_URI),
+        })
+      : unconfiguredLinkedInShareApi(),
+    log: (event, detail) => console.log(`[LearnReward] ${event} ${JSON.stringify(detail)}`),
+  },
 }
 
 app.on(['GET', 'POST'], '/api/auth/*', async (c) => withLearnCookie(c.req.raw, toNativeAuthHandback(await auth.handler(c.req.raw)), learnDeps))
@@ -7629,6 +7710,47 @@ app.put('/api/admin/settings/sandbox-exec', async (c) => {
     }
     setSandboxExecOverride(enabled)
     return c.json({ ok: true, enabled })
+  } catch (err: any) {
+    return c.json({ error: err.message }, 500)
+  }
+})
+
+// GET /api/admin/settings/learn-rewards - Read the LinkedIn share-reward switch.
+// `enabled` is the persisted setting (null when never written = off);
+// `effective` also accounts for the LinkedIn app's keys, which the offer needs.
+app.get('/api/admin/settings/learn-rewards', async (c) => {
+  try {
+    const row = await prisma.platformSetting.findUnique({ where: { key: LEARN_REWARDS_SETTING_KEY } })
+    const enabled = row ? row.value === 'true' : null
+    return c.json({ enabled, effective: enabled === true && linkedinConfigured() })
+  } catch (err: any) {
+    return c.json({ error: err.message }, 500)
+  }
+})
+
+// PUT /api/admin/settings/learn-rewards - Turn the offer on or off (SHO-573).
+// `enabled: true|false` pins it; `null` clears the row, which is also "off".
+// The value is a PlatformSetting rather than an env var so it flips without a
+// deploy — the read is cached for ~30s per replica.
+app.put('/api/admin/settings/learn-rewards', async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean | null }
+    const auth = c.get('auth') as any
+    const userId = auth?.user?.id || 'unknown'
+    if (body.enabled !== null && typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'enabled must be true, false or null' }, 400)
+    }
+    if (body.enabled === null) {
+      await prisma.platformSetting.deleteMany({ where: { key: LEARN_REWARDS_SETTING_KEY } })
+      await setLearnRewardsEnabled(false, userId)
+    } else {
+      await setLearnRewardsEnabled(body.enabled, userId)
+    }
+    const effective = (body.enabled === true) && linkedinConfigured()
+    if (body.enabled === true && !linkedinConfigured()) {
+      console.log('[LearnReward] switch on but LINKEDIN_CLIENT_ID/SECRET/REDIRECT_URI are unset; the offer stays off')
+    }
+    return c.json({ ok: true, enabled: body.enabled, effective })
   } catch (err: any) {
     return c.json({ error: err.message }, 500)
   }
