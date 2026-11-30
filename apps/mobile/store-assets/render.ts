@@ -114,10 +114,22 @@ async function shoot(
   return `${width}×${height}`
 }
 
+const FLAGS = new Set(['--smoke'])
+
+/**
+ * `--smoke` is the only flag. Every other argument is a device name, with or
+ * without `--`: the README documents `--ios-6.9`, and treating a leading `--`
+ * as "not a device" silently rendered all three devices instead.
+ */
+export function parseArgs(argv: string[]): { smoke: boolean; only: string[] } {
+  return {
+    smoke: argv.includes('--smoke'),
+    only: argv.filter((a) => !FLAGS.has(a)).map((a) => a.replace(/^--?/, '')),
+  }
+}
+
 async function main() {
-  const args = process.argv.slice(2)
-  const smoke = args.includes('--smoke')
-  const only = args.filter((a) => !a.startsWith('-'))
+  const { smoke, only } = parseArgs(process.argv.slice(2))
   const devices = Object.keys(spec.devices).filter((d) => only.length === 0 || only.includes(d))
   if (devices.length === 0) throw new Error(`no such device: ${only.join(', ')}`)
 

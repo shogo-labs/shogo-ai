@@ -9,6 +9,7 @@ import { describe, expect, test } from 'bun:test'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from './render'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -129,6 +130,15 @@ describe('store-assets spec', () => {
         expect({ id, seeded: seeded.has(id) }).toEqual({ id, seeded: true })
       }
     }
+  })
+
+  test('the documented device flags pick those devices, not all of them', () => {
+    // README: `bun run store-assets --ios-6.9 --play-phone`. A leading `--` used
+    // to read as "not a device name", so the run quietly rendered every device.
+    expect(parseArgs(['--ios-6.9', '--play-phone'])).toEqual({ smoke: false, only: ['ios-6.9', 'play-phone'] })
+    expect(parseArgs(['ios-6.9'])).toEqual({ smoke: false, only: ['ios-6.9'] })
+    expect(parseArgs(['--smoke'])).toEqual({ smoke: true, only: [] })
+    expect(parseArgs([])).toEqual({ smoke: false, only: [] })
   })
 })
 
