@@ -170,6 +170,18 @@ describe('rendered store assets', () => {
     })
   }
 
+  for (const [name, slot] of Object.entries(STORE_SLOTS)) {
+    test(`${name}: the committed hero render is ${slot.width}×${slot.height}`, () => {
+      // Slide 1 needs no capture either, so like the feature graphic it is
+      // checked on every checkout — the whole per-device set above only runs
+      // once captures land, and a wrong or missing hero PNG would sit in the
+      // repo unchecked until then.
+      const file = join(HERE, 'out', name, '01.png')
+      expect({ file: `${name}/01.png`, exists: existsSync(file) }).toEqual({ file: `${name}/01.png`, exists: true })
+      expect(pngSize(file)).toEqual({ width: slot.width, height: slot.height })
+    })
+  }
+
   test('play: the feature graphic is 1024×500', () => {
     // No capture feeds this one, so it is rendered on every checkout: a missing
     // or wrong-sized feature graphic is a real failure, never a skip.
