@@ -1607,9 +1607,10 @@ jobs:
 
       # pgvector must exist before the api pods start: their entrypoint runs
       # `prisma migrate deploy` as `shogo`, which can't create untrusted
-      # extensions. This has to precede `Apply Kubernetes manifests`, whose
-      # ksvc points at the mutable `:<env>-latest` tag and so can start the
-      # new image right away. See k8s/cnpg/ensure-extensions.sql.
+      # extensions. This has to precede `Apply Kubernetes manifests` (which can
+      # bring up a revision on the image the ksvc already runs) and, on a first
+      # deploy, `Run Prisma migrations`.
+      # See k8s/cnpg/ensure-extensions.sql.
       - name: Ensure Postgres extensions
         run: |
           set -euo pipefail
@@ -1671,14 +1672,27 @@ jobs:
           # immutable :<env>-<sha> tag comes from "Resolve release images";
           # apply-release-images.sh re-verifies it downstream as
           # defense-in-depth.
+          #
+          # The API image is the opposite: it is pinned to what the ksvc runs
+          # NOW (`Save current images`), never the release. Applying the release
+          # here rolled a revision that ran `prisma migrate deploy` at boot and
+          # served traffic — and crons — before `Run Prisma migrations` and the
+          # subscription refreshes had run. On v2.7.0 that was 90s of EU serving
+          # new code with an empty `lifecycle_email_sends`, so EU's
+          # lifecycle-nurture re-sent 20 emails, and the rows then broke
+          # sub_from_us tablesync on a duplicate key (SHO-648). The only rollout
+          # point is `Apply release images`, after both refreshes. A first deploy
+          # has no current ksvc, so it falls back to the release image.
+          #
           # The studio image is environment-agnostic; production overlays
           # also carry release-version / GA4 / Facebook Pixel placeholders
           # (staging has none).
           export RUNTIME_IMAGE="${{ steps.release.outputs.runtime_image }}"
+          export API_IMAGE="${{ steps.save-images.outputs.api_image || steps.release.outputs.api_image }}"
           export APP_VERSION="${{ needs.resolve-config.outputs.app_version }}"
           export GA4_MEASUREMENT_ID="${{ secrets.GA4_MEASUREMENT_ID }}"
           export FB_PIXEL_ID="${{ secrets.FB_PIXEL_ID }}"
-          echo "Rendering manifests with RUNTIME_IMAGE=${RUNTIME_IMAGE}"
+          echo "Rendering manifests with API_IMAGE=${API_IMAGE} RUNTIME_IMAGE=${RUNTIME_IMAGE}"
           .github/scripts/render-overlay.sh "${{ env.ENVIRONMENT }}" > /tmp/manifests.yaml
           kubectl apply -f /tmp/manifests.yaml
           # Node-level inotify quota bump — DaemonSet lives in kube-system,
@@ -2363,12 +2377,14 @@ jobs:
         run: .github/scripts/check-node-disk-headroom.sh 80
 
       # pgvector must exist before any migration runs: migrations run as
-      # `shogo`, which can't create untrusted extensions, and
-      # `Apply Kubernetes manifests` can start the new api image (mutable
-      # `:<env>-latest` tag) before `Run Prisma migrations`. See
-      # k8s/cnpg/ensure-extensions.sql.
+      # `shogo`, which can't create untrusted extensions, and both the api
+      # pods (which run `prisma migrate deploy` at boot) and the
+      # `Run Prisma migrations` Job below need it. Keyed on the same
+      # `steps.release` flag as that Job, so promote mode — where only
+      # `Resolve release images` turns the flag on — still installs it.
+      # See k8s/cnpg/ensure-extensions.sql.
       - name: Ensure Postgres extensions
-        if: needs.detect-changes.outputs.api_changed == 'true'
+        if: steps.release.outputs.api_changed == 'true'
         run: |
           set -euo pipefail
           PRIMARY=$(kubectl get pods -n ${{ env.NS_SYSTEM }} \
@@ -2430,14 +2446,27 @@ jobs:
           # immutable :<env>-<sha> tag comes from "Resolve release images";
           # apply-release-images.sh re-verifies it downstream as
           # defense-in-depth.
+          #
+          # The API image is the opposite: it is pinned to what the ksvc runs
+          # NOW (`Save current images`), never the release. Applying the release
+          # here rolled a revision that ran `prisma migrate deploy` at boot and
+          # served traffic — and crons — before `Run Prisma migrations` and the
+          # subscription refreshes had run. On v2.7.0 that was 90s of EU serving
+          # new code with an empty `lifecycle_email_sends`, so EU's
+          # lifecycle-nurture re-sent 20 emails, and the rows then broke
+          # sub_from_us tablesync on a duplicate key (SHO-648). The only rollout
+          # point is `Apply release images`, after both refreshes. A first deploy
+          # has no current ksvc, so it falls back to the release image.
+          #
           # The studio image is environment-agnostic; production overlays
           # also carry release-version / GA4 / Facebook Pixel placeholders
           # (staging has none).
           export RUNTIME_IMAGE="${{ steps.release.outputs.runtime_image }}"
+          export API_IMAGE="${{ steps.save-images.outputs.api_image || steps.release.outputs.api_image }}"
           export APP_VERSION="${{ needs.resolve-config.outputs.app_version }}"
           export GA4_MEASUREMENT_ID="${{ secrets.GA4_MEASUREMENT_ID }}"
           export FB_PIXEL_ID="${{ secrets.FB_PIXEL_ID }}"
-          echo "Rendering manifests with RUNTIME_IMAGE=${RUNTIME_IMAGE}"
+          echo "Rendering manifests with API_IMAGE=${API_IMAGE} RUNTIME_IMAGE=${RUNTIME_IMAGE}"
           .github/scripts/render-overlay.sh "${{ env.ENVIRONMENT }}" > /tmp/manifests.yaml
           kubectl apply -f /tmp/manifests.yaml
           # Node-level inotify quota bump — DaemonSet lives in kube-system,
@@ -2580,7 +2609,14 @@ jobs:
           echo "✓ shogo owns every table in public on EU"
 
       - name: Run Prisma migrations
-        if: needs.detect-changes.outputs.api_changed == 'true'
+        # Keyed on the RESOLVED image, not on detect-changes: in promote mode
+        # every service gets the release tag and only `Resolve release images`
+        # forces api_changed=true, so `needs.detect-changes.outputs.api_changed`
+        # skipped the migrations of a promoted release (SHO-648). The api ksvc
+        # still runs the OLD image at this point (`Apply Kubernetes manifests`
+        # pinned it), so the migrations run against a cluster no new pod is
+        # touching yet.
+        if: steps.release.outputs.api_changed == 'true'
         # Failure here is fatal. Until 2026-05-26 this used
         # `|| echo "::warning::..."` and EU/India migration P3009s
         # silently passed the deploy while the api ksvcs crashlooped on
@@ -2720,6 +2756,16 @@ jobs:
           echo "BASE_ERR=$BASE_ERR" >> "$GITHUB_ENV"
           echo "EU tablesync sync_error_count baseline: $BASE_ERR"
 
+      # The refresh below copies every row of a NEWLY published table from US. If
+      # EU already wrote rows into one of them, that COPY dies on a duplicate key
+      # and the tablesync worker leaves sub_from_us DISABLED — the deploy then
+      # fails halfway with the mesh broken (v2.7.0 / REL-5, 2026-12-01: EU's
+      # lifecycle-nurture had written 20 lifecycle_email_sends rows moments
+      # earlier). Refuse the refresh up front, naming the tables, while
+      # sub_from_us is still enabled and nothing has been copied.
+      - name: Guard EU refresh against local rows in newly published tables
+        run: .github/scripts/check-eu-prerefresh-rows.sh "${{ env.NS_SYSTEM }}"
+
       # ENABLE first: see the US job. This is the common case — US migrates
       # first, so its new columns reach EU before EU has run the migration.
       - name: Refresh logical replication subscriptions
@@ -2801,15 +2847,20 @@ jobs:
       # data: EU's initial copy above already pulled US's rows, so a US copy
       # would bring them straight back and fail on the primary key, disabling
       # sub_from_eu (the 2026-09-29 incident). It must also run before the EU
-      # api rollout below, while the new tables hold no EU-written rows.
-      # Non-blocking: a failure leaves sub_from_eu trailing the publication,
-      # which the replication-monitor staleness check pages on.
+      # api rollout below.
+      #
+      # copy_data = false has a cost: EU rows written before this refresh reach
+      # US in no other way (537 shogo_credit_grants were missing on US after
+      # v2.7.0). So snapshot pg_subscription_rel around the refresh, write the
+      # relations it ADDED to a file, and let the next step copy their EU rows
+      # over. Fatal, not continue-on-error: a failed refresh or reconcile must
+      # stop the deploy before EU serves new code.
+      #
       # deploy-us's oci_region / ns_system outputs contain "-", which a
       # secret's value matches, so Actions drops them ("Skip output ... may
       # contain secret"). Derive the region from the cluster OCID's region key
       # instead; the system namespace has the same name in both regions.
       - name: Refresh US subscription for tables published on EU
-        continue-on-error: true
         env:
           US_CLUSTER_OCID: ${{ needs.deploy-us.outputs.oke_cluster_ocid }}
         run: |
@@ -2835,11 +2886,54 @@ jobs:
             echo "::error::No primary pod found for platform-pg on US"
             exit 1
           fi
+
+          # The relations sub_from_eu is subscribed to right now, one
+          # schema.table per line.
+          sub_relations() {
+            kubectl --kubeconfig "$US_KUBECONFIG" exec -n "$US_NS_SYSTEM" "$US_PRIMARY" -c postgres -- \
+              psql -U postgres -d shogo -tAc "
+                SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+                FROM pg_subscription_rel sr
+                JOIN pg_class c ON c.oid = sr.srrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE sr.srsubid = (SELECT oid FROM pg_subscription WHERE subname = 'sub_from_eu')
+                ORDER BY 1;
+              "
+          }
+          BEFORE=$(sub_relations)
+
           kubectl --kubeconfig "$US_KUBECONFIG" exec -n "$US_NS_SYSTEM" "$US_PRIMARY" -c postgres -- \
             psql -U postgres -d shogo -v ON_ERROR_STOP=1 \
               -c "ALTER SUBSCRIPTION sub_from_eu ENABLE;" \
               -c "ALTER SUBSCRIPTION sub_from_eu REFRESH PUBLICATION WITH (copy_data = false);" \
             || { echo "::error::REFRESH PUBLICATION failed for sub_from_eu on US; EU writes to new tables will not reach US until it succeeds"; exit 1; }
+
+          AFTER=$(sub_relations)
+          ADDED=$(comm -13 \
+            <(printf '%s\n' "$BEFORE" | sed '/^$/d' | sort) \
+            <(printf '%s\n' "$AFTER" | sed '/^$/d' | sort))
+          ADDED_FILE="$RUNNER_TEMP/added-replicated-tables.txt"
+          printf '%s\n' "$ADDED" | sed '/^$/d' > "$ADDED_FILE"
+          echo "Relations this refresh added to sub_from_eu:"
+          sed 's/^/  /' "$ADDED_FILE"
+
+          # The reconcile step needs both clusters.
+          {
+            echo "US_KUBECONFIG=$US_KUBECONFIG"
+            echo "US_NS_SYSTEM=$US_NS_SYSTEM"
+          } >> "$GITHUB_ENV"
+
+      # Closes the copy_data = false gap: every EU row of a relation the refresh
+      # added is streamed into US and merged on its primary key, inside a session
+      # tagged with sub_from_eu's replication origin so `origin = none` does not
+      # echo the rows straight back to EU. Fatal — a primary key left missing
+      # would sit only in EU with nothing pointing at it.
+      - name: Reconcile rows written on EU before the US refresh
+        run: |
+          set -euo pipefail
+          EU_NS_SYSTEM="$NS_SYSTEM" EU_PG_PRIMARY="$PG_PRIMARY" \
+            .github/scripts/reconcile-new-replicated-tables.sh \
+            "$RUNNER_TEMP/added-replicated-tables.txt"
 
       - name: Deploy Cluster Autoscaler
         run: |

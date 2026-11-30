@@ -138,7 +138,14 @@ spec:
       serviceAccountName: api-service-account
       containers:
         - name: api
-          image: us-ashburn-1.ocir.io/idin4oltblww/shogo/shogo-api:production-latest
+          # Rendered at apply time from `API_IMAGE_PLACEHOLDER` (see
+          # .github/scripts/render-overlay.sh). `Apply Kubernetes manifests` fills
+          # it with the image the ksvc runs NOW, never the release, so the apply
+          # cannot start a new revision that migrates at boot and serves before
+          # `Run Prisma migrations` and the subscription refreshes have run
+          # (SHO-648: v2.7.0 served 2.7.0 from EU before its subscriptions were
+          # refreshed). `Apply release images` is the only rollout point.
+          image: API_IMAGE_PLACEHOLDER
           imagePullPolicy: Always
           ports:
             - containerPort: 8002

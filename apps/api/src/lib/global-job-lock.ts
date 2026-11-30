@@ -25,12 +25,31 @@
  * Fix shape
  * ---------
  * Wrap the body of every "globally-aggregating" cron in
- * `withGlobalJobLock(jobName, body)`. Exactly one region wins
- * `pg_try_advisory_lock(<jobId>)` per tick; the others return
- * `{ skipped: true }`. If the holder's API pod dies mid-body the TCP
- * connection drops and Postgres releases the session-level lock, so
- * the next tick in any region can pick the job back up — failover is
- * automatic, no environment variable or external coordinator needed.
+ * `withGlobalJobLock(jobName, body)` and give it a scope in
+ * `KNOWN_JOB_IDS`:
+ *
+ *   - `global` — the job is not region-partitioned, so only
+ *     `PRIMARY_REGION` may run it while a mesh is active. Every other
+ *     region returns `{ skipped: true, reason: 'not_primary_region' }`
+ *     WITHOUT opening a pg connection. This is the only mechanism that
+ *     actually spans regions: `pg_try_advisory_lock(<jobId>)` below is
+ *     taken on THIS region's primary, so US and EU each win their own
+ *     copy of it (that is how the 2026-12-01 v2.7.0 deploy re-sent the
+ *     same 20 "your idea is still waiting" emails from EU). Choosing a
+ *     skipped tick over a cross-region lease keeps every job's query
+ *     unchanged: a delayed email or payout costs far less than a double
+ *     charge or a duplicate email.
+ *   - `region` — the job's writes are already home-region partitioned
+ *     (`homeRegionWorkspaceWhere()` / `homeWorkspaceIds()`), so every
+ *     region runs it and the advisory lock only serialises the pods
+ *     inside one region.
+ *
+ * Within an allowed region the lock still does its original job: one
+ * pod per tick holds `pg_try_advisory_lock(<jobId>)` and the others
+ * return `{ skipped: true }`. If the holder's pod dies mid-body the TCP
+ * connection drops and Postgres releases the session-level lock, so the
+ * next tick can pick the job back up — failover is automatic, no
+ * external coordinator needed.
  *
  * `analytics_digests` is INTENTIONALLY NOT wrapped — it's the one cron
  * we want to evolve into a genuine per-region aggregation (separate
@@ -60,18 +79,41 @@
  */
 
 import { createHash } from 'node:crypto'
+import { PRIMARY_REGION, RAW_REGION_ID, REGION_PEERS } from './region'
+
+/** Which regions may run a job, and why. See the file header. */
+export type JobScope = 'global' | 'region'
+
+export interface JobLockSpec {
+  /**
+   * SHA-256-derived advisory-lock key, exposed so operators can correlate
+   * `pg_locks` rows back to job names when debugging a stuck lock.
+   */
+  id: bigint
+  /**
+   * `global` → only `PRIMARY_REGION` runs it while a mesh is active; every
+   * other region skips the tick. `region` → every region runs it because its
+   * writes are already home-region partitioned.
+   */
+  scope: JobScope
+  /** Why this scope. Required: a scope without a reason is a guess. */
+  reason: string
+  /**
+   * `scope: 'region'` only: the `HOME_REGION_PARTITIONED[].fn` in
+   * `scripts/check-multiregion-cron-locks.ts` that proves the partition.
+   * The CI guard fails if the two disagree.
+   */
+  partitionedBy?: string
+}
 
 /**
  * Registry of every cron currently wrapped in `withGlobalJobLock`.
  * The CI guard (`scripts/check-multiregion-cron-locks.ts`) reads this
  * map as the source of truth for which jobs are expected to use the
  * wrapper. Adding a new entry here without also wrapping the cron, or
- * vice versa, fails CI.
+ * vice versa, fails CI — and so does an entry without a `scope`/`reason`.
  *
  * `jobName` is the string passed to `withGlobalJobLock(jobName, ...)`.
- * The `bigint` is the SHA-256-derived lock key, exposed so operators
- * can correlate `pg_locks` rows back to job names if they ever need to
- * debug a stuck lock.
  */
 // NOTE: `grant-monthly-refill` used to live here. It is now home-region
 // *partitioned* instead of globally locked — each region refills only the
@@ -82,56 +124,189 @@ import { createHash } from 'node:crypto'
 // `runGrantMonthlyRefill`.
 //
 // NOTE (SHO-345): `published-usage-collect` / `published-usage-bill` are
-// home-region *partitioned* too. They stay here because the lock is still
-// useful — but only as a serialiser between the pods inside ONE region, not
-// across regions: the lock lives on the local database, so US and EU each hold
-// their own copy of it. Cross-region safety comes from the workspace
-// homeRegion partition (and a region-scoped minute claim), never from this
-// lock. Do not treat a `KNOWN_JOB_IDS` entry as proof that a job runs once per
-// tick across the mesh.
-export const KNOWN_JOB_IDS: Record<string, bigint> = Object.freeze({
-  'storage-recalculate-all': jobNameToLockId('storage-recalculate-all'),
-  'voice-monthly-rebill': jobNameToLockId('voice-monthly-rebill'),
-  'approve-commissions': jobNameToLockId('approve-commissions'),
-  'affiliate-payouts': jobNameToLockId('affiliate-payouts'),
-  'affiliate-invoice-reconciliation': jobNameToLockId('affiliate-invoice-reconciliation'),
-  'poll-affiliate-content': jobNameToLockId('poll-affiliate-content'),
-  'poll-custom-domains': jobNameToLockId('poll-custom-domains'),
-  'sync-pr-links': jobNameToLockId('sync-pr-links'),
-  'channels-email-digest': jobNameToLockId('channels-email-digest'),
-  'channels-scheduler': jobNameToLockId('channels-scheduler'),
-  'channels-indexer': jobNameToLockId('channels-indexer'),
-  'mail-sender': jobNameToLockId('mail-sender'),
-  'mail-sync': jobNameToLockId('mail-sync'),
-  'chat-dead-reply-sweep': jobNameToLockId('chat-dead-reply-sweep'),
-  'social-account-monthly': jobNameToLockId('social-account-monthly'),
-  'published-usage-collect': jobNameToLockId('published-usage-collect'),
-  'published-usage-bill': jobNameToLockId('published-usage-bill'),
+// home-region *partitioned*. They keep the lock because it still serialises the
+// pods inside ONE region; cross-region safety comes from the workspace
+// homeRegion partition (and a region-scoped minute claim), which is why they are
+// `region` scope. That distinction is now explicit per entry instead of implied
+// by a `KNOWN_JOB_IDS` membership.
+const spec = (id: string, scope: JobScope, reason: string, partitionedBy?: string): JobLockSpec =>
+  Object.freeze({ id: jobNameToLockId(id), scope, reason, ...(partitionedBy ? { partitionedBy } : {}) })
+
+export const KNOWN_JOB_IDS: Record<string, JobLockSpec> = Object.freeze({
+  // --- region: writes already filtered to this region's home workspaces -----
+  'storage-recalculate-all': spec(
+    'storage-recalculate-all',
+    'region',
+    'recalculateAllStorageUsage measures only the workspaces this region homes (measureStorageForWorkspaces → homeRegionWorkspaceWhere) and storage_usage is region-local, so both write sets are disjoint; the lock only stops two pods in one region measuring at once.',
+    'recalculateAllStorageUsage',
+  ),
+  'channels-email-digest': spec(
+    'channels-email-digest',
+    'region',
+    'runDigestPass emails only people in workspaces homed here (homeWorkspaceIds) and claims each row with a conditional lastDigestAt update, so a digest is sent once, by the home region.',
+    'runChannelEmailDigest',
+  ),
+  'channels-scheduler': spec(
+    'channels-scheduler',
+    'region',
+    'sendDueScheduledMessages/fireDueReminders act only on conversations homed here, so only the home region posts the scheduled:<id> message or fires the reminder.',
+    'runChannelScheduler',
+  ),
+  'channels-indexer': spec(
+    'channels-indexer',
+    'region',
+    'Embeds and chunk-indexes only conversations homed here, so each message or file is indexed by exactly one region.',
+    'runChannelIndexer',
+  ),
+  'mail-sender': spec(
+    'mail-sender',
+    'region',
+    'sendDueMail and wakeSnoozedThreads are filtered to mailboxes in workspaces homed here, so each scheduled send and each snooze wake happens in the workspace home region only.',
+    'runMailSender',
+  ),
+  'mail-sync': spec(
+    'mail-sync',
+    'region',
+    'recheckPendingDomains and syncDueAccounts are filtered to mailboxes/domains in workspaces homed here, so each domain recheck and IMAP pull runs in one region.',
+    'runMailSync',
+  ),
+  'chat-dead-reply-sweep': spec(
+    'chat-dead-reply-sweep',
+    'region',
+    'sweepDeadAgentReplies settles only replies whose conversation workspace is homed here (homeRegionWorkspaceWhere), so each region settles its own slice.',
+    'runDeadAgentReplySweep',
+  ),
+  'published-usage-collect': spec(
+    'published-usage-collect',
+    'region',
+    'Samples only published environments whose project workspace is homed here, where the traffic actually runs; the (environmentId,minute) write set is disjoint per region.',
+    'runPublishedUsageCollect',
+  ),
+  'published-usage-bill': spec(
+    'published-usage-bill',
+    'region',
+    'Bills only the PublishedUsageMinute rows its own region collected (homeRegionWorkspaceWhere), so the hourly charge cannot be applied twice for one row.',
+    'runPublishedUsageBill',
+  ),
   // Workspace compute (SHO-424): prices every closed hour of metal VM time and
-  // calls `consumeUsage` once per workspace-hour. Two regions pricing the same
-  // hour would draw the plan's included USD twice, so it is globally locked on
-  // top of being home-region scoped.
-  'vm-usage-bill': jobNameToLockId('vm-usage-bill'),
-  // Native release: the poller starts store builds (which cost money), and the
-  // monthly sweep charges Updates MAU — two regions doing either would double
-  // the work or double-charge.
-  'native-release-poll': jobNameToLockId('native-release-poll'),
-  'native-update-monthly': jobNameToLockId('native-update-monthly'),
-  // SHO-459: daily free-account abuse check runs 1h before the digest.
-  'abuse-check-daily': jobNameToLockId('abuse-check-daily'),
-  // SHO-482: journal retention. Every pod booting the same interval would sweep
-  // the same rows, and the delete is the expensive part on a large journal.
-  'turn-frame-sweep': jobNameToLockId('turn-frame-sweep'),
-  // SHO-615: the once-only "your idea is still waiting" nudge. Two regions
-  // sweeping the same window would race for the same ledger claims, but the
-  // lock keeps it to one region per tick and the ledger makes retries a no-op.
-  'lifecycle-nurture': jobNameToLockId('lifecycle-nurture'),
-}) as Record<string, bigint>
+  // calls `consumeUsage` once per workspace-hour. Rows are already filtered
+  // through homeWorkspaceIds(), so the two regions bill disjoint workspaces;
+  // a global lock would only serialise peers over rows they cannot see.
+  'vm-usage-bill': spec(
+    'vm-usage-bill',
+    'region',
+    'runVmUsageBill filters pending hours through homeWorkspaceIds(), so only the workspace home region consumes usage for them; the lock plus claimRegionPeriod only de-duplicate the pods inside a region.',
+    'runVmUsageBill',
+  ),
+
+  // --- global: not region-partitioned, so PRIMARY_REGION only ---------------
+  'voice-monthly-rebill': spec(
+    'voice-monthly-rebill',
+    'global',
+    'Rebills every workspace monthly with no home-region filter — two regions would double-charge.',
+  ),
+  'approve-commissions': spec(
+    'approve-commissions',
+    'global',
+    'Approves commissions across the whole affiliate ledger with no home-region filter — two regions would approve (and pay) the same commission twice.',
+  ),
+  'affiliate-payouts': spec(
+    'affiliate-payouts',
+    'global',
+    'Creates payouts for every eligible affiliate with no home-region filter — a second region would pay the same commission again.',
+  ),
+  'affiliate-invoice-reconciliation': spec(
+    'affiliate-invoice-reconciliation',
+    'global',
+    'Reconciles Stripe invoices for the whole affiliate ledger; duplicate runs in two regions race the same commission rows.',
+  ),
+  'poll-affiliate-content': spec(
+    'poll-affiliate-content',
+    'global',
+    'Polls provider post metrics for every affiliate account and upserts AffiliatePost rows on a global unique; two regions polling the same account write the same rows.',
+  ),
+  'poll-custom-domains': spec(
+    'poll-custom-domains',
+    'global',
+    'Polls Cloudflare for every pending CustomDomain with no home-region filter, and the hostname unique is global — two regions would race the same domain row.',
+  ),
+  'sync-pr-links': spec(
+    'sync-pr-links',
+    'global',
+    'Sweeps every project with a GitHub connection for PR state; the WorkItemLink rows it writes are not partitioned by region.',
+  ),
+  'social-account-monthly': spec(
+    'social-account-monthly',
+    'global',
+    'Charges each connected social account monthly with no home-region filter — a second region would charge the same account again.',
+  ),
+  'native-release-poll': spec(
+    'native-release-poll',
+    'global',
+    'Starts EAS builds (which cost money) for every NativeRelease with no home-region filter; two regions would start two builds for one release.',
+  ),
+  'native-update-monthly': spec(
+    'native-update-monthly',
+    'global',
+    'Charges Updates MAU for every app per month; NativeUsageMonth.(month,nativeAppId) is a global unique, so a second region charges the same month twice.',
+  ),
+  'abuse-check-daily': spec(
+    'abuse-check-daily',
+    'global',
+    'Scores every account created in the window and writes AbuseFlag on a global per-user unique; two regions would flag and ban from two places.',
+  ),
+  'turn-frame-sweep': spec(
+    'turn-frame-sweep',
+    'global',
+    'Age/cap retention delete across every workspace with no home-region filter. Deleting the same rows twice is harmless, but the table is shared and the delete is the expensive part, so it stays single-region.',
+  ),
+  // SHO-615: the once-only "your idea is still waiting" nudge. US and EU each
+  // held their own advisory lock, so both swept the same 24–72h window and EU
+  // re-sent the 20 emails US had already sent (v2.7.0 deploy, 2026-12-01).
+  'lifecycle-nurture': spec(
+    'lifecycle-nurture',
+    'global',
+    'Emails every user in the 24–72h window with no home-region filter. The ledger only dedupes once replication has caught up, so on 2026-12-01 EU re-sent the 20 emails US had just sent — only the primary region may run it.',
+  ),
+}) as Record<string, JobLockSpec>
 
 export type GlobalJobLockResult<T> =
   | { acquired: true; result: T }
-  | { acquired: false; skipped: true; reason: 'lock_not_acquired' }
-  | { acquired: false; skipped: true; reason: 'local_mode' }
+  | {
+      acquired: false
+      skipped: true
+      reason: 'lock_not_acquired' | 'not_primary_region' | 'local_mode'
+    }
+
+/**
+ * This pod's place in the replication mesh. Resolved from `lib/region`
+ * (`REGION_ID` / `REGION_PEERS` / `PRIMARY_REGION`) unless a caller passes one
+ * explicitly, which is what the tests do — the module reads that config once at
+ * import, so it cannot be varied inside one process.
+ */
+export interface RegionIdentity {
+  /** This pod's `REGION_ID`, or null when unset (single-region / local). */
+  regionId: string | null
+  /** Number of peer regions in the mesh (0 = single region). */
+  peerCount: number
+  /** The region allowed to run `global`-scope jobs. */
+  primaryRegion: string
+}
+
+/**
+ * True when a `global`-scope job may run here: never mind the mesh when this
+ * pod is the only writer, otherwise only in the primary region.
+ */
+export function isGlobalJobRegion(region: RegionIdentity): boolean {
+  if (region.regionId === null) return true
+  if (region.peerCount === 0) return true
+  return region.regionId === region.primaryRegion
+}
+
+/** This pod's region identity, from `lib/region`. */
+export function currentRegion(): RegionIdentity {
+  return { regionId: RAW_REGION_ID, peerCount: REGION_PEERS.length, primaryRegion: PRIMARY_REGION }
+}
 
 export interface WithGlobalJobLockOptions {
   /**
@@ -142,6 +317,13 @@ export interface WithGlobalJobLockOptions {
    */
   connectionString?: string
   /**
+   * Override this pod's region identity for the `global`-scope gate. Defaults
+   * to `currentRegion()`. Exposed for tests: `lib/region` snapshots
+   * `REGION_ID`/`REGION_PEERS` at import, so one process cannot otherwise act
+   * as two regions.
+   */
+  region?: RegionIdentity
+  /**
    * Called when the lock could not be acquired and the body was skipped.
    * Defaults to a `console.log` with the job name.
    */
@@ -150,9 +332,10 @@ export interface WithGlobalJobLockOptions {
 
 /**
  * Acquire `pg_advisory_lock(<jobId>)` on a dedicated connection, run
- * `body`, then release. Returns `{ skipped: true }` (does not throw)
- * when the lock is already held in another region — callers should log
- * and move on, NOT retry inside the same tick.
+ * `body`, then release. Returns `{ skipped: true }` (does not throw) when a
+ * `global`-scope job is not on the primary region, or when another pod in this
+ * region already holds the lock — callers should log and move on, NOT retry
+ * inside the same tick.
  *
  * Exceptions thrown by `body` propagate to the caller AFTER the lock is
  * released; the connection is always closed in `finally`.
@@ -180,7 +363,27 @@ export async function withGlobalJobLock<T>(
     return { acquired: true, result }
   }
 
-  const key = KNOWN_JOB_IDS[jobName] ?? jobNameToLockId(jobName)
+  const spec = KNOWN_JOB_IDS[jobName]
+  const key = spec?.id ?? jobNameToLockId(jobName)
+
+  // A `global` job is not region-partitioned and the advisory lock below lives
+  // on THIS region's primary, so the lock alone never coordinated the mesh: on
+  // 2026-12-01 US and EU each ran `lifecycle-nurture` and EU re-sent the 20
+  // "your idea is still waiting" emails US had already sent. Only the primary
+  // region runs them, and this returns before any connection is opened.
+  if (spec?.scope === 'global') {
+    const region = opts.region ?? currentRegion()
+    if (!isGlobalJobRegion(region)) {
+      const onSkipped =
+        opts.onSkipped ??
+        ((name: string) =>
+          console.log(
+            `[GlobalJobLock] ${name} skipped — global job, this region (${region.regionId}) is not ${region.primaryRegion}`,
+          ))
+      onSkipped(jobName)
+      return { acquired: false, skipped: true, reason: 'not_primary_region' }
+    }
+  }
 
   // Import `pg` lazily so the lock helper can be imported in SQLite-
   // only test contexts without pulling the driver eagerly.
@@ -209,7 +412,7 @@ export async function withGlobalJobLock<T>(
         opts.onSkipped ??
         ((name: string) =>
           console.log(
-            `[GlobalJobLock] ${name} skipped — lock held by another region (key=${key})`,
+            `[GlobalJobLock] ${name} skipped — lock held by another pod in this region (key=${key})`,
           ))
       onSkipped(jobName)
       return { acquired: false, skipped: true, reason: 'lock_not_acquired' }

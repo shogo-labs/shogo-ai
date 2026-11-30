@@ -260,7 +260,7 @@ mock.module('../../lib/prisma', () => withPrismaExports({ prisma: prismaStub }))
 // Bypass the global advisory lock — just run the body.
 mock.module('../../lib/global-job-lock', () => ({
   withGlobalJobLock: async (_name: string, body: () => any) => ({ acquired: true, result: await body() }),
-  KNOWN_JOB_IDS: {} as Record<string, bigint>,
+  KNOWN_JOB_IDS: {} as Record<string, never>,
   jobNameToLockId: () => 0n,
 }))
 
