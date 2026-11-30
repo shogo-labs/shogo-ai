@@ -188,6 +188,27 @@ describe('render-overlay.sh (SHO-648 §A)', () => {
     expect(release).toBeGreaterThan(reconcile)
   })
 
+  test('EU migrates before it refreshes, and refreshes before the api rolls', () => {
+    const wf = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'deploy.yml'), 'utf-8')
+    const eu = wf.slice(wf.indexOf('  deploy-eu:'))
+    const apply = eu.indexOf('- name: Apply Kubernetes manifests')
+    const migrate = eu.indexOf('- name: Run Prisma migrations')
+    const guard = eu.indexOf('check-eu-prerefresh-rows.sh')
+    const refresh = eu.indexOf('- name: Refresh logical replication subscriptions')
+    const release = eu.indexOf('- name: Apply release images')
+    expect(apply).toBeGreaterThan(-1)
+    expect(migrate).toBeGreaterThan(apply)
+    expect(guard).toBeGreaterThan(migrate)
+    expect(refresh).toBeGreaterThan(guard)
+    expect(release).toBeGreaterThan(refresh)
+    // The api ksvc only moves at `Apply release images`: that script runs
+    // exactly once in this job, and no earlier step invokes it.
+    const runs = eu.match(/\n\s*run: \.github\/scripts\/apply-release-images\.sh/g) ?? []
+    expect(runs).toHaveLength(1)
+    const beforeRollout = eu.slice(apply, release)
+    expect(/\n\s*run: \.github\/scripts\/apply-release-images\.sh/.test(beforeRollout)).toBe(false)
+  })
+
   test('the EU pre-refresh guard runs before the refresh it guards', () => {
     const wf = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'deploy.yml'), 'utf-8')
     const eu = wf.slice(wf.indexOf('  deploy-eu:'))
