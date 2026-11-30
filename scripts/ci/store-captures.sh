@@ -63,7 +63,8 @@ SEED="$OUT/seed.json"
 [ -f "$SEED" ] || { echo "::error::no $SEED — run the stack step first"; exit 1; }
 chat() { jq -r --arg id "$1" '.chats[$id] // empty' "$SEED"; }
 
-for id in build week receipt trip numbers leads wake; do
+# `buddy` takes no chat: the flow reaches that sheet from a chat header.
+for id in build week receipt trip numbers leads; do
   [ -n "$(chat "$id")" ] || { echo "::error::seed has no chat for $id"; exit 1; }
 done
 
@@ -87,7 +88,6 @@ maestro ${DEVICE:+--device "$DEVICE"} test \
   -e CHAT_TRIP="$(chat trip)" \
   -e CHAT_NUMBERS="$(chat numbers)" \
   -e CHAT_LEADS="$(chat leads)" \
-  -e CHAT_WAKE="$(chat wake)" \
   "$FLOW"
 echo "::endgroup::"
 

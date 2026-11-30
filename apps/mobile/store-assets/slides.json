@@ -110,16 +110,18 @@
       "id": "wake",
       "kind": "capture",
       "headline": "Wake up to\nfinished work",
+      "spare": true,
       "screen": "Personal chat: the overnight summary as a markdown table.",
-      "component": "components/chat/MarkdownText.tsx"
+      "component": "components/chat/MarkdownText.tsx",
+      "note": "Spare, not dropped for cause: three of the eight slides are already a markdown table (week, numbers, this one), and the buddy picker took this slot as the most on-theme screen we have. Its chat is still seeded, so a future re-shoot can put it back by editing storeOrder alone."
     },
     {
       "id": "buddy",
       "kind": "capture",
       "headline": "Pick the buddy\nthat's you",
-      "spare": true,
-      "screen": "The \"Dress up your Shogo\" sheet with the 12 presets.",
-      "component": "components/island/buddy/BuddyCustomizer.tsx via components/personal/BuddyLookSheet.tsx"
+      "screen": "The \"Dress up your Shogo\" sheet with the 12 presets, opened from the buddy in a chat's header.",
+      "component": "components/island/buddy/BuddyCustomizer.tsx via components/personal/BuddyLookSheet.tsx",
+      "open": "Personal chat → tap the buddy in the header (\"… profile and settings\") → Change avatar"
     }
   ],
   "storeOrder": {
@@ -131,7 +133,7 @@
       "trip",
       "numbers",
       "leads",
-      "wake"
+      "buddy"
     ],
     "play": [
       "hero",
@@ -141,7 +143,7 @@
       "trip",
       "numbers",
       "leads",
-      "wake"
+      "buddy"
     ]
   },
   "blocked": [
@@ -156,10 +158,6 @@
     {
       "id": "voice",
       "reason": "Dictation only reads in a still if the composer is mid-utterance, which needs real microphone input on the simulator. Dropped in favour of the overnight slide."
-    },
-    {
-      "id": "buddy",
-      "reason": "The 'Dress up your Shogo' sheet is worth a slide once a capture run can navigate Profile → buddy. Keep it as the spare for the next re-shoot."
     }
   ]
 }

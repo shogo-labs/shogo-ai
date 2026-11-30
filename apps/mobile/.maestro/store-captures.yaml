@@ -2,12 +2,13 @@
 #
 #   maestro test -e APP_ID=ai.shogo.app \
 #     -e CHAT_BUILD=… -e CHAT_WEEK=… -e CHAT_RECEIPT=… -e CHAT_TRIP=… \
-#     -e CHAT_NUMBERS=… -e CHAT_LEADS=… -e CHAT_WAKE=… \
+#     -e CHAT_NUMBERS=… -e CHAT_LEADS=… \
 #     -e PREFIX=ios-6.9 apps/mobile/.maestro/store-captures.yaml
 #
 # The chat ids come from `bun run store-assets:seed` (apps/mobile/store-assets/
 # seed.ts), which writes one personal-workspace chat per slide into the demo
-# stack the build points at. Each slide is opened by deep link — no list
+# stack the build points at. The `buddy` slide needs no chat: it is one tap from
+# any chat's header. Each slide is opened by deep link — no list
 # scrolling, so a rename or a re-order in the app's UI cannot silently capture
 # the wrong screen.
 #
@@ -83,9 +84,22 @@ name: store-captures
     timeout: 60000
 - takeScreenshot: ${PREFIX}-leads
 
-# 8 — Wake up to finished work
-- openLink: "shogo://agent?chatSessionId=${CHAT_WAKE}"
+# 8 — Pick the buddy that's you
+# No seeded chat: the sheet is one tap from any chat's header. The buddy in the
+# header carries "… profile and settings" as its label; "Change avatar" opens
+# the sheet, whose preset grid is the only place "Dapper" appears — asserting on
+# that (rather than the sheet title, which the action's hint also prints) means
+# a sheet that never opened fails instead of shooting the chat underneath.
+- openLink: "shogo://agent?chatSessionId=${CHAT_BUILD}"
 - extendedWaitUntil:
-    visible: "Sort out whatever"
+    visible: "Still Point Yoga"
     timeout: 60000
-- takeScreenshot: ${PREFIX}-wake
+- tapOn: ".*profile and settings"
+- extendedWaitUntil:
+    visible: "Change avatar"
+    timeout: 30000
+- tapOn: "Change avatar"
+- extendedWaitUntil:
+    visible: "Dapper"
+    timeout: 30000
+- takeScreenshot: ${PREFIX}-buddy

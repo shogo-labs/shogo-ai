@@ -29,6 +29,9 @@ interface Slide {
   spare?: boolean
   screen?: string
   component?: string
+  /** How the capture flow reaches a screen that has no seeded chat. */
+  open?: string
+  note?: string
 }
 interface SlidesFile {
   devices: Record<string, Device>
@@ -117,17 +120,20 @@ describe('store-assets spec', () => {
     expect(spec.featureGraphic.dir).toBe('play')
   })
 
-  test('every slide in the store order has a seeded chat to shoot', () => {
+  test('every slide in the store order is reachable by the capture run', () => {
     // A slide whose screen the seed cannot produce is the bug QA found on the
     // first round (build named a preview pane, trip a generate-image widget):
     // the capture run then shoots something other than what the README claims.
+    // A screen with no chat behind it has to say how the flow opens it instead.
     const seedSrc = readFileSync(join(HERE, 'seed.ts'), 'utf8')
     const seeded = new Set([...seedSrc.matchAll(/^ {4}id: '([a-z]+)',$/gm)].map((m) => m[1]))
     expect(seeded.size).toBeGreaterThan(0)
     for (const order of Object.values(spec.storeOrder)) {
       for (const id of order) {
-        if (byId.get(id)!.kind === 'hero') continue
-        expect({ id, seeded: seeded.has(id) }).toEqual({ id, seeded: true })
+        const slide = byId.get(id)!
+        if (slide.kind === 'hero') continue
+        const reachable = seeded.has(id) ? true : (slide.open ?? '').length > 20
+        expect({ id, reachable }).toEqual({ id, reachable: true })
       }
     }
   })

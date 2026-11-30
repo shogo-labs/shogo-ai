@@ -40,11 +40,11 @@ Order is `storeOrder` in `slides.json`; both stores use the same eight.
 | 5 | `trip` | Plan the trip.\nSkip the 40 tabs. | Itinerary in markdown and the city image under it | `chat/turns/messageParts.ts` (image part), `chat/MarkdownText.tsx` |
 | 6 | `numbers` | Know your numbers\nbefore coffee | Last week's numbers as a markdown table + the one-line insight | `chat/MarkdownText.tsx` |
 | 7 | `leads` | Every lead answered\nin minutes | Agent message, Gmail send + Calendar create tool rows | `chat/ToolCallDisplay.tsx` |
-| 8 | `wake` | Wake up to\nfinished work | The overnight summary as a markdown table | `chat/MarkdownText.tsx` |
+| 8 | `buddy` | Pick the buddy\nthat's you | The "Dress up your Shogo" sheet with the 12 presets, from a chat's header buddy | `components/personal/BuddyLookSheet.tsx`, `island/buddy/BuddyCustomizer.tsx` |
 
 ### Not in the set yet
 
-`slides.json` keeps these four with the reason; they come back when the seed can
+`slides.json` keeps these three with the reason; they come back when the seed can
 produce the screen honestly.
 
 - `approve` — the drafted-email card (`components/team-chat/EmailCard.tsx`) renders
@@ -53,8 +53,12 @@ produce the screen honestly.
 - `connect` — Settings → Integrations needs the demo workspace's real connection
   rows; faking the connected state is exactly what the old listing was criticised for.
 - `voice` — dictation only reads in a still mid-utterance, which needs microphone
-  input on the simulator. The overnight slide took its slot.
-- `buddy` — the "Dress up your Shogo" sheet, the spare for the next re-shoot.
+  input on the simulator.
+
+**Spare:** `wake` ("Wake up to finished work") carries `spare: true` and is not in
+`storeOrder`. It lost its slot to the buddy picker — week and numbers already show a
+markdown table — and its chat is still seeded, so putting it back is a `storeOrder`
+edit alone.
 
 ## Re-shooting (after any UI change)
 
