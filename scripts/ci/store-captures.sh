@@ -22,7 +22,7 @@ STORE_ASSETS="$ROOT/apps/mobile/store-assets"
 CAPTURES="$STORE_ASSETS/captures/$PREFIX"
 FLOW="$ROOT/apps/mobile/.maestro/store-captures.yaml"
 OUT="${MAESTRO_OUT:-$ROOT/test-results/store-captures}"
-API_PORT="${STORE_CAPTURES_API_PORT:-8002}"
+export API_PORT="${STORE_CAPTURES_API_PORT:-8002}"
 DB="${STORE_CAPTURES_DB:-$ROOT/test-results/store-captures.db}"
 mkdir -p "$CAPTURES" "$OUT"
 
@@ -44,7 +44,6 @@ if [ "${STORE_CAPTURES_STACK:-0}" = "1" ]; then
     DATABASE_URL="file:$DB" \
     BETTER_AUTH_SECRET=store-captures-secret \
     BETTER_AUTH_URL="http://localhost:$API_PORT" \
-    API_PORT="$API_PORT" \
     RATE_LIMIT_GLOBAL_MAX=100000 \
     RATE_LIMIT_AUTH_MAX=100000 \
     NODE_ENV=development \
