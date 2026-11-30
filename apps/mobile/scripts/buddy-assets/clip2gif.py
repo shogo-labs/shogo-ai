@@ -29,27 +29,58 @@ if len(frames) > 2:
     frames = frames[:-1]
 W, H = frames[0].size
 
-def bg_color(im):
-    w, h = im.size
-    return im.crop((0, 0, w, max(2, h // 40))).resize((1, 1), Image.BOX).getpixel((0, 0))
+def bg_rows(im):
+    """Backdrop colour of every row, (H, 3), from the frame's left and right edges.
+
+    The studio backdrop brightens toward the floor by ~20 levels, so a single colour sampled
+    at the top kept the floor as foreground: white slabs under a jumping buddy. A prop can reach
+    one edge (a sparkle in `surprised`), so each row takes whichever side is closer to the
+    backdrop overall, and the column is median-smoothed: the gradient is slow, props are not."""
+    arr = np.asarray(im, dtype=np.float32)
+    left, right = np.median(arr[:, :6], axis=1), np.median(arr[:, -6:], axis=1)
+    ref = np.median(np.concatenate([left, right]), axis=0)
+    rows = np.where((np.abs(left - ref).max(axis=1) <= np.abs(right - ref).max(axis=1))[:, None], left, right)
+    rows = ndimage.median_filter(rows, size=(max(3, arr.shape[0] // 20) | 1, 1), mode="nearest")
+    return rows.round().astype(np.int16)
 
 def mask(im, thresh=16):
     """Foreground = everything except background-coloured pixels connected to the frame edge,
     so glossy white highlights and the antenna glow inside the silhouette are kept."""
     arr = np.asarray(im, dtype=np.int16)
-    bg = np.array(bg_color(im), dtype=np.int16)
-    near_bg = np.abs(arr - bg).max(axis=2) <= thresh
-    lab, _ = ndimage.label(near_bg)
+    bg = bg_rows(im)[:, None, :]
+    diff = np.abs(arr - bg).max(axis=2)
+    near_bg = diff <= thresh
+    # the grey contact shadow: unsaturated, mid-grey and darker than the backdrop
+    sat = arr.max(axis=2) - arr.min(axis=2)
+    val = arr.max(axis=2)
+    shadow = (sat < 30) & (val > 100) & (val < bg.max(axis=2) + 2)
+    # backdrop is what the frame edge reaches through backdrop- or shadow-coloured pixels. Going
+    # through the shadow too is what reaches the backdrop between the legs, which the shadow
+    # under the feet walls off; walled off, it was filled in as a white patch.
+    lab, _ = ndimage.label(near_bg | shadow)
     edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
     edge = edge[edge != 0]
     fg = ~np.isin(lab, edge)
-    # drop the grey contact shadow: unsaturated, mid-grey and darker than the backdrop
-    sat = arr.max(axis=2) - arr.min(axis=2)
-    val = arr.max(axis=2)
-    shadow = (sat < 30) & (val > 100) & (val < bg.max() + 2)
     fg &= ~shadow
     fg = ndimage.binary_opening(fg, iterations=1)
     fg = ndimage.binary_fill_holes(fg)
+    # islands apart from the buddy, down at its feet, that are grey from shadow-grey up to just
+    # above the backdrop are floor and shadow scraps: drop them. Marks anywhere else (sparkles,
+    # "!" lines, a popped-off antenna ball) and coloured or black ones stay.
+    parts, n = ndimage.label(fg)
+    if n > 1:
+        idx = np.arange(1, n + 1)
+        sizes = ndimage.sum(fg, parts, idx)
+        body = idx[sizes.argmax()]
+        top, bottom = ndimage.find_objects(parts)[body - 1][0].indices(fg.shape[0])[:2]
+        floor_line = bottom - (bottom - top) * 0.15
+        tops = np.array([s[0].start for s in ndimage.find_objects(parts)])
+        mean_sat = ndimage.mean(sat, parts, idx)
+        mean_val = ndimage.mean(val, parts, idx)
+        mean_lift = ndimage.mean(val - bg.max(axis=2), parts, idx)
+        scrap = ((idx != body) & (tops >= floor_line) & (mean_sat < 30) & (mean_val > 100)
+                 & (mean_lift <= thresh * 1.25))
+        fg &= ~np.isin(parts, idx[scrap])
     return Image.fromarray((fg * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(3))
 
 # union bbox across all frames so hops / tails never get cropped
@@ -69,8 +100,10 @@ else:
     sq = (cx - side // 2, cy - side // 2, cx - side // 2 + side, cy - side // 2 + side)
 
 def cut(f, size):
-    bgc = bg_color(f)
-    canvas = Image.new("RGB", (side, side), bgc)
+    # pad outside the source frame with each row's own backdrop colour, so the padding never
+    # reads as foreground and the edge columns stay a clean backdrop sample for bg_rows()
+    rows = bg_rows(f)[np.clip(np.arange(sq[1], sq[1] + side), 0, f.height - 1)]
+    canvas = Image.fromarray(np.repeat(rows[:, None, :], side, axis=1).astype(np.uint8))
     canvas.paste(f, (-sq[0], -sq[1]))
     return canvas.resize((size, size), Image.LANCZOS)
 
@@ -78,11 +111,31 @@ dur = int(1000 / a.fps)
 base = os.path.join(a.out_dir, a.name)
 
 def keyed(f, size):
-    """Soft-edged RGBA at the output size. The mask is computed at 2x (>= ~source resolution)."""
+    """Soft-edged RGBA at the output size. The mask is computed at 2x (>= ~source resolution).
+
+    Edge pixels in the clip are part buddy, part light backdrop. Feathering the mask outward and
+    keeping those colours is what drew a light halo on dark pages, so the mask is choked by ~1
+    output pixel before it is feathered, and the backdrop is un-blended from every partly
+    transparent pixel."""
     big = cut(f, max(size * 2, 256))
-    m = mask(big).filter(ImageFilter.GaussianBlur(1.2))
-    rgba = big.convert("RGBA"); rgba.putalpha(m)
-    return rgba.resize((size, size), Image.LANCZOS)
+    hard = np.asarray(mask(big)) > 127
+    choked = Image.fromarray((ndimage.binary_erosion(hard, iterations=2) * 255).astype(np.uint8))
+    alpha = np.asarray(choked.filter(ImageFilter.GaussianBlur(1.2)), dtype=np.float32) / 255
+    rgb = np.asarray(big, dtype=np.float32)
+    bgc = bg_rows(big).astype(np.float32)[:, None, :]
+    # observed = a * colour + (1 - a) * backdrop  ->  colour = (observed - (1 - a) * backdrop) / a
+    a3 = np.maximum(alpha, 1e-3)[..., None]
+    clean = np.clip((rgb - (1 - a3) * bgc) / a3, 0, 255)
+    # the un-blend is unstable where alpha is small: take the nearest solid body colour there
+    core = ndimage.binary_erosion(hard, iterations=4)
+    if core.any():
+        iy, ix = ndimage.distance_transform_edt(~core, return_distances=False, return_indices=True)
+        faint = alpha < 0.35
+        clean[faint] = rgb[iy, ix][faint]
+    solid = alpha >= 0.999
+    clean[solid] = rgb[solid]
+    rgba = np.dstack([clean, alpha * 255]).round().astype(np.uint8)
+    return Image.fromarray(rgba).resize((size, size), Image.LANCZOS)
 
 def ff_gif(pngs_dir, out, transparent, dither):
     pal = "palettegen=max_colors=255:stats_mode=full" + (":reserve_transparent=1" if transparent else "")
