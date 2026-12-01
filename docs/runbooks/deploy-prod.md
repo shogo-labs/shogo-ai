@@ -192,6 +192,14 @@ template, `packages/sdk/package.json` says the unpublished placeholder
 checkout's own `^X.Y.Z` line. Every released artifact is materialized, so it
 never carries that range.
 
+**If Publish SDK goes red on a release, re-run it first, then re-run the
+deploy's failed jobs** (SHO-647). `wait-for-sdk-publish` holds every job that
+pins the tag's SDK until `publish-sdk.yml`'s run for that tag finishes
+successfully, and the pin's readiness probe only accepts a version that is
+actually installable — version document, tarball, and every exactly-pinned
+`@shogo-ai/*` dependency. Re-running the deploy before the publish has
+finished fails the deploy on purpose.
+
 Because one image serves both environments, **never add an
 environment-specific build arg** to the image builds. The studio's
 per-environment values (`SHOGO_APP_ENV`, `SHOGO_APP_VERSION`, GA4 and
