@@ -27,6 +27,15 @@ on:
         type: choice
         options: [all, ios, ipad, play]
         default: all
+  # `workflow_dispatch` alone cannot be exercised before this file reaches the
+  # default branch (a dispatch of a workflow that is not on the default branch
+  # is a 404), so the pipeline would merge unproven. The paths filter runs it on
+  # exactly the PRs that can break it — the capture code, the runner, this file.
+  pull_request:
+    paths:
+      - '.github/workflows/store-captures.yml'
+      - 'scripts/ci/store-captures.sh'
+      - 'apps/mobile/store-assets/**'
 
 concurrency:
   group: store-captures-${{ github.ref }}
