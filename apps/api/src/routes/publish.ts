@@ -111,11 +111,13 @@ const {
 } = publishStepTimeouts()
 
 /**
- * Race `promise` against a timer so a hung outbound call (S3, substrate
- * control-plane, etc.) can never hang the publish request forever. Rejects
- * with a `TimeoutError`-named error on timeout (checked the same way as the
- * build/download timeouts above); the underlying operation is NOT cancelled,
- * it just stops blocking the HTTP response.
+ * Race `promise` against a timer so a hung outbound call (substrate
+ * control-plane, pod download, etc.) can never hang the publish request
+ * forever. Rejects with a `TimeoutError`-named error on timeout (checked the
+ * same way as the build/download timeouts above); the underlying operation is
+ * NOT cancelled, it just stops blocking the HTTP response — so this is only for
+ * steps whose orphaned work is harmless. The bucket upload needs the work to
+ * actually stop, and uses {@link withAbortTimeout} instead.
  */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
