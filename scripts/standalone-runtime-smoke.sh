@@ -66,18 +66,33 @@ CONTAINER="$(docker run -d --name "$NAME" \
   -e OPENAI_API_KEY=not-needed \
   "$IMAGE")"
 
-echo "==> waiting for /health"
-for _ in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-    break
-  fi
+echo "==> waiting for /health with the agent gateway up"
+# `/health` 200 only proves the HTTP layer bound. The gateway is what runs every
+# agent turn (tools, MCP, LSP) and it initialises *after* the server, so a
+# missing package used to pass this smoke green with a dead gateway
+# (SHO-649: `Cannot find package 'chokidar'` from canvas-file-watcher.ts).
+HEALTH=""
+for _ in $(seq 1 120); do
+  HEALTH="$(curl -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
+  case "$HEALTH" in
+    *'"running":true'*) break ;;
+  esac
   if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != "true" ]; then
-    fail "container exited before /health answered"
+    fail "container exited before the agent gateway started"
   fi
   sleep 1
 done
-curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null || fail "/health never answered"
-echo "    /health ok"
+[ -n "$HEALTH" ] || fail "/health never answered"
+case "$HEALTH" in
+  *'"running":true'*) ;;
+  *) fail "/health answered but the agent gateway is not running: $HEALTH" ;;
+esac
+echo "    /health ok, gateway running"
+
+echo "==> the gateway must have logged that it started"
+docker logs "$CONTAINER" 2>&1 | grep -q "Agent gateway started" \
+  || fail "no 'Agent gateway started' line in the container log"
+echo "    'Agent gateway started' logged"
 
 echo "==> /agent/* must refuse an unauthenticated request"
 STATUS="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/agent/status")"
