@@ -360,7 +360,9 @@ With `METAL_WORKSPACE_DRIVE_MIB` > 0, each VM also gets a sparse ext4 drive
 (`$METAL_WORK/run/<vm>.ws.ext4`, label `shogo-ws`). `fc-init` mounts it at
 `/data`, bind-mounts `/data/workspace` onto `/app/workspace`, and overlays
 `/app/.bun/cache`, `/app/.npm` and `/app/.cache` onto it, keeping the image's
-prewarmed contents as the read-only lower layer. Suspend pushes it to the
+prewarmed contents as the read-only lower layer (and the host's shared stack
+cache as a second one for `.bun/cache` — see "Shared stack cache" below). Suspend
+pushes it to the
 durable store as `workspace.tar.gz` (sparse tar), a wake from the store
 restores it at the same path, and crash rescue reads the workspace off it.
 
@@ -372,6 +374,50 @@ restores it at the same path, and crash rescue reads the workspace off it.
   one still restore with it.
 - Host e2e: `SSH_TARGET=root@<host> bash scripts/metal-agent/run-workspace-drive-e2e.sh`.
   Staging e2e: `e2e/staging/metal-workspace-disk.test.ts`.
+
+## Shared stack cache (`METAL_STACK_CACHE`)
+
+The runtime image used to prewarm `/app/.bun/cache` with the expo-three (986 MB)
+and expo-app (484 MB) bun caches, so every VM's rootfs carried ~1.5 GB of a cache
+only mobile and 3D projects read. Those two trees now live in **one read-only
+ext4 per host** (`$METAL_WORK/img/stack-cache.ext4`, label `shogo-stackcache`).
+Every VM of every class gets it as a read-only virtio-blk drive; `fc-init` finds
+it by label, mounts it at `/opt/stack-cache`, and adds `/opt/stack-cache/bun` as
+a second read-only lowerdir of the `.bun/cache` overlay — with the upper layer on
+the workspace drive when there is one, and on the rootfs when there is not. The
+image keeps the react runtime-template prewarm, which every pod pre-seeds.
+
+- Built by `STACK_CACHE=1 bash scripts/metal-agent/build-runtime-rootfs.sh` (on
+  the host, during the same convergence as the rootfs) from the release's
+  `<prefix>-stackcache-multiarch-<sha>` image, pushed by the `stack-cache` job in
+  `runtime-multiarch.yml`. `STACK_CACHE_IMAGE` overrides that tag;
+  `STACK_CACHE_OUT` the path.
+- **Versioned with the rootfs**: activation parks the outgoing cache at
+  `.prev` beside the image's, a rollback restores it, and the disk-pressure GC
+  collects the spare generations together. A boot probe of
+  `rootfs.ext4.staged` uses `stack-cache.ext4.staged`, never the live cache.
+- `METAL_STACK_CACHE` overrides the path, and is what the agent reports; when the
+  file is absent the drive is simply not attached and expo installs are cold —
+  nothing fails.
+- The path is resolved when the agent starts, so a host that has just built its
+  **first** cache attaches it after the next `systemctl restart metal-agent`.
+  Boots before that are cold, not broken.
+- The bytes are host-wide and never pushed to the durable store. A snapshot taken
+  on a host that had a cache, resumed on a host that does not, **cold-boots** by
+  design — the alternative is a failed `LoadSnapshot` on a missing block device.
+  It shows up as `metal_resume_cold_miss_total` with the reason logged.
+- Check one by hand:
+
+  ```bash
+  blkid -L shogo-stackcache                      # /dev/vdX on a running guest
+  debugfs -R 'stat /bun' "$METAL_WORK/img/stack-cache.ext4"
+  ssh root@<host> 'ls -la /opt/fc-spike/img/stack-cache.ext4*'
+  ```
+
+- To rebuild on one host without a rollout:
+  `STACK_CACHE=1 STACK_CACHE_IMAGE=<registry>/shogo/shogo-runtime:<prefix>-stackcache-multiarch-<sha> DOCKER_CONFIG=/root/.docker-ocir OUT=/opt/fc-spike/img/runtime.ext4 bash /root/build-runtime-rootfs.sh`
+  — it writes `stack-cache.ext4` beside the live image, taking effect on each
+  VM's next boot.
 
 ## Fault injection for the staging durability e2e (`METAL_E2E_FAULTS`)
 
