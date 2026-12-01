@@ -352,6 +352,11 @@ export const M = {
   // A suspend/retire/recycle was refused because the current HEAD is not in the
   // durable repo. The VM keeps running and the next sweep retries.
   repoDurabilityRefused: 'metal_repo_durability_refused_total',
+  // A published VM's writable-state archive could not be written at suspend
+  // time, leaving the snapshot as the only copy. Until this counter existed the
+  // export was `.catch()`-and-log, i.e. no signal at all — the same class the
+  // shared runtime's `PublishedDataSync` fixes on the k8s substrate.
+  publishedDataExportFailing: 'metal_published_data_export_failing_total',
   // Pointers whose bytes are on neither side, reported by the guest's export.
   repoLfsMissing: 'metal_repo_lfs_missing_total',
   repoExportUnchanged: 'metal_repo_export_unchanged_total',
