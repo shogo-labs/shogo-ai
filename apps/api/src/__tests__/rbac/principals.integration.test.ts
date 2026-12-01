@@ -109,11 +109,21 @@ describe('tunnel and super admin', () => {
    * tunnel that forwarded it also stamps the per-process secret. The cloud never
    * believes it — a paired desktop authenticates with its device key instead —
    * so the same caller is refused here and authorized only in local mode.
+   *
+   * Each test pins the mode itself: `setupChannelsTestDb` leaves local mode on
+   * for SQLite and off for Postgres, so inheriting it would make the same
+   * assertion pass on one leg and fail on the other.
    */
   test('a tunnel caller is not an identity in cloud mode', async () => {
-    const tunnel = { tunnelUser: 'cloud-user' }
-    expect((await call(app, tunnel, 'GET', `/api/projects/${w.projects.restricted2}`)).status).toBe(401)
-    expect((await call(app, tunnel, 'POST', `/api/projects/${w.projects.restricted2}/chat`, {})).status).toBe(401)
+    const saved = process.env.SHOGO_LOCAL_MODE
+    delete process.env.SHOGO_LOCAL_MODE
+    try {
+      const tunnel = { tunnelUser: 'cloud-user' }
+      expect((await call(app, tunnel, 'GET', `/api/projects/${w.projects.restricted2}`)).status).toBe(401)
+      expect((await call(app, tunnel, 'POST', `/api/projects/${w.projects.restricted2}/chat`, {})).status).toBe(401)
+    } finally {
+      if (saved !== undefined) process.env.SHOGO_LOCAL_MODE = saved
+    }
   })
 
   test('the same tunnel caller skips membership locally, where the cloud proxy already authorized', async () => {
