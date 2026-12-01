@@ -47,6 +47,13 @@ const OPTIONAL_RESOURCES = [
   './resources/templates',
   './resources/runtime-template',
   './resources/canvas-runtime',
+  // Per-stack stack.json + starters. The runtime reads these to pick a dev
+  // server (`static-build` for Astro/Remotion, `metro` for Expo); without the
+  // directory every stack resolves to Vite and Publish fails with "Vite is
+  // not installed in the project" (SHO-655). `bundle-api.mjs` copies the tree
+  // and exits non-zero when any TECH_STACK_REGISTRY id is missing, so this is
+  // the one bundle-api resource with a hard build-time guarantee.
+  './resources/tech-stacks',
   // Menu-bar artwork (the tray icon and its row dots). Committed, regenerated
   // by scripts/make-tray-icons.mjs, but only the packaged app needs it on disk:
   // `tray.ts` resolves it from process.resourcesPath, and in dev from
