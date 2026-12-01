@@ -29,6 +29,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks'
 
 import { setupChannelsTestDb } from '../helpers/channels-test-db'
 import { makeAgentTurnFrames, makeTimedSseStream } from '../helpers/fake-runtime-stream'
+import { tunnelHeaders } from '../helpers/tunnel-auth'
 
 // ─── Environment before anything imports lib/prisma ──────────────────────
 const { dir } = setupChannelsTestDb()
@@ -275,7 +276,7 @@ function probeRoutes(): Array<{ route: string; path: string }> {
 function as(init: RequestInit = {}): RequestInit {
   return {
     ...init,
-    headers: { 'x-tunnel-auth-user-id': userId, ...(init.headers ?? {}) },
+    headers: { ...tunnelHeaders(userId), ...(init.headers ?? {}) },
   }
 }
 

@@ -341,6 +341,13 @@ export interface WorkerTunnelOptions {
   /** Explicit WS URL override (env: SHOGO_TUNNEL_WS_URL). */
   wsUrlOverride?: string;
   resolver: RuntimeResolver;
+  /**
+   * Headers this tunnel adds to every fetch it makes to the local API (never to
+   * a runtime, and never to the cloud). The desktop puts its per-process tunnel
+   * secret here: it is what the local API checks before believing the
+   * `x-tunnel-auth-*` identity the cloud stamped on the request (SHO-654).
+   */
+  localHeaders?: Record<string, string>;
   /** Optional logger. Defaults to console. */
   logger?: Pick<Console, 'log' | 'warn' | 'error'>;
   /** Called when the cloud signals a final auth failure (key revoked). */
@@ -746,6 +753,10 @@ export class WorkerTunnel {
           const token = await this.opts.resolver.deriveWorkspaceRuntimeToken?.(msg.workspaceId);
           if (token) headers['x-runtime-token'] = token;
         }
+      } else if (this.opts.localHeaders) {
+        // This request lands on the local API, which has to be able to tell the
+        // tunnel's own hop from any other client writing the same headers.
+        Object.assign(headers, this.opts.localHeaders);
       }
 
       const init: RequestInit = {

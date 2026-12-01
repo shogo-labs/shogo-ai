@@ -28,6 +28,7 @@ import { createLocalApp } from './app/create-local-app'
 import { stopAllPrismaStudios } from './routes/database'
 import { startLocalBackgroundWorkers, stopLocalBackgroundWorkers } from './lib/local-background-workers'
 import { resolveLocalApiPort } from './lib/local-api-port'
+import { resolveLocalApiHost } from './lib/local-api-host'
 import { prisma } from './lib/prisma'
 import { isSecretCryptoConfigured } from './lib/secret-crypto'
 import { ensureTranscriptionEngine } from './services/transcription-install.service'
@@ -72,8 +73,12 @@ void import('./services/composio-triggers.service').then(async (m) => {
 startCloudWorkspaceSync()
 
 const ptyBridge = createLocalPtyBridgeHandlers()
+
 const server = Bun.serve({
   port: API_PORT,
+  // Loopback unless `SHOGO_API_HOST` says otherwise: this API was never meant to
+  // be a network service (SHO-654).
+  hostname: resolveLocalApiHost(),
   // This composer only ever runs local mode, where there is no upload ceiling
   // (SHO-627). Bun's default refuses a request body over 128 MB, which used to
   // cap every large upload before the route that wanted it saw a byte.
@@ -119,7 +124,7 @@ const server = Bun.serve({
   idleTimeout: 255,
 })
 
-console.log(`🚀 Local API server running on http://localhost:${server.port}`)
+console.log(`🚀 Local API server running on http://${server.hostname}:${server.port}`)
 console.log(`   Workspace runtime: ws:proj:<anchor>`)
 
 // Registers this machine with Shogo Cloud (heartbeat + on-demand WS). The
