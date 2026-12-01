@@ -755,6 +755,51 @@ describe('CloudFileTransport runtime target', () => {
     expect(stats.deleted).toBe(0)
   })
 
+  it('never uploads or deletes the machine-state files the pod writes', async () => {
+    // Shape taken from a real metal pod (Shogo Bench, 2026-12-01): its file
+    // list carried `.tech-stack` alongside the pushed source, so a
+    // `--delete-remote` diff over the whole tree would have removed the
+    // runtime's own stack marker.
+    const runtimeOwned = [
+      '.tech-stack',
+      '.shogo-pool-assignment',
+      'chat-files/screenshot.png',
+      'prisma/dev.db',
+      'dist.staging/index.html',
+      'dist.publish.staging/index.html',
+    ]
+    const fs = makeFs({
+      '/local/app.ts': 'a',
+      '/local/.tech-stack': 'astro',
+      '/local/chat-files/screenshot.png': 'PNG',
+    })
+    const { fetchImpl, requests } = makeFetch((req) => {
+      if (req.method === 'PUT') return Response.json({ ok: true })
+      if (req.method === 'POST') return Response.json({ ok: true, flushed: true })
+      if (req.method === 'DELETE') return new Response('', { status: 200 })
+      if (req.url.includes('/agent/workspace/file-list')) {
+        return Response.json({
+          entries: [
+            { path: 'app.ts', size: 1, mtimeMs: 1 },
+            ...runtimeOwned.map((path) => ({ path, size: 2, mtimeMs: 1 })),
+          ],
+          truncated: false,
+        })
+      }
+      return new Response('unhandled', { status: 500 })
+    })
+    const transport = runtimeTransport({ fetchImpl, fs })
+
+    const stats = await transport.uploadAll({ deleteRemote: true })
+
+    expect(requests.filter((r) => r.method === 'PUT').map((r) => r.url)).toEqual([
+      proxyUrl('/agent/workspace/files/app.ts'),
+    ])
+    expect(requests.filter((r) => r.method === 'DELETE')).toEqual([])
+    expect(stats.uploaded).toBe(1)
+    expect(stats.deleted).toBe(0)
+  })
+
   it('reports a failed git-flush in the stats instead of swallowing it', async () => {
     const fs = makeFs({ '/local/app.ts': 'a' })
     const { fetchImpl } = makeFetch((req) => {

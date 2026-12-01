@@ -53,13 +53,32 @@ const DEFAULT_RUNTIME_RETRY_ATTEMPTS = 10
 export type CloudFileTarget = 'runtime' | 's3-mirror'
 
 /**
- * Directories the *runtime* owns and a push must never overwrite or delete.
+ * Paths the *runtime* owns and a push must never overwrite or delete.
+ *
  * `.shogo/` holds the pod's live SQLite state; pushing a stale local copy over
  * it would corrupt the pod, and deleting a file the pod wrote there would lose
  * real state. `.git/`, `node_modules/` and friends never reach the list in the
  * first place — the runtime's file index hides them.
+ *
+ * `.tech-stack` does reach it: it is the per-machine stack marker the runtime
+ * writes, and a real pod lists it, so `--delete-remote` would remove it from a
+ * project that does not carry one locally (observed on Shogo Bench,
+ * 2026-12-01). The rest of the list is the machine-state set
+ * `SHOGO_GITHUB_EXCLUDE_LINES` (`packages/shared-runtime/src/shogo-state-paths.ts`)
+ * already keeps out of a repository, for the same reason.
  */
-const RUNTIME_OWNED_PREFIXES = ['.shogo/']
+const RUNTIME_OWNED_PREFIXES = [
+  '.shogo/',
+  '.tech-stack',
+  '.shogo-pool-assignment',
+  'chat-files/',
+  '.tmp/',
+  'dist.staging/',
+  'dist.publish.staging/',
+  'dist.canvas.staging/',
+  'dist.prev/',
+  'prisma/dev.db',
+]
 
 export interface CloudFileTransportOptions {
   /** Base URL of the Shogo Cloud API (e.g. `https://api.shogo.ai`). */
