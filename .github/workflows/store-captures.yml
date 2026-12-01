@@ -52,7 +52,16 @@ jobs:
           bun-version: '1.4.4'
 
       - name: Install dependencies
+        # `GITHUB_TOKEN` is required so `@vscode/ripgrep`'s postinstall
+        # authenticates its `api.github.com/repos/microsoft/ripgrep-prebuilt`
+        # lookup; without it GitHub-hosted runners share the 60/hr anonymous
+        # quota. See `scripts/check-ci-bun-install-token.ts`.
         run: bun install --frozen-lockfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build workspace packages
+        run: bun run build:packages
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
