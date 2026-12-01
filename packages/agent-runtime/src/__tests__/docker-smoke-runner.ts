@@ -10,11 +10,10 @@
  * Exit code 0 = all pass, 1 = any failure.
  */
 
-import { existsSync, readFileSync } from 'fs'
+import { existsSync } from 'fs'
 import { join } from 'path'
 import { execSync } from 'child_process'
 
-const MCP_PREINSTALL_DIR = process.env.MCP_PREINSTALL_DIR || '/app/mcp-packages'
 const CHROMIUM_PATH = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/chromium'
 
 let passed = 0
@@ -62,37 +61,39 @@ try {
 } catch (e) { fail('launch headless Chromium', e) }
 
 // ---------------------------------------------------------------------------
-// 2. Airbnb MCP Server
+// 2. MCP: the image ships no pre-install — the workspace fallback must work
 // ---------------------------------------------------------------------------
-console.log('\n═══ Airbnb MCP Server ═══')
+console.log('\n═══ MCP workspace install fallback ═══')
 
-const AIRBNB_PKG = '@openbnb/mcp-server-airbnb'
-const airbnbPkgJson = join(MCP_PREINSTALL_DIR, 'node_modules', AIRBNB_PKG, 'package.json')
+const { MCPClientManager, getMcpPreinstallDir } = await import('../mcp-client')
 
 try {
-  if (!existsSync(airbnbPkgJson)) throw new Error(`Not found: ${airbnbPkgJson}`)
-  ok('package pre-installed')
-} catch (e) { fail('package pre-installed', e) }
+  const dir = join(getMcpPreinstallDir(), 'node_modules')
+  if (existsSync(dir)) throw new Error(`unexpected pre-install dir: ${dir}`)
+  ok('the image ships no pre-installed MCP packages')
+} catch (e) { fail('no image pre-install', e) }
 
-let airbnbEntrypoint = ''
+let fallbackConfig: { command: string; args?: string[] } | null = null
 try {
-  const pkg = JSON.parse(readFileSync(airbnbPkgJson, 'utf-8'))
-  const binEntry = typeof pkg.bin === 'string' ? pkg.bin : Object.values(pkg.bin)[0] as string
-  if (!binEntry) throw new Error('No bin entry')
-  airbnbEntrypoint = join(MCP_PREINSTALL_DIR, 'node_modules', AIRBNB_PKG, binEntry)
-  if (!existsSync(airbnbEntrypoint)) throw new Error(`Entrypoint not found: ${airbnbEntrypoint}`)
-  ok(`bin entrypoint resolves: ${binEntry}`)
-} catch (e) { fail('bin entrypoint resolves', e) }
+  const manager = new MCPClientManager()
+  manager.setWorkspaceDir('/app/workspace')
+  const started = Date.now()
+  fallbackConfig = await manager.installPackageLocally('mcp-fetch-node')
+  const ms = Date.now() - started
+  if (fallbackConfig.command !== 'node') throw new Error(`expected a direct node run, got ${fallbackConfig.command}`)
+  if (!fallbackConfig.args?.[0]?.includes('.mcp-packages')) throw new Error(`not the workspace cache: ${fallbackConfig.args?.[0]}`)
+  ok(`installed into the workspace cache in ${ms}ms, runs as node ${fallbackConfig.args[0]}`)
+} catch (e) { fail('workspace fallback install', e) }
 
-if (airbnbEntrypoint) {
+if (fallbackConfig) {
   try {
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
     const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js')
 
     const transport = new StdioClientTransport({
-      command: 'node',
-      args: [airbnbEntrypoint, '--ignore-robots-txt'],
-      env: { ...process.env, HOME: '/tmp' } as Record<string, string>,
+      command: fallbackConfig.command,
+      args: fallbackConfig.args,
+      env: { ...process.env, HOME: '/app/workspace' } as Record<string, string>,
       stderr: 'pipe',
     })
 
@@ -109,37 +110,11 @@ if (airbnbEntrypoint) {
     ])
 
     const toolNames = (result.tools || []).map((t: any) => t.name)
-    if (!toolNames.includes('airbnb_search')) throw new Error(`Missing tool: airbnb_search (got: ${toolNames})`)
-    if (!toolNames.includes('airbnb_listing_details')) throw new Error(`Missing tool: airbnb_listing_details`)
+    if (!toolNames.includes('fetch')) throw new Error(`Missing tool: fetch (got: ${toolNames})`)
     ok(`MCP server connected, tools: ${toolNames.join(', ')}`)
 
     try { await transport.close() } catch {}
   } catch (e) { fail('MCP server starts and lists tools', e) }
-}
-
-// ---------------------------------------------------------------------------
-// 3. All pre-installed packages: basic file resolution
-// ---------------------------------------------------------------------------
-console.log('\n═══ Pre-installed MCP Package Resolution ═══')
-
-const { MCP_CATALOG } = await import('../mcp-catalog')
-const preinstalled = MCP_CATALOG.filter((e: any) => e.preinstalled)
-
-for (const entry of preinstalled) {
-  const pkgName = entry.package.replace(/@(latest|[\d^~>=<].*)$/, '')
-  const pkgPath = join(MCP_PREINSTALL_DIR, 'node_modules', pkgName, 'package.json')
-  try {
-    if (!existsSync(pkgPath)) throw new Error(`Not found: ${pkgPath}`)
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
-    let binEntry: string | undefined
-    if (typeof pkg.bin === 'string') binEntry = pkg.bin
-    else if (pkg.bin && typeof pkg.bin === 'object') binEntry = Object.values(pkg.bin)[0] as string
-    if (!binEntry && pkg.main) binEntry = pkg.main
-    if (!binEntry) throw new Error('No bin or main entry in package.json')
-    const fullPath = join(MCP_PREINSTALL_DIR, 'node_modules', pkgName, binEntry)
-    if (!existsSync(fullPath)) throw new Error(`Entrypoint missing: ${fullPath}`)
-    ok(`${entry.id} → ${pkgName}`)
-  } catch (e) { fail(`${entry.id} → ${pkgName}`, e) }
 }
 
 // ---------------------------------------------------------------------------

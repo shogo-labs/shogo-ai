@@ -1,33 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Docker Smoke Tests — Playwright Browser & Airbnb MCP
+ * Docker Smoke Tests — Playwright Browser & MCP workspace install
  *
- * Validates that pre-installed packages in the Docker image actually work:
+ * Validates the production runtime image end to end:
  *   1. Playwright can import playwright-core and launch system Chromium
- *   2. Airbnb MCP server starts, connects, and exposes expected tools
+ *   2. An MCP catalog server installs through the workspace `.mcp-packages`
+ *      fallback (the image ships no pre-installed servers) and lists tools
  *
  * Run inside the Docker container:
  *   bun test src/__tests__/docker-smoke.test.ts
  *
  * Or standalone (for CI):
- *   bun run src/__tests__/docker-smoke.test.ts
+ *   bun run src/__tests__/docker-smoke-runner.ts
  */
 
 import { describe, test, expect, afterAll } from 'bun:test'
-import { existsSync, readFileSync } from 'fs'
+import { existsSync } from 'fs'
 import { join } from 'path'
-import { execSync, spawn } from 'child_process'
+import { execSync } from 'child_process'
 
-const MCP_PREINSTALL_DIR = process.env.MCP_PREINSTALL_DIR || '/app/mcp-packages'
 const CHROMIUM_PATH = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/chromium'
 
 // This whole file validates the production Docker image — it asserts on
-// /app/mcp-packages/* and /usr/bin/chromium that don't exist in dev. Skip
-// outside Docker (or when the operator opts out via SKIP_DOCKER_SMOKE=1)
+// /usr/bin/chromium and the runtime's own files that don't exist in dev.
+// `/etc/shogo-runtime-revision` is the last layer of the runtime image (metal
+// reads it to pin the guest code), so it is the in-Docker marker. It used to
+// be `/app/mcp-packages`, which the image no longer ships (SHO-649).
+// Skip outside Docker (or when the operator opts out via SKIP_DOCKER_SMOKE=1)
 // so `bun test` in a developer workspace stays green. CI runs this with
 // the Docker image mounted and the env var unset.
-const IN_DOCKER = existsSync('/app/mcp-packages') && existsSync(CHROMIUM_PATH)
+const RUNTIME_MARKER = '/etc/shogo-runtime-revision'
+const IN_DOCKER = existsSync(RUNTIME_MARKER) && existsSync(CHROMIUM_PATH)
 const SKIP_DOCKER = !IN_DOCKER || process.env.SKIP_DOCKER_SMOKE === '1'
 
 // ---------------------------------------------------------------------------
@@ -81,107 +85,37 @@ describe.skipIf(SKIP_DOCKER)('Playwright browser launch', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Airbnb MCP Server
+// MCP: no pre-install in the image, workspace fallback install instead
 // ---------------------------------------------------------------------------
-describe.skipIf(SKIP_DOCKER)('Airbnb MCP server', () => {
-  const PKG_NAME = '@openbnb/mcp-server-airbnb'
-  const pkgJsonPath = join(MCP_PREINSTALL_DIR, 'node_modules', PKG_NAME, 'package.json')
+// The image used to bake 12 MCP servers into /app/mcp-packages (0.9 GB of the
+// image, all at `@latest`, most never connected). SHO-649 dropped that: a
+// catalog `npx` config now installs into the workspace-local `.mcp-packages`
+// cache on first connect (persisted with the workspace, so a cold pod pays it
+// once) and `mcp-client.ts` runs it directly with `node`.
+describe.skipIf(SKIP_DOCKER)('MCP workspace install fallback', () => {
+  const WORKSPACE = '/app/workspace'
+  const PKG = 'mcp-fetch-node'
 
-  test('package is pre-installed in Docker image', () => {
-    expect(existsSync(pkgJsonPath)).toBe(true)
+  test('the image ships no pre-installed MCP packages', async () => {
+    const { getMcpPreinstallDir } = await import('../../mcp-client')
+    expect(existsSync(join(getMcpPreinstallDir(), 'node_modules'))).toBe(false)
   })
 
-  test('package.json has a valid bin entry', () => {
-    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf-8'))
-    const binEntry = typeof pkg.bin === 'string'
-      ? pkg.bin
-      : pkg.bin && Object.values(pkg.bin)[0]
-    expect(binEntry).toBeDefined()
-    expect(typeof binEntry).toBe('string')
+  test('the fallback installs the package into the workspace cache and starts it', async () => {
+    const { MCPClientManager } = await import('../../mcp-client')
+    const manager = new MCPClientManager()
+    manager.setWorkspaceDir(WORKSPACE)
 
-    const fullPath = join(MCP_PREINSTALL_DIR, 'node_modules', PKG_NAME, binEntry as string)
-    expect(existsSync(fullPath)).toBe(true)
-  })
+    const config = await manager.installPackageLocally(PKG)
 
-  test('MCP server starts and lists tools via stdio', async () => {
-    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf-8'))
-    const binEntry = typeof pkg.bin === 'string'
-      ? pkg.bin
-      : Object.values(pkg.bin)[0] as string
-    const entrypoint = join(MCP_PREINSTALL_DIR, 'node_modules', PKG_NAME, binEntry)
+    expect(config.command).toBe('node')
+    expect(config.args?.[0]).toContain(join(WORKSPACE, '.mcp-packages'))
+    expect(existsSync(config.args![0])).toBe(true)
 
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
-    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js')
+    const tools = await manager.startServer('fetch', config)
+    expect(tools.length).toBeGreaterThan(0)
+    expect(tools.map((t: { name: string }) => t.name)).toContain('mcp_fetch_fetch')
 
-    const transport = new StdioClientTransport({
-      command: 'node',
-      args: [entrypoint, '--ignore-robots-txt'],
-      env: { ...process.env, HOME: '/tmp' } as Record<string, string>,
-      stderr: 'pipe',
-    })
-
-    const client = new Client(
-      { name: 'smoke-test', version: '1.0.0' },
-      { capabilities: {} },
-    )
-
-    try {
-      await Promise.race([
-        client.connect(transport),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('MCP connect timed out after 30s')), 30_000)
-        ),
-      ])
-
-      const result = await Promise.race([
-        client.listTools(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('listTools timed out after 15s')), 15_000)
-        ),
-      ])
-
-      const toolNames = (result.tools || []).map((t: any) => t.name)
-      expect(toolNames).toContain('airbnb_search')
-      expect(toolNames).toContain('airbnb_listing_details')
-      expect(toolNames.length).toBeGreaterThanOrEqual(2)
-    } finally {
-      try { await transport.close() } catch {}
-    }
-  }, 45_000)
-})
-
-// ---------------------------------------------------------------------------
-// All pre-installed MCP packages: basic resolution check
-// ---------------------------------------------------------------------------
-describe.skipIf(SKIP_DOCKER)('Pre-installed MCP packages resolution', () => {
-  const { MCP_CATALOG } = require('../mcp-catalog')
-  const preinstalled = MCP_CATALOG.filter((e: any) => e.preinstalled)
-
-  for (const entry of preinstalled) {
-    test(`${entry.id}: package exists in pre-install dir`, () => {
-      const pkgName = entry.package.replace(/@(latest|[\d^~>=<].*)$/, '')
-      const pkgPath = join(MCP_PREINSTALL_DIR, 'node_modules', pkgName, 'package.json')
-      expect(existsSync(pkgPath)).toBe(true)
-    })
-
-    test(`${entry.id}: bin entrypoint resolves`, () => {
-      const pkgName = entry.package.replace(/@(latest|[\d^~>=<].*)$/, '')
-      const pkgPath = join(MCP_PREINSTALL_DIR, 'node_modules', pkgName, 'package.json')
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
-
-      let binEntry: string | undefined
-      if (typeof pkg.bin === 'string') {
-        binEntry = pkg.bin
-      } else if (pkg.bin && typeof pkg.bin === 'object') {
-        binEntry = Object.values(pkg.bin)[0] as string
-      }
-      if (!binEntry && pkg.main) {
-        binEntry = pkg.main
-      }
-
-      expect(binEntry).toBeDefined()
-      const fullPath = join(MCP_PREINSTALL_DIR, 'node_modules', pkgName, binEntry!)
-      expect(existsSync(fullPath)).toBe(true)
-    })
-  }
+    await manager.stopAll()
+  }, 180_000)
 })

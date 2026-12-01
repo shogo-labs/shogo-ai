@@ -2,8 +2,15 @@
 # =============================================================================
 # Base Runtime Image (Debian slim)
 # =============================================================================
-# Slow-changing layer: system packages, CLI tools, and MCP server packages.
+# Slow-changing layer: system packages and CLI tools.
 # Rebuilt only when these change.
+#
+# MCP servers are deliberately NOT pre-installed here any more (SHO-649): the
+# 12 `@latest` packages in /app/mcp-packages were 0.9 GB of the image, and
+# `mcp-client.ts` installs whatever the user actually connects into the
+# workspace-local `.mcp-packages` cache instead (persisted with the workspace,
+# so a cold pod pays it once). The desktop bundle still ships its own
+# pre-install dir and points MCP_PREINSTALL_DIR at it.
 #
 # Build: DOCKER_BUILDKIT=1 docker build -t shogo-runtime-base -f packages/agent-runtime/Dockerfile.base .
 # =============================================================================
@@ -87,27 +94,6 @@ RUN pip install --no-cache-dir \
     chown -R appuser:appgroup /usr/local/lib/python3.12
 
 ENV SHELL=/bin/bash
-
-# Install MCP server packages as appuser (avoids expensive chown -R on /app)
-RUN mkdir -p /app/mcp-packages && chown appuser:appgroup /app/mcp-packages
-USER appuser
-RUN cd /app/mcp-packages && \
-    npm init -y --silent 2>/dev/null && \
-    npm install --omit=dev --no-audit --no-fund \
-      @openbnb/mcp-server-airbnb@0.1.3 \
-      mcp-fetch-node@latest \
-      @modelcontextprotocol/server-filesystem@latest \
-      @playwright/mcp@latest \
-      mongodb-mcp-server@latest \
-      @discourse/mcp@latest \
-      mcp-server-linear@latest \
-      mcp-server-sqlite@latest \
-      @notionhq/notion-mcp-server@latest \
-      mcp-server-stripe@latest \
-      exa-mcp-server@latest \
-      @sentry/mcp-server@latest \
-    && rm -rf /app/mcp-packages/package.json /app/mcp-packages/package-lock.json
-USER root
 
 RUN mkdir -p /app/workspace /app/workspace/project /app/.schemas /app/.claude \
       /app/.npm /app/.bun /app/.cache /app/.config /app/.local && \
