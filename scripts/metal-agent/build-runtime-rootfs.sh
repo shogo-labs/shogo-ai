@@ -238,8 +238,11 @@ build_stack_cache() {
   # Stream only that subtree (the image itself is ~14 GB): strip the
   # `opt/stack-cache/` prefix so the drive root IS /opt/stack-cache, which is
   # where fc-init mounts it.
-  docker run --rm --entrypoint /bin/tar "$STACK_CACHE_IMAGE" -cf - -C / opt/stack-cache |
-    tar -C "$MNT" --numeric-owner -xf - --strip-components=2
+  if ! docker run --rm --entrypoint /bin/tar "$STACK_CACHE_IMAGE" -cf - -C / opt/stack-cache |
+    tar -C "$MNT" --numeric-owner -xf - --strip-components=2; then
+    log "ERROR: exporting /opt/stack-cache from $STACK_CACHE_IMAGE failed; keeping the current $STACK_CACHE_OUT"
+    exit 5
+  fi
   if [ ! -d "$MNT/bun" ]; then
     log "ERROR: $STACK_CACHE_IMAGE served no /opt/stack-cache/bun; refusing to ship an empty cache"
     exit 5

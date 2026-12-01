@@ -39,8 +39,12 @@ case "$1" in
   pull) exit 0 ;;
   create) echo fake-container-id ;;
   export)
-    # A partial tar, exactly what a disk-full export leaves behind.
-    printf 'partial' > "$3"
+    # A partial tar, exactly what a disk-full export leaves behind. The output
+    # path follows -o; writing to $3 instead littered a file called "-o" into
+    # whatever directory the suite ran from.
+    out=""; prev=""
+    for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+    printf 'partial' > "$out"
     ${failOn === 'export' ? 'exit 1' : 'exit 0'} ;;
   rm|rmi) exit 0 ;;
   images) exit 0 ;;
@@ -223,13 +227,21 @@ describe('build-runtime-rootfs.sh STACK_CACHE=1', () => {
     const work = join(dir, 'work')
     const img = join(dir, 'img')
     const src = join(dir, 'src', 'opt', 'stack-cache', 'bun')
+    // The no-bun case still has to be a VALID tar: an image whose
+    // /opt/stack-cache holds something other than the cache. (An empty stream is
+    // a tar error on Linux, which would fail the pipeline instead of the check.)
+    const stale = join(dir, 'stale', 'opt', 'stack-cache', 'src')
     const tar = join(dir, 'cache.tar')
+    const staleTar = join(dir, 'stale.tar')
     mkdirSync(bin, { recursive: true })
     mkdirSync(work, { recursive: true })
     mkdirSync(img, { recursive: true })
     mkdirSync(src, { recursive: true })
+    mkdirSync(stale, { recursive: true })
     writeFileSync(join(src, 'pkg'), 'a cached tarball')
+    writeFileSync(join(stale, 'leftover'), 'build scaffolding')
     spawnSync('tar', ['-cf', tar, '-C', join(dir, 'src'), 'opt'], { encoding: 'utf8' })
+    spawnSync('tar', ['-cf', staleTar, '-C', join(dir, 'stale'), 'opt'], { encoding: 'utf8' })
 
     writeFileSync(
       join(bin, 'docker'),
@@ -240,7 +252,7 @@ case "$1" in
   run)
     case "$*" in
       *"--entrypoint du"*) echo "1500000000	/opt/stack-cache"; exit 0 ;;
-      *"--entrypoint /bin/tar"*) ${opts.withBun === false ? 'exit 0' : `cat "${tar}"`}; exit 0 ;;
+      *"--entrypoint /bin/tar"*) cat "${opts.withBun === false ? staleTar : tar}"; exit 0 ;;
     esac
     exit 0 ;;
 esac
