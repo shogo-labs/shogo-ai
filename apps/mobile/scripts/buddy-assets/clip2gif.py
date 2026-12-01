@@ -17,12 +17,24 @@ ap.add_argument("--plain", action="store_true", help="only <name>.gif on the ori
 ap.add_argument("--dark", default="#18181b", help="page colour baked into <name>-dark.gif")
 ap.add_argument("--crop", type=int, nargs=3, metavar=("CX", "BOTTOM", "SIDE"),
                 help="fixed square crop in source pixels: centre x, bottom y, side")
+ap.add_argument("--sr", metavar="REALESRGAN", help="realesrgan-ncnn-vulkan binary: upscale every frame 4x before keying")
+ap.add_argument("--quality", type=int, default=80, help="webp quality")
+ap.add_argument("--webp-only", action="store_true", help="skip the two GIFs")
 a = ap.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
 
 tmp = tempfile.mkdtemp()
 subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", a.src, "-an",
                 "-vf", f"atadenoise=s=9,fps={a.fps}", f"{tmp}/f_%04d.png"], check=True)
+SR = 1
+if a.sr:
+    # the clips are 360p: a 4x super-resolution pass gives the keyer and the downscale real detail
+    # to work with, so the export is sharp at 2x (retina) sizes instead of an upscaled 360p blur
+    SR = 4
+    os.makedirs(f"{tmp}/up")
+    subprocess.run([os.path.abspath(a.sr), "-i", tmp, "-o", f"{tmp}/up", "-n", "realesrgan-x4plus", "-s", "4", "-f", "png"],
+                   check=True, cwd=os.path.dirname(os.path.abspath(a.sr)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tmp = f"{tmp}/up"
 frames = [Image.open(p).convert("RGB") for p in sorted(glob.glob(f"{tmp}/f_*.png"))]
 # drop the last frame: it duplicates the first (same start/end image) and would stutter the loop
 if len(frames) > 2:
@@ -57,13 +69,50 @@ def mask(im, thresh=16):
     # backdrop is what the frame edge reaches through backdrop- or shadow-coloured pixels. Going
     # through the shadow too is what reaches the backdrop between the legs, which the shadow
     # under the feet walls off; walled off, it was filled in as a white patch.
-    lab, _ = ndimage.label(near_bg | shadow)
+    passable = near_bg | shadow
+    # the floor under and between the feet carries a warm reflection of the orange body
+    # (~204,187,174): too far from the backdrop to be near_bg, too coloured to be shadow, so it
+    # stayed as a pale patch between the legs. In the band at the feet, pale low-chroma pixels the
+    # backdrop reaches are floor too. Only there: higher up a pale pixel is a highlight or a prop.
+    rough = ~passable
+    rows = np.flatnonzero(rough.any(axis=1))
+    pale = np.zeros_like(passable)
+    if rows.size:
+        top, bottom = rows[0], rows[-1]
+        band = np.zeros(arr.shape[0], bool)
+        band[int(bottom - (bottom - top) * 0.16):] = True
+        pale = band[:, None] & (sat < np.maximum(36, 0.3 * val)) & (val > 110)
+        passable |= pale
+    lab, _ = ndimage.label(passable)
     edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
     edge = edge[edge != 0]
     fg = ~np.isin(lab, edge)
     fg &= ~shadow
     fg = ndimage.binary_opening(fg, iterations=1)
     fg = ndimage.binary_fill_holes(fg)
+    # in some poses the warm floor reflection runs under both feet and closes the gap between the
+    # legs, so the backdrop in that gap never connects to the frame edge and fill_holes turns it
+    # into a white patch. Backdrop-coloured pockets enclosed in the feet band are backdrop, and so
+    # is everything beneath them in the same columns (the reflection that walled them off).
+    rows = np.flatnonzero(fg.any(axis=1))
+    if rows.size:
+        top, bottom = rows[0], rows[-1]
+        band_top = int(bottom - (bottom - top) * 0.22)
+        # backdrop, or the near-neutral floor bounce that fills the gap when the feet are off the floor
+        pocket = fg & (diff <= thresh * 1.5) & (sat < 26)
+        pocket[:band_top] = False
+        # the pocket's rim fades from backdrop into a pale bounce off the legs: take that too, or
+        # it is left as a light fringe at the top of the gap
+        pale_rim = fg & (diff <= thresh * 2.5) & (sat < 24)
+        pale_rim[:band_top] = False
+        plab, pn = ndimage.label(pale_rim)
+        if pn:
+            min_area = max(8, int(fg.shape[1] / 512) ** 2 * 10)
+            areas = ndimage.sum(pocket, plab, np.arange(1, pn + 1))
+            for k in np.flatnonzero(areas >= min_area) + 1:
+                ys, xs = np.nonzero(plab == k)
+                for x in np.unique(xs):
+                    fg[ys[xs == x].min():, x] = False
     # islands apart from the buddy, down at its feet, that are grey from shadow-grey up to just
     # above the backdrop are floor and shadow scraps: drop them. Marks anywhere else (sparkles,
     # "!" lines, a popped-off antenna ball) and coloured or black ones stay.
@@ -85,13 +134,13 @@ def mask(im, thresh=16):
 
 # union bbox across all frames so hops / tails never get cropped
 box = None
-for f in frames:
+for f in ([] if a.crop else frames):
     b = mask(f).getbbox()
     if b:
         box = b if box is None else (min(box[0], b[0]), min(box[1], b[1]), max(box[2], b[2]), max(box[3], b[3]))
 if a.crop:
     # fixed square shared by every clip so the buddy keeps the same scale and floor line across states
-    cx, bottom, side = a.crop
+    cx, bottom, side = (v * SR for v in a.crop)
     sq = (cx - side // 2, bottom - side, cx - side // 2 + side, bottom)
 else:
     x0, y0, x1, y1 = box
@@ -117,17 +166,19 @@ def keyed(f, size):
     keeping those colours is what drew a light halo on dark pages, so the mask is choked by ~1
     output pixel before it is feathered, and the backdrop is un-blended from every partly
     transparent pixel."""
-    big = cut(f, max(size * 2, 256))
+    # 2x the output, but never past the crop's own pixels (at 1080 px the 4x crop is ~2080)
+    big = cut(f, max(size, min(size * 2, side), 256))
+    blur = 1.2 * big.width / 512
     hard = np.asarray(mask(big)) > 127
-    choked = Image.fromarray((ndimage.binary_erosion(hard, iterations=2) * 255).astype(np.uint8))
-    alpha = np.asarray(choked.filter(ImageFilter.GaussianBlur(1.2)), dtype=np.float32) / 255
+    choked = Image.fromarray((ndimage.binary_erosion(hard, iterations=max(2, round(2 * big.width / 512))) * 255).astype(np.uint8))
+    alpha = np.asarray(choked.filter(ImageFilter.GaussianBlur(blur)), dtype=np.float32) / 255
     rgb = np.asarray(big, dtype=np.float32)
     bgc = bg_rows(big).astype(np.float32)[:, None, :]
     # observed = a * colour + (1 - a) * backdrop  ->  colour = (observed - (1 - a) * backdrop) / a
     a3 = np.maximum(alpha, 1e-3)[..., None]
     clean = np.clip((rgb - (1 - a3) * bgc) / a3, 0, 255)
     # the un-blend is unstable where alpha is small: take the nearest solid body colour there
-    core = ndimage.binary_erosion(hard, iterations=4)
+    core = ndimage.binary_erosion(hard, iterations=max(4, round(4 * big.width / 512)))
     if core.any():
         iy, ix = ndimage.distance_transform_edt(~core, return_distances=False, return_indices=True)
         faint = alpha < 0.35
@@ -159,6 +210,12 @@ soft = [keyed(f, a.size) for f in frames]
 dark = tuple(int(a.dark.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
 dith = "none" if a.size <= 96 else "bayer:bayer_scale=3"
 
+if a.webp_only:
+    soft[0].save(base + ".webp", save_all=True, append_images=soft[1:], duration=dur, loop=0,
+                 lossless=False, quality=a.quality, method=6)
+    print(f"{a.name}: {len(frames)} frames, {a.size}px, webp={os.path.getsize(base + '.webp') // 1024}KB")
+    raise SystemExit(0)
+
 # 1) transparent GIF (1-bit alpha) for light pages
 tdir = tempfile.mkdtemp()
 for i, im in enumerate(soft):
@@ -174,7 +231,7 @@ ff_gif(ddir, base + "-dark.gif", transparent=False, dither=dith)
 
 # 3) animated WebP with soft alpha (works on any background)
 soft[0].save(base + ".webp", save_all=True, append_images=soft[1:], duration=dur, loop=0,
-             lossless=False, quality=80, method=6)
+             lossless=False, quality=a.quality, method=6)
 
 kb = lambda ext: os.path.getsize(base + ext) // 1024
 print(f"{a.name}: {len(frames)} frames, {a.size}px, gif={kb('.gif')}KB dark={kb('-dark.gif')}KB webp={kb('.webp')}KB")

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Fail if any exported buddy carries a light halo or a scrap of floor.
 
-    check_edges.py <assets/buddy dir>
+    check_edges.py <assets/buddy dir> [preset ...]
+
+With presets named, only those are checked (export.sh passes the ones it exported).
 
 A keyed edge that kept the studio backdrop's colour is brighter than the body
 just inside it, and shows as a white outline on a dark page. For every frame
@@ -58,12 +60,37 @@ def backdrop_scraps(frame: Image.Image) -> int:
     return int(sizes[scrap].sum())
 
 
+def leg_gap_pocket(frame: Image.Image) -> int:
+    """Pixels of the largest solid, backdrop-white patch in the feet band: the gap between the
+    legs filled in as body (SHO-646). Glossy highlights on the legs are warm and small; a
+    filled gap is neutral and a solid block. Scaled to the frame, so it holds at any size."""
+    px = np.asarray(frame.convert("RGBA"), dtype=np.int16)
+    alpha = px[..., 3]
+    rows = np.flatnonzero((alpha > 64).any(axis=1))
+    if not rows.size:
+        return 0
+    top, bottom = rows[0], rows[-1]
+    rgb = px[..., :3]
+    sat = rgb.max(axis=2) - rgb.min(axis=2)
+    val = rgb.max(axis=2)
+    white = (alpha > 200) & (sat < 28) & (val > 200)
+    white[: int(bottom - (bottom - top) * 0.22)] = False
+    parts, n = ndimage.label(white)
+    if not n:
+        return 0
+    biggest = int(ndimage.sum(white, parts, np.arange(1, n + 1)).max())
+    return biggest if biggest >= max(MIN_SCRAP_PX, frame.width * frame.height // 10000) else 0
+
+
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: check_edges.py <assets/buddy dir>")
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: check_edges.py <assets/buddy dir> [preset ...]")
     root = sys.argv[1]
+    only = set(sys.argv[2:])
     failures, checked = [], 0
     for preset in sorted(os.listdir(root)):
+        if only and preset not in only:
+            continue
         folder = os.path.join(root, preset)
         if not os.path.isdir(folder):
             continue
@@ -81,11 +108,14 @@ def main() -> None:
                     scraps = backdrop_scraps(frame)
                     if scraps:
                         failures.append(f"{preset}/{name} frame {i}: {scraps} px of backdrop floating apart from the buddy")
+                    pocket = leg_gap_pocket(frame)
+                    if pocket:
+                        failures.append(f"{preset}/{name} frame {i}: {pocket} px white patch between the legs")
     for line in failures:
         print(line, file=sys.stderr)
     if failures:
-        raise SystemExit(f"{len(failures)} problems in {checked} frames (halo limit +{MAX_RIM_LIFT:.0f}, no backdrop islands)")
-    print(f"edges clean: {checked} frames, no rim more than +{MAX_RIM_LIFT:.0f} brighter than the body, no backdrop islands")
+        raise SystemExit(f"{len(failures)} problems in {checked} frames (halo limit +{MAX_RIM_LIFT:.0f}, no backdrop islands, no white between the legs)")
+    print(f"edges clean: {checked} frames, no rim more than +{MAX_RIM_LIFT:.0f} brighter than the body, no backdrop islands, no white between the legs")
 
 
 if __name__ == "__main__":
