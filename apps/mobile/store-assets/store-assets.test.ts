@@ -10,6 +10,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from './render'
+import { SLIDE_SEEDS } from './seed'
 import { WEB_ONLY_UI, viewportFor } from './capture'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -313,6 +314,127 @@ describe('rendered store assets', () => {
     expect(height).toBeGreaterThanOrEqual(1200)
     // A standing buddy: taller than it is wide.
     expect(height).toBeGreaterThan(width * 1.5)
+  })
+})
+
+describe('the seeded replies agree with themselves', () => {
+  // A store screenshot is a claim about the product, and a reply that says
+  // "moved the dentist to Thu 4:00" above a table reading "Dentist 4:30" is a
+  // self-contradiction a reviewer sees in one second (QA, SHO-645 round 2).
+  // These hold every seeded reply's prose to its own table and to the tool call
+  // that produced it, so the whole class cannot come back one slide at a time.
+  interface Part {
+    type: string
+    toolName?: string
+    input?: Record<string, unknown>
+  }
+  const assistantReplies = SLIDE_SEEDS.flatMap((slide) =>
+    slide.messages
+      .filter((message) => message.role === 'assistant')
+      .map((message) => ({ slide: slide.id, text: message.text, parts: message.parts as Part[] | undefined })),
+  )
+
+  const LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+  const FULL = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+  /** `Thursday 10:00` and `Thu 4:30` both name a day and a time. */
+  const dayTime = /(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(\d{1,2}:\d{2})/g
+  const labelOf = (day: string): string => {
+    const full = FULL.findIndex((name) => name.toLowerCase() === day.toLowerCase())
+    if (full >= 0) return LABELS[full]
+    return LABELS.find((label) => label.toLowerCase() === day.slice(0, 3).toLowerCase()) ?? day
+  }
+  const timeOf = (when: Date): string => {
+    const hours = when.getUTCHours() % 12
+    return `${hours === 0 ? 12 : hours}:${String(when.getUTCMinutes()).padStart(2, '0')}`
+  }
+  /** The `| Day | … |` rows of a reply, keyed by day. */
+  const rowsByDay = (text: string): Map<string, string> => {
+    const rows = new Map<string, string>()
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('|')) continue
+      const cells = line.split('|').map((cell) => cell.trim())
+      if (cells.length < 3 || !LABELS.includes(cells[1])) continue
+      rows.set(cells[1], cells.slice(2).join(' · '))
+    }
+    return rows
+  }
+
+  test('a day and time a reply promises is the one in its own table', () => {
+    for (const reply of assistantReplies) {
+      const rows = rowsByDay(reply.text)
+      if (rows.size === 0) continue
+      const prose = reply.text.split('\n').filter((line) => !line.startsWith('|')).join(' ')
+      for (const [, day, time] of prose.matchAll(dayTime)) {
+        const label = labelOf(day)
+        // A time the prose only reports (a call booked elsewhere) is still a
+        // schedule claim if that day has a row.
+        const row = rows.get(label)
+        if (!row) continue
+        expect({ slide: reply.slide, day: label, time, row }).toEqual({
+          slide: reply.slide,
+          day: label,
+          time,
+          row: expect.stringContaining(time),
+        })
+      }
+    }
+  })
+
+  test('the calendar call behind a reply lands on the day and time the reply names', () => {
+    for (const reply of assistantReplies) {
+      const calls = (reply.parts ?? []).filter(
+        (part) => part.type === 'dynamic-tool' && part.toolName?.includes('googlecalendar__') && part.input?.start,
+      )
+      for (const call of calls) {
+        const iso = String(call.input?.start)
+        const when = new Date(iso)
+        const label = LABELS[(when.getUTCDay() + 6) % 7]
+        const named = [...reply.text.matchAll(dayTime)].map(([, day, time]) => ({ day: labelOf(day), time }))
+        expect({ slide: reply.slide, call: call.toolName, iso, named }).toEqual({
+          slide: reply.slide,
+          call: call.toolName,
+          iso,
+          named: expect.arrayContaining([{ day: label, time: timeOf(when) }]),
+        })
+      }
+    }
+  })
+
+  test('an event a reply says it moved appears in exactly one day', () => {
+    for (const reply of assistantReplies) {
+      const rows = rowsByDay(reply.text)
+      if (rows.size === 0) continue
+      for (const [, event] of reply.text.matchAll(/I moved the ([\w ]{2,30}?) to /g)) {
+        const days = [...rows].filter(([, cells]) => cells.toLowerCase().includes(event.toLowerCase()))
+        const found = { slide: reply.slide, event, days: days.map(([day]) => day) }
+        // The old slot must be gone from the table, or the screenshot shows the
+        // same meeting twice and the "moved" sentence reads as a lie.
+        expect(found).toEqual({ slide: reply.slide, event, days: [expect.any(String)] })
+      }
+    }
+  })
+
+  test('a time the prose gives for no day is one the table still shows', () => {
+    // The loose half of the first test: a bare `H:MM` left in prose after the
+    // `Day H:MM` pairs are read out is a claim the table has to back, so a typo
+    // cannot hide behind a day label that has no row.
+    for (const reply of assistantReplies) {
+      const rows = rowsByDay(reply.text)
+      if (rows.size === 0) continue
+      const table = [...rows.values()].join(' ')
+      const prose = reply.text
+        .split('\n')
+        .filter((line) => !line.startsWith('|'))
+        .join(' ')
+        .replace(dayTime, '')
+      for (const [time] of prose.matchAll(/\b(\d{1,2}:\d{2})\b/g)) {
+        expect({ slide: reply.slide, time, shown: table.includes(time) }).toEqual({
+          slide: reply.slide,
+          time,
+          shown: true,
+        })
+      }
+    }
   })
 })
 

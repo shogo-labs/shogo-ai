@@ -65,7 +65,12 @@ const image = (file: string) => {
   return { type: 'file', url: `data:${mediaType};base64,${readFileSync(path).toString('base64')}`, mediaType }
 }
 
-const SLIDES: SlideSeed[] = [
+/**
+ * The demo chats, exported so a test can hold the visible claims to each other:
+ * a reply that says "moved the dentist to Thu 4:30" must not show a table that
+ * says 4:00, and the calendar call behind it must not land on a different day.
+ */
+export const SLIDE_SEEDS: SlideSeed[] = [
   {
     id: 'build',
     title: 'Yoga studio booking page',
@@ -103,11 +108,11 @@ const SLIDES: SlideSeed[] = [
       {
         role: 'assistant',
         text:
-          'Here it is. I moved the dentist to Thu 4:00 — it was sitting on top of the board meeting.\n\n' +
+          'Here it is. I moved the dentist to Thu 4:30 — it was sitting on top of the board meeting.\n\n' +
           '| Day | Morning | Afternoon |\n' +
           '|---|---|---|\n' +
           '| Mon | Standup 9:00 | — |\n' +
-          '| Tue | Dentist 11:00 | Design review 3:00 |\n' +
+          '| Tue | Standup 9:00 | Design review 3:00 |\n' +
           '| Wed | Standup 9:00 | 1:1 with Dana 2:00 |\n' +
           '| Thu | Standup 9:00 | Board meeting 3:00 · **Dentist 4:30** |\n' +
           '| Fri | Deep work, no meetings | Investor call 4:00 |\n\n' +
@@ -115,7 +120,7 @@ const SLIDES: SlideSeed[] = [
         parts: [
           timing(TURN_EPOCH, 21),
           tool('mcp__googlecalendar__list_events', { timeMin: '2026-12-01', timeMax: '2026-12-08' }, '9 events', 'call_week_1'),
-          tool('mcp__googlecalendar__update_event', { event: 'Dentist', start: '2026-12-04T16:30:00' }, 'moved', 'call_week_2'),
+          tool('mcp__googlecalendar__update_event', { event: 'Dentist', start: '2026-12-03T16:30:00' }, 'moved', 'call_week_2'),
         ],
       },
     ],
@@ -202,7 +207,7 @@ const SLIDES: SlideSeed[] = [
         parts: [
           timing(TURN_EPOCH, 38),
           tool('mcp__gmail__send_email', { to: 'dana@harbordental.example', subject: 'Pricing for 3 offices' }, 'sent in 1m 48s', 'call_leads_1'),
-          tool('mcp__googlecalendar__create_event', { title: 'Harbor Dental — pricing call', start: '2026-12-04T10:00:00' }, 'booked', 'call_leads_2'),
+          tool('mcp__googlecalendar__create_event', { title: 'Harbor Dental — pricing call', start: '2026-12-03T10:00:00' }, 'booked', 'call_leads_2'),
         ],
       },
     ],
@@ -286,14 +291,14 @@ async function main() {
 
   const chats: Record<string, string> = {}
   const now = Date.now()
-  for (const [index, slide] of SLIDES.entries()) {
+  for (const [index, slide] of SLIDE_SEEDS.entries()) {
     const { session } = await call<{ session: { id: string } }>('POST', `/api/workspaces/${personal.id}/sessions`, {
       name: slide.title,
       inferredName: slide.title,
     })
     chats[slide.id] = session.id
 
-    let at = now - SLIDES.length * 60_000 + index * 60_000
+    let at = now - SLIDE_SEEDS.length * 60_000 + index * 60_000
     for (const message of slide.messages) {
       at += 30_000
       const created = await call<{ data: { id: string } }>('POST', '/api/chat-messages', {
@@ -341,7 +346,9 @@ async function main() {
   console.log(JSON.stringify(payload))
 }
 
-await main().catch((error) => {
-  console.error(`[store-assets:seed] ${error instanceof Error ? error.message : error}`)
-  process.exit(1)
-})
+if (import.meta.main) {
+  await main().catch((error) => {
+    console.error(`[store-assets:seed] ${error instanceof Error ? error.message : error}`)
+    process.exit(1)
+  })
+}
