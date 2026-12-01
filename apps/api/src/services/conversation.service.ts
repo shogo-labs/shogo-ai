@@ -14,7 +14,7 @@ import { routeToHomeRegion } from '../lib/home-region-route'
 import { RAW_REGION_ID } from '../lib/region'
 import { deleteConversationFile, previewForAttachments } from '../lib/conversation-files'
 import { flattenMarkdownBlocks, loadNamesForTexts, parseMentions, renderMentionsAsText, type AgentTarget, type ParsedMention } from './conversation-mentions'
-import { addedMembersNoticeText, membershipChannelLabel } from './conversation-membership-notice'
+import { addedMembersNoticeText, leftMembersNoticeText, membershipChannelLabel, removedMembersNoticeText } from './conversation-membership-notice'
 import { assertNativeChat } from './chat-mode'
 import type { AgentChain } from './conversation-agent-chain'
 import { publicBlocks } from './conversation-message-kind'
@@ -942,6 +942,7 @@ export async function leaveConversation(conversationId: string, userId: string) 
   const audience = await conversationAudience(access.conversation)
   await db.conversationMember.delete({ where: { id: access.membership.id } })
   publishConversationEvent(access.conversation.workspaceId, { type: 'member.left', conversationId, userId }, audience)
+  await postLeaveNotice(conversationId, userId)
 }
 
 /**
@@ -1024,9 +1025,39 @@ async function displayNamesFor(userIds: string[]): Promise<string[]> {
 }
 
 /**
+ * Posts one membership line on the channel and returns its seq, or 0 when the
+ * line could not be written. Best-effort on purpose — a failed notice must
+ * never fail the membership change it records.
+ */
+async function postMembershipLine(
+  conversationId: string,
+  userIds: string[],
+  blocks: Record<string, unknown>,
+  buildText: (names: string[], channel: string) => string,
+): Promise<number> {
+  try {
+    const conv = await db.conversation.findUnique({
+      where: { id: conversationId },
+      select: { id: true, kind: true, name: true },
+    })
+    if (!conv) return 0
+    const names = await displayNamesFor(userIds)
+    const result = await postMessage({
+      conversationId,
+      authorType: 'system',
+      text: buildText(names, membershipChannelLabel(conv.kind, conv.name ?? 'channel')),
+      blocks: { type: 'membership', ...blocks },
+    })
+    return Number((result.row as { seq?: number } | undefined)?.seq ?? 0)
+  } catch (err) {
+    console.error('[conversations] membership notice failed:', (err as Error).message)
+    return 0
+  }
+}
+
+/**
  * Posts the "who added whom" line and catches the new members' read position up
- * past it, so being added doesn't arrive as unread. Best-effort on purpose — a
- * failed notice must never fail the add itself.
+ * past it, so being added doesn't arrive as unread.
  */
 async function postMembershipNotice(
   conversationId: string,
@@ -1034,29 +1065,46 @@ async function postMembershipNotice(
   actorName: string | null,
   addedById: string | null,
 ): Promise<void> {
+  const seq = await postMembershipLine(
+    conversationId,
+    addedIds,
+    { addedUserIds: addedIds, addedById },
+    (names, channel) => addedMembersNoticeText(names, actorName, channel),
+  )
+  if (seq <= 0) return
   try {
-    const conv = await db.conversation.findUnique({
-      where: { id: conversationId },
-      select: { id: true, kind: true, name: true },
+    await db.conversationMember.updateMany({
+      where: { conversationId, userId: { in: addedIds }, lastReadSeq: { lt: seq } },
+      data: { lastReadSeq: seq, lastReadAt: new Date() },
     })
-    if (!conv) return
-    const names = await displayNamesFor(addedIds)
-    const result = await postMessage({
-      conversationId,
-      authorType: 'system',
-      text: addedMembersNoticeText(names, actorName, membershipChannelLabel(conv.kind, conv.name ?? 'channel')),
-      blocks: { type: 'membership', addedUserIds: addedIds, addedById },
-    })
-    const seq = Number((result.row as { seq?: number } | undefined)?.seq ?? 0)
-    if (seq > 0) {
-      await db.conversationMember.updateMany({
-        where: { conversationId, userId: { in: addedIds }, lastReadSeq: { lt: seq } },
-        data: { lastReadSeq: seq, lastReadAt: new Date() },
-      })
-    }
   } catch (err) {
-    console.error('[conversations] membership notice failed:', (err as Error).message)
+    console.error('[conversations] membership read catch-up failed:', (err as Error).message)
   }
+}
+
+/** The record of a removal, kept for the people who can still read the channel. */
+async function postRemovalNotice(
+  conversationId: string,
+  removedIds: string[],
+  actorName: string | null,
+  removedById: string | null,
+): Promise<void> {
+  await postMembershipLine(
+    conversationId,
+    removedIds,
+    { removedUserIds: removedIds, removedById },
+    (names, channel) => removedMembersNoticeText(names, actorName, channel),
+  )
+}
+
+/** The record of somebody leaving of their own accord. */
+async function postLeaveNotice(conversationId: string, leftId: string): Promise<void> {
+  await postMembershipLine(
+    conversationId,
+    [leftId],
+    { leftUserIds: [leftId] },
+    (names, channel) => leftMembersNoticeText(names, channel),
+  )
 }
 
 export async function addUserMembers(conversationId: string, actorId: string, userIds: string[]) {
@@ -1140,6 +1188,10 @@ export async function removeMember(conversationId: string, actorId: string, memb
   publishConversationEvent(access.conversation.workspaceId, {
     type: 'member.left', conversationId, userId: row.userId ?? undefined, memberId,
   }, audience)
+  if (row.memberType === 'user' && row.userId) {
+    const actorName = (await displayNamesFor([actorId]))[0] ?? null
+    await postRemovalNotice(conversationId, [row.userId], actorName, actorId)
+  }
 }
 
 export async function updateMembership(

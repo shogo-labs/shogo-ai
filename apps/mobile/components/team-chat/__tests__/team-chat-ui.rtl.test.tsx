@@ -961,6 +961,25 @@ describe('MessageRow', () => {
     expect(screen.queryByText('Shogo')).toBeNull()
   })
 
+  test('a removal line keeps who removed them, and is not a message from anybody', () => {
+    const text = 'Swastik Ranjan was removed from 🔒 client-itau-col by Eby.'
+    const { container } = render(
+      <MessageRow
+        message={message({
+          authorType: 'system', author: null, authorUserId: null,
+          text,
+          blocks: { type: 'membership', removedUserIds: ['u-2'], removedById: 'u-1' },
+        })}
+        grouped={false} me="u-me" names={names} canManage={false} {...handlers()}
+      />,
+    )
+    expect(screen.getByText(text)).toBeTruthy()
+    const row = container.querySelector('[accessibilitylabel]')
+    expect(row?.getAttribute('accessibilitylabel')).toBe(`Channel update: ${text}`)
+    // A record of what happened, not a message from anybody in particular.
+    expect(screen.queryByText('Shogo')).toBeNull()
+  })
+
   test('copy link copies a link to the message; mark unread is offered outside threads', async () => {
     const h = { ...handlers(), onMarkUnread: mock(() => {}) }
     const { container } = render(
