@@ -4,27 +4,39 @@ The 12 rendered Shogo buddies live in `apps/mobile/assets/buddy/<preset>/`:
 
 | File | What it is |
 |---|---|
-| `<anim>.webp` | one of the 8 loops (`idle busy needs-you celebrate uh-oh surprised love sleeping`), 256 px, transparent, 12 fps |
-| `still.webp` | the resting pose, for reduced motion and first paint |
+| `<anim>.webp` | one of the 8 loops (`idle busy needs-you celebrate uh-oh surprised love sleeping`), transparent, 12 fps: 1080 px for `classic`, 256 px for the other presets |
+| `still.webp` | the resting pose (frame 0 of `idle`, same size as the loops), for reduced motion and first paint |
 | `avatar.webp` | 128 px head-and-shoulders crop, for list avatars (never animated) |
 
 `lib/buddy-assets.ts` maps them to `require()`s, because Metro needs a literal
 path per file. `lib/__tests__/buddy-assets.test.ts` fails if a preset × anim is
-missing, if the map and the folder disagree, or if the set passes **30 MB**
-(it is 27 MB today).
+missing, if the map and the folder disagree, if the main buddy (`classic`, 1080 px)
+passes **14 MB** (it is about 11 MB) or the other 11 presets pass **30 MB** together
+(about 25 MB).
+
+Only `classic` is exported at 1080 px (SHO-646): it is the buddy the app and shogo.ai
+show large, so it is upscaled 4× with Real-ESRGAN and keyed at the 2080 px crop. The
+other presets are the 256 px SHO-642 export.
 
 ## Re-exporting
 
 The source clips are not in this repo (the package is 213 MB). Get
 `shogo-buddy-complete.zip` from Shogo, unzip it, then:
 
+The clips are 360p (360×640), so each frame is upscaled 4× with Real-ESRGAN before
+keying. Download `realesrgan-ncnn-vulkan-20220424-macos.zip` from the
+[v0.2.5.0 release](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0), unzip it
+(the binary needs its `models/` folder next to it), then:
+
 ```bash
-JOBS=10 ./apps/mobile/scripts/buddy-assets/export.sh <unzipped>/source-clips apps/mobile/assets/buddy
+rm -rf apps/mobile/assets/buddy/classic   # existing clips are skipped
+SR=<unzipped>/realesrgan-ncnn-vulkan ./apps/mobile/scripts/buddy-assets/export.sh <unzipped>/source-clips apps/mobile/assets/buddy
+# PRESETS="fox kitty" SIZE=256 ... re-exports other presets instead
 python3 apps/mobile/scripts/buddy-assets/stills.py apps/mobile/assets/buddy   # after changing the crop
 ```
 
-One clip takes ~45 s and the 96 run in parallel, so a cold export is ~11
-minutes on an 18-core Mac. Re-running skips presets that already exist.
+One clip takes 1–2 minutes (GPU upscale, then keying at 768 px) and four run at
+once, so a cold export is about an hour on an M5 Max. Re-running skips presets that already exist.
 
 ### Clean edges
 
@@ -37,6 +49,10 @@ the floor, so a keyed edge pixel is part buddy, part backdrop. `clip2gif.py`:
   legs is transparent instead of a white patch, and drops grey floor/shadow
   islands that are not attached to the buddy (coloured, white and black marks
   such as sparkles and `!` lines stay);
+- treats the pale, warm floor reflection under and between the feet as floor (it is
+  too far from the grey backdrop to key as backdrop and too coloured to be shadow, so it
+  used to stay as a white patch between the legs) — only in the band at the feet, where a
+  pale pixel cannot be a highlight or a prop;
 - chokes the mask ~1 output pixel before feathering it and un-blends the
   backdrop from every partly transparent pixel, so there is no white outline.
 
