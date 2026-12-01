@@ -66,9 +66,6 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Build the web bundle
-        run: bun run store-assets:web
-
       - name: Device flags
         id: flags
         run: |

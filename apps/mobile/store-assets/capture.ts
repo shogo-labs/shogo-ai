@@ -293,17 +293,47 @@ async function captureDevice(
   try {
     const page = await context.newPage()
     await page.setViewportSize(viewportFor(device))
+    // Sign in before following a deep link. Local mode signs a fresh browser in
+    // from the shell, but a cold load of /agent races it: /api/workspaces 401s
+    // once, that failure sticks, and the slide renders the empty shell with only
+    // the clock in it. Landing on "/" first — and waiting until the shell has
+    // listed its workspaces — is what a real browser does on any visit after the
+    // first, so the deep link is what actually opens the chat.
+    const workspacesListed = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === '/api/workspaces' && res.status() === 200,
+      { timeout: 90_000 },
+    )
+    await page.goto(`${origin}/`, { waitUntil: 'load' })
+    await page.waitForFunction(
+      async (apiUrl: string) => {
+        const res = await fetch(`${apiUrl}/api/auth/get-session`, { credentials: 'include' })
+        const body = await res.json().catch(() => null)
+        return Boolean(body?.session ?? body?.user)
+      },
+      API,
+      { timeout: 60_000 },
+    )
+    await workspacesListed
     for (const slide of order) {
       if (slide.kind === 'hero') continue
       const where = `${name}/${slide.id}`
       const chat = seed.chats[slide.id] ?? seed.chats[slide.chat ?? '']
       if (!chat) throw new Error(`${where}: no seeded chat and no documented way to open the screen`)
       const url = `${origin}/agent?chatSessionId=${chat}&workspace=${seed.workspaceId}`
-      await page.goto(url, { waitUntil: 'load' })
       // A slide reached by a click waits for the chat it opens over first, then
       // clicks; the sheet's own text proves the click worked.
       const host = slide.chat ? byId.get(slide.chat) : undefined
-      if (host) await waitForChat(page, host.expect ?? [], where)
+      const open = async () => {
+        await page.goto(url, { waitUntil: 'load' })
+        if (host) await waitForChat(page, host.expect ?? [], where)
+      }
+      try {
+        await open()
+      } catch {
+        // The first load of a route can still land before the app has a session in
+        // hand; by now it does, so one reload settles it. A second failure is real.
+        await open()
+      }
       if (slide.id === 'buddy') await openBuddySheet(page)
       await waitForChat(page, slide.expect ?? [], where)
       if (slide.expand) await expandWorkLog(page, where)

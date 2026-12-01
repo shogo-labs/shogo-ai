@@ -308,3 +308,29 @@ describe('rendered store assets', () => {
     expect(height).toBeGreaterThan(width * 1.5)
   })
 })
+
+describe('the documented run builds the app the capture needs', () => {
+  const REPO = join(HERE, '..', '..', '..')
+  const scripts = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).scripts as Record<string, string>
+
+  test('store-assets:web exports in local mode against the seeded API', () => {
+    // Two ways this silently shipped a hub-less bundle: `bun --cwd … run build`
+    // prints the script list and exits 0 without building, and a plain
+    // `expo export` has no API URL to sign in against, so every deep link lands
+    // on an empty shell. Both are caught here rather than in a 45-minute CI run.
+    const script = scripts['store-assets:web'] ?? ''
+    expect(script).toContain('EXPO_PUBLIC_LOCAL_MODE=true')
+    expect(script).toContain('EXPO_PUBLIC_API_URL')
+    expect(script).toMatch(/bun run web:build$/)
+  })
+
+  test('store-captures.sh kills its throwaway API even when a shot fails', () => {
+    // A run that dies before the tail-end kill leaves a listener holding the
+    // seeded database, and the next run's `db push` then collides with it.
+    const script = readFileSync(join(REPO, 'scripts', 'ci', 'store-captures.sh'), 'utf8')
+    expect(script).toContain('trap cleanup EXIT')
+    const cleanup = script.slice(script.indexOf('cleanup()'), script.indexOf('trap cleanup EXIT'))
+    expect(cleanup).toContain('api.pid')
+    expect(cleanup).toContain('kill')
+  })
+})

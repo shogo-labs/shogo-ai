@@ -23,6 +23,16 @@ export STORE_SEED_API="${STORE_SEED_API:-http://localhost:$API_PORT}"
 DB="${STORE_CAPTURES_DB:-$OUT/seed.db}"
 mkdir -p "$OUT"
 
+# A capture or render failure must not leave the throwaway API listening: the next
+# run would push the schema into a database an orphaned process still holds open.
+cleanup() {
+  if [ -f "$OUT/api.pid" ]; then
+    kill "$(cat "$OUT/api.pid")" 2>/dev/null || true
+    rm -f "$OUT/api.pid"
+  fi
+}
+trap cleanup EXIT
+
 if [ ! -f "$ROOT/apps/mobile/dist/index.html" ]; then
   echo "::group::web build"
   (cd "$ROOT" && bun run store-assets:web)
@@ -69,11 +79,6 @@ echo "::group::render"
 # shellcheck disable=SC2086
 (cd "$ROOT" && bun --no-env-file apps/mobile/store-assets/render.ts ${STORE_CAPTURES_DEVICES:-})
 echo "::endgroup::"
-
-if [ -f "$OUT/api.pid" ]; then
-  kill "$(cat "$OUT/api.pid")" 2>/dev/null || true
-  rm -f "$OUT/api.pid"
-fi
 
 echo "captures in $STORE_ASSETS/captures:"
 find "$STORE_ASSETS/captures" -name '*.png' | sort
