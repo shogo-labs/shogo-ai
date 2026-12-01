@@ -69,8 +69,13 @@ const ITEMS_TO_CLEAN = [
 /**
  * MCP server npm packages that the desktop build needs to bundle locally so
  * the runtime can resolve them via `node <pkg>/...` instead of paying the
- * cold-`npx` install cost on first use. Mirrors what cloud's Dockerfile.base
- * preinstalls into `/app/mcp-packages`.
+ * cold-`npx` install cost on first use.
+ *
+ * Desktop only, by design: cloud stopped pre-installing MCP servers when the
+ * runtime image dropped /app/mcp-packages (SHO-649) — there a catalog server
+ * installs into the workspace `.mcp-packages` cache on first connect, which
+ * `mcp-client.ts` persists with the workspace. Both surfaces therefore
+ * preinstall nothing the other preinstalls.
  *
  * `computer-use-mcp` has a native dependency (`@nut-tree-fork/nut-js`), so it
  * is bundled per-arch via the platform-specific build matrix. The catalog
