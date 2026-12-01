@@ -362,3 +362,74 @@ describe('a skipped SDK-publish gate never silently drops its descendants (SHO-6
     }
   })
 })
+
+/** A job's `if:` expression — the only place a status function counts. */
+function jobIf(head: string): string {
+  const lines = withoutComments(head).split('\n')
+  const start = lines.findIndex((line) => /^ {4}if:/.test(line))
+  if (start === -1) return ''
+  const block = [lines[start]]
+  for (let i = start + 1; i < lines.length; i++) {
+    if (lines[i].trim() !== '' && !/^ {6}\S/.test(lines[i])) break
+    block.push(lines[i])
+  }
+  return block.join('\n')
+}
+
+describe('SHO-658 acceptance: the non-tag chain survives a skipped SDK gate', () => {
+  const multiarch = read('.github', 'workflows', 'runtime-multiarch.yml')
+  const jobs = workflowJobs(multiarch)
+
+  test('the guard is in the job `if:`, not in a comment or an env value', () => {
+    // SHO-658's test above accepts `!cancelled()` anywhere in the job head; a
+    // value like `env: NOTE: "!cancelled()"` would satisfy it while the job
+    // still inherits the implicit success() and skips. Pin the expression.
+    for (const name of gateDescendants(jobs)) {
+      const condition = jobIf(jobHead(jobs[name]))
+      expect({ name, hasIf: condition !== '' }).toEqual({ name, hasIf: true })
+      expect({ name, guarded: condition.includes('!cancelled()') }).toEqual({ name, guarded: true })
+      expect({ name, always: condition.includes('always()') }).toEqual({ name, always: false })
+      for (const need of directNeeds(jobHead(jobs[name]))) {
+        expect({ name, need, guarded: condition.includes(`needs.${need}.result`) }).toEqual({
+          name,
+          need,
+          guarded: true,
+        })
+      }
+    }
+  })
+
+  test('walking the graph a main push never hits a job that needs the gate to have run', () => {
+    // The observed failure: gate skipped, `build` ran and reported success, then
+    // merge / stack-cache / docker-class / converge-fleet skipped because the
+    // skipped ancestor tripped their implicit success(). Replay it on the guards.
+    const runnable = new Set<string>()
+    for (let grew = true; grew; ) {
+      grew = false
+      for (const [name, block] of Object.entries(jobs)) {
+        if (runnable.has(name)) continue
+        const condition = jobIf(jobHead(block))
+        const deps = directNeeds(jobHead(block))
+        // Nothing to re-state and no status function: the implicit success()
+        // decides, which is exactly how a skipped ancestor propagates.
+        if (condition === '') continue
+        // A descendant may only depend on jobs this walk already reached, and
+        // may not require the gate itself (it is always skipped off a tag).
+        if (deps.some((dep) => dep === 'wait-for-sdk-publish' && !condition.includes("needs.wait-for-sdk-publish.result == 'skipped'"))) continue
+        if (deps.some((dep) => dep !== 'wait-for-sdk-publish' && !runnable.has(dep))) continue
+        if (!deps.every((dep) => dep === 'wait-for-sdk-publish' || condition.includes(`needs.${dep}.result == 'success'`))) continue
+        runnable.add(name)
+        grew = true
+      }
+    }
+
+    // Every job the run must reach on a main push. The gate is excluded on
+    // purpose: it is skipped off a tag and the chain has to run without it.
+    for (const name of ['build', 'merge', 'docker-class', 'stack-cache']) {
+      expect({ name, reached: runnable.has(name) }).toEqual({ name, reached: true })
+    }
+    // `converge-fleet` additionally needs production + converge_fleet, so it is
+    // not reached on a plain main push; it is still guarded, not dropped.
+    expect(jobIf(jobHead(jobs['converge-fleet']))).toContain("needs.merge.result == 'success'")
+  })
+})
