@@ -79,6 +79,15 @@ export interface SnapshotMeta {
    */
   dataDriveMiB?: number
   /**
+   * The shared read-only stack-cache drive the VM was booted with (SHO-650).
+   *
+   * Its bytes are host-wide and never pushed, but the vmstate names the block
+   * device, so a restore needs a file at this path. Recorded so a durable pull on
+   * a host that has no stack cache can cold-boot instead of failing
+   * LoadSnapshot on a missing device.
+   */
+  stackCache?: string
+  /**
    * The workspace drive this VM was booted with, stored as
    * {@link WORKSPACE_DRIVE_ARTIFACT}. `path` is where the vmstate expects the
    * backing file, so a pull must materialize it there and nowhere else.

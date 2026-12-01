@@ -64,3 +64,41 @@ describe('agent-runtime image contract', () => {
     expect(undeclared).toEqual([])
   })
 })
+
+/**
+ * The heavy tech-stack caches live on the HOST, not in the image (SHO-650).
+ *
+ * Every VM used to pay ~1.5 GB of rootfs for the expo-app and expo-three bun
+ * caches (986 MB + 484 MB), although only mobile and 3D projects read them. They
+ * are built into a separate stack-cache image and shipped as a read-only drive
+ * instead. The react-app tree stays: every warm-pool pod pre-seeds it.
+ *
+ * Asserting it here is what stops the prewarms quietly coming back — the base
+ * image grows either way, and nothing else in CI notices 1.5 GB.
+ */
+describe('stack cache is a host artifact, not an image layer', () => {
+  const base = read('packages/agent-runtime/Dockerfile.base')
+  const stack = read('packages/agent-runtime/Dockerfile.stack-cache')
+
+  it('the base image carries no expo tree in /app/.bun/cache', () => {
+    expect(base).not.toContain('tech-stacks/expo-three/starter/package.json')
+    expect(base).not.toContain('tech-stacks/expo-app/starter/package.json')
+    expect(base).not.toContain('BUN_INSTALL_CACHE_DIR=/opt/stack-cache')
+  })
+
+  it('the base image still carries the react runtime-template prewarm', () => {
+    expect(base).toContain('templates/runtime-template/package.json')
+    expect(base).toContain('/tmp/react-prewarm')
+  })
+
+  it('the stack-cache image builds both expo trees FROM the same base, into its own cache dir', () => {
+    // Same base on purpose: bun's version and cache format must match the guest.
+    expect(stack).toContain('FROM ${BASE_IMAGE}')
+    expect(stack).toContain('BUN_INSTALL_CACHE_DIR=/opt/stack-cache/bun')
+    for (const tree of ['expo-three', 'expo-app']) {
+      expect(stack).toContain(`tech-stacks/${tree}/starter/package.json`)
+      // The prewarm source must exist: a renamed starter would ship an empty cache.
+      expect(existsSync(join(root, `packages/agent-runtime/tech-stacks/${tree}/starter/package.json`))).toBe(true)
+    }
+  })
+})

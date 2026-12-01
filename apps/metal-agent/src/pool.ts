@@ -2211,6 +2211,7 @@ export class MetalWarmPool {
         vmClass: e.vmClass ?? 'standard',
         dataDrive: e.dataDrive,
         workspaceDrive: e.workspaceDrive,
+        stackCache: e.stackCache,
       }
       this.mgr.adoptVM(handle)
       // A VM reclaimed before the restart still has its balloon inflated, but the
@@ -2403,6 +2404,7 @@ export class MetalWarmPool {
       vmClass: a.handle.vmClass,
       dataDrive: a.handle.dataDrive,
       workspaceDrive: a.handle.workspaceDrive,
+      stackCache: a.handle.stackCache,
       assignedAt: a.assignedAt,
       lastTouchedAt: a.lastTouchedAt,
       restoredFrom: a.restoredFrom,
@@ -2506,6 +2508,7 @@ export class MetalWarmPool {
       vmClass: e.vmClass,
       dataDrive: e.dataDrive,
       workspaceDrive: e.workspaceDrive,
+      stackCache: e.stackCache,
     }
     return {
       projectId: e.projectId,
@@ -6343,6 +6346,9 @@ export class MetalWarmPool {
       // a cross-host/cold resume can provision a FRESH empty drive of the
       // right size instead of failing outright when the file isn't local.
       dataDriveMiB: snapshot.dataDrive ? classConfig(this.cfg, vmClass).dataDriveMiB : undefined,
+      // The stack cache is host-wide and never pushed; recorded so a durable
+      // restore can tell the vmstate expects one (SHO-650).
+      stackCache: snapshot.stackCache,
       backupEtag: s.backupEtag,
       dataEtag: s.dataEtag,
       homeEtag: s.homeEtag,
@@ -6422,6 +6428,7 @@ export class MetalWarmPool {
       vmClass,
       dataDrive: s.snapshot.dataDrive,
       workspaceDrive: s.snapshot.workspaceDrive,
+      stackCache: s.snapshot.stackCache,
       backupEtag: s.backupEtag,
       dataEtag: s.dataEtag,
       homeEtag: s.homeEtag,
@@ -6715,6 +6722,19 @@ export class MetalWarmPool {
         return null // absent or stale → cold boot
       }
       await assertArtifacts(pulled.files)
+      // The stack cache is host-wide and never in the durable store, so a
+      // snapshot taken on a host that had one names a block device this host may
+      // not have. That is not a restore this host can serve — cold-boot (which
+      // installs cold, exactly as a fresh host does) instead of failing
+      // LoadSnapshot on a missing file (SHO-650).
+      if (pulled.meta.stackCache && !existsSync(pulled.meta.stackCache)) {
+        console.warn(
+          `[pool] durable snapshot for ${projectId} was taken with stack cache ${pulled.meta.stackCache}, ` +
+            'which this host does not have — cold-booting instead',
+        )
+        metrics.inc(M.resumeColdMiss)
+        return null
+      }
       const vmClass = pulled.meta.vmClass ?? requestedClass
       // The data drive's CONTENTS are never pushed to the durable store (see
       // data-drive.ts) — a cross-host / cache-miss resume of a docker-class
@@ -6746,6 +6766,7 @@ export class MetalWarmPool {
         vmClass,
         dataDrive,
         workspaceDrive: pulled.files.workspaceDrive,
+        stackCache: pulled.meta.stackCache,
       }
       s = {
         projectId,
