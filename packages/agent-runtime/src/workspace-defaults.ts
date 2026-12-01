@@ -1291,13 +1291,14 @@ export function validateTechStackRegistry(
 /**
  * Boot-time drift report for the tech-stacks directory.
  *
- * `validateTechStackRegistry()` only compares what it can see: when the
- * whole directory is absent every check silently passes (an empty disk has
- * nothing to disagree with) and the runtime quietly resolved every stack to
- * `null` — which is how Desktop shipped for months with no `tech-stacks/` at
- * all (SHO-655). So an empty/missing directory gets its own loud line naming
- * the resolved base path, and per-stack mismatches are reported in one line
- * with each stack id and reason.
+ * `validateTechStackRegistry()` already reports drift, but nothing called it,
+ * so Desktop shipped several releases with no `tech-stacks/` at all while
+ * every stack quietly resolved to `null` (SHO-655). Called against an absent
+ * directory it emits one "registry entry has no stack.json on disk" line per
+ * id, which buries the one fact that matters — the tree never shipped. So an
+ * empty/missing directory gets its own loud line naming the resolved base
+ * path, and per-stack mismatches are reported in one line with each stack id
+ * and reason.
  *
  * Warns only, never throws: a packaging bug in one stack must not take the
  * runtime down.
