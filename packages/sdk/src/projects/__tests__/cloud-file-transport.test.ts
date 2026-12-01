@@ -2,7 +2,22 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import { describe, expect, it } from 'bun:test'
-import { CloudFileTransport, type FsAdapter, type ManifestEntry } from '../cloud-file-transport'
+import {
+  CloudFileTransport,
+  type CloudFileTransportOptions,
+  type FsAdapter,
+  type ManifestEntry,
+} from '../cloud-file-transport'
+
+/**
+ * Every pre-existing test here exercises the `s3-mirror` backend (presign +
+ * `/workspace/manifest`), which is what the worker auto-pull and the desktop
+ * cloud-pull still use. The `runtime` backend — the default — has its own
+ * block at the bottom. `retry.delayMs` is zeroed so a retry test never sleeps.
+ */
+function mirror(opts: CloudFileTransportOptions): CloudFileTransport {
+  return new CloudFileTransport({ target: 's3-mirror', retry: { delayMs: () => 0 }, ...opts })
+}
 
 // ---------------------------------------------------------------------------
 // In-memory FsAdapter — keeps tests sync-style + cross-platform. Mirrors the
@@ -114,6 +129,8 @@ interface RecordedRequest {
   url: string
   method: string
   body?: string
+  /** The body's bytes when it was sent as binary (a runtime file upload). */
+  raw?: Uint8Array
   headers?: Record<string, string>
 }
 
@@ -127,13 +144,14 @@ function makeFetch(handler: (req: RecordedRequest) => Response): {
     const headers = Object.fromEntries(
       Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
     )
+    const raw = init?.body instanceof Uint8Array ? (init.body as Uint8Array) : undefined
     const body =
       init?.body && typeof init.body !== 'object'
         ? String(init.body)
-        : init?.body instanceof Uint8Array
-          ? new TextDecoder().decode(init.body as any)
+        : raw
+          ? new TextDecoder().decode(raw)
           : undefined
-    const req = { url, method: init?.method ?? 'GET', body, headers }
+    const req = { url, method: init?.method ?? 'GET', body, raw, headers }
     requests.push(req)
     return handler(req)
   }) as unknown as typeof fetch
@@ -151,14 +169,14 @@ const projectId = 'proj-1'
 describe('CloudFileTransport', () => {
   describe('constructor', () => {
     it('rejects missing required options', () => {
-      expect(() => new CloudFileTransport({ apiUrl: '', apiKey, projectId, localDir: '/x' })).toThrow(/apiUrl/)
-      expect(() => new CloudFileTransport({ apiUrl, apiKey: '', projectId, localDir: '/x' })).toThrow(/apiKey/)
-      expect(() => new CloudFileTransport({ apiUrl, apiKey, projectId: '', localDir: '/x' })).toThrow(/projectId/)
-      expect(() => new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '' })).toThrow(/localDir/)
+      expect(() => mirror({ apiUrl: '', apiKey, projectId, localDir: '/x' })).toThrow(/apiUrl/)
+      expect(() => mirror({ apiUrl, apiKey: '', projectId, localDir: '/x' })).toThrow(/apiKey/)
+      expect(() => mirror({ apiUrl, apiKey, projectId: '', localDir: '/x' })).toThrow(/projectId/)
+      expect(() => mirror({ apiUrl, apiKey, projectId, localDir: '' })).toThrow(/localDir/)
     })
 
     it('trims trailing slashes from apiUrl', () => {
-      const t = new CloudFileTransport({
+      const t = mirror({
         apiUrl: 'https://api.test///',
         apiKey,
         projectId,
@@ -181,16 +199,16 @@ describe('CloudFileTransport', () => {
         }),
       )
       const fs = makeFs()
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
       const files = await transport.listManifest()
       expect(files).toEqual(manifestFiles)
-      expect(requests[0]?.url).toBe(`${apiUrl}/api/projects/${projectId}/workspace/manifest`)
+      expect(requests[0]?.url).toBe(`${apiUrl}/api/projects/${projectId}/workspace/manifest?source=s3`)
       expect(requests[0]?.headers?.authorization).toBe(`Bearer ${apiKey}`)
     })
 
     it('throws with manifest_failed prefix on non-2xx', async () => {
       const { fetchImpl } = makeFetch(() => new Response('boom', { status: 500 }))
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs: makeFs() })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs: makeFs() })
       await expect(transport.listManifest()).rejects.toThrow(/manifest_failed/)
     })
 
@@ -202,7 +220,7 @@ describe('CloudFileTransport', () => {
       const { fetchImpl } = makeFetch(() =>
         new Response(JSON.stringify({ ok: true, projectId, files, source: 's3', generatedAt: '' }), { status: 200 }),
       )
-      const transport = new CloudFileTransport({
+      const transport = mirror({
         apiUrl, apiKey, projectId, localDir: '/local',
         fetchImpl, fs: makeFs(),
         include: ['src/**'],
@@ -215,7 +233,7 @@ describe('CloudFileTransport', () => {
   describe('downloadAll', () => {
     function scriptDownload(manifest: ManifestEntry[], fileContents: Record<string, string>) {
       return makeFetch((req) => {
-        if (req.url.endsWith('/workspace/manifest')) {
+        if (req.url.includes('/workspace/manifest')) {
           return new Response(JSON.stringify({ ok: true, projectId, files: manifest, source: 's3', generatedAt: '' }), { status: 200 })
         }
         if (req.url.endsWith('/s3/presign')) {
@@ -249,7 +267,7 @@ describe('CloudFileTransport', () => {
       })
       const fs = makeFs()
       const events: any[] = []
-      const transport = new CloudFileTransport({
+      const transport = mirror({
         apiUrl, apiKey, projectId, localDir: '/local',
         fetchImpl, fs, onProgress: (e) => events.push(e),
       })
@@ -278,7 +296,7 @@ describe('CloudFileTransport', () => {
       const { fetchImpl } = scriptDownload(manifest, { 'a.ts': 'A' })
       // b.ts will 404 → counted as error.
       const fs = makeFs()
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
       await expect(transport.downloadAll()).rejects.toThrow(/Pull aborted/)
       // Live dir untouched
       expect(fs.state.has('/local')).toBe(false)
@@ -290,7 +308,7 @@ describe('CloudFileTransport', () => {
       const manifest: ManifestEntry[] = [{ path: 'a.ts', size: 1, lastModified: null, etag: null }]
       const { fetchImpl } = scriptDownload(manifest, { 'a.ts': 'hi' })
       const fs = makeFs()
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
       const stats = await transport.downloadFiles(manifest)
       expect(stats.downloaded).toBe(1)
       expect(new TextDecoder().decode((await fs.readFile('/local/a.ts')))).toBe('hi')
@@ -312,7 +330,7 @@ describe('CloudFileTransport', () => {
             { status: 200 },
           )
         }
-        if (req.url.endsWith('/workspace/manifest')) {
+        if (req.url.includes('/workspace/manifest')) {
           return new Response(JSON.stringify({ ok: true, projectId, files: [], source: 's3', generatedAt: '' }), { status: 200 })
         }
         if (req.url.startsWith('https://upload.test/')) {
@@ -332,7 +350,7 @@ describe('CloudFileTransport', () => {
         '/local/package.json': '{}',
         '/local/node_modules/lib.js': 'NO',
       })
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
       const stats = await transport.uploadAll()
 
       expect(stats.uploaded).toBe(2)
@@ -349,7 +367,7 @@ describe('CloudFileTransport', () => {
     it('deleteRemote: deletes remote files missing locally', async () => {
       const fs = makeFs({ '/local/src/A.tsx': 'a' })
       const { fetchImpl, requests } = makeFetch((req) => {
-        if (req.url.endsWith('/workspace/manifest')) {
+        if (req.url.includes('/workspace/manifest')) {
           return new Response(
             JSON.stringify({
               ok: true,
@@ -378,7 +396,7 @@ describe('CloudFileTransport', () => {
         if (req.method === 'DELETE') return new Response('', { status: 200 })
         return new Response('x', { status: 500 })
       })
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs })
       const stats = await transport.uploadAll({ deleteRemote: true })
       expect(stats.uploaded).toBe(1)
       expect(stats.deleted).toBe(1)
@@ -407,7 +425,7 @@ describe('CloudFileTransport', () => {
         if (req.url.startsWith('https://up.test/')) return new Response('', { status: 200 })
         return new Response('', { status: 500 })
       })
-      const transport = new CloudFileTransport({
+      const transport = mirror({
         apiUrl, apiKey, projectId, localDir: '/local',
         fetchImpl, fs, include: ['src/A.tsx'],
       })
@@ -422,14 +440,14 @@ describe('CloudFileTransport', () => {
   describe('deleteRemote', () => {
     it('DELETEs the path and treats 404 as success', async () => {
       const { fetchImpl, requests } = makeFetch(() => new Response('', { status: 404 }))
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs: makeFs() })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs: makeFs() })
       await transport.deleteRemote('src/missing.ts') // should not throw
       expect(requests[0]?.method).toBe('DELETE')
     })
 
     it('throws on non-404 error responses', async () => {
       const { fetchImpl } = makeFetch(() => new Response('', { status: 500 }))
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs: makeFs() })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/local', fetchImpl, fs: makeFs() })
       await expect(transport.deleteRemote('a.ts')).rejects.toThrow(/HTTP 500/)
     })
   })
@@ -442,7 +460,7 @@ describe('getDefaultFs (via transport without fs option)', () => {
     const origProcess = (globalThis as any).process
     ;(globalThis as any).process = { versions: {} }
     try {
-      const transport = new CloudFileTransport({ apiUrl, apiKey, projectId, localDir: '/tmp/test-no-fs', fetchImpl: () => Promise.resolve(new Response('', { status: 500 })) })
+      const transport = mirror({ apiUrl, apiKey, projectId, localDir: '/tmp/test-no-fs', fetchImpl: () => Promise.resolve(new Response('', { status: 500 })) })
       await expect((transport as any).fs()).rejects.toThrow('no FsAdapter passed')
     } finally {
       ;(globalThis as any).process = origProcess
@@ -456,7 +474,7 @@ describe('getDefaultFs (via transport without fs option)', () => {
     const { fetchImpl, requests } = makeFetch(() =>
       Response.json({ ok: true, projectId, files: [], source: 's3', generatedAt: new Date().toISOString() }),
     )
-    const transport = new CloudFileTransport({
+    const transport = mirror({
       apiUrl, apiKey, projectId,
       localDir: tmpDir,
       fetchImpl,
@@ -477,7 +495,7 @@ describe('getDefaultFs (via transport without fs option)', () => {
     const os = await import('node:os')
     const nodePath = await import('node:path')
     const base = nodePath.join(os.tmpdir(), `cloud-ft-adapter-${Date.now()}`)
-    const transport = new CloudFileTransport({
+    const transport = mirror({
       apiUrl, apiKey, projectId, localDir: base,
       fetchImpl: () => Promise.resolve(new Response('', { status: 500 })),
     })
@@ -521,5 +539,341 @@ describe('getDefaultFs (via transport without fs option)', () => {
     // rm
     await adapter.rm(base, { recursive: true, force: true })
     await expect(adapter.stat(base)).rejects.toThrow()
+  })
+})
+
+// ─── runtime target (the default) ────────────────────────────────────────────
+//
+// `shogo project push/pull` and `client.projects.push/pull` write to the
+// project's own runtime, through the API's agent-proxy — the copy publish, the
+// preview and the agent read. The mirror tests above cover the worker/desktop
+// path that must stay on `/s3/presign` (SHO-656).
+
+describe('CloudFileTransport runtime target', () => {
+  const proxyUrl = (path: string, search = '?scope=project') =>
+    `${apiUrl}/api/projects/${projectId}/agent-proxy${path}${search}`
+
+  function runtimeTransport(opts: Partial<CloudFileTransportOptions> & { fetchImpl: typeof fetch }) {
+    return new CloudFileTransport({
+      apiUrl,
+      apiKey,
+      projectId,
+      localDir: '/local',
+      retry: { delayMs: () => 0 },
+      ...opts,
+    })
+  }
+
+  it('defaults to the runtime and reads the manifest from the pod with stats', async () => {
+    const { fetchImpl, requests } = makeFetch(() =>
+      Response.json({
+        files: ['package.json', 'src/App.tsx'],
+        entries: [
+          { path: 'package.json', size: 12, mtimeMs: 1_700_000_000_000 },
+          { path: 'src/App.tsx', size: 3, mtimeMs: 1_700_000_000_500 },
+        ],
+        truncated: false,
+        engine: 'ripgrep',
+      }),
+    )
+    const transport = runtimeTransport({ fetchImpl, fs: makeFs() })
+
+    const files = await transport.listManifest()
+
+    expect(requests[0]?.url).toBe(proxyUrl('/agent/workspace/file-list', '?scope=project&stat=1'))
+    expect(requests[0]?.headers?.authorization).toBe(`Bearer ${apiKey}`)
+    expect(files).toEqual([
+      {
+        path: 'package.json',
+        size: 12,
+        lastModified: new Date(1_700_000_000_000).toISOString(),
+        etag: null,
+      },
+      {
+        path: 'src/App.tsx',
+        size: 3,
+        lastModified: new Date(1_700_000_000_500).toISOString(),
+        etag: null,
+      },
+    ])
+  })
+
+  it('uploads raw bytes to the pod and then flushes git', async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff])
+    const fs = makeFs({ '/local/assets/logo.png': png, '/local/package.json': '{}' })
+    const { fetchImpl, requests } = makeFetch((req) => {
+      if (req.method === 'PUT') return Response.json({ ok: true, encoding: 'raw' })
+      if (req.url.includes('/agent/git-flush')) return Response.json({ ok: true, flushed: true, sha: 'abc1234' })
+      return new Response('unhandled', { status: 500 })
+    })
+    const transport = runtimeTransport({ fetchImpl, fs })
+
+    const stats = await transport.uploadAll()
+
+    expect(stats.uploaded).toBe(2)
+    expect(stats.errors).toEqual([])
+    const puts = requests.filter((r) => r.method === 'PUT')
+    expect(puts.map((r) => r.url).sort()).toEqual([
+      proxyUrl('/agent/workspace/files/assets/logo.png'),
+      proxyUrl('/agent/workspace/files/package.json'),
+    ].sort())
+    // Raw, never base64-over-JSON: the proxy streams it and the runtime writes
+    // it atomically, so a png survives byte for byte.
+    expect(puts.every((r) => r.headers?.['content-type'] === 'application/octet-stream')).toBe(true)
+    expect(Array.from(puts.find((r) => r.url.includes('logo.png'))!.raw!)).toEqual(Array.from(png))
+    // The push is only durable once the pod has committed and persisted .git.
+    const flush = requests.find((r) => r.method === 'POST')
+    expect(flush?.url).toBe(proxyUrl('/agent/git-flush'))
+  })
+
+  it('downloads through the pod, byte-identical for binary files', async () => {
+    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 255])
+    const { fetchImpl, requests } = makeFetch((req) => {
+      if (req.url.includes('/agent/workspace/file-list')) {
+        return Response.json({
+          entries: [{ path: 'assets/logo.png', size: png.length, mtimeMs: 1_700_000_000_000 }],
+          truncated: false,
+        })
+      }
+      if (req.url.includes('/agent/workspace/download/assets/logo.png')) {
+        return new Response(png, { status: 200 })
+      }
+      return new Response('unhandled', { status: 500 })
+    })
+    const fs = makeFs()
+    const transport = runtimeTransport({ fetchImpl, fs })
+
+    const stats = await transport.downloadAll()
+
+    expect(stats.downloaded).toBe(1)
+    expect(stats.errors).toEqual([])
+    expect(Array.from(await fs.readFile('/local/assets/logo.png'))).toEqual(Array.from(png))
+    const download = requests.find((r) => r.url.includes('/agent/workspace/download/'))
+    expect(download?.headers?.authorization).toBe(`Bearer ${apiKey}`)
+  })
+
+  it('deletes through the pod, and a 404 means it is already gone', async () => {
+    const { fetchImpl, requests } = makeFetch(() => new Response('', { status: 404 }))
+    const transport = runtimeTransport({ fetchImpl, fs: makeFs() })
+
+    await transport.deleteRemote('src/old.ts')
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.method).toBe('DELETE')
+    expect(requests[0]?.url).toBe(proxyUrl('/agent/workspace/files/src/old.ts'))
+  })
+
+  it('retries a cold-start 503 before using the answer', async () => {
+    let calls = 0
+    const { fetchImpl, requests } = makeFetch(() => {
+      calls += 1
+      if (calls === 1) {
+        return Response.json(
+          { error: { code: 'agent_start_failed', message: 'starting', retryable: true } },
+          { status: 503 },
+        )
+      }
+      return Response.json({ files: ['a.ts'], entries: [{ path: 'a.ts', size: 1, mtimeMs: 1 }], truncated: false })
+    })
+    const transport = runtimeTransport({ fetchImpl, fs: makeFs() })
+
+    const files = await transport.listManifest()
+
+    expect(requests).toHaveLength(2)
+    expect(files.map((f) => f.path)).toEqual(['a.ts'])
+  })
+
+  it('fails after the configured attempts when the pod never comes up', async () => {
+    const { fetchImpl, requests } = makeFetch(() =>
+      Response.json(
+        { error: { code: 'agent_start_failed', message: 'starting', retryable: true } },
+        { status: 503 },
+      ),
+    )
+    const transport = runtimeTransport({
+      fetchImpl,
+      fs: makeFs(),
+      retry: { attempts: 3, delayMs: () => 0 },
+    })
+
+    await expect(transport.listManifest()).rejects.toThrow(/manifest_failed: HTTP 503/)
+    expect(requests).toHaveLength(3)
+  })
+
+  it('refuses --delete-remote when the runtime list is truncated', async () => {
+    const fs = makeFs({ '/local/keep.ts': 'k' })
+    const { fetchImpl, requests } = makeFetch((req) => {
+      if (req.method === 'DELETE') return new Response('', { status: 200 })
+      if (req.method === 'PUT') return Response.json({ ok: true })
+      if (req.url.includes('/agent/workspace/file-list')) {
+        return Response.json({
+          entries: [
+            { path: 'keep.ts', size: 1, mtimeMs: 1 },
+            { path: 'gone.ts', size: 1, mtimeMs: 1 },
+          ],
+          truncated: true,
+        })
+      }
+      return new Response('unhandled', { status: 500 })
+    })
+    const transport = runtimeTransport({ fetchImpl, fs })
+
+    const stats = await transport.uploadAll({ deleteRemote: true })
+
+    expect(stats.uploaded).toBe(1)
+    expect(stats.deleted).toBe(0)
+    expect(requests.some((r) => r.method === 'DELETE')).toBe(false)
+    expect(stats.errors.some((e) => /truncated/.test(e.message))).toBe(true)
+  })
+
+  it('never uploads or deletes the runtime-owned .shogo/ state', async () => {
+    const fs = makeFs({ '/local/app.ts': 'a', '/local/.shogo/dev.db': 'DB' })
+    const { fetchImpl, requests } = makeFetch((req) => {
+      if (req.method === 'PUT') return Response.json({ ok: true })
+      if (req.method === 'POST') return Response.json({ ok: true, flushed: true })
+      if (req.method === 'DELETE') return new Response('', { status: 200 })
+      if (req.url.includes('/agent/workspace/file-list')) {
+        return Response.json({
+          entries: [
+            { path: 'app.ts', size: 1, mtimeMs: 1 },
+            { path: '.shogo/dev.db', size: 2, mtimeMs: 1 },
+            { path: '.shogo/plans/only-on-the-pod.md', size: 4, mtimeMs: 1 },
+          ],
+          truncated: false,
+        })
+      }
+      return new Response('unhandled', { status: 500 })
+    })
+    const transport = runtimeTransport({ fetchImpl, fs })
+
+    const stats = await transport.uploadAll({ deleteRemote: true })
+
+    expect(requests.filter((r) => r.method === 'PUT').map((r) => r.url)).toEqual([
+      proxyUrl('/agent/workspace/files/app.ts'),
+    ])
+    expect(requests.filter((r) => r.method === 'DELETE')).toEqual([])
+    expect(stats.deleted).toBe(0)
+  })
+
+  it('reports a failed git-flush in the stats instead of swallowing it', async () => {
+    const fs = makeFs({ '/local/app.ts': 'a' })
+    const { fetchImpl } = makeFetch((req) => {
+      if (req.method === 'PUT') return Response.json({ ok: true })
+      if (req.url.includes('/agent/git-flush')) {
+        return Response.json({ ok: false, error: 'could not persist repo' }, { status: 500 })
+      }
+      return new Response('unhandled', { status: 500 })
+    })
+    const transport = runtimeTransport({ fetchImpl, fs })
+
+    const stats = await transport.uploadAll()
+
+    expect(stats.uploaded).toBe(1)
+    expect(stats.errors).toHaveLength(1)
+    expect(stats.errors[0]?.path).toBe('(git-flush)')
+    expect(stats.errors[0]?.message).toMatch(/could not persist them to git/)
+  })
+
+  it('does not flush git when nothing changed on the pod', async () => {
+    const { fetchImpl, requests } = makeFetch(() => new Response('unhandled', { status: 500 }))
+    const transport = runtimeTransport({ fetchImpl, fs: makeFs() })
+
+    const stats = await transport.uploadAll()
+
+    expect(stats.uploaded).toBe(0)
+    expect(requests).toEqual([])
+  })
+})
+
+// ─── push → pod → pull round-trip on a real filesystem ───────────────────────
+//
+// The acceptance case behind SHO-656 is "push the site, publish it, the pod has
+// the files". This drives the real `node:fs` adapter against a fake runtime that
+// stores bytes in a Map, so a binary survives both directions untouched.
+
+describe('CloudFileTransport push → pod → pull round-trip', () => {
+  it('lands a binary file on the runtime and pulls it back byte-identical', async () => {
+    const os = await import('node:os')
+    const nodePath = await import('node:path')
+    const { createHash } = await import('node:crypto')
+    const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+
+    const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+    // A >5 MB payload with a non-trivial byte distribution, plus the real
+    // symptom of the bug: a `package.json`, so a build has something to run.
+    const big = new Uint8Array(5 * 1024 * 1024 + 7)
+    for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256
+    const woff2 = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0, 1, 2, 3, 0xfe, 0xff])
+
+    const pod = new Map<string, Uint8Array>()
+    pod.set('package.json', new TextEncoder().encode('{"name":"bench"}'))
+    const { fetchImpl } = makeFetch((req) => {
+      const url = new URL(req.url)
+      if (url.pathname.endsWith('/agent/workspace/file-list')) {
+        return Response.json({
+          entries: [...pod.entries()].map(([path, bytes]) => ({ path, size: bytes.length, mtimeMs: 1_700_000_000_000 })),
+          truncated: false,
+        })
+      }
+      if (url.pathname.includes('/agent/workspace/files/')) {
+        const path = decodeURIComponent(url.pathname.split('/agent/workspace/files/')[1]!)
+        if (req.method === 'PUT') {
+          pod.set(path, req.raw!)
+          return Response.json({ ok: true, path, bytes: req.raw?.length ?? 0, encoding: 'raw' })
+        }
+        if (req.method === 'DELETE') {
+          if (!pod.delete(path)) return new Response('', { status: 404 })
+          return Response.json({ ok: true, deleted: path })
+        }
+      }
+      if (url.pathname.includes('/agent/workspace/download/')) {
+        const path = decodeURIComponent(url.pathname.split('/agent/workspace/download/')[1]!)
+        const bytes = pod.get(path)
+        return bytes ? new Response(bytes, { status: 200 }) : new Response('', { status: 404 })
+      }
+      if (url.pathname.endsWith('/agent/git-flush')) return Response.json({ ok: true, flushed: true })
+      return new Response('unhandled', { status: 500 })
+    })
+
+    const base = mkdtempSync(nodePath.join(os.tmpdir(), 'sho656-roundtrip-'))
+    const source = nodePath.join(base, 'source')
+    const pulled = nodePath.join(base, 'pulled')
+    try {
+      mkdirSync(nodePath.join(source, 'public', 'fonts'), { recursive: true })
+      writeFileSync(nodePath.join(source, 'package.json'), '{"name":"bench"}')
+      writeFileSync(nodePath.join(source, 'public', 'fonts', 'inter.woff2'), woff2)
+      writeFileSync(nodePath.join(source, 'public', 'hero.png'), big)
+
+      const push = new CloudFileTransport({
+        apiUrl, apiKey, projectId,
+        localDir: source,
+        fetchImpl,
+        retry: { delayMs: () => 0 },
+      })
+      const stats = await push.uploadAll()
+
+      expect(stats.errors).toEqual([])
+      expect(stats.uploaded).toBe(3)
+      expect(pod.has('public/hero.png')).toBe(true)
+      expect(pod.get('public/hero.png')!.length).toBe(big.length)
+
+      // Pull into an empty directory and compare the bytes.
+      mkdirSync(pulled, { recursive: true })
+      const pull = new CloudFileTransport({
+        apiUrl, apiKey, projectId,
+        localDir: pulled,
+        fetchImpl,
+        retry: { delayMs: () => 0 },
+      })
+      const pulledStats = await pull.downloadAll()
+
+      expect(pulledStats.errors).toEqual([])
+      expect(pulledStats.downloaded).toBe(3)
+      expect(sha(readFileSync(nodePath.join(pulled, 'public', 'hero.png')))).toBe(sha(big))
+      expect(sha(readFileSync(nodePath.join(pulled, 'public', 'fonts', 'inter.woff2')))).toBe(sha(woff2))
+      expect(readFileSync(nodePath.join(pulled, 'package.json'), 'utf-8')).toBe('{"name":"bench"}')
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })

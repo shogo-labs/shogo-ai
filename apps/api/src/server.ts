@@ -5298,26 +5298,85 @@ app.post('/api/projects/:projectId/s3/presign', async (c) => {
   return router.fetch(newReq)
 })
 
-// Full workspace manifest (used by `shogo project pull` + worker auto-pull)
+// Full workspace manifest.
+//
+// The runtime answers it: it is the copy publish builds from, the preview
+// serves and the agent edits, so a caller who pulls or diffs against this sees
+// what the project actually is. `?source=s3` still reads the legacy per-file
+// mirror, on purpose — the worker's auto-pull and the desktop's cloud-pull
+// download through `/s3/presign`, so their manifest has to come from the same
+// mirror, and no cloud runtime hydrates from that mirror (SHO-656).
 app.get('/api/projects/:projectId/workspace/manifest', async (c) => {
-  const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
-  const router = filesRoutes({ workspacesDir })
-  const url = new URL(c.req.url)
-  url.pathname = `/projects/${c.req.param('projectId')}/workspace/manifest`
-  const newReq = new Request(url.toString(), { method: 'GET' })
-  return router.fetch(newReq)
+  const projectId = c.req.param('projectId')
+
+  if (c.req.query('source') === 's3') {
+    const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
+    const router = filesRoutes({ workspacesDir })
+    const url = new URL(c.req.url)
+    url.pathname = `/projects/${projectId}/workspace/manifest`
+    const newReq = new Request(url.toString(), { method: 'GET' })
+    return router.fetch(newReq)
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  })
+  if (!project) {
+    return c.json({ error: { code: 'project_not_found', message: 'Project not found' } }, 404)
+  }
+
+  const { runtimeWorkspaceManifest } = await import('./lib/project-runtime-files')
+  const manifest = await runtimeWorkspaceManifest(projectId, project.workspaceId)
+  if (!manifest.ok) {
+    return c.json({ error: { code: manifest.code, message: manifest.message } }, manifest.status)
+  }
+
+  return c.json({
+    ok: true,
+    projectId,
+    files: manifest.value.files,
+    source: 'runtime',
+    // A truncated list must be visible to the caller: a `--delete-remote` diff
+    // against it would treat real files as absent.
+    truncated: manifest.value.truncated,
+    generatedAt: new Date().toISOString(),
+  })
 })
 
-// Delete file (used by `shogo project push --delete-remote`)
+// Delete file (used by `shogo project push --delete-remote` and by
+// `client.projects.deleteFile`). The runtime is authoritative, so it goes
+// first; the mirror delete stays as a best-effort cleanup of legacy objects.
 app.delete('/api/projects/:projectId/files/*', async (c) => {
   const projectId = c.req.param('projectId')
   const filePath = c.req.path.replace(`/api/projects/${projectId}/files/`, '')
-  const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
-  const router = filesRoutes({ workspacesDir })
-  const url = new URL(c.req.url)
-  url.pathname = `/projects/${projectId}/files/${filePath}`
-  const newReq = new Request(url.toString(), { method: 'DELETE' })
-  return router.fetch(newReq)
+  if (!filePath || filePath.split('/').some((part) => part === '..')) {
+    return c.json({ error: { code: 'invalid_path', message: 'Invalid file path' } }, 400)
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  })
+  const { deleteRuntimeWorkspaceFile } = await import('./lib/project-runtime-files')
+  const runtime = await deleteRuntimeWorkspaceFile(projectId, project?.workspaceId ?? null, filePath)
+
+  // Best-effort mirror delete: one object that predates the runtime path, and
+  // never a reason to fail a delete the runtime already did.
+  try {
+    const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
+    const router = filesRoutes({ workspacesDir })
+    const url = new URL(c.req.url)
+    url.pathname = `/projects/${projectId}/files/${filePath}`
+    await router.fetch(new Request(url.toString(), { method: 'DELETE' }))
+  } catch (err: any) {
+    console.warn(`[Files] mirror delete failed for ${projectId}/${filePath}:`, err?.message ?? err)
+  }
+
+  if (!runtime.ok) {
+    return c.json({ error: { code: runtime.code, message: runtime.message } }, runtime.status)
+  }
+  return c.json({ ok: true, path: filePath, deleted: runtime.value.deleted })
 })
 
 // =============================================================================

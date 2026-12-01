@@ -20,6 +20,7 @@
 import type { HttpClient } from '../http/client.js'
 import {
   CloudFileTransport,
+  type CloudFileTarget,
   type ManifestEntry,
   type SyncStats,
   type FsAdapter,
@@ -27,6 +28,7 @@ import {
 } from './cloud-file-transport.js'
 
 export type {
+  CloudFileTarget,
   ManifestEntry,
   SyncStats,
   FsAdapter,
@@ -41,6 +43,12 @@ export interface PullOptions {
   into?: string
   /** Optional include glob filter, gitignore-style. */
   include?: string[]
+  /**
+   * Backend to sync through. Defaults to `runtime` — the project runtime's own
+   * files, which is what publish, the preview and the agent read. `s3-mirror`
+   * is the legacy per-file mirror no cloud runtime hydrates from.
+   */
+  target?: CloudFileTarget
   /** Override `fetch` (tests only). */
   fetchImpl?: typeof fetch
   /** Inject an alternate filesystem adapter (tests only). */
@@ -71,13 +79,15 @@ export interface ProjectFilesEntry {
  * Typed Files-API helpers + clone (pull) and sync (push) workflows.
  *
  * The cloud endpoints accept `shogo_sk_*` keys (workspace-scoped) in the
- * `Authorization: Bearer` header. Routes used:
- *   - GET    /api/projects/:id/workspace/manifest
- *   - GET    /api/projects/:id/s3/files
- *   - POST   /api/projects/:id/s3/presign
- *   - GET    /api/projects/:id/files/*
- *   - PUT    /api/projects/:id/files/*
- *   - DELETE /api/projects/:id/files/*
+ * `Authorization: Bearer` header. The bulk transport talks to the project's
+ * runtime through the agent-proxy (see {@link CloudFileTransport}), which is
+ * the copy that publish and the agent actually read:
+ *   - PUT    /api/projects/:id/agent-proxy/agent/workspace/files/*?scope=project
+ *   - GET    /api/projects/:id/agent-proxy/agent/workspace/download/*?scope=project
+ *   - GET    /api/projects/:id/workspace/manifest        (answered by the runtime)
+ *   - POST   /api/projects/:id/agent-proxy/agent/git-flush
+ * The legacy per-file mirror (`/s3/presign`, `/s3/files`) stays for the
+ * `s3-mirror` target only.
  */
 export class ProjectsApi {
   /**
@@ -179,6 +189,7 @@ export class ProjectsApi {
       apiKey,
       projectId,
       localDir,
+      target: opts.target,
       include: opts.include,
       fetchImpl: opts.fetchImpl,
       fs: opts.fs,
