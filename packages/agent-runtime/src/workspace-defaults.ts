@@ -1040,21 +1040,67 @@ function materializeWorkspaceSdkPin(dir: string, templatePath: string): void {
 // Tech Stack Seeding
 // ---------------------------------------------------------------------------
 
-function getTechStacksBasePath(): string {
-  const candidates = [
-    join(__dirname, '..', 'tech-stacks'),
-    join(__dirname, 'tech-stacks'),
-    join(__dirname, '..', '..', '..', 'tech-stacks'),
-    '/app/tech-stacks',
-  ]
+/**
+ * Where `tech-stacks/` lives on disk. Candidate order:
+ *
+ *  1. `join(__dirname, '..', 'tech-stacks')` — Cloud (`/app/tech-stacks` is
+ *     that layout's resolved path too) and the Desktop JS-bundle layout
+ *     (`resources/bundle/agent-runtime.js` → `resources/tech-stacks`).
+ *  2. `join(dirname(process.execPath), '..', 'tech-stacks')` — the Desktop
+ *     compiled-binary layout. Inside a `bun build --compile` executable
+ *     `__dirname` is the *build machine's* source path, so candidate 1
+ *     misses and every stack resolved to `null` (SHO-655: Astro/Remotion
+ *     projects fell back to Vite and Publish failed with "Vite is not
+ *     installed in the project"). `process.execPath` is the real binary
+ *     (`resources/bundle/agent-runtime`) and `resources/tech-stacks` is its
+ *     sibling — same shape as `resolveCanvasBridgePath()`.
+ *  3. Source-tree layouts (`packages/agent-runtime/tech-stacks`).
+ *
+ * Injectable only so tests can exercise the compiled-binary layout without
+ * being one.
+ */
+export function getTechStacksBasePath(
+  {
+    moduleDir = __dirname,
+    execPath = process.execPath,
+  }: { moduleDir?: string; execPath?: string } = {},
+): string {
+  // `path.join` normalises `/$bunfs/..` away into `/`, so a candidate built
+  // from a virtual `__dirname` stops looking virtual. Drop those candidates
+  // up front instead of classifying the joined result.
+  const moduleCandidates = isBunVirtualPath(moduleDir)
+    ? []
+    : [
+        join(moduleDir, '..', 'tech-stacks'),
+        join(moduleDir, 'tech-stacks'),
+        join(moduleDir, '..', '..', '..', 'tech-stacks'),
+      ]
+  const execCandidates: string[] = []
+  try {
+    if (execPath && !isBunVirtualPath(execPath)) {
+      execCandidates.push(
+        join(dirname(execPath), '..', 'tech-stacks'),
+        join(dirname(execPath), 'tech-stacks'),
+      )
+    }
+  } catch { /* execPath unavailable on an exotic host */ }
+  const candidates = [...moduleCandidates, '/app/tech-stacks', ...execCandidates]
   for (const p of candidates) {
     if (existsSync(p)) return p
   }
-  return join(__dirname, '..', 'tech-stacks')
+  // Nothing found: name a path the user can actually look at. Inside a
+  // `bun build --compile` executable `__dirname` is Bun's in-memory bundle
+  // root (`/$bunfs`), not a directory anyone can inspect, so reporting that
+  // would point a debugger at the wrong tree.
+  return execCandidates[0] ?? moduleCandidates[0] ?? '/app/tech-stacks'
 }
 
-export function getTechStackPath(stackId: string): string | null {
-  const base = getTechStacksBasePath()
+/** Paths inside Bun's compiled-binary virtual filesystem, not on real disk. */
+function isBunVirtualPath(p: string): boolean {
+  return /^\/(\$bunfs|_MEMFS)(\/|$)/.test(p) || /^[A-Za-z]:[\\/]~BUN([\\/]|$)/i.test(p)
+}
+
+export function getTechStackPath(stackId: string, base = getTechStacksBasePath()): string | null {
   const stackDir = join(base, stackId)
   if (existsSync(join(stackDir, 'stack.json'))) return stackDir
   return null
@@ -1156,8 +1202,8 @@ export interface TechStackMeta {
   }>
 }
 
-export function loadTechStackMeta(stackId: string): TechStackMeta | null {
-  const stackPath = getTechStackPath(stackId)
+export function loadTechStackMeta(stackId: string, base = getTechStacksBasePath()): TechStackMeta | null {
+  const stackPath = getTechStackPath(stackId, base)
   if (!stackPath) return null
   try {
     return JSON.parse(readFileSync(join(stackPath, 'stack.json'), 'utf-8'))
@@ -1166,8 +1212,7 @@ export function loadTechStackMeta(stackId: string): TechStackMeta | null {
   }
 }
 
-export function listTechStacks(): TechStackMeta[] {
-  const base = getTechStacksBasePath()
+export function listTechStacks(base = getTechStacksBasePath()): TechStackMeta[] {
   if (!existsSync(base)) return []
   const stacks: TechStackMeta[] = []
   for (const entry of readdirSync(base)) {
@@ -1184,9 +1229,9 @@ export function listTechStacks(): TechStackMeta[] {
 /**
  * Verify every stack.json on disk has a matching entry in
  * `@shogo/shared-runtime`'s `TECH_STACK_REGISTRY` and that the `target`
- * field agrees. Run at agent-runtime boot — drift here means apps/api
- * (which only sees the registry) will size pods incorrectly for the
- * stack.
+ * field agrees. Run at agent-runtime boot via `warnOnTechStackDrift()` —
+ * drift here means apps/api (which only sees the registry) will size pods
+ * incorrectly for the stack.
  *
  * Returns the list of mismatches so the caller can decide whether to
  * warn or hard-fail. We default to warning, since a missing registry
@@ -1197,9 +1242,10 @@ export function validateTechStackRegistry(
     string,
     { target: string; seedsOwnTemplate?: boolean; vmClass?: string }
   >,
+  base = getTechStacksBasePath(),
 ): Array<{ stackId: string; reason: string }> {
   const mismatches: Array<{ stackId: string; reason: string }> = []
-  const onDisk = listTechStacks()
+  const onDisk = listTechStacks(base)
   const seenOnDisk = new Set<string>()
   for (const meta of onDisk) {
     seenOnDisk.add(meta.id)
@@ -1238,6 +1284,48 @@ export function validateTechStackRegistry(
     if (!seenOnDisk.has(id)) {
       mismatches.push({ stackId: id, reason: 'registry entry has no stack.json on disk' })
     }
+  }
+  return mismatches
+}
+
+/**
+ * Boot-time drift report for the tech-stacks directory.
+ *
+ * `validateTechStackRegistry()` only compares what it can see: when the
+ * whole directory is absent every check silently passes (an empty disk has
+ * nothing to disagree with) and the runtime quietly resolved every stack to
+ * `null` — which is how Desktop shipped for months with no `tech-stacks/` at
+ * all (SHO-655). So an empty/missing directory gets its own loud line naming
+ * the resolved base path, and per-stack mismatches are reported in one line
+ * with each stack id and reason.
+ *
+ * Warns only, never throws: a packaging bug in one stack must not take the
+ * runtime down.
+ */
+export function warnOnTechStackDrift(
+  registry: Record<
+    string,
+    { target: string; seedsOwnTemplate?: boolean; vmClass?: string }
+  >,
+  log: { warn: (message: string) => void } = console,
+  base = getTechStacksBasePath(),
+): Array<{ stackId: string; reason: string }> {
+  const onDisk = listTechStacks(base)
+  if (onDisk.length === 0) {
+    log.warn(
+      `[agent-runtime] tech-stacks/ not found or empty at ${base} — ` +
+        `${Object.keys(registry).length} stack(s) in TECH_STACK_REGISTRY have no stack.json; ` +
+        `every project will resolve its dev server from the Vite default. ` +
+        `The runtime's tech-stacks directory was not shipped with this build.`,
+    )
+    return []
+  }
+  const mismatches = validateTechStackRegistry(registry, base)
+  if (mismatches.length > 0) {
+    log.warn(
+      `[agent-runtime] tech-stacks drift (${mismatches.length}): ` +
+        mismatches.map((m) => `${m.stackId} — ${m.reason}`).join('; '),
+    )
   }
   return mismatches
 }

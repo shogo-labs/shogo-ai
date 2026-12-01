@@ -144,6 +144,7 @@ import {
   resolveWorkspaceTechStackId,
   applyEnvTechStackMarker,
   refreshTechStackMarker,
+  warnOnTechStackDrift,
 } from './workspace-defaults'
 import {
   applyTechStackChange,
@@ -205,7 +206,7 @@ import {
 import { executeRemoteImport } from './project-transfer'
 import { clearGitHubCliEnvCache } from './github-cli-credentials'
 import { HistoryIndex } from './history-index'
-import { WORKTREE_BRANCH_PREFIX } from '@shogo/shared-runtime'
+import { WORKTREE_BRANCH_PREFIX, TECH_STACK_REGISTRY } from '@shogo/shared-runtime'
 import { initTrustResolver, refreshTrust } from './trust-resolver'
 import {
   isWorkspaceRuntimeMode,
@@ -8424,6 +8425,14 @@ void installRuntimeJobGuard().then((armed) => {
 // =============================================================================
 // Start Server
 // =============================================================================
+
+// The registry (what apps/api sizes pods from) and the on-disk stack.json
+// files (what this runtime reads to pick a dev server) must agree. Nothing
+// called this check until SHO-655, which is how Desktop shipped several
+// releases with no `tech-stacks/` at all: every stack silently resolved to
+// the Vite default and Astro/Remotion projects could not preview or publish.
+// Warn only — a packaging bug must not stop the runtime from booting.
+warnOnTechStackDrift(TECH_STACK_REGISTRY)
 
 if (state.isPoolMode && !state.poolAssigned && process.env.SHOGO_POOL_SKIP_PRESEED === '1') {
   // Host warm pool (desktop): the API seeds the project workspace and installs
