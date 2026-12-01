@@ -73,7 +73,7 @@ describe('release SDK pin wiring (SHO-522)', () => {
     // exist yet and the release fails on a missing base.
     const rebuild = wf.slice(wf.indexOf('rebuild-release-runtime:'))
     expect(rebuild.slice(0, rebuild.indexOf('steps:'))).toContain(
-      'needs: [resolve-config, detect-changes, build-base-image]',
+      'needs: [resolve-config, detect-changes, build-base-image, wait-for-sdk-publish]',
     )
     expect(rebuild.slice(0, rebuild.indexOf('steps:'))).toContain(
       "(needs.build-base-image.result == 'success' || needs.build-base-image.result == 'skipped')",
@@ -136,5 +136,114 @@ describe('release SDK pin wiring (SHO-522)', () => {
     const manager = read('apps', 'api', 'src', 'lib', 'runtime', 'manager.ts')
     expect(manager).toContain('deps[name] = `^${version}`')
     expect(manager).toContain('resolveInRepoPackageVersion')
+  })
+})
+
+/**
+ * The jobs of a workflow, by name. A job key is the only key indented two
+ * spaces, so this splits the file on those and keeps each block whole.
+ */
+function workflowJobs(file: string): Record<string, string> {
+  const jobs: Record<string, string> = {}
+  const lines = file.split('\n')
+  let current: string | null = null
+  for (const line of lines) {
+    const start = line.match(/^ {2}([a-zA-Z0-9_-]+):\s*$/)
+    if (start) {
+      current = start[1]
+      jobs[current] = ''
+      continue
+    }
+    if (current && !/^ {0,2}\S/.test(line)) jobs[current] += `${line}\n`
+    // A top-level key ends the jobs block.
+    if (/^\S/.test(line)) current = null
+  }
+  return jobs
+}
+
+/** The part of a job before its `steps:` — needs, if, env. */
+function jobHead(block: string): string {
+  const at = block.indexOf('\n    steps:')
+  return at === -1 ? block : block.slice(0, at)
+}
+
+describe('a release deploy waits for its own SDK publish (SHO-647)', () => {
+  const deploy = read('.github', 'workflows', 'deploy.yml')
+  const multiarch = read('.github', 'workflows', 'runtime-multiarch.yml')
+
+  test('deploy.yml has a gate job that only runs for a release pin', () => {
+    const jobs = workflowJobs(deploy)
+    expect(Object.keys(jobs)).toContain('wait-for-sdk-publish')
+    const gate = jobHead(jobs['wait-for-sdk-publish'])
+    expect(gate).toContain("needs.detect-changes.outputs.release_sdk_pin != ''")
+    expect(gate).toContain("needs.resolve-config.outputs.dry_run != 'true'")
+    // Reading the publish run needs the Actions API.
+    expect(gate).toContain('actions: read')
+    expect(jobs['wait-for-sdk-publish']).toContain('.github/scripts/wait-for-sdk-publish.sh')
+  })
+
+  test('every deploy job that pins the release SDK needs the gate and accepts `skipped`', () => {
+    // Derived from the file, not a list: a new pinned-image job that forgets
+    // the gate is exactly the v2.7.0 race again.
+    const jobs = workflowJobs(deploy)
+    const pinning = Object.entries(jobs)
+      .filter(([, block]) => block.includes('SHOGO_SDK_PIN_VERSION'))
+      .map(([name]) => name)
+    expect(pinning.sort()).toEqual(['build-workspace-deps', 'rebuild-release-runtime'])
+
+    for (const name of pinning) {
+      const head = jobHead(jobs[name])
+      expect(head).toContain('wait-for-sdk-publish]')
+      expect(head).toContain(
+        "(needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped')",
+      )
+    }
+  })
+
+  test('a main push keeps the same staging graph: the gate is skipped, the builds still run', () => {
+    const jobs = workflowJobs(deploy)
+    for (const name of ['build-workspace-deps', 'rebuild-release-runtime']) {
+      // `always()` is what lets the job run when its needs were skipped; without
+      // it GitHub skips every job downstream of a skipped dependency.
+      expect(jobHead(jobs[name])).toContain('always()')
+    }
+  })
+
+  test('a job that opts out of success() still guards the config it reads', () => {
+    // `always()` replaces the implicit success() gate, so every other need the
+    // job reads has to be re-stated. `build-workspace-deps` shipped without them
+    // and would have run on a failed resolve-config with an empty
+    // `environment:` and ocir_registry (SHO-647 QA) — the same shape
+    // rebuild-release-runtime already had.
+    const jobs = workflowJobs(deploy)
+    for (const name of ['build-workspace-deps', 'rebuild-release-runtime']) {
+      const head = jobHead(jobs[name])
+      expect(head).toContain('always()')
+      expect(head).toContain("needs.resolve-config.result == 'success'")
+      expect(head).toContain("needs.detect-changes.result == 'success'")
+    }
+  })
+
+  test('runtime-multiarch never starts a build on a cancelled run', () => {
+    // `concurrency: cancel-in-progress` cancels superseded runs; `always()`
+    // would ignore that and start the big arm-runners build anyway.
+    const build = jobHead(workflowJobs(multiarch).build)
+    expect(build).toContain('!cancelled()')
+    expect(build).not.toContain('always()')
+  })
+
+  test('runtime-multiarch gates its tag build on the same publish run', () => {
+    const jobs = workflowJobs(multiarch)
+    expect(Object.keys(jobs)).toContain('wait-for-sdk-publish')
+    expect(jobHead(jobs['wait-for-sdk-publish'])).toContain("github.ref_type == 'tag'")
+    expect(jobs['wait-for-sdk-publish']).toContain('.github/scripts/wait-for-sdk-publish.sh')
+
+    const build = jobHead(jobs.build)
+    expect(build).toContain('wait-for-sdk-publish')
+    expect(build).toContain(
+      "(needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped')",
+    )
+    // And the tag's workspace-deps build is still the pinned one.
+    expect(jobs.build).toContain("SHOGO_SDK_PIN_VERSION=${{ github.ref_type == 'tag' && steps.sdk.outputs.pin || '' }}")
   })
 })
