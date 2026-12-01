@@ -21,6 +21,8 @@ let maxInFlight = 0
 /** How long each PUT takes. `null` means "only the abort signal settles it". */
 let latencyMs: number | null = 50
 let abortedInFlight = 0
+/** Key suffix whose PUT fails with a real S3 error (not an abort). */
+let failKeySuffix: string | null = null
 
 function fakeSend(cmd: any, options?: { abortSignal?: AbortSignal }) {
   const input = cmd?.input ?? {}
@@ -36,9 +38,18 @@ function fakeSend(cmd: any, options?: { abortSignal?: AbortSignal }) {
       inFlight--
       return true
     }
-    const timer = latencyMs === null ? null : setTimeout(() => {
-      if (settle()) resolve({})
-    }, latencyMs)
+    const fails = failKeySuffix !== null && String(input.Key).endsWith(failKeySuffix)
+    const finish = () => {
+      if (!settle()) return
+      if (fails) {
+        const err = new Error('AccessDenied: Access Denied')
+        err.name = 'AccessDenied'
+        reject(err)
+        return
+      }
+      resolve({})
+    }
+    const timer = latencyMs === null ? null : setTimeout(finish, latencyMs)
     const onAbort = () => {
       if (!settle()) return
       if (timer) clearTimeout(timer)
@@ -91,6 +102,7 @@ beforeEach(() => {
   maxInFlight = 0
   abortedInFlight = 0
   latencyMs = 50
+  failKeySuffix = null
 })
 
 describe('uploadToS3 bounded concurrency (SHO-659)', () => {
@@ -166,4 +178,41 @@ describe('uploadToS3 page ordering (SHO-659)', () => {
     expect(byKey['bench/_astro/app.js']).toBe('application/javascript')
     expect(byKey['bench/index.html']).toBe('text/html')
   })
+})
+
+describe('uploadToS3 partial failure (SHO-659)', () => {
+  test('a failed PUT stops the pool and reports upload_failed, not upload_timeout', async () => {
+    // Bounded concurrency adds a failure mode the sequential loop did not have:
+    // when one key fails, the other workers must not keep pushing the rest of
+    // the build into the bucket while the publish is already being reported as
+    // failed.
+    latencyMs = 10
+    failKeySuffix = '_astro/chunk-7.a1b2c3d4.js'
+    const files = new Map<string, Buffer>()
+    for (let i = 0; i < 40; i++) {
+      files.set(`_astro/chunk-${i}.a1b2c3d4.js`, Buffer.from('x'))
+    }
+
+    const live = await takePublishedSiteLive({
+      serverBacked: false,
+      configure: async () => {},
+      upload: () =>
+        withAbortTimeout(30_000, 'S3 upload', (signal) =>
+          uploadToS3('bench', files, { signal, concurrency: 4 }),
+        ),
+    })
+
+    expect(live.ok).toBe(false)
+    if (live.ok) throw new Error('unreachable')
+    expect(live.stage).toBe('upload')
+    expect(live.code).toBe('upload_failed')
+    expect(live.message).toContain('AccessDenied')
+    // It stopped with the batch that was in flight, not after all 40 keys.
+    expect(puts.length).toBeLessThan(files.size)
+    expect(maxInFlight).toBeLessThanOrEqual(4)
+
+    const startedBefore = puts.length
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(puts.length).toBe(startedBefore)
+  }, 15_000)
 })
