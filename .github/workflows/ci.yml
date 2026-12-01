@@ -1159,6 +1159,21 @@ jobs:
         if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
         run: bun run test -- --packages "${{ matrix.packages }}" --include-e2e
 
+      - name: MCP catalog servers answer initialize + tools/list
+        # SHO-653: the catalog advertised `fetch` → `mcp-fetch-node`, whose bin is
+        # an HTTP demo server that never speaks MCP, so every `connect` died with
+        # `MCP error -32000: Connection closed` while the entry claimed
+        # cloudCompatible + preinstalled. This starts every credential-free,
+        # cloud-compatible catalog server through the real manager (install into a
+        # workspace `.mcp-packages` cache → initialize → tools/list) and fails if
+        # any answers nothing. It needs the npm registry, so it lives here rather
+        # than in the unit shards, and skips itself when the registry is
+        # unreachable (a blip must not redden an unrelated PR; a broken package
+        # must).
+        if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
+        working-directory: packages/agent-runtime
+        run: MCP_CATALOG_LIVE=1 bun --no-env-file test src/__tests__/integration/mcp-catalog-servers.test.ts
+
       - name: Worker commit-attribution tests
         # `packages/shogo-worker` is in no matrix leg above: its suite carries
         # pre-existing failures (runtime-resolver's binary lookup, a 30s process
