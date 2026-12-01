@@ -78,7 +78,7 @@ try {
   const manager = new MCPClientManager()
   manager.setWorkspaceDir('/app/workspace')
   const started = Date.now()
-  fallbackConfig = await manager.installPackageLocally('mcp-fetch-node')
+  fallbackConfig = await manager.installPackageLocally('@playwright/mcp@latest')
   const ms = Date.now() - started
   if (fallbackConfig.command !== 'node') throw new Error(`expected a direct node run, got ${fallbackConfig.command}`)
   if (!fallbackConfig.args?.[0]?.includes('.mcp-packages')) throw new Error(`not the workspace cache: ${fallbackConfig.args?.[0]}`)
@@ -110,7 +110,10 @@ if (fallbackConfig) {
     ])
 
     const toolNames = (result.tools || []).map((t: any) => t.name)
-    if (!toolNames.includes('fetch')) throw new Error(`Missing tool: fetch (got: ${toolNames})`)
+    // Raw SDK client: no `mcp_<server>_` prefix here (MCPClientManager adds it).
+    if (!toolNames.includes('browser_navigate')) {
+      throw new Error(`Missing tool: browser_navigate (got: ${toolNames.slice(0, 10).join(', ')})`)
+    }
     ok(`MCP server connected, tools: ${toolNames.join(', ')}`)
 
     try { await transport.close() } catch {}

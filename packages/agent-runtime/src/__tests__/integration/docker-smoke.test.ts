@@ -94,7 +94,11 @@ describe.skipIf(SKIP_DOCKER)('Playwright browser launch', () => {
 // once) and `mcp-client.ts` runs it directly with `node`.
 describe.skipIf(SKIP_DOCKER)('MCP workspace install fallback', () => {
   const WORKSPACE = '/app/workspace'
-  const PKG = 'mcp-fetch-node'
+  // `@playwright/mcp` is the server the card names for the cold-pod check: a
+  // standard stdio MCP server, in the catalog, and not a built-in capability
+  // (filesystem and fetch are refused/served elsewhere). It lists its tools
+  // without launching a browser, so this stays fast.
+  const PKG = '@playwright/mcp@latest'
 
   test('the image ships no pre-installed MCP packages', async () => {
     const { getMcpPreinstallDir } = await import('../../mcp-client')
@@ -112,9 +116,10 @@ describe.skipIf(SKIP_DOCKER)('MCP workspace install fallback', () => {
     expect(config.args?.[0]).toContain(join(WORKSPACE, '.mcp-packages'))
     expect(existsSync(config.args![0])).toBe(true)
 
-    const tools = await manager.startServer('fetch', config)
+    const tools = await manager.startServer('playwright', config)
     expect(tools.length).toBeGreaterThan(0)
-    expect(tools.map((t: { name: string }) => t.name)).toContain('mcp_fetch_fetch')
+    const names = tools.map((t: { name: string }) => t.name)
+    expect(names).toContain('mcp_playwright_browser_navigate')
 
     await manager.stopAll()
   }, 180_000)
