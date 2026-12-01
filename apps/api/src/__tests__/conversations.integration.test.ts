@@ -149,6 +149,41 @@ describe('conversations and access', () => {
     expect(list.json.messages.filter((m: any) => m.blocks?.type === 'membership')).toHaveLength(1)
   })
 
+  test('removing a member keeps who removed whom, for the people still in the channel', async () => {
+    const created = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/conversations`, {
+      name: 'client-nubank-col', kind: 'private',
+    })
+    const id = created.json.conversation.id
+    await call(seed.owner, 'POST', `/conversations/${id}/members`, { userIds: [seed.member] })
+
+    const convo = (await call(seed.owner, 'GET', `/conversations/${id}`)).json.conversation
+    const membershipId = convo.members.find((m: any) => m.userId === seed.member).id
+    const removed = await call(seed.owner, 'DELETE', `/conversations/${id}/members/${membershipId}`)
+    expect(removed.status).toBe(200)
+
+    const list = await call(seed.owner, 'GET', `/conversations/${id}/messages`)
+    const notices = list.json.messages.filter((m: any) => m.blocks?.type === 'membership')
+    expect(notices).toHaveLength(2)
+    const notice = notices.at(-1)
+    expect(notice.authorType).toBe('system')
+    expect(notice.text).toBe('member was removed from 🔒 client-nubank-col by owner.')
+    expect(notice.blocks.removedUserIds).toEqual([seed.member])
+    expect(notice.blocks.removedById).toBe(seed.owner)
+  })
+
+  test('leaving leaves a line behind that names nobody as the remover', async () => {
+    const created = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/conversations`, { name: 'rotating' })
+    const id = created.json.conversation.id
+    await call(seed.owner, 'POST', `/conversations/${id}/members`, { userIds: [seed.member] })
+    expect((await call(seed.member, 'POST', `/conversations/${id}/leave`)).status).toBe(200)
+
+    const list = await call(seed.owner, 'GET', `/conversations/${id}/messages`)
+    const notice = list.json.messages.filter((m: any) => m.blocks?.type === 'membership').at(-1)
+    expect(notice.text).toBe('member left #rotating.')
+    expect(notice.blocks.leftUserIds).toEqual([seed.member])
+    expect(notice.blocks.removedById).toBeUndefined()
+  })
+
   test('the notice mentions nobody, so it raises no badge', async () => {
     const created = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/conversations`, { name: 'quiet' })
     const id = created.json.conversation.id
