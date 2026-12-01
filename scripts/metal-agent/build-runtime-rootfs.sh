@@ -57,6 +57,11 @@ check_fc_init() {
   grep -q '^exec /entrypoint.sh' "$init" || fail "fc-init does not exec /entrypoint.sh"
   grep -q 'blkid -L shogo-ws' "$init" || fail "fc-init no longer mounts the workspace drive (projects fill the rootfs)"
   grep -q 'resize2fs' "$init" || fail "fc-init no longer grows the workspace filesystem to its drive (SHO-349)"
+  # SHO-650: the expo tarballs left the image for a host-wide read-only drive. An
+  # fc-init that lost either half installs every mobile/3D project cold while the
+  # host holds the cache — silent, and exactly the regression this card removes.
+  grep -q 'blkid -L shogo-stackcache' "$init" || fail "fc-init no longer mounts the stack-cache drive (expo installs go cold)"
+  grep -q 'STACK_LOWER' "$init" || fail "fc-init no longer merges the stack cache into bun's cache overlay (SHO-650)"
   return "$bad"
 }
 
@@ -126,6 +131,141 @@ if [ -n "${VERIFY_ROOTFS_IMAGE_ONLY:-}" ]; then
   exit $?
 fi
 
+# Does the file at $2 exist inside the ext4 image $1 (any type: the cache is a
+# directory tree, not an executable)?
+image_has_node() {
+  local img="$1" path="$2"
+  { debugfs -R "stat $path" "$img" 2>/dev/null || true; } |
+    grep -q 'Inode:[[:space:]]*[0-9]'
+}
+
+# Docker + e2fsprogs: every build mode needs both (mkfs.ext4 formats the image,
+# debugfs is what proves the image that ships carries what it must).
+ensure_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    log "installing docker.io..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq docker.io e2fsprogs rsync >/dev/null
+  fi
+  systemctl enable --now docker >/dev/null 2>&1 || service docker start || true
+  # Wait for the daemon socket.
+  for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
+  docker info >/dev/null 2>&1 || { log "ERROR: docker daemon not reachable"; exit 4; }
+  command -v mkfs.ext4 >/dev/null 2>&1 && command -v debugfs >/dev/null 2>&1 ||
+    { log "ERROR: e2fsprogs (mkfs.ext4, debugfs) is required"; exit 4; }
+}
+
+# -----------------------------------------------------------------------------
+# STACK_CACHE=1 — build the shared read-only stack-cache drive (SHO-650).
+#
+# The runtime image used to prewarm /app/.bun/cache with the expo-app and
+# expo-three dependency trees (~1.5 GB) so every VM paid for them in its rootfs,
+# although only mobile and 3D projects use them. They now live in one ext4 per
+# HOST, built from `packages/agent-runtime/Dockerfile.stack-cache` (FROM the same
+# runtime base, so bun's version and cache format match), attached read-only to
+# every VM and merged into the guest's bun cache as an extra overlay lowerdir.
+#
+# Only /opt/stack-cache is exported into the drive, so the artifact is the tarball
+# cache and nothing else. The drive is versioned with the rootfs it was built
+# beside: it is written to a sibling temp file and renamed into place, and
+# self-update.ts keeps/activates/rolls it back together with the image.
+# -----------------------------------------------------------------------------
+build_stack_cache() {
+  : "${STACK_CACHE_IMAGE:?set STACK_CACHE_IMAGE=<registry>/shogo-stackcache:<tag>}"
+  OUT="${OUT:-/opt/fc-spike/img/runtime.ext4}"
+  STACK_CACHE_OUT="${STACK_CACHE_OUT:-$(dirname "$OUT")/stack-cache.ext4}"
+  DOCKER_CONFIG="${DOCKER_CONFIG:-/root/.docker}"
+  export DOCKER_CONFIG
+  PULL="${PULL:-true}"
+  WORKDIR="${WORKDIR:-/opt/fc-spike/build}"
+
+  mkdir -p "$WORKDIR" "$(dirname "$STACK_CACHE_OUT")"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$WORKDIR/.build.lock"
+    if ! flock -w 3600 9; then
+      log "ERROR: another image build holds $WORKDIR/.build.lock; refusing to build alongside it"
+      exit 6
+    fi
+  fi
+  RUN_DIR="$(mktemp -d "$WORKDIR/stack-cache.XXXXXX")"
+  MNT="$RUN_DIR/mnt"
+  STAGE=""
+  cleanup() {
+    umount "$MNT" 2>/dev/null || true
+    [ -n "$STAGE" ] && rm -f "$STAGE"
+    if grep -q " $MNT " /proc/self/mountinfo 2>/dev/null; then
+      log "WARNING: $MNT still mounted; leaving $RUN_DIR in place"
+    else
+      rm -rf "$RUN_DIR"
+    fi
+  }
+  trap cleanup EXIT
+
+  ensure_docker
+
+  if [ "$PULL" = "true" ]; then
+    log "pulling $STACK_CACHE_IMAGE (DOCKER_CONFIG=$DOCKER_CONFIG)..."
+    docker pull "$STACK_CACHE_IMAGE"
+  else
+    log "using local image $STACK_CACHE_IMAGE (PULL=false)"
+    docker image inspect "$STACK_CACHE_IMAGE" >/dev/null 2>&1 ||
+      { log "ERROR: local image $STACK_CACHE_IMAGE not found"; exit 4; }
+  fi
+
+  # Size the drive from the source tree: the cache is content-addressed and
+  # never shrinks, so a fixed guess would either waste disk or truncate it.
+  local src_bytes size_mb
+  src_bytes="$(docker run --rm --entrypoint du "$STACK_CACHE_IMAGE" -sb /opt/stack-cache | cut -f1)"
+  case "$src_bytes" in
+    ''|*[!0-9]*) log "ERROR: could not measure /opt/stack-cache in $STACK_CACHE_IMAGE"; exit 4 ;;
+  esac
+  size_mb=$(( src_bytes * 5 / 4 / 1024 / 1024 + 256 ))
+  [ "$size_mb" -lt 512 ] && size_mb=512
+
+  STAGE="$STACK_CACHE_OUT.new.$$"
+  rm -f "$STAGE"
+  log "creating ${size_mb} MB ext4 stack cache at $STAGE (label shogo-stackcache) ..."
+  truncate -s "${size_mb}M" "$STAGE"
+  # The label is how fc-init finds it: the docker class already carries drives,
+  # so device order is not a contract.
+  mkfs.ext4 -q -F -L shogo-stackcache "$STAGE"
+
+  mkdir -p "$MNT"
+  umount "$MNT" 2>/dev/null || true
+  mount -o loop "$STAGE" "$MNT"
+  log "exporting /opt/stack-cache from $STACK_CACHE_IMAGE ..."
+  # Stream only that subtree (the image itself is ~14 GB): strip the
+  # `opt/stack-cache/` prefix so the drive root IS /opt/stack-cache, which is
+  # where fc-init mounts it.
+  docker run --rm --entrypoint /bin/tar "$STACK_CACHE_IMAGE" -cf - -C / opt/stack-cache |
+    tar -C "$MNT" --numeric-owner -xf - --strip-components=2
+  if [ ! -d "$MNT/bun" ]; then
+    log "ERROR: $STACK_CACHE_IMAGE served no /opt/stack-cache/bun; refusing to ship an empty cache"
+    exit 5
+  fi
+  sync
+  umount "$MNT"
+
+  # Same gate as the rootfs: read the bytes that ship, with nothing mounted.
+  image_has_node "$STAGE" /bun || {
+    log "ERROR: /bun missing from the staged stack cache; keeping the current $STACK_CACHE_OUT"
+    exit 5
+  }
+  sync "$STAGE" 2>/dev/null || sync
+  mv -f "$STAGE" "$STACK_CACHE_OUT"
+  sync
+  trap - EXIT
+  rm -rf "$RUN_DIR"
+  log "done: $STACK_CACHE_OUT ($(stat -c%s "$STACK_CACHE_OUT" | awk '{printf "%.1f GB", $1/1024/1024/1024}'), label shogo-stackcache)"
+  log "attach with: METAL_STACK_CACHE=$STACK_CACHE_OUT"
+}
+
+if [ "${STACK_CACHE:-0}" = 1 ]; then
+  build_stack_cache
+  exit 0
+fi
+
 : "${RUNTIME_IMAGE:?set RUNTIME_IMAGE=<registry>/shogo-runtime:<tag>}"
 OUT="${OUT:-/opt/fc-spike/img/runtime.ext4}"
 DOCKER_CONFIG="${DOCKER_CONFIG:-/root/.docker}"
@@ -162,21 +302,7 @@ fi
 RUN_DIR="$(mktemp -d "$WORKDIR/build.XXXXXX")"
 
 # --- 1. Ensure docker daemon ------------------------------------------------
-if ! command -v docker >/dev/null 2>&1; then
-  log "installing docker.io..."
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  apt-get install -y -qq docker.io e2fsprogs rsync >/dev/null
-fi
-systemctl enable --now docker >/dev/null 2>&1 || service docker start || true
-# Wait for the daemon socket.
-for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
-docker info >/dev/null 2>&1 || { log "ERROR: docker daemon not reachable"; exit 4; }
-
-# Hard dependencies: mkfs.ext4 formats the image, debugfs is what proves the
-# guest init is inside the file that ships (verify_rootfs_image).
-command -v mkfs.ext4 >/dev/null 2>&1 && command -v debugfs >/dev/null 2>&1 ||
-  { log "ERROR: e2fsprogs (mkfs.ext4, debugfs) is required"; exit 4; }
+ensure_docker
 
 # --- 2. Pull + export -------------------------------------------------------
 if [ "$PULL" = "true" ]; then
@@ -323,6 +449,41 @@ ${POOL_ENV_EXTRA}
 # a docker-class VM carries its docker drive first. Without the drive (or if it
 # fails to mount) everything stays on the rootfs, as before.
 WS_DEV=\$(blkid -L shogo-ws 2>/dev/null || true)
+# Shared read-only stack cache (SHO-650): the bun tarballs for expo-app and
+# expo-three, built once per host and attached read-only to every VM. Found by
+# label for the same reason as the workspace drive — a docker-class VM carries
+# its docker drive and data drive in front of it, so device order means nothing.
+STACK_LOWER=""
+SC_DEV=\$(blkid -L shogo-stackcache 2>/dev/null || true)
+if [ -n "\$SC_DEV" ]; then
+  mkdir -p /opt/stack-cache
+  if mount -t ext4 -o ro,noatime "\$SC_DEV" /opt/stack-cache; then
+    if [ -d /opt/stack-cache/bun ]; then
+      STACK_LOWER=/opt/stack-cache/bun
+      echo "[fc-init] stack cache \$SC_DEV mounted read-only at /opt/stack-cache"
+    else
+      echo "[fc-init] WARNING: stack cache \$SC_DEV has no /bun; expo stacks install cold" >&2
+    fi
+  else
+    echo "[fc-init] WARNING: stack cache \$SC_DEV failed to mount; expo stacks install cold" >&2
+  fi
+fi
+
+# Merge a cache dir with every read-only lower layer it has and write new entries
+# to \$2 (the workspace drive, or the rootfs when there is none). bun's own cache
+# is content-addressed, so lowerdir order is not load bearing; the image's
+# prewarm stays first so it keeps priority on any overlap.
+overlay_cache() {
+  local d="\$1" root="\$2" lower="/app/\$1" n
+  if [ "\$d" = .bun/cache ] && [ -n "\$STACK_LOWER" ]; then
+    lower="/app/\$d:\$STACK_LOWER"
+  fi
+  n=\$(echo "\$d" | tr ./ __)
+  mkdir -p "/app/\$d" "\$root/\$n/upper" "\$root/\$n/work"
+  mount -t overlay overlay -o "lowerdir=\$lower,upperdir=\$root/\$n/upper,workdir=\$root/\$n/work" "/app/\$d" \\
+    || echo "[fc-init] WARNING: overlay for /app/\$d failed; it stays on the rootfs" >&2
+}
+
 if [ -n "\$WS_DEV" ]; then
   mkdir -p /data
   if mount -t ext4 -o noatime "\$WS_DEV" /data; then
@@ -333,13 +494,10 @@ if [ -n "\$WS_DEV" ]; then
     resize2fs "\$WS_DEV" >/dev/null 2>&1 || echo "[fc-init] WARNING: resize2fs \$WS_DEV failed; workspace stays at its current size" >&2
     mkdir -p /data/workspace
     mount --bind /data/workspace /app/workspace
-    # Caches keep the image's prewarmed content (bun's Expo tarballs) as a
-    # read-only lower layer and write everything new to the drive.
+    # Caches keep the image's prewarmed content and the host's stack cache as
+    # read-only lower layers, and write everything new to the drive.
     for d in .bun/cache .npm .cache; do
-      n=\$(echo "\$d" | tr ./ __)
-      mkdir -p "/app/\$d" "/data/overlay/\$n/upper" "/data/overlay/\$n/work"
-      mount -t overlay overlay -o "lowerdir=/app/\$d,upperdir=/data/overlay/\$n/upper,workdir=/data/overlay/\$n/work" "/app/\$d" \\
-        || echo "[fc-init] WARNING: overlay for /app/\$d failed; it stays on the rootfs" >&2
+      overlay_cache "\$d" /data/overlay
     done
     # Multi-gigabyte export tarballs spool here. Beside the workspace, never
     # inside it, so \`packProjectArchive\` cannot sweep them into the backup — and
@@ -351,6 +509,23 @@ if [ -n "\$WS_DEV" ]; then
     echo "[fc-init] workspace drive \$WS_DEV mounted at /data (spool: \$SHOGO_SPOOL_DIR)"
   else
     echo "[fc-init] WARNING: workspace drive \$WS_DEV failed to mount; workspace stays on the rootfs" >&2
+    # Even without a workspace drive, the stack cache still has to be merged into
+    # bun's, or every mobile/3D project on this host silently loses the expo
+    # tarballs and pays the cold install the cache exists to remove. The upper
+    # layer goes on the rootfs instead of the drive.
+    if [ -n "\$STACK_LOWER" ]; then
+      overlay_cache .bun/cache /app/.overlay
+      chown 1001:1001 /app/.overlay/*/upper 2>/dev/null || true
+    fi
+  fi
+else
+  # No workspace drive at all — the branch this class has always taken. The
+  # caches stay on the rootfs, except that the stack cache must still be merged
+  # in (upper on the rootfs), or this host's VMs install expo cold while the
+  # host itself holds the tarballs.
+  if [ -n "\$STACK_LOWER" ]; then
+    overlay_cache .bun/cache /app/.overlay
+    chown 1001:1001 /app/.overlay/*/upper 2>/dev/null || true
   fi
 fi
 
