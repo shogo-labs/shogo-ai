@@ -46,8 +46,7 @@ import {
 import { initSignozLogExporter, exportLogLine, shutdownSignozLogExporter, type DesktopLogLevel } from './signoz-log-exporter'
 import { appendMainLogLineSync, formatLogLine, formatLogMessage, resolveMainLogDir } from './main-log'
 import { getWebDir, getBunPath, getDbPath, getWorkspacesDir, getWorkspacesDirDecision, getDataDir } from './paths'
-import { listProjectRoots } from './git/projectRoots'
-import { resolveAllowedLocalFile } from './local-file-roots'
+import { openLocalFile, revealLocalFile } from './local-file-target'
 import { buildHostLimits, hostRuntimeView, writeHostLimits } from './host-limits'
 import { normalizeExecMemoryMB } from './runtime-memory'
 import { buildLocalCsp } from './local-csp'
@@ -1421,21 +1420,11 @@ function registerIpcHandlers(): void {
 
   // A local `file://` share in the viewer: show it in Finder (Explorer on
   // Windows) or open it with the OS's default app. Main does not trust the
-  // renderer's path — it resolves it and refuses anything outside the
-  // workspaces dir or a folder-linked project root.
-  ipcMain.handle('file:reveal', (_event, filePath: string) => {
-    const target = resolveAllowedLocalFile(filePath, [getWorkspacesDir(), ...listProjectRoots()])
-    if (!target) return { ok: false as const, error: 'path_not_allowed' }
-    shell.showItemInFolder(target)
-    return { ok: true as const }
-  })
+  // renderer's path — it resolves it to a real regular file first, and a file
+  // the OS would run is revealed in its folder instead of launched.
+  ipcMain.handle('file:reveal', (_event, filePath: string) => revealLocalFile(filePath, shell))
 
-  ipcMain.handle('file:open', async (_event, filePath: string) => {
-    const target = resolveAllowedLocalFile(filePath, [getWorkspacesDir(), ...listProjectRoots()])
-    if (!target) return { ok: false as const, error: 'path_not_allowed' }
-    const error = await shell.openPath(target)
-    return error ? { ok: false as const, error } : { ok: true as const }
-  })
+  ipcMain.handle('file:open', (_event, filePath: string) => openLocalFile(filePath, shell))
 
   // On-demand local-database repair, surfaced from the support/settings UI.
   // Detects failed migrations, confirms with the user, then backs up,

@@ -7,8 +7,9 @@
  * in its own viewer (`parseLocalFileHref`). That viewer used to ask the **app's
  * own** API for the path (`/api/local-files`), so a link minted on another
  * machine — a Windows desktop's `file:///C:/…` opened on a Mac, or the reverse
- * — was always refused there: 403 "Path is outside the allowed folders", or
- * "File not found" (SHO-630).
+ * — was always refused there: "File not found", or a 403 when the path was
+ * outside the folders that machine served (SHO-630; the desktop serves any
+ * path since SHO-651, but a path written for another OS is still not one).
  *
  * A file is on *this* machine only when the app is the desktop that owns the
  * workspace it was shared from. Everywhere else the bytes come from the host's
