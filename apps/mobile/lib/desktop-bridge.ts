@@ -83,8 +83,9 @@ export interface DesktopBridge {
   >
   /**
    * Show a file that lives on this machine in Finder (Explorer on Windows),
-   * or open it with the OS's default app. Main re-checks that the path is
-   * inside a workspace or a folder-linked project before touching `shell`.
+   * or open it with the OS's default app. Main resolves the path itself and
+   * refuses anything that is not a real regular file; a file the OS would run
+   * is revealed in its folder instead of launched (SHO-651).
    */
   revealPath?: (path: string) => Promise<{ ok: boolean; error?: string }>
   openPath?: (path: string) => Promise<{ ok: boolean; error?: string }>

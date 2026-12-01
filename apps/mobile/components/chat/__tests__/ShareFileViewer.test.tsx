@@ -315,8 +315,8 @@ describe("a file that is on this machine (local desktop share)", () => {
     await waitFor(() => expect(bridge.openPath).toHaveBeenCalledWith("/Users/me/out/report.pdf"))
   })
 
-  test("a path the desktop refuses says so instead of opening anything", async () => {
-    installDesktopBridge({ revealPath: mock(async () => ({ ok: false, error: "path_not_allowed" })) })
+  test("a file the desktop could not find says so instead of opening anything", async () => {
+    installDesktopBridge({ revealPath: mock(async () => ({ ok: false, error: "file_not_found" })) })
     respondWith("on this disk", { status: 200, headers: { "content-type": "text/plain" } })
 
     render(<ShareFileView target={{ ...localTarget, name: "notes.txt" }} />)
@@ -327,8 +327,27 @@ describe("a file that is on this machine (local desktop share)", () => {
       return node as HTMLElement
     })
     fireEvent.click(reveal)
+    await waitFor(() => expect(document.body.textContent).toContain("File not found"))
+  })
+
+  test("Open on a file that can run a program says it was shown in its folder", async () => {
+    installDesktopBridge({
+      openPath: mock(async () => ({ ok: false, error: "executable_revealed" })),
+    })
+    respondWith("on this disk", { status: 200, headers: { "content-type": "text/plain" } })
+
+    render(<ShareFileView target={{ ...localTarget, name: "notes.txt" }} />)
+
+    const open = await waitFor(() => {
+      const node = document.querySelector('[data-rn-shim="share-file-open-external"]')
+      expect(node).toBeTruthy()
+      return node as HTMLElement
+    })
+    fireEvent.click(open)
     await waitFor(() =>
-      expect(document.body.textContent).toContain("That file is outside your Shogo folders"),
+      expect(document.body.textContent).toContain(
+        "This file can run a program, so it was shown in",
+      ),
     )
   })
 

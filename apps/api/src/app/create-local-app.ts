@@ -130,7 +130,7 @@ export function createLocalApp(): LocalAppBundle {
     }),
   )
   app.route('/', localSharedFileRoutes({ workspacesDir }))
-  app.route('/', localFileReadRoutes({ workspacesDir }))
+  app.route('/', localFileReadRoutes())
   app.route('/api/local/projects', localProjectsRoutes())
   // Publishing from the desktop (SHO-245): build in the project's local
   // runtime, upload to Shogo Cloud, host it on {subdomain}.shogo.one. Mounted
