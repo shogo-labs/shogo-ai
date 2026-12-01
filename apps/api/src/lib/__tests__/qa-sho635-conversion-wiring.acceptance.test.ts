@@ -66,10 +66,17 @@ describe('AC2: StartTrial for a $0 trial checkout', () => {
   })
 
   test('the success page fires the browser copy with the same id', () => {
-    for (const file of ['../../../../mobile/app/(app)/billing.tsx', '../../../../mobile/components/layout/sidebar/AppSidebar.tsx']) {
+    for (const file of [
+      '../../../../mobile/app/(app)/billing.tsx',
+      '../../../../mobile/components/layout/sidebar/AppSidebar.tsx',
+      '../../../../mobile/app/(app)/new-workspace.tsx',
+    ]) {
       const source = read(file)
       expect(source).toContain('trackTrialStart(')
       expect(source).toContain('trackPurchase(')
+      // A trial must branch to StartTrial; an unconditional Purchase reports a
+      // $0 trial as revenue.
+      expect(source).toMatch(/\.trialing \|\| \w+\.amountPaid === 0\)/)
     }
   })
 })
