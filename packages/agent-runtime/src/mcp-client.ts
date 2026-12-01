@@ -19,7 +19,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Type } from '@sinclair/typebox'
 import type { AgentTool, AgentToolResult } from '@mariozechner/pi-agent-core'
-import { isPreinstalledMcpId, isMcpServerAllowed, isCatalogEntry, getPreinstalledPackages, builtinCapabilityRefusal } from './mcp-catalog'
+import { isMcpServerAllowed, isCatalogEntry, builtinCapabilityRefusal } from './mcp-catalog'
 import { getSanitizedEnv } from './sandbox-exec'
 import { withoutWorkspaceRuntimeToken } from './project-process-env'
 import { shouldRouteThroughCloud, getCloudDispatcher, type McpTransportPin } from './lib/cloud-fetcher'
@@ -491,6 +491,16 @@ export class MCPClientManager {
     if (entries.length === 0) return allTools
 
     const allowed = entries.filter(([name]) => {
+      // A config.json entry that names a built-in capability (a `fetch` server
+      // removed from the catalog in SHO-653, say) must not be retried on every
+      // boot: local mode allows any name, so it would otherwise spawn a server
+      // that can never answer and log a raw -32000. Computer-use is in the
+      // catalog and stays startable, so catalog membership wins.
+      const refusal = isCatalogEntry(name) ? undefined : builtinCapabilityRefusal(name)
+      if (refusal) {
+        console.warn(`[MCPClient] Skipping MCP server "${name}" from config.json: ${refusal}`)
+        return false
+      }
       if (!isMcpServerAllowed(name)) {
         console.warn(`[MCPClient] Skipping non-catalog MCP server "${name}" from config.json`)
         return false
