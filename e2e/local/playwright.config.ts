@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { resolve } from "path"
 import { defineConfig, devices } from "@playwright/test"
+import { TUNNEL_AUTH_SECRET } from "./helpers"
 
 /**
  * Playwright E2E config for tests that require Shogo running in local
@@ -41,6 +42,9 @@ const localDbPath = resolve(
 )
 const localEnv = {
   SHOGO_LOCAL_MODE: "true",
+  // Pinned so a spec can act as the desktop tunnel (SHO-654); a shipped desktop
+  // never sets it and generates its own per-process secret.
+  SHOGO_TUNNEL_AUTH_SECRET: TUNNEL_AUTH_SECRET,
   DATABASE_URL: `file:${localDbPath}`,
   BETTER_AUTH_SECRET: "e2e-local-secret",
   BETTER_AUTH_URL: apiUrl,

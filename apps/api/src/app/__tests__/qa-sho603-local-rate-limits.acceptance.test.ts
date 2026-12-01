@@ -33,6 +33,7 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { seedWorkspace, setupChannelsTestDb, type SeededWorkspace } from '../../__tests__/helpers/channels-test-db'
+import { tunnelHeaders } from '../../__tests__/helpers/tunnel-auth'
 
 const { dir } = setupChannelsTestDb()
 const workspacesDir = mkdtempSync(join(tmpdir(), 'sho603-ws-'))
@@ -51,7 +52,7 @@ beforeAll(async () => {
   seed = await seedWorkspace(db)
   const created = await app.request(`/api/workspaces/${seed.workspaceId}/boards`, {
     method: 'POST',
-    headers: { 'x-tunnel-auth-user-id': seed.owner, 'content-type': 'application/json' },
+    headers: { ...tunnelHeaders(seed.owner), 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'QA Board' }),
   })
   expect(created.status).toBe(201)
@@ -68,7 +69,7 @@ afterAll(async () => {
 const asUser = (init: RequestInit = {}) => ({
   ...init,
   headers: {
-    'x-tunnel-auth-user-id': seed.owner,
+    ...tunnelHeaders(seed.owner),
     ...(init.body ? { 'content-type': 'application/json' } : {}),
     ...(init.headers ?? {}),
   },

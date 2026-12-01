@@ -65,6 +65,12 @@ export interface TunnelHostOptions {
   /** Stable per-machine id; the cloud keys a machine on this, not on hostname. */
   deviceId?: string
   wsUrlOverride?: string
+  /**
+   * Headers the worker stamps on every fetch it makes to the local API (the
+   * desktop's per-process tunnel secret, SHO-654). Handed to the worker once at
+   * init: it is a constant for the life of the process.
+   */
+  localHeaders?: Record<string, string>
   /** Everything the tunnel asks about the local machine. */
   resolver: RuntimeResolver
   logger?: Pick<Console, 'log' | 'warn' | 'error'>
@@ -247,6 +253,7 @@ export function startTunnelInWorker(options: TunnelHostOptions): TunnelHost {
       kind: options.kind,
       deviceId: options.deviceId,
       wsUrlOverride: options.wsUrlOverride,
+      localHeaders: options.localHeaders,
     },
   })
 

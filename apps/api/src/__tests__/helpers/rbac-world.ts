@@ -40,6 +40,7 @@ const { apiKeyRoutes } = await import('../../routes/api-keys')
 const { generateApiKey } = await import('../../lib/api-keys-mint')
 const { deriveRuntimeToken } = await import('../../lib/runtime-token')
 const { _setRbacModeForTests } = await import('../../lib/authz')
+const { tunnelHeaders } = await import('./tunnel-auth')
 
 export const db = prisma as any
 export { _setRbacModeForTests }
@@ -162,7 +163,9 @@ export function callerHeaders(caller: Caller): Record<string, string> {
   if ('user' in caller) return { 'x-test-user': caller.user }
   if ('apiKey' in caller) return { authorization: `Bearer ${caller.apiKey}` }
   if ('runtimeToken' in caller) return { 'x-runtime-token': caller.runtimeToken }
-  return { 'x-tunnel-auth-user-id': caller.tunnelUser }
+  // A tunnelled call carries the cloud-stamped id *and* the desktop tunnel's
+  // per-process secret; the bare header is refused (SHO-654).
+  return tunnelHeaders(caller.tunnelUser)
 }
 
 export async function call(

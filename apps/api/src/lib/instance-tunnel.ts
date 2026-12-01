@@ -40,6 +40,7 @@ import { deriveWorkspaceRuntimeToken as mintWorkspaceRuntimeToken } from './work
 import { getShogoCloudUrl } from './cloud-urls'
 import { resolveLocalApiPort } from './local-api-port'
 import { registerInstanceIdSource } from './tunnel-instance-id'
+import { tunnelAuthHeaders } from './tunnel-auth-secret'
 
 // Re-export the worker's symbols so existing callers keep working.
 export const TUNNEL_PROTOCOL_VERSION = _TUNNEL_PROTOCOL_VERSION
@@ -341,6 +342,7 @@ class ThreadedTunnel implements TunnelHandle {
         kind: this.options.kind,
         deviceId: this.options.deviceId,
         wsUrlOverride: this.options.wsUrlOverride,
+        localHeaders: this.options.localHeaders,
         resolver: this.options.resolver,
         onAuthRevoked: this.options.onAuthRevoked,
         onInstanceId: (instanceId) => {
@@ -450,6 +452,7 @@ function getTestingTunnel(): WorkerTunnel {
     name: process.env.SHOGO_INSTANCE_NAME || osHostname(),
     kind: 'desktop',
     resolver: desktopResolver,
+    localHeaders: tunnelAuthHeaders(),
     onAuthRevoked: (reason) => {
       void wipeCloudKey(`instance tunnel ${reason}`)
     },
@@ -464,6 +467,11 @@ function createTunnel(apiKey: string): TunnelHandle {
     name: process.env.SHOGO_INSTANCE_NAME || osHostname(),
     kind: 'desktop',
     resolver: desktopResolver,
+    // The local API only believes the cloud-stamped `x-tunnel-auth-*` identity
+    // when the request also carries this process's secret — which is how the
+    // tunnel's own hop is told apart from a LAN client writing the headers
+    // itself (SHO-654).
+    localHeaders: tunnelAuthHeaders(),
     onAuthRevoked: (reason) => {
       void wipeCloudKey(`instance tunnel ${reason}`)
     },

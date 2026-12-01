@@ -31,6 +31,7 @@ import {
   CROSS_WORKSPACE_REQUESTER_HEADER,
   CROSS_WORKSPACE_TOOL_HEADER,
 } from './cross-workspace-headers'
+import { TUNNEL_SECRET_HEADER, tunnelAuthSecretMatches } from './tunnel-auth-secret'
 
 export {
   CROSS_WORKSPACE_HOSTED_FROM_HEADER,
@@ -365,6 +366,10 @@ async function resolveHostedForward(c: {
   req: { header: (name: string) => string | undefined; path: string; method: string }
 }): Promise<HostedForward | null> {
   if (process.env.SHOGO_LOCAL_MODE !== 'true') return null
+  // The tunnel's own proof, not just the headers it carries (SHO-654): a LAN
+  // client can write `x-tunnel-auth-user-id` and the cross-workspace names, but
+  // it cannot know the secret the tunnel handler stamps on its local fetches.
+  if (!tunnelAuthSecretMatches(c.req.header(TUNNEL_SECRET_HEADER))) return null
   const from = c.req.header(CROSS_WORKSPACE_HOSTED_FROM_HEADER)
   const tunnelUserId = c.req.header('x-tunnel-auth-user-id')
   if (!from || !tunnelUserId) return null
