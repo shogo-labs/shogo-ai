@@ -98,9 +98,34 @@ then downloads each file in parallel. No AWS credentials are exchanged with
 your machine — the cloud mints short-lived presigned URLs per request, and
 they're scoped to your workspace.
 
-Manual `shogo project pull/push` always uses this path so `--include`
-patterns and `--watch` debounced uploads work the same way regardless of
-whether you have git installed.
+This mirror is only what the **worker** reads: a worker-run project's runtime
+*is* the worker, so routing its sync through the project's agent-proxy would
+loop back to itself. Its manifest comes from `/workspace/manifest?source=s3`.
+
+Manual `shogo project pull/push` (and `client.projects.pull/push`) go through
+the **project's runtime** instead — the copy publish, the preview and the agent
+read:
+
+```mermaid
+flowchart LR
+  subgraph cloud [Shogo Cloud]
+    API[API agent-proxy] --> PodRuntime[agent-runtime]
+    PodRuntime --> Pod((".git + working tree"))
+  end
+  CLI[shogo project push] -- "PUT /agent-proxy/agent/workspace/files/*?scope=project" --> API
+  API -- "POST /agent/git-flush" --> PodRuntime
+```
+
+`push` sends each file's raw bytes (so binaries arrive byte-identical, with no
+base64 or JSON size ceiling) and finishes with `POST /agent/git-flush`, which
+commits and persists `.git` on the pod — that is what makes the push survive a
+suspend. A project that is suspended cold-starts on the first request, and the
+transport retries the proxy's `503 agent_start_failed` / `shutting_down`
+answers with backoff. `.shogo/` is runtime-owned state: a push never uploads
+over it and `--delete-remote` never deletes from it.
+
+`?include` patterns and `--watch` debounced uploads work the same way in both
+directions, regardless of whether you have git installed.
 
 ## Manual pull / push
 
@@ -114,9 +139,10 @@ shogo project pull <projectId> --watch              # pull + live bidirectional 
 ```
 
 `--watch` keeps a Node `fs.watch` running over the destination directory and
-pushes any local edits back to cloud via `PUT /api/projects/:id/files/...`
-(debounced 1.5s). Use this when you want to edit files locally with your
-editor of choice and have those changes show up in Studio.
+pushes any local edits back to the same place the pull came from
+(`PUT …/agent-proxy/agent/workspace/files/...?scope=project`, debounced 1.5s).
+Use this when you want to edit files locally with your editor of choice and
+have those changes show up in Studio.
 
 The pull is atomic: files land in `<dest>.shogo-pull-tmp/` first and rename
 over the target on success, so a Ctrl-C mid-pull never leaves a half-populated
@@ -130,9 +156,13 @@ shogo project push <projectId> --from ./myproj
 shogo project push <projectId> --delete-remote   # mirror local deletions (DESTRUCTIVE)
 ```
 
-`shogo project push` uploads everything under the source directory back to
-cloud. By default it only adds/updates files; `--delete-remote` makes it a
-strict mirror — any file present in cloud but absent locally is deleted.
+`shogo project push` writes everything under the source directory into the
+project's runtime and then flushes git, so publish builds from your files. By
+default it only adds/updates; `--delete-remote` makes it a strict mirror — any
+file on the pod but absent locally is deleted. It refuses when the pod's file
+list came back truncated, because a diff against a partial list would delete
+files that simply weren't listed. `.git/`, `node_modules/` and build output are
+never in that diff, and `.shogo/` is filtered out explicitly.
 
 ## Auto-pull (default for `cli_worker` instances)
 
