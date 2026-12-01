@@ -30,6 +30,8 @@ export interface TunnelWorkerInit {
     kind?: string
     deviceId?: string
     wsUrlOverride?: string
+    /** Stamped on every fetch the worker makes to the local API (SHO-654). */
+    localHeaders?: Record<string, string>
   }
 }
 

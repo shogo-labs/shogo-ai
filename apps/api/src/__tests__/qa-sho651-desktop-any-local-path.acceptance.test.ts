@@ -31,6 +31,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { seedWorkspace, setupChannelsTestDb, type SeededWorkspace } from './helpers/channels-test-db'
+import { tunnelHeaders } from './helpers/tunnel-auth'
 
 const { dir } = setupChannelsTestDb()
 const workspacesDir = realpathSync(mkdtempSync(join(tmpdir(), 'sho651-ws-')))
@@ -69,7 +70,7 @@ function read(filePath: string, init: RequestInit = {}, authenticated = true) {
   return app.request(`/api/local-files?path=${encodeURIComponent(filePath)}`, {
     ...init,
     headers: {
-      ...(authenticated ? { 'x-tunnel-auth-user-id': seed.owner } : {}),
+      ...(authenticated ? tunnelHeaders(seed.owner) : {}),
       ...(init.headers ?? {}),
     },
   })

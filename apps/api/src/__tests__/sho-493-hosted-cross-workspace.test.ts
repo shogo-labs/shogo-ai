@@ -22,6 +22,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { rmSync } from 'fs'
 import { Hono } from 'hono'
 import { setupChannelsTestDb } from './helpers/channels-test-db'
+import { tunnelSecretHeaders } from './helpers/tunnel-auth'
 
 const { dir } = setupChannelsTestDb()
 // Every env var this file changes is put back in `afterAll`: the api suite runs
@@ -126,6 +127,7 @@ const ticketFor = (workspaceId: string, userId: string) =>
   signRequesterTicket({ projectId: workspaceTicketKey(workspaceId), userId })
 
 const forwardedHeaders = () => ({
+  ...tunnelSecretHeaders(),
   'x-tunnel-auth-user-id': ownerId,
   'X-Cross-Workspace-Hosted-From': personalWorkspaceId,
   'X-Cross-Workspace-Requester': ownerId,
