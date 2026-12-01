@@ -112,7 +112,7 @@ async function workspaceFileTarget(
 
 export type LocalAbsoluteFileResolution =
   | { ok: true; target: string }
-  | { ok: false; reason: 'forbidden' | 'not_found' }
+  | { ok: false; reason: 'invalid_path' | 'not_found' }
 
 async function realpathOrNull(candidate: string): Promise<string | null> {
   try {
@@ -124,46 +124,21 @@ async function realpathOrNull(candidate: string): Promise<string | null> {
 }
 
 /**
- * Every root a local file may live in: the workspaces dir (which holds managed
- * projects and the merged `.workspace-roots` trees) plus the primary folder of
- * every folder-linked (external) project. Realpath'd, so a symlinked data dir
- * does not break the comparison.
- */
-export async function localFileAllowedRoots(workspacesDir: string): Promise<string[]> {
-  const roots = new Set<string>()
-  const dataRoot = await realpathOrNull(workspacesDir)
-  if (dataRoot) roots.add(dataRoot)
-
-  const external = await prisma.project.findMany({
-    where: { workingMode: 'external' },
-    select: { projectFolders: { where: { isPrimary: true }, select: { path: true }, take: 1 } },
-  })
-  for (const project of external) {
-    const path = project.projectFolders[0]?.path
-    if (!path) continue
-    const real = await realpathOrNull(path)
-    if (real) roots.add(real)
-  }
-  return [...roots]
-}
-
-/**
- * Resolve an absolute path the app asked to read/reveal, and decide whether it
- * is inside a root the desktop is allowed to serve. The path is realpath'd
- * first, so a symlink that escapes a root is refused rather than followed.
- * `forbidden` and `not_found` stay distinct so the caller can answer 403 vs 404.
+ * Resolve an absolute path the app asked to read/reveal. This is the desktop,
+ * which is the user's own machine and whose agents run `exec` against the same
+ * disk, so there is no folder allowlist: any path realpath's and is served
+ * (Russell, 2026-12-01). The path is realpath'd first, so a symlink is followed
+ * to the file it actually names, and a path written for another OS (a `C:\…`
+ * on POSIX, a `/Users/…` on Windows) is not absolute here and is refused as
+ * `invalid_path` — distinct from `not_found` so the caller answers 400 vs 404.
  */
 export async function resolveLocalAbsoluteFileTarget(input: {
   path: string
-  workspacesDir: string
 }): Promise<LocalAbsoluteFileResolution> {
-  if (!input.path || !isAbsolute(input.path)) return { ok: false, reason: 'forbidden' }
+  if (!input.path || !isAbsolute(input.path)) return { ok: false, reason: 'invalid_path' }
 
   const target = await realpathOrNull(input.path)
   if (!target) return { ok: false, reason: 'not_found' }
-
-  const roots = await localFileAllowedRoots(input.workspacesDir)
-  if (!roots.some((root) => isWithinRoot(root, target))) return { ok: false, reason: 'forbidden' }
   return { ok: true, target }
 }
 

@@ -421,8 +421,8 @@ export function shareFileErrorText(
       return machine
         ? `This file is on ${machine}, outside its workspace. Open it there`
         : 'This file is on the desktop that hosts this workspace — open it there'
-    case 'forbidden_path':
-      return 'This file is outside your Shogo folders on this computer'
+    case 'invalid_path':
+      return "This link isn't a file path on this computer"
     case 'rate_limited':
       return 'Too many downloads, retry shortly'
     case 'download_failed':
@@ -435,6 +435,30 @@ export function shareFileErrorText(
 /** Codes that read better with the machine that holds the file named. */
 export function shareFileErrorNamesHost(code?: string | null): boolean {
   return code === 'local_file_on_other_device' || code === 'runtime_unavailable'
+}
+
+/**
+ * What the desktop shell's `file:reveal` / `file:open` refusal means, in the
+ * viewer's words. `executable_revealed` is not a failure: main showed the file
+ * in its folder instead of launching it, so the text says where it went
+ * (SHO-651). Anything else is the OS's own message, passed through.
+ */
+export function desktopFileActionErrorText(
+  error?: string | null,
+  platform?: string | null,
+): string {
+  switch (error) {
+    case 'file_not_found':
+      return 'File not found'
+    case 'invalid_path':
+      return "This link isn't a file path on this computer"
+    case 'executable_revealed': {
+      const where = platform === 'win32' ? 'File Explorer' : platform === 'darwin' ? 'Finder' : 'its folder'
+      return `This file can run a program, so it was shown in ${where} instead of opened`
+    }
+    default:
+      return error && error.trim().length > 0 ? error : 'Could not open this file'
+  }
 }
 
 /** Reads `{ error: { code, message } }` out of a failed download response. */
