@@ -178,7 +178,29 @@ if (fallbackConfig) {
 }
 
 // ---------------------------------------------------------------------------
-// Summary
+// 4. MCP catalog: every credential-free cloud server answers MCP (SHO-653)
 // ---------------------------------------------------------------------------
+// The old smoke only checked that a tarball existed, so the `fetch` entry
+// pointed at `mcp-fetch-node` — an HTTP demo server that prints "Server is
+// running on port 8080" and never answers MCP — for months. This starts each
+// credential-free, cloud-compatible entry through the real manager and requires
+// `initialize` + `tools/list` to return at least one tool.
+console.log('\n═══ MCP catalog servers ═══')
+
+{
+  const { checkCatalogEntryLive, installedInWorkspaceCache, liveCatalogEntries } = await import('./mcp-catalog-live')
+  const entries = liveCatalogEntries()
+  for (const entry of entries) {
+    try {
+      const result = await checkCatalogEntryLive(entry, '/app/workspace')
+      if (!result.ok) throw new Error(`${result.error} (after ${result.ms}ms)`)
+      if (!installedInWorkspaceCache('/app/workspace', entry.package)) {
+        throw new Error(`did not install into the workspace cache: ${entry.package}`)
+      }
+      ok(`${entry.id}: ${result.toolCount} tools in ${result.ms}ms (${result.toolNames.slice(0, 3).join(', ')}…)`)
+    } catch (e) { fail(`catalog server ${entry.id} answers initialize + tools/list`, e) }
+  }
+}
+
 console.log(`\n═══ Results: ${passed} passed, ${failed} failed ═══\n`)
 process.exit(failed > 0 ? 1 : 0)

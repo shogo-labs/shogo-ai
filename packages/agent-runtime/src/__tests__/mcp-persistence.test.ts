@@ -449,12 +449,16 @@ describe('Whitelist allows all catalog entries', () => {
   })
 
   test('all preinstalled entries are correctly marked', () => {
-    const expectedPreinstalled = [
+    // Only what the desktop bundle actually ships
+    // (PREINSTALLED_MCP_PACKAGES in apps/desktop/scripts/bundle-api.mjs).
+    // The cloud image pre-installs nothing (SHO-649), so any other id claiming
+    // the flag advertises an install that never happened (SHO-653).
+    expect(isPreinstalledMcpId('computer-use')).toBe(true)
+    for (const id of [
       'playwright', 'fetch', 'sqlite', 'mongodb', 'discourse',
       'stripe', 'exa', 'sentry', 'airbnb', 'filesystem',
-    ]
-    for (const id of expectedPreinstalled) {
-      expect(isPreinstalledMcpId(id)).toBe(true)
+    ]) {
+      expect(isPreinstalledMcpId(id)).toBe(false)
     }
   })
 
