@@ -211,9 +211,16 @@ describe('store-assets spec', () => {
     expect(existsSync(join(HERE, '..', '.maestro', 'store-captures.yaml'))).toBe(false)
     const workflow = readFileSync(join(HERE, '..', '..', '..', '.github', 'workflows', 'store-captures.yml'), 'utf8')
     expect(workflow).toContain('capture.ts')
-    expect(workflow).toContain('runs-on: ubuntu-latest')
+    // `ubuntu-latest` is 26.04 now, and Playwright 1.58 ships no deps script for
+    // it: `playwright install --with-deps` exits 1 and the job never captures.
+    expect(workflow).toContain('ubuntu-24.04')
+    expect(workflow).not.toContain('ubuntu-latest')
     expect(workflow.toLowerCase()).not.toContain('maestro')
     expect(workflow.toLowerCase()).not.toContain('macos-')
+    // A workflow that only runs on `workflow_dispatch` cannot be exercised
+    // before it reaches the default branch, so the paths-filtered PR run is
+    // what proves it works. Without this it merges unproven.
+    expect(workflow).toContain('pull_request:')
     const readme = readFileSync(join(HERE, 'README.md'), 'utf8')
     expect(readme).toContain('store-assets:capture')
     expect(readme.toLowerCase()).not.toContain('maestro')
