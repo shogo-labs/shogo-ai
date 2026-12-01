@@ -26,6 +26,7 @@
  *   canvas-runtime/     — canvas-globals.d.ts for LSP linting
  *   runtime-template/   — Vite scaffold for new projects
  *   templates/          — agent templates
+ *   tech-stacks/        — per-stack stack.json + starters (dev server, capabilities)
  *   package.json        — minimal manifest for external deps
  *   prisma.config.local.ts
  *
@@ -39,6 +40,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { assertTechStacksShipped, copyTechStacks } from './tech-stack-bundle.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DESKTOP_DIR = path.join(__dirname, '..')
@@ -52,6 +54,7 @@ const ITEMS_TO_CLEAN = [
   'node_modules',
   'prisma',
   'templates',
+  'tech-stacks',
   'runtime-template',
   'canvas-runtime',
   'static',
@@ -156,7 +159,7 @@ function main() {
 
   // --- Step counter ---
   const externals = EXTERNAL_PACKAGES.map((p) => `--external ${p}`).join(' ')
-  const totalSteps = ENTRY_POINTS.length + 11
+  const totalSteps = ENTRY_POINTS.length + 16
   let step = 0
 
   const logStep = (label) => console.log(`[${++step}/${totalSteps}] ${label}`)
@@ -489,6 +492,33 @@ function main() {
     console.log(`  ✓ Copied ${count} template(s)`)
   } else {
     console.warn('  ⚠ Templates directory not found at', templatesSource)
+  }
+
+  // --- Copy tech-stacks (one stack.json per stack, read at runtime) ---
+  // The bundled runtime resolves this tree relative to its own location
+  // (`resources/bundle/...` → `resources/tech-stacks`). Without it
+  // `loadTechStackMeta()` returns null for every stack, the preview falls
+  // back to Vite, and Astro/Remotion projects fail Publish with "Vite is not
+  // installed in the project" while Expo resolves to Vite instead of Metro
+  // (SHO-655). Failing the build below is the point: a bundle that cannot
+  // resolve its stacks should never reach a user.
+  logStep('Copying tech-stacks...')
+  const techStacksSource = path.join(REPO_ROOT, 'packages', 'agent-runtime', 'tech-stacks')
+  const techStacksDest = path.join(RESOURCES_DIR, 'tech-stacks')
+  const copiedStacks = copyTechStacks(techStacksSource, techStacksDest)
+  console.log(`  ✓ Copied ${copiedStacks.length} tech stack(s)`)
+
+  logStep('Verifying tech-stacks resource...')
+  try {
+    const shipped = assertTechStacksShipped({
+      sourceDir: techStacksSource,
+      destDir: techStacksDest,
+      registryPath: path.join(REPO_ROOT, 'packages', 'core', 'src', 'tech-stack-registry.ts'),
+    })
+    console.log(`  ✓ Every registered stack shipped (${shipped.length})`)
+  } catch (err) {
+    console.error(`  ${err.message}`)
+    process.exit(1)
   }
 
   // --- Copy tree-sitter WASM files (needed at runtime by agent-runtime) ---
