@@ -170,6 +170,11 @@ apps/mobile/ios/
 !apps/mobile/store-assets/captures/**/*.png
 !apps/mobile/store-assets/out/
 !apps/mobile/store-assets/out/**/*.png
+# The review strips (`contact/<device>.png`), one per device: they sit beside
+# `out/` so the uploadable set stays exactly the slides, and they are committed
+# with it because a sheet showing an old build is how a stale slide ships.
+!apps/mobile/store-assets/contact/
+!apps/mobile/store-assets/contact/*.png
 tests/
 
 .dynamic-app-runtimes/

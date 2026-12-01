@@ -79,3 +79,5 @@ echo "captures in $STORE_ASSETS/captures:"
 find "$STORE_ASSETS/captures" -name '*.png' | sort
 echo "slides in $STORE_ASSETS/out:"
 find "$STORE_ASSETS/out" -name '*.png' | sort
+echo "review strips in $STORE_ASSETS/contact:"
+find "$STORE_ASSETS/contact" -name '*.png' | sort

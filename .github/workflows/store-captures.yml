@@ -93,5 +93,6 @@ jobs:
           path: |
             apps/mobile/store-assets/captures
             apps/mobile/store-assets/out
+            apps/mobile/store-assets/contact
             test-results/store-captures/api.log
           if-no-files-found: warn

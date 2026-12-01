@@ -37,10 +37,12 @@ the app's background runs behind it with no seam.
 | `out/ipad-13` | App Store, 13″ iPad | 2064 × 2752 | 48 px | 1032 × 1352 @2× |
 | `out/play-phone` | Play, phone | 1080 × 1920 | 60 px | 432 × 744 @2.5× |
 | `out/play/feature-graphic.png` | Play feature graphic | 1024 × 500 | — | drawn |
+| `contact/<device>.png` | review strip, every slide in one row | not an upload | — | from `out/` |
 
 App Store takes up to 10 per device, Play up to 8 phone screenshots.
 `store-assets.test.ts` checks those sizes and limits, the captured viewport math,
-and that both `captures/` and `out/` hold a complete set at the exact sizes.
+and that `captures/`, `out/` and `contact/` hold a complete set at the exact
+sizes.
 
 ## The slides
 
@@ -105,9 +107,10 @@ branch below was checked per slide:
 1. `gh workflow run store-captures.yml -f devices=all` (or `-f devices=ios|ipad|play`),
    or locally `bash scripts/ci/store-captures.sh`.
 2. Download the `store-captures` artifact, or use what the script wrote in place:
-   `apps/mobile/store-assets/captures/<device>/` and `out/`.
-3. Commit both. `captures/` is committed on purpose — it is the input `out/` is
-   rendered from, so a reviewer can re-render and diff.
+   `apps/mobile/store-assets/captures/<device>/`, `out/` and `contact/`.
+3. Commit all three. `captures/` is committed on purpose — it is the input `out/`
+   is rendered from, so a reviewer can re-render and diff — and `contact/` is the
+   strip that review is done from, so it has to be the same run.
 4. Post the contact sheet in the card thread before the card goes to review.
 
 ## The demo workspace

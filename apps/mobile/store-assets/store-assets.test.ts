@@ -278,6 +278,21 @@ describe('rendered store assets', () => {
     expect(pngSize(file)).toEqual({ width: 1024, height: 500 })
   })
 
+  for (const [name, slot] of Object.entries(STORE_SLOTS)) {
+    test(`${name}: the contact sheet carries the whole set`, () => {
+      // The strip is what the card thread and the reviewer look at, and it is
+      // rendered by the same run as `out/` — a sheet that lags the slides is how
+      // a stale slide gets approved as if it were current.
+      const file = join(HERE, 'contact', `${name}.png`)
+      expect({ file: `contact/${name}.png`, exists: existsSync(file) }).toEqual({ file: `contact/${name}.png`, exists: true })
+      const { width, height } = pngSize(file)
+      // One row of portrait slides: wider than a single slide, far shorter than
+      // one. A single tile means the run stopped before it rendered the set.
+      expect({ name, widerThanOneSlide: width > slot.width }).toEqual({ name, widerThanOneSlide: true })
+      expect({ name, shorterThanOneSlide: height < slot.height }).toEqual({ name, shorterThanOneSlide: true })
+    })
+  }
+
   test('the hero art is the matted cut-out, not a full-page render', () => {
     // Slide 1 composites this PNG on the slide's own background, which is how
     // the studio floor shadow and light halo stay out of the frame: only a

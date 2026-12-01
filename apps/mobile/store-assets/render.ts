@@ -11,6 +11,7 @@
  *         capture.ts at each device's viewport; `bun run store-assets:seed` then
  *         `bun run store-assets:capture` reproduce them)
  * Output: out/<device>/NN.png in store order, plus out/play/feature-graphic.png
+ *         and contact/<device>.png — one strip of the whole set, for review.
  *
  * A capture the app never produced is a hard error: the whole point of the set
  * is that every phone screen is real, so this never falls back to a drawing.
@@ -20,11 +21,13 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { inflateSync } from 'node:zlib'
 import { chromium, type Browser } from '@playwright/test'
+import { contactSheet } from './contact'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FRAMES = pathToFileURL(join(HERE, 'frames.html')).href
 const CAPTURES = join(HERE, 'captures')
 const OUT = join(HERE, 'out')
+const CONTACT = join(HERE, 'contact')
 
 interface Device {
   width: number
@@ -226,6 +229,17 @@ async function main() {
     const fgDevice = { width: fg.width, height: fg.height } as Device
     const fgOut = join(OUT, fg.dir, `${fg.file}.png`)
     captured.push(`play/${fg.file}.png  feature-graphic ${await shoot(browser, fgOut, fgDevice, { slide: 'feature' })}`)
+
+    // A smoke run only draws slide 1, so its strip would be a one-slide sheet
+    // pretending to be the set.
+    if (!smoke) {
+      for (const name of devices) {
+        const label = `${name} — ${orderFor(name).length} slides`
+        const file = await contactSheet(browser, { label, slidesDir: join(OUT, name), file: join(CONTACT, `${name}.png`) })
+        captured.push(`contact/${name}.png  ${label}`)
+        if (!existsSync(file)) throw new Error(`[store-assets] ${name}: contact sheet was not written`)
+      }
+    }
   } finally {
     await browser.close()
   }
