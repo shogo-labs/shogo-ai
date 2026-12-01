@@ -8,7 +8,13 @@
  * Writes one personal-workspace chat per slide through the app's own API (so
  * every row is a row the product really creates: session, messages, message
  * `parts`), then prints `{ chats: { <slide id>: <chatSessionId> } }` — the
- * Maestro flow opens each chat by deep link.
+ * capture run opens each chat by deep link.
+ *
+ * First-run state is seeded too, not clicked through: the app keeps its
+ * per-device flags in AsyncStorage (localStorage on web), so `browserState` in
+ * the printed payload holds the entries a returning user would already have —
+ * the "Hi, I'm Shogo" welcome card, keyed by workspace. `capture.ts` writes
+ * them into a fresh browser context verbatim.
  *
  * Everything is fictional (Priya, Dana Kim, Harbor Dental, Lucia's). The two
  * photos are the only binary inputs: they sit in `seed-assets/` and go into the
@@ -320,7 +326,17 @@ async function main() {
     console.log(`[store-assets:seed] ${slide.id.padEnd(8)} ${slide.title} → ${session.id}`)
   }
 
-  const payload = { api: API, workspaceId: personal.id, chats }
+  const payload = {
+    api: API,
+    workspaceId: personal.id,
+    chats,
+    browserState: {
+      // What a returning user already has on this device: the personal-space
+      // welcome card is one-time and per workspace (useWelcomeMessage). Without
+      // it the slides carry an onboarding card that covers the chat.
+      [`shogo:personal-shell-welcome-seen:${personal.id}`]: 'true',
+    },
+  }
   if (process.env.STORE_SEED_OUT) writeFileSync(process.env.STORE_SEED_OUT, `${JSON.stringify(payload, null, 2)}\n`)
   console.log(JSON.stringify(payload))
 }

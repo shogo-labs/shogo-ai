@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Render the store slides from raw native captures.
+ * Render the store slides from the raw app captures.
  *
  *   bun run store-assets          # every device in slides.json storeOrder
  *   bun run store-assets --ios-6.9 --play-phone
  *   bun run store-assets --smoke  # slide 1 + feature graphic only (check the frame)
  *
- * Input:  captures/<device>/<slide id>.png   (native simulator/emulator
- *         screenshots, written by .github/workflows/store-captures.yml;
- *         `bun run store-assets:seed` + the Maestro flow reproduce them)
+ * Input:  captures/<device>/<slide id>.png   (the app's own web build, shot by
+ *         capture.ts at each device's viewport; `bun run store-assets:seed` then
+ *         `bun run store-assets:capture` reproduce them)
  * Output: out/<device>/NN.png in store order, plus out/play/feature-graphic.png
  *
  * A capture the app never produced is a hard error: the whole point of the set
@@ -18,6 +18,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { inflateSync } from 'node:zlib'
 import { chromium, type Browser } from '@playwright/test'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -28,6 +29,9 @@ const OUT = join(HERE, 'out')
 interface Device {
   width: number
   height: number
+  scale: number
+  /** Pixels of the device screen the frame draws as the status bar. */
+  statusBar: number
   head: string
   bezel: string
   radius: string
@@ -60,6 +64,50 @@ export function pngSize(path: string): { width: number; height: number } {
   const buf = readFileSync(path)
   if (buf.toString('latin1', 1, 4) !== 'PNG') throw new Error(`${path} is not a PNG`)
   return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+}
+
+/**
+ * The colour of a capture's first pixel row, as `#rrggbb`.
+ *
+ * The frame draws the status bar above the capture, and the app's own
+ * background has to run behind it the way it does on a device — so the bar
+ * takes this colour instead of a guess that leaves a seam at the top of every
+ * slide. Reads the IHDR + the first row of the first IDAT, unfiltered.
+ */
+export function topRowColor(path: string): string {
+  const buf = readFileSync(path)
+  let pos = 8
+  let width = 0
+  let bitDepth = 0
+  let colorType = 0
+  const idat: Buffer[] = []
+  while (pos + 8 <= buf.length) {
+    const length = buf.readUInt32BE(pos)
+    const type = buf.toString('latin1', pos + 4, pos + 8)
+    const data = buf.subarray(pos + 8, pos + 8 + length)
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0)
+      bitDepth = data[8]
+      colorType = data[9]
+    } else if (type === 'IDAT') {
+      idat.push(data)
+    } else if (type === 'IEND') break
+    pos += length + 12
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : 0
+  if (bitDepth !== 8 || !channels) throw new Error(`${path}: unsupported PNG (depth ${bitDepth}, type ${colorType})`)
+  const stride = width * channels
+  const inflated = inflateSync(Buffer.concat(idat))
+  const filter = inflated[0]
+  const row = Buffer.from(inflated.subarray(1, 1 + stride))
+  // There is no row above the first one, so Up = 0, Average = left/2 and Paeth
+  // = left: each filter reduces to the left neighbour.
+  for (let x = channels; x < stride; x++) {
+    if (filter === 1 || filter === 4) row[x] = (row[x] + row[x - channels]) & 0xff
+    else if (filter === 3) row[x] = (row[x] + (row[x - channels] >> 1)) & 0xff
+  }
+  const hex = (n: number) => n.toString(16).padStart(2, '0')
+  return `#${hex(row[0])}${hex(row[1])}${hex(row[2])}`
 }
 
 /** Store order for a device, honouring a slide's fallback when its capture is missing. */
@@ -144,8 +192,8 @@ async function main() {
         throw new Error(
           `[store-assets] ${name}: ${missing.length} capture(s) missing under captures/${device.capture}/ — ` +
             `${missing.map((s) => s.id).join(', ')}.\n` +
-            `Native captures come from .github/workflows/store-captures.yml (workflow_dispatch), ` +
-            `or run the Maestro flow locally against a booted simulator/emulator.`,
+            `Captures come from the app's own web build: \`bun run store-assets:web\`, a local-mode stack, ` +
+            `\`bun run store-assets:seed\`, then \`bun run store-assets:capture\` (or store-captures.yml on ubuntu).`,
         )
       }
 
@@ -163,6 +211,8 @@ async function main() {
             shot: pathToFileURL(capture).href,
             arw: String(width),
             arh: String(height),
+            sb: String(device.statusBar),
+            bg: topRowColor(capture),
             head: device.head,
             bezel: device.bezel,
             radius: device.radius,

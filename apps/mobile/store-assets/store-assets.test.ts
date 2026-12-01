@@ -10,12 +10,15 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from './render'
+import { WEB_ONLY_UI, viewportFor } from './capture'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
 interface Device {
   width: number
   height: number
+  scale: number
+  statusBar: number
   store: 'ios' | 'play'
   capture: string
   head: string
@@ -31,6 +34,10 @@ interface Slide {
   component?: string
   /** How the capture flow reaches a screen that has no seeded chat. */
   open?: string
+  /** The seeded chat a slide with no chat of its own opens over. */
+  chat?: string
+  /** Text the capture asserts before it shoots. */
+  expect?: string[]
   note?: string
 }
 interface SlidesFile {
@@ -132,7 +139,7 @@ describe('store-assets spec', () => {
       for (const id of order) {
         const slide = byId.get(id)!
         if (slide.kind === 'hero') continue
-        const reachable = seeded.has(id) ? true : (slide.open ?? '').length > 20
+        const reachable = seeded.has(id) ? true : (slide.open ?? '').length > 20 && (!slide.chat || seeded.has(slide.chat))
         expect({ id, reachable }).toEqual({ id, reachable: true })
       }
     }
@@ -146,9 +153,90 @@ describe('store-assets spec', () => {
     expect(parseArgs(['--smoke'])).toEqual({ smoke: true, only: [] })
     expect(parseArgs([])).toEqual({ smoke: false, only: [] })
   })
+
+  test('each device captures the screen minus its status bar, in whole pixels', () => {
+    // The capture is a browser viewport; the frame draws the status bar in the
+    // gap. A fractional viewport is rounded by the browser and the render then
+    // comes out a pixel off at the store's exact size, so both halves of the
+    // split have to land on whole pixels.
+    for (const [name, device] of Object.entries(spec.devices)) {
+      expect({ name, statusBar: device.statusBar > 0 }).toEqual({ name, statusBar: true })
+      expect({ name, barFits: device.statusBar < device.height / 4 }).toEqual({ name, barFits: true })
+      expect({ name, scaled: device.scale >= 2 }).toEqual({ name, scaled: true })
+      expect({ name, width: device.width % device.scale }).toEqual({ name, width: 0 })
+      expect({ name, height: device.height % device.scale }).toEqual({ name, height: 0 })
+      const viewport = viewportFor(device)
+      expect({ name, ...viewport }).toEqual({
+        name,
+        width: device.width / device.scale,
+        height: (device.height - device.statusBar) / device.scale,
+      })
+      expect({ name, whole: Number.isInteger(viewport.width) && Number.isInteger(viewport.height) }).toEqual({
+        name,
+        whole: true,
+      })
+    }
+  })
+
+  test('every slide in the order is asserted before it is shot', () => {
+    // A capture run that shoots whatever is on screen lands on the previous
+    // chat, a loading skeleton or the home screen, and nothing notices. Every
+    // slide states the text that proves its own screen is up.
+    for (const order of Object.values(spec.storeOrder)) {
+      for (const id of order) {
+        const slide = byId.get(id)!
+        if (slide.kind === 'hero') {
+          expect({ id, hasExpect: slide.expect }).toEqual({ id, hasExpect: undefined })
+          continue
+        }
+        expect({ id, asserted: (slide.expect ?? []).length }).not.toEqual({ id, asserted: 0 })
+      }
+    }
+  })
+
+  test('the capture run refuses web-only UI', () => {
+    // Apple 2.3.3 / Play: the screenshots must show the app. A react-native-web
+    // build carries a few things the native app does not (EZ voice mode, install
+    // banners), so capture.ts fails the slide when one is on screen.
+    expect(WEB_ONLY_UI.length).toBeGreaterThan(2)
+    expect(WEB_ONLY_UI).toContain('Tap to talk')
+    expect(WEB_ONLY_UI.some((needle) => /Install/i.test(needle))).toBe(true)
+    const src = readFileSync(join(HERE, 'capture.ts'), 'utf8')
+    expect(src).toContain('assertNoWebOnlyUi(page, where)')
+  })
+
+  test('one capture path: the Maestro flow is gone', () => {
+    // Two capture sources drifted apart once already (a slider flow that no
+    // agent machine could run, plus a renderer). Web is the only one now.
+    expect(existsSync(join(HERE, '..', '.maestro', 'store-captures.yaml'))).toBe(false)
+    const workflow = readFileSync(join(HERE, '..', '..', '..', '.github', 'workflows', 'store-captures.yml'), 'utf8')
+    expect(workflow).toContain('capture.ts')
+    expect(workflow).toContain('runs-on: ubuntu-latest')
+    expect(workflow.toLowerCase()).not.toContain('maestro')
+    expect(workflow.toLowerCase()).not.toContain('macos-')
+    const readme = readFileSync(join(HERE, 'README.md'), 'utf8')
+    expect(readme).toContain('store-assets:capture')
+    expect(readme.toLowerCase()).not.toContain('maestro')
+  })
 })
 
 describe('rendered store assets', () => {
+  for (const [name, slot] of Object.entries(STORE_SLOTS)) {
+    const dir = join(HERE, 'captures', name)
+
+    // The captures are committed, so this one always runs: a capture at the
+    // wrong size means the browser viewport was wrong and every slide from it is
+    // off by the same pixels at upload.
+    test(`${name}: every capture is the screen minus the status bar`, () => {
+      const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.png')) : []
+      expect(files.length).toBeGreaterThan(0)
+      const expected = { width: slot.width, height: slot.height - spec.devices[name].statusBar }
+      for (const file of files.sort()) {
+        expect({ file, ...pngSize(join(dir, file)) }).toEqual({ file, ...expected })
+      }
+    })
+  }
+
   for (const [name, slot] of Object.entries(STORE_SLOTS)) {
     const dir = join(HERE, 'out', name)
     const captureDir = join(HERE, 'captures', name)

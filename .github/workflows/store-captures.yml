@@ -1,32 +1,31 @@
 # =============================================================================
 # Store captures
 # =============================================================================
-# Shoots the App Store / Google Play screenshot set from the shipped app: a
-# throwaway local-mode stack is seeded (apps/mobile/store-assets/seed.ts), the
-# app is built against it, and apps/mobile/.maestro/store-captures.yaml takes
-# one screenshot per slide on a real simulator / emulator.
+# Shoots the App Store / Google Play screenshot set from the shipped app: the web
+# build (`expo export --platform web`) is served as a static SPA, a throwaway
+# local-mode stack is seeded (apps/mobile/store-assets/seed.ts), and Playwright
+# (apps/mobile/store-assets/capture.ts) opens each slide's seeded chat at each
+# device's exact store viewport.
 #
 #   gh workflow run store-captures.yml -f devices=all
 #
-# The raw captures land as the `store-captures` artifact. Render them with
-# `bun run store-assets` (apps/mobile/store-assets/render.ts), which reads
-# apps/mobile/store-assets/captures/<device>/ and writes out/<device>/NN.png at
-# the exact store sizes. Re-run this after a UI change so the listing never
-# shows an old build.
+# Because the capture source is the web build, this runs on ubuntu: no Xcode, no
+# simulator, no Android SDK, and it can be re-run from a branch (workflow_dispatch
+# works either way). The raw captures and the rendered `out/` set come back as one
+# artifact; commit them with:
 #
-# The build is pointed at http://localhost:8002 (10.0.2.2 on Android) and the
-# two platform config files are opened up for that one test build only — a
-# capture binary is never uploaded to a store, so the release config keeps ATS
-# and cleartext at their defaults.
+#   bun run store-assets        # out/<device>/NN.png at the exact store sizes
+#
+# Re-run after any UI change so the listing never shows an old build.
 name: Store captures
 
 on:
   workflow_dispatch:
     inputs:
       devices:
-        description: Which sets to shoot
+        description: Which renderers to run
         type: choice
-        options: [all, ios, android]
+        options: [all, ios, ipad, play]
         default: all
 
 concurrency:
@@ -37,261 +36,53 @@ permissions:
   contents: read
 
 env:
-  MAESTRO_VERSION: cli-2.10.0
-  STORE_API_PORT: '8002'
+  STORE_CAPTURES_API_PORT: '8002'
+  STORE_CAPTURE_PORT: '8010'
 
 jobs:
-  ios:
-    name: iOS (${{ matrix.device.name }})
-    if: inputs.devices == 'all' || inputs.devices == 'ios'
-    runs-on: macos-latest
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        device:
-          - name: iPhone 15 Pro Max
-            prefix: ios-6.9
-          - name: iPad Pro 13-inch (M4)
-            prefix: ipad-13
+  capture:
+    name: Capture and render
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Select newest Xcode
-        run: |
-          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_*.app' | sort -V | tail -1)
-          sudo xcode-select -s "${XCODE:-/Applications/Xcode.app}/Contents/Developer"
-          xcodebuild -version
-
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version-file: package.json
+          bun-version: '1.4.4'
 
       - name: Install dependencies
-        run: bun install
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bun install --frozen-lockfile
 
-      - name: Build workspace packages
-        run: bun run build
-        env:
-          NODE_OPTIONS: --max-old-space-size=8192
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
 
-      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
-        with:
-          distribution: temurin
-          java-version: '17'
+      - name: Build the web bundle
+        run: bun run store-assets:web
 
-      - name: Expo prebuild iOS
-        working-directory: apps/mobile
-        run: bunx expo prebuild --platform ios --clean
-        env:
-          EXPO_PUBLIC_API_URL: http://localhost:${{ env.STORE_API_PORT }}
-          EXPO_PUBLIC_LOCAL_MODE: 'true'
-
-      # Capture builds talk to the seeded stack on loopback. Release/TestFlight
-      # builds never see this file.
-      - name: Allow loopback HTTP for the capture build
-        working-directory: apps/mobile/ios
+      - name: Device flags
+        id: flags
         run: |
-          PLIST="$(find . -maxdepth 2 -name Info.plist | head -1)"
-          /usr/libexec/PlistBuddy -c 'Add :NSAppTransportSecurity dict' "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c 'Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true' "$PLIST"
-          /usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity' "$PLIST"
+          case "${{ inputs.devices }}" in
+            ios) echo "flags=--ios-6.9" >> "$GITHUB_OUTPUT" ;;
+            ipad) echo "flags=--ipad-13" >> "$GITHUB_OUTPUT" ;;
+            play) echo "flags=--play-phone" >> "$GITHUB_OUTPUT" ;;
+            *) echo "flags=" >> "$GITHUB_OUTPUT" ;;
+          esac
 
-      - name: Install CocoaPods
-        working-directory: apps/mobile/ios
-        run: pod install --repo-update
-
-      - name: Force fmt CocoaPod to C++17 for Xcode 26
-        working-directory: apps/mobile
-        run: |
-          ruby - <<'RUBY'
-            require 'xcodeproj'
-            project = Xcodeproj::Project.open('ios/Pods/Pods.xcodeproj')
-            target = project.targets.find { |t| t.name == 'fmt' }
-            unless target
-              puts 'No fmt CocoaPod target; nothing to pin'
-              exit
-            end
-            target.build_configurations.each { |c| c.build_settings['CLANG_CXX_LANGUAGE_STANDARD'] = 'c++17' }
-            project.save
-          RUBY
-
-      - name: Strip Sentry build phases
-        working-directory: apps/mobile
-        run: ruby scripts/strip-sentry-build-phases.rb
-
-      - name: Build for simulator (Release, ad-hoc signed)
-        working-directory: apps/mobile/ios
+      - name: Seed, capture and render
         env:
-          EXPO_PUBLIC_API_URL: http://localhost:${{ env.STORE_API_PORT }}
-          EXPO_PUBLIC_LOCAL_MODE: 'true'
-          PROJECT_ROOT: ${{ github.workspace }}
-          ENTRY_FILE: ${{ github.workspace }}/apps/mobile/index.js
-        run: |
-          set -o pipefail
-          xcodebuild build \
-            -workspace Shogo.xcworkspace -scheme Shogo -configuration Release \
-            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$RUNNER_TEMP/dd" \
-            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
-            PROVISIONING_PROFILE_SPECIFIER= \
-            | xcbeautify || exit "${PIPESTATUS[0]}"
-
-      - name: Boot "${{ matrix.device.name }}" and install
-        id: sim
-        run: |
-          UDID=$(xcrun simctl list devices available -j | jq -r --arg n "${{ matrix.device.name }}" \
-            '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | startswith($n))][0].udid')
-          [ -n "$UDID" ] && [ "$UDID" != null ] || { echo "::error::no simulator named ${{ matrix.device.name }}"; xcrun simctl list devices available; exit 1; }
-          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl install "$UDID" "$RUNNER_TEMP/dd/Build/Products/Release-iphonesimulator/Shogo.app"
-
-      - name: Install Maestro
-        run: bash scripts/ci/install-maestro.sh
-
-      - name: Seed the demo stack and shoot
-        env:
-          PLATFORM: ios
-          APP_ID: ai.shogo.app
-          DEVICE: ${{ steps.sim.outputs.udid }}
-          PREFIX: ${{ matrix.device.prefix }}
           STORE_CAPTURES_STACK: '1'
+          STORE_CAPTURES_DEVICES: ${{ steps.flags.outputs.flags }}
         run: bash scripts/ci/store-captures.sh
 
-      - name: Upload captures
+      - name: Upload the set
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: captures-${{ matrix.device.prefix }}
+          name: store-captures
           path: |
-            apps/mobile/store-assets/captures/${{ matrix.device.prefix }}
-            test-results/store-captures
-          if-no-files-found: warn
-
-  android:
-    name: Android (Play phone)
-    if: inputs.devices == 'all' || inputs.devices == 'android'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: package.json
-
-      - name: Install dependencies
-        run: bun install
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build workspace packages
-        run: bun run build
-
-      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
-        with:
-          packages: platform-tools
-
-      - name: Expo prebuild Android
-        working-directory: apps/mobile
-        run: npx expo prebuild --platform android --clean
-        env:
-          EXPO_PUBLIC_API_URL: http://10.0.2.2:${{ env.STORE_API_PORT }}
-          EXPO_PUBLIC_LOCAL_MODE: 'true'
-
-      # Same deal as iOS: the capture build reaches the host's seeded stack on
-      # 10.0.2.2 over plain HTTP. Never shipped.
-      - name: Allow cleartext HTTP for the capture build
-        working-directory: apps/mobile/android
-        run: |
-          MANIFEST="app/src/main/AndroidManifest.xml"
-          python3 - "$MANIFEST" <<'PY'
-          import re, sys
-          path = sys.argv[1]
-          src = open(path).read()
-          if 'usesCleartextTraffic' not in src:
-              src = src.replace('<application ', '<application android:usesCleartextTraffic="true" ', 1)
-              open(path, 'w').write(src)
-          print('usesCleartextTraffic' in open(path).read())
-          PY
-
-      - name: Tune Gradle for CI
-        working-directory: apps/mobile/android
-        run: |
-          echo >> gradle.properties
-          cat >> gradle.properties <<'PROPS'
-          org.gradle.parallel=true
-          org.gradle.caching=true
-          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m
-          ksp.incremental=false
-          PROPS
-
-      - name: Stub Sentry CLI
-        working-directory: apps/mobile
-        run: |
-          SENTRY_CLI="node_modules/@sentry/cli/bin/sentry-cli"
-          if ! { [ -x "$SENTRY_CLI" ] && "$SENTRY_CLI" --version; }; then
-            mkdir -p "$(dirname "$SENTRY_CLI")"
-            printf '#!/bin/bash\nexit 0\n' > "$SENTRY_CLI"
-            chmod +x "$SENTRY_CLI"
-          fi
-
-      - name: Build release APK (x86_64, debug-signed)
-        working-directory: apps/mobile/android
-        run: ./gradlew assembleRelease -PreactNativeArchitectures=x86_64 -x lintVitalAnalyzeRelease -x lintVitalRelease
-        env:
-          EXPO_PUBLIC_API_URL: http://10.0.2.2:${{ env.STORE_API_PORT }}
-          EXPO_PUBLIC_LOCAL_MODE: 'true'
-          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
-
-      - name: Install Maestro
-        run: bash scripts/ci/install-maestro.sh
-
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Boot emulator, seed and shoot
-        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        env:
-          PLATFORM: android
-          APP_ID: ai.shogo.mobile
-          PREFIX: play-phone
-          STORE_CAPTURES_STACK: '1'
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          disable-animations: true
-          script: |
-            adb install -r apps/mobile/android/app/build/outputs/apk/release/app-release.apk
-            adb shell settings put global sysui_demo_allowed 1
-            adb shell am broadcast -a com.android.systemui.demo -e command enter
-            adb shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0941
-            adb shell am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false
-            adb shell am broadcast -a com.android.systemui.demo -e command network -e wifi show -e level 4
-            adb shell am broadcast -a com.android.systemui.demo -e command network -e mobile show -e level 4 -e datatype none
-            adb shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false
-            adb shell cmd uimode night yes
-            bash scripts/ci/store-captures.sh
-
-      - name: Upload captures
-        if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: captures-play-phone
-          path: |
-            apps/mobile/store-assets/captures/play-phone
-            test-results/store-captures
+            apps/mobile/store-assets/captures
+            apps/mobile/store-assets/out
+            test-results/store-captures/api.log
           if-no-files-found: warn

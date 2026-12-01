@@ -56,6 +56,8 @@
     "check:domain-stores": "bun scripts/check-domain-stores-drift.ts",
     "store-assets": "bun apps/mobile/store-assets/render.ts",
     "store-assets:seed": "bun apps/mobile/store-assets/seed.ts",
+    "store-assets:capture": "bun apps/mobile/store-assets/capture.ts",
+    "store-assets:web": "bun --cwd apps/mobile run build",
     "check:publication": "bun scripts/check-publication-drift.ts",
     "check:migrations": "bun scripts/check-migrations.ts",
     "refresh:disposable-domains": "bun --no-env-file scripts/refresh-disposable-domains.ts",
