@@ -24,6 +24,14 @@ ubuntu runner — instead of only on a Mac with simulators. `capture.ts` opens e
 slide's seeded chat at the device's exact store viewport, asserts the slide's own
 text is on screen, asserts no web-only UI is, and only then shoots.
 
+Each slide is reached by its deep link (`/agent?chatSessionId=<id>&workspace=<id>`)
+on a browser that has never signed in — the link a team-chat card or DM opens. The
+capture run does not prime the session first: the app signs a cold browser in by
+itself, and `hooks/useWorkspaceParamAdoption` waits for that session before asking
+for the workspace list (a request made earlier 401s, and that failure could leave
+a slide on an empty shell — SHO-645). A slide that lands on the wrong screen fails
+the run rather than being retried away.
+
 ## Sizes
 
 Each device's viewport is the store's screen size **minus its status bar**; the

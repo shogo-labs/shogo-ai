@@ -293,27 +293,12 @@ async function captureDevice(
   try {
     const page = await context.newPage()
     await page.setViewportSize(viewportFor(device))
-    // Sign in before following a deep link. Local mode signs a fresh browser in
-    // from the shell, but a cold load of /agent races it: /api/workspaces 401s
-    // once, that failure sticks, and the slide renders the empty shell with only
-    // the clock in it. Landing on "/" first — and waiting until the shell has
-    // listed its workspaces — is what a real browser does on any visit after the
-    // first, so the deep link is what actually opens the chat.
-    const workspacesListed = page.waitForResponse(
-      (res) => new URL(res.url()).pathname === '/api/workspaces' && res.status() === 200,
-      { timeout: 90_000 },
-    )
-    await page.goto(`${origin}/`, { waitUntil: 'load' })
-    await page.waitForFunction(
-      async (apiUrl: string) => {
-        const res = await fetch(`${apiUrl}/api/auth/get-session`, { credentials: 'include' })
-        const body = await res.json().catch(() => null)
-        return Boolean(body?.session ?? body?.user)
-      },
-      API,
-      { timeout: 60_000 },
-    )
-    await workspacesListed
+    // Follow the slide's deep link directly, on a browser that has never signed
+    // in: that is the link a team-chat card or DM opens, and the app signs a cold
+    // browser in by itself. The shell used to ask for `/api/workspaces` before it
+    // had a session, and that one 401 could leave the slide on an empty shell —
+    // fixed in `hooks/useWorkspaceParamAdoption`, so there is no warm-up visit and
+    // no retry here to hide a regression (SHO-645).
     for (const slide of order) {
       if (slide.kind === 'hero') continue
       const where = `${name}/${slide.id}`
@@ -323,17 +308,8 @@ async function captureDevice(
       // A slide reached by a click waits for the chat it opens over first, then
       // clicks; the sheet's own text proves the click worked.
       const host = slide.chat ? byId.get(slide.chat) : undefined
-      const open = async () => {
-        await page.goto(url, { waitUntil: 'load' })
-        if (host) await waitForChat(page, host.expect ?? [], where)
-      }
-      try {
-        await open()
-      } catch {
-        // The first load of a route can still land before the app has a session in
-        // hand; by now it does, so one reload settles it. A second failure is real.
-        await open()
-      }
+      await page.goto(url, { waitUntil: 'load' })
+      if (host) await waitForChat(page, host.expect ?? [], where)
       if (slide.id === 'buddy') await openBuddySheet(page)
       await waitForChat(page, slide.expect ?? [], where)
       if (slide.expand) await expandWorkLog(page, where)

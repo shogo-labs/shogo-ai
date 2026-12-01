@@ -21,9 +21,20 @@
  * The param is read for the *whole* route tree (`useGlobalSearchParams`): a
  * layout's own `useLocalSearchParams` only sees its own segment's params, and
  * this hook runs in the layout above every screen.
+ *
+ * A cold load of a link waits for the session (SHO-645). The hook mounts before
+ * local mode has signed the browser in — the shell's auto-sign-in is still in
+ * flight — and asking for the list then sends `GET /api/workspaces` with no
+ * session cookie. That answer is a 401, and when it lands after the signed-in
+ * load the collection is left with no workspaces and nothing retries: the chat
+ * a `/agent?chatSessionId=X&workspace=Y` link names renders as an empty shell
+ * (measured on web: 3/3 cold links once the pre-session call was held open).
+ * Waiting for `isAuthenticated` means the request is only ever made with a
+ * session, and it is made as soon as that session arrives.
  */
 import { useEffect, useRef } from "react";
 import { useGlobalSearchParams } from "expo-router";
+import { useAuth } from "../contexts/auth";
 import { useProjectCollection, useWorkspaceCollection } from "../contexts/domain";
 import {
   adoptableWorkspaceParam,
@@ -39,6 +50,7 @@ function single(value: string | string[] | undefined): string | null {
 export function useWorkspaceParamAdoption(): void {
   const params = useGlobalSearchParams<{ workspace?: string | string[] }>();
   const param = single(params.workspace);
+  const { isAuthenticated } = useAuth();
   const workspaces = useWorkspaceCollection();
   const projects = useProjectCollection();
   // The last param this hook acted on. A navigation re-runs the effect with the
@@ -47,6 +59,7 @@ export function useWorkspaceParamAdoption(): void {
   const handled = useRef<string | null>(null);
 
   useEffect(() => {
+    if (!isAuthenticated) return;
     if (!param || handled.current === param) return;
     handled.current = param;
     void (async () => {
@@ -64,5 +77,5 @@ export function useWorkspaceParamAdoption(): void {
         console.error("[useWorkspaceParamAdoption] Failed to load projects:", error);
       });
     })();
-  }, [param]);
+  }, [isAuthenticated, param]);
 }
