@@ -59,6 +59,7 @@
     "@vscode/ripgrep": "^1.17.1",
     "ai": "^6.0.73",
     "arktype": "^2.2.0",
+    "chokidar": "^3.6.0",
     "chromium-bidi": "^15.0.0",
     "diff": "^8.0.4",
     "fastmcp": "^4.0.1",

@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
+import { builtinModules } from 'node:module'
 import { dirname, join, resolve } from 'path'
 
 const root = resolve(import.meta.dir, '../..')
@@ -63,6 +64,46 @@ describe('agent-runtime image contract', () => {
     scan(join(root, 'packages/agent-runtime/src'))
     const undeclared = [...imported].filter((name) => pkgs.has(name) && name !== runtime.name && !runtime.deps.includes(name))
     expect(undeclared).toEqual([])
+  })
+
+  it('declares every npm package agent-runtime/src imports (a hoisted phantom dep disappears with the pruned tree)', () => {
+    // SHO-649: the runtime shipped with a dead gateway because
+    // canvas-file-watcher.ts imported `chokidar`, which only the ROOT
+    // package.json devDependencies declared. The full monorepo tree hoisted it
+    // to /app/node_modules, so it resolved by accident; the pruned tree copies
+    // declared dependencies only, so the import vanished at boot. Scan with
+    // Bun's parser rather than a regex: prompts and generated-code template
+    // strings are full of import lines that are not imports.
+    const json = JSON.parse(read('packages/agent-runtime/package.json'))
+    const declared = new Set(Object.keys({ ...json.dependencies, ...json.optionalDependencies, ...json.peerDependencies }))
+    // `fs`, `path`, … are imported without the `node:` prefix all over the tree.
+    const builtins = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`), 'bun'])
+    const bare = new Map<string, string>()
+    const scan = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (!['__tests__', 'node_modules', 'tech-stacks'].includes(entry.name)) scan(full)
+          continue
+        }
+        if (!/\.tsx?$/.test(entry.name) || /\.test\.tsx?$/.test(entry.name)) continue
+        const loader = entry.name.endsWith('.tsx') ? 'tsx' : 'ts'
+        let scanned: { imports: { path: string }[] }
+        try {
+          scanned = new Bun.Transpiler({ loader }).scan(readFileSync(full, 'utf8')) as typeof scanned
+        } catch (err: any) {
+          throw new Error(`cannot parse ${full.slice(root.length + 1)}: ${err?.message ?? err}`)
+        }
+        for (const { path } of scanned.imports) {
+          if (/^(\.|\/|node:|bun:|#)/.test(path) || builtins.has(path)) continue
+          const name = path.startsWith('@') ? path.split('/').slice(0, 2).join('/') : path.split('/')[0]
+          if (declared.has(name) || name.startsWith('@shogo/') || name.startsWith('@shogo-ai/')) continue
+          bare.set(name, `${name} ← ${full.slice(root.length + 1)}`)
+        }
+      }
+    }
+    scan(join(root, 'packages/agent-runtime/src'))
+    expect([...bare.keys()].length ? [...bare.values()] : []).toEqual([])
   })
 })
 

@@ -10,9 +10,10 @@
  * Exit code 0 = all pass, 1 = any failure.
  */
 
-import { existsSync } from 'fs'
+import { existsSync, mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
-import { execSync } from 'child_process'
+import { execSync, spawn } from 'child_process'
 
 const CHROMIUM_PATH = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/chromium'
 
@@ -61,7 +62,63 @@ try {
 } catch (e) { fail('launch headless Chromium', e) }
 
 // ---------------------------------------------------------------------------
-// 2. MCP: the image ships no pre-install — the workspace fallback must work
+// 2. Agent gateway: /health 200 is not enough, the gateway must be running
+// ---------------------------------------------------------------------------
+// The HTTP layer answers /health whether or not the gateway initialised, so a
+// missing runtime dependency used to pass every image check while no agent turn
+// could run (SHO-649: `Cannot find package 'chokidar'`).
+console.log('\n═══ Agent gateway ═══')
+
+{
+  const port = 18099
+  const home = mkdtempSync(join(tmpdir(), 'shogo-gw-smoke-'))
+  const child = spawn('bun', ['run', '/app/packages/agent-runtime/src/server.ts'], {
+    cwd: '/app/packages/agent-runtime',
+    env: {
+      ...process.env,
+      HOME: home,
+      TMPDIR: home,
+      SHOGO_STANDALONE: '1',
+      PORT: String(port),
+      RUNTIME_AUTH_SECRET: 'gateway-smoke',
+      AGENT_MODEL: 'local:qwen3-coder',
+      OPENAI_BASE_URL: 'http://127.0.0.1:9/v1',
+      OPENAI_API_KEY: 'not-needed',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  let log = ''
+  child.stdout?.on('data', (d) => { log += String(d) })
+  child.stderr?.on('data', (d) => { log += String(d) })
+
+  try {
+    let health = ''
+    const started = Date.now()
+    const deadline = started + 180_000
+    while (Date.now() < deadline) {
+      try {
+        health = await (await fetch(`http://127.0.0.1:${port}/health`)).text()
+        if (health.includes('"running":true')) break
+      } catch {}
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    const tail = log.split('\n').filter((l) => /failed|Cannot find|gateway/i.test(l)).slice(-6).join('\n')
+    if (!health.includes('"running":true')) {
+      throw new Error(`gateway never reached running:true (${Date.now() - started}ms)\n${tail}`)
+    }
+    ok(`gateway running:true ${Date.now() - started}ms after spawn`)
+    if (!log.includes('Agent gateway started')) throw new Error(`no "Agent gateway started" line\n${tail}`)
+    ok('"Agent gateway started" logged')
+  } catch (e) { fail('agent gateway reaches running:true', e) }
+  finally {
+    child.kill('SIGKILL')
+    rmSync(home, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. MCP: the image ships no pre-install — the workspace fallback must work
 // ---------------------------------------------------------------------------
 console.log('\n═══ MCP workspace install fallback ═══')
 
