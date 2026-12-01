@@ -53,6 +53,21 @@ export interface EmbeddingProvider {
   embed(texts: string[]): Promise<number[][]>
 }
 
+/**
+ * The provider answered, but not with vectors. Carrying the status lets a
+ * caller tell "slow down" (429) from "this credential is dead" (401/403);
+ * both used to arrive as an indistinguishable `Error`.
+ */
+export class EmbeddingHttpError extends Error {
+  readonly status: number
+
+  constructor(status: number) {
+    super(`Embedding request failed (${status})`)
+    this.name = 'EmbeddingHttpError'
+    this.status = status
+  }
+}
+
 let providerOverride: EmbeddingProvider | null | undefined
 
 export function _setEmbeddingProviderForTests(provider: EmbeddingProvider | null | undefined): void {
@@ -64,6 +79,63 @@ const embedRetryAfter = new Map<string, number>()
 
 export function _resetEmbeddingFailuresForTests(): void {
   embedRetryAfter.clear()
+}
+
+/**
+ * Provider-level backoff. A 429 is the provider asking for less traffic, but
+ * every tick asked again on its own 60 s cadence — 2,880 guaranteed-to-fail
+ * calls a day across two regions — and because the throw aborted the pass,
+ * nothing else in it ran either. Failures now pause embedding for 1, 2, 4 …
+ * minutes up to 30. A 401/403 goes straight to the cap: a rejected key does not
+ * fix itself, so ramping to it would only spend 30 more calls getting there.
+ */
+const EMBED_BACKOFF_BASE_MS = 60_000
+const EMBED_BACKOFF_MAX_MS = 30 * 60_000
+/** The streak whose 2^n ramp is clamped to the cap (60 s · 2^5 = 32 min > 30). */
+const EMBED_STREAK_AT_CAP = Math.ceil(Math.log2(EMBED_BACKOFF_MAX_MS / EMBED_BACKOFF_BASE_MS)) + 1
+
+let embedStreak = 0
+let embedPausedUntil = 0
+
+/** True while a provider failure says not to call it again yet. */
+export function embeddingPaused(now: Date | number = Date.now()): boolean {
+  return (typeof now === 'number' ? now : now.getTime()) < embedPausedUntil
+}
+
+export function _resetEmbeddingBackoffForTests(): void {
+  embedStreak = 0
+  embedPausedUntil = 0
+}
+
+function noteEmbeddingFailure(err: unknown, now: Date): void {
+  const status = err instanceof EmbeddingHttpError ? err.status : undefined
+  const permanent = status === 401 || status === 403
+  embedStreak = permanent ? EMBED_STREAK_AT_CAP : embedStreak + 1
+  const pauseMs = Math.min(EMBED_BACKOFF_BASE_MS * 2 ** (embedStreak - 1), EMBED_BACKOFF_MAX_MS)
+  embedPausedUntil = now.getTime() + pauseMs
+  console.warn(
+    `[Semantic] embedding provider unavailable (${status ?? 'network'}); pausing embeddings for ` +
+      `${Math.round(pauseMs / 60_000)} min${permanent ? ', credential rejected' : ''} (streak ${embedStreak})`,
+  )
+}
+
+/**
+ * Ask the provider for vectors, recording a backoff when it refuses. The error
+ * is rethrown on purpose: the tick must still fail, or the alert that says the
+ * indexer is not working would be silenced by the very backoff meant to make it
+ * quieter. A success clears the streak, so a pause only lasts until the
+ * provider answers again.
+ */
+async function embedForIndex(provider: EmbeddingProvider, texts: string[], now: Date): Promise<number[][]> {
+  try {
+    const vectors = await provider.embed(texts)
+    embedStreak = 0
+    embedPausedUntil = 0
+    return vectors
+  } catch (err) {
+    noteEmbeddingFailure(err, now)
+    throw err
+  }
 }
 
 async function postEmbeddings(
@@ -78,7 +150,7 @@ async function postEmbeddings(
     body: JSON.stringify({ ...body, input }),
     signal: AbortSignal.timeout(30_000),
   })
-  if (!res.ok) throw new Error(`Embedding request failed (${res.status})`)
+  if (!res.ok) throw new EmbeddingHttpError(res.status)
   const json: any = await res.json()
   const data: any[] = Array.isArray(json?.data) ? json.data : []
   return data
@@ -133,6 +205,11 @@ export async function indexPendingMessages(
 ): Promise<number> {
   const provider = embeddingProvider()
   if (!provider) return 0
+  // The provider just refused (or the key is dead): every batch here would be
+  // another pointless call, so leave the backlog for the next tick after the
+  // backoff expires.
+  if (embeddingPaused(now)) return 0
+
   // Embeddings are written in the message's home region only (the embeddings
   // table replicates; a peer region indexing the same message would conflict).
   const home = homeRegionWorkspaceWhere()
@@ -169,7 +246,7 @@ export async function indexPendingMessages(
   }
 
   const withText = docs.filter((d) => d.text)
-  const vectors = withText.length ? await provider.embed(withText.map((d) => d.text)) : []
+  const vectors = withText.length ? await embedForIndex(provider, withText.map((d) => d.text), now) : []
   const vectorFor = new Map(withText.map((d, i) => [d.row.id, vectors[i] ?? []]))
   let stored = 0
   for (const { row } of docs) {

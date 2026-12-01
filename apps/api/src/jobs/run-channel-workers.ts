@@ -17,7 +17,7 @@ import { withGlobalJobLock } from '../lib/global-job-lock'
 import { claimRegionPeriod } from '../lib/region-period-claim'
 import { runDigestPass } from '../services/chat-digest'
 import { fireDueReminders, sendDueScheduledMessages } from '../services/chat-items'
-import { embeddingProvider, indexPendingMessages, INDEX_FAST_WINDOW_MS, INDEX_WINDOW_MS } from '../services/conversation-semantic'
+import { embeddingPaused, embeddingProvider, indexPendingMessages, INDEX_FAST_WINDOW_MS, INDEX_WINDOW_MS } from '../services/conversation-semantic'
 import { chunkPendingAttachments, embedPendingChunks } from '../services/conversation-file-index'
 
 const DIGEST_INTERVAL_MS = 10 * 60 * 1000
@@ -89,6 +89,11 @@ export async function runChannelIndexer(): Promise<void> {
       if (!(await chunkPendingAttachments())) break
     }
     if (!embeddingProvider()) return
+    // The provider asked for less traffic (429) or rejected the credential:
+    // skip both embedding passes until the backoff expires. The chunking pass
+    // above is deliberately not gated — reading and keyword search have to keep
+    // working without a provider.
+    if (embeddingPaused()) return
     const fullPass = await claimRegionPeriod('channels-indexer-full', INDEXER_FULL_PASS_INTERVAL_MS)
     const windowMs = fullPass ? INDEX_WINDOW_MS : INDEX_FAST_WINDOW_MS
     const maxBatches = fullPass ? INDEXER_FULL_PASS_MAX_BATCHES : INDEXER_MAX_BATCHES
