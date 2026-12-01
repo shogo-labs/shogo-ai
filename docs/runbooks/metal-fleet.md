@@ -399,6 +399,13 @@ image keeps the react runtime-template prewarm, which every pod pre-seeds.
 - `METAL_STACK_CACHE` overrides the path, and is what the agent reports; when the
   file is absent the drive is simply not attached and expo installs are cold —
   nothing fails.
+- The path is resolved when the agent starts, so a host that has just built its
+  **first** cache attaches it after the next `systemctl restart metal-agent`.
+  Boots before that are cold, not broken.
+- The bytes are host-wide and never pushed to the durable store. A snapshot taken
+  on a host that had a cache, resumed on a host that does not, **cold-boots** by
+  design — the alternative is a failed `LoadSnapshot` on a missing block device.
+  It shows up as `metal_resume_cold_miss_total` with the reason logged.
 - Check one by hand:
 
   ```bash
