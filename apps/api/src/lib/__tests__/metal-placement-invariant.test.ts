@@ -619,6 +619,29 @@ describe('SHO-666: never place a second copy while the first still holds the key
     expect(other.vms.get('p0')).toBe('assigned')
   })
 
+  it('hole 1: a lease loser whose winner has not published a placement yet parks instead of assigning', async () => {
+    // This is the discriminating case. With a placement already published,
+    // `candidates()` (:1004-1019) puts the owner first anyway, so main assigns on
+    // the owner and the old version of this test went green on main. The bug is
+    // the window BEFORE the winner publishes: main's `_resolve` consults
+    // `candidates()` and boots a second copy while the first is still starting.
+    const w = new World()
+    await w.open(0, 'p0')
+    const holder = w.fleet.holders('p0')[0]
+    // The winner has not written its placement yet.
+    expect(await w.placementHost('ws:proj:p0')).toBeNull()
+
+    const err: any = await (w.replicas[1] as any)
+      .resolveRuntime('ws:proj:p0', async () => ({ PROJECT_ID: 'p0' }), undefined, { onlyPlacement: true })
+      .catch((e: any) => e)
+
+    expect(err?.code).toBe('METAL_OWNER_GRACE')
+    expect(err?.message).toContain('has not published')
+    // No new copy anywhere: the existing holder is still the only one.
+    expect(w.fleet.holders('p0').map((h) => h.id)).toEqual([holder.id])
+    expect(w.fleet.violations).toEqual([])
+  })
+
   it('hole 1: a lease loser with an existing placement assigns ONLY on that host', async () => {
     const w = new World()
     await w.open(0, 'p0')
