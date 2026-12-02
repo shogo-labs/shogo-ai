@@ -69,6 +69,20 @@ export const MAX_IMAGE_BASE64_BYTES = 5 * 1024 * 1024 - 4096
 export const MAX_VIDEO_INLINE_BASE64_BYTES = 15 * 1024 * 1024
 
 /**
+ * Maximum base64 media — images **and** video — one request may carry.
+ *
+ * The per-block caps are not the binding limit in a long session: the provider
+ * rejects the *whole* request once the media in it is too big (`Downloaded
+ * image content cannot exceed 30MB`, wrapped by the AI proxy as a 413). That
+ * 30 MB ceiling is what this sits under, and base64 is the number that goes on
+ * the wire, so the budget is measured in base64 bytes. The headroom below the
+ * ceiling is for the rest of the request — system prompt, tool schemas and
+ * text history — which shares the provider's request limit (32 MB on
+ * Anthropic).
+ */
+export const MAX_REQUEST_MEDIA_BASE64_BYTES = 24 * 1024 * 1024
+
+/**
  * The same budget as a raw file size: base64 inflates bytes by ~4/3, so this
  * is the largest clip whose encoded form still fits. Callers check raw size
  * (cheap, before reading) against this; it is the equivalent of the base64
@@ -542,6 +556,53 @@ export function buildUnsupportedVideoPlaceholder(opts: {
   return { type: 'text', text: lines.join(' ') }
 }
 
+/** A media block left out because the whole request crossed the media budget. */
+export interface MediaBudgetPlaceholderOptions {
+  /** Short human-readable source label, e.g. `user_input` or `tool:browser`. */
+  label: string
+  /** Original byte length of the base64 string that was left out. */
+  base64Length: number
+  /** MIME type of the dropped image/video, if known. */
+  mimeType?: string
+  /** Workspace-relative path when the bytes came from a file. */
+  pathHint?: string
+  /** Budget that triggered the trim; defaults to `MAX_REQUEST_MEDIA_BASE64_BYTES`. */
+  budgetBytes?: number
+}
+
+/**
+ * Build a TextContent block that replaces media dropped for the request's
+ * **total** size — nothing is wrong with the block itself.
+ *
+ * A long session accumulates screenshots or clips until the request as a whole
+ * crosses the provider's media ceiling, and then *every* turn 413s
+ * (`Downloaded image content cannot exceed 30MB`) because the transcript is
+ * what is too big. Dropping the oldest media keeps the turn alive while
+ * keeping the recent context the model is working from; this placeholder is
+ * how the model learns what went and that it can be re-read.
+ */
+export function buildMediaBudgetPlaceholder(opts: MediaBudgetPlaceholderOptions): TextContent {
+  const { label, base64Length, mimeType, pathHint } = opts
+  const budgetBytes = opts.budgetBytes ?? MAX_REQUEST_MEDIA_BASE64_BYTES
+  const isVideo = mimeType?.toLowerCase().startsWith('video/') ?? false
+  const kind = isVideo ? 'Video' : 'Image'
+  const sizeMb = (base64Length / (1024 * 1024)).toFixed(2)
+  const budgetMb = (budgetBytes / (1024 * 1024)).toFixed(0)
+  const lines: string[] = [
+    `[${kind} omitted — ${label}]`,
+    `Reason: this ${kind.toLowerCase()} (${sizeMb} MB) was left out to keep the request under the ` +
+      `provider's total media limit of ${budgetBytes} bytes (~${budgetMb} MB) across the whole ` +
+      'conversation. Older media is dropped first; the most recent is kept.',
+  ]
+  if (mimeType) lines.push(`MIME type: ${mimeType}.`)
+  if (pathHint) {
+    lines.push(`The file is still on disk at "${pathHint}" — re-read it if it is needed again.`)
+  } else {
+    lines.push('Re-read the file, or capture the screenshot again, if it is needed again.')
+  }
+  return { type: 'text', text: lines.join(' ') }
+}
+
 /** Per-image pixel cap a provider enforces (see `ImageGuardOptions`). */
 export interface ImageGuardOptions {
   /**
@@ -560,6 +621,50 @@ export interface ImageGuardOptions {
    * with a placeholder so the bytes never reach a provider that would 400.
    */
   allowVideo?: boolean
+  /**
+   * Maximum total base64 bytes of media — images **and** video — one request
+   * may carry (see `MAX_REQUEST_MEDIA_BASE64_BYTES`). When the transcript sums
+   * above it, the **oldest** blocks are replaced with
+   * `buildMediaBudgetPlaceholder` until what remains fits under half the
+   * budget. The newest media block is always kept — it is what the model is
+   * working from, and this turn's screenshot is usually it. Unset means no
+   * total budget, so the output is byte-for-byte what it was before.
+   */
+  maxTotalBytes?: number
+  /**
+   * Replace at least this many of the oldest media blocks, even when the
+   * request now fits. The runtime remembers the cut it made last time: without
+   * it, a session sitting near the budget would move the cut one block forward
+   * for every new screenshot and break the cached prompt prefix on every call.
+   * Never counts the newest block, and is ignored when `mediaBlocksAtCut` says
+   * the history it was measured against has since shrunk.
+   */
+  minReplacedMediaBlocks?: number
+  /**
+   * How many media blocks the transcript carried when the runtime recorded
+   * `minReplacedMediaBlocks`. Fewer now means a checkpoint, microcompact or
+   * snip dropped media in between, so that cut describes a prefix this request
+   * no longer has and is ignored instead of over-trimming what is left.
+   */
+  mediaBlocksAtCut?: number
+  /**
+   * Called once per scrub that actually replaced blocks, with the numbers the
+   * runtime logs and remembers as `minReplacedMediaBlocks`. A throwing listener
+   * never breaks the request.
+   */
+  onMediaBudgetTrim?: (info: MediaBudgetTrimInfo) => void
+}
+
+/** What one media-budget trim did: before/after totals and the cut it made. */
+export interface MediaBudgetTrimInfo {
+  /** Summed base64 length of the media blocks before the trim. */
+  totalBefore: number
+  /** Summed base64 length of the media blocks left on the wire. */
+  totalAfter: number
+  /** Number of oldest media blocks replaced by placeholders. */
+  replacedBlocks: number
+  /** Media blocks the request carried when this trim ran (images and video). */
+  mediaBlocks: number
 }
 
 /**
@@ -674,7 +779,8 @@ export function enforceImageSizeLimit(
  *
  * Returns the same array reference when no message needed scrubbing; this
  * keeps prompt-cache hashes stable across calls when nothing needed fixing.
- * With no `maxDimension` the output is identical to what it has always been.
+ * With no `maxDimension` and no `maxTotalBytes` the output is identical to what
+ * it has always been.
  */
 export function scrubInvalidImages(
   messages: ReadonlyArray<Message>,
@@ -708,7 +814,119 @@ export function scrubInvalidImages(
     }
     next.push(msg)
   }
-  return mutated ? next : (messages as Message[])
+  const scrubbed = mutated ? next : (messages as Message[])
+  if (!opts.maxTotalBytes) return scrubbed
+  return enforceRequestMediaBudget(scrubbed, opts.maxTotalBytes, opts)
+}
+
+interface MediaBlockRef {
+  messageIndex: number
+  blockIndex: number
+  base64Length: number
+}
+
+/** Every image and video block in the transcript, oldest first. */
+function collectMediaBlocks(messages: ReadonlyArray<Message>): MediaBlockRef[] {
+  const refs: MediaBlockRef[] = []
+  messages.forEach((msg, messageIndex) => {
+    if (msg.role !== 'user' && msg.role !== 'toolResult') return
+    if (!Array.isArray(msg.content)) return
+    msg.content.forEach((block, blockIndex) => {
+      if (block.type !== 'image') return
+      if (typeof block.data !== 'string') return
+      refs.push({ messageIndex, blockIndex, base64Length: block.data.length })
+    })
+  })
+  return refs
+}
+
+/**
+ * Keep a request's total inline media under `maxTotalBytes`, oldest first.
+ *
+ * Every block here already passed the per-block rules above, so what is being
+ * dropped is good media that only the *sum* is too big for. The newest block
+ * always survives: it is the one the model is actually working from, and this
+ * turn's screenshot is the newest of all — a request that replaced it would
+ * leave the model blind on the turn it just asked to see something.
+ *
+ * A trim goes down to half the budget rather than exactly to it. Trimming to
+ * the limit would move the cut one block forward for every new screenshot
+ * once a session is past the budget, rewriting the cached prompt prefix on
+ * every call; the low-water mark buys that much new media before the cut has to
+ * move again. `minReplacedMediaBlocks` (what the runtime cut last time) holds
+ * the cut in place in between, so the output is deterministic for a given
+ * (history, cutoff) — but only while that history still has the media the cut
+ * was counted against: a checkpoint or compaction that dropped media drops the
+ * remembered cut with it (`mediaBlocksAtCut`), instead of applying it to a
+ * shorter prefix and replacing everything.
+ *
+ * Returns the same array reference when nothing was replaced.
+ */
+function enforceRequestMediaBudget(
+  messages: Message[],
+  maxTotalBytes: number,
+  opts: ImageGuardOptions,
+): Message[] {
+  const blocks = collectMediaBlocks(messages)
+  if (blocks.length === 0) return messages
+
+  const totalBefore = blocks.reduce((sum, block) => sum + block.base64Length, 0)
+  // The newest block is never replaced, whatever the remembered cut says.
+  const maxReplaced = blocks.length - 1
+  const cutIsStale = opts.mediaBlocksAtCut !== undefined && blocks.length < opts.mediaBlocksAtCut
+  const remembered = cutIsStale ? 0 : opts.minReplacedMediaBlocks ?? 0
+  let replaced = Math.min(remembered, maxReplaced)
+  let remaining = totalBefore - blocks
+    .slice(0, replaced)
+    .reduce((sum, block) => sum + block.base64Length, 0)
+
+  if (remaining > maxTotalBytes) {
+    const lowWater = Math.floor(maxTotalBytes / 2)
+    while (remaining > lowWater && replaced < maxReplaced) {
+      remaining -= blocks[replaced].base64Length
+      replaced++
+    }
+  }
+  if (replaced === 0) return messages
+
+  const replacedBlocksByMessage = new Map<number, Set<number>>()
+  for (const ref of blocks.slice(0, replaced)) {
+    const indexes = replacedBlocksByMessage.get(ref.messageIndex) ?? new Set<number>()
+    indexes.add(ref.blockIndex)
+    replacedBlocksByMessage.set(ref.messageIndex, indexes)
+  }
+
+  const next: Message[] = []
+  messages.forEach((msg, messageIndex) => {
+    const replacedIndexes = replacedBlocksByMessage.get(messageIndex)
+    if (!replacedIndexes || (msg.role !== 'user' && msg.role !== 'toolResult')) {
+      next.push(msg)
+      return
+    }
+    const label = msg.role === 'toolResult' ? `tool:${msg.toolName}` : 'user_input'
+    const content = (msg.content as (TextContent | ImageContent)[]).map((block, blockIndex) => {
+      if (!replacedIndexes.has(blockIndex)) return block
+      const media = block as ImageContent
+      return buildMediaBudgetPlaceholder({
+        label,
+        base64Length: typeof media.data === 'string' ? media.data.length : 0,
+        mimeType: media.mimeType,
+        budgetBytes: maxTotalBytes,
+      })
+    })
+    next.push({ ...msg, content })
+  })
+
+  try {
+    opts.onMediaBudgetTrim?.({
+      totalBefore,
+      totalAfter: remaining,
+      replacedBlocks: replaced,
+      mediaBlocks: blocks.length,
+    })
+  } catch { /* a listener must never break the request */ }
+
+  return next
 }
 
 /** @deprecated Old name for `scrubInvalidImages`; kept so existing imports work. */
