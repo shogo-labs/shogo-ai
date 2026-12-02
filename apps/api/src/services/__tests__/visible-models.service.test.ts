@@ -207,7 +207,7 @@ describe('resolveVisibleCatalogModels — unseeded DB (first-run fallback)', () 
     expect(ids).toContain('gpt-6-luna')
     expect(ids).toContain('claude-haiku-5-5')
     const gpt6 = models.find((model) => model.id === 'gpt-6-luna')
-    expect(gpt6?.reasoningEfforts).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh'])
+    expect(gpt6?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
     // Legacy catalog entries are a routing-only fallback, not listed.
     expect(ids).not.toContain('claude-3-haiku-20240307')
     expect(ids).not.toContain('claude-opus-5')
@@ -314,7 +314,7 @@ describe('resolveVisibleCatalogModels — cloud-proxy mode (mirrored catalog)', 
     ]
 
     const payload = await resolvePlatformVisibleModelsForRequest()
-    expect(payload.catalogModels[0]?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(payload.catalogModels[0]?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
   })
 })
 

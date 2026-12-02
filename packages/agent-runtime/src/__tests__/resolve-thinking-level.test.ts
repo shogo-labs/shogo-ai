@@ -36,7 +36,17 @@ describe('resolveThinkingLevel', () => {
 
   test('an explicit per-turn effort beats the configured default', () => {
     process.env.AGENT_THINKING_LEVEL = 'low'
-    expect(resolveThinkingLevel(undefined, 'medium', 'xhigh')).toBe('xhigh')
+    expect(resolveThinkingLevel('gpt-5.5', 'medium', 'xhigh')).toBe('xhigh')
+  })
+
+  test('maps provider values to Pi levels and rejects unsupported model values', () => {
+    expect(resolveThinkingLevel('gpt-6-sol', 'high', 'max')).toBe('minimal')
+    expect(resolveThinkingLevel('gpt-6-sol', 'high', 'minimal')).toBe('high')
+    expect(resolveThinkingLevel('gpt-6-astra', 'medium', 'none')).toBe('medium')
+  })
+
+  test('uses the resolved model when the session override is an alias', () => {
+    expect(resolveThinkingLevel('advanced', 'medium', 'max', 'gpt-6-sol')).toBe('minimal')
   })
 
   test('invalid per-turn values fall back to the configured model default', () => {

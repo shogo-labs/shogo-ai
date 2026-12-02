@@ -62,6 +62,8 @@ export interface ModelRoutingConfig {
   provider: string
   apiModel: string
   displayName: string
+  /** Provider-native effort values accepted for this configured model. */
+  reasoningEfforts?: string[]
   /** Set for `provider === 'custom'`: the OpenAI-compatible base URL. */
   baseUrl?: string
   /** Set for `provider === 'custom'`: the decrypted upstream API key. */
@@ -433,6 +435,9 @@ async function refresh(): Promise<void> {
         apiModel: row.apiModel,
         displayName: row.displayName,
         reasoningEffort: row.reasoningEffort ?? undefined,
+        reasoningEfforts: typeof modelCatalog.getSupportedReasoningEfforts === 'function'
+          ? modelCatalog.getSupportedReasoningEfforts(entry)
+          : [],
       }
       const capabilities =
         row.capabilities && typeof row.capabilities === 'object'

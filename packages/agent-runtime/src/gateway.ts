@@ -95,11 +95,15 @@ import {
   resolveModelId,
   getContextWindowTokens,
   getModelEntry,
+  getDynamicModel,
+  getPiThinkingLevelForEffort,
+  getSupportedReasoningEfforts,
   AGENT_MODE_DEFAULTS,
   setAgentModeOverrides,
   isAutoModel,
   isReasoningEffort,
   type ReasoningEffort,
+  type ModelEntry,
   modelSupportsVideoInput,
   AUTO_MODEL_ID,
   parseDynamicModelsEnv,
@@ -586,7 +590,8 @@ export function resolveThinkingLevel(
   modelOverride?: string,
   configThinkingLevel?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh',
   turnReasoningEffort?: unknown,
-): ReasoningEffort {
+  resolvedModelId?: string,
+): 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' {
   // Ollama models such as qwen2.5:3b do not accept provider reasoning
   // parameters. Local development must send a plain completion request even
   // when the shared Auto-mode defaults would normally choose medium thinking.
@@ -595,9 +600,28 @@ export function resolveThinkingLevel(
   if (modelOverride === 'basic') {
     return (process.env.AGENT_BASIC_THINKING_LEVEL as any) || 'medium'
   }
-  if (!isAutoModel(modelOverride ?? '') && isReasoningEffort(turnReasoningEffort)) return turnReasoningEffort
+  if (!isAutoModel(modelOverride ?? '') && isReasoningEffort(turnReasoningEffort)) {
+    const supported = getReasoningEffortsForModel(resolvedModelId ?? modelOverride)
+    const mapped = getPiThinkingLevelForEffort(turnReasoningEffort, supported)
+    if (mapped) return mapped
+  }
   if (configThinkingLevel) return configThinkingLevel
   return envLevel || 'medium'
+}
+
+function getReasoningEffortsForModel(modelId?: string): ReasoningEffort[] {
+  if (!modelId) return []
+  const dynamic = getDynamicModel(modelId)
+  const catalog = getModelEntry(modelId)
+  if (!dynamic) return catalog ? getSupportedReasoningEfforts(catalog) : []
+  return getSupportedReasoningEfforts({
+    provider: dynamic.provider as ModelEntry['provider'],
+    apiModel: dynamic.apiModel ?? catalog?.apiModel ?? modelId,
+    ...(Object.prototype.hasOwnProperty.call(dynamic, 'reasoningEfforts')
+      ? { reasoningEfforts: dynamic.reasoningEfforts }
+      : {}),
+    ...(catalog?.capabilities ? { capabilities: catalog.capabilities } : {}),
+  })
 }
 
 const AUTH_ERROR_PATTERNS = [
@@ -5109,8 +5133,16 @@ export class AgentGateway {
         sessionId !== 'chat' &&
         sessionId !== 'default' &&
         sessionId !== 'webhook'
+      const selectedReasoningEffort =
+        !autoRouting &&
+        !process.env.LOCAL_LLM_BASE_URL &&
+        isReasoningEffort(turnReasoningEffort) &&
+        getReasoningEffortsForModel(modelId).includes(turnReasoningEffort)
+          ? turnReasoningEffort
+          : undefined
       const extraHeaders: Record<string, string> | undefined = {
         ...(isRealChatSession ? { 'x-chat-session-id': sessionId } : {}),
+        ...(selectedReasoningEffort ? { 'x-shogo-reasoning-effort': selectedReasoningEffort } : {}),
         // SHO-417: the person this turn acts for, on the LLM call itself. The
         // proxy resolves the acting user from this ticket, so a turn started by
         // person A in a project whose token belongs to person B is still A's
@@ -5255,6 +5287,7 @@ export class AgentGateway {
           autoRouting ? undefined : session.modelOverride,
           autoRouting ? undefined : this.config.model.thinkingLevel,
           autoRouting ? undefined : turnReasoningEffort,
+          autoRouting ? undefined : modelId,
         ),
         signal: turnAbort.signal,
         inferenceRetry: { waker: retryWaker },

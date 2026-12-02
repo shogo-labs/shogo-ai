@@ -57,8 +57,6 @@ const MODEL_TIERS = new Set(['economy', 'standard', 'premium'])
 // (SHO-558).
 const MODEL_FAMILIES = new Set<string>(MODEL_FAMILIES_VALUES)
 const MODEL_GENERATIONS = new Set(['current', 'legacy'])
-const MODEL_REASONING_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh'])
-
 function hasValidReasoningEffortCapabilities(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return true
   const efforts = (raw as Record<string, unknown>).reasoningEfforts
@@ -736,7 +734,7 @@ export function adminModelCatalogRoutes() {
         ? Math.floor(body.maxOutputTokens)
         : 64000
 
-      if (body?.reasoningEffort != null && !MODEL_REASONING_EFFORTS.has(body.reasoningEffort)) {
+      if (body?.reasoningEffort != null && !isReasoningEffort(body.reasoningEffort)) {
         return c.json({ error: 'invalid reasoningEffort' }, 400)
       }
       if (!hasValidReasoningEffortCapabilities(body?.capabilities)) {
@@ -745,7 +743,7 @@ export function adminModelCatalogRoutes() {
       const description = typeof body?.description === 'string' && body.description.trim()
         ? body.description.trim()
         : null
-      const reasoningEffort = MODEL_REASONING_EFFORTS.has(body?.reasoningEffort) ? body.reasoningEffort : null
+      const reasoningEffort = isReasoningEffort(body?.reasoningEffort) ? body.reasoningEffort : null
 
       // Fill pricing + context window from the LiteLLM catalog (then per-family
       // bucket) for any field the admin didn't supply, so a manually-added
@@ -849,10 +847,10 @@ export function adminModelCatalogRoutes() {
         data.contextWindow = sanitizeContextWindow(body.contextWindow)
       }
       if ('reasoningEffort' in (body ?? {})) {
-        if (body.reasoningEffort != null && !MODEL_REASONING_EFFORTS.has(body.reasoningEffort)) {
+        if (body.reasoningEffort != null && !isReasoningEffort(body.reasoningEffort)) {
           return c.json({ error: 'invalid reasoningEffort' }, 400)
         }
-        data.reasoningEffort = MODEL_REASONING_EFFORTS.has(body.reasoningEffort) ? body.reasoningEffort : null
+        data.reasoningEffort = isReasoningEffort(body.reasoningEffort) ? body.reasoningEffort : null
       }
       for (const key of ['inputPerMillion', 'cachedInputPerMillion', 'cacheWritePerMillion', 'outputPerMillion'] as const) {
         if (body?.[key] !== undefined) data[key] = sanitizePrice(body[key])

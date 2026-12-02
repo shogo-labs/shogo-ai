@@ -17,11 +17,13 @@ import {
 
 const EFFORT_LABEL: Record<ReasoningEffort, string> = {
   off: "Off",
+  none: "None",
   minimal: "Minimal",
   low: "Low",
   medium: "Medium",
   high: "High",
-  xhigh: "Max",
+  xhigh: "Xhigh",
+  max: "Max",
 }
 
 interface ComposerReasoningEffortPickerProps {
@@ -45,8 +47,9 @@ export function ComposerReasoningEffortPicker({
   const model = models.find((candidate) => candidate.id === modelId)
   if (!model || !model.reasoningEfforts?.length) return null
   const efforts = model.reasoningEfforts
+  const activeEffort = selectedEffort && efforts.includes(selectedEffort) ? selectedEffort : undefined
 
-  const currentLabel = selectedEffort ? EFFORT_LABEL[selectedEffort] : "Default"
+  const currentLabel = activeEffort ? EFFORT_LABEL[activeEffort] : "Default"
   const options: Array<{ value: ReasoningEffort | null; label: string }> = [
     { value: null, label: "Default" },
     ...efforts.map((effort) => ({ value: effort, label: EFFORT_LABEL[effort] })),
@@ -78,7 +81,7 @@ export function ComposerReasoningEffortPicker({
       <PopoverContent className="w-[164px] p-1 rounded-xl">
         <View className="gap-0.5">
           {options.map((option) => {
-            const selected = option.value === (selectedEffort ?? null)
+            const selected = option.value === (activeEffort ?? null)
             return (
               <Pressable
                 key={option.value ?? "default"}

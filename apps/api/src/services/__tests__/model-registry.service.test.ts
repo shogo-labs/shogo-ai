@@ -230,8 +230,8 @@ describe('model-registry.service', () => {
       },
     ]) as Array<Record<string, unknown>>
 
-    expect(cloudModels[0]?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh'])
-    expect(cloudModels[1]?.reasoningEfforts).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh'])
+    expect(cloudModels[0]?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    expect(cloudModels[1]?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
     // A configured default is not proof that an arbitrary custom endpoint
     // accepts user-selected effort values.
     expect(cloudModels[2]).not.toHaveProperty('reasoningEfforts')

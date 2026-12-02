@@ -12,7 +12,7 @@ const models = [
     id: "gpt-6-sol",
     displayName: "GPT-6 Sol",
     reasoningEffort: "high",
-    reasoningEfforts: ["minimal", "low", "medium", "high", "xhigh"],
+    reasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
   },
   {
     id: "hoshi-model",
@@ -77,7 +77,8 @@ describe("ComposerReasoningEffortPicker", () => {
     expect(screen.getByTestId("reasoning-effort-picker-trigger").textContent).toContain("High")
     fireEvent.click(screen.getByTestId("reasoning-effort-picker-trigger"))
     expect(screen.getByTestId("reasoning-effort-picker-default").textContent).toContain("Default")
-    expect(screen.getByTestId("reasoning-effort-picker-xhigh").textContent).toContain("Max")
+    expect(screen.getByTestId("reasoning-effort-picker-xhigh").textContent).toContain("Xhigh")
+    expect(screen.getByTestId("reasoning-effort-picker-max").textContent).toContain("Max")
     fireEvent.click(screen.getByTestId("reasoning-effort-picker-low"))
     expect(onSelect).toHaveBeenCalledWith("gpt-6-sol", "low")
   })
@@ -97,6 +98,18 @@ describe("ComposerReasoningEffortPicker", () => {
     expect(defaultOption.getAttribute("aria-pressed")).toBe("true")
     fireEvent.click(defaultOption)
     expect(onSelect).toHaveBeenCalledWith("gpt-6-sol", null)
+  })
+
+  test("shows Default for a saved effort the model no longer supports", () => {
+    render(
+      createElement(ComposerReasoningEffortPicker, {
+        modelId: "gpt-6-sol",
+        selectedEffort: "minimal",
+        onSelect: () => {},
+      }),
+    )
+
+    expect(screen.getByTestId("reasoning-effort-picker-trigger").textContent).toContain("Default")
   })
 
   test("is hidden for Auto and models without selectable efforts", () => {

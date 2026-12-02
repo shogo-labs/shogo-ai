@@ -1956,9 +1956,13 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const selectedModel = isModelControlled
     ? controlledSelectedModel
     : internalSelectedModel
-  const selectedReasoningEffort =
+  const storedReasoningEffort =
     composerRecord?.reasoningEffortsByModel?.[selectedModel] ??
     (composerRecord?.model === selectedModel ? composerRecord.reasoningEffort : undefined)
+  const selectedReasoningEffort = storedReasoningEffort &&
+    resolveReasoningEfforts(selectedModel).includes(storedReasoningEffort)
+      ? storedReasoningEffort
+      : undefined
 
   const handleReasoningEffortChange = useCallback(
     (modelId: string, effort: ReasoningEffort | null) => {

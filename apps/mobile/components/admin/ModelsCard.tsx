@@ -39,7 +39,7 @@ import {
   AlertTriangle,
 } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
-import { MODEL_FAMILIES, getModelFamily, type ModelFamily } from '@shogo/model-catalog'
+import { MODEL_FAMILIES, REASONING_EFFORTS, getModelFamily, type ModelFamily } from '@shogo/model-catalog'
 import {
   PlatformApi,
   type ModelProvider,
@@ -83,7 +83,7 @@ const MODEL_TIER_OPTIONS = ['economy', 'standard', 'premium'] as const
 // the form can never offer a family the save rejects (SHO-558).
 const MODEL_FAMILY_OPTIONS = MODEL_FAMILIES
 const MODEL_GENERATION_OPTIONS = ['current', 'legacy'] as const
-const MODEL_REASONING_EFFORT_OPTIONS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const
+const MODEL_REASONING_EFFORT_OPTIONS = REASONING_EFFORTS
 
 type ReasoningEffortOption = (typeof MODEL_REASONING_EFFORT_OPTIONS)[number]
 type FamilyOption = ModelFamily

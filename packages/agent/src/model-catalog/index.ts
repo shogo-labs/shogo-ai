@@ -24,6 +24,7 @@ export {
   AUTO_MODEL_ID,
   OPENROUTER_MODEL_PREFIX,
   MODEL_FAMILIES,
+  REASONING_EFFORTS,
   type ModelEntry,
   type ImageModelEntry,
   type ImageModelCapabilities,
@@ -52,7 +53,11 @@ export {
 export {
   getGoogleThinkingEfforts,
   getSupportedReasoningEfforts,
+  getPiThinkingLevelForEffort,
+  getPiThinkingLevelMap,
   isReasoningEffort,
+  type PiThinkingLevel,
+  type PiThinkingLevelMap,
 } from './reasoning-efforts'
 
 export {

@@ -98,12 +98,12 @@ export interface ModelCapabilities {
 }
 
 /**
- * Reasoning / thinking effort applied when the model runs. Mirrors the
- * agent loop's `ThinkingLevel`. `xhigh` is the deepest budget; `off`
- * disables extended thinking. Admin-configurable per model and surfaced
- * (as a label) in the user picker.
+ * Provider effort accepted by a model. `none` and `max` are distinct from
+ * Shogo's legacy `off` and `xhigh` values; model catalogs list only the
+ * provider's documented choices. `Default` is represented by no value.
  */
-export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+export const REASONING_EFFORTS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 export interface ModelEntry {
   id: string

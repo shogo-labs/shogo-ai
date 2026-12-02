@@ -70,6 +70,7 @@ import {
   OPENROUTER_MODEL_PREFIX,
   resolveAgentModeDefault,
   getMaxOutputTokens,
+  getSupportedReasoningEfforts,
   modelSupportsAudioInput,
   modelSupportsVideoInput,
   isLiveModel,
@@ -222,6 +223,8 @@ export interface ModelConfig {
   authStyle?: 'bearer' | 'api-key-header'
   /** Model-configured reasoning effort, used by upstreams such as DeepSeek. */
   reasoningEffort?: string
+  /** Documented provider-native effort choices for this model. */
+  reasoningEfforts?: string[]
   /** Optional upstream identifier for provider-specific body compatibility. */
   upstream?: string
   /** Pre-first-byte failover target (DeepSeek direct while Hoshi 2.0 is on OpenRouter). */
@@ -241,6 +244,7 @@ for (const entry of Object.values(MODEL_CATALOG)) {
     provider: entry.provider,
     apiModel: entry.apiModel,
     displayName: entry.displayName,
+    reasoningEfforts: getSupportedReasoningEfforts(entry),
   }
 }
 
@@ -288,6 +292,7 @@ export function resolveModel(model: string): ModelConfig | null {
       apiKey: dbRouting.apiKey,
       authStyle: dbRouting.authStyle,
       reasoningEffort: dbRouting.reasoningEffort,
+      reasoningEfforts: dbRouting.reasoningEfforts,
       upstream: dbRouting.upstream,
       fallback: dbRouting.fallback,
       openrouterProvider: dbRouting.openrouterProvider,
@@ -3036,14 +3041,15 @@ export function bridgeVideoContentBlocks(
  *     "$GOOGLE_BASE_URL/chat/completions"
  */
 /** Map a caller's reasoning effort onto a `thinking_level` the model accepts. */
-export function googleThinkingLevel(apiModel: string, effort?: string): string {
-  const levels = getGoogleThinkingEfforts(apiModel)
+export function googleThinkingLevel(apiModel: string, effort?: string, supportedEfforts?: readonly string[]): string {
+  const levels = supportedEfforts ?? getGoogleThinkingEfforts(apiModel)
+  if (levels.length === 0) return 'medium'
   const lowest = levels[0] ?? 'low'
   const requested = (effort ?? 'medium').trim().toLowerCase()
   if (requested === 'off' || requested === 'none') return lowest
   if (requested === 'minimal') return levels.includes('minimal') ? 'minimal' : lowest
   if (requested === 'xhigh') return levels.includes('xhigh') ? 'xhigh' : 'high'
-  return levels.includes(requested as (typeof levels)[number]) ? requested : 'medium'
+  return levels.includes(requested) ? requested : levels.includes('medium') ? 'medium' : lowest
 }
 
 export function buildOpenAICompatibleBody(
@@ -3053,6 +3059,11 @@ export function buildOpenAICompatibleBody(
 ): Record<string, unknown> {
   const { max_tokens, ...rest } = request
   const body: Record<string, unknown> = { ...rest, model: modelConfig.apiModel, ...extra }
+  if (request.reasoning_effort !== undefined &&
+      modelConfig.reasoningEfforts &&
+      !modelConfig.reasoningEfforts.includes(request.reasoning_effort)) {
+    delete body.reasoning_effort
+  }
   // OpenRouter honors Anthropic-style markers for the models that cache;
   // other OpenAI-compatible upstreams get the payload shape they always had.
   if (!isOpenRouterHost(modelConfig)) {
@@ -3100,12 +3111,16 @@ export function buildOpenAICompatibleBody(
     // `modelConfig.reasoningEffort` only carries a value for DB-routed rows, so
     // fall back to the merged catalog entry: it is the same table the picker
     // reads, and it is what keeps Flash-Lite on `minimal`.
+    const supportedEfforts: readonly string[] = modelConfig.reasoningEfforts ?? getGoogleThinkingEfforts(modelConfig.apiModel)
     const catalogEffort = modelConfig.reasoningEffort ?? getMergedModelEntrySync(modelConfig.apiModel)?.reasoningEffort
+    const explicitEffort = [
+      providerOptions?.shogo?.reasoning_effort,
+      typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined,
+    ].find((effort): effort is string => typeof effort === 'string' && supportedEfforts.includes(effort))
     const requestedEffort =
-      providerOptions?.shogo?.reasoning_effort ??
-      (typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined) ??
-      catalogEffort ??
-      'medium'
+      explicitEffort ??
+      (catalogEffort && supportedEfforts.includes(catalogEffort) ? catalogEffort : undefined) ??
+      (supportedEfforts.includes('medium') ? 'medium' : supportedEfforts[0] ?? 'medium')
 
     delete body.store
     delete body.providerOptions
@@ -3115,6 +3130,13 @@ export function buildOpenAICompatibleBody(
     // ("Expected one of either reasoning_effort or custom thinking_config;
     // found both"), so the level is the only control we send.
     delete body.reasoning_effort
+
+    if (supportedEfforts.length === 0) {
+      if (Array.isArray(body.messages)) {
+        body.messages = applyGoogleThoughtSignatures(body.messages as any[])
+      }
+      return body
+    }
 
     // Thinking cannot be turned off on Gemini 3 and newer, and a turn that
     // thinks with no summaries is a user staring at an empty bubble until the
@@ -3138,7 +3160,7 @@ export function buildOpenAICompatibleBody(
         ...existingGoogle,
         thinking_config: {
           ...existingThinking,
-          thinking_level: googleThinkingLevel(modelConfig.apiModel, requestedEffort),
+          thinking_level: googleThinkingLevel(modelConfig.apiModel, requestedEffort, supportedEfforts),
           include_thoughts: true,
         },
       },
@@ -3293,6 +3315,7 @@ function fallbackModelConfig(modelConfig: ModelConfig): ModelConfig | null {
     apiKey: fallback.apiKey,
     authStyle: fallback.authStyle,
     reasoningEffort: modelConfig.reasoningEffort,
+    reasoningEfforts: modelConfig.reasoningEfforts,
     upstream: modelConfig.upstream,
   }
 }
@@ -3731,13 +3754,21 @@ function budgetTokensToEffort(budgetTokens: number | undefined): 'low' | 'medium
  * Since the proxy is the boundary that knows the real `apiModel`, both fixes
  * live here. Idempotent. Mutates `parsed` in place.
  */
-function normalizeThinkingForModel(parsed: any, apiModel: string): void {
+function normalizeThinkingForModel(
+  parsed: any,
+  apiModel: string,
+  requestedEffort?: string,
+  supportedEfforts: readonly string[] = [],
+): void {
   const thinking = parsed?.thinking
   if (!thinking || typeof thinking !== 'object') return
   if (!supportsAdaptiveThinking(apiModel)) return
+  const selectedEffort = requestedEffort && supportedEfforts.includes(requestedEffort)
+    ? requestedEffort
+    : undefined
 
   if (thinking.type === 'enabled') {
-    const effort = budgetTokensToEffort(thinking.budget_tokens)
+    const effort = selectedEffort ?? budgetTokensToEffort(thinking.budget_tokens)
     parsed.thinking = {
       type: 'adaptive',
       display: thinking.display ?? 'summarized',
@@ -3747,6 +3778,9 @@ function normalizeThinkingForModel(parsed: any, apiModel: string): void {
   }
 
   if (thinking.type === 'adaptive') {
+    if (selectedEffort) {
+      parsed.output_config = { ...(parsed.output_config ?? {}), effort: selectedEffort }
+    }
     // Surface summarized reasoning unless the caller explicitly chose a mode.
     // Without this, Opus 4.7/4.8 omit thinking content by default.
     if (thinking.display === undefined) {
@@ -6909,7 +6943,12 @@ export function aiProxyRoutes() {
       // upstream model requires it. DB models reach pi-ai as an opaque UUID, so
       // it can't detect adaptive thinking and emits the legacy budget-based
       // `thinking.type: "enabled"` block, which Opus 4.6+/Sonnet 4.6 reject.
-      normalizeThinkingForModel(parsed, parsed.model)
+      normalizeThinkingForModel(
+        parsed,
+        parsed.model,
+        c.req.header('x-shogo-reasoning-effort'),
+        resolvedModelConfig?.reasoningEfforts ?? [],
+      )
 
       // Split system prompt at CACHE_BOUNDARY so Anthropic can cache the stable
       // prefix independently. The agent-runtime embeds <|CACHE_BOUNDARY|> between

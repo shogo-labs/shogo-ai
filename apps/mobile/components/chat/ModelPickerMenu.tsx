@@ -46,21 +46,25 @@ import { Popover, PopoverBackdrop, PopoverContent } from "@/components/ui/popove
 /** Compact label shown on each row (right side). */
 const EFFORT_SHORT: Record<ReasoningEffort, string> = {
   off: "Instant",
+  none: "None",
   minimal: "Fast",
   low: "Fast",
   medium: "Medium",
   high: "High",
-  xhigh: "Max",
+  xhigh: "Xhigh",
+  max: "Max",
 }
 
 /** Word used in the info panel ("medium effort"). */
 const EFFORT_WORD: Record<ReasoningEffort, string> = {
   off: "no",
+  none: "no",
   minimal: "minimal",
   low: "low",
   medium: "medium",
   high: "high",
-  xhigh: "maximum",
+  xhigh: "extra high",
+  max: "maximum",
 }
 
 function formatContextWindow(tokens?: number): string | null {

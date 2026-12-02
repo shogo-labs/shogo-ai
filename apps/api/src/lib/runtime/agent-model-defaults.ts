@@ -12,6 +12,7 @@
 import {
   getAgentModeOverrides,
   getAutoTierOverrides,
+  getSupportedReasoningEfforts,
   inferProviderFromModel,
   resolveAgentModeDefault,
 } from '@shogo/model-catalog'
@@ -285,7 +286,7 @@ export function serializeModelEntryEnv(entry: AgentModelEntry | undefined): stri
  */
 export function serializeModelRegistryEnv(): string | undefined {
   const seen = new Set<string>()
-  const out: Array<{ id: string; provider: string; apiModel?: string; contextWindow?: number; maxOutputTokens?: number; supportsVideoInput?: boolean }> = []
+  const out: Array<{ id: string; provider: string; apiModel?: string; reasoningEfforts: string[]; contextWindow?: number; maxOutputTokens?: number; supportsVideoInput?: boolean }> = []
   const entries = [
     ...(modelRegistryService.getDbModelEntriesSync?.() ?? []),
     ...(modelRegistryService.getCloudModelEntriesSync?.() ?? []),
@@ -297,6 +298,9 @@ export function serializeModelRegistryEnv(): string | undefined {
       id: entry.id,
       provider: entry.provider,
       ...(entry.apiModel ? { apiModel: entry.apiModel } : {}),
+      // The API's registry is authoritative for a DB/cloud model. Preserve an
+      // empty list too so the runtime doesn't infer support the picker hid.
+      reasoningEfforts: getSupportedReasoningEfforts(entry),
       ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
       ...(entry.maxOutputTokens ? { maxOutputTokens: entry.maxOutputTokens } : {}),
       ...(entry.capabilities?.supportsVideoInput === true ? { supportsVideoInput: true } : {}),

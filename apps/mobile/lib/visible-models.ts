@@ -22,11 +22,9 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { PlatformApi, type ResolvedVisibleModels } from '@shogo-ai/sdk'
-import { AUTO_MODEL_ID, resolveModelId, type ModelTier } from '@shogo/model-catalog'
+import { AUTO_MODEL_ID, resolveModelId, type ModelTier, type ReasoningEffort } from '@shogo/model-catalog'
 import { createHttpClient } from './api'
 import { getActiveWorkspaceId } from './workspace-store'
-
-export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 
 export interface PickerModel {
   id: string
