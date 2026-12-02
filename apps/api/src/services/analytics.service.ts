@@ -70,10 +70,12 @@ import {
  * Refused AI rows keep counting their provider cost (SHO-599). One definition
  * for the three cost statements, so they cannot drift.
  *
- * `prefix` is the table alias of the statement the fragment goes into (`t.` in
- * the per-event queries, empty in the grouped one).
+ * `alias` is the table alias of the statement the fragment goes into (`t` in
+ * the per-event queries, empty in the grouped one); the dot is added here so a
+ * caller cannot produce `t"source"`.
  */
-function refusedZeroCostSql(prefix = 't.'): string {
+function refusedZeroCostSql(alias = 't'): string {
+  const prefix = alias ? `${alias}.` : ''
   const types = REFUSED_ZERO_COST_ACTION_TYPES.map((type) => `'${type}'`).join(', ')
   return `(${prefix}"source" = 'refused' AND ${prefix}"actionType" IN (${types}))`
 }

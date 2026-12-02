@@ -225,3 +225,74 @@ describe('subdomain-router worker: region-stamped knative backend', () => {
     expect(calls[0].init?.cf?.resolveOverride).toBeUndefined()
   })
 })
+
+/**
+ * SHO-670: a published site whose owner's wallet refuses the hosting charge is
+ * replaced at the edge by a "paused, billing" page once the unpaid stretch
+ * outlives the grace period. The API writes `paused:<subdomain>` = `billing`
+ * into the SERVER_BACKED namespace; the Worker answers 503 before it wakes,
+ * proxies, or serves anything — for a platform subdomain and for a custom
+ * hostname alike (a custom host resolves to the subdomain first).
+ */
+describe('subdomain-router worker: refused-wallet pause', () => {
+  const pausedEnv = {
+    ...env,
+    SERVER_BACKED: kv({ acme: 'knative', 'paused:acme': 'billing' }),
+  }
+
+  test('a platform subdomain serves the paused page instead of the app', async () => {
+    const worker = await loadWorker()
+    mockFetch()
+    const res = await worker.fetch(new Request('https://acme.shogo.one/', { headers: { accept: 'text/html' } }), pausedEnv)
+    expect(res.status).toBe(503)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    expect(res.headers.get('retry-after')).toBe('300')
+    expect(res.headers.get('cache-control')).toBe('no-store')
+    const body = await res.text()
+    expect(body).toContain('This site is paused')
+    expect(body).toContain('billing needs attention')
+    // Nothing was woken or proxied: the page replaces the app at the edge.
+    expect(calls).toHaveLength(0)
+  })
+
+  test('/api/* answers JSON { error: site_paused } with the reason', async () => {
+    const worker = await loadWorker()
+    mockFetch()
+    const res = await worker.fetch(new Request('https://acme.shogo.one/api/schedule'), pausedEnv)
+    expect(res.status).toBe(503)
+    expect(res.headers.get('content-type')).toContain('application/json')
+    expect(await res.json()).toEqual({ error: 'site_paused', reason: 'billing' })
+    expect(calls).toHaveLength(0)
+  })
+
+  test('a custom hostname is paused through its subdomain', async () => {
+    const worker = await loadWorker()
+    mockFetch()
+    const res = await worker.fetch(
+      new Request('https://acme.example/api/schedule'),
+      pausedEnv,
+    )
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: 'site_paused', reason: 'billing' })
+    expect(calls).toHaveLength(0)
+  })
+
+  test('no marker means the site is served exactly as before', async () => {
+    const worker = await loadWorker()
+    mockFetch()
+    const res = await worker.fetch(new Request('https://acme.shogo.one/api/schedule'), env)
+    expect(res.status).toBe(200)
+    expect(calls[0].url).toBe('https://acme.shogo.one/api/schedule')
+  })
+
+  test('a missing SERVER_BACKED binding fails open: the app still serves', async () => {
+    const worker = await loadWorker()
+    mockFetch()
+    const res = await worker.fetch(
+      new Request('https://acme.shogo.one/api/schedule'),
+      { ...env, SERVER_BACKED: undefined },
+    )
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(1)
+  })
+})
