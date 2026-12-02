@@ -92,6 +92,10 @@ mock.module('../../lib/cloudflare-server-backed-kv', () => ({
   setServerBackedFlag: async () => true,
   clearServerBackedFlag: async () => true,
   getServerBackedKvConfig: () => null,
+  // `published-ops.service.ts` imports these statically for the refused-wallet
+  // path (SHO-670), so the mock has to carry them or the import itself throws.
+  setPublishedPaused: async () => true,
+  clearPublishedPaused: async () => true,
 }))
 
 // detectServerBacked() fetches `${podUrl}/agent/server-info`. Make it report
