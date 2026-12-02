@@ -45,6 +45,122 @@ export interface StallRecoveryGateInput {
   recoveredTurnId: string | null
   renderDepthErrorTurnId: string | null
   userInitiatedStop: boolean
+  /** Recoveries already started for `recoveredTurnId`. */
+  recoveriesThisTurn?: number
+  /** `lastSeq` when the previous recovery for this turn started. */
+  seqAtLastRecovery?: number | null
+  /** `lastSeq` now. */
+  lastSeq?: number | null
+  maxRecoveriesPerTurn?: number
+}
+
+/**
+ * How many times one turn may be recovered automatically. A long reply on a
+ * phone network can drop more than once; the old once-per-turn latch left the
+ * second drop on the Retry banner (Sentry JAVASCRIPT-REACT-46 / ANDROID-5 /
+ * IOS-4, `recovered: false`, lastSeq in the thousands).
+ */
+export const MAX_RECOVERIES_PER_TURN = 3
+
+/** A status the runtime reported for a turn that is no longer running. */
+export function turnEndedOnServer(turnStatus: ChatTurnStatus): boolean {
+  return turnStatus === "completed" || turnStatus === "failed" || turnStatus === "aborted"
+}
+
+export type StallTripDecision =
+  /** The runtime is still running this turn — give it a fresh window. */
+  | "stay-attached"
+  /** The runtime is running it but this body is dead — reattach, no banner. */
+  | "stop-and-reattach"
+  /** The turn already ended server-side — drop the dead body and paint history. */
+  | "stop-and-reload"
+  /**
+   * The runtime answered and holds no turn for this session (404/204): the
+   * turn is not running there. Drop the body, paint saved history, and only
+   * offer Retry if history has no reply for the prompt.
+   */
+  | "stop-and-verify"
+  /** Nothing confirmed the turn is alive — break the wedge and offer Retry. */
+  | "stop"
+
+/**
+ * How many consecutive trips a single turn may be kept alive for. One full
+ * fresh window absorbs a slow first byte; a second window of complete silence
+ * while the runtime still reports the turn running means the body this device
+ * is reading is dead, so the panel drops it and reattaches from the buffer
+ * instead of waiting on a socket that will never deliver.
+ */
+export const DEFAULT_STALL_KEEP_ALIVES = 1
+
+export interface StallTripInput {
+  turnStatus: ChatTurnStatus
+  /** Whether the `/turn` probe was answered at all (see `ChatTurnSnapshot`). */
+  answered: boolean
+  /** Trips already kept alive for this same turn. */
+  keptAlive?: number
+  /** Budget before the body is declared dead. Defaults to {@link DEFAULT_STALL_KEEP_ALIVES}. */
+  maxKeptAlive?: number
+}
+
+/**
+ * What the stall watchdog should do once its threshold has passed and the
+ * `/turn` probe has answered.
+ *
+ * The watchdog used to call `stop()` the moment client-side time crossed the
+ * threshold, without asking the server anything. Every trip it recorded sat at
+ * roughly threshold + one 15 s tick (~133 s against the 120 s `submitted`
+ * threshold), which is exactly what a healthy turn looks like when the runtime
+ * has not written a byte yet (cold pod, large prompt build, provider TTFB) or
+ * when the socket died without an error. Aborting those turns is how a live
+ * reply turned into "Runtime unreachable — tap retry" on web, iOS and Android.
+ *
+ * So: `active` keeps the turn (and only resets the window), a terminal status
+ * reloads what the server already saved, and only an unanswered probe — where
+ * nothing says the turn is alive — falls back to the old hard stop.
+ */
+export function decideStallTrip({
+  turnStatus,
+  answered,
+  keptAlive = 0,
+  maxKeptAlive = DEFAULT_STALL_KEEP_ALIVES,
+}: StallTripInput): StallTripDecision {
+  if (turnStatus === "active") {
+    return keptAlive >= maxKeptAlive ? "stop-and-reattach" : "stay-attached"
+  }
+  if (answered && turnEndedOnServer(turnStatus)) return "stop-and-reload"
+  if (answered && turnStatus === "unknown") return "stop-and-verify"
+  return "stop"
+}
+
+export type StallGiveUpOutcome =
+  /** The runtime says the turn ended: its reply (or failure) is saved. */
+  | "reload-history"
+  /**
+   * The runtime answered that it has no turn for this session. The turn is
+   * not running anywhere this client can reattach to; its reply is usually
+   * already saved (the buffer is evicted after the grace window), so paint
+   * history and show Retry only when history still ends on the prompt.
+   */
+  | "reload-then-check-reply"
+  /** Nothing answered: the runtime may still be running it, so offer Retry. */
+  | "show-retry"
+
+/**
+ * What the bounded recovery poll does once it gives up. Every answered probe
+ * that reads "no turn here" used to end on the Retry banner after ~50 s, even
+ * when the reply was already saved (Sentry chat_stall_recovery_gave_up with
+ * probeAnswered=true on REACT-5Z / ANDROID-V / IOS-S / DESKTOP-15).
+ */
+export function decideStallGiveUp({
+  turnStatus,
+  answered,
+}: {
+  turnStatus: ChatTurnStatus
+  answered: boolean
+}): StallGiveUpOutcome {
+  if (!answered) return "show-retry"
+  if (turnEndedOnServer(turnStatus)) return "reload-history"
+  return "reload-then-check-reply"
 }
 
 /**
@@ -58,10 +174,24 @@ export function shouldAutoRecoverStalledTurn({
   recoveredTurnId,
   renderDepthErrorTurnId,
   userInitiatedStop,
+  recoveriesThisTurn,
+  seqAtLastRecovery,
+  lastSeq,
+  maxRecoveriesPerTurn,
 }: StallRecoveryGateInput): boolean {
   if (!stalledTurnId || userInitiatedStop) return false
   if (renderDepthErrorTurnId === stalledTurnId) return false
-  return recoveredTurnId !== stalledTurnId
+  if (recoveredTurnId !== stalledTurnId) return true
+  // The same turn dropped again. Recover once more only if the last recovery
+  // delivered frames (the seq moved), so a turn that cannot be reattached
+  // never loops.
+  const budget = maxRecoveriesPerTurn ?? MAX_RECOVERIES_PER_TURN
+  if ((recoveriesThisTurn ?? 1) >= budget) return false
+  return (
+    typeof lastSeq === "number" &&
+    typeof seqAtLastRecovery === "number" &&
+    lastSeq > seqAtLastRecovery
+  )
 }
 
 /**

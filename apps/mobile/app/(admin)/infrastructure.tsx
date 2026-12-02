@@ -12,7 +12,6 @@ import {
   TextInput,
   ScrollView,
   Pressable,
-  ActivityIndicator,
   RefreshControl,
   Alert,
   useWindowDimensions,
@@ -38,6 +37,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { cn } from '@shogo/shared-ui/primitives'
 import { API_URL } from '../../lib/api'
 import { nativeActivePill } from '../../lib/native-active-shadow'
+import { errorMessage } from '../../lib/error-message'
+import { Spinner } from '@/components/ui/spinner'
 
 const LOCAL_API_BASE = `${API_URL}/api/admin`
 const AUTO_REFRESH_INTERVAL = 15_000
@@ -225,7 +226,7 @@ async function saveInfraSettings(apiBase: string, patch: Partial<InfraSettings>)
     if (!res.ok) return { ok: false, error: json.error || 'Failed to save' }
     return { ok: true, config: json.config }
   } catch (err: any) {
-    return { ok: false, error: err.message }
+    return { ok: false, error: errorMessage(err) }
   }
 }
 
@@ -244,12 +245,21 @@ interface MetalHostLive {
   meshIp: string
   agentPort: number
   capacity: { poolSize: number; memMiB: number; vcpus: number }
-  load: { available: number; assigned: number; suspended: number }
+  load: {
+    available: number
+    assigned: number
+    suspended: number
+    /** Residency split (SHO-444): active holds a slot, evictable is warm but free. */
+    active?: number
+    evictable?: number
+  }
   disk?: { totalBytes: number; freeBytes: number; usedPct: number; cacheBytes: number; localCount: number }
   live: boolean
   overWatermark: boolean
   cordoned: boolean
   utilPct: number
+  /** Same as utilPct, over ACTIVE VMs only (SHO-444). */
+  activeUtilPct?: number
 }
 
 interface MetalFleetHostRow {
@@ -276,7 +286,21 @@ interface MetalFleetData {
   defaults: { plan: string; os: string; billing: string; swapGiB: number }
   burst: { enabled: boolean; plan: string; maxPerRegion: number; scaleUpUtilPct: number; scaleDownUtilPct: number; cooldownSec: number }
   hosts: MetalFleetHostRow[]
-  regions: Record<string, { hosts: number; live: number; assigned: number; poolSize: number; utilPct: number }>
+  regions: Record<
+    string,
+    {
+      hosts: number
+      live: number
+      assigned: number
+      /** Residency split (SHO-444). Absent on an older API. */
+      active?: number
+      evictable?: number
+      poolSize: number
+      utilPct: number
+      /** Same as utilPct, over ACTIVE VMs only. Absent on an older API. */
+      assignedUtilPct?: number
+    }
+  >
   stats: { assigned: number; resumed: number; coldMiss: number; hostErrors: number; noHost: number; snapshotHitRate: number | null }
   config: { hostTtlMs: number; assignTimeoutMs: number; diskHighPct: number }
   drift: { missing: string[]; unmanaged: string[] }
@@ -533,7 +557,7 @@ function InfraHistoryChart({
   if (loading) {
     return (
       <View className="h-40 items-center justify-center">
-        <ActivityIndicator size="small" />
+        <Spinner size="small" />
       </View>
     )
   }
@@ -684,6 +708,7 @@ function MetalFleetPanel({
             <Globe size={11} className="text-blue-400" />
             <Text className="text-[11px] text-muted-foreground">
               {region.toUpperCase()}: {r.live} hosts · {r.utilPct}% util
+              {typeof r.active === 'number' ? ` (${r.active} active · ${r.evictable ?? 0} evictable)` : ''}
             </Text>
           </View>
         ))}
@@ -752,7 +777,7 @@ function MetalFleetPanel({
                       )}
                     >
                       {cordoning === h.hostId ? (
-                        <ActivityIndicator size="small" />
+                        <Spinner size="small" />
                       ) : (
                         <Text className={cn('text-[10px] font-medium', h.cordoned ? 'text-green-400' : 'text-amber-400')}>
                           {h.cordoned ? 'Uncordon' : 'Drain'}
@@ -802,7 +827,7 @@ function MetalFleetPanel({
                       className="flex-row items-center gap-1 px-3 py-1.5 rounded-md bg-primary/10 border border-primary/20"
                     >
                       {savingConfig === h.hostId ? (
-                        <ActivityIndicator size="small" />
+                        <Spinner size="small" />
                       ) : (
                         <>
                           <Save size={12} className="text-primary" />
@@ -821,6 +846,14 @@ function MetalFleetPanel({
                       {live.load.assigned}/{live.capacity.poolSize} assigned ({live.utilPct}%)
                     </Text>
                   </View>
+                  {typeof live.load.active === 'number' && (
+                    <View className="flex-row items-center gap-1">
+                      <Box size={10} className="text-amber-400" />
+                      <Text className="text-[10px] text-muted-foreground">
+                        {live.load.active} active · {live.load.evictable ?? 0} evictable
+                      </Text>
+                    </View>
+                  )}
                   <View className="flex-row items-center gap-1">
                     <Activity size={10} className="text-green-400" />
                     <Text className="text-[10px] text-muted-foreground">{live.load.available} warm · {live.load.suspended} susp</Text>
@@ -924,7 +957,7 @@ function PromotedPodTable({
                 className="px-2 py-1 bg-red-500/10 border border-red-500/20 rounded-md"
               >
                 {evicting === pod.projectId ? (
-                  <ActivityIndicator size="small" />
+                  <Spinner size="small" />
                 ) : (
                   <Text className="text-[10px] text-red-400 font-medium">Evict</Text>
                 )}
@@ -1108,7 +1141,7 @@ function InfraSettingsPanel({
           )}
         >
           {saving ? (
-            <ActivityIndicator size="small" />
+            <Spinner size="small" />
           ) : (
             <Save size={13} className="text-primary-foreground" />
           )}
@@ -1286,7 +1319,7 @@ export default function InfrastructurePage() {
   if (loading) {
     return (
       <View className="flex-1 bg-background items-center justify-center">
-        <ActivityIndicator size="large" />
+        <Spinner size="large" />
         <Text className="text-muted-foreground mt-3 text-sm">Loading infrastructure...</Text>
       </View>
     )
@@ -1340,7 +1373,7 @@ export default function InfrastructurePage() {
               )}
             >
               {gcRunning ? (
-                <ActivityIndicator size="small" />
+                <Spinner size="small" />
               ) : (
                 <Trash2 size={13} className="text-red-400" />
               )}

@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.4
+# =============================================================================
+# Stack cache — the expo-app / expo-three bun tarball cache, built ONCE PER HOST
+# (SHO-650)
+# =============================================================================
+# These two dependency trees used to be prewarmed into Dockerfile.base, so every
+# VM's rootfs carried ~1.5 GB (expo-three 986 MB, expo-app 484 MB) of a cache only
+# mobile and 3D projects read. They now live in a read-only ext4 that
+# scripts/metal-agent/build-runtime-rootfs.sh (STACK_CACHE=1) builds from this
+# image and attaches to every Firecracker VM; fc-init mounts it at
+# /opt/stack-cache and adds /opt/stack-cache/bun as a second lowerdir of the
+# guest's /app/.bun/cache overlay.
+#
+# FROM the exact same base as the runtime image on purpose: bun's version and its
+# cache format must match the guest that reads this cache, and the base image pins
+# bun (Node2Shell floor). Nothing else from the base is used — the only output
+# that matters is /opt/stack-cache/bun.
+#
+# Build (CI does this per arch, see .github/workflows/runtime-multiarch.yml):
+#   DOCKER_BUILDKIT=1 docker build \
+#     --build-arg BASE_IMAGE=<registry>/shogo/shogo-runtime-base:<tag> \
+#     -f packages/agent-runtime/Dockerfile.stack-cache .
+# =============================================================================
+
+ARG BASE_IMAGE=shogo-runtime-base:latest
+FROM ${BASE_IMAGE}
+
+# A cache dir of its own, so nothing from /app (which this image does not need)
+# or from a host mount can leak into the artifact.
+ENV BUN_INSTALL_CACHE_DIR=/opt/stack-cache/bun
+
+# expo-three (SDK 51 + three.js + expo-gl — still the 3D stack) and expo-app
+# (SDK 57). Two trees: they stopped being a superset/subset pair. The cache is
+# content-addressed and purely additive, so a project pinning other versions
+# still hits every unchanged tarball, and staleness only costs the delta.
+#
+# This runs as appuser so uid 1001 can read the cache; the drive is mounted
+# read-only in the guest either way.
+COPY --chown=appuser:appgroup packages/agent-runtime/tech-stacks/expo-three/starter/package.json \
+     /opt/stack-cache/src/expo-three/package.json
+USER appuser
+RUN cd /opt/stack-cache/src/expo-three && \
+    bun install --no-save --no-progress && \
+    rm -rf /opt/stack-cache/src/expo-three
+USER root
+
+COPY --chown=appuser:appgroup packages/agent-runtime/tech-stacks/expo-app/starter/package.json \
+     /opt/stack-cache/src/expo-app/package.json
+USER appuser
+RUN cd /opt/stack-cache/src/expo-app && \
+    bun install --no-save --no-progress && \
+    rm -rf /opt/stack-cache/src/expo-app
+USER root
+
+# Leave only the cache in the artifact: the exported drive is /opt/stack-cache and
+# the build scaffolding must not ride along.
+RUN rm -rf /opt/stack-cache/src && \
+    test -d /opt/stack-cache/bun && \
+    echo "stack cache: $(du -sh /opt/stack-cache/bun | cut -f1)"

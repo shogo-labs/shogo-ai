@@ -15,9 +15,9 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import {
   projectScopeRoot,
   resolveWithinRoot,
@@ -397,6 +397,59 @@ describe('native rename and recursive delete (IDE path space)', () => {
   })
 })
 
+describe('documented file-API shapes (SHO-418)', () => {
+  test('text round-trip reports a byte count, not a UTF-16 length', async () => {
+    const text = 'héllo — 世界\n'
+    const put = await request('/agent/workspace/files/notes/unicode.txt', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: text }),
+    })
+    expect(put.status).toBe(200)
+    const putBody = (await put.json()) as { bytes: number; encoding: string }
+    expect(putBody.encoding).toBe('utf-8')
+    expect(putBody.bytes).toBe(Buffer.byteLength(text, 'utf-8'))
+    // The bug this pins: `content.length` counts UTF-16 units, so a non-ASCII
+    // string reported fewer bytes than the file actually holds.
+    expect(putBody.bytes).toBeGreaterThan(text.length)
+
+    const get = await request('/agent/workspace/files/notes/unicode.txt')
+    expect(get.status).toBe(200)
+    const getBody = (await get.json()) as { path: string; content: string; encoding: string; bytes: number }
+    expect(getBody).toEqual({
+      path: 'notes/unicode.txt',
+      content: text,
+      encoding: 'utf-8',
+      bytes: Buffer.byteLength(text, 'utf-8'),
+    })
+  })
+
+  test('base64 round-trip returns contentBase64 and the raw byte count', async () => {
+    const raw = Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe])
+    const put = await request('/agent/workspace/files/notes/blob.bin', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contentBase64: raw.toString('base64') }),
+    })
+    expect(put.status).toBe(200)
+    expect((await put.json()) as { ok: boolean; path: string; bytes: number; encoding: string }).toEqual({
+      ok: true,
+      path: 'notes/blob.bin',
+      bytes: raw.length,
+      encoding: 'base64',
+    })
+
+    const get = await request('/agent/workspace/files/notes/blob.bin')
+    const body = (await get.json()) as { path: string; contentBase64: string; encoding: string; bytes: number }
+    expect(body).toEqual({
+      path: 'notes/blob.bin',
+      contentBase64: raw.toString('base64'),
+      encoding: 'base64',
+      bytes: raw.length,
+    })
+  })
+})
+
 describe('resolveWithinRoot', () => {
   test('rejects a sibling directory whose name extends the root', () => {
     expect(resolveWithinRoot(merged, '../merged-evil/secret.txt')).toBeNull()
@@ -413,6 +466,21 @@ describe('resolveWithinRoot', () => {
       expect(resolveWithinRoot(merged.toUpperCase(), 'files/upload.txt')).not.toBeNull()
     },
   )
+
+  // A Windows host mints `file:///C:/Users/…`, and a chat opened on another
+  // machine hands that path to `/agent/workspace/download/*` exactly as it is.
+  // `path.win32` proves the resolution here, on whatever OS the suite runs.
+  test('resolves a drive path as absolute, and only inside a root on the same drive', () => {
+    const win = win32
+    const root = 'C:\\Users\\me\\Shogo\\workspaces\\proj'
+    expect(resolveWithinRoot(root, 'C:/Users/me/Shogo/workspaces/proj/out/clip 1.mp4', win)).toBe(
+      'C:\\Users\\me\\Shogo\\workspaces\\proj\\out\\clip 1.mp4',
+    )
+    // Outside the root the runtime may serve: the viewer says the file is on
+    // its host instead of answering "File not found" (SHO-630).
+    expect(resolveWithinRoot(root, 'C:/Users/me/Pictures/clip.mp4', win)).toBeNull()
+    expect(resolveWithinRoot(root, 'D:/Users/me/Shogo/workspaces/proj/out/clip.mp4', win)).toBeNull()
+  })
 })
 
 describe('projectScopeRoot', () => {
@@ -493,5 +561,70 @@ describe('native copy (IDE path space)', () => {
     expect((await copy({ from: 'scratch-copy/a.txt', to: '../escape.txt' })).status).toBe(400)
     expect((await copy({ from: 'scratch-copy/nope', to: 'scratch-copy/x' })).status).toBe(404)
     expect(readFileSync(join(scratch(), 'img.bin')).length).toBe(4)
+  })
+})
+
+describe('raw-body writes (SHO-627)', () => {
+  test('a non-JSON content-type streams the request body to the file', async () => {
+    const bytes = new Uint8Array([0, 255, 128, 1, 2, 3])
+    const res = await request('/agent/workspace/files/uploads/clip.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { bytes: number; encoding: string }
+    expect(body.bytes).toBe(bytes.byteLength)
+    expect(body.encoding).toBe('raw')
+    expect([...readFileSync(join(user, 'uploads', 'clip.bin'))]).toEqual([...bytes])
+    // The file watcher / indexer is told, exactly as for a JSON write.
+    expect(written.map(([rel]) => rel)).toContain(`${ANCHOR}/uploads/clip.bin`)
+  })
+
+  test('a raw write byte-for-byte replaces an existing file and leaves no temp file', async () => {
+    writeFileSync(join(user, 'replace.bin'), 'old-content')
+    const res = await request('/agent/workspace/files/replace.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'image/png' },
+      body: new Uint8Array([9, 8, 7]),
+    })
+
+    expect(res.status).toBe(200)
+    expect([...readFileSync(join(user, 'replace.bin'))]).toEqual([9, 8, 7])
+    expect(readdirSync(user).filter((name) => name.includes('.shogo-write-'))).toEqual([])
+  })
+
+  test('a JSON content-type still takes the documented content/contentBase64 path', async () => {
+    const res = await request('/agent/workspace/files/json.txt?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'hello json' }),
+    })
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { encoding: string }
+    expect(body.encoding).toBe('utf-8')
+    expect(readFileSync(join(user, 'json.txt'), 'utf8')).toBe('hello json')
+  })
+
+  test('a body past the old 25 MB drop ceiling lands whole and reads back by size', async () => {
+    // The IDE drop in a local-mode workspace (SHO-627): no cap, streamed write.
+    // The whole point is that a file the old base64-over-JSON ceiling refused
+    // now arrives byte-for-byte.
+    const bytes = new Uint8Array(26 * 1024 * 1024).fill(0x78)
+    const res = await request('/agent/workspace/files/notes/big.bin?scope=project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { bytes: number }).bytes).toBe(bytes.byteLength)
+    expect(statSync(join(user, 'notes', 'big.bin')).size).toBe(bytes.byteLength)
+
+    const read = await request('/agent/workspace/files/notes/big.bin?scope=project')
+    expect(read.status).toBe(200)
+    expect(((await read.json()) as { bytes: number }).bytes).toBe(bytes.byteLength)
   })
 })

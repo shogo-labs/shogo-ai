@@ -8,6 +8,12 @@ import { afterEach, describe, expect, it, mock } from 'bun:test'
 const MB = 1024 * 1024
 
 /**
+ * The cap is mode-dependent (SHO-627): local mode has none. Pin the cloud
+ * branch so this suite means the same thing in a local-mode shell.
+ */
+delete process.env.SHOGO_LOCAL_MODE
+
+/**
  * `resolveChatAttachmentCap` resolves the workspace's paid/free answer through
  * the billing seam. Stub that seam here so the unit never reaches
  * `billing.service` → `resolveBillingWorkspaceId` → a live Prisma read (the
@@ -26,6 +32,8 @@ const {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
+  isRawFileUpload,
   resolveChatAttachmentCap,
 } = await import('../chat-attachment-upload')
 
@@ -41,8 +49,38 @@ describe('chat attachment upload cap (SHO-370)', () => {
     expect(isChatAttachmentUpload('PUT', '/agent/chat')).toBe(false)
   })
 
+  it('streams an IDE file write as well, without putting it under the attachment cap', () => {
+    // SHO-627: a local-mode drop has no ceiling, so the IDE's raw write must not
+    // be buffered by the proxy either — but it is not an attachment, so the
+    // plan cap never applies to it.
+    expect(isFileUpload('PUT', '/agent/workspace/files/notes/big.bin')).toBe(true)
+    expect(isFileUpload('PUT', '/agent/chat/attachments')).toBe(true)
+    expect(isChatAttachmentUpload('PUT', '/agent/workspace/files/notes/big.bin')).toBe(false)
+    expect(isFileUpload('POST', '/agent/workspace/files/notes/big.bin')).toBe(false)
+    expect(isFileUpload('PUT', '/agent/workspace/files')).toBe(false)
+    expect(isFileUpload('PUT', '/agent/chat')).toBe(false)
+    expect(isFileUpload('PUT', '/agent/workspace/upload')).toBe(false)
+  })
+
   it('exposes the header the runtime reads', () => {
     expect(CHAT_ATTACHMENT_MAX_BYTES_HEADER).toBe('x-attachment-max-bytes')
+  })
+
+  it('tells a raw upload from a JSON save on the same path (SHO-627)', () => {
+    // A paired-machine tunnel relays bodies as text frames, so only the raw
+    // form is unrelayable. An ordinary `writeFile` save is the same method and
+    // path with the `{content|contentBase64}` envelope — refusing that refused
+    // every IDE save on a tunneled project.
+    expect(isRawFileUpload('PUT', '/agent/workspace/files/src/app.ts', 'application/json')).toBe(false)
+    expect(isRawFileUpload('PUT', '/agent/workspace/files/src/app.ts', 'application/json; charset=utf-8')).toBe(false)
+    expect(isRawFileUpload('PUT', '/agent/workspace/files/notes/big.bin', 'application/octet-stream')).toBe(true)
+    expect(isRawFileUpload('PUT', '/agent/workspace/files/data.json', 'application/octet-stream')).toBe(true)
+    expect(isRawFileUpload('PUT', '/agent/workspace/files/notes/big.bin', undefined)).toBe(true)
+    // An attachment route is always raw, whatever the file's own type is.
+    expect(isRawFileUpload('PUT', '/agent/chat/attachments', 'application/json')).toBe(true)
+    // Everything else is nobody's business here.
+    expect(isRawFileUpload('GET', '/agent/workspace/files/src/app.ts', undefined)).toBe(false)
+    expect(isRawFileUpload('PUT', '/agent/chat', 'application/json')).toBe(false)
   })
 
   it('builds a free-plan 413 body with the upgrade prompt', () => {

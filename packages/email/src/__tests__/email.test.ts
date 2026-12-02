@@ -267,6 +267,19 @@ describe('Template System', () => {
   describe('Shogo Templates (production registry)', () => {
     const registry = createShogoTemplateRegistry()
 
+    // SHO-613: the passwordless sign-in code. The number is the whole point of
+    // the email, so it has to appear in both the subject and the body, and the
+    // expiry the API passes has to reach the reader.
+    test('email-otp template renders the code, its expiry and the app name', () => {
+      const { subject, html } = registry.render('email-otp', {
+        otp: '123456',
+        expiresIn: '10 minutes',
+      })
+      expect(subject).toBe('Your Shogo code: 123456')
+      expect(html).toContain('123456')
+      expect(html).toContain('10 minutes')
+    })
+
     test('welcome template escapes a malicious name', () => {
       const { html } = registry.render('welcome', {
         name: '<script>alert(1)</script>',
@@ -286,6 +299,50 @@ describe('Template System', () => {
       expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
       // Server-generated URLs remain intact in the href
       expect(html).toContain('href="https://app.example.com/accept"')
+    })
+
+    // SHO-409: the prepaid-card explanation only reaches the owner if the
+    // template actually declares `reason`/`reasonMessage`. A missing template
+    // throws templateNotFound and the email is silently dropped.
+    test('trial-unavailable template renders the prepaid reason', () => {
+      const { subject, html } = registry.render('trial-unavailable', {
+        workspaceName: 'Acme',
+        planName: 'Pro',
+        dashboardUrl: 'https://app.example.com/billing',
+        reason: 'blocked_prepaid_card',
+        reasonMessage: "Free trials need a debit or credit card — prepaid cards can't start a trial.",
+      })
+      expect(subject).toContain('Acme')
+      expect(html).toContain("prepaid cards can&#39;t start a trial")
+      expect(html).toContain('Nothing was charged')
+      expect(html).toContain('href="https://app.example.com/billing"')
+    })
+
+    test('trial-unavailable template renders the Solo Founder refund', () => {
+      const { subject, html } = registry.render('trial-unavailable', {
+        workspaceName: 'Acme',
+        planName: 'Business',
+        dashboardUrl: 'https://app.example.com/billing',
+        reason: 'solo_founder_prepaid',
+        subjectLine: 'Your Solo Founder purchase was refunded',
+        heading: 'We refunded your Solo Founder purchase',
+        chargeLine: 'We charged your card and refunded it in full.',
+      })
+      expect(subject).toBe('Your Solo Founder purchase was refunded')
+      expect(html).toContain('We refunded your Solo Founder purchase')
+      expect(html).toContain('Acme')
+      expect(html).toContain('refunded it in full')
+      // A refund was charged first: the trial reassurance must not appear.
+      expect(html).not.toContain('Nothing was charged')
+    })
+
+    test('trial-unavailable template falls back to the duplicate-trial reason', () => {
+      const { html } = registry.render('trial-unavailable', {
+        workspaceName: 'Acme',
+        planName: 'Pro',
+        dashboardUrl: 'https://app.example.com/billing',
+      })
+      expect(html).toContain('already used a free trial')
     })
   })
 })

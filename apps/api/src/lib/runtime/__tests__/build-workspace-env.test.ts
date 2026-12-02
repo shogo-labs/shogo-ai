@@ -92,31 +92,40 @@ describe('buildWorkspaceEnv', () => {
     expect(env.TECH_STACK_ID).toBeUndefined()
   })
 
-  it('requests a docker VM when a member is docker-compose, the gate is on, and the workspace is large enough', async () => {
+  it('requests a docker VM when a member is docker-compose and the gate is on', async () => {
     setDockerClassOverride(true)
     try {
+      // SHO-578: no instance-size floor — a micro workspace (nearly every
+      // workspace in prod) gets the docker VM too.
       const env = await buildWorkspaceEnv('ws-1', ['p1'], {
         ...seams,
-        _loadWorkspace: async () => ({ name: 'My WS', composioScope: 'workspace', instanceSize: 'large' }),
+        forMetal: true,
+        anchorProjectId: 'p1',
+        _loadWorkspace: async () => ({ name: 'My WS', composioScope: 'workspace', instanceSize: 'micro' }),
         _loadProjects: async (ids: string[]) =>
           ids.map((id) => ({ id, name: id, settings: { techStackId: 'docker-compose' } })),
       } as any)
       expect(env.SHOGO_RUNTIME_CLASS).toBe('docker')
+      expect(env.SHOGO_VM_MEM_MIB).toBe('2048')
+      expect(env.SHOGO_VM_MEM_MIB).not.toBe('16384')
     } finally {
       setDockerClassOverride(null)
     }
   })
 
-  it('keeps a docker-compose workspace on a standard VM when the compute tier is too small', async () => {
-    setDockerClassOverride(true)
+  it('keeps a docker-compose workspace on a standard VM when the platform gate is off', async () => {
+    setDockerClassOverride(false)
     try {
       const env = await buildWorkspaceEnv('ws-1', ['p1'], {
         ...seams,
-        _loadWorkspace: async () => ({ name: 'My WS', composioScope: 'workspace', instanceSize: 'micro' }),
+        forMetal: true,
+        anchorProjectId: 'p1',
+        _loadWorkspace: async () => ({ name: 'My WS', composioScope: 'workspace', instanceSize: 'large' }),
         _loadProjects: async (ids: string[]) =>
           ids.map((id) => ({ id, name: id, settings: { techStackId: 'docker-compose' } })),
       } as any)
       expect(env.SHOGO_RUNTIME_CLASS).toBeUndefined()
+      expect(env.SHOGO_VM_MEM_MIB).toBe('4096')
     } finally {
       setDockerClassOverride(null)
     }
@@ -153,7 +162,9 @@ describe('buildWorkspaceEnv', () => {
           ids.map((id) => ({ id, name: id, settings: { techStackId: 'docker-compose' } })),
       } as any)
       expect(docker.SHOGO_VM_VCPUS).toBe('8')
-      expect(docker.SHOGO_VM_MEM_MIB).toBe('16384')
+      // SHO-578: the docker stack no longer lifts the budget accounting to
+      // 16 GiB — a docker VM is metered like any other VM.
+      expect(docker.SHOGO_VM_MEM_MIB).toBe('4096')
 
       const standard = await buildWorkspaceEnv('ws-1', ['p1'], {
         ...seams,
@@ -186,6 +197,40 @@ describe('buildWorkspaceEnv', () => {
     } finally {
       setWorkspaceBudgetOverride(null)
     }
+  })
+
+  it('sizes a bare ws:<id> runtime from Workspace.runtimeDiskGiB, beating the members (SHO-401)', async () => {
+    const env = await buildWorkspaceEnv('ws-1', ['p1'], {
+      ...seams,
+      forMetal: true,
+      _loadWorkspace: async () => ({
+        name: 'My WS',
+        composioScope: 'workspace',
+        instanceSize: 'micro',
+        runtimeDiskGiB: 100,
+      }),
+      _loadProjects: async (ids: string[]) =>
+        ids.map((id) => ({ id, name: id, settings: { techStackId: 'react-app' }, workspaceDiskGiB: 30 })),
+    } as any)
+    // 100 GiB beats the member's 30 GiB.
+    expect(env.SHOGO_VM_DISK_MIB).toBe(String(100 * 1024))
+  })
+
+  it('keeps a stored size above the tier even when the workspace can no longer buy (SHO-401)', async () => {
+    // A downgraded plan keeps its size: clamping to the tier here would restore
+    // a 100 GiB drive into a 20 GiB file on the next cold boot.
+    const env = await buildWorkspaceEnv('ws-1', ['p1'], {
+      ...seams,
+      forMetal: true,
+      _loadWorkspace: async () => ({
+        name: 'My WS',
+        composioScope: 'workspace',
+        instanceSize: 'micro',
+        runtimeDiskGiB: 100,
+      }),
+      _loadProjects: async (ids: string[]) => ids.map((id) => ({ id, name: id, settings: { techStackId: 'react-app' } })),
+    } as any)
+    expect(env.SHOGO_VM_DISK_MIB).toBe(String(100 * 1024))
   })
 
   it('omits SHOGO_EXPOSED_PORTS when no member declares ports', async () => {
@@ -243,6 +288,44 @@ describe('buildWorkspaceEnv', () => {
       expect(metal.HOME_STATE_ID).toBeUndefined()
       process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64')
       expect((await buildWorkspaceEnv('ws-1', [], seams as any)).HOME_STATE_KEY).toBeUndefined()
+    })
+
+    describe('cloud workspace-root secret store (SHO-384)', () => {
+      const savedNs = process.env.SYSTEM_NAMESPACE
+      const savedLocalMode = process.env.SHOGO_LOCAL_MODE
+      beforeEach(() => {
+        // The desktop/local flag and the cluster namespace are mutually
+        // exclusive in production; a dev shell can have both exported.
+        delete process.env.SHOGO_LOCAL_MODE
+      })
+      afterEach(() => {
+        if (savedNs === undefined) delete process.env.SYSTEM_NAMESPACE
+        else process.env.SYSTEM_NAMESPACE = savedNs
+        if (savedLocalMode === undefined) delete process.env.SHOGO_LOCAL_MODE
+        else process.env.SHOGO_LOCAL_MODE = savedLocalMode
+      })
+
+      it('an in-cluster workspace runtime gets the API-side store', async () => {
+        process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64')
+        process.env.SYSTEM_NAMESPACE = 'shogo-system'
+        const env = await buildWorkspaceEnv('ws-1', ['p1'], seams as any)
+        expect(env.SHOGO_WORKSPACE_SECRET_STORE).toBe('rest')
+        // The metal path is unchanged: the home archive carries them there.
+        const metal = await buildWorkspaceEnv('ws-1', ['p1'], { ...seams, forMetal: true } as any)
+        expect(metal.SHOGO_WORKSPACE_SECRET_STORE).toBeUndefined()
+      })
+
+      it('no store outside the cluster, so a desktop root stays its own files', async () => {
+        process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64')
+        delete process.env.SYSTEM_NAMESPACE
+        expect((await buildWorkspaceEnv('ws-1', [], seams as any)).SHOGO_WORKSPACE_SECRET_STORE).toBeUndefined()
+      })
+
+      it('no store without a master key to seal it with', async () => {
+        delete process.env.SECRETS_ENCRYPTION_KEY
+        process.env.SYSTEM_NAMESPACE = 'shogo-system'
+        expect((await buildWorkspaceEnv('ws-1', [], seams as any)).SHOGO_WORKSPACE_SECRET_STORE).toBeUndefined()
+      })
     })
   })
 
@@ -593,10 +676,13 @@ describe('buildWorkspaceEnv — workspace drive (SHO-349)', () => {
     expect(env.SHOGO_VM_DISK_MIB).toBe(String(40 * 1024))
   })
 
-  it('never exceeds the tier ceiling for the workspace', async () => {
-    // `medium` allows 40 GiB: a member asking for 80 resolves to the ceiling.
+  it('honours a stored size above the tier — the ceiling is a write-path rule', async () => {
+    // `medium` includes 40 GiB, but a stored 80 GiB (bought on a paid plan, or
+    // set before a downgrade) must be provisioned as 80. Clamping here would
+    // restore an 80 GiB drive into a 40 GiB file. `planDiskChange` is what
+    // refuses a *new* request above the ceiling.
     const env = await buildWorkspaceEnv('ws-1', ['p1'], metalSeams({ p1: 80 }))
-    expect(env.SHOGO_VM_DISK_MIB).toBe(String(40 * 1024))
+    expect(env.SHOGO_VM_DISK_MIB).toBe(String(80 * 1024))
   })
 
   it('is not emitted off metal', async () => {

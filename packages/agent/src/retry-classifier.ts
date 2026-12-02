@@ -89,7 +89,7 @@ const UPSTREAM_BILLING_FAILURE =
 export function isUsageLimitFailure(raw?: string | null): boolean {
   if (!raw) return false
   if (UPSTREAM_BILLING_FAILURE.test(raw)) return false
-  return /usage_limit_reached|usage limit reached|reached your usage limit|spending cap|overage_cap_reached|overage_payment_pending/i.test(
+  return /usage_limit_reached|usage limit reached|reached your usage limit|spending cap|overage_cap_reached|overage_payment_pending|overage_requires_payment|on-demand usage starts after your first payment/i.test(
     raw,
   )
 }
@@ -252,6 +252,15 @@ function codeToReason(code: string): RetryReason {
       return 'truncated'
     case 'upstream_error':
       return 'upstream_error'
+    // The provider answered after our SSE headers had already gone out, so the
+    // AI proxy could no longer relay its HTTP status — it rides on the frame
+    // instead (see `upstreamStatusErrorCode` in apps/api/src/routes/ai-proxy.ts).
+    case 'upstream_5xx':
+      return 'server_5xx'
+    case 'upstream_rate_limit':
+      return 'overloaded'
+    case 'upstream_rejected':
+      return 'invalid_request'
     case 'econnreset':
     case 'econnrefused':
     case 'epipe':

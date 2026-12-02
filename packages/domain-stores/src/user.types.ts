@@ -19,9 +19,16 @@ export interface UserType {
   onboardingCompleted: boolean
   lastSeenAnnouncementVersion?: string
   onboardingIntent?: string
+  signupIntent?: string
   buddyLook?: string
   homeRegion?: string
   emailCanonical?: string
+  firstCapHitAt?: Date
+  firstPreviewSeenAt?: Date
+  lifecycleEmailOptOutAt?: Date
+  bannedAt?: Date
+  banReason?: string
+  bannedByUserId?: string
   createdAt: Date
   updatedAt: Date
 }
@@ -36,9 +43,16 @@ export interface UserCreateInput {
   onboardingCompleted?: boolean
   lastSeenAnnouncementVersion?: string
   onboardingIntent?: string
+  signupIntent?: string
   buddyLook?: string
   homeRegion?: string
   emailCanonical?: string
+  firstCapHitAt?: Date
+  firstPreviewSeenAt?: Date
+  lifecycleEmailOptOutAt?: Date
+  bannedAt?: Date
+  banReason?: string
+  bannedByUserId?: string
 }
 
 export interface UserUpdateInput {
@@ -51,7 +65,14 @@ export interface UserUpdateInput {
   onboardingCompleted?: boolean
   lastSeenAnnouncementVersion?: string
   onboardingIntent?: string
+  signupIntent?: string
   buddyLook?: string
   homeRegion?: string
   emailCanonical?: string
+  firstCapHitAt?: Date
+  firstPreviewSeenAt?: Date
+  lifecycleEmailOptOutAt?: Date
+  bannedAt?: Date
+  banReason?: string
+  bannedByUserId?: string
 }

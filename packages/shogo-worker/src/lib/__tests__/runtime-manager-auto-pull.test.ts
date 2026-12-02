@@ -250,6 +250,31 @@ describe('WorkerRuntimeManager auto-pull', () => {
     expect(warnings.some((w) => w.includes('auto-pull: failed for proj-4'))).toBe(true);
   });
 
+  it('auto-pull stays on the per-file mirror — never the project runtime', async () => {
+    const { WorkerRuntimeManager } = await import('../runtime-manager.ts');
+    const urls: string[] = [];
+    const scripted = scriptManifest([{ path: 'config.json', size: 2, content: '{}' }]);
+    scriptedFetch = (async (input: any, init?: RequestInit) => {
+      urls.push(String(typeof input === 'string' ? input : input.url));
+      return scripted(input, init);
+    }) as unknown as typeof fetch;
+
+    const mgr = new WorkerRuntimeManager({
+      autoPull: { enabled: true, projectsDir: dir, watch: false, useGit: false },
+    });
+    await mgr.ensurePulled('proj-mirror', {
+      cloudUrl: 'https://api.test',
+      apiKey: 'shogo_sk_x',
+    });
+
+    // A worker-run project's runtime IS the worker, so the transport must not
+    // route through agent-proxy (that would loop back to itself) and must ask
+    // the mirror for its manifest (SHO-656).
+    expect(urls.some((u) => u.includes('agent-proxy'))).toBe(false);
+    expect(urls[0]).toContain('/workspace/manifest?source=s3');
+    expect(urls.some((u) => u.includes('/s3/presign'))).toBe(true);
+  });
+
   it('is idempotent — second call short-circuits the manifest fetch', async () => {
     const { WorkerRuntimeManager } = await import('../runtime-manager.ts');
     let manifestRequests = 0;

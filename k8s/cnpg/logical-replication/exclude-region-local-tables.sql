@@ -10,10 +10,25 @@
 -- work lands and they can safely rejoin the mesh. See
 -- docs/runbooks/usage-wallet-single-writer-plan.md.
 --
+-- `storage_usage_daily` (SHO-423) is the same byte counter at day granularity:
+-- each region measures and bills only the workspaces it homes, so publishing it
+-- would let a peer's stale copy overwrite the day's peak — and its
+-- `(workspaceId, day)` unique is poison-pill-shaped for the same reason.
+--
 -- `proxy_turns` summarizes LLM traffic served by the local region. The raw
 -- captures it points at live only in that region's bucket, and /api/ai/* is
 -- not home-region routed, so the rows are kept (and pruned) where they were
 -- written.
+--
+-- `logical_replication_watchdog_state` (SHO-585) is the conflict watchdog's
+-- run-to-run memory: the last applied LSN per local subscription and when it
+-- last moved (the stall clock), the blind re-enable streak, the conflict
+-- counter snapshot and the last skip. It describes THIS region's apply worker,
+-- so a replicated copy would be meaningless — and its `subname` primary key
+-- would collide on every run. The watchdog CronJob creates it with
+-- `CREATE TABLE IF NOT EXISTS`, so it appears after a deploy without a
+-- migration; keeping it on this list is what stops the next reconciliation from
+-- publishing it.
 --
 -- `device_version_events` REJOINED the mesh (SHO-142, reverse of #1635): its
 -- ids are random since `20261022120000_device_version_events_region_ids` and
@@ -43,7 +58,7 @@ DO $$
 DECLARE
   -- `device_version_events` rejoined the mesh (SHO-142): random ids +
   -- (region, deviceId, version) key, so it is published on purpose again.
-  region_local text[] := ARRAY['storage_usage', 'usage_wallets', 'proxy_turns'];
+  region_local text[] := ARRAY['storage_usage', 'storage_usage_daily', 'usage_wallets', 'proxy_turns', 'logical_replication_watchdog_state'];
   is_schema_pub boolean;
   t text;
 BEGIN

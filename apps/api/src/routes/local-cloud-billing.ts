@@ -18,6 +18,7 @@ import {
   getUpstreamWorkspaceId,
 } from '../lib/federated-upstream'
 import { markCloudKeyRejectedIfConfirmed } from '../lib/cloud-key-state'
+import { readLinkedCloudPlan } from '../lib/linked-cloud-plan'
 
 type StoredKeyInfo = {
   workspace?: { id?: string; name?: string; slug?: string }
@@ -75,12 +76,11 @@ export function localCloudBillingRoutes() {
     }
 
     try {
-      const response = await fetchUpstream('/api/billing/workspace-plan', {
-        method: 'GET',
-        search: `?workspaceId=${encodeURIComponent(workspace.id)}`,
-      })
-      const plan = await upstreamJson(response)
-      if (response.status === 401) {
+      // Same read the chat stamp uses for the desktop plan (SHO-508), so the
+      // card and the agent's account context can never disagree.
+      const read = await readLinkedCloudPlan(workspace.id)
+      const plan = read.body
+      if (read.status === 401) {
         const cloudKeyRejected = await markCloudKeyRejectedIfConfirmed(
           'billing summary 401',
           await getUpstreamCredential(),
@@ -93,7 +93,7 @@ export function localCloudBillingRoutes() {
           plan,
         }, 401)
       }
-      if (!response.ok) {
+      if (!read.ok) {
         // Return 200 (not the upstream status) so the client still receives
         // the workspace + cloud URLs and can keep Upgrade / Manage working
         // while it shows the plan-load error. Only a confirmed 401 above is
@@ -103,7 +103,7 @@ export function localCloudBillingRoutes() {
           workspace,
           ...cloudBillingUrls(workspace.id),
           error: plan,
-          upstreamStatus: response.status,
+          upstreamStatus: read.status,
         })
       }
 
@@ -146,6 +146,69 @@ export function localCloudBillingRoutes() {
     const result = await upstreamJson(response)
     return c.json(result, response.status as any)
   })
+
+  /**
+   * Forward a cloud billing call for the linked workspace (SHO-451).
+   *
+   * Desktop and cloud must never diverge: the summary card, plan change and
+   * cancel/resume all run against the same cloud routes. A local install with
+   * no linked workspace gets a typed `cloud_not_connected` error the UI can
+   * show, never a blank card.
+   */
+  async function forwardBilling(
+    c: any,
+    path: string,
+    method: 'GET' | 'POST',
+    body?: Record<string, unknown>,
+  ) {
+    const workspace = await readCloudWorkspace()
+    if (!workspace) {
+      return c.json({
+        error: { code: 'cloud_not_connected', message: 'Sign in to Shogo Cloud first.' },
+      }, 401)
+    }
+    try {
+      const response = await fetchUpstream(
+        path,
+        method === 'GET'
+          ? { method, search: `?workspaceId=${encodeURIComponent(workspace.id)}` }
+          : {
+              method,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ...(body ?? {}), workspaceId: workspace.id }),
+            },
+      )
+      const result = await upstreamJson(response)
+      return c.json(result, response.status as any)
+    } catch (error: any) {
+      return c.json({
+        error: {
+          code: 'cloud_unreachable',
+          message: error?.message || 'Unable to reach Shogo Cloud',
+        },
+      }, 502)
+    }
+  }
+
+  router.get('/local/cloud-billing/billing-summary', async (c) =>
+    forwardBilling(c, '/api/billing/summary', 'GET'),
+  )
+
+  router.post('/local/cloud-billing/change-plan/preview', async (c) =>
+    forwardBilling(c, '/api/billing/change-plan/preview', 'POST', await c.req.json().catch(() => ({}))),
+  )
+
+  router.post('/local/cloud-billing/change-plan', async (c) =>
+    forwardBilling(c, '/api/billing/change-plan', 'POST', await c.req.json().catch(() => ({}))),
+  )
+
+  router.post('/local/cloud-billing/cancel', async (c) =>
+    forwardBilling(c, '/api/billing/cancel', 'POST', await c.req.json().catch(() => ({}))),
+  )
+
+  router.post('/local/cloud-billing/resume', async (c) =>
+    forwardBilling(c, '/api/billing/resume', 'POST', await c.req.json().catch(() => ({}))),
+  )
 
   return router
 }

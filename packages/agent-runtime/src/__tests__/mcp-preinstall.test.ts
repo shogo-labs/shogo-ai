@@ -45,7 +45,7 @@ describe('MCP pre-install resolution', () => {
     mkdirSync(TEST_WORKSPACE_DIR, { recursive: true })
 
     setupFakePackage('@openbnb/mcp-server-airbnb', { 'mcp-server-airbnb': 'dist/index.js' })
-    setupFakePackage('mcp-fetch-node', { 'mcp-fetch-node': 'index.js' })
+    setupFakePackage('some-mcp-pkg', { 'some-mcp-pkg': 'index.js' })
     setupFakePackage('mcp-server-sqlite', 'src/index.js')
   })
 
@@ -93,13 +93,13 @@ describe('MCP pre-install resolution', () => {
 
     const withLatest = (manager as any).resolvePreinstalled({
       command: 'npx',
-      args: ['-y', 'mcp-fetch-node@latest'],
+      args: ['-y', 'some-mcp-pkg@latest'],
     })
     expect(withLatest.command).toBe('node')
 
     const withVersion = (manager as any).resolvePreinstalled({
       command: 'npx',
-      args: ['-y', 'mcp-fetch-node@1.2.3'],
+      args: ['-y', 'some-mcp-pkg@1.2.3'],
     })
     expect(withVersion.command).toBe('node')
   })
@@ -185,17 +185,38 @@ describe('MCP pre-install resolution', () => {
 })
 
 describe('MCP whitelist enforcement', () => {
-  test('isPreinstalledMcpId returns true for whitelisted servers', () => {
-    expect(isPreinstalledMcpId('fetch')).toBe(true)
-    expect(isPreinstalledMcpId('airbnb')).toBe(true)
-    expect(isPreinstalledMcpId('filesystem')).toBe(true)
-    expect(isPreinstalledMcpId('playwright')).toBe(true)
-    expect(isPreinstalledMcpId('mongodb')).toBe(true)
-    expect(isPreinstalledMcpId('discourse')).toBe(true)
-    expect(isPreinstalledMcpId('sqlite')).toBe(true)
-    expect(isPreinstalledMcpId('stripe')).toBe(true)
-    expect(isPreinstalledMcpId('exa')).toBe(true)
-    expect(isPreinstalledMcpId('sentry')).toBe(true)
+  test('only computer-use is preinstalled: the desktop bundle ships nothing else', () => {
+    // SHO-649 removed every cloud pre-install and SHO-653 set the flags to
+    // match. `PREINSTALLED_MCP_PACKAGES` in apps/desktop/scripts/bundle-api.mjs
+    // is the other half of this contract — a package listed here but not there
+    // (fetch used to be) resolves to a cold `npx` and lies to the UI.
+    expect(isPreinstalledMcpId('computer-use')).toBe(true)
+    for (const id of ['airbnb', 'filesystem', 'playwright', 'mongodb', 'discourse', 'sqlite', 'stripe', 'exa', 'sentry']) {
+      expect(isPreinstalledMcpId(id)).toBe(false)
+    }
+  })
+
+  test('the removed fetch entry is no longer in the catalog at all', () => {
+    expect(getCatalogEntry('fetch')).toBeUndefined()
+    expect(isPreinstalledMcpId('fetch')).toBe(false)
+  })
+
+  test('a stale `fetch` config is skipped at boot with the built-in hint, not a -32000', async () => {
+    const manager = new MCPClientManager()
+    manager.setWorkspaceDir(TEST_WORKSPACE_DIR)
+    const warns: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: any[]) => { warns.push(args.join(' ')) }
+    try {
+      const tools = await manager.startAll({
+        fetch: { command: 'npx', args: ['mcp-fetch-node@latest'] },
+      })
+      expect(tools).toEqual([])
+      expect(manager.isRunning('fetch')).toBe(false)
+    } finally {
+      console.warn = origWarn
+    }
+    expect(warns.join('\n')).toContain('Use the web tool to fetch a URL as markdown')
   })
 
   test('removed deprecated @modelcontextprotocol packages are no longer preinstalled', () => {
@@ -212,20 +233,18 @@ describe('MCP whitelist enforcement', () => {
     expect(isPreinstalledMcpId('custom-mcp')).toBe(false)
   })
 
-  test('getPreinstalledPackages returns all preinstalled entries', () => {
+  test('getPreinstalledPackages returns exactly the desktop-bundled set', () => {
     const preinstalled = getPreinstalledPackages()
     const ids = preinstalled.map(e => e.id)
 
-    expect(ids).toContain('fetch')
-    expect(ids).toContain('airbnb')
-    expect(ids).toContain('filesystem')
-    expect(ids).toContain('playwright')
-    expect(ids).toContain('mongodb')
-    expect(ids).toContain('discourse')
-    expect(ids).toContain('sqlite')
-    expect(ids).toContain('exa')
-    expect(ids).toContain('sentry')
+    // computer-use-mcp is the only package in
+    // PREINSTALLED_MCP_PACKAGES (apps/desktop/scripts/bundle-api.mjs); the
+    // cloud image ships none, so nothing else may claim the flag.
+    expect(ids).toEqual(['computer-use'])
 
+    expect(ids).not.toContain('fetch')
+    expect(ids).not.toContain('playwright')
+    expect(ids).not.toContain('filesystem')
     expect(ids).not.toContain('postgres')
     expect(ids).not.toContain('github')
     expect(ids).not.toContain('gitlab')
@@ -237,17 +256,18 @@ describe('MCP whitelist enforcement', () => {
 
   test('getPreinstalledEntry returns entry for preinstalled, undefined for unknown', () => {
     const fetchEntry = getPreinstalledEntry('fetch')
-    expect(fetchEntry).toBeDefined()
-    expect(fetchEntry!.id).toBe('fetch')
-    expect(fetchEntry!.preinstalled).toBe(true)
+    expect(fetchEntry).toBeUndefined()
 
-    const mongoEntry = getPreinstalledEntry('mongodb')
-    expect(mongoEntry).toBeDefined()
-    expect(mongoEntry!.package).toBe('mongodb-mcp-server@latest')
+    // In the catalog, but not bundled anywhere: the desktop installs it into
+    // the workspace `.mcp-packages` cache like the cloud does.
+    expect(getPreinstalledEntry('mongodb')).toBeUndefined()
+    expect(getCatalogEntry('mongodb')!.package).toBe('mongodb-mcp-server@latest')
 
     const playwrightEntry = getPreinstalledEntry('playwright')
-    expect(playwrightEntry).toBeDefined()
-    expect(playwrightEntry!.package).toBe('@playwright/mcp@latest')
+    expect(playwrightEntry).toBeUndefined()
+    expect(getCatalogEntry('playwright')!.package).toBe('@playwright/mcp@latest')
+
+    expect(getPreinstalledEntry('computer-use')!.package).toBe('computer-use-mcp@latest')
 
     expect(getPreinstalledEntry('postgres')).toBeUndefined()
     expect(getPreinstalledEntry('github')).toBeUndefined()
@@ -334,9 +354,12 @@ describe('cloudCompatible enforcement in isMcpServerAllowed', () => {
 
   test('cloud (no SHOGO_LOCAL_MODE): cloud-compatible entries still allowed', () => {
     delete process.env.SHOGO_LOCAL_MODE
-    expect(isMcpServerAllowed('fetch')).toBe(true)
     expect(isMcpServerAllowed('playwright')).toBe(true)
     expect(isMcpServerAllowed('sqlite')).toBe(true)
+    expect(isMcpServerAllowed('discourse')).toBe(true)
+    // Removed in SHO-653 — an old config that still names it is refused with a
+    // pointer at the built-in `web` tool instead of a raw MCP -32000.
+    expect(isMcpServerAllowed('fetch')).toBe(false)
   })
 
   test('cloud (no SHOGO_LOCAL_MODE): arbitrary non-catalog ids still rejected', () => {

@@ -85,6 +85,15 @@ they're managed separately as YAML/JSON files under this directory:
 - `alerts/metal-repo-hydrate-failing.yaml` — warns when 5+ opens on a host in
   30 minutes fail to restore git history (`metal.repo_hydrate{mode="failed"}`;
   they run on the source's `.git` with git writes blocked).
+- `alerts/metal-repo-untrusted.yaml` — pages when any assigned runtime on a
+  host is UNTRUSTED (`metal.host.gauge{counter="metal_repo_untrusted_vms"}`):
+  it cannot write the durable repo, so a cold boot restores the older copy.
+  Never force-recycle one of these — that is how the work is lost (SHO-442).
+- `alerts/metal-repo-unsaved.yaml` — pages when a runtime's HEAD has been
+  unsaved for over 30 minutes
+  (`metal.host.gauge{counter="metal_repo_unsaved_seconds"}`). The stop paths
+  refuse to drop such a VM, so it is pinned, not deleted — but the work exists
+  only inside the guest until the save lands (SHO-442).
 - `alerts/metal-cold-boot-ratio-high.yaml` — warns when cold boots exceed 40%
   of wakes that needed work for 30+ minutes (snapshots being discarded or
   never taken; the 2026-10 20s-wake regression).
@@ -101,6 +110,10 @@ they're managed separately as YAML/JSON files under this directory:
   Catches the 2026-07 staging drift where the agent was parked via an
   out-of-band `nodeSelector` while the app-level OTLP export was also
   failing, so all API logs vanished with nothing to signal it.
+- `alerts/channels-indexer-stalled.yaml` — pages when 5+ channel-search
+  indexer ticks fail in 10 minutes per cluster. The indexer emits no success
+  log and no metric, so the failure line is the only signal; the 2026-11-28
+  outage (embeddings 429 for weeks) was silent until this rule existed.
 - `pipelines/api-trace-correlation.yaml` — logs pipeline that parses the
   API/runtime structured JSON stdout and promotes `trace_id`/`span_id`,
   severity, and the human message into first-class log fields (clickable

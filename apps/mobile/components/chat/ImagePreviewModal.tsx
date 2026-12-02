@@ -10,7 +10,6 @@
 import type React from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  ActivityIndicator,
   Animated,
   Image,
   Platform,
@@ -47,9 +46,10 @@ import {
   copyImageToClipboard,
   isShogoDesktop,
 } from "./chatImageActions"
-import { useAgentImageSource } from "../../lib/agent-image-source"
+import { useAgentImage } from "../../lib/agent-image-source"
 import { useSafeAreaInsetsOrZero } from "../../lib/use-safe-area-insets-or-zero"
 import { useEscapeToClose } from "../../lib/use-escape-to-close"
+import { Spinner } from '@/components/ui/spinner'
 
 export interface ImagePreviewModalProps {
   visible: boolean
@@ -270,7 +270,15 @@ export function ImagePreviewModal({
   const activeUrl = activeItem?.url ?? url
   const activeTitle = activeItem?.title ?? title
   const activeAlt = activeItem?.alt ?? alt
-  const imageSource = useAgentImageSource(activeUrl)
+  // Only load the full-size image once the viewer is open. Every thumbnail
+  // renders one of these, so loading it unconditionally fetched the original
+  // for every photo in the chat — the exact request AC3 says must not happen
+  // until the modal opens (SHO-407).
+  const image = useAgentImage(visible ? activeUrl : null)
+  const imageSource = image.source
+  // On web a failed load has no raw-URL fallback, so the hook is the one that
+  // knows: without this the viewer would spin forever (SHO-620).
+  const loadFailed = loadState === "failed" || image.failed
   const isPhone = Platform.OS !== "web" && width < 600
   const hasGallery = !!gallery && gallery.length > 1
 
@@ -415,7 +423,7 @@ export function ImagePreviewModal({
                 )}
               >
                 {copyState === "copying" ? (
-                  <ActivityIndicator size="small" />
+                  <Spinner size="small" />
                 ) : copyState === "copied" ? (
                   <Check size={16} className="text-green-500" />
                 ) : null}
@@ -469,12 +477,12 @@ export function ImagePreviewModal({
                 : undefined
             }
           >
-            {loadState === "loading" ? (
+            {loadState === "loading" && !loadFailed ? (
               <View className="absolute inset-0 items-center justify-center">
-                <ActivityIndicator size="large" />
+                <Spinner size="large" />
               </View>
             ) : null}
-            {loadState === "failed" ? (
+            {loadFailed ? (
               <View className="items-center justify-center gap-2 rounded-lg border border-border bg-background p-8">
                 <ImageIcon size={28} className="text-muted-foreground" />
                 <Text className="text-sm font-medium text-foreground">
@@ -487,7 +495,7 @@ export function ImagePreviewModal({
             ) : isPhone ? (
               imageSource && phoneArea ? (
                 <PinchableImage
-                  source={imageSource}
+                  source={imageSource as { uri: string; headers?: Record<string, string> }}
                   width={phoneArea.w}
                   height={phoneArea.h}
                   alt={activeAlt}

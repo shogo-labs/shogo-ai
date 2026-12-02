@@ -5,7 +5,8 @@
  * (`/api/workspaces/:workspaceId/conversations`, `/api/conversations/:id`,
  * `/api/conversation-messages/:id`).
  */
-import type { BuddyLook } from '@shogo/shared-app/buddy-look'
+import type { LearnProfileSummary } from './learn-badge-art'
+import type { BuddyLookWire, BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import type { HttpClient } from '@shogo-ai/sdk'
 import { getSDKHttpClient } from '@shogo/shared-app/domain'
 import { Platform } from 'react-native'
@@ -14,6 +15,7 @@ import { authClient } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
 import type { UploadPart } from './upload-part'
+import { clientUploadLimit } from './upload-limits'
 import { routeUrl } from './workspace-route'
 
 export type ConversationKind = 'public' | 'private' | 'dm' | 'group_dm' | 'activity'
@@ -109,6 +111,8 @@ export interface ConversationDetail extends Omit<ConversationSummary, 'unreadCou
   canDelete?: boolean
   /** An agent system's manifest declares this channel, so it can't be deleted until it stops. */
   systemManaged?: boolean
+  /** An old agent DM: the chat it became, so the client redirects instead of showing it (SHO-412). */
+  movedToChatSessionId?: string | null
   members: ConversationMember[]
 }
 
@@ -290,7 +294,7 @@ export type PresenceStatus = 'active' | 'away' | 'offline'
 export interface Mentionables {
   people: Array<{ id: string; name: string; email: string; image: string | null; role: string }>
   /** `boards` is false for agents with the Boards capability off; they can't be given cards. */
-  agents: Array<{ key: string; projectId: string | null; name: string; description: string | null; image: string | null; buddyLook?: BuddyLook | null; boards?: boolean }>
+  agents: Array<{ key: string; projectId: string | null; name: string; description: string | null; image: string | null; buddyLook?: BuddyLookWire | null; boards?: boolean }>
   statuses?: Record<string, UserStatus>
   groups?: UserGroup[]
 }
@@ -315,7 +319,7 @@ export interface AgentCard {
   name: string
   iconUrl: string | null
   /** The look saved on the agent; null means the one generated from its id. */
-  buddyLook?: BuddyLook | null
+  buddyLook?: BuddyLookWire | null
   /** The viewer may change the agent's look. */
   canEdit?: boolean
   role: string | null
@@ -340,6 +344,8 @@ export interface UserCard {
   localTime: string | null
   localTimeLabel: string | null
   status: UserStatus | null
+  /** Shogo Learn level and badges; null until they start learning. */
+  learn?: LearnProfileSummary | null
 }
 
 export interface UserGroup {
@@ -526,7 +532,7 @@ export type TeamChatEvent =
   | { type: 'message.created'; conversationId: string; message: ChatMessage; moved?: boolean }
   | { type: 'message.updated'; conversationId: string; message: ChatMessage }
   | { type: 'reaction.changed'; conversationId: string; messageId: string; reactions: ReactionSummary[] }
-  | { type: 'agent.delta'; conversationId: string; messageId: string; text: string; tool: string | null; tools?: Array<{ name: string; done: boolean }>; queue?: QueuePosition | null; waiting?: { tool: string | null } | null }
+  | { type: 'agent.delta'; conversationId: string; messageId: string; text: string; tool: string | null; tools?: Array<{ name: string; done: boolean }>; queue?: QueuePosition | null; waiting?: { tool: string | null } | null; summarizing?: boolean }
   | { type: 'agent.capacity'; workspaceId: string; limit: number; running: number; parked: number; queued: number }
   | { type: 'conversation.created'; conversationId: string; conversation: ConversationSummary }
   | { type: 'conversation.updated'; conversationId: string; conversation: ConversationSummary }
@@ -924,9 +930,14 @@ export function teamChatApi() {
       return (await http.post<{ conversation: ConversationSummary }>(`${ws(workspaceId)}/dms`, { userIds })).data
         .conversation
     },
-    async openAgentDm(workspaceId: string, projectId: string | null) {
-      return (await http.post<{ conversation: ConversationSummary }>(`${ws(workspaceId)}/dms`, { agent: { projectId } }))
-        .data.conversation
+    /**
+     * The person's chat with an agent: a project chat for a project agent, a
+     * workspace chat for the workspace agent. Finds or creates it (SHO-412).
+     */
+    async openAgentChat(workspaceId: string, projectId: string | null) {
+      return (
+        await http.post<{ chatSessionId: string; projectId: string | null }>(`${ws(workspaceId)}/agent-chat`, { projectId })
+      ).data
     },
     /** The note-to-self conversation. Same endpoint: you are the only member. */
     async openSelfDm(workspaceId: string, userId: string) {
@@ -1141,10 +1152,10 @@ export function teamChatApi() {
     async userCard(workspaceId: string, userId: string): Promise<UserCard> {
       return (await http.get<{ card: UserCard }>(`${ws(workspaceId)}/user-card?userId=${encodeURIComponent(userId)}`)).data.card
     },
-    /** Save an agent's buddy look; `null` goes back to the look generated from its id. */
-    async setAgentBuddyLook(workspaceId: string, projectId: string | null, look: BuddyLook | null): Promise<BuddyLook | null> {
+    /** Save an agent's buddy preset; `null` goes back to the preset generated from its id. */
+    async setAgentBuddyLook(workspaceId: string, projectId: string | null, preset: BuddyPresetId | null): Promise<BuddyLookWire | null> {
       const key = projectId ?? 'ws'
-      const res = await http.request<{ buddyLook: BuddyLook | null }>(`${ws(workspaceId)}/agents/${encodeURIComponent(key)}/buddy`, { method: 'PUT', body: { look } })
+      const res = await http.request<{ buddyLook: BuddyLookWire | null }>(`${ws(workspaceId)}/agents/${encodeURIComponent(key)}/buddy`, { method: 'PUT', body: { look: preset === null ? null : { preset } } })
       return res.data.buddyLook
     },
     async mentionables(workspaceId: string): Promise<Mentionables> {
@@ -1209,6 +1220,11 @@ export function teamChatApi() {
         limit?: number
         /** Delta read: only rows whose `updatedAt` moved since this instant (SHO-260). */
         changedSince?: string
+        /**
+         * One member's messages — top-level posts and thread replies — newest
+         * first (SHO-419). `agent:ws` is the workspace agent.
+         */
+        from?: string
       } = {},
     ): Promise<MessagePage> {
       const q = new URLSearchParams()
@@ -1217,6 +1233,7 @@ export function teamChatApi() {
       if (opts.threadRootId) q.set('threadRootId', opts.threadRootId)
       if (opts.limit) q.set('limit', String(opts.limit))
       if (opts.changedSince) q.set('changedSince', opts.changedSince)
+      if (opts.from) q.set('from', opts.from)
       return (await http.get<MessagePage>(`${conv(id)}/messages?${q}`)).data
     },
     async post(
@@ -1245,6 +1262,14 @@ export function teamChatApi() {
     },
     async message(messageId: string): Promise<ChatMessage> {
       return (await http.get<{ message: ChatMessage }>(msg(messageId))).data.message
+    },
+    /**
+     * Several messages in one request (quote cards). A message the viewer may
+     * not read is only listed in `missing`, the same neutral answer as a 404.
+     */
+    async messagesById(messageIds: string[]): Promise<{ messages: ChatMessage[]; missing: string[] }> {
+      const q = new URLSearchParams({ ids: messageIds.join(',') })
+      return (await http.get<{ messages: ChatMessage[]; missing: string[] }>(`/api/conversation-messages?${q}`)).data
     },
     /** What a file is, for the viewer. Never redirects to storage. */
     async fileMeta(
@@ -1453,7 +1478,34 @@ export function teamChatApi() {
       file: UploadPart | File,
       /** Voice-note metadata: the server can't decode audio, so it comes from the recorder. */
       audio?: { durationMs?: number | null; peaks?: string | null },
+      /** The conversation's workspace, so a cloud workspace keeps the cloud cap. */
+      opts?: { workspaceId?: string | null },
     ): Promise<MessageAttachment> {
+      // Local mode has no upload ceiling (SHO-627), and a multipart part is
+      // buffered by the request parser — so a large file goes up as the raw
+      // request body, which the route pipes straight to disk. A cloud
+      // workspace keeps the multipart path and its cloud cap.
+      const localStream =
+        clientUploadLimit('team-chat', opts?.workspaceId) === undefined && file instanceof File
+      if (localStream) {
+        const params = new URLSearchParams({
+          name: (file as File).name || 'file',
+          type: (file as File).type || 'application/octet-stream',
+        })
+        if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
+        if (audio?.peaks) params.set('peaks', audio.peaks)
+        const res = await fetch(`${API_URL}${conv(id)}/attachments?${params.toString()}`, {
+          method: 'PUT',
+          body: file as File,
+          credentials: Platform.OS === 'web' ? 'include' : 'omit',
+          headers: nativeCookieHeader(),
+        })
+        if (!res.ok) {
+          const body = await res.json().catch(() => null)
+          throw new Error(body?.error?.message ?? `Upload failed (${res.status})`)
+        }
+        return (await res.json()).attachment
+      }
       const form = new FormData()
       form.append('file', file as any)
       if (audio?.durationMs) form.append('durationMs', String(Math.round(audio.durationMs)))

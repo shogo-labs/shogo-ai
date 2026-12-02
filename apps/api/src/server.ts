@@ -14,27 +14,42 @@ import { fileURLToPath } from 'url'
 import { readdir, stat, mkdir, appendFile } from 'fs/promises'
 import { existsSync, mkdirSync, cpSync, rmSync, writeFileSync, readFileSync, realpathSync } from 'fs'
 import { auth } from './auth'
-import type { PaidInstanceSize } from './config/stripe-prices'
 import { resolveSubscriptionContext, selectPlanItem } from './services/stripe-subscription-sync.service'
 import { resolveCheckoutPriceId, normalizeCheckoutPlanId } from './services/stripe-price-lookup.service'
+import { refreshStorageHealthInBackground, storageHealth } from './services/storage-health.service'
+import { buildHealthPayload } from './lib/health-payload'
 // processInterleavedStream no longer needed — V2 SDK handles streaming natively
 import type { InstanceSizeName } from './config/instance-sizes'
+import { resolveWorkspaceDiskMiB, workspaceDiskIncludedGiB } from './config/instance-sizes'
+import { diskAddonMonthlyUsd } from './config/disk-pricing'
 import * as workspaceService from './services/workspace.service'
 import * as workspaceModelsService from './services/workspace-models.service'
-import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer } from './lib/region'
+import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer, RAW_REGION_ID } from './lib/region'
 import { runtimeRoutes } from './routes/runtime'
 import { filesRoutes } from './routes/files'
+import { slidesViewerRoutes } from './routes/slides-viewer'
+import { documentViewerRoutes } from './routes/document-viewer'
 import { projectChatRoutes, trackUsageFromStream } from './routes/project-chat'
 import { pinChatToHomeRegion, pinProjectRoutesToHomeRegion } from './lib/chat-region-pin'
-import { RuntimeNotInHomeRegionError, runtimeNotInHomeRegionResponse } from './lib/runtime-home-region-guard'
+import {
+  RuntimeNotInHomeRegionError,
+  getWorkspaceHomeRegion,
+  isNotInHomeRegion,
+  runtimeOriginFor,
+  runtimeNotInHomeRegionResponse,
+  runtimeNotInHomeRegionUpgradeResponse,
+} from './lib/runtime-home-region-guard'
 import { workspaceChatRoutes } from './routes/workspace-chat'
 import { workspaceRootRoutes } from './routes/workspace-root'
 import { workspaceAgentRoutes, sessionAuthorize } from './routes/workspace-agent'
 import { workspaceExportRoutes } from './routes/workspace-export'
 import { workspaceMoveRoutes } from './routes/workspace-moves'
+import { computeUsageRoutes } from './routes/compute-usage'
 import { workspaceMeetingRoutes, sharedMeetingRoutes } from './routes/workspace-meetings'
 import { conversationRoutes } from './routes/conversations'
 import { workBoardRoutes } from './routes/work-boards'
+import { mailRoutes, mailWebhookRoutes } from './routes/mail'
+import { accessPolicyRoutes } from './routes/access-policies'
 // Analytics routes are plain in-repo modules (Prisma only), so they mount in
 // local mode too. Loading them via server-cloud-deps left local 404ing.
 import { scopedAnalyticsRoutes } from './routes/scoped-analytics'
@@ -50,11 +65,17 @@ import { startEventDeliveryWorker, stopEventDeliveryWorker } from './jobs/run-ev
 import { inviteLinkAcceptRoutes } from './routes/invite-link-accept'
 import { createInviteLinkAfterAccept } from './routes/invite-link-after-accept'
 import { inviteLinkRoutes } from './routes/invite-links'
+import { invitationResendRoutes } from './routes/invitation-resend'
 import { invitationInfoRoutes } from './routes/invitation-info'
+import { learnRoutes, withLearnCookie, type LearnRoutesDeps } from './routes/learn'
+import { generateLearnCoachReply } from './lib/learn-coach-model'
+import { takeRateLimit } from './lib/chat-limits'
 import { rbacRoutes } from './routes/rbac'
 import { appActionsRoutes } from './routes/app-actions'
 import { startChatQueueWorker, stopChatQueueWorker } from './jobs/run-chat-queue-drain'
 import { startChatSweepWorker, stopChatSweepWorker } from './jobs/run-chat-sweep'
+import { startTurnFrameSweepWorker, stopTurnFrameSweepWorker } from './jobs/run-turn-frame-sweep'
+import { installProcessErrorHandlers } from './lib/process-error-handlers'
 import { startChannelWorkers, stopChannelWorkers } from './jobs/run-channel-workers'
 import { startConversationRelay, stopConversationRelay } from './lib/conversation-relay'
 import { projectAuthConfigRoutes } from './routes/project-auth-config'
@@ -65,9 +86,12 @@ import { databaseRoutes, stopAllPrismaStudios } from './routes/database'
 import { checkpointRoutes } from './routes/checkpoints'
 import { gitHttpRoutes } from './routes/git-http'
 import { gitLfsRoutes } from './routes/git-lfs'
+import { projectBucketPublicRoutes, projectBucketRoutes } from './routes/project-bucket'
+import { bucketApiOrigin } from './services/project-bucket.service'
 import { thumbnailRoutes, rewriteInlineThumbnails } from './routes/thumbnail'
 import { chatAttachmentRoutes } from './routes/chat-attachments'
 import { sharedFileRoutes } from './routes/shared-files'
+import { emailUnsubscribeRoutes } from './routes/email-unsubscribe'
 import { githubRoutes } from './routes/github'
 import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
@@ -124,6 +148,8 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
+  isRawFileUpload,
   resolveChatAttachmentCap,
 } from './lib/chat-attachment-upload'
 import { techStackRoutes } from './routes/tech-stacks'
@@ -157,13 +183,14 @@ import {
   resolvePlatformVisibleModels,
   resolvePlatformVisibleModelsForRequest,
 } from './services/visible-models.service'
+import { allowedModelIdsFor, invalidateAccess } from './services/access-policy.service'
 import { localAuthRoutes } from './routes/local-auth'
 import { loadPlatformModelSetting, platformModelSettingRoutes } from './routes/platform-model-setting'
 import { resetCloudKeyState } from './lib/cloud-key-state'
 import { userProfileRoutes } from './routes/local-user'
 import { localCloudBillingRoutes } from './routes/local-cloud-billing'
 import { adminSignupRiskRoutes } from './routes/admin-signup-risk'
-import { SIGNUP_CREDIT_TOTAL_USD, SIGNUP_CREDIT_VERIFIED_USD, getChatAttachmentCap, getMonthlyIncludedForPlanAndPrice, promoCreditAvailableUsd } from './config/usage-plans'
+import { SIGNUP_CREDIT_TOTAL_USD, SIGNUP_CREDIT_VERIFIED_USD, TRIAL_MAX_SEATS, TRIAL_SEAT_LIMIT_CODE, WORKSPACE_LIMITS, getChatAttachmentCap, getMonthlyIncludedForPlanAndPrice, normalizePlanId, trialSeatLimitMessage } from './config/usage-plans'
 import { meetingRoutes } from './routes/meetings'
 import { localProjectsRoutes } from './routes/local-projects'
 import { projectAttachmentRoutes } from './routes/project-attachments'
@@ -172,6 +199,19 @@ import { cloudProjectsRoutes } from './routes/cloud-projects'
 import { publishedSiteSweepRoutes } from './routes/internal-published-sites'
 import { requireSuperAdmin } from './middleware/super-admin'
 import { SANDBOX_EXEC_SETTING_KEY, setSandboxExecOverride, loadSandboxExecOverride } from './lib/sandbox-exec-setting'
+import {
+  linkedinConfigured,
+  setLearnRewardsEnabled,
+  learnRewardsEnabled,
+} from './services/learn-reward-settings.service'
+import { createLinkedInShareApi, unconfiguredLinkedInShareApi } from './services/linkedin.service'
+import { LEARN_REWARDS_SETTING_KEY, LINKEDIN_TIMEOUT_MS } from './config/learn-rewards'
+import { learnRewardThumbnailUrl } from './services/learn-reward.service'
+import { learnSiteOrigin } from './lib/learn-token'
+import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
+import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
+import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
+import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
 import {
   WORKSPACE_BUDGET_SETTING_KEY,
@@ -184,6 +224,7 @@ import { historyRoutes } from './routes/history'
 // desktop/local mode serves /api/voice/tts and /api/voice/music too.
 import { voiceMediaRoutes } from './routes/voice-media'
 import { chatMentionRoutes } from './routes/chat-mentions'
+import { analyticsConsentRoutes } from './routes/analytics-consent'
 // Note: Manual routes (workspaces, projects, folders, starred) removed in favor of generated v2 routes
 import { createRuntimeManager, resolveRuntimeMaxCount, setRuntimeManager, type IRuntimeManager } from './lib/runtime'
 // Generated routes (v2 API)
@@ -191,7 +232,14 @@ import { createGeneratedRoutes } from './generated/routes'
 import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
+import { readSignupRequestInfo } from './services/signup-risk.service'
+import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
+import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
+import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
 import { deployedAppVersionOrUnknown } from './lib/app-version'
+import { toNativeAuthHandback } from './lib/auth-handback'
+import { isDevOriginAllowed } from './lib/dev-origins'
 // Auth middleware for generated routes
 import {
   authMiddleware,
@@ -201,11 +249,14 @@ import {
 } from './middleware/auth'
 import { governsAllProjects, type Permission } from '@shogo/authz'
 import { decide, getAccess, loadAccess } from './lib/authz'
+import { whatsappEmbeddedSignupFeatureFlag } from './lib/whatsapp-platform'
 import {
   describeProjectDisk,
   instanceMinScale,
   planDiskChange,
   readRuntimeDiskUsage,
+  readWorkspaceRuntimeDiskUsage,
+  resolveDiskAddonEligibility,
 } from './services/project-disk.service'
 import {
   describeProjectMachine,
@@ -216,6 +267,7 @@ import {
   apiAuthGate,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
+  isPublicChannelIngressPath,
   isNonEdgeUserAppProxyRequest,
   isPublicPreviewRenderPath,
   isPublishedApiProxyPath,
@@ -242,6 +294,8 @@ const Stripe: any = cloud.Stripe ?? class LocalStripeUnavailable {
   }
 }
 const billingService: any = cloud.billingService ?? {}
+const shogoCreditService: any = cloud.shogoCreditService ?? {}
+const billingSummaryService: any = cloud.billingSummaryService ?? {}
 const appleIap: any = cloud.appleIap ?? {}
 const instanceService: any = cloud.instanceService ?? {}
 const storageService: any = cloud.storageService ?? {}
@@ -255,14 +309,12 @@ const SUPPORTED_CURRENCIES: any = cloud.SUPPORTED_CURRENCIES ?? []
 const getExchangeRates: any = cloud.getExchangeRates ?? (async () => ({}))
 const convertPrice: any = cloud.convertPrice ?? ((value: unknown) => value)
 const buildRegionalPlans: any = cloud.buildRegionalPlans ?? (() => [])
-const INSTANCE_SIZES: any = cloud.INSTANCE_SIZES ?? {}
-const INSTANCE_SIZE_ORDER: any = cloud.INSTANCE_SIZE_ORDER ?? []
-const getInstanceDisplayPrice: any = cloud.getInstanceDisplayPrice ?? (() => undefined)
 const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {})
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
 const trialService: any = cloud.trialService ?? {}
 const signupCreditService: any = cloud.signupCreditService ?? {}
+const soloFounderService: any = cloud.soloFounderService ?? {}
 const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
 const sendProjectInviteEmail: any = cloud.sendProjectInviteEmail ?? (async () => {})
 const sendMemberRemovedEmail: any = cloud.sendMemberRemovedEmail ?? (async () => {})
@@ -301,6 +353,7 @@ const authenticateInstanceWs: any = cloud.authenticateInstanceWs ?? (async () =>
 const handleInstanceWsOpen: any = cloud.handleInstanceWsOpen ?? (() => {})
 const handleInstanceWsMessage: any = cloud.handleInstanceWsMessage ?? (() => {})
 const handleInstanceWsClose: any = cloud.handleInstanceWsClose ?? (() => {})
+const drainInstanceTunnels: any = cloud.drainInstanceTunnels ?? (() => 0)
 const startTunnelHeartbeat: any = cloud.startTunnelHeartbeat ?? (() => {})
 const remoteAuditRoutes: any = cloud.remoteAuditRoutes ?? emptyRouter
 const mobilePushRoutes: any = cloud.mobilePushRoutes ?? emptyRouter
@@ -673,6 +726,19 @@ app.use('/api/preview/:projectId/render/*', previewFrameStrip)
 app.use('/api/preview/:projectId/ports/:port/render', previewFrameStrip)
 app.use('/api/preview/:projectId/ports/:port/render/*', previewFrameStrip)
 
+// The slides viewer is framed by every file host, and on desktop the app and
+// the API are different origins (app :8081, API :8002), so SAMEORIGIN would
+// block it there while cloud (same origin) never noticed. Strip the framing
+// headers on the way out of secureHeaders, the same way the preview proxy
+// does (SHO-426).
+for (const viewerPath of ['/api/viewers/slides', '/api/viewers/document']) {
+  app.use(viewerPath, async (c, next) => {
+    await next()
+    c.res.headers.delete('X-Frame-Options')
+    c.res.headers.delete('Cross-Origin-Opener-Policy')
+  })
+}
+
 // Security headers — X-Content-Type-Options, X-Frame-Options, etc.
 app.use('*', secureHeaders({
   xFrameOptions: 'SAMEORIGIN',
@@ -726,26 +792,8 @@ app.onError((err, c) => {
 
 // Process-level handlers: catch unhandled promise rejections and uncaught
 // exceptions that escape Hono's error boundary. Log them instead of crashing.
-process.on('unhandledRejection', (reason: any) => {
-  // AbortSignal.timeout() DOMExceptions are noisy and expected during cold
-  // starts / retries — log a single line instead of the full object.
-  if (reason?.name === 'TimeoutError' || reason?.name === 'AbortError') {
-    console.warn('[API] Suppressed timeout rejection:', reason.message)
-    return
-  }
-  console.error('[API] Unhandled promise rejection:', reason?.message || reason)
-  if (reason?.stack) {
-    console.error('[API] Stack:', reason.stack)
-  }
-})
-
-process.on('uncaughtException', (err: Error) => {
-  console.error('[API] Uncaught exception:', err.message)
-  if (err.stack) {
-    console.error('[API] Stack:', err.stack)
-  }
-  // For truly fatal errors (OOM, etc.), still crash — but DB/network errors should not kill the process
-})
+// Shared with the desktop composer, which had none of these until SHO-482.
+installProcessErrorHandlers('API')
 
 // CORS origins from environment - supports comma-separated list
 // Defaults to localhost for development
@@ -788,15 +836,9 @@ const apiCors = cors({
     }
     // Allow requests with no origin (mobile apps, curl, React Native on Android/iOS)
     if (!origin) return `http://localhost:${VITE_PORT}`
-    const isDevOrLocal = process.env.NODE_ENV !== 'production' || process.env.SHOGO_LOCAL_MODE === 'true'
-    // In dev/local mode, allow any localhost origin, custom protocols, and null origins (Electron custom scheme)
-    if (isDevOrLocal && (origin === 'null' || origin?.startsWith('http://localhost:') || origin?.startsWith('shogo://'))) {
-      return origin
-    }
-    // Allow local network origins in dev/local (React Native on physical devices)
-    if (isDevOrLocal && /^http:\/\/192\.168\.\d+\.\d+/.test(origin)) {
-      return origin
-    }
+    // Dev/local: localhost, custom schemes and LAN devices; `null` only on a
+    // local API (SEC-3).
+    if (isDevOriginAllowed(origin)) return origin
     // Check if origin is in allowed list
     return allowedOrigins.includes(origin) ? origin : allowedOrigins[0]
   },
@@ -832,13 +874,15 @@ const csrfMiddleware = csrf({
     // Hono never passes `undefined` here — the wrapper below handles that
     // case before we get called. Kept defensively in case of upstream changes.
     if (!origin) return true
-    const isDevOrLocal = process.env.NODE_ENV !== 'production' || process.env.SHOGO_LOCAL_MODE === 'true'
-    if (isDevOrLocal && (origin === 'null' || origin.startsWith('http://localhost:') || origin.startsWith('shogo://'))) {
-      return true
-    }
-    if (isDevOrLocal && /^http:\/\/192\.168\.\d+\.\d+/.test(origin)) {
-      return true
-    }
+    // The app's own origin, always (SHO-494). This handler replaces Hono's
+    // default rule (`origin === new URL(c.req.url).origin`), so a form POST from
+    // the API's own origin was refused whenever that origin was not in
+    // ALLOWED_ORIGINS — a self-host, a preview pod, a plain IP — and a channel
+    // attachment upload answered 403 "Forbidden" before its bytes were read. The
+    // URL's origin comes from the Host header, which a browser cannot forge, so
+    // a cross-site page still fails: its Origin is its own domain.
+    if (origin === new URL(c.req.url).origin) return true
+    if (isDevOriginAllowed(origin)) return true
     return allowedOrigins.includes(origin)
   },
 })
@@ -893,6 +937,9 @@ app.use('/api/projects/:projectId/*', async (c, next) => {
   if (isAllowedUnauthWebchatProxyPath(path)) {
     return next()
   }
+  if (isPublicChannelIngressPath(path)) {
+    return next()
+  }
   if (isTokenGatedThumbnailPath(path)) {
     return next()
   }
@@ -921,9 +968,169 @@ app.use('/api/projects/:projectId/*', pinProjectRoutesToHomeRegion({ skip: isPro
 // project routes have already cached c.get('workspaceId').
 app.use('/api/*', homeRegionWriteProxy)
 
+// The origin a workspace's runtime — and the terminal/port/preview WebSocket
+// bridges in front of it — is actually reachable on.
+//
+// Those bridges are upgraded before Hono, so they cannot be proxied to the home
+// region: a client that connected to the wrong region gets a typed 409 and has
+// to reconnect elsewhere, and it can only learn "elsewhere" over a path that CAN
+// be pinned. This route is under the blanket project pin above, so the request
+// is served by the home region and that region's own origin is the answer (the
+// explicit peer branch covers a pin that was skipped).
+app.get('/api/projects/:projectId/runtime-origin', async (c) => {
+  const workspaceId = c.get('workspaceId') as string | undefined
+  const homeRegion = workspaceId ? await getWorkspaceHomeRegion(workspaceId).catch(() => null) : null
+  const origin = runtimeOriginFor(homeRegion, {
+    region: RAW_REGION_ID,
+    selfOrigin: bucketApiOrigin(),
+    peerUrl: (id) => getPeer(id)?.url,
+  })
+  return c.json({ origin })
+})
+
 // Better Auth handler - mounted BEFORE other /api/* routes
 // Handles all authentication endpoints: sign-up, sign-in, sign-out, session, OAuth callbacks, etc.
-app.on(['GET', 'POST'], '/api/auth/*', (c) => auth.handler(c.req.raw))
+// learn.shogo.ai (see routes/learn.ts). `getSession` is shared with the auth
+// wrapper below, which keeps the learn cookie in step with the Studio session.
+const learnDeps: LearnRoutesDeps = {
+  getSession: async (headers) => {
+    const s = await auth.api.getSession({ headers })
+    return s?.user && s?.session ? { userId: s.user.id, sessionId: s.session.id } : null
+  },
+  isSessionLive: async (sessionId, userId) => {
+    const row = await prisma.session.findUnique({ where: { id: sessionId }, select: { userId: true, expiresAt: true } })
+    return !!row && row.userId === userId && row.expiresAt.getTime() > Date.now()
+  },
+  getUser: (userId) => prisma.user.findUnique({ where: { id: userId }, select: { id: true, name: true, email: true, image: true } }),
+  getWorkspaceIds: async (userId) => {
+    const rows = await prisma.member.findMany({ where: { userId, workspaceId: { not: null } }, select: { workspaceId: true } })
+    return [...new Set(rows.map((r) => r.workspaceId as string))]
+  },
+  getEffectivePlanId: (workspaceId) =>
+    typeof billingService.getEffectivePlanId === 'function' ? billingService.getEffectivePlanId(workspaceId) : Promise.resolve('free'),
+  getEnrollments: (userId, workspaceIds) =>
+    prisma.courseEnrollment.findMany({
+      where: { status: 'active', OR: [{ userId }, { workspaceId: { in: workspaceIds } }] },
+      select: { courseId: true, progress: true, completedAt: true },
+    }),
+  takeRateLimit,
+  generateCoachReply: generateLearnCoachReply,
+  listCompletions: (userId) =>
+    prisma.learnLessonCompletion.findMany({
+      where: { userId },
+      select: { courseId: true, lessonId: true, day: true, completedAt: true },
+    }),
+  recordCompletions: async (userId, rows) => {
+    if (!rows.length) return 0
+    const existing = await prisma.learnLessonCompletion.findMany({
+      where: { userId, OR: rows.map((r) => ({ courseId: r.courseId, lessonId: r.lessonId })) },
+      select: { courseId: true, lessonId: true },
+    })
+    const have = new Set(existing.map((e) => `${e.courseId}/${e.lessonId}`))
+    let added = 0
+    for (const r of rows) {
+      if (have.has(`${r.courseId}/${r.lessonId}`)) continue
+      try {
+        await prisma.learnLessonCompletion.create({ data: { userId, courseId: r.courseId, lessonId: r.lessonId, day: r.day } })
+        added++
+      } catch (err: any) {
+        // A concurrent request recorded it first; the unique key keeps one row.
+        if (err?.code !== 'P2002') throw err
+      }
+    }
+    return added
+  },
+  listBadges: (userId) => prisma.learnBadge.findMany({ where: { userId }, select: { badgeId: true, earnedAt: true } }),
+  awardBadges: async (userId, badgeIds) => {
+    for (const badgeId of badgeIds) {
+      try {
+        await prisma.learnBadge.create({ data: { userId, badgeId } })
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err
+      }
+    }
+  },
+  getLevelEvidence: async (userId, workspaceIds) => {
+    const [publishedApps, agentCards] = await Promise.all([
+      prisma.project.count({ where: { createdBy: userId, publishedAt: { not: null }, workspaceId: { in: workspaceIds } } }),
+      prisma.workItem.findMany({
+        where: {
+          workspaceId: { in: workspaceIds },
+          completedAt: { not: null },
+          assigneeAgentRef: { not: null },
+          OR: [{ createdById: userId }, { board: { createdById: userId } }],
+        },
+        select: { assigneeAgentRef: true },
+        take: 5000,
+      }),
+    ])
+    return {
+      publishedApps,
+      agentCardsDone: agentCards.length,
+      agentsWithDoneCards: new Set(agentCards.map((w) => w.assigneeAgentRef)).size,
+    }
+  },
+  frontendUrl: getFrontendUrl,
+  /**
+   * LinkedIn share rewards (SHO-573). The offer is off unless an admin turns the
+   * `learn.rewards_enabled` setting on *and* the LinkedIn app's keys are set, so
+   * staging can ship this dark and be switched on without a deploy.
+   */
+  rewards: {
+    isEnabled: () => learnRewardsEnabled(),
+    getLearner: async (userId) => {
+      const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, emailVerified: true } })
+      return user ? { id: user.id, emailVerified: !!user.emailVerified } : null
+    },
+    creditWorkspaceId: findSignupCreditWorkspaceId,
+    trustHold: (workspaceId, userId) => getBillingWorkspaceTrustHold(workspaceId, userId),
+    findReward: (userId, courseId) =>
+      prisma.learnReward.findUnique({ where: { userId_courseId: { userId, courseId } } }) as any,
+    findRewardByMember: (linkedinMemberHash, courseId) =>
+      prisma.learnReward.findUnique({ where: { linkedinMemberHash_courseId: { linkedinMemberHash, courseId } } }) as any,
+    listRewards: (userId) => prisma.learnReward.findMany({ where: { userId } }) as any,
+    grantReward: async (input) => {
+      // The reward row and its credit are home-region owned (SHO-639): this runs
+      // the write here only when this region is the wallet's home region, and
+      // otherwise forwards it. It never falls back to a local write, so a
+      // forwarding failure surfaces as grant_failed rather than a second copy.
+      const reply = await runInCreditHomeRegion<LearnRewardGrantReply>(
+        input.workspaceId,
+        'learn_reward',
+        { reward: input },
+        () => grantLearnRewardLocal(input),
+      )
+      // The reply crosses the wire with ISO dates; hand the callback real ones.
+      return {
+        reward: { ...reply.reward, createdAt: new Date(reply.reward.createdAt) },
+        created: reply.created,
+      }
+    },
+    thumbnail: async (courseId) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), LINKEDIN_TIMEOUT_MS)
+      try {
+        const res = await fetch(learnRewardThumbnailUrl(learnSiteOrigin(), courseId), { signal: controller.signal })
+        if (!res.ok) return null
+        return new Uint8Array(await res.arrayBuffer())
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+    linkedin: linkedinConfigured()
+      ? createLinkedInShareApi({
+          clientId: String(process.env.LINKEDIN_CLIENT_ID),
+          clientSecret: String(process.env.LINKEDIN_CLIENT_SECRET),
+          redirectUri: String(process.env.LINKEDIN_REDIRECT_URI),
+        })
+      : unconfiguredLinkedInShareApi(),
+    log: (event, detail) => console.log(`[LearnReward] ${event} ${JSON.stringify(detail)}`),
+  },
+}
+
+app.on(['GET', 'POST'], '/api/auth/*', async (c) => withLearnCookie(c.req.raw, toNativeAuthHandback(await auth.handler(c.req.raw)), learnDeps))
 
 // Health check — includes Redis status for multi-pod deployments.
 // When tunnel-redis is in a degraded state (init completed but publisher
@@ -935,15 +1142,19 @@ const healthHandler = async (c: any) => {
   if (!redis.healthy) {
     console.warn('[Health] Redis unhealthy:', redis.error)
   }
-  const ok = !degraded && redis.healthy
-  const body = {
-    ok,
+  // Resolved on the first request and refreshed on a slow interval, so a probe
+  // never waits on a bucket. NOT part of `ok`: see lib/health-payload. The
+  // deploy gate asks for `?storage=refresh` so its verdict is authoritative.
+  const storage = await storageHealth({ force: c.req.query('storage') === 'refresh' })
+  const body = buildHealthPayload({
+    redis,
+    degraded,
+    storage,
     // The release this pod runs. Deploys fail their rollout gate on 0.0.0, so
     // admin analytics can always compare installs against the deployed tag.
     version: deployedAppVersionOrUnknown(),
-    redis: { healthy: redis.healthy, latencyMs: redis.latencyMs, degraded },
-  }
-  return c.json(body, ok ? 200 : 503)
+  })
+  return c.json(body, body.ok ? 200 : 503)
 }
 app.get('/api/health', healthHandler)
 app.get('/health', healthHandler)
@@ -1033,6 +1244,12 @@ app.get('/api/integrations/callback', (c) => {
   return c.html(html)
 })
 
+// Office viewer pages: static sandboxed documents every file host frames
+// to render office files (slides SHO-426, documents SHO-467). Same code for
+// cloud and desktop so the two can never drift.
+app.route('/api/viewers', slidesViewerRoutes())
+app.route('/api/viewers', documentViewerRoutes())
+
 // Platform config (tells frontend about local mode, enabled features, etc.)
 app.get('/api/config', async (c) => {
   const localMode = process.env.SHOGO_LOCAL_MODE === 'true'
@@ -1075,6 +1292,9 @@ app.get('/api/config', async (c) => {
     mobileAgentShell: localMode,
     // Kill switch: a super-admin can turn boards off instance-wide without a deploy.
     workBoards: true,
+    // True when WHATSAPP_META_APP_ID/SECRET/ES_CONFIG_ID are set (cloud) or the
+    // user is signed in to Shogo Cloud (desktop — the real check is on cloud).
+    whatsappEmbeddedSignup: whatsappEmbeddedSignupFeatureFlag(localMode),
   }
 
   // Super-admin overrides from PlatformSetting (absence = use default).
@@ -1691,6 +1911,9 @@ app.route('/api', cliAuthRoutes())
 
 // Remote Control — Instance registry, tunnel proxy, audit trail, push subscriptions
 app.route('/api', instanceRoutes())
+// Workspace compute usage (SHO-424): metered microVM time × machine size,
+// billed as `vm_compute`. Owner/admin sees the split, a member the total.
+app.route('/api', computeUsageRoutes())
 // A paired desktop's own workspaces, owner-only (`/api/machines…`).
 app.route('/api', machineRoutes())
 app.route('/api', remoteAuditRoutes())
@@ -1727,6 +1950,10 @@ void settleOrphanedAgentReplies(0).catch((err) => console.warn('[Channels] could
 registerBuiltInChatProviders()
 app.route('/api', conversationRoutes({ resolveUserId: getAuthUserId }))
 app.route('/api', workBoardRoutes({ resolveUserId: getAuthUserId }))
+app.route('/api', mailRoutes({ resolveUserId: getAuthUserId }))
+app.route('/api', mailWebhookRoutes())
+
+app.route('/api', accessPolicyRoutes({ resolveUserId: getAuthUserId }))
 app.route('/api', chatProviderRoutes({ resolveUserId: getAuthUserId }))
 app.route('/api', createAgentTaskRoutes({ runtimeManager: getRuntimeManager() }))
 // Resume queued agent tasks after API restarts and keep dueAt-backed work
@@ -1737,16 +1964,31 @@ startAgentScheduleWorker(getRuntimeManager())
 // Deliver workspace events (member.joined, Composio triggers) to their subscriptions.
 startEventDeliveryWorker(getRuntimeManager())
 void import('./services/composio-triggers.service').then((m) => m.startComposioTriggerReconciler()).catch(() => {})
+// Warm the object-storage verdict at boot (SHO-514). /api/health only ever
+// reads the cache — its probe timeout is 1s — so the first probe after a deploy
+// finds an answer instead of starting a HeadBucket round trip.
+refreshStorageHealthInBackground()
 startChatQueueWorker()
 startChatSweepWorker()
+// Journal retention for cloud too (SHO-482): the desktop sweep was the only one
+// that existed, so old frames accumulated here forever.
+startTurnFrameSweepWorker()
 startChannelWorkers()
 // Forward chat realtime events and presence to sibling regions (no-op in single-region mode).
 startConversationRelay()
 app.route('/api', historyRoutes({ resolveUserId: getAuthUserId }))
 app.route('/api', chatMentionRoutes({ resolveUserId: getAuthUserId }))
+// The cookie banner's public region/consent endpoints (SHO-635).
+app.route('/api/analytics', analyticsConsentRoutes())
 // Workspace-level Slack base agent. Slack's Events API must terminate at one
 // stable API URL, then route each request to an enabled project runtime.
 app.route('/api', slackAgentRoutes({ resolveUserId: getAuthUserId, runtimeManager: getRuntimeManager() }))
+
+// WhatsApp platform routes (Meta Tech Provider — Embedded Signup)
+{
+  const { whatsappChannelRoutes } = await import('./routes/channels-whatsapp')
+  app.route('/api', whatsappChannelRoutes({ resolveUserId: getAuthUserId }))
+}
 startTunnelHeartbeat()
 
 // A blocked event loop here is invisible from the outside except as a tunnel
@@ -2718,6 +2960,9 @@ app.all('/api/published/:subdomain/api/*', publishedApiHandler)
 
 app.route('/api', chatAttachmentRoutes())
 app.route('/', sharedFileRoutes())
+// One-click lifecycle-email unsubscribe (SHO-615). Public; the HMAC-signed
+// params are the credential (see middleware/api-auth-gate.ts).
+app.route('/api/email', emailUnsubscribeRoutes())
 
 app.post('/api/projects/:projectId/thumbnail', async (c) => {
   const router = thumbnailRoutes()
@@ -3093,13 +3338,18 @@ app.get('/api/projects/:projectId/runtime/status', async (c) => {
       if (isMetalEnabled() && isMetalEligibleProject(projectId)) {
         const { MetalSubstrate } = await import('./lib/substrate/metal-substrate')
         const s = await new MetalSubstrate().getStatus(projectId)
+        // Durability says whether this VM's work has reached the durable repo.
+        // A cold boot restores the durable copy, so a runtime that is not
+        // durable is one stop away from losing the user's changes — the UI
+        // needs to say so (SHO-442). Absent when the project has no assigned VM.
+        const durability = s.durability
         if (!s.exists) {
           return c.json({ projectId, status: 'not_found', message: 'Project runtime not created yet', ready: false })
         }
         if (!s.ready) {
-          return c.json({ projectId, status: 'starting', message: 'Project runtime is starting...', ready: false, replicas: s.replicas })
+          return c.json({ projectId, status: 'starting', message: 'Project runtime is starting...', ready: false, replicas: s.replicas, ...(durability ? { durability } : {}) })
         }
-        return c.json({ projectId, status: 'running', message: 'Project runtime is ready', ready: true, replicas: s.replicas, url: s.url })
+        return c.json({ projectId, status: 'running', message: 'Project runtime is ready', ready: true, replicas: s.replicas, url: s.url, ...(durability ? { durability } : {}) })
       }
     } catch (error: any) {
       console.error('[Runtime] Metal status failed, falling back:', error?.message ?? error)
@@ -3669,9 +3919,26 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
     path === '/agent/channels/webchat/session' ||
     path === '/agent/channels/webchat/message' ||
     path.startsWith('/agent/channels/webchat/events/')
+  const isChannelIngressPath = isPublicChannelIngressPath(c.req.path)
+  // Generic webhook channel is reachable without a Shogo session. If the
+  // caller sent `Authorization: Bearer <non-shogo_sk>` but no X-Webhook-Secret
+  // they are following the old docs — guide them to the right header.
+  const isWebhookIngressPath =
+    path === '/agent/channels/webhook/incoming' ||
+    /^\/agent\/channels\/webhook\/outbox\/[^/]+$/.test(path)
+  if (isWebhookIngressPath) {
+    const authHeader = c.req.header('authorization') || ''
+    const secretHeader = c.req.header('x-webhook-secret') || ''
+    if (authHeader.startsWith('Bearer ') && !authHeader.startsWith('Bearer shogo_sk_') && !secretHeader) {
+      return c.json({ error: 'Send the channel secret in the X-Webhook-Secret header (Authorization is not forwarded to the agent on this path)' }, 401)
+    }
+  }
+  // Teams activities carry Bot Framework JWTs in Authorization; forward that
+  // header to the runtime so botframework-auth.ts can validate it.
+  const isTeamsIngressPath = path === '/agent/channels/teams/messages'
   let authedUserId: string | null = null
   let authedWorkspaceId: string | null = null
-  if (!isWebchatPath) {
+  if (!isWebchatPath && !isChannelIngressPath) {
     const userId = await getAuthUserId(c)
     if (!userId) {
       return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
@@ -3726,6 +3993,10 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   // Only the header carrying it needs forwarding; the `ETag` on the way back
   // already survives the response-header copy below.
   const ifNoneMatch = c.req.header('if-none-match')
+  // Media playback through the tunnel asks for byte ranges; the runtime already
+  // answers 206s, but the range never reached it (SHO-526).
+  const rangeHeader = c.req.header('range')
+  const ifRangeHeader = c.req.header('if-range')
   // Every project is served by a merged-root runtime that authenticates with
   // the WORKSPACE token, not the project token — sending the project token
   // here 401s every proxied call (config, quick-actions, workspace
@@ -3760,11 +4031,13 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   // canonical project URL work for external webhooks regardless of
   // where the agent actually runs.
   if (resolution.kind === 'tunnel') {
-    // An attachment upload is raw file bytes, and the tunnel relays bodies as
-    // text frames — which would corrupt them. Refuse explicitly so the client
-    // can fall back to the inline (data URL) path it used before SHO-213
-    // instead of hanging on a mangled upload.
-    if (isChatAttachmentUpload(c.req.method, path)) {
+    // A raw file body — a chat attachment, or an IDE drop sent as octet-stream —
+    // is bytes, and the tunnel relays bodies as text frames, which would corrupt
+    // them. Refuse explicitly so the client can fall back to its
+    // base64-over-JSON path instead of hanging on a mangled upload. A plain
+    // `writeFile` save is the same method+path with a JSON envelope, which the
+    // tunnel carries fine, so the refusal has to look at the body's type.
+    if (isRawFileUpload(c.req.method, path, contentType)) {
       return c.json(
         {
           error: {
@@ -3782,6 +4055,8 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
       if (contentType) tunnelHeaders['content-type'] = contentType
       if (accept) tunnelHeaders['accept'] = accept
       if (ifNoneMatch) tunnelHeaders['if-none-match'] = ifNoneMatch
+      if (rangeHeader) tunnelHeaders['range'] = rangeHeader
+      if (ifRangeHeader) tunnelHeaders['if-range'] = ifRangeHeader
       tunnelHeaders['x-runtime-token'] = runtimeToken
       if (isChatStream && authedUserId) tunnelHeaders['x-billing-user-id'] = authedUserId
       if (chatSessionIdHeader) tunnelHeaders['x-chat-session-id'] = chatSessionIdHeader
@@ -3790,6 +4065,18 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
           const v = c.req.header(h)
           if (v) tunnelHeaders[h] = v
         }
+      }
+      if (isChannelIngressPath) {
+        const sig = c.req.header('x-hub-signature-256')
+        if (sig) tunnelHeaders['x-hub-signature-256'] = sig
+        if (isTeamsIngressPath) {
+          const auth = c.req.header('authorization')
+          if (auth) tunnelHeaders['authorization'] = auth
+        }
+      }
+      if (isWebhookIngressPath) {
+        const webhookSecret = c.req.header('x-webhook-secret')
+        if (webhookSecret) tunnelHeaders['x-webhook-secret'] = webhookSecret
       }
       const tunnelBody = c.req.method === 'GET' || c.req.method === 'HEAD'
         ? undefined
@@ -3833,6 +4120,18 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
       if (v) headers.set(h, v)
     }
   }
+  if (isChannelIngressPath) {
+    const sig = c.req.header('x-hub-signature-256')
+    if (sig) headers.set('x-hub-signature-256', sig)
+    if (isTeamsIngressPath) {
+      const auth = c.req.header('authorization')
+      if (auth) headers.set('authorization', auth)
+    }
+  }
+  if (isWebhookIngressPath) {
+    const webhookSecret = c.req.header('x-webhook-secret')
+    if (webhookSecret) headers.set('x-webhook-secret', webhookSecret)
+  }
   headers.set('x-runtime-token', runtimeToken)
 
   // Forward the real billing user so the runtime can include it in AI proxy
@@ -3847,22 +4146,28 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
     headers.set('x-chat-session-id', chatSessionIdHeader)
   }
 
-  // Attachment bytes are streamed, never buffered: a 200 MB archive would
-  // otherwise sit in this process's memory twice (SHO-213). A stream can only
-  // be forwarded once, so that path also skips the cold-start retry loop.
-  const streamUpload = isChatAttachmentUpload(c.req.method, path)
+  // A file upload's bytes are streamed, never buffered: a 200 MB archive would
+  // otherwise sit in this process's memory twice (SHO-213), and a local-mode
+  // IDE drop has no ceiling at all (SHO-627). A stream can only be forwarded
+  // once, so that path also skips the cold-start retry loop.
+  const streamUpload = isFileUpload(c.req.method, path)
   let requestBody: ArrayBuffer | ReadableStream<Uint8Array> | undefined
   if (streamUpload) {
-    // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
-    // paid tiers get the 500 MB body ceiling. Refuse a declared over-cap
-    // upload before reading a byte, and hand the runtime the same cap so a
-    // chunked body with no `content-length` is still cut off on real bytes.
-    const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
     const declaredLength = c.req.header('content-length')
-    if (declaredLength && Number(declaredLength) > cap.capBytes) {
-      return c.json(chatAttachmentTooLargeBody(cap), 413)
+    if (isChatAttachmentUpload(c.req.method, path)) {
+      // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
+      // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
+      // and then no `x-attachment-max-bytes` header goes to the runtime either.
+      // Refuse a declared over-cap upload before reading a byte, and hand the
+      // runtime the same cap so a chunked body with no `content-length` is still
+      // cut off on real bytes.
+      const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
+      const capBytes = cap.capBytes
+      if (capBytes !== null && declaredLength && Number(declaredLength) > capBytes) {
+        return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
+      }
+      if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
     }
-    headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(cap.capBytes))
     if (declaredLength) headers.set('content-length', declaredLength)
     requestBody = c.req.raw.body ?? undefined
   } else if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
@@ -4218,6 +4523,7 @@ app.get('/api/projects/:projectId/disk', async (c) => {
   }
   const instanceSize = (project.workspace?.instanceSize ?? 'micro') as InstanceSizeName
   const substrate = await projectDiskSubstrate(projectId)
+  const eligibility = await resolveDiskAddonEligibility(workspaceId)
   // Never wake a VM just to measure it: a stopped project answers with the
   // size only, and the panel says usage appears while the project is running.
   const usage = substrate === 'metal' ? await readRuntimeDiskUsage(projectId, workspaceId) : null
@@ -4227,6 +4533,8 @@ app.get('/api/projects/:projectId/disk', async (c) => {
       requestedGiB: project.workspaceDiskGiB,
       instanceSize,
       substrate,
+      canBuyAddon: eligibility.canBuyAddon,
+      buyBlockedReason: eligibility.buyBlockedReason,
       usage,
     }),
   )
@@ -4269,9 +4577,41 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
   }
   const instanceSize = (project.workspace?.instanceSize ?? 'micro') as InstanceSizeName
-  const plan = planDiskChange(body.sizeGiB, instanceSize)
+  const eligibility = await resolveDiskAddonEligibility(workspaceId)
+  const currentEffectiveGiB = resolveWorkspaceDiskMiB(project.workspaceDiskGiB, instanceSize) / 1024
+  const plan = planDiskChange(body.sizeGiB, instanceSize, {
+    canBuyAddon: eligibility.canBuyAddon,
+    currentEffectiveGiB,
+  })
   if (!plan.ok) {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
+  }
+
+  // Wallet pre-flight: growing the add-on must be affordable for a month. A
+  // shrink is refused above, so the delta is never negative. Local mode has no
+  // wallet and no charge.
+  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
+    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
+    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
+    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
+    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
+    if (deltaMonthlyUsd > 0) {
+      const { getUsdBalance } = await import('./lib/voice-cost')
+      const balance = await getUsdBalance(workspaceId).catch(() => 0)
+      if (balance < deltaMonthlyUsd) {
+        return c.json(
+          {
+            error: {
+              code: 'usage_limit_reached',
+              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
+              requiredUsd: deltaMonthlyUsd,
+              availableUsd: balance,
+            },
+          },
+          402,
+        )
+      }
+    }
   }
 
   await prisma.project.update({
@@ -4287,10 +4627,17 @@ app.put('/api/projects/:projectId/disk', async (c) => {
   if (substrate === 'metal') {
     try {
       const { resizeProjectRuntime } = await import('./lib/substrate/router')
-      await resizeProjectRuntime(projectId, {
+      const outcomes = await resizeProjectRuntime(projectId, {
         disk: `${plan.sizeGiB}Gi`,
         minScale: instanceMinScale(instanceSize),
       })
+      // A live runtime that answered 'unsupported' (or whose host call failed)
+      // never saw the new size — report it instead of a silent 200 (SHO-401).
+      const failed = (outcomes ?? []).find((o) => o.error || o.disk === 'unsupported')
+      if (failed) {
+        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
+        console.warn(`[ProjectDisk] live grow for ${projectId} did not apply:`, growError)
+      }
     } catch (err: any) {
       growError = err?.message ?? String(err)
       console.warn(`[ProjectDisk] live grow for ${projectId} failed:`, growError)
@@ -4303,9 +4650,164 @@ app.put('/api/projects/:projectId/disk', async (c) => {
       requestedGiB: plan.sizeGiB,
       instanceSize,
       substrate,
+      canBuyAddon: eligibility.canBuyAddon,
+      buyBlockedReason: eligibility.buyBlockedReason,
       usage,
     }),
     // The column is saved either way; a failed live grow retries on next open.
+    ...(growError ? { growError } : {}),
+  })
+})
+
+// =============================================================================
+// Workspace-runtime disk (SHO-401), for Settings → Workspace → Disk.
+//
+// A bare `ws:<workspaceId>` runtime has its own workspace drive, sized by
+// Workspace.runtimeDiskGiB (falling back to the largest member project's
+// setting). Only these routes write it — the generic workspace PATCH drops it
+// (see generated/workspace.hooks.ts). Owner/admin only, like the project route.
+// =============================================================================
+
+async function workspaceDiskSubstrate(): Promise<'local' | 'metal' | 'knative'> {
+  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
+  try {
+    const { isMetalEnabled } = await import('./lib/metal-eligibility')
+    return isMetalEnabled() ? 'metal' : 'knative'
+  } catch {
+    return 'knative'
+  }
+}
+
+app.get('/api/workspaces/:workspaceId/disk', async (c) => {
+  const workspaceId = c.req.param('workspaceId')
+  const userId = await getAuthUserId(c)
+  if (!userId) {
+    return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+  }
+  const access = await loadAccess({ userId, via: 'session' as const }, { workspaceId })
+  if (!access.exists) {
+    return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
+  }
+  if (!access.permissions.has('workspace:read')) {
+    return c.json({ error: { code: 'forbidden', message: 'No access to this workspace' } }, 403)
+  }
+  const workspace = await prisma.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { runtimeDiskGiB: true, instanceSize: true },
+  })
+  if (!workspace) {
+    return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
+  }
+  const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
+  const substrate = await workspaceDiskSubstrate()
+  const eligibility = await resolveDiskAddonEligibility(workspaceId)
+  const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
+  return c.json(
+    describeProjectDisk({
+      requestedGiB: workspace.runtimeDiskGiB,
+      instanceSize,
+      substrate,
+      canBuyAddon: eligibility.canBuyAddon,
+      buyBlockedReason: eligibility.buyBlockedReason,
+      usage,
+    }),
+  )
+})
+
+app.put('/api/workspaces/:workspaceId/disk', async (c) => {
+  const workspaceId = c.req.param('workspaceId')
+  const userId = await getAuthUserId(c)
+  if (!userId) {
+    return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+  }
+  const access = await loadAccess({ userId, via: 'session' as const }, { workspaceId })
+  if (!access.exists) {
+    return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
+  }
+  // Raising disk is a spend decision: workspace owners/admins only.
+  if (!governsAllProjects(access.workspaceRole)) {
+    return c.json(
+      { error: { code: 'forbidden', message: 'Only workspace owners and admins can change disk size' } },
+      403,
+    )
+  }
+  const body = await c.req
+    .json<{ sizeGiB?: number | string }>()
+    .catch(() => ({}) as { sizeGiB?: number | string })
+  const workspace = await prisma.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { runtimeDiskGiB: true, instanceSize: true },
+  })
+  if (!workspace) {
+    return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
+  }
+  const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
+  const eligibility = await resolveDiskAddonEligibility(workspaceId)
+  const currentEffectiveGiB = resolveWorkspaceDiskMiB(workspace.runtimeDiskGiB, instanceSize) / 1024
+  const plan = planDiskChange(body.sizeGiB, instanceSize, {
+    canBuyAddon: eligibility.canBuyAddon,
+    currentEffectiveGiB,
+  })
+  if (!plan.ok) {
+    return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
+  }
+
+  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
+    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
+    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
+    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
+    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
+    if (deltaMonthlyUsd > 0) {
+      const { getUsdBalance } = await import('./lib/voice-cost')
+      const balance = await getUsdBalance(workspaceId).catch(() => 0)
+      if (balance < deltaMonthlyUsd) {
+        return c.json(
+          {
+            error: {
+              code: 'usage_limit_reached',
+              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
+              requiredUsd: deltaMonthlyUsd,
+              availableUsd: balance,
+            },
+          },
+          402,
+        )
+      }
+    }
+  }
+
+  await prisma.workspace.update({
+    where: { id: workspaceId },
+    data: { runtimeDiskGiB: plan.sizeGiB },
+  })
+
+  const substrate = await workspaceDiskSubstrate()
+  let growError: string | undefined
+  if (substrate === 'metal') {
+    try {
+      const { resizeWorkspaceRuntime } = await import('./lib/substrate/router')
+      const outcomes = await resizeWorkspaceRuntime(workspaceId, { disk: `${plan.sizeGiB}Gi` })
+      const failed = outcomes.find((o) => o.error || o.disk === 'unsupported')
+      if (failed) {
+        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
+        console.warn(`[WorkspaceDisk] live grow for ${workspaceId} did not apply:`, growError)
+      }
+    } catch (err: any) {
+      growError = err?.message ?? String(err)
+      console.warn(`[WorkspaceDisk] live grow for ${workspaceId} failed:`, growError)
+    }
+  }
+
+  const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
+  return c.json({
+    ...describeProjectDisk({
+      requestedGiB: plan.sizeGiB,
+      instanceSize,
+      substrate,
+      canBuyAddon: eligibility.canBuyAddon,
+      buyBlockedReason: eligibility.buyBlockedReason,
+      usage,
+    }),
     ...(growError ? { growError } : {}),
   })
 })
@@ -4402,7 +4904,7 @@ app.put('/api/projects/:projectId/machine', async (c) => {
     )
   }
   const body = await c.req.json<{ size?: string }>().catch(() => ({}) as { size?: string })
-  const plan = planMachineChange(body.size, before.instanceSize)
+  const plan = planMachineChange(body.size)
   if (!plan.ok) return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
 
   await prisma.project.update({
@@ -4796,26 +5298,85 @@ app.post('/api/projects/:projectId/s3/presign', async (c) => {
   return router.fetch(newReq)
 })
 
-// Full workspace manifest (used by `shogo project pull` + worker auto-pull)
+// Full workspace manifest.
+//
+// The runtime answers it: it is the copy publish builds from, the preview
+// serves and the agent edits, so a caller who pulls or diffs against this sees
+// what the project actually is. `?source=s3` still reads the legacy per-file
+// mirror, on purpose — the worker's auto-pull and the desktop's cloud-pull
+// download through `/s3/presign`, so their manifest has to come from the same
+// mirror, and no cloud runtime hydrates from that mirror (SHO-656).
 app.get('/api/projects/:projectId/workspace/manifest', async (c) => {
-  const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
-  const router = filesRoutes({ workspacesDir })
-  const url = new URL(c.req.url)
-  url.pathname = `/projects/${c.req.param('projectId')}/workspace/manifest`
-  const newReq = new Request(url.toString(), { method: 'GET' })
-  return router.fetch(newReq)
+  const projectId = c.req.param('projectId')
+
+  if (c.req.query('source') === 's3') {
+    const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
+    const router = filesRoutes({ workspacesDir })
+    const url = new URL(c.req.url)
+    url.pathname = `/projects/${projectId}/workspace/manifest`
+    const newReq = new Request(url.toString(), { method: 'GET' })
+    return router.fetch(newReq)
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  })
+  if (!project) {
+    return c.json({ error: { code: 'project_not_found', message: 'Project not found' } }, 404)
+  }
+
+  const { runtimeWorkspaceManifest } = await import('./lib/project-runtime-files')
+  const manifest = await runtimeWorkspaceManifest(projectId, project.workspaceId)
+  if (!manifest.ok) {
+    return c.json({ error: { code: manifest.code, message: manifest.message } }, manifest.status)
+  }
+
+  return c.json({
+    ok: true,
+    projectId,
+    files: manifest.value.files,
+    source: 'runtime',
+    // A truncated list must be visible to the caller: a `--delete-remote` diff
+    // against it would treat real files as absent.
+    truncated: manifest.value.truncated,
+    generatedAt: new Date().toISOString(),
+  })
 })
 
-// Delete file (used by `shogo project push --delete-remote`)
+// Delete file (used by `shogo project push --delete-remote` and by
+// `client.projects.deleteFile`). The runtime is authoritative, so it goes
+// first; the mirror delete stays as a best-effort cleanup of legacy objects.
 app.delete('/api/projects/:projectId/files/*', async (c) => {
   const projectId = c.req.param('projectId')
   const filePath = c.req.path.replace(`/api/projects/${projectId}/files/`, '')
-  const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
-  const router = filesRoutes({ workspacesDir })
-  const url = new URL(c.req.url)
-  url.pathname = `/projects/${projectId}/files/${filePath}`
-  const newReq = new Request(url.toString(), { method: 'DELETE' })
-  return router.fetch(newReq)
+  if (!filePath || filePath.split('/').some((part) => part === '..')) {
+    return c.json({ error: { code: 'invalid_path', message: 'Invalid file path' } }, 400)
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  })
+  const { deleteRuntimeWorkspaceFile } = await import('./lib/project-runtime-files')
+  const runtime = await deleteRuntimeWorkspaceFile(projectId, project?.workspaceId ?? null, filePath)
+
+  // Best-effort mirror delete: one object that predates the runtime path, and
+  // never a reason to fail a delete the runtime already did.
+  try {
+    const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
+    const router = filesRoutes({ workspacesDir })
+    const url = new URL(c.req.url)
+    url.pathname = `/projects/${projectId}/files/${filePath}`
+    await router.fetch(new Request(url.toString(), { method: 'DELETE' }))
+  } catch (err: any) {
+    console.warn(`[Files] mirror delete failed for ${projectId}/${filePath}:`, err?.message ?? err)
+  }
+
+  if (!runtime.ok) {
+    return c.json({ error: { code: runtime.code, message: runtime.message } }, runtime.status)
+  }
+  return c.json({ ok: true, path: filePath, deleted: runtime.value.deleted })
 })
 
 // =============================================================================
@@ -6079,6 +6640,18 @@ app.route('/api', gitHttpRouter)
 const gitLfsRouter = gitLfsRoutes({ workspacesDir: workspacesDirResolved })
 app.route('/api', gitLfsRouter)
 
+// Mount the project bucket API (SHO-491). Object bytes never pass through the
+// API on cloud — `POST /uploads` mints a presigned PUT (or a multipart upload
+// for big files) and the client streams straight to object storage. Desktop has
+// no object storage, so the same ticket points at this API's upload route,
+// which streams to `<dataDir>/project-buckets/`. Auth is the project's own
+// session or runtime token, applied by `requireProjectAccess`.
+const projectBucketRouter = projectBucketRoutes()
+app.route('/api', projectBucketRouter)
+// The desktop stand-in for `cdn.<publish domain>`: public objects only, bytes
+// streamed from disk with `Range`. Cloud answers 404 here.
+app.route('/', projectBucketPublicRoutes())
+
 // Mount GitHub routes
 const githubRouter = githubRoutes()
 app.route('/api', githubRouter)
@@ -6612,7 +7185,7 @@ app.all('/api/admin/regions/:regionId/*', async (c) => {
 // GET /api/admin/metal/fleet — desired baseline vs live registry + drift.
 app.get('/api/admin/metal/fleet', async (c) => {
   try {
-    const { getMetalFleetStatus, MAX_VMS_PER_HOST } = await import('./lib/metal-warm-pool-controller')
+    const { getMetalFleetStatus, MAX_VMS_PER_HOST, activeLoad } = await import('./lib/metal-warm-pool-controller')
     const { getHomeFleetEnv, fleetEnvKey, METAL_FLEET } = await import('./config/metal-fleet')
     const { getMetalHostRecordMap } = await import('./lib/metal-fleet-hosts')
 
@@ -6656,24 +7229,49 @@ app.get('/api/admin/metal/fleet', async (c) => {
       .filter((h) => !desiredIds.has(h.hostId))
       .map((h) => ({ hostId: h.hostId, region: h.region, kind: 'burst' as const, present: true, provisioned: true, live: h }))
 
-    // Region rollups (utilization for burst decisions). utilPct is assigned live
+    // Region rollups (utilization for burst decisions). utilPct is ACTIVE live
     // microVMs over REAL capacity (live hosts × MAX_VMS_PER_HOST), NOT the
     // warm-pool poolSize (which is just the idle pre-boot target and made util
     // read >100% on lightly-loaded regions). poolSize is still surfaced for ops.
+    // `assigned` is the resident total and `evictable` the warm-but-free part of
+    // it (SHO-444), so the gap between utilPct and assignedUtilPct IS the bucket.
     const byRegion: Record<
       string,
-      { hosts: number; live: number; assigned: number; poolSize: number; capacity: number; utilPct: number }
+      {
+        hosts: number
+        live: number
+        assigned: number
+        active: number
+        evictable: number
+        poolSize: number
+        capacity: number
+        utilPct: number
+        assignedUtilPct: number
+      }
     > = {}
     for (const h of status.hosts) {
-      const r = (byRegion[h.region] ||= { hosts: 0, live: 0, assigned: 0, poolSize: 0, capacity: 0, utilPct: 0 })
+      const r = (byRegion[h.region] ||= {
+        hosts: 0,
+        live: 0,
+        assigned: 0,
+        active: 0,
+        evictable: 0,
+        poolSize: 0,
+        capacity: 0,
+        utilPct: 0,
+        assignedUtilPct: 0,
+      })
       r.hosts++
       r.live++
       r.assigned += h.load?.assigned ?? 0
+      r.active += activeLoad(h)
+      r.evictable += h.load?.evictable ?? 0
       r.poolSize += h.capacity?.poolSize ?? 0
     }
     for (const r of Object.values(byRegion)) {
       r.capacity = r.live * MAX_VMS_PER_HOST
-      r.utilPct = r.capacity > 0 ? Math.round((r.assigned / r.capacity) * 100) : 0
+      r.utilPct = r.capacity > 0 ? Math.round((r.active / r.capacity) * 100) : 0
+      r.assignedUtilPct = r.capacity > 0 ? Math.round((r.assigned / r.capacity) * 100) : 0
     }
 
     return c.json({
@@ -7165,6 +7763,47 @@ app.put('/api/admin/settings/sandbox-exec', async (c) => {
   }
 })
 
+// GET /api/admin/settings/learn-rewards - Read the LinkedIn share-reward switch.
+// `enabled` is the persisted setting (null when never written = off);
+// `effective` also accounts for the LinkedIn app's keys, which the offer needs.
+app.get('/api/admin/settings/learn-rewards', async (c) => {
+  try {
+    const row = await prisma.platformSetting.findUnique({ where: { key: LEARN_REWARDS_SETTING_KEY } })
+    const enabled = row ? row.value === 'true' : null
+    return c.json({ enabled, effective: enabled === true && linkedinConfigured() })
+  } catch (err: any) {
+    return c.json({ error: err.message }, 500)
+  }
+})
+
+// PUT /api/admin/settings/learn-rewards - Turn the offer on or off (SHO-573).
+// `enabled: true|false` pins it; `null` clears the row, which is also "off".
+// The value is a PlatformSetting rather than an env var so it flips without a
+// deploy — the read is cached for ~30s per replica.
+app.put('/api/admin/settings/learn-rewards', async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean | null }
+    const auth = c.get('auth') as any
+    const userId = auth?.user?.id || 'unknown'
+    if (body.enabled !== null && typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'enabled must be true, false or null' }, 400)
+    }
+    if (body.enabled === null) {
+      await prisma.platformSetting.deleteMany({ where: { key: LEARN_REWARDS_SETTING_KEY } })
+      await setLearnRewardsEnabled(false, userId)
+    } else {
+      await setLearnRewardsEnabled(body.enabled, userId)
+    }
+    const effective = (body.enabled === true) && linkedinConfigured()
+    if (body.enabled === true && !linkedinConfigured()) {
+      console.log('[LearnReward] switch on but LINKEDIN_CLIENT_ID/SECRET/REDIRECT_URI are unset; the offer stays off')
+    }
+    return c.json({ ok: true, enabled: body.enabled, effective })
+  } catch (err: any) {
+    return c.json({ error: err.message }, 500)
+  }
+})
+
 // GET /api/admin/settings/docker-class - Read the Docker-capable ("Tier 2") project class gate
 app.get('/api/admin/settings/docker-class', async (c) => {
   try {
@@ -7541,6 +8180,9 @@ app.delete('/api/admin/pods/:projectId', async (c) => {
   return router.fetch(newReq)
 })
 
+/** How much of the first message the title model sees; a title needs the opening, not a pasted file. */
+const MAX_TITLE_SOURCE_CHARS = 2_000
+
 /**
  * Generate a project name from a user prompt using a small language model.
  * This endpoint provides a fast, lightweight way to generate meaningful project names
@@ -7610,7 +8252,7 @@ Examples:
 - "fix the login bug on the dashboard" → {"title": "Login Bug Fix", "description": "Fix authentication issue on the dashboard."}
 - "help me understand how kubernetes works" → {"title": "Kubernetes Intro", "description": "Learning how Kubernetes orchestration works."}
 - "build a dashboard for monitoring servers" → {"title": "Server Monitor", "description": "Monitor server health and performance metrics."}`,
-      prompt: "Here is the first message from a conversation: " + prompt.trim() + ". Generate a short title and description for this message.",
+      prompt: "Here is the first message from a conversation: " + prompt.trim().slice(0, MAX_TITLE_SOURCE_CHARS) + ". Generate a short title and description for this message.",
     })
 
     const parsedTitle = parseTitleResponse(result.text, prompt)
@@ -7754,16 +8396,34 @@ function planDisplayName(planId: string): string {
   return planId.charAt(0).toUpperCase() + planId.slice(1)
 }
 
-/** Fire-and-forget: the trial checkout was cancelled as a duplicate; tell the owner. */
-function notifyTrialBlocked(workspaceId: string, planId: string): void {
+/**
+ * Fire-and-forget: the trial checkout was cancelled (duplicate card/user, or a
+ * prepaid card); tell the owner why.
+ */
+function notifyTrialBlocked(workspaceId: string, planId: string, reason: string | null): void {
   workspaceOwnerContact(workspaceId)
     .then((owner) => owner && sendTrialUnavailableEmail({
       to: owner.email,
       workspaceName: owner.workspaceName,
       planName: planDisplayName(planId),
       dashboardUrl: `${getFrontendUrl()}/billing`,
+      reason,
     }))
     .catch((err: any) => console.error('[Webhook] trial-unavailable email failed:', err?.message ?? err))
+}
+
+/**
+ * The 400 body for a trial checkout that asked for more seats than a trial may
+ * hold (SHO-422). One code, one message, on both checkout routes.
+ */
+function trialSeatLimitResponse(c: any) {
+  return c.json({
+    error: {
+      code: TRIAL_SEAT_LIMIT_CODE,
+      message: trialSeatLimitMessage(TRIAL_MAX_SEATS),
+      maxSeats: TRIAL_MAX_SEATS,
+    },
+  }, 400)
 }
 
 app.post('/api/billing/checkout', async (c) => {
@@ -7776,9 +8436,25 @@ app.post('/api/billing/checkout', async (c) => {
     const userId = authCtx?.userId as string | undefined
 
     const body = await c.req.json()
-    const { workspaceId, planId, seats: rawSeats, billingInterval, userEmail, referralId, successUrl: clientSuccessUrl, cancelUrl: clientCancelUrl, trial: wantsTrial } = body
+    const {
+      workspaceId,
+      planId,
+      seats: rawSeats,
+      billingInterval: requestedInterval,
+      userEmail,
+      referralId,
+      successUrl: clientSuccessUrl,
+      cancelUrl: clientCancelUrl,
+      trial: wantsTrial,
+      // `offer: 'solo_founder'` is the $99 Solo Founder checkout (SHO-428). It is
+      // the same route, not a second one: membership, affiliate attribution and
+      // the success/cancel URLs are the same, and the server decides every
+      // value the client would otherwise send.
+      offer: requestedOffer,
+      promoCode,
+    } = body
 
-    if (!workspaceId || !planId || !billingInterval) {
+    if (!workspaceId || (!requestedOffer && (!planId || !requestedInterval))) {
       return c.json({ error: { code: 'invalid_request', message: 'Missing required fields' } }, 400)
     }
 
@@ -7786,18 +8462,67 @@ app.post('/api/billing/checkout', async (c) => {
       return c.json({ error: { code: 'forbidden', message: 'Access denied to this workspace' } }, 403)
     }
 
-    if (planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
+    // A workspace that already has a live Stripe subscription must change that
+    // subscription, not start a second Checkout (SHO-451). A second Checkout
+    // created a second subscription; `syncFromStripe` upserts by workspaceId,
+    // so the new row overwrote the old one and the original kept billing.
+    // Grant-only workspaces have no Stripe subscription and keep Checkout.
+    const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId)
+    const existingSubscription = await prisma.subscription.findFirst({
+      where: {
+        workspaceId: billingWorkspaceId,
+        status: { in: ['active', 'trialing', 'past_due'] },
+      },
+      select: { planId: true },
+    })
+    if (existingSubscription) {
+      return c.json({
+        error: {
+          code: 'already_subscribed',
+          message: 'This workspace already has a subscription. Use Change plan to switch plans.',
+          planId: existingSubscription.planId,
+        },
+      }, 409)
+    }
+
+    const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
+
+    if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
       return c.json({ error: { code: 'invalid_plan', message: `Unknown plan: ${planId}` } }, 400)
     }
     // Pro is retired (SHO-339/SHO-397). Older web, desktop and Android builds
     // still post `pro`; remap it to Business so they land on the price we
     // actually sell instead of a 400 or the retired $20 price.
-    const checkoutPlanId = normalizeCheckoutPlanId(planId)
-    if (checkoutPlanId !== planId) {
+    const checkoutPlanId = isSoloFounder ? 'business' : normalizeCheckoutPlanId(planId)
+    if (!isSoloFounder && checkoutPlanId !== planId) {
       console.log(`[Billing] ${planId} checkout remapped to ${checkoutPlanId}`)
     }
+    const billingInterval: 'monthly' | 'annual' = isSoloFounder ? 'annual' : requestedInterval
     // Basic is single-user, always 1 seat. Business defaults to 1, can be more.
-    const seats = checkoutPlanId === 'basic' ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
+    // The Solo Founder offer is one person, one seat, no exceptions.
+    const seats = checkoutPlanId === 'basic' || isSoloFounder ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
+
+    if (isSoloFounder) {
+      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId })
+      if (!eligibility.eligible) {
+        const status = soloFounderService.SOLO_FOUNDER_ERROR_STATUS[eligibility.reason]
+        return c.json(
+          {
+            error: {
+              code: eligibility.code,
+              message: soloFounderService.eligibilityMessage(eligibility.reason),
+              reason: eligibility.reason,
+            },
+          },
+          status as any,
+        )
+      }
+    }
+
+    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
+    // rather than quietly charging them: they asked for a trial, and a paid
+    // checkout is a different decision. Paid checkouts keep any seat count.
+    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
 
     // Resolved from the configured id, or by `lookup_key` when the v2.5.0
     // price's id has not been deployed as an env var yet (SHO-339). Never
@@ -7814,22 +8539,81 @@ app.post('/api/billing/checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Lets `checkout.session.expired` resolve the person without a lookup by
+      // email (SHO-615). Absent on an unauthenticated attempt; the webhook falls
+      // back to `customer_details.email` then.
+      ...(userId ? { userId } : {}),
+      ...(isSoloFounder ? { offer: soloFounderService.SOLO_FOUNDER_OFFER } : {}),
+      // Meta's browser cookies, carried onto the session so the webhook can
+      // send the purchase with the click that produced it (SHO-611). The
+      // session's `metadata` is the only place the webhook can read them: it
+      // has no browser cookies of its own.
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
     const frontendUrl = getFrontendUrl()
     const successUrl = clientSuccessUrl
-      || `${frontendUrl}/?workspace=${workspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`
+      || (isSoloFounder
+        // Land the buyer in #course, not on a generic billing page.
+        ? `${frontendUrl}/?workspace=${workspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
+        : `${frontendUrl}/?workspace=${workspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
     const cancelUrl = clientCancelUrl
       || `${frontendUrl}/?workspace=${workspaceId}&checkout=canceled`
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
+
+    if (isSoloFounder) {
+      // The course line and the first-year discount are provisioned objects,
+      // resolved by lookup on every attempt. A missing one is a 503 — the offer
+      // never quietly falls back to "just a year of Business for $156".
+      const coursePriceId = await soloFounderService.resolveCoursePriceId(stripe)
+      if (!coursePriceId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: 'The Solo Founder course price has not been created in Stripe yet' } }, 503)
+      }
+      let discount: StripeTypes.Checkout.SessionCreateParams.Discount
+      if (promoCode) {
+        try {
+          const promotion = await soloFounderService.resolveOfferPromotionCode(stripe, String(promoCode))
+          discount = { promotion_code: promotion.promotionCodeId }
+        } catch (err: any) {
+          if (err instanceof soloFounderService.InvalidPromoCodeError) {
+            return c.json({ error: { code: 'invalid_promo_code', message: err.message } }, 400)
+          }
+          throw err
+        }
+      } else {
+        const couponId = await soloFounderService.resolveFirstYearCouponId(stripe)
+        if (!couponId) {
+          return c.json({ error: { code: 'price_not_provisioned', message: 'The Solo Founder first-year coupon has not been created in Stripe yet' } }, 503)
+        }
+        discount = { coupon: couponId }
+      }
+
+      const subscriptionMetadata = { ...metadata, ...(affiliateOverrides.metadata ?? {}) }
+      const session = await stripe.checkout.sessions.create(
+        soloFounderService.buildSoloFounderCheckoutParams({
+          priceId,
+          coursePriceId,
+          discount,
+          successUrl,
+          cancelUrl,
+          metadata: subscriptionMetadata,
+          userEmail,
+          referralId,
+          customerCreation: affiliateOverrides.customer_creation ?? null,
+        }),
+      )
+      return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
+    }
+
     const trialFields = await trialService.buildCheckoutTrialFields({
       wantsTrial: Boolean(wantsTrial),
       userId,
       workspaceId,
       planId: checkoutPlanId,
       metadata,
+      request: readSignupRequestInfo(c.req.raw.headers),
       affiliate: affiliateOverrides,
     })
 
@@ -7848,14 +8632,26 @@ app.post('/api/billing/checkout', async (c) => {
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
+      // Keep the abandoned-checkout recovery link on the expired session so
+      // `checkout.session.expired` can offer a working resume URL (SHO-615).
+      after_expiration: { recovery: { enabled: true } },
     })
 
     return c.json({ sessionId: session.id, url: session.url }, 200)
   } catch (error: any) {
+    // The second seat check in `buildCheckoutTrialFields` (SHO-422).
+    if (error?.code === TRIAL_SEAT_LIMIT_CODE) return trialSeatLimitResponse(c)
     console.error('[Billing] Checkout error:', error)
     return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
   }
 })
+
+function planDecoration<T>(label: string, value: Promise<T> | T, fallback: T): Promise<T> {
+  return Promise.resolve(value).catch((err) => {
+    console.error(`[Billing] workspace-plan: ${label} failed, serving the plan without it:`, err)
+    return fallback
+  })
+}
 
 app.get('/api/billing/workspace-plan', async (c) => {
   try {
@@ -7887,19 +8683,28 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // wins, otherwise an active super-admin grant's `planId` confers the
       // tier. `source` lets the client distinguish so it doesn't try to send
       // a grant-only workspace through Stripe portal/checkout flows.
-      const plans: Record<string, { planId: string; status: string | null; source: 'subscription' | 'grant' | 'free'; canManageChildren: boolean }> = {}
+      //
+      // `includedWorkspaces` carries the plan's workspace cap and how many are
+      // already in use (1 = the parent itself). The client uses it to decide
+      // whether to offer the pooled-creation flow and what to show at cap (SHO-474).
+      const plans: Record<string, { planId: string; status: string | null; source: 'subscription' | 'grant' | 'free'; canManageChildren: boolean; includedWorkspaces: { limit: number | null; used: number } }> = {}
       await Promise.all(ids.filter(id => allowedIds.has(id)).map(async (id) => {
-        const [sub, effective] = await Promise.all([
+        const [sub, effective, childCount] = await Promise.all([
           billingService.getSubscription(id),
           billingService.getEffectivePlanId(id),
+          prisma.workspace.count({ where: { parentWorkspaceId: id } }),
         ])
         const source: 'subscription' | 'grant' | 'free' =
           sub ? 'subscription' : effective !== 'free' ? 'grant' : 'free'
+        const planId = sub?.planId ?? effective
+        const normalizedPlan = normalizePlanId(planId) ?? 'free'
+        const wsLimit = WORKSPACE_LIMITS[normalizedPlan]
         plans[id] = {
-          planId: sub?.planId ?? effective,
+          planId,
           status: sub?.status ?? (source === 'grant' ? 'active' : null),
           source,
           canManageChildren: manageableIds.has(id),
+          includedWorkspaces: { limit: wsLimit, used: 1 + childCount },
         }
       }))
       return c.json({ ok: true, plans })
@@ -7919,17 +8724,25 @@ app.get('/api/billing/workspace-plan', async (c) => {
     ])
     // Signup promo credit + trial eligibility for the billing UI. Cloud only
     // (local mode has no signup risk rows and no Stripe).
+    // These only decorate the billing UI. The plan above is what unlocks
+    // models, so a failure here is logged and must not fail the response: a
+    // throwing trial check once 500'd this route and every grant workspace
+    // looked Free (SHO-459).
     const cloudUserId = userId && !LOCAL_MODE ? userId : null
     const [promoUser, promoRisk, trialCheck] = await Promise.all([
-      cloudUserId
+      planDecoration('promo user', cloudUserId
         ? prisma.user.findUnique({ where: { id: cloudUserId }, select: { emailVerified: true } })
-        : null,
-      cloudUserId
+        : null, null),
+      planDecoration('promo risk', cloudUserId
         ? prisma.signupRiskAssessment.findUnique({ where: { userId: cloudUserId }, select: { decision: true } })
-        : null,
-      !sub && cloudUserId
-        ? trialService.trialEligibility({ userId: cloudUserId, workspaceId })
-        : { eligible: false },
+        : null, null),
+      planDecoration('trial eligibility', !sub && cloudUserId
+        ? trialService.trialEligibility({
+            userId: cloudUserId,
+            workspaceId,
+            request: readSignupRequestInfo(c.req.raw.headers),
+          })
+        : { eligible: false }, { eligible: false }),
     ])
     const promoEmailVerified = Boolean(promoUser?.emailVerified)
     const promoPendingUsd = promoEmailVerified
@@ -7939,6 +8752,34 @@ app.get('/api/billing/workspace-plan', async (c) => {
         : promoRisk?.decision === 'credit_held'
           ? SIGNUP_CREDIT_TOTAL_USD
           : 0
+    // Shogo credit (SHO-572): the sum of live grants on the wallet that funds
+    // this workspace — a personal workspace sees the credit granted on its
+    // owner's team workspace, because that is the credit it spends.
+    const now = new Date()
+    const creditBillingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId).catch(() => workspaceId)
+    const ownShogoCreditUsd = await shogoCreditService.availableShogoCredit(prisma, creditBillingWorkspaceId, now).catch(() => 0)
+    const creditSource = await shogoCreditService.resolveShogoCreditSource(
+      prisma,
+      creditBillingWorkspaceId,
+      ownShogoCreditUsd,
+      now,
+    ).catch(() => null)
+    const shogoCreditUsd = creditSource?.availableUsd ?? 0
+    const shogoCreditExpiresAt =
+      shogoCreditUsd > 0
+        ? await shogoCreditService.soonestShogoCreditExpiry(prisma, creditSource!.workspaceId, now).catch(() => null)
+        : null
+    const shogoCreditPayload = {
+      availableUsd: shogoCreditUsd,
+      // Soonest-expiring live grant, or null when none of them expires (a learn
+      // reward never does).
+      expiresAt: shogoCreditExpiresAt,
+      // What the credit may buy. Not a client preference: it pays for Hoshi
+      // models only.
+      hoshiOnly: true as const,
+      pendingVerificationUsd: promoPendingUsd,
+      emailVerified: promoEmailVerified,
+    }
     const source: 'subscription' | 'grant' | 'free' =
       sub ? 'subscription' : effective !== 'free' ? 'grant' : 'free'
     return c.json({
@@ -7972,6 +8813,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // has since expired — surface a reactivate prompt instead of "enable
       // usage-based pricing".
       paidTier: overageStatus.paidTier,
+      // Whether the card has paid a real invoice. A trialing workspace is a
+      // paid tier but has never been charged, so overage is not trusted yet —
+      // surface this so the UI can explain why on-demand usage is paused.
+      overageTrusted: overageStatus.overageTrusted,
       overageHardLimitUsd: wallet?.overageHardLimitUsd ?? null,
       overageAccumulatedUsd: wallet?.overageAccumulatedUsd ?? 0,
       // Current overage block: the most unpaid overage the workspace can
@@ -7985,23 +8830,38 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,
-      // Signup promo credit: spendable balance (0 once expired), what unlocks
-      // on email verification, and the expiry.
+      // Signup credit is Shogo credit now (SHO-572): one Hoshi-only balance,
+      // spendable for 30 days after signup.
+      shogoCredit: shogoCreditPayload,
+      // Deprecated alias, same numbers, kept one release so an older mobile
+      // build keeps rendering the balance. Remove with the `promoCredit*`
+      // columns.
       promoCredit: {
-        availableUsd: wallet ? promoCreditAvailableUsd(wallet) : 0,
-        grantedUsd: wallet?.promoCreditGrantedUsd ?? 0,
-        expiresAt: wallet?.promoCreditExpiresAt ?? null,
+        availableUsd: shogoCreditPayload.availableUsd,
+        grantedUsd:
+          (await shogoCreditService
+            .grantedShogoCreditUsd(prisma, creditSource?.workspaceId ?? creditBillingWorkspaceId, 'signup')
+            .catch(() => 0)) ?? 0,
+        expiresAt: shogoCreditPayload.expiresAt,
         emailVerified: promoEmailVerified,
         pendingVerificationUsd: promoPendingUsd,
       },
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Why the trial is unavailable (`already_used`, `existing_subscription`,
+      // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
+      // ineligible account can say so instead of doing nothing (SHO-662). Never
+      // carries the internal risk `detail`.
+      trialIneligibleReason: trialCheck.eligible ? null : trialCheck.reason ?? null,
       trialEndsAt: sub?.status === 'trialing' ? (sub as any).currentPeriodEnd ?? null : null,
       // Plan-gated limits the client reads instead of computing (SHO-370).
       // Free = 100 MB per chat attachment; Basic+ = 500 MB.
       limits: {
         chatAttachmentBytes: getChatAttachmentCap(sub?.planId ?? effective),
+        // Most seats a trial may hold (SHO-422), so the client never hardcodes
+        // the number: the trial button disables above it.
+        trialMaxSeats: TRIAL_MAX_SEATS,
       },
     })
   } catch (error: any) {
@@ -8061,6 +8921,11 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     }
     const seats = checkoutPlanId === 'basic' ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
+    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Checked
+    // before `createPaidWorkspace` so a refused trial leaves no orphan
+    // workspace behind.
+    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+
     const priceId = await resolveCheckoutPriceId(stripe, checkoutPlanId as 'basic' | 'pro' | 'business', billingInterval as 'monthly' | 'annual')
     if (!priceId) {
       return c.json({ error: { code: 'price_not_provisioned', message: `The ${checkoutPlanId} ${billingInterval} price has not been created in Stripe yet` } }, 503)
@@ -8079,6 +8944,13 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Same reason as the plan checkout above: this session's `metadata` is
+      // the webhook's only source of the click's `_fbc`/`_fbp` (SHO-611).
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+      // The workspace is created before Stripe pays, so an expired session leaves
+      // it paid-free. `userId` lets `checkout.session.expired` still resolve the
+      // owner (SHO-615).
+      userId,
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -8098,6 +8970,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       workspaceId: newWorkspaceId,
       planId: checkoutPlanId,
       metadata,
+      request: readSignupRequestInfo(c.req.raw.headers),
       affiliate: affiliateOverrides,
     })
 
@@ -8112,10 +8985,15 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
+      // Keep the abandoned-checkout recovery link on the expired session so
+      // `checkout.session.expired` can offer a working resume URL (SHO-615).
+      after_expiration: { recovery: { enabled: true } },
     })
 
     return c.json({ sessionId: session.id, url: session.url, workspaceId: newWorkspaceId }, 200)
   } catch (error: any) {
+    // The second seat check in `buildCheckoutTrialFields` (SHO-422).
+    if (error?.code === TRIAL_SEAT_LIMIT_CODE) return trialSeatLimitResponse(c)
     console.error('[Billing] Workspace checkout error:', error)
     return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
   }
@@ -8244,12 +9122,45 @@ app.post('/api/billing/verify-checkout', async (c) => {
 
     const existing = await billingService.getSubscription(workspaceId)
     if (existing?.stripeSubscriptionId === (session.subscription as string)) {
-      return c.json({ ok: true, workspaceId, planId, seats, billingInterval, amountPaid, currency, alreadyProvisioned: true }, 200)
+      // `trialing` tells the app which conversion this checkout was: a $0
+      // trial sends StartTrial, a paid one sends Purchase (SHO-635).
+      return c.json({
+        ok: true,
+        workspaceId,
+        planId,
+        seats,
+        billingInterval,
+        amountPaid,
+        currency,
+        trialing: existing.status === 'trialing',
+        alreadyProvisioned: true,
+      }, 200)
     }
 
     const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
       current_period_start?: number
       current_period_end?: number
+    }
+
+    // Trial seat cap (SHO-422): a session opened before the deploy, or one made
+    // in the Stripe dashboard, can arrive here with more seats than a trial may
+    // hold. Block it like any other refused trial and report the refusal.
+    if (stripeSubscription.status === 'trialing') {
+      const cap = await trialService.enforceTrialSeatCap({
+        stripe,
+        event: 'created',
+        workspaceId,
+        planId,
+        subscriptionId: stripeSubscription.id,
+        stripeCustomerId: session.customer as string,
+        seats,
+        seatItemId: selectPlanItem(stripeSubscription as any)?.id ?? null,
+      })
+      if (cap.action === 'blocked') {
+        console.warn('[Billing] Trial blocked over the seat cap:', workspaceId, seats)
+        notifyTrialBlocked(workspaceId, planId, 'blocked_seat_limit')
+      }
+      if (cap.action !== 'none') return trialSeatLimitResponse(c)
     }
 
     const now = Date.now()
@@ -8259,6 +9170,31 @@ app.post('/api/billing/verify-checkout', async (c) => {
     const currentPeriodEnd = stripeSubscription.current_period_end
       ? stripeSubscription.current_period_end * 1000
       : now + (30 * 24 * 60 * 60 * 1000)
+
+    // The buyer's return trip provisions the same subscription the webhooks do,
+    // so the prepaid refusal has to hold here too (SHO-428) — otherwise landing
+    // back in the app would buy the year the webhook just refunded.
+    if (session.metadata?.offer === soloFounderService.SOLO_FOUNDER_OFFER) {
+      const refusal = await soloFounderService.refuseIfPrepaidOffer({
+        stripe,
+        workspaceId,
+        userId: (c.get('auth') as any)?.userId ?? session.metadata?.userId ?? null,
+        subscriptionId: stripeSubscription.id,
+        purchasedAt: new Date((session.created || Math.floor(Date.now() / 1000)) * 1000),
+      })
+      if (refusal.refused) {
+        return c.json({
+          error: {
+            code: 'prepaid_refused',
+            // Only claim the money is back when it actually is. A refund that
+            // did not go through is recorded and retried by the next delivery.
+            message: refusal.refundId
+              ? 'That card cannot be used for this offer. The payment was refunded in full and your plan is still Free.'
+              : 'That card cannot be used for this offer, so your plan is still Free. The refund has not completed yet — it is retried automatically, and it will appear on your statement once it does.',
+          },
+        }, 402)
+      }
+    }
 
     await billingService.syncFromStripe({
       stripeSubscriptionId: stripeSubscription.id,
@@ -8276,10 +9212,64 @@ app.post('/api/billing/verify-checkout', async (c) => {
     await billingService.allocateMonthlyIncluded(workspaceId, planId, seats)
     console.log('[Billing] Verify-checkout: subscription provisioned for workspace:', workspaceId, 'plan:', planId, 'seats:', seats)
 
-    return c.json({ ok: true, workspaceId, planId, seats, billingInterval, amountPaid, currency }, 200)
+    // The Solo Founder purchase also owns a course, and its install runs after
+    // the webhook returns 200. If that install was lost, the buyer's return trip
+    // is where it recovers (SHO-428).
+    if (session.metadata?.offer === soloFounderService.SOLO_FOUNDER_OFFER) {
+      const uid = (c.get('auth') as any)?.userId as string | undefined
+      if (uid) {
+        soloFounderService.retryInstallIfNeeded({ userId: uid, workspaceId }).catch((err: any) =>
+          console.error('[Billing] Solo Founder install retry failed:', err?.message ?? err),
+        )
+      }
+    }
+
+    return c.json({
+      ok: true,
+      workspaceId,
+      planId,
+      seats,
+      billingInterval,
+      amountPaid,
+      currency,
+      trialing: stripeSubscription.status === 'trialing',
+    }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
     return c.json({ error: { code: 'verify_error', message: error.message } }, 500)
+  }
+})
+
+/**
+ * The $99 Solo Founder offer's state for the billing panel (SHO-428): whether
+ * the caller is enrolled, how the install went, where the Course board is, and
+ * which lessons are done. Also retries a pending/failed install, so opening
+ * Billing recovers a lost background install.
+ */
+app.get('/api/billing/solo-founder', async (c) => {
+  try {
+    const userId = (c.get('auth') as any)?.userId as string | undefined
+    const workspaceId = new URL(c.req.url).searchParams.get('workspaceId')
+    if (!workspaceId) return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    if (!await verifyWorkspaceMembership(c, workspaceId)) {
+      return c.json({ error: { code: 'forbidden', message: 'Access denied to this workspace' } }, 403)
+    }
+    const [state, eligibility] = await Promise.all([
+      userId
+        ? soloFounderService.retryInstallIfNeeded({ userId, workspaceId })
+        : soloFounderService.getOfferState({ workspaceId }),
+      soloFounderService.checkEligibility({ userId, workspaceId }),
+    ])
+    return c.json({
+      ok: true,
+      offer: soloFounderService.SOLO_FOUNDER_OFFER,
+      pricing: soloFounderService.SOLO_FOUNDER_PRICING,
+      ...state,
+      eligibility,
+    })
+  } catch (error: any) {
+    console.error('[Billing] solo-founder state error:', error)
+    return c.json({ error: { code: 'offer_state_failed', message: error.message } }, 500)
   }
 })
 
@@ -8376,6 +9366,71 @@ app.post('/api/billing/portal', async (c) => {
   }
 })
 
+/**
+ * End a free trial and pay now (SHO-422).
+ *
+ * A trial is capped at `TRIAL_MAX_SEATS` seats, so the way to buy more is to
+ * end the trial and start the paid plan. Stripe charges the subscription
+ * immediately; the existing `invoice.payment_succeeded` path does the
+ * trial -> paid conversion (`markTrialConverted`, monthly allocation). If the
+ * charge fails the subscription goes `past_due`/`incomplete` per Stripe and
+ * this route says so — it never reports success it did not get.
+ *
+ * Owners and billing admins only. No agent tool: this is a billing-page action.
+ */
+app.post('/api/billing/end-trial', async (c) => {
+  try {
+    if (!stripe) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+
+    const auth = c.get('auth') as any
+    const userId = auth?.userId
+    if (!userId) return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+
+    const url = new URL(c.req.url)
+    const body = await c.req.json().catch(() => ({} as any))
+    const workspaceId = url.searchParams.get('workspaceId') ?? body?.workspaceId
+    if (!workspaceId) {
+      return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    }
+
+    const member = await prisma.member.findFirst({
+      where: { workspaceId, userId, projectId: null },
+      select: { role: true, isBillingAdmin: true },
+    })
+    if (!billingService.canManageBilling(member)) {
+      return c.json({ error: { code: 'forbidden', message: 'Only owners and billing admins can end a trial' } }, 403)
+    }
+
+    const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId)
+    const sub = await prisma.subscription.findFirst({
+      where: { workspaceId: billingWorkspaceId, status: 'trialing' },
+      select: { stripeSubscriptionId: true },
+    })
+    if (!sub) {
+      return c.json({ error: { code: 'not_trialing', message: 'This workspace is not on a free trial.' } }, 409)
+    }
+
+    const { status, latestInvoiceStatus } = await trialService.endTrialNow({
+      stripe,
+      stripeSubscriptionId: sub.stripeSubscriptionId,
+    })
+
+    console.log('[Billing] Trial ended by owner:', {
+      workspaceId: billingWorkspaceId,
+      subscriptionId: sub.stripeSubscriptionId,
+      status,
+      latestInvoiceStatus,
+    })
+
+    return c.json({ ok: true, status, latestInvoiceStatus }, 200)
+  } catch (error: any) {
+    console.error('[Billing] End-trial error:', error)
+    return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
+  }
+})
+
 // In-app billing history: recent Stripe invoices for a workspace, sanitized
 // for the client. Lets users see what they were charged (and grab the hosted
 // invoice / PDF) without leaving the app or opening the Stripe portal.
@@ -8420,6 +9475,11 @@ app.get('/api/billing/invoices', async (c) => {
       hostedInvoiceUrl: inv.hosted_invoice_url ?? null,
       invoicePdf: inv.invoice_pdf ?? null,
       description: inv.description ?? null,
+      // Tax is reported per invoice; a VAT-registered customer needs to see it
+      // on the row, not only on the PDF (SHO-451).
+      tax: typeof inv.tax === 'number' ? inv.tax / 100 : null,
+      totalExcludingTax:
+        typeof inv.total_excluding_tax === 'number' ? inv.total_excluding_tax / 100 : null,
       lines: (inv.lines?.data ?? []).map((line: any) => ({
         description: line.description ?? null,
         amount: (line.amount ?? 0) / 100,
@@ -8430,6 +9490,184 @@ app.get('/api/billing/invoices', async (c) => {
   } catch (error: any) {
     console.error('[Billing] invoices error:', error)
     return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
+  }
+})
+
+// ============================================================
+// Billing summary + in-app plan change (SHO-451)
+// ============================================================
+
+/**
+ * Turn a `BillingError` from `billing-summary.service` into its HTTP shape.
+ * Anything else is a 500 with the real message — never a 200 with `{}`.
+ */
+function billingServiceError(c: any, error: any, fallbackCode: string) {
+  const BillingError = billingSummaryService.BillingError
+  if (BillingError && error instanceof BillingError) {
+    return c.json({ error: { code: error.code, message: error.message } }, error.status)
+  }
+  console.error(`[Billing] ${fallbackCode}:`, error)
+  return c.json(
+    { error: { code: fallbackCode, message: error?.message ?? 'Billing request failed' } },
+    500,
+  )
+}
+
+/**
+ * Owner / admin / billing-admin gate for the routes that spend money on the
+ * workspace's card. Mirrors `/api/billing/end-trial`.
+ */
+async function requireBillingManager(c: any, workspaceId: string) {
+  const userId = (c.get('auth') as any)?.userId as string | undefined
+  if (!userId) {
+    return {
+      response: c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401),
+    }
+  }
+  const member = await prisma.member.findFirst({
+    where: { workspaceId, userId, projectId: null },
+    select: { role: true, isBillingAdmin: true },
+  })
+  if (!billingService.canManageBilling(member)) {
+    return {
+      response: c.json(
+        { error: { code: 'forbidden', message: 'Only owners and billing admins can change billing' } },
+        403,
+      ),
+    }
+  }
+  return { userId }
+}
+
+/**
+ * What the billing page's summary card and payment banner need: plan, seats,
+ * period, next invoice, card on file, and any payment problem. Grant-only and
+ * free workspaces get nulls rather than a 404.
+ */
+app.get('/api/billing/summary', async (c) => {
+  try {
+    const workspaceId = new URL(c.req.url).searchParams.get('workspaceId')
+    if (!workspaceId) {
+      return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    }
+    if (!await verifyWorkspaceMembership(c, workspaceId)) {
+      return c.json({ error: { code: 'forbidden', message: 'Access denied to this workspace' } }, 403)
+    }
+    const summary = await billingSummaryService.getBillingSummary({ workspaceId, stripe })
+    return c.json({ ok: true, ...summary })
+  } catch (error: any) {
+    return billingServiceError(c, error, 'summary_failed')
+  }
+})
+
+/**
+ * Price a plan change before the customer confirms it: old price, new price,
+ * what is charged today, and when it takes effect.
+ */
+app.post('/api/billing/change-plan/preview', async (c) => {
+  try {
+    if (!stripe) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+    const body = await c.req.json().catch(() => ({} as any))
+    const workspaceId = body?.workspaceId
+    if (!workspaceId) {
+      return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    }
+    const gate = await requireBillingManager(c, workspaceId)
+    if (gate.response) return gate.response
+
+    const preview = await billingSummaryService.previewPlanChange({
+      workspaceId,
+      stripe,
+      planId: body.planId,
+      billingInterval: body.billingInterval,
+      seats: body.seats,
+    })
+    return c.json({ ok: true, ...preview })
+  } catch (error: any) {
+    return billingServiceError(c, error, 'change_plan_preview_failed')
+  }
+})
+
+/**
+ * Apply a plan change to the existing Stripe subscription. Never creates a
+ * second subscription — that was the bug this route exists to remove.
+ */
+app.post('/api/billing/change-plan', async (c) => {
+  try {
+    if (!stripe) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+    const body = await c.req.json().catch(() => ({} as any))
+    const workspaceId = body?.workspaceId
+    if (!workspaceId) {
+      return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    }
+    const gate = await requireBillingManager(c, workspaceId)
+    if (gate.response) return gate.response
+
+    const result = await billingSummaryService.applyPlanChange({
+      workspaceId,
+      stripe,
+      planId: body.planId,
+      billingInterval: body.billingInterval,
+      seats: body.seats,
+      prorationDate: body.prorationDate,
+    })
+    return c.json(result)
+  } catch (error: any) {
+    return billingServiceError(c, error, 'change_plan_failed')
+  }
+})
+
+/** Self-serve cancel: access runs to the end of the paid period. */
+app.post('/api/billing/cancel', async (c) => {
+  try {
+    if (!stripe) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+    const body = await c.req.json().catch(() => ({} as any))
+    const workspaceId = body?.workspaceId
+    if (!workspaceId) {
+      return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    }
+    const gate = await requireBillingManager(c, workspaceId)
+    if (gate.response) return gate.response
+
+    const result = await billingSummaryService.setCancelAtPeriodEnd({
+      workspaceId,
+      stripe,
+      cancel: true,
+    })
+    return c.json(result)
+  } catch (error: any) {
+    return billingServiceError(c, error, 'cancel_failed')
+  }
+})
+
+/** Undo a scheduled cancellation. */
+app.post('/api/billing/resume', async (c) => {
+  try {
+    if (!stripe) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+    const body = await c.req.json().catch(() => ({} as any))
+    const workspaceId = body?.workspaceId
+    if (!workspaceId) {
+      return c.json({ error: { code: 'invalid_request', message: 'Missing workspaceId' } }, 400)
+    }
+    const gate = await requireBillingManager(c, workspaceId)
+    if (gate.response) return gate.response
+
+    const result = await billingSummaryService.setCancelAtPeriodEnd({
+      workspaceId,
+      stripe,
+      cancel: false,
+    })
+    return c.json(result)
+  } catch (error: any) {
+    return billingServiceError(c, error, 'resume_failed')
   }
 })
 
@@ -8473,19 +9711,14 @@ app.get('/api/billing/regional-pricing', async (c) => {
 })
 
 // =============================================================================
-// Instance size add-on routes
+// Instance size routes
+//
+// The sizes are no longer a purchasable add-on (SHO-424): they remain the
+// admin-set CAP on what a workspace may run at once (pooled memory budget in
+// lib/workspace-compute-budget.ts) and the label the settings page shows. The
+// webhook below still resolves a size from an in-flight legacy checkout, so a
+// subscription created before the switch still lands on a real tier.
 // =============================================================================
-
-function resolvePaidInstanceSizeFromCheckoutBody(raw: string): PaidInstanceSize | null {
-  const legacy: Record<string, PaidInstanceSize> = {
-    basic: 'small',
-    pro: 'medium',
-    business: 'large',
-  }
-  if (legacy[raw]) return legacy[raw]
-  const paid: readonly string[] = ['small', 'medium', 'large', 'xlarge']
-  return paid.includes(raw) ? (raw as PaidInstanceSize) : null
-}
 
 function resolveInstanceSizeFromStripeMetadata(raw: string): InstanceSizeName | null {
   const legacy: Record<string, InstanceSizeName> = {
@@ -8499,70 +9732,22 @@ function resolveInstanceSizeFromStripeMetadata(raw: string): InstanceSizeName | 
   return all.includes(raw) ? (raw as InstanceSizeName) : null
 }
 
+// Instance sizes are no longer sold (SHO-424, Russell 2026-11-18): compute is
+// billed on the VM time a workspace actually uses (vcpu-hour + GiB-hour, agent
+// and app time only) instead of a flat monthly size. The route is kept as an
+// explicit 410 rather than deleted so an old client — a cached web bundle, a
+// desktop build — gets a truthful answer instead of a 404 it might retry.
 app.post('/api/billing/instance-checkout', async (c) => {
-  try {
-    if (!stripe) {
-      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
-    }
-
-    const body = await c.req.json()
-    const rawSize = body.instanceSize ?? body.capacityTier
-    const { workspaceId, billingInterval, successUrl: clientSuccessUrl, cancelUrl: clientCancelUrl } = body
-
-    if (!workspaceId || !rawSize || !billingInterval) {
-      return c.json({ error: { code: 'invalid_request', message: 'Missing required fields' } }, 400)
-    }
-
-    const instanceSize = resolvePaidInstanceSizeFromCheckoutBody(String(rawSize))
-    if (!instanceSize) {
-      return c.json({ error: { code: 'invalid_tier', message: 'Invalid instance size' } }, 400)
-    }
-
-    if (!await verifyWorkspaceMembership(c, workspaceId)) {
-      return c.json({ error: { code: 'forbidden', message: 'Access denied to this workspace' } }, 403)
-    }
-
-    const priceId = getInstancePriceId(instanceSize, billingInterval as 'monthly' | 'annual')
-    if (!priceId) {
-      return c.json({ error: { code: 'invalid_plan', message: `No instance price found for ${instanceSize} ${billingInterval}` } }, 400)
-    }
-
-    const auth = c.get('auth') as any
-    const userEmail = auth?.email
-
-    const metadata: Record<string, string> = {
-      workspaceId,
-      instanceSize,
-      billingInterval,
-      checkoutType: 'instance',
-    }
-
-    const frontendUrl = getFrontendUrl()
-    const successUrl = clientSuccessUrl
-      || `${frontendUrl}/?workspace=${workspaceId}&instance_checkout=success&session_id={CHECKOUT_SESSION_ID}`
-    const cancelUrl = clientCancelUrl
-      || `${frontendUrl}/?workspace=${workspaceId}&instance_checkout=canceled`
-
-    const userIdForAffiliate = (c.get('auth') as any)?.userId as string | undefined
-    const affiliateOverrides = await affiliateCheckoutOverrides(userIdForAffiliate)
-    const sessionMetadata = { ...metadata, ...(affiliateOverrides.metadata ?? {}) }
-
-    const session = await stripe.checkout.sessions.create({
-      mode: 'subscription',
-      line_items: [{ price: priceId, quantity: 1 }],
-      success_url: successUrl,
-      cancel_url: cancelUrl,
-      metadata: sessionMetadata,
-      ...(userEmail && { customer_email: userEmail }),
-      ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
-      ...(affiliateOverrides.subscription_data && { subscription_data: affiliateOverrides.subscription_data }),
-    })
-
-    return c.json({ sessionId: session.id, url: session.url }, 200)
-  } catch (error: any) {
-    console.error('[Instance] Checkout error:', error)
-    return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
-  }
+  return c.json(
+    {
+      error: {
+        code: 'instance_sizes_retired',
+        message:
+          'Instance sizes are no longer sold. Compute is billed on the VM time a workspace uses — see Settings → Compute for the current period.',
+      },
+    },
+    410,
+  )
 })
 
 app.post('/api/billing/instance-portal', async (c) => {
@@ -8617,29 +9802,32 @@ app.post('/api/billing/instance-portal', async (c) => {
 // write). Hard enforcement of "can't use a hidden model" lives in the AI proxy.
 
 // GET /api/workspaces/:id/visible-models — resolved set for this workspace
-// (platform-visible ∩ workspace allowlist). Any member may read it (drives the
-// chat picker). `allowedModelIds` is the raw allowlist: `null` = inherit all.
+// (platform-visible ∩ workspace allowlist ∩ the member's own grant). Any member
+// may read it (drives the chat picker). `allowedModelIds` is the raw workspace
+// allowlist: `null` = inherit all.
 app.get('/api/workspaces/:id/visible-models', async (c) => {
   try {
     const workspaceId = c.req.param('id')
-    if (!(await verifyWorkspaceMembership(c, workspaceId))) {
+    const userId = await verifyWorkspaceMembership(c, workspaceId)
+    if (!userId) {
       return c.json({ error: { code: 'forbidden', message: 'Access denied' } }, 403)
     }
 
     const platform = await resolvePlatformVisibleModelsForRequest()
     const allowed = await workspaceModelsService.getAllowedModelIds(workspaceId)
+    const ceiling = workspaceModelsService.filterToAllowlist(platform, allowed)
 
-    if (allowed === null) {
-      // Inherit: the workspace sees everything the platform exposes.
-      return c.json({ ...platform, allowedModelIds: null })
-    }
+    // The picker must not offer a model the person cannot use (SHO-417). A
+    // member with no policy row resolves to their role default, which is the
+    // whole ceiling, so this is a no-op for them.
+    const personal = await allowedModelIdsFor(workspaceId, userId)
+    const narrowed = workspaceModelsService.filterToAllowlist(ceiling, new Set(personal))
 
-    const narrowed = workspaceModelsService.filterToAllowlist(platform, allowed)
     return c.json({
       catalogIds: platform.catalogIds,
       catalogModels: narrowed.catalogModels,
       openrouterModels: narrowed.openrouterModels,
-      allowedModelIds: Array.from(allowed),
+      allowedModelIds: allowed === null ? null : Array.from(allowed),
     })
   } catch (error: any) {
     console.error('[WorkspaceModels] Get visible-models error:', error)
@@ -8721,12 +9909,6 @@ app.get('/api/workspaces/:id/instance', async (c) => {
             cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
           }
         : null,
-      sizes: INSTANCE_SIZE_ORDER.map((t: any) => ({
-        name: t,
-        ...INSTANCE_SIZES[t],
-        displayPriceMonthly: getInstanceDisplayPrice(t, 'monthly'),
-        displayPriceAnnual: getInstanceDisplayPrice(t, 'annual'),
-      })),
     })
   } catch (error: any) {
     console.error('[Instance] Get instance error:', error)
@@ -8761,11 +9943,22 @@ app.get('/api/workspaces/:id/storage', async (c) => {
   try {
     const workspaceId = c.req.param('id')
 
-    if (!await verifyWorkspaceMembership(c, workspaceId)) {
+    const userId = await verifyWorkspaceMembership(c, workspaceId)
+    if (!userId) {
       return c.json({ error: { code: 'forbidden', message: 'Access denied' } }, 403)
     }
 
-    const storage = await storageService.getStorageUsage(workspaceId)
+    // Owner/admin (and a billing admin) get the full picture: category
+    // breakdown, real per-project bytes, history and the month-to-date
+    // estimate. A plain member keeps the total-only view — the breakdown names
+    // every project in the workspace, including ones they cannot open (SHO-423).
+    const access = await getAccess(c, { workspaceId })
+    const detail =
+      access.workspaceRole === 'owner' ||
+      access.workspaceRole === 'admin' ||
+      access.permissions.has('workspace.billing:manage')
+
+    const storage = await storageService.getStorageUsage(workspaceId, { detail })
     if (!storage) {
       return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
     }
@@ -8870,9 +10063,27 @@ app.post('/api/webhooks/stripe', async (c) => {
         })
         const wsId = resolved?.workspaceId
         const metaPlanId = resolved?.planId
+        // Solo Founder (SHO-428): a prepaid card is refused here as well as in
+        // `checkout.session.completed`, because Stripe may deliver this event
+        // first. Without this the plan and its allowance would be provisioned
+        // before the refusal that follows. The call is idempotent, so whichever
+        // event comes second finds the refusal already recorded and provisions
+        // nothing.
+        if (wsId && subscription.metadata?.offer === soloFounderService.SOLO_FOUNDER_OFFER) {
+          const refusal = await soloFounderService.refuseIfPrepaidOffer({
+            stripe,
+            workspaceId: wsId,
+            userId: subscription.metadata?.userId ?? null,
+            subscriptionId: subscription.id,
+          })
+          if (refusal.refused) {
+            console.log('[Webhook] Solo Founder prepaid subscription left unprovisioned:', subscription.id)
+            break
+          }
+        }
         if (wsId && metaPlanId) {
           try {
-            const quantity = resolved.seats
+            let quantity = resolved.seats
             const billingInterval = (subscription.metadata?.billingInterval as 'monthly' | 'annual') || 'monthly'
 
             // Free trial: enforce one trial per card/user before provisioning.
@@ -8888,12 +10099,37 @@ app.post('/api/webhooks/stripe', async (c) => {
               })
               if (trialOutcome === 'blocked' || trialOutcome === 'already_blocked') {
                 if (trialOutcome === 'blocked') {
-                  console.warn('[Webhook] Trial blocked (card or account already used a trial):', wsId)
-                  notifyTrialBlocked(wsId, metaPlanId)
+                  const reason = await trialService.getTrialBlockStatus(wsId)
+                  console.warn('[Webhook] Trial blocked:', wsId, reason)
+                  notifyTrialBlocked(wsId, metaPlanId, reason)
                 }
                 break
               }
             }
+
+            // Trial seat cap (SHO-422). A trialing subscription never holds more
+            // than TRIAL_MAX_SEATS seats: `created` over the cap is blocked like
+            // any other refused trial, `updated` over it is clamped back.
+            if (subscription.status === 'trialing') {
+              const cap = await trialService.enforceTrialSeatCap({
+                stripe,
+                event: event.type === 'customer.subscription.created' ? 'created' : 'updated',
+                workspaceId: wsId,
+                planId: metaPlanId,
+                subscriptionId: subscription.id,
+                stripeCustomerId: subscription.customer as string,
+                seats: quantity,
+                seatItemId: selectPlanItem(subscription as any)?.id ?? null,
+              })
+              if (cap.action === 'blocked') {
+                console.warn('[Webhook] Trial blocked over the seat cap:', wsId, quantity)
+                notifyTrialBlocked(wsId, metaPlanId, 'blocked_seat_limit')
+                break
+              }
+              if (cap.action === 'already_blocked') break
+              if (cap.action === 'clamped') quantity = cap.seats
+            }
+
             const now = Date.now()
             const currentPeriodStart = subscription.current_period_start
               ? subscription.current_period_start * 1000
@@ -9038,6 +10274,27 @@ app.post('/api/webhooks/stripe', async (c) => {
         } catch (err: any) {
           console.error('[Webhook] Failed to mark trial ended:', err.message)
         }
+        // Invoice the sub-block overage remainder at subscription end. Without
+        // this it carries forward forever: `chargeOverageBlocks` defers while
+        // the sub is not active, and nothing else ever bills it. `final`
+        // ignores the row's status, so it works after the cancel above.
+        try {
+          const localSub = await prisma.subscription.findFirst({
+            where: { stripeSubscriptionId: subscription.id },
+            select: { workspaceId: true },
+          })
+          if (localSub?.workspaceId) {
+            const invoiced = await billingService.chargeOverage(localSub.workspaceId, 'final')
+            if (invoiced > 0) {
+              console.log('[Webhook] Final overage invoice at subscription end:', {
+                subscriptionId: subscription.id,
+                workspaceId: localSub.workspaceId,
+              })
+            }
+          }
+        } catch (err: any) {
+          console.error('[Webhook] Failed to invoice final overage:', err.message)
+        }
         try {
           const instanceSub = await instanceService.findInstanceSubscriptionByStripeId(subscription.id)
           if (instanceSub) {
@@ -9129,6 +10386,29 @@ app.post('/api/webhooks/stripe', async (c) => {
               ? stripeSubscription.current_period_end * 1000
               : now + (30 * 24 * 60 * 60 * 1000)
 
+            // Solo Founder (SHO-428): the cheap year of Business must not be a
+            // prepaid card. Checkout cannot filter by funding type, so the card
+            // is read here, before anything is provisioned: cancel, refund the
+            // first invoice in full, write a rejected enrollment, tell the
+            // owner, and leave the workspace exactly as it was.
+            if (session.metadata?.offer === soloFounderService.SOLO_FOUNDER_OFFER) {
+              const refusal = await soloFounderService.refuseIfPrepaidOffer({
+                stripe,
+                workspaceId,
+                userId: session.metadata?.userId ?? null,
+                subscriptionId: stripeSubscription.id,
+                purchasedAt: new Date((session.created || Math.floor(Date.now() / 1000)) * 1000),
+              })
+              if (refusal.refused) {
+                console.log('[Webhook] Solo Founder prepaid purchase refused:', {
+                  workspaceId,
+                  refunded: !!refusal.refundId,
+                  refundId: refusal.refundId,
+                })
+                break
+              }
+            }
+
             // Free trial: record it first (one trial per user/workspace/card). A
             // card already used for a trial elsewhere gets cancelled inside
             // recordTrialStart, so skip provisioning entirely in that case.
@@ -9144,11 +10424,31 @@ app.post('/api/webhooks/stripe', async (c) => {
               })
               if (trialOutcome === 'blocked' || trialOutcome === 'already_blocked') {
                 if (trialOutcome === 'blocked') {
-                  console.warn('[Webhook] Trial blocked (card or account already used a trial):', workspaceId)
-                  notifyTrialBlocked(workspaceId, planId)
+                  const reason = await trialService.getTrialBlockStatus(workspaceId)
+                  console.warn('[Webhook] Trial blocked:', workspaceId, reason)
+                  notifyTrialBlocked(workspaceId, planId, reason)
                 }
                 break
               }
+              // Trial seat cap (SHO-422): a session opened before the deploy, or
+              // one made in the Stripe dashboard, can still arrive with 123
+              // seats. Block it like any other refused trial — no wallet.
+              const cap = await trialService.enforceTrialSeatCap({
+                stripe,
+                event: 'created',
+                workspaceId,
+                planId,
+                subscriptionId: stripeSubscription.id,
+                stripeCustomerId: session.customer as string,
+                seats: checkoutSeats,
+                seatItemId: planItem?.id ?? null,
+              })
+              if (cap.action === 'blocked') {
+                console.warn('[Webhook] Trial blocked over the seat cap:', workspaceId, checkoutSeats)
+                notifyTrialBlocked(workspaceId, planId, 'blocked_seat_limit')
+                break
+              }
+              if (cap.action === 'already_blocked') break
             }
 
             await billingService.syncFromStripe({
@@ -9174,6 +10474,91 @@ app.post('/api/webhooks/stripe', async (c) => {
             } else {
               await billingService.allocateMonthlyIncluded(workspaceId, planId, checkoutSeats, checkoutPriceId)
               console.log('[Webhook] Subscription created + monthly included USD allocated for workspace:', workspaceId, 'plan:', planId, 'seats:', checkoutSeats)
+            }
+
+            // Ad conversions (SHO-611): report the purchase server-side, because
+            // the browser cannot be trusted to (ad blockers, a tab closed on the
+            // redirect) and Meta trains on what it sees. The ids match the
+            // pixel's, so whatever did reach Meta is deduped, not counted twice.
+            // Fire-and-forget, and inside its own try: a conversion must never
+            // stop a plan from being provisioned. With neither vendor configured
+            // — desktop, CI, a stack with no secret — this does nothing at all,
+            // not even the two lookups (QA round 1, AC6).
+            if (isMetaCapiConfigured() || isCometlyConfigured()) {
+              try {
+                const buyerUserId = session.metadata?.userId
+                  || (await prisma.member.findFirst({
+                    where: { workspaceId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }))?.userId
+                  || null
+                const attribution = buyerUserId
+                  ? await prisma.signupAttribution.findUnique({
+                    where: { userId: buyerUserId },
+                    select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
+                  })
+                  : null
+                // EEA/UK/CH buyers get no Meta event until they accept the
+                // cookie banner (SHO-635). Cometly is a separate vendor and is
+                // not gated here.
+                const metaAllowed = adConversionsAllowed(attribution)
+                if (trialing) {
+                  // A $0 trial charges nothing, so it is not a Purchase: it is
+                  // one StartTrial, with `trial_<session>` — the id the success
+                  // page fires too, so the two dedupe (SHO-635).
+                  const trialEvent = buildStartTrialEvent(session, {
+                    userId: buyerUserId,
+                    fbclid: attribution?.fbclid ?? null,
+                    fbc: attribution?.fbc ?? null,
+                    fbp: attribution?.fbp ?? null,
+                  })
+                  if (trialEvent && metaAllowed) {
+                    void sendMetaEvents([trialEvent]).catch(() => {})
+                  }
+                } else {
+                  const conversions = buildCheckoutConversionEvents(session, {
+                    userId: buyerUserId,
+                    fbclid: attribution?.fbclid ?? null,
+                    fbc: attribution?.fbc ?? null,
+                    fbp: attribution?.fbp ?? null,
+                  })
+                  if (conversions.meta.length > 0 && metaAllowed) {
+                    void sendMetaEvents(conversions.meta).catch(() => {})
+                  }
+                  if (conversions.cometly) {
+                    void sendCometlyEvent(conversions.cometly).catch(() => {})
+                  }
+                }
+              } catch (conversionErr: any) {
+                console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
+              }
+            }
+
+            // Solo Founder fulfilment (SHO-428): the plan is provisioned above,
+            // so now the course. The enrollment row is written synchronously and
+            // the install (which creates projects) runs after this webhook has
+            // returned — a lost install is retried by `verify-checkout` and the
+            // offer panel. `enroll()` is idempotent, so a redelivery or the
+            // sibling subscription event cannot duplicate it.
+            if (session.metadata?.offer === soloFounderService.SOLO_FOUNDER_OFFER) {
+              const offerUserId = session.metadata?.userId
+                || (await prisma.member.findFirst({
+                  where: { workspaceId, projectId: null, role: 'owner' },
+                  select: { userId: true },
+                }))?.userId
+              if (offerUserId) {
+                await soloFounderService.enroll({
+                  workspaceId,
+                  userId: offerUserId,
+                  source: 'stripe',
+                  stripeCheckoutSessionId: session.id,
+                  stripeSubscriptionId: stripeSubscription.id,
+                  purchasedAt: new Date((session.created || Math.floor(Date.now() / 1000)) * 1000),
+                })
+                console.log('[Webhook] Solo Founder enrollment written for workspace:', workspaceId)
+              } else {
+                console.error('[Webhook] Solo Founder purchase with no owner to enroll:', { workspaceId, sessionId: session.id })
+              }
             }
 
             // Send plan-upgraded email to workspace owner
@@ -9216,6 +10601,21 @@ app.post('/api/webhooks/stripe', async (c) => {
         }
         break
       }
+      case 'checkout.session.expired': {
+        // The person opened Checkout and never paid (SHO-615). Send one recovery
+        // email with Stripe's resume link — once per user per plan, ever. The
+        // service enforces the gates and the ledger; wrap it so a failed send
+        // never 500s the webhook (Stripe would retry forever).
+        const session = event.data.object as StripeTypes.Checkout.Session
+        try {
+          const { handleCheckoutSessionExpired } = await import('./services/abandoned-checkout.service')
+          const result = await handleCheckoutSessionExpired(session)
+          console.log('[Webhook] Abandoned checkout processed:', { sessionId: session.id, ...result })
+        } catch (err: any) {
+          console.error('[Webhook] abandoned-checkout handling failed:', err.message)
+        }
+        break
+      }
       case 'invoice.payment_succeeded': {
         const invoice = event.data.object as StripeTypes.Invoice & { billing_reason?: string }
         const customerId = typeof invoice.customer === 'string' ? invoice.customer : (invoice.customer as any)?.id
@@ -9235,6 +10635,18 @@ app.post('/api/webhooks/stripe', async (c) => {
             console.log('[Webhook] Overage invoice paid:', { workspaceId: overageWorkspaceId, invoiceId: invoice.id, settled })
           } catch (err: any) {
             console.error('[Webhook] Failed to settle overage invoice:', err.message)
+          }
+        }
+        // The card has now paid a real invoice, so overage is trusted from here
+        // on (SHO-409). A trial's $0 invoices never set this.
+        if (customerId) {
+          try {
+            const count = await billingService.markSubscriptionFirstPaid(customerId, invoice.amount_paid ?? 0)
+            if (count > 0) {
+              console.log('[Webhook] Marked subscription firstPaidAt:', { customerId, count })
+            }
+          } catch (err: any) {
+            console.error('[Webhook] Failed to set firstPaidAt:', err?.message ?? err)
           }
         }
         if (customerId && subscriptionId) {
@@ -9287,6 +10699,50 @@ app.post('/api/webhooks/stripe', async (c) => {
                   invoiceUrl: invoice.hosted_invoice_url ?? undefined,
                 })
               }
+
+              // Ad conversions (SHO-618): a free trial's checkout reports no
+              // purchase (amount_total is 0), and the first real money arrives
+              // here, as the first recurring invoice after the trial. Only the
+              // first period after the trial qualifies; `isTrialConversionInvoice`
+              // is pure and checked before the buyer lookups, so a direct
+              // (non-trial) subscription's renewals and the trial's own later
+              // renewals spend no queries and send nothing. Same gate and
+              // fire-and-forget contract as the checkout path (SHO-611): with
+              // neither vendor configured this is a silent no-op, and a
+              // conversion can never stop billing.
+              if ((isMetaCapiConfigured() || isCometlyConfigured())
+                && isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
+                try {
+                  const buyerUserId = await prisma.member.findFirst({
+                    where: { workspaceId: wsId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }).then((m) => m?.userId ?? null)
+                  const attribution = buyerUserId
+                    ? await prisma.signupAttribution.findUnique({
+                      where: { userId: buyerUserId },
+                      select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
+                    })
+                    : null
+                  const conversion = buildInvoiceConversionEvents(
+                    invoice,
+                    { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
+                    {
+                      userId: buyerUserId,
+                      fbclid: attribution?.fbclid ?? null,
+                      fbc: attribution?.fbc ?? null,
+                      fbp: attribution?.fbp ?? null,
+                    },
+                  )
+                  if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
+                    void sendMetaEvents(conversion.meta).catch(() => {})
+                  }
+                  if (conversion.cometly) {
+                    void sendCometlyEvent(conversion.cometly).catch(() => {})
+                  }
+                } catch (conversionErr: any) {
+                  console.warn('[Webhook] trial conversion lookup failed:', conversionErr?.message ?? conversionErr)
+                }
+              }
             }
           } catch (err: any) {
             console.error('[Webhook] payment-receipt lookup failed:', err.message)
@@ -9325,6 +10781,22 @@ app.post('/api/webhooks/stripe', async (c) => {
             )
           } catch (err: any) {
             console.error('[Webhook] affiliate clawback failed:', err?.message ?? err)
+          }
+        }
+        // The 30-day guarantee: a full refund of the offer's first invoice
+        // closes the course. Partial refunds, renewals and other charges are
+        // left alone, and a redelivery is a no-op (SHO-446).
+        if (event.type === 'charge.refunded') {
+          try {
+            const refund = await soloFounderService.handleOfferChargeRefunded({ stripe, charge: obj })
+            if (refund.refunded) {
+              console.log('[Webhook] Solo Founder enrollment refunded:', {
+                subscriptionId: refund.subscriptionId,
+                chargeId,
+              })
+            }
+          } catch (err: any) {
+            console.error('[Webhook] Solo Founder refund handling failed:', err?.message ?? err)
           }
         }
         break
@@ -9700,6 +11172,12 @@ app.post('/api/workspaces/:id/leave', async (c) => {
   }
 
   await prisma.member.deleteMany({ where: { userId, workspaceId } })
+  // Leaving drops the member's own access policy and their cached access
+  // (SHO-417, plan §1 cascade + AC2).
+  await prisma.accessPolicy
+    .deleteMany({ where: { workspaceId, subjectType: 'member', subjectId: userId } })
+    .catch(() => {})
+  invalidateAccess(workspaceId)
 
   // Active-seat billing: leaving a workspace removes a paid seat.
   billingService.syncSeatsFromMembership(workspaceId).catch((err: any) =>
@@ -9870,6 +11348,9 @@ app.route('/api', inviteLinkRoutes({
   },
 }))
 
+// Resend a pending invitation's email and extend its expiry (SHO-454).
+app.route('/api', invitationResendRoutes())
+
 // Accept invite link (public-ish - requires auth but not membership)
 app.route('/api', inviteLinkAcceptRoutes({
   resolveUserId: (c) => (c.get('auth') as any)?.userId ?? null,
@@ -9910,6 +11391,7 @@ app.get('/api/invite-links/:token/info', async (c) => {
 // `/:id/info` can't fall through to the generated `GET /:id` (which requires
 // an authenticated session and the invitation to belong to the caller).
 app.route('/api/invitations', invitationInfoRoutes())
+app.route('/api/learn', learnRoutes(learnDeps))
 
 // Custom chat-message extension endpoints (truncate-from, etc.).
 // MUST be mounted BEFORE the generated routes so Hono matches the
@@ -10021,9 +11503,21 @@ async function gracefulShutdown(signal: string) {
   stopEventDeliveryWorker()
   stopChatQueueWorker()
   stopChatSweepWorker()
+  stopTurnFrameSweepWorker()
   stopChannelWorkers()
   stopConversationRelay()
   console.log(`[Server] Received ${signal}, starting graceful shutdown...`)
+
+  // Tell desktops to move their tunnel to another pod before this one goes
+  // away (SHO-565). Each one opens a replacement first and only then closes the
+  // socket here, so a turn being streamed over it is never cut — and, because
+  // the tunnel no longer arrives through queue-proxy, it is not a request this
+  // pod has to wait out either.
+  try {
+    drainInstanceTunnels()
+  } catch (err: any) {
+    console.error('[Server] Tunnel drain failed:', err?.message ?? err)
+  }
 
   // Hand chat turns this pod is following to another replica's reattach job
   // before the trackers die with the process.
@@ -10463,6 +11957,13 @@ export default {
           if (upgraded) return undefined
           return new Response('PTY WebSocket upgrade failed', { status: 500 })
         } catch (err: any) {
+          // A workspace homed in another region is a typed refusal, not an
+          // outage: answer 409 {homeRegion} so the client reconnects there
+          // instead of retrying this region forever.
+          if (isNotInHomeRegion(err)) {
+            console.warn(`[TerminalProxy] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
+            return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
           console.error('[TerminalProxy] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -10506,6 +12007,10 @@ export default {
           if (upgraded) return undefined
           return new Response('Port tunnel WebSocket upgrade failed', { status: 500 })
         } catch (err: any) {
+          if (isNotInHomeRegion(err)) {
+            console.warn(`[PortTunnel] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
+            return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
           console.error('[PortTunnel] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -10546,6 +12051,10 @@ export default {
           if (upgraded) return undefined
           return new Response('Preview WebSocket upgrade failed', { status: 500 })
         } catch (err: any) {
+          if (isNotInHomeRegion(err)) {
+            console.warn(`[preview/port-ws] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
+            return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
           console.error('[preview/port-ws] runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -10631,6 +12140,13 @@ if (isKubernetes()) {
       startAnalyticsDigestCollector(prisma)
     } catch (err: any) {
       console.error('[AnalyticsDigest] Failed to start (non-fatal):', err.message)
+    }
+
+    try {
+      const { startAbuseCheckJob } = await import('./lib/abuse-check-job')
+      startAbuseCheckJob(prisma)
+    } catch (err: any) {
+      console.error('[abuse-check] Failed to start (non-fatal):', err.message)
     }
 
     try {
@@ -10788,6 +12304,12 @@ setTimeout(async () => {
   }
 }, 15_000)
 
+// Move every existing agent DM into a project chat, once (SHO-412). Each
+// workspace migrates only in its homeRegion; the worker defers itself.
+import('./services/agent-chat.service')
+  .then(({ startAgentDmMigration }) => startAgentDmMigration())
+  .catch((err: any) => console.error('[AgentDmMigration] Failed to start (non-fatal):', err?.message ?? err))
+
 // The hidden LiveKit fallback for huddle notes. It runs in this process (rtc-node
 // works under Bun, in the API and in the desktop's API), and is a no-op when
 // LiveKit is not configured, so cloud and desktop take the same path.
@@ -10838,6 +12360,35 @@ setTimeout(async () => {
   })()
 }
 
+// Disk add-on daily meter — `disk_addon` (SHO-401). Charges workspace drive
+// above the tier's included GiB once per UTC day, home-region partitioned, with
+// a per-workspace watermark so a rerun is a no-op. Local mode is a no-op.
+{
+  ;(async () => {
+    try {
+      const { startDiskAddonDailyCron } = await import('./jobs/disk-addon-daily')
+      startDiskAddonDailyCron()
+    } catch (err: any) {
+      console.error('[DiskAddon] failed to schedule the disk add-on meter (non-fatal):', err?.message ?? err)
+    }
+  })()
+}
+
+// Storage bill — `storage` (SHO-423). Turns each completed day of
+// `StorageUsageDaily` into a GB-month charge above the tier allowance, once per
+// UTC day, home-region partitioned, idempotent through `billedAt`. Shadow mode
+// (the default) records the charge without debiting. Local mode is a no-op.
+{
+  ;(async () => {
+    try {
+      const { startStorageUsageBillCron } = await import('./jobs/storage-usage-bill')
+      startStorageUsageBillCron()
+    } catch (err: any) {
+      console.error('[StorageBill] failed to schedule the storage meter (non-fatal):', err?.message ?? err)
+    }
+  })()
+}
+
 // Super-admin grant monthly refill — refills `monthlyIncludedUsd` on
 // free-tier workspaces with active `WorkspaceGrant` rows. Paid plans
 // are refilled by the Stripe `invoice.payment_succeeded` webhook.
@@ -10867,6 +12418,15 @@ setTimeout(async () => {
       startCreditsResetNotifyCron()
     } catch (err: any) {
       console.error('[CreditsReset] failed to schedule reset-notify cron (non-fatal):', err?.message ?? err)
+    }
+    // "Your idea is still waiting": once-only nudge for a signup with no project
+    // 24h after signup (SHO-615). Returns immediately when email is not
+    // configured, so local mode schedules it and it never runs a query.
+    try {
+      const { startLifecycleNurtureCron } = await import('./jobs/lifecycle-nurture')
+      startLifecycleNurtureCron()
+    } catch (err: any) {
+      console.error('[LifecycleNurture] failed to schedule cron (non-fatal):', err?.message ?? err)
     }
   })()
 }
@@ -10938,6 +12498,22 @@ setTimeout(async () => {
         '[PublishedUsage] failed to schedule meter/biller (non-fatal):',
         err?.message ?? err,
       )
+    }
+  })()
+}
+
+// Workspace compute billing (SHO-424): prices every closed hour of metal VM
+// running time (size × time, agent/app time only — the idle tail is free) into
+// one `consumeUsage` per workspace-hour. Shadow mode by default: it fills
+// `VmUsageHour.chargedUsd` and logs the total without charging until
+// VM_BILLING_MODE=enforce.
+{
+  ;(async () => {
+    try {
+      const { startVmUsageBillCron } = await import('./jobs/vm-usage-bill')
+      startVmUsageBillCron()
+    } catch (err: any) {
+      console.error('[VmUsageBill] failed to schedule biller (non-fatal):', err?.message ?? err)
     }
   })()
 }

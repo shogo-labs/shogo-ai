@@ -27,6 +27,7 @@ import {
   packRepoArchive,
   seedRepoIfAbsent,
 } from '../../../../packages/shared-runtime/src/repo-store'
+import { reconcileRepoHistory } from '../../../../packages/shared-runtime/src/repo-reconcile'
 import {
   buildRepoBundle,
   materializeRepoFromBundles,
@@ -190,6 +191,21 @@ export class FakeGuest {
   readonly adoptGate = new RepoAdoptGate()
   /** Every `/pool/repo-hydrated` adopt answer, in order: 200, 409 (busy), 504, 500. */
   readonly adoptStatuses: number[] = []
+  /** Every `/pool/repo-reconcile` result, in order (SHO-442 heal). */
+  readonly reconciles: Array<{ head: string; durableHead: string; localHead: string | null }> = []
+  /** Every request path this guest served, in order (SHO-399 ordering assertions). */
+  readonly calls: string[] = []
+  /** Bodies of the `/pool/stop-background-tasks` calls this guest served. */
+  readonly stopTaskBodies: Array<{ reason?: string }> = []
+  /** What this guest reports its `.tmp/` held when the host stops its tasks. */
+  tmpDropped?: { files: number; bytes: number; entries?: string[] }
+  /**
+   * When set, `/pool/checkpoint-commit` answers 500 with this message — models a
+   * guest whose checkpoint commit fails, which must abort a non-forced recycle.
+   */
+  checkpointFailure?: string
+  /** Set false to model a guest older than `/pool/checkpoint-commit` (answers 404). */
+  checkpointSupported = true
   alive = true
   private server: ReturnType<typeof Bun.serve>
   private settleGit!: () => void
@@ -313,8 +329,19 @@ export class FakeGuest {
     return join(this.ws, dir)
   }
 
+  /** Whether the guest's workspace has an uncommitted tree (false with no repo). */
+  private hasDirtyTree(): boolean {
+    if (!existsSync(join(this.ws, '.git'))) return false
+    try {
+      return git(this.ws, 'status', '--porcelain') !== ''
+    } catch {
+      return false
+    }
+  }
+
   private async handle(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname
+    this.calls.push(path)
     // agent-runtime's app-wide middleware: anything that can write the
     // workspace marks it in use and waits out a late `.git` swap.
     if (this.kind === 'deferring' && !isWorkspaceNeutralRequest(req.method, path)) await this.adoptGate.enter()
@@ -357,6 +384,20 @@ export class FakeGuest {
       }
       case '/pool/repo-hydrated':
         return this.repoHydrated(body)
+      case '/pool/repo-reconcile': {
+        if (this.kind !== 'deferring') return new Response('not found', { status: 404 })
+        const staging = this.resolve(body.stagingDir)
+        if (!existsSync(join(staging, '.git'))) return Response.json({ error: 'staging repo is missing' }, { status: 400 })
+        try {
+          const result = await reconcileRepoHistory(this.ws, staging)
+          this.reconciles.push({ head: result.head, durableHead: result.durableHead, localHead: result.localHead })
+          return Response.json({ ok: true, ...result })
+        } catch (err: any) {
+          return Response.json({ error: err?.message ?? 'repo reconcile failed' }, { status: 500 })
+        } finally {
+          rmSync(staging, { recursive: true, force: true })
+        }
+      }
       case '/pool/export': {
         const src = this.resolve(body.dir)
         const out = execFileSync('tar', ['-czf', '-', '--exclude=./.git', '--exclude=./.shogo', '-C', src, '.'])
@@ -372,6 +413,25 @@ export class FakeGuest {
       }
       case '/pool/export-data':
         return new Response(null, { status: 204 })
+      case '/pool/checkpoint-commit': {
+        if (!this.checkpointSupported) return new Response('not found', { status: 404 })
+        if (this.checkpointFailure) {
+          return Response.json({ ok: false, error: this.checkpointFailure, code: 'checkpoint-failed' }, { status: 500 })
+        }
+        const dirty = this.hasDirtyTree() ? git(this.ws, 'status', '--porcelain') : ''
+        const files = dirty.split('\n').filter((line) => line.trim() !== '').length
+        if (files > 0) gitCommitAll(this.ws, 'checkpoint before recycle')
+        return Response.json({
+          ok: true,
+          committed: files > 0,
+          sha: files > 0 ? git(this.ws, 'rev-parse', 'HEAD') : '',
+          files,
+          ...(this.tmpDropped ? { tmp: this.tmpDropped } : {}),
+        })
+      }
+      case '/pool/stop-background-tasks':
+        this.stopTaskBodies.push(body ?? {})
+        return Response.json({ ok: true, stopped: 0, ...(this.tmpDropped ? { tmpDropped: true, tmp: this.tmpDropped } : {}) })
       default:
         return Response.json({ ok: true })
     }
@@ -379,7 +439,9 @@ export class FakeGuest {
 
   private async repoHydrated(body: any): Promise<Response> {
     if (body.probe === true) {
-      if (this.kind === 'deferring') return Response.json({ ok: true, supported: true, deadline: true, bundles: true, ifIdle: true })
+      if (this.kind === 'deferring') {
+        return Response.json({ ok: true, supported: true, deadline: true, bundles: true, ifIdle: true, reconcile: true })
+      }
       return Response.json(this.kind === 'current' ? { ok: true, supported: true, deadline: true } : { ok: true, supported: true })
     }
     const res = await this.repoAdopt(body)

@@ -16,11 +16,15 @@ import type { ToolContext } from './gateway-tools'
 import { textResult } from './gateway-tools'
 import { assertWithinWorkspace } from './permission-engine'
 import { createThreeDTools } from './three-d-tools'
+import { readMp4DurationSeconds } from './mp4-probe'
 
 export { IMAGE_TOOL_NAMES, VIDEO_TOOL_NAMES, THREE_D_TOOL_NAMES, MEDIA_TOOL_NAMES } from './media-tool-names'
 
 /** Upper bound on reference images a tool call may attach; models may allow fewer (see list_media_models). */
 export const MAX_REFERENCE_IMAGES = 4
+
+/** Upper bound on reference audio clips a tool call may attach; models allow fewer (see list_media_models). */
+export const MAX_REFERENCE_AUDIO = 10
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -94,42 +98,14 @@ function toDataUri(image: LoadedImage): string {
 /** Higgsfield's input limit for a Genjutsu source clip. */
 export const MAX_SOURCE_VIDEO_BYTES = 200 * 1024 * 1024
 
+/** Per-file cap on a reference voice track (a 30 s WAV is ~3 MB). */
+export const MAX_REFERENCE_AUDIO_BYTES = 25 * 1024 * 1024
+
 /**
- * Duration of an MP4, read from its `mvhd` box — the only reliable way to know
- * how many source seconds a Genjutsu edit will be billed for without shelling
- * out to ffprobe. Returns null when the box can't be read (fragmented or
- * non-standard files), and the caller then refuses the edit.
+ * Duration of an MP4, read from its `mvhd` box — see `mp4-probe.ts`, which
+ * owns the box walk so `read_file` and chat attachments share it.
  */
-export function readMp4DurationSeconds(buffer: Buffer): number | null {
-  const findBox = (type: string, from: number, to: number): { payload: number; end: number } | null => {
-    let offset = from
-    while (offset + 8 <= to) {
-      const size = buffer.readUInt32BE(offset)
-      if (size < 8) return null
-      const kind = buffer.toString('ascii', offset + 4, offset + 8)
-      const end = Math.min(offset + size, to)
-      if (kind === type) return { payload: offset + 8, end }
-      offset = end
-    }
-    return null
-  }
-
-  const moov = findBox('moov', 0, buffer.length)
-  if (!moov) return null
-  const mvhd = findBox('mvhd', moov.payload, moov.end)
-  if (!mvhd) return null
-
-  const version = buffer[mvhd.payload]
-  const timescale = version === 1
-    ? buffer.readUInt32BE(mvhd.payload + 20)
-    : buffer.readUInt32BE(mvhd.payload + 12)
-  const duration = version === 1
-    ? Number(buffer.readBigUInt64BE(mvhd.payload + 24))
-    : buffer.readUInt32BE(mvhd.payload + 16)
-  if (!timescale || !duration) return null
-  const seconds = duration / timescale
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : null
-}
+export { readMp4DurationSeconds }
 
 /**
  * Read a workspace clip for a Genjutsu edit. Only MP4 is accepted (the provider
@@ -163,26 +139,58 @@ function loadWorkspaceVideo(
 }
 
 /**
- * Put a workspace clip on the provider's storage and return its public URL.
+ * Read a workspace voice track for a reference-to-video call. The provider's
+ * upload endpoint accepts WAV only (`audio/wav`, `audio/x-wav`), so anything
+ * else is refused here with the conversion to run rather than uploaded and
+ * rejected upstream.
+ */
+function loadWorkspaceAudio(
+  ctx: ToolContext,
+  workspacePath: string,
+  maxBytes = MAX_REFERENCE_AUDIO_BYTES,
+): { buffer: Buffer; workspacePath: string; contentType: string } | { error: string } {
+  const resolved = assertWithinWorkspace(ctx.workspaceDir, workspacePath)
+  if (!existsSync(resolved)) return { error: `Reference audio not found: ${workspacePath}` }
+  const ext = extname(resolved).toLowerCase()
+  if (ext !== '.wav') {
+    return {
+      error:
+        `Reference audio must be a .wav (got ${ext || 'no extension'}): ${workspacePath}. ` +
+        'The provider accepts WAV only — convert it first, e.g. ffmpeg -i in.mp3 -ar 48000 -ac 1 out.wav.',
+    }
+  }
+  const buffer = readFileSync(resolved)
+  if (buffer.byteLength > maxBytes) {
+    const limitMb = Math.round(maxBytes / (1024 * 1024))
+    const sizeMb = (buffer.byteLength / (1024 * 1024)).toFixed(1)
+    return { error: `Reference audio is ${sizeMb} MB; the limit is ${limitMb} MB. Trim it first.` }
+  }
+  return { buffer, workspacePath, contentType: 'audio/wav' }
+}
+
+/**
+ * Put a workspace file on the provider's storage and return its public URL.
  * The proxy owns the provider key, so the bytes go through it rather than to
  * the storage host directly.
  */
-async function uploadSourceVideo(
+async function uploadMedia(
   proxy: ProxyConfig,
   buffer: Buffer,
+  contentType: string,
+  label: string,
   signal?: AbortSignal,
 ): Promise<{ url: string } | { error: string }> {
   const response = await fetch(`${proxy.base}/v1/media/uploads`, {
     method: 'POST',
-    headers: { 'Content-Type': 'video/mp4', Authorization: `Bearer ${proxy.token}` },
+    headers: { 'Content-Type': contentType, Authorization: `Bearer ${proxy.token}` },
     body: buffer as unknown as BodyInit,
     signal,
   })
   if (!response.ok) {
-    return { error: friendlyMediaError('Uploading the source video', response.status, await response.text()) }
+    return { error: friendlyMediaError(`Uploading the ${label}`, response.status, await response.text()) }
   }
   const body = (await response.json()) as { url?: string }
-  if (!body.url) return { error: 'Uploading the source video failed: the proxy returned no URL.' }
+  if (!body.url) return { error: `Uploading the ${label} failed: the proxy returned no URL.` }
   return { url: body.url }
 }
 
@@ -489,7 +497,7 @@ function createListMediaModelsTool(ctx: ToolContext): AgentTool {
   return {
     name: 'list_media_models',
     description:
-      'List the image, video, music and 3D models you can use: what each is best for, whether it accepts reference images or a start frame, its endpoints, every documented parameter (allowed values, ranges, defaults) and its Shogo price (per image, per second of video, per song, or per clip). ' +
+      'List the image, video, music and 3D models you can use: what each is best for, whether it accepts reference images, a start frame or a last frame, its endpoints, every documented parameter (allowed values, ranges, defaults) and its Shogo price (per image, per second of video, per song, or per clip). ' +
       'Pass model to see just that model — the best way to check which fields its `options` accepts before calling generate_image, generate_video or generate_music. Check prices here before planning a batch so you can budget it.',
     label: 'List Media Models',
     parameters: Type.Object({
@@ -773,6 +781,8 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
     name: 'generate_video',
     description:
       'Generate a video clip from a text prompt, or animate a still image by passing start_image (recommended: make the still with generate_image first). ' +
+      'Pass start_image + end_image to animate between two stills: the clip interpolates from the first frame to the last (Gemini Omni and the Higgsfield models whose list_media_models entry says last_frame: true). ' +
+      'Pass reference_images with reference_audio (recorded .wav voice tracks) to lip-sync a character to your own voice: the call goes to the model\'s reference-to-video endpoint, which drives the subject from the images and the speech from the audio. ' +
       'Also edits an existing clip: pass source_video with genjutsu "motion_transfer" | "object_swap" | "restyle" (restyle needs a preset_id from the presets list). ' +
       'Gemini Omni (model "google-omni-1.2-flash") drafts cheaply at 360p and continues the same clip later — pass previous_job_id with a higher resolution and no prompt to upscale it, or with a prompt to edit or extend it. ' +
       'Saves an MP4 to videos/ by default; pass path to save anywhere in the workspace. Billed per clip (Higgsfield) or per output second and by usage tokens (Gemini Omni) — call list_media_models for prices. ' +
@@ -784,7 +794,7 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
       model: Type.Optional(
         Type.String({
           description:
-            'Video model id. Omit it to use the workspace default (hf-hailuo-2.3). "hf-kling-3.0-std" for 3–15 s clips with native sound, "hf-kling-3.0-pro" for multi-shot plus last-frame control, "hf-wan-2.6" for stylized looks up to 15 s, "hf-ltx-2.5-fast" for the cheapest text-to-video that takes an aspect_ratio, "hf-genjutsu-*" to edit a clip, "google-omni-1.2-flash" for fast 360p drafts, native audio, up to 6 references and upscale/edit/extend of the same clip. Retired ids still resolve to the model that replaced them. See list_media_models.',
+            'Video model id. Omit it to use the workspace default (hf-hailuo-2.3). "hf-kling-3.0-std" for 3–15 s clips with native sound, "hf-kling-3.0-pro" for multi-shot plus first-and-last-frame control, "hf-wan-2.6" for stylized looks up to 15 s, "hf-ltx-2.5-fast" for the cheapest text-to-video that takes an aspect_ratio, "hf-genjutsu-*" to edit a clip, "google-omni-1.2-flash" for fast 360p drafts, native audio, up to 6 references, first-and-last-frame interpolation (start_image + end_image, 3–10 s) and upscale/edit/extend of the same clip. Retired ids still resolve to the model that replaced them. See list_media_models.',
         }),
       ),
       duration: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, description: 'Clip length in seconds; each model allows specific values (list_media_models shows the range — Kling 3.0 takes 3–15). A Genjutsu edit follows its source clip.' })),
@@ -792,10 +802,24 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
       resolution: Type.Optional(Type.String({ description: 'Resolution tier: "360p" | "480p" | "720p" | "1080p" | "4k" ("720p" default). Cheaper tiers render faster. Omni: draft at 360p, then upscale with previous_job_id.' })),
       audio: Type.Optional(Type.Boolean({ description: 'Generate sound/dialogue on models that support it (costs more). Default false.' })),
       start_image: Type.Optional(Type.String({ description: 'Workspace image to use as the first frame (image-to-video)' })),
+      end_image: Type.Optional(
+        Type.String({
+          description:
+            'Workspace image to use as the last frame. Needs start_image: the clip animates from start_image to end_image (first-and-last-frame interpolation). Gemini Omni takes 3–10 s for it; list_media_models shows last_frame: true on every model that accepts one.',
+        }),
+      ),
       reference_images: Type.Optional(
         Type.Array(Type.String(), {
           maxItems: MAX_REFERENCE_IMAGES,
-          description: 'Character/object reference images. Genjutsu motion_transfer and object_swap need at least one (the subject to drive or swap in).',
+          description:
+            'Character/object reference images (workspace paths). With reference_audio this lip-syncs the subject to a recorded voice; Genjutsu motion_transfer and object_swap need at least one (the subject to drive or swap in). list_media_models shows max_reference_images per model.',
+        }),
+      ),
+      reference_audio: Type.Optional(
+        Type.Array(Type.String(), {
+          maxItems: MAX_REFERENCE_AUDIO,
+          description:
+            'Workspace .wav voice tracks the clip lip-syncs to (uploaded automatically; WAV only — convert an .mp3 first). Sends the call to the model\'s reference-to-video endpoint. list_media_models shows max_reference_audio per model; 0 means that model cannot lip-sync.',
         }),
       ),
       source_video: Type.Optional(
@@ -816,7 +840,7 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
         Type.Object({}, {
           additionalProperties: true,
           description:
-            'Model-specific documented fields for the chosen model, e.g. { "cfg_scale": 0.5 }, { "multi_shots": true }, { "multi_prompt": [{ "prompt": "…", "duration": 5 }] }, { "last_image_url": "https://…" }, { "seed": 42 }. list_media_models shows each model\'s fields, allowed values and ranges; anything undeclared is rejected.',
+            'Model-specific documented fields for the chosen model, e.g. { "cfg_scale": 0.5 }, { "multi_shots": true }, { "multi_prompt": [{ "prompt": "…", "duration": 5 }] }, { "seed": 42 }. list_media_models shows each model\'s fields, allowed values and ranges; anything undeclared is rejected. A last frame is end_image, not an options field.',
         }),
       ),
       path: Type.Optional(Type.String({ description: 'Output path anywhere in the workspace (e.g. "public/media/intro.mp4")' })),
@@ -839,7 +863,9 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
         resolution?: string
         audio?: boolean
         start_image?: string
+        end_image?: string
         reference_images?: string[]
+        reference_audio?: string[]
         source_video?: string
         genjutsu?: 'motion_transfer' | 'object_swap' | 'restyle'
         preset_id?: string
@@ -863,27 +889,54 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
 
       let target: OutputTarget
       let startImage: string | undefined
+      let endImage: string | undefined
       let sourceVideoUrl: string | undefined
       let sourceDurationSeconds: number | undefined
       const references: string[] = []
+      const referenceAudioUrls: string[] = []
       try {
         if ((p.reference_images?.length ?? 0) > MAX_REFERENCE_IMAGES) {
           return textResult({ error: `At most ${MAX_REFERENCE_IMAGES} reference images are supported per call.` })
+        }
+        if ((p.reference_audio?.length ?? 0) > MAX_REFERENCE_AUDIO) {
+          return textResult({ error: `At most ${MAX_REFERENCE_AUDIO} reference audio clips are supported per call.` })
+        }
+        if (p.source_video && (p.reference_audio?.length ?? 0) > 0) {
+          return textResult({
+            error: 'A Genjutsu edit takes no reference_audio: it keeps the source clip\'s own audio. Drop reference_audio, or generate a new clip with reference_images instead.',
+          })
+        }
+        if (p.end_image && !p.start_image) {
+          return textResult({
+            error: 'end_image needs start_image: pass the first frame too, and the clip animates from start_image to end_image.',
+          })
         }
         if (p.start_image) {
           const image = loadWorkspaceImage(ctx, p.start_image)
           if ('error' in image) return textResult({ error: image.error.replace('Reference image', 'Start image') })
           startImage = toDataUri(image)
         }
+        if (p.end_image) {
+          const image = loadWorkspaceImage(ctx, p.end_image)
+          if ('error' in image) return textResult({ error: image.error.replace('Reference image', 'End image') })
+          endImage = toDataUri(image)
+        }
         for (const ref of p.reference_images ?? []) {
           const image = loadWorkspaceImage(ctx, ref)
           if ('error' in image) return textResult({ error: image.error })
           references.push(toDataUri(image))
         }
+        for (const audioPath of p.reference_audio ?? []) {
+          const audio = loadWorkspaceAudio(ctx, audioPath)
+          if ('error' in audio) return textResult({ error: audio.error })
+          const uploaded = await uploadMedia(proxy, audio.buffer, audio.contentType, 'reference audio', signal)
+          if ('error' in uploaded) return textResult({ error: uploaded.error })
+          referenceAudioUrls.push(uploaded.url)
+        }
         if (p.source_video) {
           const video = loadWorkspaceVideo(ctx, p.source_video)
           if ('error' in video) return textResult({ error: video.error })
-          const uploaded = await uploadSourceVideo(proxy, video.buffer, signal)
+          const uploaded = await uploadMedia(proxy, video.buffer, 'video/mp4', 'source video', signal)
           if ('error' in uploaded) return textResult({ error: uploaded.error })
           sourceVideoUrl = uploaded.url
           // The edit is billed per source second; the proxy refuses the job if
@@ -916,7 +969,9 @@ function createGenerateVideoTool(ctx: ToolContext): AgentTool {
             resolution: p.resolution,
             audio: p.audio,
             start_image: startImage,
+            end_image: endImage,
             reference_images: references.length > 0 ? references : undefined,
+            reference_audio_urls: referenceAudioUrls.length > 0 ? referenceAudioUrls : undefined,
             source_video_url: sourceVideoUrl,
             source_duration_seconds: sourceDurationSeconds,
             preset_id: p.preset_id,

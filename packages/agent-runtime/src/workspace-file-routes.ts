@@ -22,6 +22,7 @@
 import { Hono } from 'hono'
 import {
   cpSync,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -31,10 +32,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'fs'
+import { rename, rm } from 'fs/promises'
 import { dirname, extname, join, relative, resolve } from 'path'
+import { Readable, Transform } from 'stream'
+import { pipeline } from 'stream/promises'
+import * as nodePath from 'node:path'
 import { fileRangeResponse } from '@shogo/shared-runtime'
 import { isBinaryBuffer, isBinaryFilePath } from '@shogo-ai/sdk/file-types'
-import { isWithinRoot } from './path-boundary'
+import { isWithinRoot, type PathApi } from './path-boundary'
 import {
   walkFilesTree,
   WORKSPACE_TREE_HIDDEN_DIRS,
@@ -43,16 +48,29 @@ import {
 } from './fs-tree-walker'
 import type { CanvasEvent } from './canvas-file-watcher'
 import { grepWorkspace, GrepError, listWorkspaceFiles, type GrepRequest } from './workspace-grep'
+import {
+  buildWorkspacePreview,
+  canPreviewImage,
+  clampPreviewWidth,
+} from './workspace-image-preview'
 
 /**
  * Resolve `subPath` under `root`, or null if it escapes. `isWithinRoot` is
  * separator- and case-aware; a bare `startsWith(root)` accepts a sibling such
  * as `<root>-evil` and is case-sensitive on Windows.
+ *
+ * `api` is the path module to resolve with — the platform's by default, so a
+ * test can hand in `path.win32` and prove a `C:/…` path resolves as absolute
+ * and in-root on a machine that is not Windows (SHO-630).
  */
-export function resolveWithinRoot(root: string, subPath: string): string | null {
-  const base = resolve(root)
-  const resolved = resolve(base, subPath)
-  return isWithinRoot(base, resolved) ? resolved : null
+export function resolveWithinRoot(
+  root: string,
+  subPath: string,
+  api: PathApi = nodePath,
+): string | null {
+  const base = api.resolve(root)
+  const resolved = api.resolve(base, subPath)
+  return isWithinRoot(base, resolved, api) ? resolved : null
 }
 
 /**
@@ -238,7 +256,7 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
 
     const content = buf.toString('utf-8')
     return c.json(
-      { path: subPath, content, encoding: 'utf-8', bytes: content.length },
+      { path: subPath, content, encoding: 'utf-8', bytes: Buffer.byteLength(content, 'utf-8') },
       200,
       { ETag: etag },
     )
@@ -247,6 +265,9 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
   // Write/create a file. Accepts either:
   //   { content: "<utf-8 string>" }                — text files
   //   { contentBase64: "<base64-encoded bytes>" } — binary files
+  // or a raw body (`content-type` other than JSON), which is streamed straight
+  // to disk — the IDE's large-drop path, so the browser never base64-encodes a
+  // 600 MB file through JSON (SHO-627).
   //
   // Refuses utf-8 `content` for any path that `isBinaryFilePath` flags, so a
   // read-as-utf-8 / write-as-utf-8 round-trip can't corrupt binary files —
@@ -259,6 +280,34 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     if (!resolved) return c.json({ error: 'Path outside workspace' }, 400)
     if (isDirectoryPath(resolved)) return c.json({ error: 'Path is a directory' }, 400)
     const eventPath = workspaceRelativePath(workspaceDir, resolved)
+
+    mkdirSync(dirname(resolved), { recursive: true })
+
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase()
+    if (!contentType.includes('application/json')) {
+      const body = c.req.raw.body
+      if (!body) return c.json({ error: 'Request body is empty' }, 400)
+      const tmp = `${resolved}.shogo-write-${process.pid}-${Date.now()}`
+      let written = 0
+      const counter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          written += chunk.length
+          callback(null, chunk)
+        },
+      })
+      try {
+        await pipeline(Readable.fromWeb(body as any), counter, createWriteStream(tmp))
+        await rename(tmp, resolved)
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => { /* best effort */ })
+        return c.json(
+          { error: err instanceof Error ? err.message : 'Could not write the file' },
+          500,
+        )
+      }
+      config.onFileWritten?.(eventPath, resolved)
+      return c.json({ ok: true, path: subPath, bytes: written, encoding: 'raw' })
+    }
 
     const body = (await c.req.json()) as { content?: unknown; contentBase64?: unknown }
     mkdirSync(dirname(resolved), { recursive: true })
@@ -304,7 +353,7 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     return c.json({
       ok: true,
       path: subPath,
-      bytes: body.content.length,
+      bytes: Buffer.byteLength(body.content, 'utf-8'),
       encoding: 'utf-8',
     })
   })
@@ -386,11 +435,21 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
 
   // Flat list of every file path (⌘P index) — covers directories the lazy
   // tree hasn't loaded yet.
+  //
+  // `?stat=1` adds `entries: [{ path, size, mtimeMs }]` and raises the default
+  // cap to the hard maximum: `shogo project push` diffs a local tree against
+  // this list, and a silently truncated list would make real files look
+  // deleted. The hidden/lazy dir sets below are what keeps `.git/`,
+  // `node_modules/` and build output out of that diff entirely.
   app.get('/agent/workspace/file-list', async (c) => {
     const { root } = requestRoot(c)
+    const stat = c.req.query('stat') === '1' || c.req.query('stat') === 'true'
     try {
       const limit = Number(c.req.query('limit'))
-      return c.json(await listWorkspaceFiles(root, Number.isFinite(limit) && limit > 0 ? { limit } : {}))
+      return c.json(await listWorkspaceFiles(root, {
+        ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+        ...(stat ? { stat: true } : {}),
+      }))
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : 'List failed' }, 500)
     }
@@ -460,7 +519,7 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     return c.json({ ok: true, path: dirPath })
   })
 
-  app.get('/agent/workspace/download/*', (c) => {
+  app.get('/agent/workspace/download/*', async (c) => {
     const subPath = c.req.path.replace('/agent/workspace/download/', '')
     if (!subPath) return c.json({ error: 'Path required' }, 400)
 
@@ -482,21 +541,61 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
     const ext = extname(fileName).toLowerCase()
     const contentType = DOWNLOAD_MIME_TYPES[ext] || 'application/octet-stream'
     const isInline = contentType.startsWith('image/') || contentType.startsWith('video/') || contentType === 'application/pdf'
+    const stat = statSync(resolved)
+    const headers: Record<string, string> = {
+      'Content-Type': contentType,
+      'Content-Disposition': `${isInline ? 'inline' : 'attachment'}; filename="${fileName}"`,
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+    }
+
+    // `?w=<px>` asks for a small JPEG instead of the original — what a chat
+    // thumbnail needs (SHO-620). Never an error: an unsupported type, a decode
+    // we cannot do or a bad width all serve the original bytes, marked so the
+    // client can tell.
+    const previewWidth = clampPreviewWidth(c.req.query('w'))
+    if (previewWidth !== null) {
+      // A preview of a preview is pure waste: `.previews/` files are already
+      // small (and uploads' own previews live there, SHO-407).
+      const alreadyPreview = subPath.startsWith('.previews/') || subPath.includes('/.previews/')
+      if (!alreadyPreview && canPreviewImage(ext)) {
+        const preview = await buildWorkspacePreview({
+          source: resolved,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          width: previewWidth,
+          cacheDir: join(workspaceDir, '.previews'),
+        })
+        if (preview) {
+          return new Response(Bun.file(preview.path), {
+            headers: {
+              'Content-Type': 'image/jpeg',
+              'Content-Length': String(preview.bytes),
+              'Content-Disposition': `inline; filename="${fileName}"`,
+              'X-Shogo-Preview': 'resized',
+              // The name carries the source's mtime, but the URL does not, so
+              // keep this short: an edited image must not stay stale for long.
+              'Cache-Control': 'private, max-age=60',
+              'Cross-Origin-Resource-Policy': 'cross-origin',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges, X-Shogo-Preview',
+            },
+          })
+        }
+      }
+      headers['X-Shogo-Preview'] = 'original'
+      headers['Access-Control-Expose-Headers'] = 'Content-Range, Content-Length, Accept-Ranges, X-Shogo-Preview'
+    }
 
     // Streamed, and ranged: a `<video>`/AVPlayer asks for `bytes=…` before it
     // will play, and seeking is a range request. Reading the whole file here
     // made every video download in full first.
     return fileRangeResponse({
       file: Bun.file(resolved),
-      size: statSync(resolved).size,
+      size: stat.size,
       rangeHeader: c.req.header('range'),
-      headers: {
-        'Content-Type': contentType,
-        'Content-Disposition': `${isInline ? 'inline' : 'attachment'}; filename="${fileName}"`,
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
-      },
+      headers,
     })
   })
 

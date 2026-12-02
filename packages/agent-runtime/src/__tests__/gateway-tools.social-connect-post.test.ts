@@ -246,8 +246,23 @@ describe('accounts', () => {
       username: 'russell.shogo',
       active: true,
       needs_reconnect: false,
+      owner: 'shared',
     })
     expect(result.accounts[1].needs_reconnect).toBe(true)
+  })
+
+  test('marks an account a project owns as project-owned, not shared', async () => {
+    route(/POST .*\/social\/accounts\/sync$/, {
+      accounts: [
+        { id: 'acct_1', platform: 'instagram', username: 'russell.shogo', isActive: true },
+        { id: 'acct_2', platform: 'instagram', username: 'engage', isActive: true, projectId: 'proj_1' },
+      ],
+    })
+
+    const result = await run({ action: 'accounts' })
+
+    expect(result.accounts[0].owner).toBe('shared')
+    expect(result.accounts[1].owner).toBe('project')
   })
 })
 
@@ -328,6 +343,24 @@ describe('the inbox', () => {
     const query = new URL(calls[0].url).searchParams
     expect(query.get('platform')).toBe('tiktok')
     expect(query.get('unread')).toBe('true')
+  })
+
+  test('an account another project owns is reported as that, not as another workspace', async () => {
+    // `account_out_of_scope` used to be caught by the `profile_out_of_scope`
+    // arm, so a project agent was told the account belonged to another
+    // workspace — wrong on both counts, and the project-specific branch below
+    // it was unreachable.
+    route(
+      /GET .*\/social\/inbox/,
+      { error: { code: 'account_out_of_scope', message: 'That account belongs to another project.' } },
+      403,
+    )
+
+    const result = await run({ action: 'inbox', kind: 'dms', platform: 'instagram' })
+
+    expect(result.code).toBe('account_out_of_scope')
+    expect(result.suggestion).toContain('another project')
+    expect(result.suggestion).not.toContain('another workspace')
   })
 
   test('a platform the workspace turned off is refused, and nothing is called', async () => {
@@ -658,5 +691,74 @@ describe('the capability gate', () => {
       expect(result.error).toContain('Social management is off')
     }
     expect(calls).toHaveLength(0)
+  })
+})
+
+
+// ============================================================================
+// search action (SHO-465)
+// ============================================================================
+
+describe('search action', () => {
+  const lookupCtx = makeCtx({ config: { socialMediaEnabled: true, socialTiktokEnabled: true, socialInstagramEnabled: true, channels: [], model: { provider: 'anthropic', name: 'claude-sonnet-4-5' } } })
+
+  beforeEach(() => {
+    process.env.TOOLS_PROXY_URL = 'http://proxy.test'
+    process.env.AI_PROXY_TOKEN = 'test-token'
+  })
+
+  test('routes to /social/tiktok/search and returns results', async () => {
+    route(/\/social\/tiktok\/search/, {
+      platform: 'tiktok',
+      query: 'ai agents',
+      query_used: 'ai agents',
+      period: '30d',
+      scored_creators: 0,
+      units: 1,
+      results: [{ url: 'https://www.tiktok.com/@creator/video/v1', creator_handle: 'creator', views: 50000, likes: 1000, comments: 50, shares: 20, followers: 100000, duration_sec: 30, outlier_score: null, creator_median_views: null, views_per_follower: 0.5 }],
+    })
+    const result = await run({ action: 'search', platform: 'tiktok', query: 'ai agents' }, lookupCtx)
+    expect(calls[0].url).toContain('/social/tiktok/search')
+    const body = calls[0].body
+    expect(body.query).toBe('ai agents')
+    expect(result.results).toHaveLength(1)
+  })
+
+  test('sends score flag to the proxy', async () => {
+    route(/\/social\/tiktok\/search/, { platform: 'tiktok', query_used: 'ai', period: '7d', scored_creators: 0, units: 0, results: [] })
+    await run({ action: 'search', platform: 'tiktok', query: 'ai', period: '7d', score: true }, lookupCtx)
+    const body = calls[0].body
+    expect(body.score).toBe(true)
+    expect(body.period).toBe('7d')
+  })
+
+  test('cache key differs for different queries/periods', async () => {
+    // First call
+    route(/\/social\/tiktok\/search/, { results: [], query_used: 'q1', platform: 'tiktok', period: '30d', scored_creators: 0, units: 0 })
+    await run({ action: 'search', platform: 'tiktok', query: 'unique-query-sho465-a' }, lookupCtx)
+    // Second call with different query - should NOT use cache
+    route(/\/social\/tiktok\/search/, { results: [], query_used: 'q2', platform: 'tiktok', period: '30d', scored_creators: 0, units: 0 })
+    await run({ action: 'search', platform: 'tiktok', query: 'unique-query-sho465-b' }, lookupCtx)
+    expect(calls).toHaveLength(2)
+  })
+
+  test('returns error when query is empty', async () => {
+    const result = await run({ action: 'search', platform: 'tiktok', query: '' }, lookupCtx)
+    expect(result.error).toContain('query')
+  })
+
+  test('error when TOOLS_PROXY_URL is unset', async () => {
+    const saved = process.env.TOOLS_PROXY_URL
+    delete process.env.TOOLS_PROXY_URL
+    const result = await run({ action: 'search', platform: 'tiktok', query: 'test' }, lookupCtx)
+    expect(result.error).toBeDefined()
+    process.env.TOOLS_PROXY_URL = saved
+  })
+
+  test('search is routed BEFORE the handle-required guard', async () => {
+    // A search with no handle should NOT return "handle is required"
+    route(/\/social\/tiktok\/search/, { results: [], query_used: 'ai', platform: 'tiktok', period: '30d', scored_creators: 0, units: 0 })
+    const result = await run({ action: 'search', platform: 'tiktok', query: 'ai' }, lookupCtx)
+    expect(result.error).toBeUndefined()
   })
 })

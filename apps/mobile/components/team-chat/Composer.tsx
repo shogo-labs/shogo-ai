@@ -6,7 +6,7 @@
  * emoji, typing signals, drafts synced across devices, "also send to
  * channel" for thread replies, send later, `/remind`, and file uploads.
  */
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { Image, Platform, Pressable, Text, View } from 'react-native'
 import { AlarmClock, AudioLines, Check, Clock, Hash, Smile, Users } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
@@ -27,6 +27,7 @@ import type { Mentionables } from '../../lib/team-chat-api'
 import { teamChatApi } from '../../lib/team-chat-api'
 import { sendTyping } from '../../lib/team-chat-connection'
 import { composerUploadSource } from '../../lib/composer-upload-source'
+import { clientUploadLimit } from '../../lib/upload-limits'
 import { useVoiceNoteRecorder } from '../../lib/use-voice-note'
 import { RecordingBar } from './RecordingBar'
 import {
@@ -52,7 +53,6 @@ import { PresenceDot } from './PresenceDot'
 import { EmojiPicker, rememberEmoji } from './EmojiPicker'
 
 const api = teamChatApi()
-const MAX_FILE_BYTES = 50 * 1024 * 1024
 /**
  * How often a typist re-sends the typing signal. The receiving side drops an
  * indicator after `TYPING_TTL_MS` (5 s) of silence, so this must stay under it
@@ -76,6 +76,11 @@ export interface ComposerProps {
   channelMemberIds?: Set<string> | null
   /** Channels this reader can see, for typing `#` to reference one. */
   channels?: ChannelCandidateSource[] | null
+  /**
+   * Takes over "Send later" (text only). Without it a scheduled message is a
+   * team message; a mail thread's Reply mode schedules the email instead.
+   */
+  onSendLater?: (input: SendInput, at: Date) => Promise<void>
 }
 
 export interface ComposerHandle {
@@ -97,8 +102,8 @@ function MentionIcon({ candidate, workspaceId }: { candidate: MentionCandidate; 
   return <Users size={14} className="text-muted-foreground" />
 }
 
-export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, ref) {
-  const { workspaceId, conversationId, threadRootId = null, mentionables, me, onSend, onEditLast } = props
+const ComposerImpl = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, ref) {
+  const { workspaceId, conversationId, threadRootId = null, mentionables, me, onSend, onEditLast, onSendLater } = props
   const inputRef = useRef<ChatInputHandle>(null)
   const phoneLayout = useComposerLayoutMode({ prominent: true }).useProminentComposer
   const chrome = usePhoneChromeOverlay()
@@ -264,6 +269,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             return
           }
           try {
+            if (onSendLater) {
+              await onSendLater({ text: wire }, sendAt)
+              setNotice(`Scheduled for ${formatWhen(sendAt.toISOString())}.`)
+              return
+            }
             await api.schedule(conversationId, { text: wire, sendAt: sendAt.toISOString(), threadRootId, alsoSentToChannel: toChannel })
             setNotice(`Scheduled for ${formatWhen(sendAt.toISOString())}. Manage it in Later.`)
           } catch (err: any) {
@@ -281,7 +291,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 api.upload(conversationId, await composerUploadSource(f, Platform.OS === 'web'), {
                   durationMs: f.durationMs ?? null,
                   peaks: f.peaks ?? null,
-                }),
+                }, { workspaceId }),
               ),
             )
             attachmentIds = uploaded.map((a) => a.id)
@@ -301,15 +311,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         } catch {}
         // Only carry the field when the sender actually declined something, so
         // an ordinary message keeps the shape it always had.
-        await onSend({
-          text: wire,
-          attachmentIds,
-          alsoSentToChannel: toChannel,
-          ...(linkPreviewsOff.length ? { linkPreviewsOff } : {}),
-        })
+        try {
+          await onSend({
+            text: wire,
+            attachmentIds,
+            alsoSentToChannel: toChannel,
+            ...(linkPreviewsOff.length ? { linkPreviewsOff } : {}),
+          })
+        } catch (err: any) {
+          setError(err?.message ?? 'Could not send')
+          putBack()
+        }
       })()
     },
-    [picksFrom, threadRootId, alsoToChannel, saveDraft, draftKey, workspaceId, conversationId, onSend],
+    [picksFrom, threadRootId, alsoToChannel, saveDraft, draftKey, workspaceId, conversationId, onSend, onSendLater],
   )
 
   const sendLater = useCallback((at: Date) => {
@@ -452,6 +467,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   return (
     <View style={phoneLayout ? { paddingBottom: nativePhoneComposerRestPad(chrome.overlay) } : undefined}>
+      {/* Status lines sit above the input, never between it and the pager
+          indicator — same place the typing row and running dock occupy. */}
+      <View className="px-4">
+        {threadRootId && alsoToChannel ? <Text className="mb-1 text-xs text-muted-foreground">Also sending to the channel</Text> : null}
+        {isRemindCommand(text) && !error ? (
+          <View className="mb-2 flex-row items-center gap-1.5">
+            <AlarmClock size={12} className="text-muted-foreground" />
+            <Text className="text-xs text-muted-foreground">Try “/remind me to review the PR in 2 hours” or “… tomorrow at 9am”. Only you will see this.</Text>
+          </View>
+        ) : null}
+        {uploading ? <Text className="mb-2 text-xs text-muted-foreground">Uploading…</Text> : null}
+        {recordingError ? <Text className="mb-2 text-xs text-destructive">{recordingError}</Text> : null}
+        {notice && !error ? <Text className="mb-2 text-xs text-muted-foreground">{notice}</Text> : null}
+        {error ? <Text className="mb-2 text-xs text-destructive">{error}</Text> : null}
+      </View>
       {recorder.isRecording ? (
         <RecordingBar
           level={recorder.level}
@@ -473,7 +503,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           onTextChange={onTextChange}
           onKeyPress={onKeyPress}
           restoreDraftRequest={restore?.draftKey === draftKey ? restore : null}
-          maxFileSizeBytes={MAX_FILE_BYTES}
+          maxFileSizeBytes={clientUploadLimit('team-chat', workspaceId) ?? null}
           leadingControls={leadingControls}
           trailingControls={trailingControls}
           plusMenuExtras={plusMenuExtras}
@@ -493,21 +523,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             ))}
           </View>
         )}
-        {threadRootId && alsoToChannel ? <Text className="mb-1 text-xs text-muted-foreground">Also sending to the channel</Text> : null}
-        {isRemindCommand(text) && !error ? (
-          <View className="mb-2 flex-row items-center gap-1.5">
-            <AlarmClock size={12} className="text-muted-foreground" />
-            <Text className="text-xs text-muted-foreground">Try “/remind me to review the PR in 2 hours” or “… tomorrow at 9am”. Only you will see this.</Text>
-          </View>
-        ) : null}
-        {uploading ? <Text className="mb-2 text-xs text-muted-foreground">Uploading…</Text> : null}
-        {recordingError ? <Text className="mb-2 text-xs text-destructive">{recordingError}</Text> : null}
-        {notice && !error ? <Text className="mb-2 text-xs text-muted-foreground">{notice}</Text> : null}
-        {error ? <Text className="mb-2 text-xs text-destructive">{error}</Text> : null}
       </View>
     </View>
   )
 })
+
+/**
+ * A streamed delta re-renders the pane around it; nothing the composer owns
+ * changes for one, so it must not come along. Memoising it keeps ChatInput and
+ * its ~200 hooks out of every delta (SHO-600).
+ */
+export const Composer = memo(ComposerImpl)
 
 function formatWhen(iso: string): string {
   const d = new Date(iso)

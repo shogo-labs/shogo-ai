@@ -94,6 +94,16 @@ const JSON_OBJECT_FIELDS = new Set([
   'chain',
   // Social posts / targets keep their media URL list as JSON on both sides.
   'mediaJson',
+  // Workspace moves (Json on PG, JSON String on SQLite). `selection` carries the
+  // picked channel and project id *arrays*; leaving it out of this set made
+  // `stringifyArrays` turn each list into a JSON string inside the document, and
+  // nothing parsed them back — so a paused move resumed with
+  // `projectIds: "[\"p-631-learn\"]"`, collected no rows, and failed on the
+  // first file manifest. `plan`/`progress` are listed above for the same reason.
+  'selection', 'handover', 'idMap',
+  // Storage metering breakdown (Json? on PG, JSON String on SQLite): categories,
+  // per-project bytes and the buckets a pass could not measure (SHO-423).
+  'breakdown',
 ])
 
 // In SQLite mode, String[] fields are stored as JSON strings, and

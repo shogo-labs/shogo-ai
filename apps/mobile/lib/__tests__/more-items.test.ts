@@ -14,6 +14,13 @@ describe('moreItems', () => {
     expect(ids(moreItems({ kind: 'team', marketplace: true, canvasesHidden: false }))[0]).toBe('analytics')
   })
 
+  test('Analytics is hidden from members: workspace analytics are admin-only', () => {
+    expect(ids(moreItems({ kind: 'team', marketplace: false, canvasesHidden: true, analytics: false }))).toEqual(['settings'])
+    expect(ids(moreItems({ kind: 'personal', marketplace: false, canvasesHidden: true, analytics: false }))).toEqual(['settings'])
+    // An admin (the default) still gets it.
+    expect(ids(moreItems({ kind: 'team', marketplace: false, canvasesHidden: true, analytics: true }))).toEqual(['analytics', 'settings'])
+  })
+
   test('a team workspace lists Marketplace, and Tasks only when its navigation is switched on', () => {
     expect(ids(moreItems({ kind: 'team', marketplace: true, canvasesHidden: true }))).toEqual(['analytics', 'marketplace', 'settings'])
     expect(ids(moreItems({ kind: 'team', marketplace: true, canvasesHidden: true, tasksHidden: false }))).toEqual(['analytics', 'tasks', 'marketplace', 'settings'])
@@ -67,5 +74,28 @@ describe('moreItems', () => {
       expect(item.href.startsWith('/(app)/')).toBe(true)
       expect(item.subtitle.length).toBeGreaterThan(0)
     }
+  })
+
+  test('the phone More screen lists Projects first, for both workspace kinds', () => {
+    const team = moreItems({ kind: 'team', marketplace: true, canvasesHidden: false, projects: true })
+    expect(team[0]).toEqual({
+      id: 'projects',
+      icon: 'projects',
+      title: 'Projects',
+      subtitle: 'Every project in this workspace',
+      href: '/(app)/projects',
+    })
+    // First, ahead of Analytics; the rest of the list keeps its order.
+    expect(ids(team).slice(1)).toEqual(ids(moreItems({ kind: 'team', marketplace: true, canvasesHidden: false })))
+    expect(ids(moreItems({ kind: 'personal', marketplace: false, canvasesHidden: true, projects: true }))).toEqual([
+      'projects',
+      'analytics',
+      'settings',
+    ])
+  })
+
+  test('Projects is absent unless the caller asks for it: the wide sidebar already has the tab', () => {
+    expect(ids(moreItems({ kind: 'team', marketplace: true, canvasesHidden: false }))).not.toContain('projects')
+    expect(ids(moreItems({ kind: 'personal', marketplace: false, canvasesHidden: true }))).not.toContain('projects')
   })
 })

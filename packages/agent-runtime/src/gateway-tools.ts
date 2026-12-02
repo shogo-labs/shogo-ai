@@ -10,12 +10,15 @@
  * ToolContext, since Pi's execute() signature doesn't accept external context.
  */
 
-import { getModelTier, resolveModelId, calculateDollarCost, modelSupportsVideoInput } from '@shogo/model-catalog'
+import { getModelTier, resolveModelId, calculateDollarCost, modelSupportsVideoInput, getProviderForModel, getVideoTokensPerFrame, buildVideoMimeType } from '@shogo/model-catalog'
 import { existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, unlinkSync, statSync, copyFileSync, realpathSync } from 'fs'
 import { join, resolve, extname, dirname, relative, sep } from 'path'
 import { execSync } from '@shogo/shared-runtime/child-process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isProtectedFile, PROTECTED_FILE_REJECTION } from './protected-files'
+import { applyServiceDeclaration, declareService, deriveServiceName, planServiceDeclaration, readDeclaredServices, serviceTmpWarning, undeclareService, type ServiceDeclarationPlan } from './services-registry'
+import { claimedWorkItemKey } from './work-item-claim'
+import { describeSpawnExhaustion, isSpawnExhaustion, liveGroupCount, liveGroupHolders, liveGroupIdsForService, processBudgetRefusal, releaseLiveGroup, trackLiveGroup } from './process-budget'
 import type { SessionTodo, SessionTodosSnapshot } from './plan-continuation'
 import { createProjectTools, resolveProjectRef } from './project-tools'
 import {
@@ -39,7 +42,8 @@ import { createGenerateImageTool, createMediaTools } from './media-tools'
 import { IMAGE_TOOL_NAMES, MUSIC_TOOL_NAMES, THREE_D_TOOL_NAMES } from './media-tool-names'
 import { createAgentRunTools, createChannelTools } from './channel-tools'
 import { createBoardTools } from './board-tools'
-import { BOARD_ADMIN_TOOL_NAMES, BOARD_TOOL_NAMES, CHANNEL_TOOL_NAMES, PROBLEM_TOOL_NAMES } from './work-tool-names'
+import { createMailTools } from './mail-tools'
+import { BOARD_ADMIN_TOOL_NAMES, BOARD_TOOL_NAMES, CHANNEL_TOOL_NAMES, MAIL_TOOL_NAMES, PROBLEM_TOOL_NAMES } from './work-tool-names'
 import { resolveRuntimeCapabilities } from './capability-status-prompt'
 import {
   copyToProjectAvailable,
@@ -61,7 +65,7 @@ import { resolveProjectCredentialEnv } from './project-process-env'
 import { getHomeWatch, homeNotPersistedNote } from './home-state-watch'
 import { commandTargetsGateway, gatewayKillRefusal } from './gateway-self-protect'
 import { consumeExecCwdMarker, execCwdDirFor, newExecCwdMarker } from './exec-cwd'
-import { checkSelfDetach, selfDetachRefusal } from './exec-detach'
+import { checkSelfDetach, findSelfMatchingPattern, patternSelfMatchHint, selfDetachRefusal } from './exec-detach'
 import { findPolledTasks, type PollMatch } from './exec-poll'
 import { CommandRegistry, type CommandEntry } from './command-registry'
 import type { TaskEntry } from './task-registry'
@@ -111,7 +115,7 @@ import {
 import { MemorySearchEngine } from '@shogo-ai/sdk/memory'
 import { IndexEngine, createDefaultConfig } from './index-engine'
 import { HistoryIndex, type HistoryKind } from './history-index'
-import { MCP_CATALOG, isPreinstalledMcpId, isMcpServerAllowed, getPreinstalledPackages, builtinCapabilityRefusal } from './mcp-catalog'
+import { MCP_CATALOG, isPreinstalledMcpId, isMcpServerAllowed, builtinCapabilityRefusal } from './mcp-catalog'
 import {
   initComposioSession,
   isComposioEnabled,
@@ -124,6 +128,7 @@ import {
 import { loadAllSkills, loadBundledSkills, searchSkills } from './skills'
 import { addQuickAction, validateQuickActions } from './quick-actions'
 import { withActionRules, withPermissionGate, assertWithinWorkspace as assertWithinWorkspaceSecure, scratchPathForWrite, type PermissionEngine } from './permission-engine'
+import { abilityDenialBody, applyAbilityGate } from './access-gate'
 import {
   crossWorkspaceEnabled,
   crossWorkspaceEnabledFor,
@@ -133,6 +138,7 @@ import {
 } from './cross-workspace'
 import { assertAllowedPath as assertAllowedPathRaw, getRuntimeTrust } from './runtime-trust'
 import { isBinaryFilePath, isZernioSocialToolkit, normalizeToolkitName, zernioPlatformsFromQuery, type ZernioSocialToolkit } from '@shogo/shared-runtime'
+import { isStandalone } from '@shogo/shared-runtime/standalone'
 import { isShogoAgentEmail, withShogoPrFooter } from '@shogo/shared-runtime/agent-attribution'
 import { missingCodePlanSections } from './plan-sections'
 
@@ -217,6 +223,7 @@ import {
   postPlanMirror,
   configureProject as apiConfigureProject,
   getProjectConfig as apiGetProjectConfig,
+  HOST_WAKE_TOLERANT_TIMEOUT_MS,
   type CheckpointCallResult,
 } from './internal-api'
 import { clearGitHubCliEnvCache, githubCliEnvForProject } from './github-cli-credentials'
@@ -226,8 +233,17 @@ import { checkServerTsxDrift, healServerTsxDrift } from './server-tsx-drift'
 import { getCanvasRuntimeErrors, clearCanvasRuntimeErrors } from './canvas-runtime-errors'
 import { isMemoryFilePath, memoryShrinkGuard, snapshotMemoryFile } from './memory-history'
 import { scanAndFixFile as scanFileForHardcodedPorts, type PortFix, type PortWarning } from './lint-hardcoded-ports'
+import { scanFileForLayoutWarnings, type LayoutWarning } from './lint-layout'
 import { FileStateCache } from './file-state-cache'
 import { enforceImageSizeLimit, MAX_IMAGE_BASE64_BYTES, MAX_VIDEO_INLINE_BYTES } from './image-size-guard'
+import {
+  probeVideoFile,
+  planVideoRead,
+  retimeVideo,
+  resolveFfmpeg,
+  RetimeError,
+  VIDEO_FRAME_TOKEN_BUDGET,
+} from './video-retime'
 import { injectCommitTrailer } from './git-attribution'
 import type { TeamManager } from './team-manager'
 import type { TeammateLoopHandle } from './teammate-loop'
@@ -272,6 +288,12 @@ export interface ToolContext {
   userId?: string
   /** API-signed proof of who started this turn; forwarded when a tool acts as the requester. */
   requesterTicket?: string
+  /**
+   * The acting person's workspace abilities for this turn (SHO-417), fetched
+   * once at turn start. `null`/absent means "unknown" and the tool gate lets
+   * everything through — the server still refuses a denied call.
+   */
+  abilities?: ReadonlySet<string> | null
   /** File watcher — notified when src/ files are written/edited/deleted to trigger rebuilds */
   canvasFileWatcher?: import('./canvas-file-watcher').CanvasFileWatcher
   /** Permission engine for local-mode security guardrails */
@@ -296,8 +318,16 @@ export interface ToolContext {
   fileStateCache?: FileStateCache
   /** Dynamic sub-agent registry and lifecycle manager */
   agentManager?: import('./agent-manager').AgentManager
-  /** Skill server manager — exposed so tools can sync/query the skill server */
-  skillServerManager?: import('./skill-server-manager').SkillServerManager
+  /**
+   * The API server (`server.tsx` + `PreviewManager`) for the project a tool is
+   * acting on: pass a project id, folder name or a file path inside that
+   * project, or nothing for this runtime's own (anchor) project.
+   *
+   * Resolving from the edited path is what makes a `custom-routes.ts` or
+   * `prisma/schema.prisma` edit in a MOUNTED project restart that project
+   * instead of the anchor.
+   */
+  resolveApiServer?: (pathOrProjectId?: string) => import('./preview-manager').PreviewManager
   /** Parent's fully rendered system prompt (for fork mode context sharing) */
   renderedSystemPrompt?: string
   /** Parent's current conversation history (for fork mode context sharing) */
@@ -334,6 +364,20 @@ export interface ToolContext {
   }
   /** Background tasks of this session (shell, subagents, remote tasks) — backs `wait` / `task_list` / `task_cancel`. */
   commandRegistry?: import('./task-registry').TaskRegistry
+  /**
+   * Stop a declared service by its name (SHO-509). A service's name is the only
+   * handle a re-declaration has on the tree it replaces, and its card needs the
+   * same handle when it reaches a terminal column. `undeclare: false` stops the
+   * tree but leaves the declaration in place — a replacement must not lose the
+   * service if its own spawn fails.
+   */
+  cancelServiceByName?: (name: string, options?: { undeclare?: boolean }) => Promise<boolean>
+  /**
+   * Called when a card reaches Done/Dismissed: undeclare the services declared
+   * for it, so a finished card stops restarting a dev server on every boot
+   * (SHO-509). Returns the names it released.
+   */
+  onCardFinished?: (cardKey: string) => Promise<string[]>
   /**
    * Steering state for the current turn (sleep polls already made, repeated
    * `wait` timeouts). Built per turn by the gateway, so a new turn steers
@@ -624,11 +668,16 @@ const WORKSPACE_MEMBER_TIMEOUT_MS = 180_000
  */
 const PREVIEW_START_REQUEST_TIMEOUT_MS = 100_000
 
+/**
+ * Every workspace-API call can be forwarded to a desktop that hosts the
+ * workspace, and that may have to be woken first (SHO-506) — so the default
+ * outlasts `HOST_WAKE_TOLERANT_TIMEOUT_MS`'s wake window.
+ */
 async function workspaceMetaFetch(
   ctx: ToolContext,
   path: string,
   init: RequestInit = {},
-  timeoutMs = 30_000,
+  timeoutMs = HOST_WAKE_TOLERANT_TIMEOUT_MS,
 ): Promise<any> {
   const apiUrl = deriveApiUrl()
   const workspaceId = resolveWorkspaceId(ctx)
@@ -863,7 +912,8 @@ const REMOTE_DEVICE_PARAM_DESCRIPTION =
   '"Your devices"). Paths are resolved by that desktop\'s own runtime — relative to its workspace root; ' +
   'use an absolute path to reach anywhere else on that machine — and that desktop\'s permission system ' +
   'decides what is allowed. Omit to run here. An offline device answers `device_offline` with its ' +
-  'last-seen time.'
+  'last-seen time (do not retry); a desktop that is online but still opening its connection answers ' +
+  '`device_connecting` with `retryAfterSeconds` — wait that long and call once more.'
 
 type RemoteTarget = { local: true } | { local: false; id: string; name: string } | { error: string; code: string }
 
@@ -1659,7 +1709,12 @@ function taskOutputPath(ctx: ToolContext, entry: { outputFile?: string }): strin
   return ctx.commandRegistry?.displayPath(entry.outputFile) ?? entry.outputFile
 }
 
-function buildSoftTimeoutResult(ctx: ToolContext, entry: CommandEntry, softTimeoutMs: number | null): AgentToolResult<any> {
+function buildSoftTimeoutResult(
+  ctx: ToolContext,
+  entry: CommandEntry,
+  softTimeoutMs: number | null,
+  extra: Record<string, unknown> = {},
+): AgentToolResult<any> {
   const elapsedMs = Date.now() - entry.handle.startedAt
   return textResult({
     status: 'running',
@@ -1677,12 +1732,60 @@ function buildSoftTimeoutResult(ctx: ToolContext, entry: CommandEntry, softTimeo
         ? 'Started in the background. '
         : `Still running after ${Math.round(softTimeoutMs / 1000)}s; it keeps running in the background. `) +
       BACKGROUND_TASK_HINT,
+    ...extra,
   })
 }
 
 /** One rule for every async tool result. */
 export const BACKGROUND_TASK_HINT =
   'Call wait({ task_ids: [task_id] }) to block on it, or end your turn and you will get a [Task update] when it finishes.'
+
+/** How long a `background: true` call waits for a spawn failure to report itself. */
+const SPAWN_FAILURE_GRACE_MS = 250
+
+/**
+ * Did the OS refuse to start this process at all?
+ *
+ * libuv fails a fork synchronously (`posix_spawn EAGAIN` when the process table
+ * is full), so `child.pid` is undefined and Node emits `error` on the next tick
+ * instead of `exit`. A background exec that returned on the spot would hand the
+ * agent a `task_id` with no process behind it — the silent hang that made this
+ * outage hard to see (SHO-509). Waits one tick (bounded), then reports.
+ */
+async function awaitSpawnFailure(handle: CommandHandle): Promise<string | undefined> {
+  if (handle.pid !== undefined) return undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const grace = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), SPAWN_FAILURE_GRACE_MS)
+    ;(timer as any)?.unref?.()
+  })
+  const outcome = await Promise.race([handle.done.then((result) => result.spawnError), grace])
+  if (timer) clearTimeout(timer)
+  // No pid and no reported error: the process is gone (or was never ours).
+  return outcome
+}
+
+/**
+ * The result of a command the OS refused to fork.
+ *
+ * `EAGAIN` at the fork limit is not a command failing — it is the machine
+ * saying no, and the agent cannot even run `ps` to find out why. The message
+ * comes from the in-process account of live groups, which is readable precisely
+ * because it needs no fork.
+ */
+function execSpawnFailureResult(raw: string): AgentToolResult<any> {
+  if (!isSpawnExhaustion(raw)) {
+    return textResult({ error: `The command could not start: ${raw}`, code: 'spawn_failed' })
+  }
+  const explained = describeSpawnExhaustion(raw)
+  console.error(`[process-pressure] ${explained}`)
+  return textResult({
+    error: explained,
+    code: 'process_exhausted',
+    live_groups: liveGroupCount(),
+    holders: liveGroupHolders().map((group) => ({ task_id: group.id, label: group.label, service: group.service ?? false })),
+  })
+}
 
 /**
  * Per-turn steering state. A tool instance is built per turn, but a test (or a
@@ -1764,10 +1867,37 @@ function withSleepPollSteering(tool: AgentTool, ctx: ToolContext): AgentTool {
   }
 }
 
+/**
+ * Steer a `pgrep -f` / `pkill -f` that also matches its own shell (SHO-399).
+ *
+ * A warning, never a refusal: `pkill -f` is a legitimate way to target another
+ * process, and the pattern is only self-matching by accident. The command runs;
+ * the result carries the note so the agent can wait on the task instead of
+ * spinning, or break the self-match with the bracket trick.
+ */
+function withPatternSelfMatchSteering(tool: AgentTool): AgentTool {
+  const run = tool.execute
+  return {
+    ...tool,
+    execute: async (toolCallId, params, signal) => {
+      const result = await run(toolCallId, params, signal)
+      const command = (params as { command?: string })?.command ?? ''
+      const match = findSelfMatchingPattern(command)
+      if (!match) return result
+      const details = result?.details as Record<string, unknown> | undefined
+      // Nothing ran (refused, or stopped before spawn): a steering note about a
+      // command that never started only confuses the reader.
+      if (details && (details.error || details.ok === false)) return result
+      const taskId = typeof details?.task_id === 'string' ? details.task_id : undefined
+      return withSteering(result, { code: 'pattern_matches_itself', hint: patternSelfMatchHint(match, taskId) })
+    },
+  }
+}
+
 function createExecTool(ctx: ToolContext): AgentTool {
-  return withSleepPollSteering({
+  return withPatternSelfMatchSteering(withSleepPollSteering({
     name: 'exec',
-    description: `Run a shell command. The shell remembers your working directory across calls — do NOT prepend cd to commands, the cwd from your last exec call is preserved automatically. The result includes the current cwd. Quote file paths containing spaces. Use && to chain dependent commands, ; for independent ones. Never use interactive flags (-i). Prefer read_file over cat/head/tail${isSearchEnabled() ? ', and the \`search\` tool over grep/rg for finding code' : '; use rg (ripgrep) to find code'}. Tokens saved to .env are auto-loaded. Long-running commands become background tasks: set \`background: true\` to start one immediately (never detach it yourself with \`&\` or \`nohup\`; those are refused), and any command still running after \`timeout\` ms (default ${DEFAULT_EXEC_SOFT_TIMEOUT_MS}) is handed back as \`{ status: "running", task_id, output_file }\` while it keeps running.`,
+    description: `Run a shell command. The shell remembers your working directory across calls — do NOT prepend cd to commands, the cwd from your last exec call is preserved automatically. The result includes the current cwd. Quote file paths containing spaces. Use && to chain dependent commands, ; for independent ones. Never use interactive flags (-i). Prefer read_file over cat/head/tail${isSearchEnabled() ? ', and the \`search\` tool over grep/rg for finding code' : '; use rg (ripgrep) to find code'}. Tokens saved to .env are auto-loaded. Long-running commands become background tasks: set \`background: true\` to start one immediately (never detach it yourself with \`&\` or \`nohup\`; those are refused), and any command still running after \`timeout\` ms (default ${DEFAULT_EXEC_SOFT_TIMEOUT_MS}) is handed back as \`{ status: "running", task_id, output_file }\` while it keeps running. A background task is stopped after 6 h (env \`SHOGO_EXEC_BACKGROUND_MAX_MS\`); if the command is a long-running service rather than a job with an end, declare it with \`service: true\` — it is exempt from the cap and is restarted after a runtime restart or a VM recycle. \`wake: "alone"\` delivers this task\'s [Task update] in its own turn instead of with other pending updates.`,
     label: 'Execute Command',
     parameters: Type.Object({
       command: Type.String({ description: 'Shell command to execute' }),
@@ -1783,12 +1913,38 @@ function createExecTool(ctx: ToolContext): AgentTool {
           description: 'Start as a background task and return immediately with a task_id (servers, watchers, long builds/tests).',
         }),
       ),
+      service: Type.Optional(
+        Type.Boolean({
+          description:
+            'With `background: true`: this is a long-running service, not a job. It is exempt from the 6 h cap ' +
+            'and is restarted automatically after a runtime restart or a VM recycle. Declared in `.shogo/services.json`; ' +
+            '`task_cancel` on it undeclares it.',
+        }),
+      ),
+      name: Type.Optional(
+        Type.String({ description: 'Service name (with `service: true`), used to match it across a restart. Defaults to the command.' }),
+      ),
+      wake: Type.Optional(
+        Type.Literal('alone', {
+          description: "Deliver this task's [Task update] in its own turn instead of with the other updates that are waiting.",
+        }),
+      ),
     }),
     execute: async (_toolCallId, params, signal) => {
-      const { command, timeout = DEFAULT_EXEC_SOFT_TIMEOUT_MS, background = false } = params as {
+      const { command, timeout = DEFAULT_EXEC_SOFT_TIMEOUT_MS, background = false, service = false, name, wake } = params as {
         command: string
         timeout?: number
         background?: boolean
+        service?: boolean
+        name?: string
+        wake?: 'alone'
+      }
+
+      if (service && !background) {
+        return textResult({
+          error: 'service: true needs background: true',
+          hint: 'A service keeps running after the tool call returns, so it is always a background task: exec({ command, background: true, service: true }).',
+        })
       }
       const attributedCommand = injectCommitTrailer(command, {
         ...process.env,
@@ -1886,6 +2042,73 @@ function createExecTool(ctx: ToolContext): AgentTool {
       const cwdDirHost = execCwdDirFor(ctx.workspaceDir)
       const cwdFileHost = cwdDirHost ? join(cwdDirHost, cwdMarker) : join(ctx.workspaceDir, cwdMarker)
 
+      // A declared service is decided BEFORE anything spawns (SHO-509): a
+      // declaration that would add a fourth service, or duplicate one already
+      // on record, must not leave a process behind while the agent is told no.
+      // `replace` means the entry on record is this same service — same name,
+      // same command and cwd, or the same port — and its tree has to stop
+      // before the new one binds the port.
+      let servicePlan: ServiceDeclarationPlan | undefined
+      if (service) {
+        const serviceName = (name && name.trim()) || deriveServiceName(attributedCommand)
+        const workItemKey = claimedWorkItemKey(ctx.sessionId)
+        servicePlan = planServiceDeclaration(readDeclaredServices(ctx.workspaceDir), {
+          name: serviceName,
+          command,
+          cwd: currentCwd,
+          sessionId: ctx.sessionId ?? '',
+          declaredAt: Date.now(),
+          ...(workItemKey ? { workItemKey } : {}),
+        })
+        if (servicePlan.action === 'refuse') {
+          return textResult({
+            error: servicePlan.error,
+            code: 'service_cap',
+            services: readDeclaredServices(ctx.workspaceDir).map((s) => s.name),
+          })
+        }
+      }
+
+      // One runtime can only hold so many live process groups before the OS
+      // stops handing out slots altogether (SHO-509). A foreground command is
+      // never refused — the user is waiting on the answer and it holds its slot
+      // for one call — but a background one that would push past the budget is.
+      // This runs BEFORE the replace kill: refusing after the old tree is dead
+      // leaves the service stopped with nothing in its place. A replacement
+      // counts the slot it is about to free, so restarting a dev server at the
+      // cap is not a new process.
+      if (background) {
+        const freedGroupIds = servicePlan?.action === 'replace' && servicePlan.replaced
+          ? liveGroupIdsForService(servicePlan.replaced.name)
+          : []
+        const budgetRefusal = processBudgetRefusal(process.env, freedGroupIds)
+        if (budgetRefusal) {
+          console.warn(`[process-pressure] background exec refused: ${liveGroupCount()} live groups`)
+          return textResult({
+            error: budgetRefusal,
+            code: 'process_budget',
+            live_groups: liveGroupCount(),
+            holders: liveGroupHolders().map((group) => ({ task_id: group.id, label: group.label, service: group.service ?? false })),
+          })
+        }
+      }
+
+      // `replace`: the declaration on record is this same service. Its tree
+      // stops BEFORE the new one spawns — cancelling afterwards would find the
+      // entry we just registered and kill the replacement instead. The
+      // declaration stays until the spawn succeeds: an EAGAIN here must not
+      // lose the service for good.
+      if (servicePlan?.action === 'replace' && servicePlan.replaced) {
+        const previous = servicePlan.replaced
+        const stopped = ctx.cancelServiceByName
+          ? await ctx.cancelServiceByName(previous.name, { undeclare: false })
+          : false
+        if (!stopped) {
+          const stale = ctx.commandRegistry?.listAll().find((task) => task.service && task.name === previous.name)
+          if (stale) await ctx.commandRegistry!.cancel(stale.id)
+        }
+      }
+
       const isSandboxed = shouldSandbox({
         command: attributedCommand,
         workspaceDir: ctx.workspaceDir,
@@ -1964,12 +2187,54 @@ function createExecTool(ctx: ToolContext): AgentTool {
       // completes within the soft timeout (defensive against races where the
       // model decided to wait while we were already returning).
       const registry = ctx.commandRegistry ?? new CommandRegistry()
-      const entry = registry.register(attributedCommand, handle, { cwd: currentCwd })
+      const serviceMeta = servicePlan ? { name: servicePlan.service.name } : undefined
+      const entry = registry.register(attributedCommand, handle, {
+        cwd: currentCwd,
+        service: !!serviceMeta,
+        name: serviceMeta?.name,
+        wakeAlone: wake === 'alone',
+      })
       // A shell task's thread is its own output file — the log the dock shows.
       entry.link = { kind: 'log', path: registry.displayPath(entry.outputFile) }
 
+      // Every group this runtime starts is counted against the live-process
+      // budget, so a refusal or an `EAGAIN` can name the holders without
+      // forking (SHO-509). Released when the process settles, however it ends.
+      trackLiveGroup({
+        id: entry.id,
+        label: attributedCommand,
+        ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+        startedAt: handle.startedAt,
+        ...(serviceMeta ? { service: true, serviceName: serviceMeta.name } : {}),
+      })
+      void handle.done.then(
+        () => releaseLiveGroup(entry.id),
+        () => releaseLiveGroup(entry.id),
+      )
+
       if (background) {
         registry.markBackgrounded(entry.id)
+        // A spawn the OS refused (`posix_spawn EAGAIN` at the fork limit) never
+        // creates a process and never emits 'exit'. Without this the agent gets
+        // a task_id for something that does not exist and waits on it forever —
+        // exactly the silent timeout that hid this outage (SHO-509).
+        const spawnFailure = await awaitSpawnFailure(handle)
+        if (spawnFailure) {
+          await registry.cancel(entry.id)
+          return execSpawnFailureResult(spawnFailure)
+        }
+        if (serviceMeta && ctx.sessionId) {
+          // The declaration is what brings it back after a restart or a VM
+          // recycle; it lives in `.shogo/`, which is in the source backup.
+          applyServiceDeclaration(ctx.workspaceDir, servicePlan!)
+          const tmpWarning = serviceTmpWarning(command)
+          const result = await buildSoftTimeoutResult(ctx, entry, null, {
+            service: serviceMeta.name,
+            ...(servicePlan?.replaced ? { replaced: servicePlan.replaced.name } : {}),
+            ...(tmpWarning ? { warning: tmpWarning } : {}),
+          })
+          return result
+        }
         return buildSoftTimeoutResult(ctx, entry, null)
       }
 
@@ -1987,9 +2252,15 @@ function createExecTool(ctx: ToolContext): AgentTool {
       stopped.dispose()
 
       if (winner === SOFT_TIMEOUT || winner === STOPPED) {
-        registry.markBackgrounded(entry.runId)
+        // A foreground command that overran its soft timeout is handed back as a
+        // background task: it keeps its slot only while its session is active.
+        registry.markHandedBack(entry.runId)
         return buildSoftTimeoutResult(ctx, entry, winner === STOPPED ? null : softTimeoutMs)
       }
+
+      // The shell never started: say why in the machine's own terms instead of
+      // reporting exit code 1 and a bare errno (SHO-509).
+      if (winner.spawnError) return execSpawnFailureResult(winner.spawnError)
 
       const completed = buildCompletedExecResult({ ctx, entry, finalResult: winner })
       return withOtherProjectFolderWarning(
@@ -1998,7 +2269,7 @@ function createExecTool(ctx: ToolContext): AgentTool {
         await withDiskFullHint(completed),
       )
     },
-  }, ctx)
+  }, ctx))
 }
 
 /**
@@ -2015,11 +2286,14 @@ async function withDiskFullHint(result: AgentToolResult<any>): Promise<AgentTool
   const usage = await readWorkspaceDriveUsage()
   if (!usage) return result
   const gib = (b: number) => Math.round((b / 1024 ** 3) * 10) / 10
+  // A workspace runtime's drive is the workspace's, not one project's, so the
+  // setting lives under Workspace → Disk (SHO-401).
+  const where = isWorkspaceRuntimeMode() ? 'Settings → Workspace → Disk' : 'Settings → Disk'
   return textResult({
     ...details,
     diskHint:
       `The project disk is full (${gib(usage.usedBytes)} of ${gib(usage.totalBytes)} GiB). ` +
-      'Free space, or raise it in Settings → Disk.',
+      `Free space, or raise it in ${where}.`,
   })
 }
 
@@ -2941,6 +3215,9 @@ function createTaskListTool(ctx: ToolContext): AgentTool {
           // A stale row is one the restart ended, not one we cannot name.
           status: t.stale ? 'interrupted (runtime restarted)' : t.status,
           elapsed_ms: t.elapsedMs,
+          // A service is restarted after a restart or a recycle, and is not
+          // subject to the background-task cap.
+          ...(t.service ? { service: true, service_name: t.name } : {}),
           ...(registry.displayExistingPath(t.outputFile) ? { output_file: registry.displayExistingPath(t.outputFile) } : {}),
         })),
       })
@@ -2966,16 +3243,28 @@ function createTaskCancelTool(ctx: ToolContext): AgentTool {
       // is still running (SHO-144).
       const { survivors } = await registry.cancel(entry.id)
       const status = registry.get(entry.id)?.status ?? 'cancelled'
+      // Cancelling a service is how you undeclare it: otherwise the next boot
+      // would faithfully restart the thing you just stopped (SHO-399).
+      const undeclared = entry.service && entry.serviceName
+        ? undeclareService(ctx.workspaceDir, entry.serviceName)
+        : false
       if (survivors.length > 0) {
         return textResult({
           ok: false,
           task_id: entry.id,
           status: 'cancel_incomplete',
           survivors,
+          ...(entry.service ? { undeclared_service: entry.serviceName ?? null } : {}),
           hint: survivorHint(survivors),
         })
       }
-      return textResult({ ok: true, task_id: entry.id, status, survivors: [] })
+      return textResult({
+        ok: true,
+        task_id: entry.id,
+        status,
+        survivors: [],
+        ...(entry.service ? { undeclared_service: undeclared ? entry.serviceName ?? null : null } : {}),
+      })
     },
   }
 }
@@ -3110,11 +3399,243 @@ function detectBinaryContent(buf: Buffer, absolutePath: string): { label: string
 const MAX_FULL_READ_LINES = 2000
 const MAX_FULL_READ_CHARS = 60_000
 
+interface ReadVideoOptions {
+  filePath: string
+  /** Absolute path on disk. */
+  resolved: string
+  videoMime: string
+  /** The turn's model id, for provider and per-frame token cost. */
+  modelId: string
+  requestedFps?: number
+  requestedStart?: number
+  requestedEnd?: number
+  /** `offset`/`limit` were passed on a video read (they mean nothing there). */
+  ignoredOffsetLimit: boolean
+  workspaceDir: string
+}
+
+function roundSeconds(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+function roundRate(value: number): number {
+  return Math.round(value * 1000) / 1000
+}
+
+/**
+ * Build a video read result: the clip as multimodal content plus one JSON
+ * block that says exactly what the model is about to see.
+ *
+ * The disclosure is the point (#2268): the old result said nothing about
+ * sampling, so a caller could not tell that a 33 s / 20 fps clip had been
+ * reduced to 33 frames, and a QA agent signed off a clip with a 10.7 s frozen
+ * tail. `effectiveFps` / `framesSent` are on every video read now.
+ */
+function videoReadResult(
+  filePath: string,
+  base64: string,
+  mimeType: string,
+  details: Record<string, unknown>,
+): AgentToolResult<Record<string, unknown>> {
+  return {
+    content: [
+      { type: 'image' as const, data: base64, mimeType },
+      { type: 'text' as const, text: JSON.stringify({ path: filePath, ...details }) },
+    ],
+    details: { path: filePath, ...details },
+  }
+}
+
+/**
+ * Hand a video file to the model, honouring how densely it asked to sample it.
+ *
+ * Three routes, one contract — every result says how many frames the model
+ * actually saw:
+ *
+ *  - **Google** (`provider: 'google'`) reads video through the proxy's native
+ *    `generateContent` path, which honours `videoMetadata.fps`. The request is
+ *    carried on the block's MIME type and no re-encode happens.
+ *  - **Every other video model** samples at 1 frame per second of duration and
+ *    has no setting for it, so the frames are extracted at the requested rate
+ *    and re-encoded one frame per second (`video-retime.ts`).
+ *  - **No `fps` asked for** — send the clip as it is, and say what that means.
+ */
+async function readVideoFile(
+  options: ReadVideoOptions,
+): Promise<AgentToolResult<Record<string, unknown>>> {
+  const { filePath, resolved, videoMime, modelId, ignoredOffsetLimit, workspaceDir } = options
+  const provider = getProviderForModel(modelId)
+  const tokensPerFrame = getVideoTokensPerFrame(modelId)
+  const probe = await probeVideoFile(resolved)
+  const askedForFrames =
+    options.requestedFps !== undefined || options.requestedStart !== undefined || options.requestedEnd !== undefined
+
+  const disclosure: Record<string, unknown> = {
+    durationSeconds: probe ? roundSeconds(probe.durationSeconds) : null,
+    sourceFps: probe?.sourceFps !== null && probe?.sourceFps !== undefined ? roundRate(probe.sourceFps) : null,
+    sourceFrames: probe?.sourceFrames ?? null,
+  }
+  if (options.requestedStart !== undefined) disclosure.start = options.requestedStart
+  if (options.requestedEnd !== undefined) disclosure.end = options.requestedEnd
+  if (ignoredOffsetLimit) disclosure.offsetNote = 'offset/limit are ignored for video files.'
+
+  const withSampleNote = (details: Record<string, unknown>): Record<string, unknown> => {
+    const framesSent = typeof details.framesSent === 'number' ? details.framesSent : null
+    const sourceFrames = typeof details.sourceFrames === 'number' ? details.sourceFrames : null
+    if (framesSent === null || sourceFrames === null || framesSent >= sourceFrames) return details
+    // A caller-set note explains this read precisely (retimed, missing ffmpeg);
+    // the generic sampling warning is only for a read that says nothing else.
+    if (typeof details.note === 'string') return details
+    // Describe the rate this read actually used. A `fps: 5` read on a Google
+    // model is a 5 fps sample, and telling that caller the model saw "1 frame
+    // per second" — then to pass `fps` — is the disclosure lying about the very
+    // thing it exists to make visible.
+    const rate = typeof details.effectiveFps === 'number' && details.effectiveFps > 0 ? details.effectiveFps : 1
+    const sample = rate === 1 ? 'a 1 frame per second sample' : `a ${roundRate(rate)} frame per second sample`
+    const advice = options.requestedFps !== undefined
+      ? 'Raise `fps` (up to 24) or narrow `start`/`end` to see more.'
+      : 'Pass `fps` (up to 24), with `start`/`end`, to see more.'
+    return {
+      ...details,
+      note:
+        `The model sees about ${framesSent} of ${sourceFrames} frames — ${sample}, ` +
+        `so a brief event can fall between frames. ${advice}`,
+    }
+  }
+
+  // ── No frame settings: send the clip as-is and disclose the default rate ──
+  if (!askedForFrames) {
+    const buffer = readFileSync(resolved)
+    const framesSent = probe ? Math.ceil(probe.durationSeconds) : null
+    return videoReadResult(
+      filePath,
+      buffer.toString('base64'),
+      videoMime,
+      withSampleNote({ ...disclosure, bytes: buffer.length, mimeType: videoMime, effectiveFps: 1, framesSent }),
+    )
+  }
+
+  // ── Google: the rate rides on the MIME type; nothing is re-encoded ──
+  if (provider === 'google') {
+    const plan = probe
+      ? planVideoRead({
+          durationSeconds: probe.durationSeconds,
+          requestedFps: options.requestedFps,
+          start: options.requestedStart,
+          end: options.requestedEnd,
+          tokensPerFrame,
+          budgetTokens: VIDEO_FRAME_TOKEN_BUDGET,
+        })
+      : null
+    const fps = plan?.fps ?? options.requestedFps
+    // `end` is only sent when the caller asked for one: the probe's duration is
+    // our reading of the container, and pinning it as `endOffset` would drop the
+    // tail of a clip whose last frame we measured a hair short — the exact
+    // silent truncation this card exists to stop.
+    const start = plan?.start ?? options.requestedStart
+    const end = options.requestedEnd
+    const span = plan ? plan.end - plan.start : start !== undefined && end !== undefined ? end - start : null
+    const framesSent = span !== null && fps !== undefined ? Math.max(1, Math.round(span * fps)) : null
+    const buffer = readFileSync(resolved)
+    return videoReadResult(
+      filePath,
+      buffer.toString('base64'),
+      buildVideoMimeType(videoMime, { fps, start, end }),
+      withSampleNote({
+        ...disclosure,
+        bytes: buffer.length,
+        mimeType: videoMime,
+        effectiveFps: fps ?? 1,
+        framesSent,
+        ...(plan?.fpsClamped ? { fpsClamped: true, requestedFps: plan.requestedFps } : {}),
+        ...(probe ? {} : { note: 'Could not read this clip\'s duration, so fps was sent unclamped and start/end went through as given.' }),
+      }),
+    )
+  }
+
+  // ── Non-Google: retime, because the provider samples at 1 fps ──
+  const { ffmpeg } = resolveFfmpeg()
+  if (!ffmpeg || !probe) {
+    const buffer = readFileSync(resolved)
+    const framesSent = probe ? Math.ceil(probe.durationSeconds) : null
+    return videoReadResult(
+      filePath,
+      buffer.toString('base64'),
+      videoMime,
+      withSampleNote({
+        ...disclosure,
+        bytes: buffer.length,
+        mimeType: videoMime,
+        effectiveFps: 1,
+        framesSent,
+        note: ffmpeg
+          ? 'Could not read this clip\'s duration or frame rate, so fps could not be applied; the model saw about 1 frame per second.'
+          : 'fps needs ffmpeg on this machine (not found); the model saw ~1 frame per second.',
+      }),
+    )
+  }
+
+  const plan = planVideoRead({
+    durationSeconds: probe.durationSeconds,
+    requestedFps: options.requestedFps,
+    start: options.requestedStart,
+    end: options.requestedEnd,
+    tokensPerFrame,
+    budgetTokens: VIDEO_FRAME_TOKEN_BUDGET,
+  })
+  const workRoot = resolve(workspaceDir, '.tmp')
+  mkdirSync(workRoot, { recursive: true })
+  try {
+    const retimed = await retimeVideo({
+      inputPath: resolved,
+      workDir: workRoot,
+      fps: plan.fps,
+      start: plan.start,
+      end: plan.end,
+      maxBytes: MAX_VIDEO_READ_BYTES,
+    })
+    return videoReadResult(
+      filePath,
+      retimed.buffer.toString('base64'),
+      'video/mp4',
+      withSampleNote({
+        ...disclosure,
+        bytes: retimed.buffer.length,
+        mimeType: 'video/mp4',
+        effectiveFps: retimed.fps,
+        framesSent: retimed.frames,
+        retimed: {
+          secondsPerFrame: 1,
+          sourceStart: plan.start,
+          frameInterval: roundRate(1 / retimed.fps),
+          scale: retimed.scale,
+        },
+        ...(plan.fpsClamped || retimed.fps !== plan.fps
+          ? { fpsClamped: true, requestedFps: options.requestedFps ?? plan.fps }
+          : {}),
+        note:
+          `The clip was re-encoded at ${retimed.fps} frame(s) per second, one second per frame, so the model sees all ${retimed.frames} frames. ` +
+          `"Frame n" means ${roundRate(plan.start)} s + n/${retimed.fps} s in the source.`,
+      }),
+    )
+  } catch (err: unknown) {
+    if (err instanceof RetimeError) {
+      return textResult({
+        error:
+          `Could not retime "${filePath}" for this model: ${err.message}. ` +
+          'The clip was not sent, because a silently shortened video is worse than none. ' +
+          'Try a shorter range with `start`/`end`, a lower `fps`, or a Gemini model, which honours `fps` natively.',
+      })
+    }
+    throw err
+  }
+}
+
 function createReadFileTool(ctx: ToolContext): AgentTool {
   return {
     name: 'read_file',
     description:
-      `Read a file from the agent workspace. Prefer this over \`exec\` with \`cat\`/\`head\`/\`tail\`. Supports partial reads via offset and limit to handle large files without consuming the full context window. \`offset\` is a 1-based line number (e.g. offset: 380) or a [start, end] tuple (e.g. offset: [380, 420]); \`limit\` is a line count (e.g. limit: 40). When using offset/limit, output includes line numbers in N|content format. For large files (500+ lines), prefer offset/limit, or ${isSearchEnabled() ? 'use the `search` tool' : 'run `rg -n` via `exec`'} to find the relevant section first. When called on an image file (.png, .jpg, .jpeg, .gif, .webp, .bmp, .avif, .heic, .ico), the image is returned as multimodal image content for vision-capable models to view or describe; offset/limit are ignored for images, and images larger than ${mb(MAX_IMAGE_READ_BYTES)} are rejected. When called on a video file (.mp4, .m4v, .webm, .mov) and the current model can watch video (e.g. GLM 5.3 Flash), the clip is returned as video content so you can describe what happens in it; other models get a text error instead, and videos larger than ${mb(MAX_VIDEO_READ_BYTES)} are rejected.`,
+      `Read a file from the agent workspace. Prefer this over \`exec\` with \`cat\`/\`head\`/\`tail\`. Supports partial reads via offset and limit to handle large files without consuming the full context window. \`offset\` is a 1-based line number (e.g. offset: 380) or a [start, end] tuple (e.g. offset: [380, 420]); \`limit\` is a line count (e.g. limit: 40). When using offset/limit, output includes line numbers in N|content format. For large files (500+ lines), prefer offset/limit, or ${isSearchEnabled() ? 'use the `search` tool' : 'run `rg -n` via `exec`'} to find the relevant section first. When called on an image file (.png, .jpg, .jpeg, .gif, .webp, .bmp, .avif, .heic, .ico), the image is returned as multimodal image content for vision-capable models to view or describe; offset/limit are ignored for images, and images larger than ${mb(MAX_IMAGE_READ_BYTES)} are rejected. When called on a video file (.mp4, .m4v, .webm, .mov) and the current model can watch video (e.g. Carbon, Argon or GLM 5.3 Flash), the clip is returned as video content so you can describe what happens in it; other models get a text error instead, and videos larger than ${mb(MAX_VIDEO_READ_BYTES)} are rejected. Video is sampled at about 1 frame per second of duration by default, so a brief event can fall between frames — pass \`fps\` (0 < fps <= 24) with \`start\`/\`end\` seconds to inspect motion, and every video result reports durationSeconds, sourceFps, effectiveFps and framesSent so you can see exactly what the model saw. A per-turn frame budget caps the total (fps is lowered, and the result says fpsClamped), and a very long clip at a high fps can be refused rather than silently shortened.`,
     label: 'Read File',
     parameters: Type.Object({
       path: Type.String({ description: 'File path relative to workspace' }),
@@ -3156,12 +3677,35 @@ function createReadFileTool(ctx: ToolContext): AgentTool {
           }),
         ]),
       ),
+      fps: Type.Optional(
+        Type.Union([
+          Type.Number({
+            description: 'Video only: frames per second to sample (0 < fps <= 24). Example: fps: 10',
+          }),
+          Type.String({ description: 'Stringified fps (coerced to a number), e.g. "10"' }),
+        ]),
+      ),
+      start: Type.Optional(
+        Type.Union([
+          Type.Number({ description: 'Video only: first second of the clip to send. Example: start: 20' }),
+          Type.String({ description: 'Stringified start second (coerced to a number), e.g. "20"' }),
+        ]),
+      ),
+      end: Type.Optional(
+        Type.Union([
+          Type.Number({ description: 'Video only: last second of the clip to send. Example: end: 33' }),
+          Type.String({ description: 'Stringified end second (coerced to a number), e.g. "33"' }),
+        ]),
+      ),
     }),
     execute: async (_toolCallId, params) => {
       const raw = params as {
         path: string
         offset?: number | number[] | string | Record<string, unknown>
         limit?: number | string
+        fps?: number | string
+        start?: number | string
+        end?: number | string
       }
       const filePath = raw.path
       // Normalize tolerant offset/limit shapes into numbers. Anything that
@@ -3303,7 +3847,7 @@ function createReadFileTool(ctx: ToolContext): AgentTool {
           return textResult({
             error:
               `This model cannot watch video, so "${filePath}" was not sent. ` +
-              "Switch to a video-native model (e.g. 'GLM 5.3 Flash') to read video files.",
+              "Switch to a video-native model (e.g. Carbon, Argon or GLM 5.3 Flash) to read video files.",
           })
         }
         try {
@@ -3316,21 +3860,17 @@ function createReadFileTool(ctx: ToolContext): AgentTool {
                 'Trim or downscale it first, e.g. `ffmpeg -i <input> -t 20 -vf scale=-2:480 -an <output>.mp4`.',
             })
           }
-          const buf = readFileSync(resolved)
-          const base64 = buf.toString('base64')
-          const details = {
-            path: filePath,
-            bytes: buf.length,
-            mimeType: videoMime,
-            ...(offset !== undefined || limit !== undefined ? { note: 'offset/limit are ignored for video files.' } : {}),
-          }
-          return {
-            content: [
-              { type: 'image' as const, data: base64, mimeType: videoMime },
-              { type: 'text' as const, text: JSON.stringify(details) },
-            ],
-            details,
-          }
+          return await readVideoFile({
+            filePath,
+            resolved,
+            videoMime,
+            modelId: ctx.effectiveModel ?? '',
+            requestedFps: coerceNum(raw.fps),
+            requestedStart: coerceNum(raw.start),
+            requestedEnd: coerceNum(raw.end),
+            ignoredOffsetLimit: offset !== undefined || limit !== undefined,
+            workspaceDir: ctx.workspaceDir,
+          })
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err)
           return textResult({
@@ -3454,6 +3994,18 @@ async function attachEditDiagnostics(ctx: ToolContext, filePath: string, resolve
   try {
     if (!LINTABLE_EXTENSION_RE.test(filePath)) return
     if (filePath.endsWith('.d.ts') || filePath.endsWith('.pyi')) return
+
+    // Layout warnings do not need the LSP, so they are attached even when it is
+    // still starting (SHO-371 part D).
+    try {
+      const layoutWarnings = scanFileForLayoutWarnings(filePath, readFileSync(resolved, 'utf-8'))
+      if (layoutWarnings.length > 0) {
+        base.layoutWarnings = layoutWarnings.slice(0, 5).map((w) => `Line ${w.line}: ${w.message}`)
+      }
+    } catch {
+      /* best-effort */
+    }
+
     const lsp = ctx.getLspManager?.() ?? ctx.lspManager
     if (!lsp || !lsp.isRunning()) return
 
@@ -3769,7 +4321,7 @@ function shouldLintCanvasApiContract(filePath: string): boolean {
  *
  * No-ops when:
  *   - The path isn't lint-eligible (see `shouldLintCanvasApiContract`).
- *   - There's no skill server (so we have no route list to compare to).
+ *   - There's no API server (so we have no route list to compare to).
  *   - All fetches resolve to known routes.
  *
  * This complements the workspace-wide scan that runs after schema syncs
@@ -3777,7 +4329,7 @@ function shouldLintCanvasApiContract(filePath: string): boolean {
  * this catches the specific fetch the agent just wrote.
  */
 function appendCanvasApiContractHint(ctx: ToolContext, filePath: string, content: string, base: Record<string, unknown>): void {
-  if (!ctx.skillServerManager) return
+  if (!ctx.resolveApiServer) return
   if (!shouldLintCanvasApiContract(filePath)) return
   // Cheap pre-check using includes() so we don't pay for the regex / route
   // lookup on every tool call (the vast majority of writes won't have
@@ -3786,7 +4338,7 @@ function appendCanvasApiContractHint(ctx: ToolContext, filePath: string, content
 
   let activeRoutes: string[] = []
   try {
-    activeRoutes = ctx.skillServerManager.getActiveRoutes()
+    activeRoutes = ctx.resolveApiServer().getActiveRoutes()
   } catch {
     return
   }
@@ -3848,7 +4400,7 @@ async function maybeSchemaSync(
   resolved: string,
   baseResult: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> {
-  if (!ctx.skillServerManager) return null
+  if (!ctx.resolveApiServer) return null
 
   const customRoutesResult = await maybeCustomRoutesSync(ctx, filePath, resolved, baseResult)
   if (customRoutesResult) return customRoutesResult
@@ -3863,19 +4415,28 @@ async function maybeSchemaSync(
   const content = existsSync(resolved) ? readFileSync(resolved, 'utf-8') : ''
   if (!/^model\s+\w+/m.test(content)) return null
 
+  // The project that owns the edited schema — in a workspace runtime that may
+  // be a mounted project, not the anchor.
+  const pm = ctx.resolveApiServer(resolved)
+
   try {
-    const syncResult = await ctx.skillServerManager.sync()
-    const routes = ctx.skillServerManager.getActiveRoutes()
+    const syncResult = await pm.sync()
+    const routesResult = await pm.fetchActiveRoutes()
+    const routes = routesResult.routes
     const activeRoutePaths = routes.map((r) => `/api/${r}`)
 
-    const orphaned = findOrphanedFetches(ctx.workspaceDir, routes)
+    // Orphan scan against the project that was just synced, not the anchor.
+    const projectDir = pm.projectDir
+    const orphaned = findOrphanedFetches(projectDir, routes)
 
     const result: Record<string, unknown> = {
       ...baseResult,
       apiServer: {
+        project: pm.projectId ?? undefined,
         synced: syncResult.ok,
         phase: syncResult.phase,
         activeRoutes: activeRoutePaths,
+        routesSource: routesResult.routesSource,
         ...(syncResult.error ? { error: syncResult.error } : {}),
       },
     }
@@ -3920,7 +4481,36 @@ async function maybeCustomRoutesSync(
     filePath === 'custom-routes.tsx' ||
     filePath.endsWith('/custom-routes.ts') ||
     filePath.endsWith('/custom-routes.tsx')
-  if (!isCustomRoutesEdit || !ctx.skillServerManager) return null
+  if (!isCustomRoutesEdit || !ctx.resolveApiServer) return null
+
+  // The project that owns the edited file — in a workspace runtime that may be
+  // a mounted project, whose sidecar is a different PreviewManager.
+  const pm = ctx.resolveApiServer(_resolved)
+  const projectRef = pm.projectId ?? undefined
+
+  /**
+   * After the restart, wait for the server to actually answer (or for the
+   * timeout to fire with whatever error it produced) and report where it
+   * stands — the agent should never have to follow up with `server_sync` or a
+   * build.log poll to learn whether its edit is live.
+   */
+  const report = async (extra: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const status = await pm.ensureApiServer()
+    return {
+      ...baseResult,
+      apiServer: {
+        project: projectRef,
+        serverRestarted: status.phase === 'healthy',
+        phase: status.phase,
+        url: pm.apiServerUrl,
+        routes: status.routes.map((r) => `/api/${r}`),
+        routesSource: status.routesSource,
+        reloadedAt: status.reloadedAt,
+        ...(status.buildError ? { buildError: status.buildError } : {}),
+        ...extra,
+      },
+    }
+  }
 
   // Drift heal: if `server.tsx` is on disk but missing the
   // `customRoutes` import/mount, the fast restart would just respawn
@@ -3928,54 +4518,43 @@ async function maybeCustomRoutesSync(
   // index.html with HTTP 200, silently masking the bug). Detect and
   // self-heal before restarting. See `server-tsx-drift.ts`.
   try {
-    const drift = checkServerTsxDrift(ctx.workspaceDir)
+    const drift = checkServerTsxDrift(pm.projectDir)
     if (drift.drifted) {
-      const heal = healServerTsxDrift(ctx.workspaceDir, drift)
+      const heal = healServerTsxDrift(pm.projectDir, drift)
       if (heal.mode === 'regenerate') {
         // SDK-generated stale file — full sync overwrites it via
         // `writeServerEntry()` in the project's `generate` script.
-        const syncResult = await ctx.skillServerManager.sync()
-        return {
-          ...baseResult,
-          apiServer: {
-            serverRestarted: true,
-            regenerated: true,
-            phase: syncResult.phase,
-            url: ctx.skillServerManager.url,
-            hint:
-              'server.tsx (SDK-generated) was stale and missing the custom-routes mount. ' +
-              'Regenerated from shogo.config.json — your custom routes are now live under /api/.',
-            ...(syncResult.error ? { error: syncResult.error } : {}),
-          },
-        }
+        const syncResult = await pm.sync()
+        return report({
+          regenerated: true,
+          hint:
+            'server.tsx (SDK-generated) was stale and missing the custom-routes mount. ' +
+            'Regenerated from shogo.config.json — your custom routes are now live under /api/.',
+          ...(syncResult.error ? { error: syncResult.error } : {}),
+        })
       }
       if (heal.mode === 'patched') {
         // Hand-edited file — patched in place, all other edits
         // preserved. Just restart with the (now correct) server.tsx.
-        await ctx.skillServerManager.restartApiServerOnly()
-        return {
-          ...baseResult,
-          apiServer: {
-            serverRestarted: true,
-            patched: true,
-            phase: ctx.skillServerManager.phase,
-            url: ctx.skillServerManager.url,
-            hint:
-              'server.tsx was missing the custom-routes import/mount. Inserted the two ' +
-              'required lines in place (other edits preserved). Restarted — routes are now live.',
-          },
-        }
+        await pm.restartApiServerOnly()
+        return report({
+          patched: true,
+          hint:
+            'server.tsx was missing the custom-routes import/mount. Inserted the two ' +
+            'required lines in place (other edits preserved). Restarted — routes are now live.',
+        })
       }
       if (heal.mode === 'failed') {
         return {
           ...baseResult,
           apiServer: {
+            project: projectRef,
             serverRestarted: false,
             error: `server.tsx is missing the custom-routes mount and self-heal failed: ${heal.reason}`,
             hint:
               `Add \`import customRoutes from '${drift.customRoutesPath}'\` to server.tsx and ` +
               `\`app.route('${drift.apiBasePath}', customRoutes)\` before the static catch-all, ` +
-              'or run `bun x shogo generate` to regenerate server.tsx from shogo.config.json.',
+              'or run `bun run generate` to regenerate server.tsx from shogo.config.json.',
           },
         }
       }
@@ -3991,22 +4570,17 @@ async function maybeCustomRoutesSync(
     // Fast path — no schema regeneration, no `prisma db push`. Custom
     // route changes don't affect the data model, so this typically
     // completes in well under a second.
-    await ctx.skillServerManager.restartApiServerOnly()
-    return {
-      ...baseResult,
-      apiServer: {
-        serverRestarted: true,
-        phase: ctx.skillServerManager.phase,
-        url: ctx.skillServerManager.url,
-        hint:
-          'custom-routes.ts changes are live. CRUD routes mounted by createAllRoutes() keep working ' +
-          'and your custom routes mount under /api/. Do NOT edit server.tsx — it is auto-generated.',
-      },
-    }
+    await pm.restartApiServerOnly()
+    return report({
+      hint:
+        'custom-routes.ts changes are live. CRUD routes mounted by createAllRoutes() keep working ' +
+        'and your custom routes mount under /api/. Do NOT edit server.tsx — it is auto-generated.',
+    })
   } catch (err: any) {
     return {
       ...baseResult,
       apiServer: {
+        project: projectRef,
         serverRestarted: false,
         error: err.message,
         hint: 'custom-routes.ts saved but restart failed — check the file for syntax errors.',
@@ -4040,37 +4614,84 @@ function maybeValidateQuickActions(
 // Server Sync Tool
 // ---------------------------------------------------------------------------
 
+/**
+ * `server_sync` — report AND fix the project API server. No new tool (see the
+ * channel's "extend the tool we have" rule): `mode` picks between today's
+ * regenerate+restart, a read-only status, and a sidecar-only restart.
+ */
 function createServerSyncTool(ctx: ToolContext): AgentTool {
   return {
     name: 'server_sync',
     description:
-      "Force the project's API server to regenerate routes from prisma/schema.prisma and restart. Use this when routes are returning 404 after a schema change, or to verify the server is healthy. Returns the current phase and list of active API routes.",
+      "Report and fix the project's API server (`server.tsx` + `custom-routes.ts`). " +
+      '`mode: "sync"` (default) regenerates routes from prisma/schema.prisma and restarts; ' +
+      '`mode: "status"` only reports phase, port, routes and the last error without changing anything; ' +
+      '`mode: "restart"` restarts just the server (no regenerate, no db push). ' +
+      'Pass `project` to target a mounted project instead of this one. ' +
+      'Returns ok, project, phase, routes (with routesSource), schemaModels, buildError and url.',
     label: 'Server Sync',
-    parameters: Type.Object({}),
-    execute: async () => {
-      if (!ctx.skillServerManager) {
+    parameters: Type.Object({
+      mode: Type.Optional(
+        Type.Union([Type.Literal('sync'), Type.Literal('status'), Type.Literal('restart')], {
+          description: 'sync (default) = regenerate + restart; status = report only; restart = restart the server only.',
+        }),
+      ),
+      project: Type.Optional(
+        Type.String({ description: 'Project id or folder name to act on. Defaults to this runtime\'s own project.' }),
+      ),
+    }),
+    execute: async (_id: string, rawParams: any) => {
+      const params = (rawParams ?? {}) as { mode?: 'sync' | 'status' | 'restart'; project?: string }
+      if (!ctx.resolveApiServer) {
         return textResult({
           ok: false,
           error: 'API server provider not attached',
         })
       }
 
+      let pm: import('./preview-manager').PreviewManager
       try {
-        const result = await ctx.skillServerManager.sync()
-        const routes = ctx.skillServerManager.getActiveRoutes()
-        const models = ctx.skillServerManager.getSchemaModels()
+        pm = ctx.resolveApiServer(params.project)
+      } catch (err: any) {
+        return textResult({ ok: false, error: err?.message ?? String(err) })
+      }
+
+      const mode = params.mode ?? 'sync'
+      const models = pm.getSchemaModels()
+      try {
+        let status: import('./preview-manager').EnsureApiServerResult
+        if (mode === 'status') {
+          status = await pm.apiServerStatus()
+        } else if (mode === 'restart') {
+          await pm.restartApiServerOnly()
+          status = await pm.ensureApiServer()
+        } else {
+          const result = await pm.sync()
+          status = await pm.ensureApiServer()
+          if (!result.ok && result.error && !status.buildError) {
+            status = { ...status, buildError: result.error }
+          }
+        }
         return textResult({
-          ok: result.ok,
-          phase: result.phase,
-          activeRoutes: routes.map((r) => `/api/${r}`),
+          ok: status.phase === 'healthy',
+          mode,
+          project: pm.projectId ?? undefined,
+          phase: status.phase,
+          port: status.port,
+          activeRoutes: status.routes.map((r) => `/api/${r}`),
+          routesSource: status.routesSource,
           schemaModels: models,
-          url: ctx.skillServerManager.url,
+          buildError: status.buildError ?? undefined,
+          url: pm.apiServerUrl,
         })
       } catch (err: any) {
         return textResult({
           ok: false,
+          mode,
+          project: pm.projectId ?? undefined,
           error: err.message,
-          phase: ctx.skillServerManager.phase,
+          phase: pm.apiServerPhase,
+          buildError: err.message,
         })
       }
     },
@@ -5049,11 +5670,29 @@ function customDomainSuccess(action: string, data: { fallbackOrigin?: string; do
   }
 }
 
+/**
+ * The server's refusal of a `publish` call for the person it acts for (SHO-539).
+ *
+ * Publishing is a *project* permission (`project:publish`), so the per-turn
+ * workspace gate must not decide it — the internal route does, with the
+ * project role. When it refuses, answer in the shape `withAbilityGate` uses so
+ * a project viewer gets the same named permission instead of a raw 403.
+ */
+function publishAbilityDenial(res: { code?: string }) {
+  if (res.code !== 'ability_not_allowed') return null
+  return abilityDenialBody(
+    'project:publish',
+    'Ask a workspace admin for publish access to this project. Nothing was published.',
+  )
+}
+
 /** Map a domain-route error code onto something the agent can act on. */
 function customDomainFailure(
   action: string,
   res: { status?: number; code?: string; error?: string },
 ) {
+  const denial = publishAbilityDenial(res)
+  if (denial) return { ...denial, ok: false, action, status: res.status ?? null }
   const code = res.code ?? 'domain_action_failed'
   const messages: Record<string, string> = {
     not_published:
@@ -5274,7 +5913,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
   return {
     name: 'publish',
     description: [
-      'Publish the web app to a public, persistent URL at `{subdomain}.shogo.one`. Use this for hosting or permanently sharing the web app. For a single generated file, use `share_file` instead — never use publish to deliver a PDF, DOCX, ZIP, EXE, or other artifact.',
+      'Host the whole app on Shogo: frontend, API and database, at `{subdomain}.shogo.one` or the user\'s domain. Use this whenever the user wants to host, deploy, launch or keep something running. For a single generated file, use `share_file` instead — never use publish to deliver a PDF, DOCX, ZIP, EXE, or other artifact.',
       'Shogo also serves the app on a domain the user already owns. NEVER stand up another host for it (no Cloudflare Pages, Vercel, Netlify) — use `domain_action` on this tool. When the user asks to point their own domain at their app ("set up mysite.com"), call `domain_action: "add"` with their domain, then create each returned DNS record EXACTLY as given. If you have DNS access (`cf`/`wrangler`/Route 53, or a token the user gave you), create the records yourself — DNS-only, never proxied — then call `domain_action: "verify"`. If you do not, give the user the records table and point them to Project → Settings → Publishing → Custom domain. `domain_action` never publishes.',
       'First publish to a subdomain requires the Business plan ($16/seat/month). Say so when the user asks to publish/deploy, or if this call returns `plan_not_allowed` (then point them to Settings > Billing to upgrade) — but do not pitch an upgrade when the user only wants to share what you built: the preview URL is public and anyone can open it.',
       'First publish: a subdomain is required. If the user already named a subdomain (e.g. "publish to foo" / "host it at foo.shogo.one"), HONOR IT VERBATIM — pass exactly what they asked for (only lowercased), do not rename, prettify, or substitute your own. Only when the user has NOT specified one should you propose a name (e.g. derived from the app/project name) and CONFIRM it before publishing, since this creates a publicly reachable site. If the tool returns `needs_subdomain`, ask the user to confirm a subdomain, then call again with it.',
@@ -5282,7 +5921,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
       'On success this returns the live `https://{subdomain}.shogo.one` URL after verifying it responds and that the scripts/stylesheets it references load — share THAT URL with the user. If it returns `brokenAssets`, the site renders blank: fix the asset paths and republish before telling the user it works.',
       'The runtime auto-recovers from stale bundles on its own (self-healing reload + no-store HTML), so never tell the user to hard-refresh or clear their cache. Distinguish the stable preview URL from the published URL first; if the published site is still stale after ~30s, republish instead of asking the user to refresh.',
       'In a workspace runtime, pass `project_id` for the mounted project to publish. It defaults to the current project, the workspace anchor, or the only attached project.',
-      'Published apps run on Knative and scale past one instance. `publish` deploys the WHOLE app — the built frontend AND its server (`server.tsx` / `custom-routes.ts`) with its database — on Shogo\'s own hosting, with `/api/*` served on the same `{subdomain}.shogo.one` domain (and on custom domains). Shogo hosts and runs all of it, so NEVER suggest or set up an outside host for the API or database (Render, Fly, Railway, Heroku, a VPS), and never propose splitting the app into a static site plus a separately hosted backend. Pass `environment: \"staging\"` to deploy to the optional staging site (`{subdomain}--staging.shogo.one`) for load testing and debugging; `promote` then ships staging\'s exact image to production with no rebuild.',
+      '`publish` deploys the WHOLE app — the built frontend AND its server (`server.tsx` / `custom-routes.ts`) with its database — on Shogo\'s own hosting, with `/api/*` served on the same `{subdomain}.shogo.one` domain (and on custom domains). Shogo runs and operates all of it, so NEVER suggest or set up an outside host for the API or database (Render, Fly, Railway, Heroku, a VPS), and never propose splitting the app into a static site plus a separately hosted backend. Hosting capabilities are per-workspace: read the **Publishing** line in the Account block for replicas, always-on and whether staging exists — never promise more than it says. When it does say staging is available, pass `environment: "staging"` to deploy to `{subdomain}--staging.shogo.one` for load testing and debugging; `promote` then ships staging\'s exact image to production with no rebuild.',
       'For anything other than a deploy — checking replicas/latency/cost, tailing logs, changing scale, rolling back, redeploying, promoting, creating or deleting staging — pass `ops_action` instead of publishing. An ops action NEVER builds or publishes new code. Get the user\'s confirmation before: raising max replicas or size (real money), rollback, promote to production, and deleting an environment.',
       'Custom domains: `domain_action` lists/adds/checks/removes the project\'s own domains and returns every DNS record verbatim. Set `domain_action` and it does NOT publish. Actions: "list", "add" (needs `domain`), "verify", "make_primary", "remove". Only remove a domain when the user explicitly asked to remove it.',
       'Native apps: pass `target: "ios"` / `"android"` (or `"native"` for both) to ship an Expo project to the App Store / Google Play instead of the web. It builds a test app and runs the project\'s Maestro flows first, and only builds for the store if they pass — so a broken flow costs nothing. Paid plans only (`plan_not_allowed` → point to Settings > Billing).',
@@ -5325,6 +5964,12 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         Type.Boolean({
           description:
             'Only after the user explicitly confirms: proceed even though the schema change destroys data (a dropped table/column, a narrowed type, or a new required column with no default). Publishing is refused with `destructive_schema_change` otherwise — show the user exactly which fields would lose data first.',
+        }),
+      ),
+      data: Type.Optional(
+        Type.Union([Type.Literal('empty')], {
+          description:
+            "Pass \"empty\" to start this environment's FIRST Postgres database with the app's schema and no rows — the way past `seed_too_large` (the builder database is too big to seed). Nothing is copied: the builder's dev.db is never read. Refused with `data_empty_not_allowed` when the environment already has a Postgres schema or is live on SQLite with data, so it can never wipe or abandon rows. Only use it when the user has agreed the live app should start with no data.",
         }),
       ),
       target: Type.Optional(
@@ -5429,6 +6074,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         project_id,
         environment,
         allow_data_loss,
+        data,
         ops_action,
         min_replicas,
         max_replicas,
@@ -5451,6 +6097,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         project_id?: string
         environment?: 'production' | 'staging'
         allow_data_loss?: boolean
+        data?: 'empty'
         ops_action?: 'status' | 'metrics' | 'logs' | 'scale' | 'rollback' | 'redeploy' | 'promote' | 'create_env' | 'delete_env' | 'list'
         min_replicas?: number
         max_replicas?: number
@@ -5520,7 +6167,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
           replica,
         })
         if (!ops.ok) {
-          return textResult({ error: ops.error, code: ops.code })
+          return textResult(publishAbilityDenial(ops) ?? { error: ops.error, code: ops.code })
         }
         return textResult(ops.data ?? {})
       }
@@ -5547,9 +6194,12 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         siteDescription: site_description,
         environment: environment === 'staging' ? 'staging' : 'production',
         allowDataLoss: allow_data_loss === true,
+        data,
       })
 
       if (!res.ok) {
+        const denial = publishAbilityDenial(res)
+        if (denial) return textResult(denial)
         if (res.code === 'subdomain_taken') {
           return textResult({
             error: `The subdomain "${targetSubdomain}" is already in use. Ask the user to choose a different one, then publish again.`,
@@ -7919,24 +8569,38 @@ export function createBrowserTool(ctx: ToolContext): AgentTool {
 function createSendMessageTool(ctx: ToolContext): AgentTool {
   return {
     name: 'send_message',
-    description: 'Send a message through a connected messaging channel (telegram, discord, slack, whatsapp, email).',
+    description:
+      'Send a message through a connected messaging channel (telegram, discord, slack, whatsapp, email). ' +
+      'For WhatsApp: if the recipient is outside the 24-hour window, include `template` to send a template message instead. ' +
+      'Template messages are only supported by the whatsapp channel; calling with `template` on any other channel returns an error.',
     label: 'Send Message',
     parameters: Type.Object({
       channel: Type.String({
-        description: 'Channel type (e.g. "telegram", "discord")',
+        description: 'Channel type (e.g. "telegram", "discord", "whatsapp")',
       }),
       channelId: Type.String({ description: 'Target chat/channel ID' }),
       message: Type.String({ description: 'Message text to send' }),
+      template: Type.Optional(
+        Type.Object({
+          name: Type.String({ description: 'Template name registered in Meta' }),
+          language: Type.String({ description: 'BCP-47 language code, e.g. "en_US"' }),
+          components: Type.Optional(
+            Type.Array(Type.Any(), { description: 'Template component objects (header, body, buttons)' })
+          ),
+        }, { description: 'WhatsApp template message. Only supported by the whatsapp channel.' })
+      ),
     }),
     execute: async (_toolCallId, params) => {
       const {
         channel: channelType,
         channelId,
         message,
+        template,
       } = params as {
         channel: string
         channelId: string
         message: string
+        template?: { name: string; language: string; components?: unknown[] }
       }
 
       const adapter = ctx.channels.get(channelType)
@@ -7947,6 +8611,18 @@ function createSendMessageTool(ctx: ToolContext): AgentTool {
       const status = adapter.getStatus()
       if (!status.connected) {
         return textResult({ error: `Channel ${channelType} is not connected` })
+      }
+
+      if (template) {
+        if (!adapter.sendTemplate) {
+          return textResult({ error: `Channel ${channelType} does not support template messages. Only whatsapp does.` })
+        }
+        try {
+          await adapter.sendTemplate(channelId, template)
+          return textResult({ ok: true, channel: channelType, channelId, type: 'template' })
+        } catch (err: any) {
+          return textResult({ error: `Failed to send template: ${err.message}` })
+        }
       }
 
       try {
@@ -8859,7 +9535,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
   return {
     name: 'agent_spawn',
     description:
-      'Launch an instance of a registered or built-in agent type. Waits for its report, or with background: true runs it as a background task. Built-in types: explore, general-purpose, code-reviewer, integration, channel, media, browser, browser_qa. IMPORTANT: `integration` is for discovery / install / uninstall ONLY. Once a tool is installed, it is bound to YOU — call it directly by name (e.g. JIRA_LIST_BOARDS({})). Do NOT spawn the integration subagent to execute installed tools; it does not have them bound. Omit type to use fork mode (inherits your full context — ideal for context-heavy tasks).',
+      'Launch an instance of a registered or built-in agent type. Waits for its report, or with background: true runs it as a background task. Built-in types: explore, general-purpose, code-reviewer, integration, channel, media, browser, browser_qa. IMPORTANT: `integration` is for discovery / install / uninstall ONLY. Once a tool is installed, it is bound to YOU — call it directly by name (e.g. JIRA_LIST_BOARDS({})). Do NOT spawn the integration subagent to execute installed tools; it does not have them bound. Omit type to use fork mode (inherits your full context — ideal for context-heavy tasks). `wake: "alone"` delivers this task\'s [Task update] in its own turn instead of with other pending updates.',
     label: 'Spawn Agent',
     parameters: Type.Object({
       type: Type.Optional(
@@ -8893,6 +9569,11 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
           description: 'Instance ID to resume (sends follow-up to existing agent). type may be omitted; the instance keeps its own type.',
         }),
       ),
+      wake: Type.Optional(
+        Type.Literal('alone', {
+          description: "Deliver this task's [Task update] in its own turn instead of with the other updates that are waiting.",
+        }),
+      ),
     }),
     execute: async (toolCallId, params, signal) => {
       const {
@@ -8902,6 +9583,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
         readonly: readonlyMode,
         background,
         resume,
+        wake,
       } = params as {
         type?: string
         prompt: string
@@ -8910,6 +9592,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
         readonly?: boolean
         background?: boolean
         resume?: string
+        wake?: 'alone'
       }
       let type = (params as { type?: string }).type
 
@@ -9029,6 +9712,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
             source: 'subagent',
             title: `${type}: ${prompt.replace(/\s+/g, ' ').trim().slice(0, 80)}`,
             backgrounded: true,
+            wakeAlone: wake === 'alone',
             cancel: () => { if (instanceRef) am.cancel(instanceRef) },
             // While it streams, the dock opens the agent's live view; after that
             // it falls back to this task's log.
@@ -10656,11 +11340,13 @@ async function socialInternalCall(
                 ? 'The social provider did not return a profile id. Retry once, then report it if it keeps happening.'
                 : code === 'social_not_configured'
                   ? 'Social is not configured on the server: the workspace owner has to set the provider key.'
-                  : code === 'account_out_of_scope' || code === 'profile_out_of_scope'
+                  : code === 'profile_out_of_scope'
                     ? 'That resource belongs to another workspace. Connect this workspace’s own account.'
                     : code === 'account_owned_elsewhere'
-                      ? 'Disconnect that account from the other workspace first, then connect it here.'
-                      : response.status === 409
+                      ? 'That account is connected to another project (or workspace) in this workspace. Disconnect it there first, or connect a different account.'
+                      : code === 'account_out_of_scope'
+                        ? 'That account belongs to another project. Run action "accounts" to see the ones this project may use.'
+                        : response.status === 409
                         ? 'Connect the account, then run action "inbox" with kind "dms" or "comments" to sync first.'
                         : undefined,
       }
@@ -10888,12 +11574,16 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
     name: 'social_media',
     description:
       `Look up a public social profile or its recent posts (views, likes, comments, shares), ` +
+      `search for reels beating their creator's normal view counts (outlier score), ` +
       `or work a workspace's connected accounts: connect one, publish and schedule posts, ` +
       `read the calendar and analytics, and run the inbox. ` +
       `Enabled lookup platforms: ${platformList}. ` +
       `Actions: "profile" and "recent_posts" take a handle; ` +
+      `"search" takes platform + query (keyword or #hashtag; Instagram is hashtag-only), optional period (1d|7d|30d|90d|180d|all, default 30d) and limit, and score:true to rank results by outlier score (views ÷ creator median views — costs one lookup per new creator, max 10 scored); ` +
       `"connect" takes a platform and returns a sign-in LINK to give the person — never ask for or accept a username, password or 2FA code; ` +
-      `"accounts" lists the connected accounts and their ids; ` +
+      `the account it creates belongs to this project, so another project's agent cannot see or post to it (a workspace-shared account is usable by every project); ` +
+      `to add a second account on a platform that is already connected, pass expected_username — Instagram always shows its own login page for a new connect, so the person can pick the account to add; ` +
+      `"accounts" lists the connected accounts and their ids, marking each one "project" (this project's) or "shared" (the whole workspace); ` +
       `"audio" searches Instagram's licensed music / original sounds for a connected Instagram account (omit query for trending) and returns audio ids to pass to "post" as \`audio\`; it needs the account connected with Facebook Login; ` +
       `"post" publishes or schedules one post to one or more accounts (content, account_ids, media, scheduled_for/publish_now/draft); ` +
       `"posts" lists posts, "calendar" the schedule and "analytics" the numbers; ` +
@@ -10911,6 +11601,7 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
         [
           Type.Literal('profile'),
           Type.Literal('recent_posts'),
+          Type.Literal('search'),
           Type.Literal('inbox'),
           Type.Literal('reply'),
           Type.Literal('comment_reply'),
@@ -10926,7 +11617,7 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
         ],
         {
           description:
-            'profile | recent_posts | inbox | reply | comment_reply | automate | connect | accounts | audio | post | posts | delete | calendar | analytics',
+            'profile | recent_posts | search | inbox | reply | comment_reply | automate | connect | accounts | audio | post | posts | delete | calendar | analytics',
         },
       ),
       platform: Type.Optional(
@@ -10939,6 +11630,8 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
       limit: Type.Optional(Type.Number({
         description: 'How many posts or inbox rows to return (1-50, default 20).',
       })),
+      period: Type.Optional(Type.String({ description: 'For action "search": time window — 1d|7d|30d|90d|180d|all (default 30d).' })),
+      score: Type.Optional(Type.Boolean({ description: 'For action "search": rank results by outlier score (views ÷ creator median). Costs one baseline lookup per creator, max 10.' })),
       kind: Type.Optional(Type.Union([Type.Literal('dms'), Type.Literal('comments')], {
         description: 'For action "inbox": which half of the inbox to list.',
       })),
@@ -11056,7 +11749,7 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
       force_reauth: Type.Optional(
         Type.Boolean({
           description:
-            'For action "connect": Instagram only. Show Instagram\'s own login page instead of reusing whichever account is already signed in on the device.',
+            'For action "connect": Instagram only. Show Instagram\'s own login page instead of reusing whichever account is already signed in on the device. Already the default for a new Instagram connect when the workspace has one, so you rarely need it.',
         }),
       ),
       status: Type.Optional(
@@ -11111,6 +11804,8 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
         status?: unknown
         from?: unknown
         to?: unknown
+        period?: unknown
+        score?: unknown
       }
       const action = String(params.action ?? '')
       const allowed = enabledSocialPlatforms(ctx.config)
@@ -11205,6 +11900,9 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
             username: account.username,
             active: account.isActive !== false,
             needs_reconnect: account.needsReconnect === true,
+            // `project` = this project's own account; `shared` = connected at the
+            // workspace level, so every project's agent may use it.
+            owner: account.projectId ? 'project' : 'shared',
           })),
         })
       }
@@ -11595,7 +12293,7 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
             query.set('platform', platform)
           }
           const result = await socialInternalCall(ctx, 'GET', `/social/inbox?${query.toString()}`)
-          if (!result.ok) return textResult({ error: result.error, suggestion: result.suggestion })
+          if (!result.ok) return textResult({ error: result.error, code: result.code, suggestion: result.suggestion })
           const conversations = Array.isArray(result.data?.conversations) ? result.data.conversations : []
           return textResult({
             kind,
@@ -11645,10 +12343,50 @@ function createSocialMediaTool(ctx: ToolContext): AgentTool {
           error: `Platform "${platform || 'unknown'}" is not enabled. Enabled platforms: ${allowed.join(', ') || 'none'}.`,
         })
       }
+      if (action === 'search') {
+        const proxyUrl = process.env.TOOLS_PROXY_URL
+        const proxyToken = process.env.AI_PROXY_TOKEN
+        if (!proxyUrl || !proxyToken) {
+          return textResult({
+            error: 'Social media search is unavailable.',
+            suggestion: 'Configure TOOLS_PROXY_URL and AI_PROXY_TOKEN.',
+          })
+        }
+        const query = String(params.query ?? '').trim()
+        if (!query) return textResult({ error: 'query is required for action "search".' })
+        const period = typeof params.period === 'string' ? params.period : '30d'
+        const scoreFlag = params.score === true
+        const cacheKey = webCacheKey('social-search', JSON.stringify({ platform, query: query.toLowerCase(), period, limit, score: scoreFlag }))
+        const cachedSearch = await webCacheGet<AgentToolResult<any>>(cacheKey)
+        if (cachedSearch) return cachedSearch
+
+        try {
+          const response = await fetch(`${proxyUrl.replace(/\/$/, '')}/social/${platform}/search`, {
+            method: 'POST',
+            headers: { 'x-api-key': proxyToken, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query, period, limit, score: scoreFlag }),
+            signal: AbortSignal.timeout(30_000),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) {
+            return textResult({
+              error: (data as any)?.error || `Social search failed: HTTP ${response.status}`,
+              code: (data as any)?.code,
+              platform,
+            })
+          }
+          const result = textResult(data)
+          await webCachePut(cacheKey, result, SOCIAL_CACHE_TTL_SECONDS)
+          return result
+        } catch (err: any) {
+          return textResult({ error: `Social search failed: ${err?.message ?? err}`, platform })
+        }
+      }
+
       if (action !== 'profile' && action !== 'recent_posts') {
         return textResult({
           error:
-            'action must be profile, recent_posts, connect, accounts, post, posts, calendar, analytics, inbox, reply, comment_reply or automate.',
+            'action must be profile, recent_posts, search, connect, accounts, post, posts, calendar, analytics, inbox, reply, comment_reply or automate.',
         })
       }
       const handle = String(params.handle ?? '').trim().replace(/^@+/, '')
@@ -11827,6 +12565,7 @@ export function createTools(ctx: ToolContext, extraTools?: AgentTool[]): AgentTo
       }
     } else {
       tools.push(...createChannelTools(ctx))
+      tools.push(...createMailTools(ctx))
       // A project-anchored runtime speaks as that project's agent, not the workspace agent.
       if (!process.env.WORKSPACE_ANCHOR_PROJECT_ID) tools.push(...createAgentRunTools(ctx))
       tools.push(...createBoardTools(ctx))
@@ -11878,7 +12617,10 @@ export function createTools(ctx: ToolContext, extraTools?: AgentTool[]): AgentTo
     if (HIDDEN_LEGACY_TOOLS.has(tool.name)) markHiddenTool(tool)
   }
 
-  return tools
+  // SHO-417: hide the tools this person may not use, and gate the rest so a
+  // direct call answers `ability_not_allowed`. Applied last, so the subagent
+  // tool getter above sees the same filtered list.
+  return applyAbilityGate(tools, ctx.abilities ?? null)
 }
 
 /**
@@ -12458,7 +13200,7 @@ export const TOOL_GROUP_MAP: Record<string, string[]> = {
  * skill's declared tool list cannot pull them in by group name.
  */
 export const WORK_TOOL_GROUPS = {
-  team_chat: [...CHANNEL_TOOL_NAMES],
+  team_chat: [...CHANNEL_TOOL_NAMES, ...MAIL_TOOL_NAMES],
   boards: [...BOARD_TOOL_NAMES],
   board_admin: [...BOARD_ADMIN_TOOL_NAMES],
   triggers: ['trigger_create', 'trigger_update', 'trigger_delete', 'trigger_test'],
@@ -12592,13 +13334,103 @@ export function filterDisabledCapabilityTools(tools: AgentTool[], config: import
     for (const n of crossWorkspaceToolNames()) disabled.delete(n)
   }
   const memoryOff = config.memoryEnabled === false
-  if (disabled.size === 0 && !memoryOff) return tools
-  const kept = tools.filter((t) => {
+  const gated = applyStandaloneToolGates(tools)
+  if (disabled.size === 0 && !memoryOff) return gated
+  const kept = gated.filter((t) => {
     if (disabled.has(t.name)) return false
     if (memoryOff && t.name.startsWith('memory_')) return false
     return true
   })
-  return kept.length === tools.length ? tools : kept
+  return kept.length === gated.length ? gated : kept
+}
+
+/**
+ * Tools that only work with the Shogo platform behind them: media generation
+ * and transcription (the AI proxy), managed integrations (Composio), channels,
+ * team chat / boards / triggers, cross-project orchestration, publishing and
+ * GitHub. A standalone runtime has no Shogo API, so these cannot do anything.
+ *
+ * They stay in the tool list on purpose — the agent can see them and explain
+ * why they are unavailable — but calling one returns a clear result instead of
+ * dialling a service that does not exist (SHO-418).
+ */
+export const STANDALONE_UNAVAILABLE_TOOLS = new Set<string>([
+  ...IMAGE_TOOL_NAMES,
+  ...MUSIC_TOOL_NAMES,
+  ...THREE_D_TOOL_NAMES,
+  'generate_video',
+  'list_media_models',
+  'transcribe_audio',
+  ...TOOL_GROUP_MAP.messaging,
+  ...TOOL_GROUP_MAP.integrations,
+  ...WORK_TOOL_GROUPS.team_chat,
+  ...WORK_TOOL_GROUPS.boards,
+  ...WORK_TOOL_GROUPS.board_admin,
+  ...WORK_TOOL_GROUPS.triggers,
+  ...WORK_TOOL_GROUPS.problems,
+  'social_media',
+  'notify_user',
+  'share_file',
+  'project_list',
+  'project_create',
+  'project_attach',
+  'project_detach',
+  'project_configure',
+  'capabilities_configure',
+  'project_call',
+  'system_apply',
+  'connect_project',
+  'list_projects',
+  'list_models',
+  'publish',
+  'preview_project',
+  'chat_handoff',
+  'team_create',
+  'team_delete',
+  'team_task_create',
+  'team_task_get',
+  'team_task_list',
+  'team_task_update',
+  'send_team_message',
+  'member_activity',
+  'fetch_chat_files',
+  'team_chat_doc_read',
+  'team_chat_doc_update',
+  'team_chat_question_secret',
+  'github_create_pr',
+  'github_merge_pr',
+  'github_connect',
+  'goal_create',
+  'goal_update',
+  'goal_log',
+  'goal_list',
+  'schedule_create',
+  'schedule_list',
+  'schedule_update',
+  'schedule_delete',
+  'set_status',
+  'agent_profile_get',
+  'agent_profile_set',
+])
+
+/**
+ * Replace the `execute` of every platform-only tool with a clear
+ * "not available in standalone mode" result. No-op off the flag.
+ */
+export function applyStandaloneToolGates(tools: AgentTool[]): AgentTool[] {
+  if (!isStandalone()) return tools
+  return tools.map((tool) => {
+    if (!STANDALONE_UNAVAILABLE_TOOLS.has(tool.name)) return tool
+    return {
+      ...tool,
+      execute: async () =>
+        textResult(
+          `${tool.name} is not available in standalone mode: it needs the Shogo platform, and this ` +
+            `runtime has no Shogo API. Use the local tools instead (exec, read_file, write_file, ` +
+            `edit_file, web, browser).`,
+        ),
+    }
+  })
 }
 
 /**
@@ -13305,41 +14137,62 @@ const CHANNEL_SETUP_GUIDES: Record<string, { requiredKeys: string[]; guide: stri
     ].join('\n'),
   },
   whatsapp: {
-    requiredKeys: ['accessToken', 'phoneNumberId', 'verifyToken'],
+    requiredKeys: [],
     guide: [
-      '## WhatsApp Setup',
-      '1. Go to https://developers.facebook.com and create or select an app',
-      '2. Add the WhatsApp product to your app',
-      '3. Under WhatsApp → API Setup → copy the Temporary Access Token and Phone Number ID',
-      "4. Choose a verify token (any string you make up) — you'll use it to verify the webhook",
-      '5. Connect: channel_connect({ type: "whatsapp", config: { accessToken: "YOUR_TOKEN", phoneNumberId: "YOUR_PHONE_ID", verifyToken: "YOUR_VERIFY_TOKEN" } })',
-      '6. After connecting, configure the webhook URL in Meta Developer Portal → WhatsApp → Configuration → Callback URL',
+      '## WhatsApp — One-Click Setup (recommended)',
+      'channel_connect({ type: "whatsapp", config: {} })',
+      '  → Returns a connectUrl. Send it to the user. They click "Connect with Meta" in their browser,',
+      '    pick their WhatsApp Business account, and it\'s done. Works with numbers already on the',
+      '    WhatsApp Business app — the phone app keeps working.',
+      '',
+      '## WhatsApp — Bring Your Own Meta App (enterprise / on-prem)',
+      '1. Go to https://developers.facebook.com and create or select an app with WhatsApp added.',
+      '2. Under App Settings → Basic → App Secret — copy the App Secret.',
+      '3. Under WhatsApp → API Setup:',
+      '   - Copy the Phone Number ID.',
+      '   - For production, create a permanent System User token (the temporary token expires in 24 h).',
+      '     Go to Business Settings → System Users → Add → give it Admin role → Generate token → select your WhatsApp app, grant whatsapp_business_messaging + whatsapp_business_management.',
+      '4. Connect: channel_connect({ type: "whatsapp", config: { accessToken: "YOUR_SYSTEM_USER_TOKEN", phoneNumberId: "YOUR_PHONE_NUMBER_ID", appSecret: "YOUR_APP_SECRET" } })',
+      '   The connect result returns callbackUrl and verifyToken — use those in step 5.',
+      '5. In Meta Developer Portal → WhatsApp → Configuration:',
+      '   - Set Callback URL to the callbackUrl from step 4.',
+      '   - Set Verify Token to the verifyToken from step 4.',
+      '   - Subscribe to webhook fields: messages, smb_message_echoes.',
+      '   - Click Verify and Save.',
     ].join('\n'),
   },
   webhook: {
     requiredKeys: [],
     guide: [
       '## Webhook / HTTP Setup',
-      'No external accounts needed. Optionally provide a shared secret for authentication.',
+      'No external accounts needed. A shared secret is generated automatically if you do not provide one.',
       '',
-      'Connect: channel_connect({ type: "webhook", config: { secret: "your-shared-secret" } })',
+      'Connect: channel_connect({ type: "webhook" })',
+      'Or with a custom secret: channel_connect({ type: "webhook", config: { secret: "your-secret" } })',
       '',
-      'Once connected, external services can POST to /agent/channels/webhook/incoming with:',
-      '  - Header: Authorization: Bearer your-shared-secret',
-      '  - Body: { "message": "...", "channelId": "default", "mode": "sync" }',
+      'After connecting, external services POST to the returned incomingUrl with:',
+      '  X-Webhook-Secret: <your-secret>',
+      '  Content-Type: application/json',
+      '  Body: { "message": "..." }',
       '',
-      'Works with Zapier, Make, n8n, or any HTTP-capable service.',
+      'No shogo_sk_* API key is needed. Works with Zapier, Make, n8n, or any HTTP client.',
     ].join('\n'),
   },
   teams: {
     requiredKeys: ['appId', 'appPassword'],
     guide: [
-      '## Microsoft Teams Setup',
-      '1. Go to Azure Portal → Azure Bot Service → create a new Bot resource',
-      '2. Note the Microsoft App ID and create a client secret (App Password)',
-      '3. Set the messaging endpoint to: <agent-url>/agent/channels/teams/messages',
-      '4. Connect: channel_connect({ type: "teams", config: { appId: "YOUR_APP_ID", appPassword: "YOUR_SECRET", botName: "My Agent" } })',
-      '5. Install the bot in Teams via the Teams Admin Center or a Teams App manifest',
+      '## Microsoft Teams Setup (Single-Tenant Bot)',
+      '1. Go to Azure Portal → Azure Active Directory → App registrations → New registration',
+      '   Set Supported account types to "Accounts in this organizational directory only (Single tenant)"',
+      '2. Note the Application (client) ID and the Directory (tenant) ID',
+      '3. Under Certificates & secrets, create a new client secret — save it immediately',
+      '4. Go to Azure Bot Service → create a new Azure Bot; set the App Type to "Single Tenant" and paste the App ID',
+      '5. Connect: channel_connect({ type: "teams", config: { appId: "YOUR_APP_ID", appPassword: "YOUR_CLIENT_SECRET", tenantId: "YOUR_TENANT_ID", botName: "My Agent" } })',
+      '   The tool returns the messagingEndpoint — paste it into the Azure Bot → Configuration → Messaging endpoint',
+      '6. In Azure Bot → Channels → Microsoft Teams → enable and save',
+      '7. Install the bot via Teams Developer Portal or an app manifest',
+      '',
+      'Multi-tenant bots (created before 2025-07-31): omit tenantId from the config.',
     ].join('\n'),
   },
   webchat: {
@@ -13438,6 +14291,57 @@ function createChannelConnectTool(ctx: ToolContext): AgentTool {
         }
       }
 
+      // ── WhatsApp: one-click (no own-app keys) → return a connect link ──────
+      if (type === 'whatsapp' && !channelConfig.accessToken) {
+        const apiUrl = derivePublicApiUrl()
+        const projectId = ctx.projectId ? (projectScopedId(ctx.projectId) ? ctx.projectId : null) : null
+        if (!apiUrl || !projectId) {
+          return textResult({
+            error: 'WhatsApp one-click setup requires Shogo Cloud. Set WHATSAPP_META_APP_ID, WHATSAPP_META_APP_SECRET, and WHATSAPP_ES_CONFIG_ID, or provide accessToken, phoneNumberId and appSecret to use your own Meta app.',
+            setup_guide: CHANNEL_SETUP_GUIDES.whatsapp.guide,
+          })
+        }
+        // Call the internal connect-link route
+        const { deriveApiUrl, getInternalHeaders } = await import('./internal-api')
+        const internalApiUrl = deriveApiUrl()
+        if (!internalApiUrl) {
+          return textResult({ error: 'Cannot reach internal API to generate WhatsApp connect link.', setup_guide: CHANNEL_SETUP_GUIDES.whatsapp.guide })
+        }
+        const res = await fetch(
+          `${internalApiUrl}/api/internal/projects/${encodeURIComponent(projectId)}/channels/whatsapp/connect-link`,
+          { method: 'POST', headers: getInternalHeaders() },
+        ).catch(() => null)
+        if (!res || !res.ok) {
+          const body = await res?.json().catch(() => null) as any
+          if (body?.code === 'whatsapp_embedded_signup_unavailable') {
+            return textResult({
+              error: `WhatsApp one-click is not configured on this server. ${body.error ?? ''}\n\nUse your own Meta app: provide accessToken, phoneNumberId, and appSecret.`,
+              setup_guide: CHANNEL_SETUP_GUIDES.whatsapp.guide,
+              own_app_guide: true,
+            })
+          }
+          return textResult({
+            error: `Failed to generate WhatsApp connect link: ${body?.error ?? 'unknown error'}`,
+            setup_guide: CHANNEL_SETUP_GUIDES.whatsapp.guide,
+          })
+        }
+        const { url, expiresAt } = await res.json() as { url: string; expiresAt: string }
+        return textResult({
+          ok: true,
+          status: 'awaiting_user',
+          connectUrl: url,
+          expiresAt,
+          message: [
+            'Send the user this link. They click **Connect with Meta** and finish in Meta\'s popup.',
+            'Works for numbers already on the WhatsApp Business app — their phone app keeps working.',
+            `channel_list shows it once done. Link expires at ${expiresAt}.`,
+            '',
+            `Connect URL: ${url}`,
+          ].join('\n'),
+          own_app_guide: CHANNEL_SETUP_GUIDES.whatsapp.guide,
+        })
+      }
+
       if (type === 'webchat') {
         // Keep the key already saved in config.json so a reconnect does not
         // break pages that are already embedding the widget (SHO-380).
@@ -13453,6 +14357,24 @@ function createChannelConnectTool(ctx: ToolContext): AgentTool {
           } catch { /* ignore a malformed config; a fresh key is still correct */ }
         }
         channelConfig.widgetSecret = resolveWebchatWidgetSecret(channelConfig, savedWebchat)
+      }
+
+      if (type === 'webhook') {
+        // Keep the secret already saved in config.json so a reconnect does not
+        // rotate it (SHO-462). Generate one if none is provided or saved.
+        const { existsSync, readFileSync } = await import('fs')
+        const { join } = await import('path')
+        const { resolveChannelSecret } = await import('./channels/channel-secret')
+        const { generateWebhookSecret } = await import('./channels/webhook')
+        const configPath = join(ctx.workspaceDir, 'config.json')
+        let savedWebhook: Record<string, string> | undefined
+        if (existsSync(configPath)) {
+          try {
+            const saved = JSON.parse(readFileSync(configPath, 'utf-8'))
+            savedWebhook = saved?.channels?.find((c: any) => c.type === 'webhook')?.config
+          } catch { /* ignore a malformed config; a fresh secret is still correct */ }
+        }
+        channelConfig.secret = resolveChannelSecret(channelConfig, savedWebhook, 'secret', generateWebhookSecret)
       }
 
       try {
@@ -13510,13 +14432,103 @@ function createChannelConnectTool(ctx: ToolContext): AgentTool {
             })
           }
 
+          if (type === 'whatsapp') {
+            // Expose the callback URL and verifyToken so the agent can relay
+            // them to the user for the Meta webhook configuration step.
+            const whatsappAdapter = ctx.channels?.get('whatsapp')
+            const whatsappStatus = whatsappAdapter?.getStatus()
+            const verifyToken = (whatsappStatus?.metadata?.verifyToken as string | undefined) || channelConfig.verifyToken || ''
+            let callbackUrl: string | null = null
+            const projectId = ctx.projectId ? (projectScopedId(ctx.projectId) ? ctx.projectId : null) : null
+            if (process.env.KUBERNETES_SERVICE_HOST && projectId) {
+              const apiUrl = derivePublicApiUrl()
+              callbackUrl = `${apiUrl}/api/projects/${projectId}/agent-proxy/agent/channels/whatsapp/webhook`
+            }
+            return textResult({
+              ok: true,
+              message: [
+                'WhatsApp channel connected!',
+                '',
+                callbackUrl
+                  ? `Callback URL: ${callbackUrl}`
+                  : 'Callback URL: use the cloud project URL — desktop tunnels relay to the same path.',
+                `Verify Token: ${verifyToken}`,
+                '',
+                'Configure these in Meta Developer Portal → WhatsApp → Configuration.',
+                'Subscribe to webhook fields: messages, smb_message_echoes.',
+              ].join('\n'),
+              callbackUrl,
+              verifyToken,
+            })
+          }
+
+          if (type === 'webhook') {
+            const projectId = ctx.projectId ? (projectScopedId(ctx.projectId) ? ctx.projectId : null) : null
+            let incomingUrl: string | null = null
+            let outboxBaseUrl: string | null = null
+            if (process.env.KUBERNETES_SERVICE_HOST && projectId) {
+              const apiUrl = derivePublicApiUrl()
+              const proxyBase = `${apiUrl}/api/projects/${projectId}/agent-proxy`
+              incomingUrl = `${proxyBase}/agent/channels/webhook/incoming`
+              outboxBaseUrl = `${proxyBase}/agent/channels/webhook/outbox/`
+            }
+            const curlExample = incomingUrl
+              ? `curl -X POST "${incomingUrl}" -H "X-Webhook-Secret: ${channelConfig.secret}" -H "Content-Type: application/json" -d '{"message":"Hello agent!"}'`
+              : `curl -X POST "http://localhost:${process.env.PORT || '8080'}/agent/channels/webhook/incoming" -H "X-Webhook-Secret: ${channelConfig.secret}" -H "Content-Type: application/json" -d '{"message":"Hello agent!"}'`
+            return textResult({
+              ok: true,
+              secret: channelConfig.secret,
+              incomingUrl,
+              outboxBaseUrl,
+              message: [
+                'Webhook channel connected!',
+                '',
+                incomingUrl
+                  ? `Incoming URL: ${incomingUrl}`
+                  : 'Incoming URL: use the cloud project URL — desktop tunnels relay to the same path.',
+                `Secret: ${channelConfig.secret}`,
+                '',
+                'Send requests with:',
+                '  X-Webhook-Secret: <secret>',
+                '  Content-Type: application/json',
+                '  Body: { "message": "..." }',
+                '',
+                'No shogo_sk_* API key needed.',
+                '',
+                'Example curl:',
+                curlExample,
+              ].join('\n'),
+            })
+          }
+
+          if (type === 'teams') {
+            // Return the messaging endpoint URL so the user can paste it into
+            // the Azure Bot configuration. Works for cloud and paired desktop.
+            const projectId = ctx.projectId ? (projectScopedId(ctx.projectId) ? ctx.projectId : null) : null
+            let messagingEndpoint: string | null = null
+            if (process.env.KUBERNETES_SERVICE_HOST && projectId) {
+              const apiUrl = derivePublicApiUrl()
+              messagingEndpoint = `${apiUrl}/api/projects/${projectId}/agent-proxy/agent/channels/teams/messages`
+            }
+            return textResult({
+              ok: true,
+              message: [
+                'Microsoft Teams channel connected!',
+                '',
+                messagingEndpoint
+                  ? `Messaging endpoint: ${messagingEndpoint}`
+                  : 'Messaging endpoint: use the cloud project URL — desktop tunnels relay to the same path.',
+                '',
+                'Paste the messaging endpoint into Azure Bot → Configuration → Messaging endpoint.',
+                'Then enable the Teams channel in Azure Bot → Channels → Microsoft Teams.',
+              ].join('\n'),
+              messagingEndpoint,
+            })
+          }
+
           return textResult({
             ok: true,
-            message:
-              `${type} channel connected and live. ` +
-              (type === 'webhook'
-                ? 'External services can now POST to /agent/channels/webhook/incoming'
-                : `The ${type} adapter is now receiving messages.`),
+            message: `${type} channel connected and live. The ${type} adapter is now receiving messages.`,
           })
         } catch (err: any) {
           return textResult({
@@ -14205,7 +15217,7 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
   return {
     name: 'read_lints',
     description:
-      'Check files for errors (TypeScript type errors, Python type errors, undefined references, syntax issues) and canvas runtime errors (compile/render failures from the live preview). Returns diagnostics from language servers plus any recent canvas runtime errors. Supports .ts, .tsx, .js, .jsx, and .py files. Use after writing or editing code files to catch mistakes. Omit `path` to auto-lint the files you edited this turn (falls back to all tracked files if you have not edited anything yet).',
+      'Check files for errors (TypeScript type errors, Python type errors, undefined references, syntax issues) and canvas runtime errors (compile/render failures from the live preview). Returns diagnostics from language servers plus any recent canvas runtime errors. Supports .ts, .tsx, .js, .jsx, and .py files. Use after writing or editing code files to catch mistakes. Omit `path` to auto-lint the files you edited this turn (falls back to all tracked files if you have not edited anything yet). Also returns non-fatal `layoutWarnings` for JSX/TSX that will overflow a 390px canvas: a bare `grid-cols-3`+ with no responsive sibling, or a fixed-width sidebar (`w-48`…`w-80`) in a `flex h-screen` shell with no `flex-col md:flex-row`.',
     label: 'Read Lints',
     parameters: Type.Object({
       path: Type.Optional(
@@ -14302,6 +15314,10 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
         warnings: PortWarning[]
       }> = []
       const portErrorsByFile = new Map<string, string[]>()
+      // Layout warnings (SHO-371 part D): a bare `grid-cols-3+` or a fixed-width
+      // sidebar in a `flex h-screen` shell. Warnings only — they never make the
+      // result `ok: false`.
+      const layoutWarningsByFile: Array<{ path: string; warnings: LayoutWarning[] }> = []
 
       for (const uri of urisToScan) {
         if (!uri.startsWith('file://')) continue
@@ -14327,6 +15343,10 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
         }
 
         const scan = scanFileForHardcodedPorts(relPath, content)
+        const layoutWarnings = scanFileForLayoutWarnings(relPath, content)
+        if (layoutWarnings.length > 0) {
+          layoutWarningsByFile.push({ path: relPath, warnings: layoutWarnings })
+        }
         if (scan.newContent !== undefined) {
           try {
             writeFileSync(absPath, scan.newContent, 'utf-8')
@@ -14358,6 +15378,13 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
         ...(portFixesByFile.length > 0 ? { port_fixes: portFixesByFile } : {}),
         ...(portWarningsByFile.length > 0 ? { port_warnings: portWarningsByFile } : {}),
       }
+      const layoutMeta = layoutWarningsByFile.length > 0
+        ? {
+            layoutWarnings: layoutWarningsByFile,
+            layoutHint:
+              'Layout warnings only — nothing is broken. A bare `grid-cols-3+` or a fixed-width sidebar in a `flex h-screen` shell overflows a 390px canvas. Add a breakpoint (`grid-cols-1 sm:grid-cols-3`, `flex flex-col md:flex-row`) or keep `grid-cols-2` if 2-up is intended.',
+          }
+        : {}
       const fixesHint =
         portFixesByFile.length > 0
           ? (() => {
@@ -14372,6 +15399,7 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
             ok: false,
             ...scopeMeta,
             ...portMeta,
+            ...layoutMeta,
             runtimeErrors,
             hint: 'Canvas runtime errors detected. Check your canvas code for the issues above.',
             causeBreakdown: { runtime: runtimeErrors.length },
@@ -14381,6 +15409,7 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
           ok: true,
           ...scopeMeta,
           ...portMeta,
+          ...layoutMeta,
           ...(fixesHint ? { hint: fixesHint } : {}),
           message: filePath
             ? `No errors in ${filePath}`
@@ -14460,6 +15489,7 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
             ok: false,
             ...scopeMeta,
             ...portMeta,
+            ...layoutMeta,
             runtimeErrors,
             hint: 'Canvas runtime errors detected. Check your canvas code for the issues above.',
             causeBreakdown: { runtime: runtimeErrors.length },
@@ -14469,6 +15499,7 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
           ok: true,
           ...scopeMeta,
           ...portMeta,
+          ...layoutMeta,
           ...(fixesHint ? { hint: fixesHint } : {}),
           message: filePath
             ? `No errors in ${filePath}`
@@ -14487,6 +15518,7 @@ function createReadLintsTool(ctx: ToolContext): AgentTool {
         ok: allOk,
         ...scopeMeta,
         ...portMeta,
+        ...layoutMeta,
         files,
         ...(Object.keys(causeCounts).length > 0 ? { causeBreakdown: causeCounts } : {}),
         ...(runtimeErrors ? { runtimeErrors } : {}),

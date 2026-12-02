@@ -67,8 +67,19 @@ describe('pool per-class liveness classification', () => {
 
     const s = pool.status()
 
-    expect(s.liveness).toEqual({ agentActive: 1, appActive: 1, idleTail: 2, unhealthy: 0 })
+    // `active`/`evictable` are the residency split (SHO-444). This pool has
+    // idle-suspend disabled (METAL_IDLE_SUSPEND_MS=0), so nothing is evictable —
+    // an operator who turned the reaper off did not ask for evictions either.
+    expect(s.liveness).toEqual({
+      agentActive: 1,
+      appActive: 1,
+      idleTail: 2,
+      unhealthy: 0,
+      active: 4,
+      evictable: 0,
+    })
     expect(s.liveness.agentActive + s.liveness.appActive + s.liveness.idleTail).toBe(s.assigned.length)
+    expect(s.liveness.active + s.liveness.evictable).toBe(s.assigned.length)
   })
 
   test('status() exposes per-class idle ages on each assigned entry', () => {
@@ -97,6 +108,24 @@ describe('pool per-class liveness classification', () => {
     expect(metrics.getGauge(M.assignedAgentActive)).toBe(1)
     expect(metrics.getGauge(M.assignedAppActive)).toBe(1)
     expect(metrics.getGauge(M.assignedIdleTail)).toBe(0)
+  })
+
+  test('publishes the agent\'s own memory gauges (SHO-593)', () => {
+    const pool = makePool(dir)
+    pool.seed('a', {})
+
+    pool.status() // triggers publishGauges()
+
+    const usage = process.memoryUsage()
+    // The gauges are the agent's own numbers, not the host's: that is the whole
+    // point — a 40 GiB control-plane burst left no trace in metal_host_mem_*.
+    // rss moves between the tick and this read, so compare magnitudes.
+    expect(metrics.getGauge(M.agentRssBytes)).toBeGreaterThan(0)
+    expect(Math.abs(metrics.getGauge(M.agentRssBytes) - usage.rss)).toBeLessThan(256 * 1024 * 1024)
+    expect(metrics.getGauge(M.agentExternalBytes)).toBeGreaterThanOrEqual(0)
+    expect(metrics.getGauge(M.agentArrayBuffersBytes)).toBeGreaterThanOrEqual(0)
+    expect(metrics.prometheus()).toContain('metal_agent_rss_bytes ')
+    expect(metrics.prometheus()).toContain('metal_agent_array_buffers_bytes ')
   })
 
   test('counts assigned-but-unhealthy separately from the disjoint buckets', () => {

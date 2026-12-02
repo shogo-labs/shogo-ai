@@ -49,11 +49,11 @@ export const conversionUsageLimitTemplate: EmailTemplate<{
       than an hour a week, it's already paid for itself — and you stop losing
       momentum every time the free window fills up.
     </p>
-    <a href="{{appUrl}}/billing?plan=business" class="email-btn" style="color:#ffffff;text-decoration:none;">
-      Upgrade to Business →
+    <a href="{{appUrl}}/billing?trial=business" class="email-btn" style="color:#ffffff;text-decoration:none;">
+      Start your 7-day free trial →
     </a>
     <p class="email-muted">
-      Prefer to save 2 months? <a href="{{appUrl}}/billing?plan=business&amp;interval=annual" style="color:#e8853d;text-decoration:none;font-weight:600;">Get Business annual for $156/yr →</a>
+      Prefer to pay now? <a href="{{appUrl}}/billing?checkout=business" style="color:#e8853d;text-decoration:none;font-weight:600;">Get Business for $16/seat/month →</a>
     </p>
     <hr class="email-divider">
     <p class="email-muted">
@@ -113,7 +113,7 @@ export const conversionPowerUserTemplate: EmailTemplate<{
       Annual is the smart move if you plan to stick around — same Business features,
       billed once a year.
     </p>
-    <a href="{{appUrl}}/billing?plan=business&interval=annual" class="email-btn" style="color:#ffffff;text-decoration:none;">
+    <a href="{{appUrl}}/billing?checkout=business" class="email-btn" style="color:#ffffff;text-decoration:none;">
       Get Business annual ($156/yr) →
     </a>
     <hr class="email-divider">

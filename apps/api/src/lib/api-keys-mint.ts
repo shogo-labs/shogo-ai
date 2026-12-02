@@ -28,7 +28,12 @@
 
 import crypto from 'crypto'
 import type { PrismaClient } from '@prisma/client'
-import { recordDeviceVersionEvent, type DeviceVersionEventClient } from './device-version-events'
+import {
+  recordDeviceActiveDay,
+  recordDeviceVersionEvent,
+  type DeviceAnalyticsClient,
+} from './device-version-events'
+import { getSignupTrustHold, SignupTrustHoldError } from './signup-trust'
 
 /** Public prefix on every minted key. Matched against incoming Bearer
  * tokens to short-circuit obvious non-API-key inputs. */
@@ -135,6 +140,12 @@ export interface MintedDeviceKey {
 export async function mintDeviceApiKey(
   args: MintDeviceKeyArgs,
 ): Promise<MintedDeviceKey> {
+  // A held signup gets no credential at all (SHO-416). Checked here rather than
+  // in each caller so the desktop bridge, the CLI device-code flow and the
+  // multi-workspace sync all inherit it.
+  const hold = await getSignupTrustHold(args.userId, args.prisma as any)
+  if (hold) throw new SignupTrustHoldError(hold)
+
   const { fullKey, keyHash, keyPrefix } = await generateApiKey()
 
   const deviceName =
@@ -169,18 +180,19 @@ export async function mintDeviceApiKey(
     })
   })
 
-  // Seed the per-(device, version) history at mint time so a fresh install is
-  // counted before its first heartbeat. Same helper as the heartbeat and the
-  // proxy touch — one insert point for every surface that reports a version.
-  await recordDeviceVersionEvent(
-    {
-      deviceId: apiKey.deviceId,
-      version: deviceAppVersion,
-      platform: devicePlatform,
-      seenAt: apiKey.createdAt ?? new Date(),
-    },
-    args.prisma as unknown as DeviceVersionEventClient,
-  )
+  // Seed both analytics rows at mint time so a fresh install is counted before
+  // its first heartbeat. Same helpers as the heartbeat and the proxy touch —
+  // one insert point for every surface that reports a version or a day.
+  const analyticsClient = args.prisma as unknown as DeviceAnalyticsClient
+  const mintedAt = apiKey.createdAt ?? new Date()
+  const touch = {
+    deviceId: apiKey.deviceId,
+    version: deviceAppVersion,
+    platform: devicePlatform,
+    seenAt: mintedAt,
+  }
+  await recordDeviceVersionEvent(touch, analyticsClient)
+  await recordDeviceActiveDay(touch, analyticsClient)
 
   return { fullKey, apiKey, keyPrefix }
 }

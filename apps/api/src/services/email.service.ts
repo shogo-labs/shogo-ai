@@ -9,6 +9,7 @@
 
 import { createEmail, createEmailOptional, type IEmailService } from '@shogo-ai/sdk/email/server'
 import { renderPriceChangeEmail, type PriceChangeEmailParams } from './email-templates/price-change'
+import { TRIAL_MAX_SEATS } from '../config/usage-plans'
 
 const APP_NAME = process.env.APP_NAME || 'Shogo'
 
@@ -168,6 +169,22 @@ export async function sendEmailVerificationEmail(params: {
 }
 
 /**
+ * Send a 6-digit sign-in code (SHO-613). The passwordless path for in-app
+ * browsers, where Google's OAuth is refused and a magic link would land in a
+ * different browser from the one the visitor is in.
+ */
+export async function sendVerificationCodeEmail(params: {
+  to: string
+  otp: string
+  expiresIn?: string
+}): Promise<{ success: boolean; error?: string }> {
+  return sendTemplateEmail('email-otp', params.to, {
+    otp: params.otp,
+    expiresIn: params.expiresIn || '10 minutes',
+  })
+}
+
+/**
  * Send a project invitation email
  */
 export async function sendProjectInviteEmail(params: {
@@ -251,19 +268,58 @@ export async function sendTrialEndingEmail(params: {
 
 /**
  * Tell the owner their trial checkout was cancelled because the card or account
- * already used a free trial, so they can subscribe without one. Nothing was
- * charged. Requires a `trial-unavailable` template on the email provider.
+ * already used a free trial, because the card is prepaid, or because it asked
+ * for more seats than a trial may hold, so they can subscribe without one.
+ * Nothing was charged. Requires a `trial-unavailable` template on the email
+ * provider; `reason`/`reasonMessage` let it explain why.
  */
 export async function sendTrialUnavailableEmail(params: {
   to: string
   workspaceName: string
   planName: string
   dashboardUrl: string
+  /**
+   * `blocked_duplicate_card` | `blocked_duplicate_user` |
+   * `blocked_duplicate_network` | `blocked_prepaid_card` | `blocked_seat_limit`
+   * for a trial, `solo_founder_prepaid` for a refunded Solo Founder purchase.
+   */
+  reason?: string | null
+  /** Override the subject/heading (the Solo Founder refund reuses this template). */
+  subjectLine?: string
+  heading?: string
+  /** Override what the body says happened to the money. */
+  chargeLine?: string
+  /** Override the explanation body. */
+  reasonMessage?: string
 }): Promise<{ success: boolean; error?: string }> {
+  const reasonMessage =
+    params.reasonMessage ??
+    (params.reason === 'solo_founder_prepaid'
+      ? "Prepaid cards can't be used for the Solo Founder offer, so we cancelled the subscription and refunded your payment in full. You can buy it again with a credit or debit card."
+      : params.reason === 'blocked_prepaid_card'
+        ? "Free trials need a debit or credit card — prepaid cards can't start a trial. You can still upgrade with this card, or start the trial with a different card."
+        : params.reason === 'blocked_seat_limit'
+          ? `Free trials include up to ${TRIAL_MAX_SEATS} seats. Start a paid plan to add more, or start the trial again with ${TRIAL_MAX_SEATS} seats or fewer.`
+          : params.reason === 'blocked_duplicate_network'
+            ? "A free trial has already been started from this network. You can still subscribe without a trial."
+            : 'This card or account has already used a free trial. You can still subscribe without a trial.')
   return sendTemplateEmail('trial-unavailable', params.to, {
     workspaceName: params.workspaceName,
     planName: params.planName,
     dashboardUrl: params.dashboardUrl,
+    reason: params.reason ?? null,
+    reasonMessage,
+    ...(params.subjectLine
+      ? { subjectLine: params.subjectLine }
+      : { subjectLine: `Your ${params.workspaceName} trial could not be started` }),
+    ...(params.heading ? { heading: params.heading } : {}),
+    chargeLine:
+      params.chargeLine ??
+      (params.reason === 'solo_founder_prepaid'
+        // The offer charged the card and then refunded it, so the trial copy
+        // ("nothing was charged") would contradict the paragraph above it.
+        ? 'We charged your card and refunded it in full.'
+        : 'Nothing was charged.'),
   })
 }
 
@@ -446,7 +502,7 @@ export async function sendBuildReadyEmail(params: {
   projectName: string
   summary: string
   projectUrl: string
-  preferencesUrl: string
+  unsubscribeUrl: string
 }): Promise<{ success: boolean; error?: string }> {
   return sendTemplateEmail(
     'build-ready',
@@ -455,11 +511,11 @@ export async function sendBuildReadyEmail(params: {
       projectName: params.projectName,
       summary: params.summary,
       projectUrl: params.projectUrl,
-      preferencesUrl: params.preferencesUrl,
+      unsubscribeUrl: params.unsubscribeUrl,
     },
     {
       headers: {
-        'List-Unsubscribe': `<${params.preferencesUrl}>`,
+        'List-Unsubscribe': `<${params.unsubscribeUrl}>`,
         'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
       },
     },
@@ -475,7 +531,7 @@ export async function sendCreditsResetEmail(params: {
   projectName: string
   resetAt: string
   continueUrl: string
-  preferencesUrl: string
+  unsubscribeUrl: string
 }): Promise<{ success: boolean; error?: string }> {
   return sendTemplateEmail(
     'credits-reset',
@@ -484,14 +540,91 @@ export async function sendCreditsResetEmail(params: {
       projectName: params.projectName,
       resetAt: params.resetAt,
       continueUrl: params.continueUrl,
-      preferencesUrl: params.preferencesUrl,
+      unsubscribeUrl: params.unsubscribeUrl,
     },
     {
       headers: {
-        'List-Unsubscribe': `<${params.preferencesUrl}>`,
+        'List-Unsubscribe': `<${params.unsubscribeUrl}>`,
         'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
       },
     },
+  )
+}
+
+/**
+ * Send the abandoned-checkout recovery email (SHO-615). Once per user per plan,
+ * ever — the caller (the `checkout.session.expired` webhook) enforces that with
+ * the lifecycle ledger, not this function.
+ */
+export async function sendAbandonedCheckoutEmail(params: {
+  to: string
+  planName: string
+  /** "monthly" or "annual", spelled for the body. */
+  intervalLabel: string
+  /** "7-day trial" or "upgrade". */
+  offerNoun: string
+  resumeUrl: string
+  unsubscribeUrl: string
+}): Promise<{ success: boolean; error?: string }> {
+  return sendTemplateEmail(
+    'abandoned-checkout',
+    params.to,
+    {
+      planName: params.planName,
+      intervalLabel: params.intervalLabel,
+      offerNoun: params.offerNoun,
+      resumeUrl: params.resumeUrl,
+      unsubscribeUrl: params.unsubscribeUrl,
+    },
+    {
+      headers: {
+        'List-Unsubscribe': `<${params.unsubscribeUrl}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+    },
+  )
+}
+
+/**
+ * Send the once-only "your idea is still waiting" nudge (SHO-615), 24h after a
+ * signup that created no project. `prompt` quotes their onboarding idea when the
+ * job recovered one; without it, the example-prompts variant goes out.
+ */
+export async function sendFirstBuildNudgeEmail(params: {
+  to: string
+  prompt: string | null
+  examples: string[]
+  continueUrl: string
+  unsubscribeUrl: string
+}): Promise<{ success: boolean; error?: string }> {
+  const headers = {
+    'List-Unsubscribe': `<${params.unsubscribeUrl}>`,
+    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+  }
+  if (params.prompt) {
+    return sendTemplateEmail(
+      'first-build-nudge',
+      params.to,
+      {
+        prompt: params.prompt,
+        continueUrl: params.continueUrl,
+        unsubscribeUrl: params.unsubscribeUrl,
+      },
+      { headers },
+    )
+  }
+  const [example1 = '', example2 = '', example3 = ''] = params.examples
+  return sendTemplateEmail(
+    'first-build-nudge-examples',
+    params.to,
+    {
+      example1,
+      example2,
+      example3,
+      continueUrl: params.continueUrl,
+      unsubscribeUrl: params.unsubscribeUrl,
+    },
+    { headers },
   )
 }
 

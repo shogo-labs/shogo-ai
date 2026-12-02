@@ -10,8 +10,9 @@
  * row itself, notifications, affiliate enrollment, etc.).
  *
  * Resolution order:
- *   1. Self routes (`/api/onboarding/complete`, `/api/users/me/attribution`,
- *      `/api/affiliates/me/*`) — always the session user.
+ *   1. Self routes (`/api/onboarding/complete`, `/api/onboarding/intent`,
+ *      `/api/users/me/attribution`, `/api/affiliates/me/*`) — always the
+ *      session user.
  *   2. `/api/users/:id` — the id *is* the user id (`/api/users/me` and the bare
  *      collection fall back to the session user).
  *   3. A user-owned resource by id (`/api/notifications/:id` → that row's
@@ -45,6 +46,7 @@ const RESERVED_RESOURCE_IDS = new Set(['me', 'import', 'validate', 'heartbeat'])
  */
 const SELF_ROUTE_PREFIXES = [
   '/api/onboarding/complete',
+  '/api/onboarding/intent',
   '/api/me/buddy',
   '/api/users/me/attribution',
   '/api/affiliates/me/',

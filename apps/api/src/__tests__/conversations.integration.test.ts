@@ -149,6 +149,41 @@ describe('conversations and access', () => {
     expect(list.json.messages.filter((m: any) => m.blocks?.type === 'membership')).toHaveLength(1)
   })
 
+  test('removing a member keeps who removed whom, for the people still in the channel', async () => {
+    const created = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/conversations`, {
+      name: 'client-nubank-col', kind: 'private',
+    })
+    const id = created.json.conversation.id
+    await call(seed.owner, 'POST', `/conversations/${id}/members`, { userIds: [seed.member] })
+
+    const convo = (await call(seed.owner, 'GET', `/conversations/${id}`)).json.conversation
+    const membershipId = convo.members.find((m: any) => m.userId === seed.member).id
+    const removed = await call(seed.owner, 'DELETE', `/conversations/${id}/members/${membershipId}`)
+    expect(removed.status).toBe(200)
+
+    const list = await call(seed.owner, 'GET', `/conversations/${id}/messages`)
+    const notices = list.json.messages.filter((m: any) => m.blocks?.type === 'membership')
+    expect(notices).toHaveLength(2)
+    const notice = notices.at(-1)
+    expect(notice.authorType).toBe('system')
+    expect(notice.text).toBe('member was removed from 🔒 client-nubank-col by owner.')
+    expect(notice.blocks.removedUserIds).toEqual([seed.member])
+    expect(notice.blocks.removedById).toBe(seed.owner)
+  })
+
+  test('leaving leaves a line behind that names nobody as the remover', async () => {
+    const created = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/conversations`, { name: 'rotating' })
+    const id = created.json.conversation.id
+    await call(seed.owner, 'POST', `/conversations/${id}/members`, { userIds: [seed.member] })
+    expect((await call(seed.member, 'POST', `/conversations/${id}/leave`)).status).toBe(200)
+
+    const list = await call(seed.owner, 'GET', `/conversations/${id}/messages`)
+    const notice = list.json.messages.filter((m: any) => m.blocks?.type === 'membership').at(-1)
+    expect(notice.text).toBe('member left #rotating.')
+    expect(notice.blocks.leftUserIds).toEqual([seed.member])
+    expect(notice.blocks.removedById).toBeUndefined()
+  })
+
   test('the notice mentions nobody, so it raises no badge', async () => {
     const created = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/conversations`, { name: 'quiet' })
     const id = created.json.conversation.id
@@ -479,25 +514,16 @@ describe('@agent threads', () => {
     expect(seeded).toContain('summarize the invoices')
   })
 
-  test('the workspace agent gets a workspace session; agent DMs reply without an @mention', async () => {
+  test('a message to the workspace agent opens a workspace chat, not a DM', async () => {
     const dm = await call(seed.owner, 'POST', `/workspaces/${seed.workspaceId}/dms`, { agent: { projectId: null } })
-    expect(dm.json.conversation.kind).toBe('dm')
-    await call(seed.owner, 'POST', `/conversations/${dm.json.conversation.id}/messages`, { text: 'what is on my plate?' })
-    const reply = await waitFor(async () => {
-      const row = await db.conversationMessage.findFirst({
-        where: { conversationId: dm.json.conversation.id, authorType: 'agent', agentStatus: 'done' },
-      })
-      return row
-    })
-    expect(reply.threadRootId).toBeNull()
-    const session = await db.chatSession.findUnique({ where: { id: reply.agentSessionId } })
-    expect(session.contextType).toBe('workspace')
-    expect(session.workspaceId).toBe(seed.workspaceId)
-    expect(invocations[0].projectId).toBeNull()
-
-    const listed = (await call(seed.owner, 'GET', `/workspaces/${seed.workspaceId}/conversations`))
-      .json.conversations.find((c: any) => c.id === dm.json.conversation.id)
-    expect(listed.participants).toEqual([{ type: 'agent', projectId: null, name: 'Shogo' }])
+    // The agent-DM surface is gone: the client is told which chat to open (SHO-412).
+    expect(dm.status).toBe(410)
+    expect(dm.json.error.code).toBe('moved_to_project_chat')
+    const chat = await db.chatSession.findUnique({ where: { id: dm.json.chatSessionId } })
+    expect(chat.contextType).toBe('workspace')
+    expect(chat.workspaceId).toBe(seed.workspaceId)
+    expect(chat.createdByUserId).toBe(seed.owner)
+    expect(chat.inferredName).toBe('Shogo')
   })
 
   test('agent members with keyword triggers reply to matching top-level messages only', async () => {
@@ -577,9 +603,14 @@ describe('agent channel tools', () => {
       user: member.email, text: 'Can you approve the refund?',
     })
     expect(dm.status).toBe(201)
-    const convo = await call(seed.member, 'GET', `/conversations/${dm.json.message.conversationId}`)
-    expect(convo.status).toBe(200)
-    expect(convo.json.conversation.members.some((m: any) => m.type === 'agent' && m.projectId === seed.projectId)).toBe(true)
+    // An agent's message to a person lands in that person's chat with the agent
+    // — a project chat — not in a DM conversation (SHO-412).
+    const chat = await db.chatSession.findUnique({ where: { id: dm.json.message.conversationId } })
+    expect(chat.directKey).toBe(`a:${seed.workspaceId}:${seed.member}:${seed.projectId}`)
+    expect(chat.createdByUserId).toBe(seed.member)
+    const delivered = await db.chatMessage.findFirst({ where: { sessionId: chat.id, role: 'assistant' } })
+    expect(delivered.content).toBe('Can you approve the refund?')
+    expect(dm.json.message.url).toContain(`/project-chat/${seed.projectId}`)
 
     const delegated = await call(null, 'POST', `/internal/workspaces/${seed.workspaceId}/agent-channels/dm`, {
       user: member.email,

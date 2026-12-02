@@ -13,15 +13,17 @@
  * with an Agent Gateway that makes the configured agent "alive."
  */
 
-import { resolve, dirname, join, extname, basename } from 'path'
+import { resolve, dirname, join, extname, basename, isAbsolute, relative, sep } from 'path'
 import { tmpdir } from 'os'
 import { emitLogToSink } from '@shogo-ai/sdk/logger'
 import { sanitizeRuntimeLineForSignoz } from './signoz-safe-log'
 import { createBufferedTurns, type PipelineCallHooks, type PipelineCallOptions, type PipelineCallResult } from './buffered-turn'
 import { StreamRegistry, DEFAULT_STREAM_ORPHAN_TTL_MS } from './stream-registry'
+import { guestBusy } from './runtime-busy'
 import { describeTurn } from './turn-status'
 import { RepoAdoptGate, isWorkspaceNeutralRequest } from './repo-adopt-gate'
 import { shouldFlushGitBeforeExport } from './git-export-policy'
+import { lfsPushFailureBody } from './lfs-failure-body'
 import {
   existsSync,
   readFileSync,
@@ -39,6 +41,10 @@ import {
   appendFileSync,
 } from 'fs'
 import { hydrateWorkspaceMembers, type MemberSync } from './workspace-hydration'
+import {
+  getWorkspaceRootSecretsSync,
+  type WorkspaceRootSecretSync,
+} from './workspace-secrets-sync'
 import {
   resolveMemberTechStackId,
   applyMemberTechStackMarker,
@@ -60,6 +66,7 @@ import {
 import { LiveTurnGate } from './live-turn-wait'
 import { handleWorkspaceDriveOp, readWorkspaceDriveUsage, type DriveOp } from './workspace-drive'
 import type { TurnOrigin } from './gateway'
+import type { Context } from 'hono'
 import {
   createRuntimeApp, traceOperation,
   initializeS3Sync,
@@ -96,6 +103,10 @@ import {
   ensureLfsRepoSetup,
   autoTrackLargeFiles,
   lfsPushAll,
+  lfsPushIncremental,
+  lfsPushedTips,
+  LfsPushError,
+  LfsPushRunner,
   lfsPull,
   lfsRemoteConfigFromEnv,
   migrateOffloadedAssetsToLfs,
@@ -104,8 +115,12 @@ import {
   checkGitUsable,
   type CloudSyncMode,
   wrapSseStreamWithKeepalive,
+  assertStandaloneEnv,
+  isStandalone,
+  pinnedAgentModel,
 } from '@shogo/shared-runtime'
 import { traceStream } from '@shogo/shared-runtime/stream-trace'
+import { reconcileRepoHistory } from '@shogo/shared-runtime/repo-reconcile'
 import {
   buildRepoBundle,
   materializeRepoFromBundles,
@@ -129,6 +144,7 @@ import {
   resolveWorkspaceTechStackId,
   applyEnvTechStackMarker,
   refreshTechStackMarker,
+  warnOnTechStackDrift,
 } from './workspace-defaults'
 import {
   applyTechStackChange,
@@ -153,8 +169,6 @@ import { runtimeDiagnosticsRoutes } from './runtime-diagnostics-routes'
 import { runtimeLspRoutes } from './runtime-lsp-routes'
 import { computePublishedReadiness } from './published-readiness'
 import { ensureDurableTaskLogs } from './task-log-durability'
-import { resolveDistFile, staticAssetCacheControl, shouldServeSpaFallback } from './static-asset-cache'
-import { SkillServerManager } from './skill-server-manager'
 import { runtimeTerminalRoutes } from './runtime-terminal-routes'
 import { createPtyWsHandlers, handlePtyUpgrade } from './pty-ws-handler'
 import {
@@ -172,7 +186,8 @@ import {
   type PortBridgeWsData,
   type PortHttpWsData,
 } from './port-bridge'
-import { deriveApiUrl, getInternalHeaders, postCheckpointRecord, postCheckpointShaRemap, postWorkspaceNotification, postWorktreeStatus, postPlanMirror } from './internal-api'
+import { deriveApiUrl, derivePublicApiUrl, fetchWorkItemBranches, getInternalHeaders, postCheckpointRecord, postCheckpointShaRemap, postWorkspaceNotification, postWorktreeStatus, postPlanMirror } from './internal-api'
+import { pruneClosedCardTmpWorktrees, sweepTmpHygiene, tmpHygieneRoots, type CardBranchRef, type CardBranchIndex } from './tmp-hygiene'
 import { acceptsAppToolToken } from './app-runtime-token'
 import {
   detachMemberFromRootRepo,
@@ -181,6 +196,7 @@ import {
   type GitHubWorkspaceOpInput,
 } from './github-workspace-git'
 import { isHostMediatedDurability } from './host-durability'
+import { noteRepoExportFailed, noteRepoExportSucceeded } from './repo-durability-prompt'
 import { executeRemoteTool } from './remote-tools'
 import { guardRemoteDeviceCall, remoteDeviceApprovalCategory } from './remote-device-guard'
 import {
@@ -190,7 +206,7 @@ import {
 import { executeRemoteImport } from './project-transfer'
 import { clearGitHubCliEnvCache } from './github-cli-credentials'
 import { HistoryIndex } from './history-index'
-import { WORKTREE_BRANCH_PREFIX } from '@shogo/shared-runtime'
+import { WORKTREE_BRANCH_PREFIX, TECH_STACK_REGISTRY } from '@shogo/shared-runtime'
 import { initTrustResolver, refreshTrust } from './trust-resolver'
 import {
   isWorkspaceRuntimeMode,
@@ -227,10 +243,11 @@ import {
 } from './workspace-members'
 import { startWorkspaceRootSync } from './workspace-root-sync'
 import { seedEmptyChatSession } from './file-attachment-utils'
-import { parseHistorySeed } from './history-seed'
+import { parseHistorySeed, seedEmptySessionFromHistory } from './history-seed'
+import { modelDowngradeNotice, parseModelDowngrade } from './model-downgrade'
 import { fileURLToPath } from 'url'
 import { WebChatAdapter } from './channels/webchat'
-import { WebhookAdapter } from './channels/webhook'
+import { WebhookAdapter, generateWebhookSecret } from './channels/webhook'
 import { pushCanvasRuntimeError, getCanvasRuntimeErrors, clearCanvasRuntimeErrors } from './canvas-runtime-errors'
 import { recordCanvasRuntimeErrorEscaped } from './canvas-slo'
 import {
@@ -250,6 +267,7 @@ import {
   resolveReferenceAttachment,
 } from './upload-attachments'
 import { chatAttachmentRoutes } from './chat-attachment-routes'
+import { maxRequestBodyBytes } from './request-body-limit'
 import { buildIdeContext, buildReferencedContext } from './reference-context'
 import { maybeRunInteractive } from './interactive/entry'
 import { evaluateServerBacked } from './published-detect'
@@ -270,6 +288,20 @@ const MONOREPO_ROOT = resolve(__dirname, '../../..')
 // =============================================================================
 // Configuration
 // =============================================================================
+
+// Standalone mode (`SHOGO_STANDALONE=1`): a partner runs this runtime on its own
+// cluster with no Shogo API behind it. Validate the contract before anything
+// else reads the env, so a misconfigured pod fails once with one message naming
+// every missing variable instead of booting into a half-working state.
+if (isStandalone()) {
+  assertStandaloneEnv()
+  if (!process.env.PROJECT_ID) process.env.PROJECT_ID = 'standalone'
+  const pin = pinnedAgentModel()
+  console.log(
+    `[agent-runtime] standalone mode: no Shogo API, model pinned to ${pin?.provider}:${pin?.id}, ` +
+      `project=${process.env.PROJECT_ID}`,
+  )
+}
 
 let WORKSPACE_DIR = process.env.WORKSPACE_DIR || process.env.AGENT_DIR || process.env.PROJECT_DIR || '/app/workspace'
 if (applyGitSafeDirectoryEnv()) {
@@ -500,6 +532,13 @@ let publishedDataSyncInstance: PublishedDataSync | null = null
 let workspaceMemberSyncs: Map<string, import('@shogo/shared-runtime').S3Sync> = new Map()
 
 /**
+ * Keeps the workspace root's `.env*` in the API's encrypted store (SHO-384).
+ * Null unless the API attached one — desktop and metal runtimes keep their root
+ * on disk (desktop) or in the home archive (metal).
+ */
+let workspaceRootSecretSync: WorkspaceRootSecretSync | null = null
+
+/**
  * Whether real Git LFS is active for this pod. Scoped to `git_only` (the
  * pod-owned default): the LFS object-offload step is wired into that mode's
  * `afterCommit` durability path, and LFS attributes are only written for
@@ -509,6 +548,54 @@ let workspaceMemberSyncs: Map<string, import('@shogo/shared-runtime').S3Sync> = 
  */
 function isLfsActive(): boolean {
   return resolveCloudSyncMode() === 'git_only'
+}
+
+/**
+ * The LFS push runs as a background job keyed by the export's target tips and
+ * HEAD (SHO-442). A media-heavy push takes minutes; the host's export request
+ * is bounded at 60 s. Joining the same job on the next request means a slow
+ * push finishes once instead of restarting from zero on every save.
+ */
+const lfsPushRunner = new LfsPushRunner({ logger: console })
+
+/** How long an export request waits for the push before answering 202. */
+const LFS_PUSH_WAIT_MS = 20_000
+
+/**
+ * Start (or join) the push for this export and wait up to `waitMs`.
+ * `'pending'` means the job is still running: the caller answers 202 and the
+ * host retries, joining the same job.
+ */
+async function awaitLfsPush(
+  dir: string,
+  tips: string[] | null,
+  waitMs: number,
+): Promise<{ state: 'done' | 'failed' | 'pending'; job: import('@shogo/shared-runtime').LfsPushJob } | null> {
+  if (!isLfsActive() || !existsSync(join(dir, '.git'))) return null
+  const cfg = lfsRemoteConfigFromEnv(dir)
+  if (!cfg) return null
+  const job = await lfsPushRunner.run(cfg, tips)
+  const state = await lfsPushRunner.settle(job, waitMs)
+  return { state, job }
+}
+
+/**
+ * Push this repo's new LFS objects for a save, through the SAME runner the
+ * `/pool/export*` routes use, and answer whether the bytes are now durable.
+ *
+ * It used to call `lfsPushAll` directly (SHO-531): `tips: null`, outside the
+ * runner, so a save and a host export each ran a full-history scan plus a full
+ * push, concurrently, on a 2 vCPU guest. Now the tips come from the repo's own
+ * pushed-tips marker (so `rev-list` walks only the commits since the last
+ * successful push) and the runner makes the export join this job instead of
+ * starting a second one.
+ */
+async function pushLfsForSave(dir: string): Promise<boolean> {
+  if (!isLfsActive() || !existsSync(join(dir, '.git'))) return false
+  const cfg = lfsRemoteConfigFromEnv(dir)
+  if (!cfg) return false
+  const push = await awaitLfsPush(dir, lfsPushedTips(dir), LFS_PUSH_WAIT_MS)
+  return push?.state === 'done'
 }
 
 /**
@@ -526,8 +613,7 @@ function isLfsActive(): boolean {
 async function persistDurableRepo(): Promise<{ ok: boolean; changed: boolean; reason?: string }> {
   if (isHostMediatedDurability()) {
     if (isLfsActive()) {
-      const lfsCfg = lfsRemoteConfigFromEnv(WORKSPACE_DIR)
-      if (lfsCfg) await lfsPushAll(lfsCfg)
+      s3SyncInstance?.setLfsObjectsDurable(await pushLfsForSave(WORKSPACE_DIR))
     }
     // LFS bytes are offloaded via the API; the host packs `.git` on export.
     return { ok: true, changed: false, reason: 'host-mediated' }
@@ -536,8 +622,10 @@ async function persistDurableRepo(): Promise<{ ok: boolean; changed: boolean; re
   if (!repoCfg) return { ok: true, changed: false, reason: 'no-store-config' }
   let excludeLfsObjects = false
   if (isLfsActive()) {
-    const lfsCfg = lfsRemoteConfigFromEnv(WORKSPACE_DIR)
-    if (lfsCfg) excludeLfsObjects = await lfsPushAll(lfsCfg)
+    excludeLfsObjects = await pushLfsForSave(WORKSPACE_DIR)
+    // The same "bytes are durable now" fact decides whether the project
+    // archive may store LFS files as pointer text (SHO-478).
+    s3SyncInstance?.setLfsObjectsDurable(excludeLfsObjects)
   }
   return persistRepoToStore(WORKSPACE_DIR, repoCfg, { excludeLfsObjects })
 }
@@ -938,7 +1026,13 @@ const { app, state, logTiming } = await createRuntimeApp({
     // pin is what stopped an expired AI-proxy token from ever refreshing on
     // metal (SHO-348).
     const liveStreams = streamRegistry.liveCount()
-    const busy = work.turns + work.tasks + liveStreams > 0
+    const busy = guestBusy({ turns: work.turns, tasks: work.tasks, liveStreams })
+    // A merged workspace runtime keeps its projects' repos in subfolders and
+    // never has a root `.git`, and a runtime whose repo was dropped has none
+    // either. Reporting a HEAD it can never export refused that VM for
+    // durability on every sweep, forever (SHO-540).
+    const repoPresent = existsSync(join(WORKSPACE_DIR, '.git'))
+    if (!repoPresent) cachedRepoHeadSha = null
     return {
       activeSessions: stats.length,
       lastActivityAt: lastSessionActivity,
@@ -948,7 +1042,8 @@ const { app, state, logTiming } = await createRuntimeApp({
       activeTurns: work.turns,
       activeTasks: work.tasks,
       activeChildren: work.children ?? 0,
-      repoHeadSha: cachedRepoHeadSha,
+      repoHeadSha: repoPresent ? cachedRepoHeadSha : null,
+      repoPresent,
       previewHealth: safePreviewHealth(),
     }
   },
@@ -1406,11 +1501,20 @@ if (typeof (streamReaperTimer as any)?.unref === 'function') (streamReaperTimer 
 WhatsAppAdapter.registerWebhookRoutes(app)
 
 // Register Webhook/HTTP channel routes
-WebhookAdapter.registerRoutes(app, () => {
-  if (!agentGateway) return null
-  const adapter = agentGateway.getChannel('webhook')
-  return adapter && adapter.getStatus().connected ? adapter as any : null
-})
+WebhookAdapter.registerRoutes(
+  app,
+  () => {
+    if (!agentGateway) return null
+    const adapter = agentGateway.getChannel('webhook')
+    return adapter && adapter.getStatus().connected ? adapter as any : null
+  },
+  (correlationId: string) => {
+    const projectId = process.env.PROJECT_ID
+    const publicApiUrl = derivePublicApiUrl()
+    if (!publicApiUrl || !projectId) return null
+    return `${publicApiUrl}/api/projects/${projectId}/agent-proxy/agent/channels/webhook/outbox/${encodeURIComponent(correlationId)}`
+  },
+)
 
 // Hot-connect a channel at runtime (called by MCP tool after writing config.json)
 app.post('/agent/channels/hot-connect', async (c) => {
@@ -1484,6 +1588,26 @@ app.get('/agent/status', (c) => {
     const entry = (status as any).channels.find((ch: any) => ch.type === 'webchat')
     if (entry) {
       entry.metadata = { ...(entry.metadata ?? {}), widgetKey: webchatKey }
+    }
+  }
+  // Webhook: expose secret + public URLs in owner-only status (never on public
+  // health endpoint). Follows the widgetKey pattern above (SHO-462).
+  const webhookAdapter = agentGateway?.getChannel('webhook') as WebhookAdapter | undefined
+  const webhookSecret = webhookAdapter?.getSecret()
+  if (webhookSecret && Array.isArray((status as any).channels)) {
+    const entry = (status as any).channels.find((ch: any) => ch.type === 'webhook')
+    if (entry) {
+      const projectId = process.env.PROJECT_ID
+      const publicApiUrl = derivePublicApiUrl()
+      const proxyBase = publicApiUrl && projectId
+        ? `${publicApiUrl}/api/projects/${projectId}/agent-proxy`
+        : null
+      entry.metadata = {
+        ...(entry.metadata ?? {}),
+        webhookSecret,
+        incomingUrl: proxyBase ? `${proxyBase}/agent/channels/webhook/incoming` : null,
+        outboxBaseUrl: proxyBase ? `${proxyBase}/agent/channels/webhook/outbox/` : null,
+      }
     }
   }
   return c.json(status)
@@ -1726,6 +1850,87 @@ app.post('/agent/worktrees/:chatSessionId/merge', async (c) => {
   }
 })
 
+// ── `.tmp` hygiene (SHO-607) ────────────────────────────────────────────────
+//
+// Agent checkouts under `.tmp` are pruned when their card closes and by a
+// sweep 10 min after boot, then every 6 h. Both are off the readiness path:
+// every git call is an async spawn and every fs call is `fs/promises`.
+
+/** Project dirs whose `.tmp` this runtime owns; folder-linked projects excluded. */
+function tmpHygieneScopeRoots(): string[] {
+  return tmpHygieneRoots({
+    workspaceDir: WORKSPACE_DIR,
+    workingMode: WORKING_MODE,
+    isWorkspaceRuntime: IS_WORKSPACE_RUNTIME,
+    projectIds: WORKSPACE_RUNTIME_PROJECT_IDS,
+    mounts: parseWorkspaceMounts(),
+  })
+}
+
+async function loadCardBranchIndex(): Promise<CardBranchIndex | null> {
+  const workspaceId = process.env.WORKSPACE_ID
+  if (!workspaceId || !deriveApiUrl()) return null
+  const result = await fetchWorkItemBranches(workspaceId)
+  if (!result.ok || !result.data) {
+    console.warn(`[tmp-hygiene] card branch index unavailable: ${result.error ?? 'no data'}`)
+    return null
+  }
+  return result.data as CardBranchIndex
+}
+
+/**
+ * `POST /agent/tmp-hygiene/prune { card }` — called by the API when a card
+ * enters a closed column. The runtime re-reads every open card before removing
+ * anything, so another open card's worktree is never collateral.
+ */
+app.post('/agent/tmp-hygiene/prune', async (c) => {
+  const body = await c.req.json().catch(() => null) as { card?: CardBranchRef } | null
+  const card = body?.card
+  if (!card || typeof card.key !== 'string' || !Array.isArray(card.prs)) {
+    return c.json({ error: 'card { key, number, branch, prs } is required' }, 400)
+  }
+  try {
+    const report = await pruneClosedCardTmpWorktrees({
+      roots: tmpHygieneScopeRoots(),
+      card,
+      loadCardBranches: loadCardBranchIndex,
+    })
+    return c.json({ removed: report.removed, kept: report.kept, deferred: report.deferred, errors: report.errors })
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'tmp hygiene failed' }, 500)
+  }
+})
+
+let tmpHygieneRunning = false
+
+/** One sweep, skipped while a turn holds this runtime. */
+async function runTmpHygieneSweep(): Promise<void> {
+  if (tmpHygieneRunning) return
+  if (state.isPoolMode && !state.poolAssigned) return
+  if (streamRegistry.liveCount() > 0) return
+  tmpHygieneRunning = true
+  try {
+    await sweepTmpHygiene({
+      roots: tmpHygieneScopeRoots(),
+      loadCardBranches: loadCardBranchIndex,
+    })
+  } catch (err: any) {
+    console.warn(`[tmp-hygiene] sweep failed: ${err?.message ?? err}`)
+  } finally {
+    tmpHygieneRunning = false
+  }
+}
+
+/** First sweep 10 min after boot (past the startup burst), then every 6 h. */
+function scheduleTmpHygiene(): void {
+  const first = setTimeout(() => { void runTmpHygieneSweep() }, 10 * 60_000)
+  const every = setInterval(() => { void runTmpHygieneSweep() }, 6 * 60 * 60_000)
+  // Never keep the process alive just to sweep scratch.
+  const unref = (timer: unknown) => (timer as { unref?: () => void }).unref?.()
+  unref(first)
+  unref(every)
+}
+
 // Channel connect — persist to config.json and hot-connect via the gateway
 app.post('/agent/channels/connect', async (c) => {
   if (!agentGateway) {
@@ -1791,6 +1996,12 @@ app.post('/agent/channels/connect', async (c) => {
       const savedWebchat = fileConfig.channels.find((ch: any) => ch.type === 'webchat')?.config
       channelConfig.widgetSecret = resolveWebchatWidgetSecret(channelConfig, savedWebchat)
     }
+    if (type === 'webhook') {
+      // Keep or generate the secret — reconnecting must not rotate it (SHO-462).
+      const { resolveChannelSecret } = await import('./channels/channel-secret')
+      const savedWebhook = fileConfig.channels.find((ch: any) => ch.type === 'webhook')?.config
+      channelConfig.secret = resolveChannelSecret(channelConfig, savedWebhook, 'secret', generateWebhookSecret)
+    }
     const channelEntry = { type, config: channelConfig, model: channelModel }
     const existing = fileConfig.channels.findIndex((ch: any) => ch.type === type)
     if (existing >= 0) {
@@ -1808,6 +2019,7 @@ app.post('/agent/channels/connect', async (c) => {
       type,
       message: `${type} channel connected`,
       ...(type === 'webchat' ? { widgetKey: channelConfig.widgetSecret } : {}),
+      ...(type === 'webhook' ? { secret: channelConfig.secret } : {}),
     })
   } catch (error: any) {
     return c.json({ error: error.message || `Failed to connect ${type}` }, 500)
@@ -2148,39 +2360,31 @@ app.post('/agent/chat', async (c) => {
       console.log(`[AgentRuntime][chat] seeded ${seeded} history message(s) for session ${chatSessionKey}`)
     }
   }
-  // A server-initiated turn (background-task wake, queued message, scheduled
-  // run, team-chat dispatch) carries exactly one message, so the block above
-  // never runs and a session with no local copy starts from the wake note
-  // alone. The API sends the conversation it already stores as `historySeed`
-  // for exactly that case (SHO-137).
+  // A one-message turn is the normal shape of an app send now: the client posts
+  // only the message being sent, and the API attaches the conversation it
+  // already stores as `historySeed` (SHO-402). The seed is applied only to a
+  // session that holds nothing — a warm session is never re-seeded (SHO-137).
   if (allMessages.length <= 1) {
     const seed = parseHistorySeed(body.historySeed)
-    const restored = seed && (sessionManager.get(chatSessionKey)?.messages.length ?? 0) === 0
-    if (seed && restored) {
-      const seeded = seedEmptyChatSession(
-        sessionManager,
-        chatSessionKey,
-        seed.messages.map((m) => ({ role: m.role, parts: [{ type: 'text', text: m.text }] })),
-        { label: 'chat_history' },
+    const { restored, summary } = seedEmptySessionFromHistory(seed, {
+      messageCount: () => sessionManager.get(chatSessionKey)?.messages.length ?? 0,
+      appendSeed: (messages) =>
+        seedEmptyChatSession(
+          sessionManager,
+          chatSessionKey,
+          messages.map((m) => ({ role: m.role, parts: [{ type: 'text', text: m.text }] })),
+          { label: 'chat_history' },
+        ),
+      currentSummary: () => sessionManager.get(chatSessionKey)?.compactedSummary ?? null,
+      setSummary: (value) => {
+        sessionManager.setCompactedSummary(chatSessionKey, value, { replace: true })
+      },
+    })
+    if (restored > 0 || summary) {
+      console.log(
+        `[AgentRuntime][chat] restored ${restored} message(s) and ${summary ? 'a summary' : 'no summary'} ` +
+          `from historySeed for session ${chatSessionKey}`,
       )
-      if (seed.summary) {
-        // The durable summary must win over a runtime copy that covers less.
-        // The runtime has no watermark of its own (its counts are not the
-        // API's `ChatMessage` counts), so the comparable signal is coverage:
-        // a longer durable block folds more of the conversation. Every runtime
-        // compaction is also written back to the API, so it is never the older
-        // copy for long (SHO-137 round 3, R4).
-        const runtimeSummary = sessionManager.get(chatSessionKey)?.compactedSummary ?? null
-        sessionManager.setCompactedSummary(chatSessionKey, seed.summary, {
-          replace: !runtimeSummary || seed.summary.trim().length > runtimeSummary.trim().length,
-        })
-      }
-      if (seeded > 0 || seed.summary) {
-        console.log(
-          `[AgentRuntime][chat] restored ${seeded} message(s) and ${seed.summary ? 'a summary' : 'no summary'} ` +
-            `from historySeed for session ${chatSessionKey}`,
-        )
-      }
     }
   }
 
@@ -2195,6 +2399,10 @@ app.post('/agent/chat', async (c) => {
   // session override so the Account prompt line names the model this turn
   // actually sends (SHO-145).
   const modelDisplayName = (body.modelDisplayName as string | undefined) || undefined
+  // SHO-417: the API moved this run off the agent's configured model because it
+  // is above the person the run acts for. The reply says so in code, before the
+  // model writes anything — never by asking the model to mention it.
+  const modelDowngrade = parseModelDowngrade(body.modelDowngrade)
   const confirmedPlan = body.confirmedPlan || undefined
   const dualPlan = body.dualPlan === true
   // Which surface this chat belongs to. The API proxy stamps it (workspace
@@ -2214,6 +2422,9 @@ app.post('/agent/chat', async (c) => {
   // Always replace: the gateway is a process singleton, so a missing
   // `viewer` must clear the previous request's phone/desktop hint.
   agentGateway!.setViewerContext(body.viewer)
+  // Same for the Auto tier map: the API narrows it to the person this run acts
+  // for, and a request without one must fall back to the process map (SHO-417).
+  agentGateway!.setTurnAutoTiers(body.autoTiers)
   agentGateway!.setAccountContext(parseAccountContext(body))
 
   const chatUserId = c.req.header('X-User-Id') || body.userId || undefined
@@ -2230,6 +2441,16 @@ app.post('/agent/chat', async (c) => {
     console.log(`[AgentChat] Session ${chatSessionKey} free after ${waitedMs}ms`)
   }
   const turn = bufferedTurns.start(chatSessionKey, async (writer) => {
+    if (modelDowngrade) {
+      const noticeId = `text-${Date.now()}-downgrade`
+      writer.write({ type: 'text-start', id: noticeId } as any)
+      writer.write({
+        type: 'text-delta',
+        id: noticeId,
+        delta: modelDowngradeNotice(modelDowngrade),
+      } as any)
+      writer.write({ type: 'text-end', id: noticeId } as any)
+    }
     await agentGateway!.processChatMessageStream(userText || '', writer, {
       modelOverride,
       modelProvider,
@@ -2821,7 +3042,15 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // ---------------------------------------------------------------------------
 
 import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
+import {
+  serveDistResponse,
+  RUNTIME_MARKER_HEADER,
+  RUNTIME_MARKER_VALUE,
+  type DistServeContext,
+} from './dist-response'
+import { lfsObjectStore } from './lfs-store'
 import { installRuntimeJobGuard } from './process-tree'
 import { cleanupStagingOutput } from './build-output-commit'
 import { quiesceSidecars, rehydrateSidecars, sidecarHealth } from './pool-lifecycle-hooks'
@@ -2940,6 +3169,17 @@ function getPreviewManager(): PreviewManager {
 const workspacePreviewManagers = new Map<string, PreviewManager>()
 
 /**
+ * Projects a person stopped on purpose (`POST /p/:id/preview/stop`).
+ *
+ * `/p/:id/preview/stop` deliberately drops the cached manager so a later
+ * start rebuilds from a clean instance — which would otherwise erase the
+ * "stopped on purpose" flag and let the next `/api/*` request or agent turn
+ * start a project the user had just stopped. Cleared by that project's
+ * `/preview/start` and `/preview/restart`.
+ */
+const stoppedByUserProjects = new Set<string>()
+
+/**
  * The full set of project ids this runtime will serve a preview for: the
  * boot-time attached list (`WORKSPACE_RUNTIME_PROJECT_IDS`, from
  * `WORKSPACE_PROJECT_IDS` env) PLUS anything the meta-agent has mounted live
@@ -3009,6 +3249,7 @@ function getWorkspacePreviewManager(projectId: string): PreviewManager | null {
       onLogLine: recordConsoleLogLine,
     })
     workspacePreviewManagers.set(projectId, pm)
+    if (stoppedByUserProjects.has(projectId)) pm.markStoppedByUser()
   }
   return pm
 }
@@ -3052,6 +3293,59 @@ function getRootPreviewManager(): PreviewManager {
     if (wpm) return wpm
   }
   return getPreviewManager()
+}
+
+/**
+ * The project whose API server a tool or API call means.
+ *
+ * `ref` may be a project id, a mount folder name, or a path inside a project
+ * (absolute, or relative to `WORKSPACE_DIR`) — that last form is what makes
+ * an edit to `<mountedProject>/custom-routes.ts` or
+ * `<mountedProject>/prisma/schema.prisma` sync and restart THAT project
+ * instead of the anchor. Anything unrecognised (or absent) resolves to the
+ * anchor, matching every pre-existing caller.
+ */
+function resolveApiServerTarget(ref?: string): PreviewManager | null {
+  if (!ref) return getRootPreviewManager()
+  if (!IS_WORKSPACE_RUNTIME) return getPreviewManager()
+
+  const mounts = parseWorkspaceMounts()
+  const anchorId = getAnchorProjectId()
+  const forProject = (projectId: string): PreviewManager | null =>
+    projectId === anchorId ? getRootPreviewManager() : getWorkspacePreviewManager(projectId)
+
+  // A project id or a mount's folder name.
+  if (mounts.some((m) => m.projectId === ref) || ref === anchorId) return forProject(ref)
+  const byMount = mounts.find((m) => m.mount === ref)
+  if (byMount) return byMount.kind === 'folder' ? getRootPreviewManager() : forProject(byMount.projectId)
+
+  // A path inside a project: match against each mount's host path first (a
+  // folder-linked project's real folder is outside WORKSPACE_DIR), then
+  // against the merged-root layout.
+  const abs = isAbsolute(ref) ? ref : join(WORKSPACE_DIR, ref)
+  for (const mount of mounts) {
+    if (mount.kind === 'folder') continue
+    if (abs === mount.path || abs.startsWith(mount.path + sep)) return forProject(mount.projectId)
+  }
+  const rel = relative(WORKSPACE_DIR, abs)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return getRootPreviewManager()
+  const first = rel.split(sep)[0]
+  const owner = mounts.find((m) => m.mount === first)
+  if (owner) return owner.kind === 'folder' ? getRootPreviewManager() : forProject(owner.projectId)
+  return getRootPreviewManager()
+}
+
+/** The `ApiServerHost` the gateway resolves projects through (see `attachApiServer`). */
+function buildApiServerHost(): import('./preview-manager').ApiServerHost {
+  return {
+    resolve: (ref?: string) => resolveApiServerTarget(ref),
+    all: () => {
+      if (!IS_WORKSPACE_RUNTIME) return [getPreviewManager()]
+      return effectiveWorkspaceProjectIds()
+        .map((projectId) => getWorkspacePreviewManager(projectId))
+        .filter((pm): pm is PreviewManager => pm != null)
+    },
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3104,8 +3398,7 @@ app.get('/preview/status', (c) => {
 
 app.post('/preview/restart', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 app.post('/preview/start', async (c) => {
@@ -3116,6 +3409,8 @@ app.post('/preview/start', async (c) => {
 
 app.post('/preview/stop', (c) => {
   const pm = getRootPreviewManager()
+  // Deliberate stop: on-demand starts (`/api/*`, agent turns) must not undo it.
+  pm.markStoppedByUser()
   pm.stop()
   return c.json({ ok: true })
 })
@@ -3392,6 +3687,19 @@ app.post('/pool/export', async (c) => {
       })
     if (!sync) return c.json({ error: 's3 sync unavailable' }, 500)
     await flushGitBeforeExport(destinationDir)
+    // A pointer-only source archive is only safe once the object bytes are
+    // durable in `lfs/objects`. Zero-wait check: if `/pool/export-repo` already
+    // pushed this HEAD the job settles instantly, and otherwise it starts the
+    // push now so the next save can drop the bytes (SHO-478).
+    if (isLfsActive() && existsSync(join(destinationDir, '.git'))) {
+      const lfsCfg = lfsRemoteConfigFromEnv(destinationDir)
+      if (lfsCfg) {
+        // Same tips as the save path, so this joins a running push instead of
+        // starting a second full scan (SHO-531).
+        const push = await lfsPushRunner.run(lfsCfg, lfsPushedTips(destinationDir))
+        sync.setLfsObjectsDurable((await lfsPushRunner.settle(push, 0)) === 'done')
+      }
+    }
     const packed = await sync.packProjectArchive(tmp)
     if (!packed) return c.body(null, 204) // empty/new workspace — nothing to back up
     const size = statSync(tmp).size
@@ -3464,9 +3772,17 @@ app.post('/pool/export-repo', async (c) => {
     const destinationDir = resolvePoolWorkspaceDir(body?.dir)
     await flushGitBeforeExport(destinationDir)
     let excludeLfsObjects = false
-    if (isLfsActive()) {
-      const lfsCfg = lfsRemoteConfigFromEnv(destinationDir)
-      if (lfsCfg) excludeLfsObjects = await lfsPushAll(lfsCfg)
+    // `skipLfsPush` is the quarantine export (SHO-442): an untrusted VM's
+    // `.git` must be copied somewhere durable NOW, and the tarball carries
+    // `.git/lfs/objects` itself, so waiting on a push would only delay it.
+    if (body?.skipLfsPush !== true) {
+      const waitMs = Math.min(Math.max(Number(body?.waitMs) || LFS_PUSH_WAIT_MS, 0), 120_000)
+      // Marker tips, like the save path: this is the same job when a save is
+      // already pushing, and a one-commit walk when it is not (SHO-531).
+      const push = await awaitLfsPush(destinationDir, lfsPushedTips(destinationDir), waitMs)
+      // Only a finished push lets the tarball drop the local object store;
+      // otherwise the bytes would be durable nowhere.
+      excludeLfsObjects = push?.state === 'done'
     }
     const packed = await packRepoArchive(destinationDir, tmp, { excludeLfsObjects })
     if (!packed) return c.body(null, 204)
@@ -3514,7 +3830,10 @@ app.post('/pool/repo-hydrated', async (c) => {
   // tarball when a manifest exists, so it refuses instead of guessing.
   // `ifIdle` means this guest honours `ifIdle` below, so the host may hand the
   // project out before its history arrives and swap it in afterwards.
-  if (body?.probe === true) return c.json({ ok: true, supported: true, deadline: true, bundles: true, ifIdle: true })
+  // `reconcile` means this guest can re-attach a live history to the durable
+  // one (`/pool/repo-reconcile`), which is how an UNTRUSTED VM heals instead of
+  // never saving again (SHO-442).
+  if (body?.probe === true) return c.json({ ok: true, supported: true, deadline: true, bundles: true, ifIdle: true, reconcile: true })
   let stagingDir: string
   try {
     stagingDir = resolvePoolWorkspaceDir(body?.stagingDir)
@@ -3601,7 +3920,7 @@ function sameRepoSnapshot(a: RepoSnapshotFields, b: RepoSnapshotFields): boolean
 
 app.post('/pool/export-repo-bundle', async (c) => {
   sweepSpool()
-  let body: { dir?: unknown; since?: unknown; full?: unknown }
+  let body: { dir?: unknown; since?: unknown; full?: unknown; waitMs?: unknown }
   try {
     body = (await c.req.json().catch(() => ({}))) as typeof body
     const destinationDir = resolvePoolWorkspaceDir(body?.dir)
@@ -3610,16 +3929,46 @@ app.post('/pool/export-repo-bundle', async (c) => {
       if (typeof s !== 'string' || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(s)) throw new Error('since must be object ids')
       return s
     })
+    // A workspace runtime keeps its members' repos in subfolders and has no
+    // root `.git`, so there is nothing here to bundle. Asking git for a
+    // snapshot used to answer 500, which the host recorded as a failed export
+    // for a VM that has no repo at all — and, since the guest kept reporting a
+    // HEAD, refused it for durability forever (SHO-540). Say "no repo" instead.
+    if (!existsSync(join(destinationDir, '.git'))) {
+      return c.json({ code: 'no-repo', error: 'this runtime has no root git repo' }, 404)
+    }
     await flushGitBeforeExport(destinationDir)
-    // A workspace runtime keeps its members' repos in subfolders and drops
-    // the root `.git`, so the root can have no repo and nothing to push.
-    if (isLfsActive() && existsSync(join(destinationDir, '.git'))) {
-      const lfsCfg = lfsRemoteConfigFromEnv(destinationDir)
-      // Bundles never carry LFS objects, so a failed push fails the export.
-      // The host keeps an unmigrated project on the tarball, which does.
-      if (lfsCfg && !(await lfsPushAll(lfsCfg))) {
-        return c.json({ error: 'lfs push failed; repo bundle not exported', code: 'lfs-push-failed' }, 503)
+    // The push is a background job (SHO-442): a media-heavy history takes
+    // minutes, so the request waits only `waitMs` and then answers 202 with
+    // progress. The next call joins the same job instead of starting over, and
+    // a host that stopped waiting cannot make it restart.
+    let lfsMissing: import('@shogo/shared-runtime').LfsMissingObject[] = []
+    if (isLfsActive()) {
+      const waitMs = Math.min(Math.max(Number(body?.waitMs) || LFS_PUSH_WAIT_MS, 0), 120_000)
+      // Both lower bounds are valid: the refs the host's last manifest covered,
+      // and the tips this repo recorded as pushed. Naming both walks the union
+      // of what is still unsent instead of everything since the older one.
+      const marker = since ? lfsPushedTips(destinationDir) : null
+      const base = since && marker?.length ? [...new Set([...since, ...marker])] : since
+      const push = await awaitLfsPush(destinationDir, base, waitMs)
+      if (push?.state === 'pending') {
+        return c.json(
+          {
+            pending: true,
+            pushedOids: push.job.state.pushed,
+            totalOids: push.job.state.total,
+            missing: push.job.state.missing,
+          },
+          202,
+        )
       }
+      if (push?.state === 'failed') {
+        // The host's save just failed. The agent is the one still writing
+        // files, so it gets one line about it in its next turn (SHO-442).
+        noteRepoExportFailed(push.job.state.error!.reason, push.job.state.error!.message)
+        return c.json(lfsPushFailureBody(push.job.state.error!), 503)
+      }
+      lfsMissing = push?.job.state.missing ?? []
     }
 
     // Snapshot refs before and after building. Refs that moved in between
@@ -3640,15 +3989,20 @@ app.post('/pool/export-repo-bundle', async (c) => {
       if (attempt >= 2) return c.json({ error: 'repo refs kept moving during export; retry' }, 409)
     }
 
+    noteRepoExportSucceeded()
     return c.json({
       bundle: built?.entry ?? null,
       head: snapshot.head,
       refs: snapshot.refs,
       config: snapshot.config,
       rootCommitAt: repoRootCommitAt(destinationDir),
+      // Pointers whose bytes are on neither side. The history still exports;
+      // the host records these so the loss is visible instead of silent.
+      ...(lfsMissing.length ? { lfsMissing } : {}),
     })
   } catch (err: any) {
     console.error('[pool/export-repo-bundle] failed:', err?.message ?? err)
+    noteRepoExportFailed('other', err?.message ?? 'export-repo-bundle failed')
     return c.json({ error: err?.message ?? 'export-repo-bundle failed' }, 500)
   }
 })
@@ -3712,6 +4066,45 @@ app.post('/pool/repo-bundles-hydrate', async (c) => {
     return c.json({ error: redactUrls(String(err?.message ?? 'repo bundle restore failed')) }, 500)
   } finally {
     for (const path of downloaded) rmSync(path, { force: true })
+  }
+})
+
+// Heal an UNTRUSTED repo (SHO-442). The host has already materialized the
+// durable history into `stagingDir` (bundles or tarball); this joins it to the
+// live history with a commit whose tree is the CURRENT working tree, so no file
+// is rewritten and a busy workspace is fine. After it answers, the host can
+// re-trust the VM and normal saves resume.
+//
+// A guest that predates this route answers 404 and the host keeps the VM
+// untrusted (today's behaviour) — it never guesses.
+app.post('/pool/repo-reconcile', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  let stagingDir: string
+  try {
+    stagingDir = resolvePoolWorkspaceDir(body?.stagingDir)
+  } catch (error: any) {
+    return c.json({ error: error?.message ?? 'invalid staging dir' }, 400)
+  }
+  if (stagingDir === WORKSPACE_DIR) return c.json({ error: 'stagingDir is required' }, 400)
+  if (!existsSync(join(stagingDir, '.git'))) return c.json({ error: 'staging repo is missing' }, 400)
+
+  // The committer must not create a commit while we move the branch.
+  const sync = gitSyncInstance
+  await sync?.pause()
+  try {
+    const result = await reconcileRepoHistory(WORKSPACE_DIR, stagingDir)
+    cachedRepoHeadSha = result.head
+    console.log(
+      `[pool/repo-reconcile] joined durable ${result.durableHead.slice(0, 12)} with live ` +
+        `${result.localHead?.slice(0, 12) ?? '(unborn)'} -> ${result.head.slice(0, 12)}`,
+    )
+    return c.json({ ok: true, ...result })
+  } catch (err: any) {
+    console.error('[pool/repo-reconcile] failed:', err?.message ?? err)
+    return c.json({ error: err?.message ?? 'repo reconcile failed' }, 500)
+  } finally {
+    sync?.resume()
+    rmSync(stagingDir, { recursive: true, force: true })
   }
 })
 
@@ -3803,8 +4196,15 @@ app.post('/pool/export-data', async (c) => {
     // Deliberately NOT falling back to copying the database files: a torn copy
     // restores as a healthy-looking database with wrong contents, which is
     // worse than no new backup at all (the last good archive stays intact).
-    console.error('[pool/export-data] failed:', err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed' }, 500)
+    //
+    // A snapshot failure carries a NAMED code so the host can tell a database
+    // it cannot read from a guest that is merely unhappy: it records the code
+    // on the VM, alerts once, and backs the retry off to hours instead of
+    // re-exporting a backup that keeps failing every few minutes (SHO-541).
+    // Everything else stays a plain 500.
+    const code = typeof err?.code === 'string' ? err.code : 'export_failed'
+    console.error(`[pool/export-data] failed (${code}):`, err?.message ?? err)
+    return c.json({ error: err?.message ?? 'export failed', code }, 500)
   } finally {
     await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
   }
@@ -3845,6 +4245,122 @@ app.post('/pool/quiesce', async (c) => {
   console.log(`[pool/quiesce] ${JSON.stringify(projects)}`)
   return c.json({ ok: true, projects })
 })
+
+/**
+ * Stop every local background task because the host is replacing this VM for a
+ * release. The host calls this before it destroys the VM so each task settles
+ * `interrupted` with the real reason, and a task the agent was told about in the
+ * background carries its outcome to the owner's chat across the restart
+ * (SHO-399). `.tmp/` is not part of the backup, so a task whose files lived
+ * there is told that in the same breath.
+ */
+app.post('/pool/stop-background-tasks', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const reason = typeof body?.reason === 'string' && body.reason.trim()
+    ? body.reason.trim()
+    : 'this runtime moved to the new release'
+  const tmp = droppedTmp()
+  const note = tmp ? `${describeTmp(tmp)} is not kept across a recycle — move the script and its env file into the project` : undefined
+  const stopped = agentGateway?.stopBackgroundTasksForRelease?.({ reason, ...(note ? { note } : {}) }) ?? 0
+  console.log(`[pool/stop-background-tasks] stopped ${stopped} task(s): ${reason}${tmp ? ` (${describeTmp(tmp)} dropped)` : ''}`)
+  return c.json({ ok: true, stopped, reason, tmpDropped: !!note, ...(tmp ? { tmp } : {}) })
+})
+
+/**
+ * Take a checkpoint commit of the live working tree because the host is about
+ * to back up the repo and destroy this VM (SHO-399).
+ *
+ * The host's repo backup bundles the commits that already exist; it does not
+ * commit anything itself, and the last turn-complete auto-commit may be hours
+ * old (no turn ran in between). Anything edited since then used to go with the
+ * VM. This is the same committer the turn-complete path uses, awaited, and it
+ * reports failure instead of swallowing it — a recycle with no checkpoint is a
+ * recycle that loses the agent's work, so the host aborts rather than proceeds.
+ *
+ * 404-able: a guest older than this route simply 404s and the host falls back
+ * to the export's own best-effort flush.
+ */
+app.post('/pool/checkpoint-commit', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const destinationDir = resolvePoolWorkspaceDir(body?.dir)
+  // Measured here as well as on stop-background-tasks: a manual `/recycle` of
+  // an idle runtime stops no tasks, but `.tmp/` is dropped all the same.
+  const tmp = droppedTmp()
+  await gitLayerReady
+  if (!gitSyncInstance || destinationDir !== WORKSPACE_DIR) {
+    return c.json({ ok: true, committed: false, sha: '', files: 0, skipped: 'no-git-sync', ...(tmp ? { tmp } : {}) })
+  }
+  try {
+    const result = await gitSyncInstance.checkpoint()
+    console.log(
+      `[pool/checkpoint-commit] ${result.committed ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}` : 'working tree already committed'}` +
+        `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
+    )
+    return c.json({ ok: true, ...result, ...(tmp ? { tmp } : {}) })
+  } catch (err: any) {
+    console.error('[pool/checkpoint-commit] failed:', err?.message ?? err)
+    return c.json({ ok: false, error: err?.message ?? 'checkpoint commit failed', code: 'checkpoint-failed' }, 500)
+  }
+})
+
+/** What `.tmp/` holds that this recycle will not carry over. */
+export interface DroppedTmp {
+  files: number
+  bytes: number
+  /** Top-level entry names, capped — what the owner chat is told it lost. */
+  entries: string[]
+}
+
+/** How many top-level `.tmp/` names travel in the notice. */
+const TMP_ENTRIES_CAP = 10
+
+/**
+ * Measure `.tmp/`, so the chat that owns this runtime is told *what* it is
+ * about to lose rather than only that something was lost (SHO-399). Bounded:
+ * a 3.6 GB folder of build output is reported by size and by its top-level
+ * names, not by walking forever.
+ */
+function droppedTmp(): DroppedTmp | undefined {
+  try {
+    const root = join(WORKSPACE_DIR, '.tmp')
+    let files = 0
+    let bytes = 0
+    const walk = (dir: string, depth: number): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (files >= 5000) return
+        const p = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (depth < 4) walk(p, depth + 1)
+          continue
+        }
+        files += 1
+        try {
+          bytes += statSync(p).size
+        } catch { /* vanished mid-walk */ }
+      }
+    }
+    walk(root, 0)
+    if (files === 0) return undefined
+    let entries: string[] = []
+    try {
+      entries = readdirSync(root, { withFileTypes: true })
+        .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name))
+        .sort()
+        .slice(0, TMP_ENTRIES_CAP)
+    } catch { /* top level unreadable mid-walk */ }
+    return { files, bytes, entries }
+  } catch {
+    return undefined
+  }
+}
+
+function describeTmp(tmp: DroppedTmp): string {
+  const size = tmp.bytes >= 1 << 30
+    ? `${(tmp.bytes / (1 << 30)).toFixed(1)} GB`
+    : `${Math.max(1, Math.round(tmp.bytes / 1024))} KB`
+  const names = tmp.entries.length ? `: ${tmp.entries.join(', ')}` : ''
+  return `.tmp/ (${tmp.files} file${tmp.files === 1 ? '' : 's'}, ${size}${names})`
+}
 
 // Workspace-drive maintenance for a live grow (SHO-349) — see workspace-drive.ts.
 // The host freezes the guest around its ftruncate + PATCH /drives, then thaws
@@ -3887,8 +4403,7 @@ app.post('/pool/rehydrate', async (c) => {
 // and 404. Keep it a thin alias so existing callers just work.
 app.post('/preview/rebuild', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 // Watcher pause/resume — used by `shogo push` to run prisma generate + db
@@ -4056,9 +4571,13 @@ app.post('/templates/copy', async (c) => {
     console.log(`[templates/copy] Prisma schema left as-is (Prisma 7.x adapter mode)`)
 
     // Rewrite db.tsx to use @prisma/adapter-libsql for SQLite
-    // (templates ship with PrismaPg adapter but run on SQLite in the runtime)
+    // (templates ship with PrismaPg adapter but run on SQLite in the runtime),
+    // but only when the project is NOT already on Postgres: a published pod whose
+    // DATABASE_URL points at projects-pg must keep its Postgres adapter (SHO-551 B).
+    const projectDatabaseUrl = (process.env.DATABASE_URL ?? '').trim()
+    const isPostgresDatabaseUrl = /^postgres(ql)?:\/\//.test(projectDatabaseUrl)
     const dbTsxPath = join(projectDir, 'src', 'lib', 'db.tsx')
-    if (existsSync(dbTsxPath)) {
+    if (existsSync(dbTsxPath) && !isPostgresDatabaseUrl) {
       const SQLITE_DB_TSX = `import { PrismaLibSql } from '@prisma/adapter-libsql'
 import { PrismaClient } from '../generated/prisma/client'
 
@@ -4903,7 +5422,7 @@ app.post('/agent/workspace/reindex', async (c) => {
 })
 
 // Tool catalog and search — powers the "Tools" tab in the web UI
-import { MCP_CATALOG, MCP_CATEGORIES, isMcpServerAllowed, getPreinstalledPackages } from './mcp-catalog'
+import { MCP_CATALOG, MCP_CATEGORIES, isMcpServerAllowed } from './mcp-catalog'
 import { isComposioEnabled, findComposioToolkit, initComposioSession, registerToolkitProxyTools } from './composio'
 import { parseAccountContext } from './account-context'
 
@@ -5133,21 +5652,22 @@ app.post('/agent/mcp-servers/toggle', async (c) => {
     env?: Record<string, string>
   }
 
-  const entry = MCP_CATALOG.find((e) => e.id === serverId)
-  if (!entry || !isMcpServerAllowed(serverId)) {
-    const allowed = getPreinstalledPackages().map(e => e.id).join(', ')
-    return c.json({ error: `MCP server "${serverId}" is not available. Only preinstalled servers are supported: ${allowed}` }, 400)
-  }
-
   const configPath = join(WORKSPACE_DIR, 'config.json')
   let config: Record<string, any> = {}
   if (existsSync(configPath)) {
     config = JSON.parse(readFileSync(configPath, 'utf-8'))
   }
-
   config.mcpServers = config.mcpServers || {}
 
   if (enabled) {
+    const entry = MCP_CATALOG.find((e) => e.id === serverId)
+    if (!entry) {
+      return c.json({ error: `MCP server "${serverId}" is not in the catalog. Available servers: ${MCP_CATALOG.map(e => e.id).join(', ')}.` }, 400)
+    }
+    if (!isMcpServerAllowed(serverId)) {
+      return c.json({ error: `MCP server "${serverId}" needs local (desktop) mode and cannot run in this environment.` }, 400)
+    }
+
     const args = [entry.package, ...entry.defaultArgs]
     const mergedEnv: Record<string, string> = { ...env }
 
@@ -5167,7 +5687,10 @@ app.post('/agent/mcp-servers/toggle', async (c) => {
       ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
     }
   } else {
-    delete config.mcpServers[entry.id]
+    // Disabling works for any id, including one the catalog has since dropped
+    // (the old `fetch` server, SHO-653) — removing it from config.json is the
+    // whole point.
+    delete config.mcpServers[serverId]
   }
 
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
@@ -5373,9 +5896,11 @@ app.post('/agent/tools/install', async (c) => {
   }
 
   const catalogEntry = MCP_CATALOG.find((e) => e.id === id)
-  if (!catalogEntry || !isMcpServerAllowed(id)) {
-    const allowed = getPreinstalledPackages().map(e => e.id).join(', ')
-    return c.json({ error: `MCP server "${id}" is not available. Only preinstalled servers are supported: ${allowed}` }, 400)
+  if (!catalogEntry) {
+    return c.json({ error: `MCP server "${id}" is not in the catalog. Available servers: ${MCP_CATALOG.map(e => e.id).join(', ')}.` }, 400)
+  }
+  if (!isMcpServerAllowed(id)) {
+    return c.json({ error: `MCP server "${id}" needs local (desktop) mode and cannot run in this environment.` }, 400)
   }
 
   try {
@@ -5585,19 +6110,20 @@ app.route('/', runtimeLogsRoutes())
 // the rollout.
 // =============================================================================
 
-app.get('/agent/api-server/status', (c) => {
-  if (!agentGateway) return c.json({ phase: 'unknown' })
-  return c.json({ phase: agentGateway.getSkillServerPhase() })
+// About the status: it is read-only (never starts anything) and reports the
+// same shape `server_sync({ mode: 'status' })` and `/preview/status` do.
+app.get('/agent/api-server/status', async (c) => {
+  return c.json(await getRootPreviewManager().apiServerStatus())
 })
-app.get('/agent/skill-server/status', (c) => {
-  if (!agentGateway) return c.json({ phase: 'unknown' })
-  return c.json({ phase: agentGateway.getSkillServerPhase() })
+app.get('/agent/skill-server/status', async (c) => {
+  return c.json(await getRootPreviewManager().apiServerStatus())
 })
 
 app.post('/agent/api-server/sync', async (c) => {
   if (!agentGateway) return c.json({ ok: false, error: 'gateway not running' }, 503)
   try {
-    const result = await agentGateway.syncSkillServer()
+    const project = new URL(c.req.url).searchParams.get('project') ?? undefined
+    const result = await agentGateway.syncApiServer(project)
     return c.json(result)
   } catch (err: any) {
     return c.json({ ok: false, phase: 'crashed', error: err.message || String(err) }, 500)
@@ -5606,7 +6132,8 @@ app.post('/agent/api-server/sync', async (c) => {
 app.post('/agent/skill-server/sync', async (c) => {
   if (!agentGateway) return c.json({ ok: false, error: 'gateway not running' }, 503)
   try {
-    const result = await agentGateway.syncSkillServer()
+    const project = new URL(c.req.url).searchParams.get('project') ?? undefined
+    const result = await agentGateway.syncApiServer(project)
     return c.json(result)
   } catch (err: any) {
     return c.json({ ok: false, phase: 'crashed', error: err.message || String(err) }, 500)
@@ -5623,12 +6150,10 @@ app.post('/agent/skill-server/sync', async (c) => {
 app.post('/agent/runtime-checks', async (c) => {
   const { runRuntimeChecks } = await import('./evals/runtime-checks')
   const body = await c.req.json<{ canvasExpectedPort?: number; evalId: string; verbose?: boolean; tenantProbe?: { route: string } }>()
-  // Use the PreviewManager's configured port directly; `getSkillServerPort()`
-  // also falls through to the same value via the shim, but reading it from
-  // the manager keeps the source-of-truth obvious. Never falls back to the
-  // retired skill server's 4100 — that port is unallocated post-merge.
+  // Use the PreviewManager's configured port directly. Never falls back to
+  // the retired skill server's 4100 — that port is unallocated post-merge.
   const skillServerPort = getPreviewManager().apiServerPort
-    ?? agentGateway?.getSkillServerPort()
+    ?? agentGateway?.getApiServerPort()
     ?? 3001
   try {
     const results = await runRuntimeChecks({
@@ -5658,75 +6183,52 @@ app.post('/agent/runtime-checks', async (c) => {
 // existing workspaces.
 // =============================================================================
 
-// Total time the proxy will wait for the project API server to come up
-// before returning 503 to the SPA. Sized for "cold-start without a hot
-// API server": the in-process health-check loop runs for up to
-// HEALTH_CHECK_RETRIES * HEALTH_CHECK_INTERVAL_MS (~5s) on a fresh
-// spawn, but most workspaces bind in well under 1s. 3s gives a healthy
-// 2× margin for the common case without holding the browser hostage
-// when `server.tsx` is genuinely broken — the SPA can render its
-// "starting up" state from the 503 + phase payload instead.
-const API_PROXY_STARTUP_WAIT_MS = 3000
-const API_PROXY_POLL_INTERVAL_MS = 100
+// Budget for the on-demand start of a project's API server from `/api/*`.
+// Sized for "cold-start without a hot API server": a first request on a fresh
+// runtime has to run `shogo generate` + `prisma db push` and spawn the
+// sidecar. The old 3s grace window was shorter than that, so the SPA's first
+// fetch got a hard 503 and agents learned to touch files and poll build.log.
+const API_PROXY_ENSURE_TIMEOUT_MS = 45_000
 
-// Phases in which the proxy waits briefly for `apiServerPort` to
-// transition from null → bound. Outside this set (`idle`, `healthy`,
-// `crashed`, `stopped`) waiting wouldn't change the answer.
-const API_PROXY_STARTUP_PHASES: ReadonlySet<string> = new Set([
-  'starting', 'restarting', 'generating',
-])
+type ApiProxyTarget =
+  | { ok: true; port: number }
+  | { ok: false; status: 400 | 404 | 503; body: Record<string, unknown> }
+
+/**
+ * Bring `pm`'s API sidecar up (idle/stopped/crashed all self-heal — see
+ * `PreviewManager.ensureApiServer`) and return the port to proxy to.
+ *
+ * One helper for both the root `/api/*` and the workspace `/p/:id/api/*`
+ * proxies: they previously carried copies of the same crashed-only recovery
+ * block and drifted from each other.
+ */
+async function resolveApiProxyTarget(pm: PreviewManager): Promise<ApiProxyTarget> {
+  const result = await pm.ensureApiServer({ timeoutMs: API_PROXY_ENSURE_TIMEOUT_MS })
+  const port = result.port ?? pm.apiServerPort
+  if (port != null) return { ok: true, port }
+  const noServer = result.phase === 'none'
+  const body: Record<string, unknown> = {
+    error: noServer ? 'No API server for this project' : 'API server not ready',
+    phase: result.phase,
+  }
+  if (result.buildError) body.buildError = result.buildError
+  return { ok: false, status: noServer ? 404 : 503, body }
+}
 
 app.all('/api/*', async (c) => {
   // Must match `/preview/status` and the root static serve: in workspace mode
   // the anchor's manager owns the sidecar; the root-rooted one never starts.
   const pm = getRootPreviewManager()
 
-  // Short grace window for the spawn → bind gap. Without it, the SPA's
-  // first `/api/*` fetch on a fresh project lands during cold-start (or
-  // a custom-routes hot restart) and immediately gets a hard 5xx,
-  // leaving the user staring at a blank preview until they manually
-  // refresh. `apiServerPort` returning null + phase ∈ {starting,
-  // restarting, generating} is exactly the "API is coming, just not
-  // here yet" signal we need to soak briefly. Polling is cheap (every
-  // 100 ms, total budget 3 s) and short-circuits the moment the port
-  // becomes available.
-  let port = pm.apiServerPort
-  // Self-heal: if the sidecar crashed beyond its restart cap, an incoming API
-  // request is the trigger to revive it — reset the crash budget and re-attempt
-  // a single start — instead of returning 503 forever until a manual
-  // /preview/restart. This flips the phase to `restarting`, so the grace-window
-  // poll below can pick up the freshly bound port within this same request.
-  if (port == null && pm.apiServerPhase === 'crashed') {
-    pm.maybeRecoverApiServer()
-  }
-  if (port == null && API_PROXY_STARTUP_PHASES.has(pm.apiServerPhase)) {
-    const deadline = Date.now() + API_PROXY_STARTUP_WAIT_MS
-    while (port == null && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, API_PROXY_POLL_INTERVAL_MS))
-      if (!API_PROXY_STARTUP_PHASES.has(pm.apiServerPhase)) break
-      port = pm.apiServerPort
-    }
-  }
-
-  if (port == null) {
-    // Surface the phase to the SPA so it can distinguish "API is still
-    // booting, retry in a moment" (starting/restarting/generating) from
-    // "API has crashed beyond recovery" (crashed) from "no API server
-    // configured for this project" (idle/stopped). 503 is correct in
-    // every non-bound case — the previous `c.notFound()` falsely
-    // implied the route didn't exist when in fact we just couldn't
-    // proxy yet.
-    return c.json(
-      { error: 'API server not ready', phase: pm.apiServerPhase },
-      503,
-    )
-  }
+  const target = await resolveApiProxyTarget(pm)
+  if (!target.ok) return c.json(target.body, target.status)
 
   const url = new URL(c.req.url)
-  const target = `http://127.0.0.1:${port}${url.pathname}${url.search}`
+  const { port } = target
+  const upstream = `http://127.0.0.1:${port}${url.pathname}${url.search}`
 
   try {
-    const res = await fetch(target, {
+    const res = await fetch(upstream, {
       method: c.req.method,
       headers: c.req.raw.headers,
       body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : undefined,
@@ -5818,6 +6320,7 @@ app.get('/agent/ports/listening', async (c) => {
 
   app.post('/p/:projectId/preview/start', async (c) => {
     const projectId = c.req.param('projectId')
+    stoppedByUserProjects.delete(projectId)
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
     return c.json(await pm.start())
@@ -5825,15 +6328,19 @@ app.get('/agent/ports/listening', async (c) => {
 
   app.post('/p/:projectId/preview/restart', async (c) => {
     const projectId = c.req.param('projectId')
+    stoppedByUserProjects.delete(projectId)
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
-    return c.json(await pm.restart())
+    return c.json(await restartPreview(pm, c))
   })
 
   app.post('/p/:projectId/preview/stop', (c) => {
     const projectId = c.req.param('projectId')
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
+    // Deliberate stop: on-demand starts (`/api/*`, agent turns) must not undo it.
+    pm.markStoppedByUser()
+    stoppedByUserProjects.add(projectId)
     pm.stop()
     // Drop the cached instance so a subsequent start() rebuilds from a clean
     // PreviewManager (no leftover timers/child-slot state from this run).
@@ -5842,36 +6349,23 @@ app.get('/agent/ports/listening', async (c) => {
   })
 
   // Proxy `/p/<id>/api/*` to that project's server.tsx sidecar. Mirrors the
-  // root `/api/*` proxy (startup grace window, 503/502 semantics) but strips
+  // root `/api/*` proxy (on-demand start, 503/404 semantics) but strips
   // the `/p/<id>` prefix so the sidecar sees its own `/api/*` path.
   app.all('/p/:projectId/api/*', async (c) => {
     const projectId = c.req.param('projectId')
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
 
-    let port = pm.apiServerPort
-    // Self-heal a crashed-beyond-recovery sidecar on demand (see root `/api/*`).
-    if (port == null && pm.apiServerPhase === 'crashed') {
-      pm.maybeRecoverApiServer()
-    }
-    if (port == null && API_PROXY_STARTUP_PHASES.has(pm.apiServerPhase)) {
-      const deadline = Date.now() + API_PROXY_STARTUP_WAIT_MS
-      while (port == null && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, API_PROXY_POLL_INTERVAL_MS))
-        if (!API_PROXY_STARTUP_PHASES.has(pm.apiServerPhase)) break
-        port = pm.apiServerPort
-      }
-    }
-    if (port == null) {
-      return c.json({ error: 'API server not ready', phase: pm.apiServerPhase }, 503)
-    }
+    const target = await resolveApiProxyTarget(pm)
+    if (!target.ok) return c.json(target.body, target.status)
 
     const url = new URL(c.req.url)
+    const { port } = target
     const parsed = parseWorkspacePreviewPath(url.pathname)
     const sidecarPath = parsed ? parsed.rest : '/'
-    const target = `http://127.0.0.1:${port}${sidecarPath}${url.search}`
+    const upstream = `http://127.0.0.1:${port}${sidecarPath}${url.search}`
     try {
-      const res = await fetch(target, {
+      const res = await fetch(upstream, {
         method: c.req.method,
         headers: c.req.raw.headers,
         body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : undefined,
@@ -5893,21 +6387,21 @@ app.get('/agent/ports/listening', async (c) => {
   // Single-project mode: fall through to the ordinary root-dist route exactly
   // as if this block didn't exist, so a user app's own `/p/<id>` route (if it
   // has one) still resolves client-side via the SPA fallback.
-  app.get('/p/:projectId', (c) => {
+  app.get('/p/:projectId', async (c) => {
     const projectId = c.req.param('projectId')
     if (!IS_WORKSPACE_RUNTIME) {
       const urlPath = new URL(c.req.url).pathname
-      return serveDistResponse(getDistDir(), urlPath, isBuildLikelyInFlight()) ?? markedNotFound()
+      return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
     }
     if (!getWorkspacePreviewManager(projectId)) return projectNotAttached(c, projectId)
     return c.redirect(`/p/${projectId}/`)
   })
 
   // Static dist/ serve for a project, scoped to its subfolder + base prefix.
-  app.get('/p/:projectId/*', (c) => {
+  app.get('/p/:projectId/*', async (c) => {
     const urlPath = new URL(c.req.url).pathname
     if (!IS_WORKSPACE_RUNTIME) {
-      return serveDistResponse(getDistDir(), urlPath, isBuildLikelyInFlight()) ?? markedNotFound()
+      return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
     }
     const parsed = parseWorkspacePreviewPath(urlPath)
     if (!parsed) return c.notFound()
@@ -5915,22 +6409,8 @@ app.get('/agent/ports/listening', async (c) => {
     if (!pm) return projectNotAttached(c, parsed.projectId)
     const distDir = join(WORKSPACE_DIR, parsed.projectId, 'dist')
     const inFlight = BUILDING_PHASES.has(pm.phase)
-    return serveDistResponse(distDir, parsed.rest, inFlight) ?? markedNotFound()
+    return (await serveDist(c, distDir, parsed.rest, inFlight, parsed.projectId)) ?? markedNotFound()
   })
-}
-
-// =============================================================================
-// Shared MIME map for static file serving
-// =============================================================================
-
-const STATIC_MIME: Record<string, string> = {
-  '.html': 'text/html', '.css': 'text/css', '.js': 'application/javascript',
-  '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.svg': 'image/svg+xml',
-  '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff': 'font/woff',
-  '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.eot': 'application/vnd.ms-fontobject',
-  '.map': 'application/json', '.txt': 'text/plain', '.xml': 'application/xml',
-  '.webmanifest': 'application/manifest+json', '.mjs': 'application/javascript',
 }
 
 // =============================================================================
@@ -6078,6 +6558,7 @@ import {
   CANVAS_BRIDGE_URL,
   loadCanvasBridgeSource,
 } from './canvas-bridge'
+import { injectPreviewBasePath, previewBasePath, stripPreviewBasePath } from './preview-base-path'
 
 const CANVAS_BRIDGE_SOURCE = loadCanvasBridgeSource()
 
@@ -6113,6 +6594,15 @@ function injectCanvasBridge(html: string): string {
     return html.slice(0, htmlClose) + CANVAS_BRIDGE_SCRIPT_TAG + html.slice(htmlClose)
   }
   return html + CANVAS_BRIDGE_SCRIPT_TAG
+}
+
+/**
+ * Every HTML document the runtime serves goes through here: the canvas bridge
+ * (appended before `</body>`) and, when `PREVIEW_BASE_PATH` is set, the
+ * base-path shim (injected into `<head>` so it runs before any app script).
+ */
+function injectRuntimeHtml(html: string): string {
+  return injectPreviewBasePath(injectCanvasBridge(html), previewBasePath())
 }
 
 // =============================================================================
@@ -6184,6 +6674,13 @@ function getProjectPreviewManager(projectId?: string): PreviewManager | null {
 const publishEndpointDeps: PublishEndpointDeps = {
   projectDir: (projectId) => getProjectWorkspaceDir(projectId),
   outputRoot: (projectId, projectDir) => getProjectPreviewManager(projectId)?.bundlerCwd ?? projectDir,
+  // One client for the publish bucket and for `<projectId>/lfs/objects` (both
+  // live on the same S3-compatible endpoint); the bucket the API names for the
+  // artifact is passed per request.
+  objectStore: () => {
+    const store = lfsObjectStore()
+    return store ? { client: store.client, bucket: store.bucket } : null
+  },
 }
 
 app.get('/agent/dist-files', (c) => handleDistFiles(c, publishEndpointDeps))
@@ -6271,6 +6768,31 @@ app.post('/agent/published-data/suspend', (c) => {
     return c.json({ ok: true, suspended: true })
   }
   return c.json({ ok: true, suspended: false })
+})
+
+/**
+ * Upload this pod's writable state NOW instead of at the next sync interval
+ * (§G3). The publish flow calls it inside a write freeze, so the archive it is
+ * about to seed Postgres from holds the last write the SQLite site accepted —
+ * without it, up to `PUBLISHED_DATA_SYNC_INTERVAL` (30 s) of real writes stay on
+ * a pod that the new revision replaces.
+ *
+ * `flushed: false, unchanged: true` is a success: the archive already holds this
+ * pod's current bytes, so there is nothing newer to wait for.
+ */
+app.post('/agent/published-data/flush', async (c) => {
+  if (!IS_PUBLISHED_MODE) {
+    return c.json({ error: 'not_published_mode', message: 'Only server-backed published pods can be flushed' }, 400)
+  }
+  if (!publishedDataSyncInstance) {
+    return c.json({ ok: true, flushed: false, unchanged: true })
+  }
+  try {
+    const flushed = await publishedDataSyncInstance.flush()
+    return c.json({ ok: true, flushed, unchanged: !flushed })
+  } catch (err: any) {
+    return c.json({ error: 'flush_failed', message: err?.message ?? String(err) }, 500)
+  }
 })
 
 /**
@@ -6364,6 +6886,14 @@ app.post('/agent/published-schema', async (c) => {
     mode?: 'describe' | 'export'
     seed?: boolean
     expectedHash?: string
+    /**
+     * Gzipped tar of the live environment's `prisma/` files, base64 — the
+     * SQLite→Postgres switchover (SHO-514). When present, the seed comes from
+     * that database instead of the builder's `prisma/dev.db`, so the rows the
+     * live site accumulated are the ones that cross over. The API reads it from
+     * `{subdomain}/data.tar.gz`.
+     */
+    seedArchive?: string
   }
   try {
     body = await c.req.json()
@@ -6407,7 +6937,12 @@ app.post('/agent/published-schema', async (c) => {
     )
   }
 
-  const result = await exportPublishedSchema(projectDir, { seed: body.seed === true })
+  const result = await exportPublishedSchema(projectDir, {
+    seed: body.seed === true,
+    ...(typeof body.seedArchive === 'string' && body.seedArchive.length > 0
+      ? { seedArchive: body.seedArchive }
+      : {}),
+  })
   if (!result.ok) {
     return c.json({ ok: false, code: result.code, message: result.message }, result.status as 400 | 413)
   }
@@ -6430,6 +6965,11 @@ app.post('/agent/published-schema', async (c) => {
       transformed: result.schema.transformed,
     },
     seed: result.seed,
+    // Where the seed's rows came from. The API REQUIRES this to be `archive`
+    // when it sent `seedArchive`: a runtime that predates SHO-514 ignores the
+    // archive and seeds from the builder's `prisma/dev.db`, and the API has no
+    // other way to tell that from a successful switchover (SHO-541).
+    ...(result.seedSource ? { seedSource: result.seedSource } : {}),
   })
 })
 
@@ -6640,15 +7180,44 @@ function isBuildLikelyInFlight(): boolean {
   return BUILDING_PHASES.has(phase)
 }
 
-// Marker header stamped on every response the agent-runtime itself
-// produces for a preview document. The Cloudflare preview-router Worker
-// uses its presence to distinguish an *infra* error (Kourier "no healthy
-// upstream" 404, activator/pod 503 — no marker) from the *app's own*
-// response (404 page, building placeholder — marked). Infra errors get
-// swapped for the "waking up" interstitial; marked responses pass through
-// untouched so a genuine app 404 never gets masked or reload-looped.
-const RUNTIME_MARKER_HEADER = 'x-shogo-runtime'
-const RUNTIME_MARKER_VALUE = '1'
+/**
+ * What the shared dist/serve function needs from this process.
+ *
+ * The LFS half is wired whenever this runtime has an object store: a published
+ * image is built from pointer text instead of media bytes (SHO-485 §2), so its
+ * `dist/` media only exists in `<projectId>/lfs/objects`. A project without LFS
+ * never produces a pointer file, so its serving path is unchanged.
+ */
+function distServeContext(projectId?: string): DistServeContext {
+  const store = lfsObjectStore()
+  const id = projectId || process.env.PROJECT_ID || ''
+  return {
+    lfs: store && id ? { store, projectId: id } : null,
+    injectHtml: injectRuntimeHtml,
+    renderBuildingPlaceholder,
+  }
+}
+
+/** `serveDistResponse` with the request's own method/range/conditional headers. */
+function serveDist(
+  c: Context,
+  distDir: string,
+  requestPath: string,
+  buildInFlight: boolean,
+  projectId?: string,
+): Promise<Response | null> {
+  return serveDistResponse(
+    {
+      distDir,
+      requestPath,
+      buildInFlight,
+      method: c.req.method,
+      range: c.req.header('range'),
+      ifNoneMatch: c.req.header('if-none-match'),
+    },
+    distServeContext(projectId),
+  )
+}
 
 function renderBuildingPlaceholder(): Response {
   const html = `<!doctype html>
@@ -6694,96 +7263,6 @@ function renderBuildingPlaceholder(): Response {
   })
 }
 
-/**
- * Serve a request out of a `dist/` directory with SPA fallback.
- *
- * Shared by the root static handler (single-project: serves
- * `<WORKSPACE_DIR>/dist`) and the workspace per-project handler
- * (serves `<WORKSPACE_DIR>/<projectId>/dist`). Returns `null` when there
- * is genuinely nothing to serve (no matching file, no `index.html`, no
- * build in flight) so the caller can fall through to `c.notFound()`.
- *
- * `requestPath` is the path *relative to the dist root* — for the root
- * handler that's the full URL path; for the per-project handler it's the
- * remainder after `/p/<projectId>`.
- */
-function serveDistResponse(
-  distDir: string,
-  requestPath: string,
-  buildInFlight: boolean,
-): Response | null {
-  const safePath = requestPath.replace(/\.\./g, '').replace(/\/+/g, '/')
-  const filePath = join(distDir, safePath === '/' ? 'index.html' : safePath)
-
-  if (!filePath.startsWith(resolve(distDir))) {
-    return null
-  }
-
-  const resolvedFile = resolveDistFile(filePath)
-  if (resolvedFile) {
-    const ext = extname(resolvedFile).toLowerCase()
-    const mime = STATIC_MIME[ext] || 'application/octet-stream'
-    if (ext === '.html') {
-      const html = injectCanvasBridge(readFileSync(resolvedFile, 'utf-8'))
-      return new Response(html, {
-        headers: {
-          'Content-Type': mime,
-          // no-store (not no-cache): no-cache still allows a client to keep a
-          // cached copy and revalidate, and browsers commonly serve a
-          // stale-while-revalidate copy on flaky preview connections. HTML is
-          // the one response that points at content-hashed asset URLs, so it
-          // must never be served from cache once those hashes change.
-          'Cache-Control': 'no-store',
-          [RUNTIME_MARKER_HEADER]: RUNTIME_MARKER_VALUE,
-        },
-      })
-    }
-    return new Response(readFileSync(resolvedFile), {
-      headers: {
-        'Content-Type': mime,
-        'Cache-Control': staticAssetCacheControl(safePath),
-        [RUNTIME_MARKER_HEADER]: RUNTIME_MARKER_VALUE,
-      },
-    })
-  }
-
-  // The file doesn't exist. Static-asset paths (hashed JS/CSS, images,
-  // fonts, etc.) must 404 here rather than silently fall back to
-  // `index.html` — see `shouldServeSpaFallback` for why: a stale HTML
-  // document requesting an asset hash that an atomic rebuild already
-  // removed would otherwise get a 200 HTML body back for what the browser
-  // expects to be a JS module, producing a blank white page with no
-  // visible error. Only real SPA routes (extension-less paths, `.html`)
-  // fall back below.
-  if (!shouldServeSpaFallback(safePath)) {
-    return null
-  }
-
-  // SPA fallback
-  const indexPath = join(distDir, 'index.html')
-  if (existsSync(indexPath)) {
-    const html = injectCanvasBridge(readFileSync(indexPath, 'utf-8'))
-    return new Response(html, {
-      headers: {
-        'Content-Type': 'text/html',
-        'Cache-Control': 'no-store',
-        [RUNTIME_MARKER_HEADER]: RUNTIME_MARKER_VALUE,
-      },
-    })
-  }
-
-  // No dist yet. If a build is in flight, render a self-refreshing
-  // "Building..." placeholder so the user doesn't stare at a raw 404
-  // during the first build of a fresh workspace. After the first
-  // successful build the atomic-swap pipeline keeps `dist/` populated,
-  // so this only matters pre-first-build (or after a fresh wipe).
-  if (buildInFlight) {
-    return renderBuildingPlaceholder()
-  }
-
-  return null
-}
-
 // A 404 the agent-runtime itself produced. Carries the runtime marker so
 // the preview-router Worker treats it as an app response (pass through),
 // not an infra "no upstream" 404 (which it would swap for the interstitial).
@@ -6797,7 +7276,7 @@ function markedNotFound(): Response {
   })
 }
 
-app.get('*', (c) => {
+app.get('*', async (c) => {
   const urlPath = new URL(c.req.url).pathname
 
   if (urlPath.startsWith('/agent') || urlPath.startsWith('/pool') ||
@@ -6808,7 +7287,7 @@ app.get('*', (c) => {
     return markedNotFound()
   }
 
-  return serveDistResponse(getDistDir(), urlPath, isBuildLikelyInFlight()) ?? markedNotFound()
+  return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
 })
 
 // =============================================================================
@@ -7329,6 +7808,19 @@ async function initializeEssentials(): Promise<void> {
     }
   }
 
+  // The workspace root's `.env*` (SHO-384). Restored HERE, after the member
+  // hydrate and the git bootstrap above — both replace whole directory trees,
+  // so a `.env` restored earlier would be gone before the agent ever ran. The
+  // edit path then keeps the stored copy current: an interval, plus a flush on
+  // shutdown. Null on desktop (no store configured — the root is real files
+  // there) and on metal (the host-mediated home archive already carries them).
+  workspaceRootSecretSync = getWorkspaceRootSecretsSync()
+  if (workspaceRootSecretSync) {
+    await workspaceRootSecretSync.restore()
+    workspaceRootSecretSync.start()
+    logTiming('Workspace root secrets: API store attached')
+  }
+
   // Ensure workspace has node_modules. This no longer blocks boot: the install
   // runs in the background (`startWorkspaceDepsInstall`) so the gateway can
   // start and accept the first chat message while deps install. Deps-dependent
@@ -7563,7 +8055,7 @@ async function startGateway(expectedProjectId?: string): Promise<void> {
   // Wire the runtime's root-serving PreviewManager into the gateway so prompt
   // builders/tools query the active backend, and vite-watch build completion
   // emits canvas reload events for the preview the user is actually viewing.
-  agentGateway.attachApiServer(getRootPreviewManager())
+  agentGateway.attachApiServer(getRootPreviewManager(), buildApiServerHost())
   agentGateway.setLogCallback((line: string) => {
     appendRuntimeConsoleLogLine(line)
     for (const listener of logStreamListeners) {
@@ -7669,12 +8161,14 @@ async function initializePublished(): Promise<void> {
     //    archive. We deliberately do NOT start any source uploader/watcher —
     //    published source is immutable for the life of the pod.
     let hydrated = false
+    let hydratedFromGit = false
     const repoCfg = repoStoreConfigFromEnv()
     if (repoCfg) {
       try {
         const res = await restoreRepoFromStore(WORKSPACE_DIR, repoCfg)
         hydrated = res.restored
         if (hydrated) {
+          hydratedFromGit = true
           await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
           logTiming('Published mode: source restored from git repo store')
         }
@@ -7697,6 +8191,19 @@ async function initializePublished(): Promise<void> {
       } catch (err: any) {
         console.error('[agent-runtime] Published mode: S3 restore failed:', err?.message ?? err)
       }
+    }
+    if (hydratedFromGit && boot.materializeLfs) {
+      // Smudge is skipped in the pod image, so the git path leaves every
+      // LFS-tracked file as its pointer text. Put the real bytes back from
+      // `lfs/objects` before anything serves this tree (SHO-478). The S3 path
+      // does the same thing inside `downloadAll`. An image-booted pod skips it:
+      // its media is served from the store on request (SHO-485 §1c).
+      const lfsSync = createS3SyncForProject(WORKSPACE_DIR, process.env.PROJECT_ID || '', {
+        watchEnabled: false,
+        syncInterval: 0,
+        suppressProjectArchive: true,
+      })
+      await lfsSync?.materializeLfsObjects()
     }
     if (!hydrated) {
       console.error('[agent-runtime] Published mode: NO source hydrated — the published app will not serve correctly')
@@ -7839,6 +8346,22 @@ async function gracefulShutdown(signal: string): Promise<void> {
     console.error(`[agent-runtime] Cloud sync flush error during shutdown:`, err.message)
   }
 
+  // The root's `.env*` first: it lives in the API's encrypted store, not in any
+  // member's archive, and it is the smallest write of the shutdown. Ordered
+  // ahead of the member flushes so a slow archive cannot eat its budget.
+  if (workspaceRootSecretSync) {
+    try {
+      const flushed = await workspaceRootSecretSync.flush()
+      if (flushed?.stored) {
+        console.log(`[agent-runtime] Workspace root secrets saved (${flushed.files} .env file(s))`)
+      }
+    } catch (err: any) {
+      console.error('[agent-runtime] Workspace root secrets flush failed:', err?.message ?? err)
+    } finally {
+      workspaceRootSecretSync.stop()
+    }
+  }
+
   // Flush every workspace member's S3 sync (cloud workspace runtime). Each
   // member owns its own prefix/subfolder, so the single-instance flush above
   // (which is null in workspace mode) doesn't cover them.
@@ -7902,6 +8425,14 @@ void installRuntimeJobGuard().then((armed) => {
 // =============================================================================
 // Start Server
 // =============================================================================
+
+// The registry (what apps/api sizes pods from) and the on-disk stack.json
+// files (what this runtime reads to pick a dev server) must agree. Nothing
+// called this check until SHO-655, which is how Desktop shipped several
+// releases with no `tech-stacks/` at all: every stack silently resolved to
+// the Vite default and Astro/Remotion projects could not preview or publish.
+// Warn only — a packaging bug must not stop the runtime from booting.
+warnOnTechStackDrift(TECH_STACK_REGISTRY)
 
 if (state.isPoolMode && !state.poolAssigned && process.env.SHOGO_POOL_SKIP_PRESEED === '1') {
   // Host warm pool (desktop): the API seeds the project workspace and installs
@@ -7967,22 +8498,6 @@ if (state.isPoolMode && !state.poolAssigned && process.env.SHOGO_POOL_SKIP_PRESE
       console.error('[agent-runtime] Pool pre-seed manifest failed:', err?.message ?? err)
     }
   })
-
-  // Pre-warm the skill-server's node_modules in parallel with the workspace
-  // deps copy. This moves the ~270 MB / ~9 s sync cpSync that the gateway
-  // would otherwise do on first /pool/assign into the warm-pod boot phase,
-  // shaving it off the user-perceived assignment latency. Runs in a
-  // microtask so it doesn't block the bind on :8080 any longer than it
-  // already takes — the cpSync is still synchronous, but it's now executed
-  // while the pod is unclaimed, not while a user is waiting.
-  queueMicrotask(() => {
-    try {
-      const copied = SkillServerManager.prewarmDeps(WORKSPACE_DIR)
-      if (copied) logTiming('Pool mode: skill-server deps pre-warmed')
-    } catch (err: any) {
-      console.error('[agent-runtime] Pool skill-server pre-warm failed:', err?.message ?? err)
-    }
-  })
 } else if (IS_PUBLISHED_MODE) {
   // Server-backed published app: run the project's server.tsx in production
   // without the agent gateway. No pool, no editing — serve-only.
@@ -8036,10 +8551,26 @@ if (process.env.SHOGO_PERF_LOG === '1') {
   logTiming('server-export-evaluated')
 }
 
+// `.tmp` hygiene (SHO-607): prune stale agent worktrees off the readiness
+// path — first sweep 10 min after boot, then every 6 h, only while idle.
+if (!IS_PUBLISHED_MODE) scheduleTmpHygiene()
+
 export default {
   port: PORT,
   hostname: HOST,
   fetch: async (req: Request, server: any) => {
+    // `PREVIEW_BASE_PATH`: accept requests that still carry the prefix, so the
+    // runtime works whether or not the ingress strips it. Rewriting here (the
+    // one entry point) covers `/api/*`, assets and SPA routes at once.
+    const base = previewBasePath()
+    if (base) {
+      const incoming = new URL(req.url)
+      const stripped = stripPreviewBasePath(incoming.pathname, base)
+      if (stripped !== null) {
+        incoming.pathname = stripped
+        req = new Request(incoming.toString(), req)
+      }
+    }
     const url = new URL(req.url)
     // Hot-path bypass for /health: respond directly without going through
     // Hono's router. On Windows we observed a ~7s freeze during Bun's
@@ -8147,5 +8678,9 @@ export default {
   // is therefore the looser of the two limits and exists to refuse something
   // absurd; a project that genuinely cannot fit fails at extraction with a
   // legible ENOSPC instead.
-  maxRequestBodySize: 4 * 1024 * 1024 * 1024,
+  //
+  // Local mode has no upload ceiling at all (SHO-627): the bytes land on the
+  // user's own disk, and the chat-attachment route streams them straight to a
+  // file, so nothing here needs the 4 GB stop. See `request-body-limit.ts`.
+  maxRequestBodySize: maxRequestBodyBytes(),
 }

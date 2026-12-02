@@ -26,12 +26,19 @@ class TestPool extends MetalWarmPool {
   source: Outcome<any> = { status: 'written', etag: '"s"' }
   repo: Outcome<any> = { status: 'written', etag: '"r"' }
   data: Outcome<any> = { status: 'written', etag: '"d"' }
-  dataExport: any = { bytes: new Uint8Array([1]), tag: 't1' }
+  dataExport: any = { body: new Uint8Array([1]), tag: 't1' }
   guestMembers: string[] | null = null
   removed: string[] = []
 
   protected override async guestHasRepoBundles(): Promise<boolean> {
     return false
+  }
+  /** The checkpoint commit a recycle asks the guest for (SHO-399). */
+  checkpointOutcome: string | null = null
+  checkpointCalls = 0
+  protected override async checkpointGuest(): Promise<string | null> {
+    this.checkpointCalls += 1
+    return this.checkpointOutcome
   }
 
   protected override async guestMountedMembers(): Promise<string[] | null> {
@@ -68,7 +75,7 @@ class TestPool extends MetalWarmPool {
     return this.data
   }
   protected override async fetchHomeExport(): Promise<any> {
-    return { bytes: new Uint8Array([3]), tag: 'h1' }
+    return { body: new Uint8Array([3]), tag: 'h1' }
   }
   protected override async uploadHomeGuarded(projectId: string, _b: Uint8Array, opts: any): Promise<any> {
     this.events.push(`home ${projectId}`)
@@ -125,17 +132,42 @@ describe('pool.recycle', () => {
     pool.add('p1')
     const r = await pool.recycle('p1', { reason: 'test' })
     expect(r.aborted).toBe(false)
-    expect(pool.events).toEqual(['repo p1', 'source p1', 'data p1', 'home p1'])
+    // Source goes LAST (SHO-399): `.shogo/sessions.db` travels in it, and a
+    // release rotation stops background tasks first so their verdicts are in
+    // the archive the next VM restores.
+    expect(pool.events).toEqual(['repo p1', 'data p1', 'home p1', 'source p1'])
     expect(r.steps.map((s) => [s.step, s.ok])).toEqual([
+      ['checkpoint', true],
       ['repo', true],
-      ['source', true],
       ['data', true],
       ['home', true],
+      ['source', true],
       ['destroy', true],
     ])
+    // The checkpoint commit comes first: the repo step bundles commits that
+    // already exist, so anything edited since the last auto-commit has to be
+    // committed before it runs or it never reaches the durable copy.
+    expect(pool.checkpointCalls).toBe(1)
     expect(stopped).toEqual(['vm-1'])
     expect(r.destroyed?.stoppedVm).toBe(true)
     expect(pool.getProjectStatus('p1').state).toBe('none')
+  })
+
+  test('a failed checkpoint commit aborts before anything is stopped (SHO-399)', async () => {
+    const pool = makePool()
+    pool.add('p1')
+    pool.checkpointOutcome = 'checkpoint commit failed (500): index.lock exists'
+    const r = await pool.recycle('p1')
+
+    expect(r.aborted).toBe(true)
+    expect(r.steps.find((s) => s.step === 'checkpoint')).toEqual({
+      step: 'checkpoint',
+      ok: false,
+      detail: 'checkpoint commit failed (500): index.lock exists',
+    })
+    // Nothing was removed: the next rotation attempt retries.
+    expect(stopped).toEqual([])
+    expect(pool.getProjectStatus('p1').state).toBe('assigned')
   })
 
   test('a failed backup aborts and leaves the VM running', async () => {
@@ -165,6 +197,78 @@ describe('pool.recycle', () => {
     expect(r.aborted).toBe(true)
     expect(r.steps.find((s) => s.step === 'data')?.detail).toMatch(/database not persisted/)
     expect(stopped).toEqual([])
+  })
+
+  /**
+   * A database nobody can snapshot (SHO-541). Rotation needs a final backup,
+   * so this aborts — and it must keep aborting: a VM that has never completed
+   * an export can still be full of writes only it holds, which is exactly the
+   * state Samsara's VM was in when it had been failing for four days.
+   */
+  describe('a database that cannot be snapshotted', () => {
+    /** The guest answering `/pool/export-data` with the named failure. */
+    function snapshotFailure(): Error {
+      const err = new Error('Could not snapshot the project database: database disk image is malformed') as Error & {
+        code: string
+      }
+      err.code = 'sqlite_snapshot_failed'
+      return err
+    }
+
+    test('aborts a plain recycle, naming the failure instead of a bare 500', async () => {
+      const pool = makePool()
+      pool.add('p1', { dataParentEtag: '"arch"' })
+      pool.dataExport = snapshotFailure()
+
+      const r = await pool.recycle('p1')
+      expect(r.aborted).toBe(true)
+      const data = r.steps.find((s) => s.step === 'data')
+      expect(data?.detail).toContain('database disk image is malformed')
+      // Nothing was removed: the durable archive is untouched.
+      expect(stopped).toEqual([])
+      expect(pool.events).not.toContain('data p1')
+    })
+
+    test('still aborts a stale-rootfs rotation: a VM that never saved can be full of live writes', async () => {
+      // The tempting shortcut — "it never completed an export, so nothing newer
+      // than the archive can exist" — is false. Samsara's VM had 336 failed
+      // exports and four days of users writing. Rotating would have swapped that
+      // for a four-day-old archive and called it a repair.
+      const pool = makePool()
+      pool.add('p1', { dataParentEtag: '"arch"' })
+      pool.dataExport = snapshotFailure()
+
+      const r = await pool.recycle('p1', { reason: 'stale-rootfs' })
+      expect(r.aborted).toBe(true)
+      expect(r.steps.find((s) => s.step === 'data')?.detail).toMatch(/database disk image is malformed/)
+      expect(stopped).toEqual([])
+      expect(pool.events).not.toContain('data p1')
+    })
+
+    test('aborts even after the run saved its database once, and says why', async () => {
+      const pool = makePool()
+      pool.add('p1', { dataParentEtag: '"arch"', dataLastUploadAt: Date.now() - 60_000 })
+      pool.dataExport = snapshotFailure()
+
+      const r = await pool.recycle('p1', { reason: 'stale-rootfs' })
+      expect(r.aborted).toBe(true)
+      expect(r.steps.find((s) => s.step === 'data')?.detail).toMatch(/database not persisted/)
+      expect(stopped).toEqual([])
+    })
+
+    test('aborts a workspace VM whose member database cannot be snapshotted', async () => {
+      const pool = makePool()
+      pool.add('ws:proj:m1', {
+        workspaceMemberIds: ['m1'],
+        memberData: { m1: { parentEtag: '"arch-m1"' } },
+      })
+      pool.dataExport = snapshotFailure()
+
+      const r = await pool.recycle('ws:proj:m1')
+      expect(r.aborted).toBe(true)
+      expect(r.steps.find((s) => s.step === 'data')?.detail).toMatch(/database disk image is malformed/)
+      expect(stopped).toEqual([])
+    })
   })
 
   test('an untrusted home aborts: credentials set up since boot would be dropped', async () => {
@@ -201,7 +305,7 @@ describe('pool.recycle', () => {
     pool.add('ws:proj:m1', { workspaceMemberIds: ['m1'] })
     const r = await pool.recycle('ws:proj:m1')
     expect(r.aborted).toBe(false)
-    expect(pool.events).toEqual(['repo ws:proj:m1', 'source m1', 'data m1', 'home ws:proj:m1'])
+    expect(pool.events).toEqual(['repo ws:proj:m1', 'data m1', 'home ws:proj:m1', 'source m1'])
     expect(r.steps.find((s) => s.step === 'foreign_members')).toEqual({ step: 'foreign_members', ok: true })
     expect(pool.removed).toEqual([])
   })
@@ -211,7 +315,7 @@ describe('pool.recycle', () => {
     const a = pool.add('ws:proj:m1', { workspaceMemberIds: ['m1', 'm2'] })
     const r = await pool.recycle('ws:proj:m1')
     expect(r.aborted).toBe(false)
-    expect(pool.events).toEqual(['source m2', 'data m2', 'repo ws:proj:m1', 'source m1', 'data m1', 'home ws:proj:m1'])
+    expect(pool.events).toEqual(['source m2', 'data m2', 'repo ws:proj:m1', 'data m1', 'home ws:proj:m1', 'source m1'])
     expect(pool.removed).toEqual(['ws:proj:m1 m2'])
     expect(a.workspaceMemberIds).toEqual(['m1'])
   })
@@ -276,7 +380,7 @@ describe('pool.recycle', () => {
     const pool = makePool()
     pool.add('p1')
     let release!: () => void
-    pool.dataExport = { bytes: new Uint8Array([1]), tag: 't1' }
+    pool.dataExport = { body: new Uint8Array([1]), tag: 't1' }
     const gate = new Promise<void>((r) => (release = r))
     const origRepo = (pool as any).fetchRepoExport.bind(pool)
     ;(pool as any).fetchRepoExport = async (...args: any[]) => {

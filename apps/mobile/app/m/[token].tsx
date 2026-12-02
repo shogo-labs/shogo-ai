@@ -5,7 +5,7 @@
  * no rough notes: just what the owner chose to share.
  */
 import { useEffect, useState } from 'react'
-import { View, Text, ScrollView, ActivityIndicator, Pressable, Linking } from 'react-native'
+import { View, Text, ScrollView, Pressable } from 'react-native'
 import { useLocalSearchParams } from 'expo-router'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { CheckSquare, Square } from 'lucide-react-native'
@@ -14,6 +14,9 @@ import { formatDuration } from '../../lib/format-duration'
 import { stripActionItemsSection } from '../../lib/meeting-notes'
 import type { MeetingActionItem } from '../../lib/meetings-api'
 import { MarkdownText } from '../../components/chat/MarkdownText'
+import { openExternalLink } from '../../lib/open-external-link';
+import { errorMessage } from '../../lib/error-message'
+import { Spinner } from '@/components/ui/spinner'
 
 interface SharedMeeting {
   title: string | null
@@ -36,7 +39,7 @@ export default function SharedMeetingScreen() {
         if (!res.ok) throw new Error(body?.error?.message || 'This link is invalid or was revoked')
         setMeeting(body.meeting)
       })
-      .catch((err) => setError(err.message))
+      .catch((err) => setError(errorMessage(err)))
   }, [token])
 
   if (error) {
@@ -51,7 +54,7 @@ export default function SharedMeetingScreen() {
   if (!meeting) {
     return (
       <SafeAreaView className="flex-1 items-center justify-center bg-background">
-        <ActivityIndicator color="#f97316" />
+        <Spinner />
       </SafeAreaView>
     )
   }
@@ -98,7 +101,7 @@ export default function SharedMeetingScreen() {
           </View>
         )}
 
-        <Pressable onPress={() => Linking.openURL('https://shogo.ai')} className="mt-10 self-center">
+        <Pressable onPress={() => openExternalLink('https://shogo.ai')} className="mt-10 self-center">
           <Text className="text-xs text-muted-foreground">Notes by Shogo</Text>
         </Pressable>
       </ScrollView>

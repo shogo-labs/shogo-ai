@@ -43,14 +43,25 @@ on:
   # build that motivated it. Manual dispatch gives a fresh run against the
   # current file without pushing a no-op commit to main.
   workflow_dispatch:
+  # The local-mode E2E matrix used to be PR-only (see the `e2e-local` job), so a
+  # regression in it could only be seen on someone's PR — and when it went red
+  # on every PR nobody could tell which PR caused it, so it sat red for weeks
+  # (SHO-447). A nightly run on main gives the same suite a home where a red is
+  # attributable to a commit on main, and where it is caught before it reaches a
+  # PR. One run of the matrix is ~250 runner-minutes (~$1.50), not the ~7,950
+  # min/day the PR runs cost, so this is cheap.
+  schedule:
+    - cron: '17 3 * * *'
 
 permissions: {}
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  # Preserve cache-populating main runs; superseded PR and merge-group runs
-  # are safe to cancel.
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # The nightly gets its own group so it never cancels, or queues behind, a
+  # push/PR run on main.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || (github.head_ref || github.ref_name) }}
+  # Preserve cache-populating main runs and the nightly local-mode run;
+  # superseded PR and merge-group runs are safe to cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
   # One prelude instead of two. Both answers below are needed before anything
@@ -333,6 +344,13 @@ jobs:
           TYPECHECK_EXCLUDE: apps/mobile
         run: bun run typecheck
 
+      # apps/api is in run-typecheck.ts's EXPECTED_FAIL set, so the step above
+      # skips it. This gates it on *new* errors against a baseline of the
+      # existing debt (SHO-459 shipped invalid Prisma queries that tsc flags).
+      - name: Typecheck apps/api/src (no new errors vs baseline)
+        if: needs.prelude.outputs.verified != 'true'
+        run: bun scripts/ci/api-typecheck-ratchet.ts
+
       - name: Higgsfield docs drift
         if: needs.prelude.outputs.verified != 'true'
         # The committed vendor snapshot is the contract for every media endpoint
@@ -369,6 +387,16 @@ jobs:
         # timeout there reds the release (SHO-275). Cover it on every PR.
         run: bash .github/scripts/test/prisma_migrate_retry_test.sh
 
+      - name: Storage-health deploy gate (SHO-514)
+        run: bash .github/scripts/test/verify_storage_health_test.sh
+
+      - name: API revision GC restarts the activator (WO-5)
+        # The revision GC runs only inside a real region deploy, where a bad
+        # edit costs a whole release — and the leak it fixes (per-revision
+        # activator reporters outliving their Revision) was 99.8% of the
+        # plane's ERROR volume for weeks. Cover it on every PR.
+        run: bash .github/scripts/test/gc_api_revisions_test.sh
+
       # Unit tests run with the other packages (apps/shogo-ide in TEST_PACKAGES).
       - name: Shogo Code extension (typecheck, phase checks)
         run: |
@@ -388,6 +416,23 @@ jobs:
       - name: Check hosted e2e quarantine entries are owned and unexpired
         if: needs.prelude.outputs.verified != 'true'
         run: bun run check:e2e-quarantine
+
+      - name: Check no test file hard-codes a date without pinning the clock
+        if: needs.prelude.outputs.verified != 'true'
+        # SHO-505: a suite seeded rows dated 2026-11-18 and compared them to
+        # `Date.now()`, so it passed on the day it was written and turned every
+        # commit on main red ~72h later. Existing offenders are baselined
+        # (scripts/test-clock-baseline.json) and only new ones fail; the nightly
+        # future-clock.yml runs the suites at +7/+30/+90 to find the armed ones.
+        run: bun run check:test-clock
+
+      - name: Check no function handed `now` reads the live clock
+        if: needs.prelude.outputs.verified != 'true'
+        # The other half of SHO-505: `reconcile()` took `now` from its caller and
+        # still called `Date.now()`. Uses the TypeScript compiler API because
+        # apps/api has no ESLint (the root `lint` script is a no-op). Baselined
+        # in scripts/injected-clock-baseline.json.
+        run: bun run check:injected-clock
 
       - name: Verify SDK license isolation (no AGPL leak)
         if: needs.prelude.outputs.verified != 'true'
@@ -413,6 +458,23 @@ jobs:
       - name: Check generated What's New catalog
         if: needs.prelude.outputs.verified != 'true'
         run: bun run check:whats-new
+
+      - name: Check generated domain-stores match the Prisma schema
+        if: needs.prelude.outputs.verified != 'true'
+        # `packages/domain-stores/src/{*.model,*.types,*.collection}.ts` are
+        # generated from prisma/schema.prisma, tracked in git, and written by
+        # `bun install`'s postinstall. Adding a schema field without committing
+        # the regenerated output leaves the next person's `bun install` with a
+        # dirty tree they did not cause (SHO-412 left `ChatSession.directKey`
+        # out, SHO-415). Nothing else reads these files against the schema, so
+        # without this check the drift is silent and permanent.
+        #
+        # The check compares against HEAD, not the working tree: this job's own
+        # `bun install` already ran the generator over the checkout, so a
+        # working-tree comparison could only ever pass and a stale commit would
+        # sail through (QA, SHO-415 round 1). It regenerates in memory and never
+        # writes, so it cannot itself create the drift it is looking for.
+        run: bun run check:domain-stores
 
       - name: Check multi-region cron locks + unique-key classification
         if: needs.prelude.outputs.verified != 'true'
@@ -575,21 +637,39 @@ jobs:
     # DB. These specs previously only ran on developer machines.
     name: ${{ matrix.name }}
     needs: prelude
-    # PR-only, and app-code PRs only. This matrix is not in the required `ci`
-    # aggregator's `needs`, so on `merge_group` and `push` it gates nothing —
-    # it only burns runner slots (15,905 min ≈ $95 gross over two days). A
-    # docs-only PR cannot change local-mode behaviour either. Do not add it to
-    # the aggregator.
-    if: github.event_name == 'pull_request' && needs.prelude.outputs.app == 'true'
+    # PRs, plus the nightly run on main (SHO-447). This matrix is not in the
+    # required `ci` aggregator's `needs`, so on `merge_group` and `push` it
+    # gates nothing — it only burns runner slots (15,905 min ≈ $95 gross over
+    # two days). A docs-only PR cannot change local-mode behaviour either. Do
+    # not add it to the aggregator.
+    #
+    # It used to be PR-only, which meant a regression here could only be seen
+    # on someone's PR: when it went red on every PR nobody could tell which PR
+    # caused it, so it sat red for weeks (SHO-447). The nightly `schedule` run
+    # on main is where a red is attributable to a commit, and where it is
+    # caught before it reaches a PR. `prelude` reports `app=true` for any
+    # non-PR event, so the nightly runs the whole matrix.
+    if: (github.event_name == 'pull_request' || github.event_name == 'schedule') && needs.prelude.outputs.app == 'true'
     # Playwright 1.58 has no ubuntu26.04 deps; unpin when @playwright/test supports it
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: 'E2E (local mode) (1/3)', shard: '1/3' }
-          - { name: 'E2E (local mode) (2/3)', shard: '2/3' }
-          - { name: 'E2E (local mode) (3/3)', shard: '3/3' }
+          - { name: 'E2E (local mode) (1/5)', shard: '1/5' }
+          - { name: 'E2E (local mode) (2/5)', shard: '2/5' }
+          - { name: 'E2E (local mode) (3/5)', shard: '3/5' }
+          - { name: 'E2E (local mode) (4/5)', shard: '4/5' }
+          - { name: 'E2E (local mode) (5/5)', shard: '5/5' }
+          # chat-return-to-live-chat (SHO-450): the two heaviest non-fake-model
+          # files in shard 2/5 on run 44494233963 were chat-return-to-live-chat
+          # (5.5m) and chat-resume-replay-storm (3.1m), leaving only 0.9m of
+          # headroom. Moving them to their own jobs drops shard 2/5 from 34.1m
+          # to ≈25m and gives each of their own jobs ≈13m (5–6m test + ≈8m
+          # boot), well within the 35m cap. Neither spec needs the fake model:
+          # both mock the turn at the browser level.
+          - { name: 'E2E (chat return to live)', spec: 'chat-return-to-live-chat' }
+          - { name: 'E2E (chat resume storm)', spec: 'chat-resume-replay-storm' }
           # These specs all need the API pointed at the fake model, which
           # would change every other spec, so they get stacks of their own.
           # They are FOUR jobs, not one (SHO-251): on one worker, all 27 tests
@@ -672,16 +752,39 @@ jobs:
           # again through the refocus catch-up. Left in the shards it would
           # `test.skip` itself and run nowhere (SHO-122).
           - { name: 'E2E (chat two windows)', spec: 'chat-two-window-sync' }
+          # chat-send-body-size (SHO-402) asserts on the request the composer
+          # puts on the wire, so it needs no model — but it does need to run.
+          # Left in the shards it was never reached: shard 3 hit its 40m cap
+          # before the file started, so AC1's e2e proof ran nowhere (SHO-122).
+          - { name: 'E2E (chat send body size)', spec: 'chat-send-body-size' }
+          # slides-preview (SHO-426) shares the chat mock and needs no model: it
+          # renders a real 3-slide deck in a sandboxed frame from the team-chat
+          # viewer and from a `share_file` chip. Own entry, not a place in the
+          # shards — shard 3 has hit its 35 min cap in both runs since the spec
+          # landed, so the file was never reached and proved nothing (SHO-122);
+          # alone it measures ~3 min on a booted stack.
+          - { name: 'E2E (slides preview)', spec: 'slides-preview' }
     permissions:
       contents: read
     # 35, not 60: a wedged E2E job holds the whole merge queue for the length
     # of this cap (23:55–01:25Z on 2026-10-20, three entries, ~75 min). Measured
-    # on a green PR run: local shards 11–13 min, so 35 keeps ~10 min of headroom
-    # and still halves the worst case. One number for the whole matrix on
+    # on green PR run 44494233963: shards 16–34 min (1/5 20.0m, 2/5 34.1m,
+    # 3/5 17.3m, 4/5 22.5m, 5/5 16.1m), so after the SHO-450 rebalance that
+    # moves the two heaviest shard-2 files to own jobs, the expected range drops
+    # to 16–26m with ≥ 9 min of headroom. One number for the whole matrix on
     # purpose: the chat jobs measure 15, 7, 9 and 5 min on CI (SHO-251), all
     # well under 60% of it, and a per-entry cap via `${{ matrix.timeout }}`
     # turned out to mean NO cap at all for entries without the key — a job ran
     # 39 min until its run was superseded. Keep this a literal.
+    #
+    # The shards are FIVE, not three, since 2026-11-19 (SHO-383): the local
+    # suite grew to ~378 tests and every one of the three shards was at this cap
+    # in the same run — 1/3 passed at 33m49s, 2/3 at 30m05s, and 3/3 was
+    # cancelled at 35m18s with 23 of its 126 tests never reached. That is not a
+    # hang: a local test measures ~17–20 s plus ~5 min of stack boot, so the
+    # third of the suite that each job got simply cost more than 35 min. SHO-450
+    # rebalanced shard 2/5 (measured at 34.1m, 0.9m headroom) by moving its two
+    # heaviest files to own-entry jobs; the five-shard count stays the same.
     timeout-minutes: 35
 
     steps:
@@ -744,6 +847,12 @@ jobs:
         if: ${{ !matrix.spec }}
         env:
           E2E_LOCAL_START_STACK: '1'
+          # Specs that have their own entry in this matrix are listed in
+          # `OWN_ENTRY_SPECS` in e2e/local/playwright.config.ts, which adds
+          # them to `testIgnore` when this is set so they are neither run nor
+          # counted in the shard's file total. Add a new own-entry spec there,
+          # not in the spec file itself (SHO-450).
+          E2E_SHARD: ${{ matrix.shard }}
         run: npx playwright test --config e2e/local/playwright.config.ts --project=chromium --shard=${{ matrix.shard }}
 
       - name: Run e2e/local (${{ matrix.spec }})
@@ -869,6 +978,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+    # Budget: every leg must finish at least 4 minutes under the job's
+    # `timeout-minutes: 15`, i.e. inside 11 minutes. A leg that lands over that
+    # gets another shard — do not raise the cap. `api + mobile` used to run as
+    # ONE unsharded leg and took 9m30s–14m47s on green runs (median ≈14m), so
+    # under a minute of headroom; two merge-group runs were cancelled at exactly
+    # 15m and the queue dropped those PRs as if their code had failed
+    # (SHO-579). Sharding it the way `agent-runtime 1/2, 2/2` is sharded moves
+    # the long half of each package to its own runner. Measured on #2256 over
+    # three runs against this cap: `api + mobile 1/2` 6m37s, 6m59s, 8m29s, and
+    # `api + mobile 2/2` 7m19s, 7m11s, 6m32s — worst case 8m29s, so 6½ minutes of
+    # headroom. Re-measure after adding tests to either package; a leg over
+    # 11 minutes gets a third shard, not a bigger cap.
     strategy:
       fail-fast: false
       matrix:
@@ -885,9 +1006,15 @@ jobs:
             build_templates: true
             desktop_bundle: false
             include_e2e: false
-          - name: api + mobile
+          - name: api + mobile 1/2
             packages: apps/api,apps/mobile
-            shard: ''
+            shard: 1/2
+            build_templates: false
+            desktop_bundle: false
+            include_e2e: false
+          - name: api + mobile 2/2
+            packages: apps/api,apps/mobile
+            shard: 2/2
             build_templates: false
             desktop_bundle: false
             include_e2e: false
@@ -1032,6 +1159,21 @@ jobs:
         if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
         run: bun run test -- --packages "${{ matrix.packages }}" --include-e2e
 
+      - name: MCP catalog servers answer initialize + tools/list
+        # SHO-653: the catalog advertised `fetch` → `mcp-fetch-node`, whose bin is
+        # an HTTP demo server that never speaks MCP, so every `connect` died with
+        # `MCP error -32000: Connection closed` while the entry claimed
+        # cloudCompatible + preinstalled. This starts every credential-free,
+        # cloud-compatible catalog server through the real manager (install into a
+        # workspace `.mcp-packages` cache → initialize → tools/list) and fails if
+        # any answers nothing. It needs the npm registry, so it lives here rather
+        # than in the unit shards, and skips itself when the registry is
+        # unreachable (a blip must not redden an unrelated PR; a broken package
+        # must).
+        if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
+        working-directory: packages/agent-runtime
+        run: MCP_CATALOG_LIVE=1 bun --no-env-file test src/__tests__/integration/mcp-catalog-servers.test.ts
+
       - name: Worker commit-attribution tests
         # `packages/shogo-worker` is in no matrix leg above: its suite carries
         # pre-existing failures (runtime-resolver's binary lookup, a 30s process
@@ -1041,10 +1183,6 @@ jobs:
         # of only running when someone remembers to run the package locally.
         if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
         run: bun --no-env-file --conditions=development test packages/shogo-worker/src/lib/__tests__/git-cloner.test.ts
-
-      - name: Test unsharded packages
-        if: (matrix.shard == '' && matrix.include_e2e == false) && needs.prelude.outputs.verified != 'true'
-        run: bun run test -- --packages "${{ matrix.packages }}"
 
   # The RBAC suites run on SQLite in the `test` job; this job reruns them on
   # Postgres so the PG migrations (partial unique indexes on Member, the
@@ -1057,7 +1195,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
-    # ~10 min since SHO-257 added the machine parity suite and its web build.
+    # ~7 min for the RBAC, Postgres and paired-desktop suites; the live
+    # remote-workspace files and the UI suite moved to `rbac-live` (SHO-502).
+    # Headroom for a cold runner that rebuilds the workspace packages.
     timeout-minutes: 25
     env:
       CHANNELS_TEST_PG_URL: postgresql://shogo:shogo@127.0.0.1:5432/shogo
@@ -1150,7 +1290,7 @@ jobs:
         env:
           REQUIRE_PG_INTEGRATION: '1'
         run: |
-          for f in src/__tests__/advisory-lock-pool.integration.test.ts src/__tests__/monitor-rollout-grace.integration.test.ts src/__tests__/machine-sync-acceptance.test.ts; do
+          for f in src/__tests__/advisory-lock-pool.integration.test.ts src/__tests__/monitor-rollout-grace.integration.test.ts src/__tests__/machine-sync-acceptance.test.ts src/__tests__/vm-meter-cursor-overflow.integration.test.ts; do
             echo "::group::$f"
             bun --no-env-file test "$f" || exit 1
             echo "::endgroup::"
@@ -1174,6 +1314,15 @@ jobs:
       - name: Analytics rollups (Postgres)
         working-directory: apps/api
         run: bun --no-env-file test src/__tests__/analytics-rollups.golden.test.ts
+
+      # SHO-419: the "messages from <member>" filter is raw SQL in two dialects
+      # too — `json_extract` with `?` placeholders on SQLite, `->>` with `$n` on
+      # Postgres — and the agent half only exists in that statement. `test` runs
+      # this file on SQLite; here it runs on Postgres, which is the half the
+      # cloud reads.
+      - name: Member message filter (Postgres)
+        working-directory: apps/api
+        run: bun --no-env-file test src/__tests__/conversation-member-messages.integration.test.ts
 
       # SHO-39: the tracked-call store has to behave identically on both
       # tracks. The `test` job runs this same file on SQLite; here it runs on
@@ -1207,22 +1356,167 @@ jobs:
         working-directory: apps/api
         run: bun --no-env-file test src/__tests__/sho285-hosted-workspace.e2e.test.ts --timeout 300000
 
-      # …and the same, in the cloud studio UI: the web build served in front of
-      # the cloud process, driven by Playwright (e2e/machine-vm).
+      # SHO-486: everything a hosted workspace's sync writes must reach the
+      # screens watching the cloud — a channel reply appears live instead of on
+      # the next refresh, a phone-posted message reaches the desktop, the cloud
+      # sees a desktop-run turn and can rejoin its stream, a mid-turn send is
+      # queued, and a share_file link resolves. The insert point is pinned by the
+      # unit suite above it, which needs the cloud schema, so it runs here too.
+      # One file per process: a combined run was OOM-killed (exit 137).
+      - name: Hosted workspace live events (ingest, Postgres)
+        working-directory: apps/api
+        run: bun --no-env-file test src/__tests__/machine-sync-live-events.test.ts
+
+      - name: Hosted workspace seen from the cloud (two processes, Postgres + Redis)
+        working-directory: apps/api
+        run: bun --no-env-file test src/__tests__/hosted-workspace-live.e2e.test.ts --timeout 300000
+
+      # The SHO-488 live remote-workspace files and the machine workspace UI
+      # suite run in `rbac-live` below, in parallel with this job (SHO-502).
+
+  # SHO-502: the slow half of RBAC, split across runners. Run serially inside
+  # `rbac-postgres` these were ~22 of its 29 minutes and the whole merge queue's
+  # critical path. Every leg is required through the `ci` gate below.
+  rbac-live:
+    name: RBAC (Postgres) · ${{ matrix.name }}
+    needs: prelude
+    if: needs.prelude.outputs.verified != 'true'
+    # Playwright 1.58 has no ubuntu26.04 deps; unpin when @playwright/test supports it
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    strategy:
+      # Every leg reports, so one red file does not hide another.
+      fail-fast: false
+      matrix:
+        include:
+          # SHO-488: the hosted workspace checked **live** instead of by polling
+          # a GET until the data appears — the polling suites in `rbac-postgres`
+          # (and the parity one, SHO-257) pass with a broken push path, which is
+          # how "the reply only shows after a refresh" reached production. Every
+          # file opens the real socket and asserts the event arrives with no GET
+          # between. Shards are balanced by measured time (~300 s each).
+          #
+          # One file per process on purpose: a single `bun test` over several of
+          # these boots four runtimes per file and is OOM-killed on a 2-core
+          # runner (exit 137). Each file is its own bug surface (chat, boards,
+          # files, …), so a failure names the broken feature in its log group.
+          - name: live 1/3
+            suite: live
+            files: workspace-chat schedules team-chat
+          - name: live 2/3
+            suite: live
+            files: approvals preview offline-reconnect
+          - name: live 3/3
+            suite: live
+            files: boards files projects activity access
+          # …and the same, in the cloud studio UI: the web build served in front
+          # of the cloud process, driven by Playwright (e2e/machine-vm).
+          - name: machine workspace UI
+            suite: ui
+            files: ''
+    env:
+      CHANNELS_TEST_PG_URL: postgresql://shogo:shogo@127.0.0.1:5432/shogo
+      TEST_REDIS_URL: redis://127.0.0.1:6379
+      CI_REQUIRE_REDIS: '1'
+      CI_REQUIRE_MACHINE_INFRA: '1'
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: shogo
+          POSTGRES_PASSWORD: shogo
+          POSTGRES_DB: shogo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shogo"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - id: setup-bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+
+      - name: Restore node_modules
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: node_modules
+          key: ci-node-modules-${{ runner.os }}-bun${{ steps.setup-bun.outputs.bun-version }}-${{ hashFiles('bun.lock') }}
+
+      - name: Restore prepared build artifacts
+        id: rbac-prepared-cache
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            apps/api/src/generated
+            packages/*/dist
+            templates/runtime-template/node_modules
+            templates/runtime-template/dist
+            packages/agent-runtime/templates/sales-bdr-pipeline/dist
+          key: ci-prepared-v2-${{ runner.os }}-bun${{ steps.setup-bun.outputs.bun-version }}-${{ hashFiles('bun.lock', 'package.json', 'apps/*/package.json', 'packages/*/package.json', 'packages/sdk/examples/*/package.json', 'scripts/package.json', 'templates/runtime-template/package.json', 'prisma/schema*.prisma', 'apps/api/src/generated/*.ts', 'packages/*/src/**', 'packages/*/tsup.config.*', 'packages/sdk/bin/**', 'templates/runtime-template/src/**', 'templates/runtime-template/vite.config.*', 'packages/agent-runtime/templates/sales-bdr-pipeline/src/**', 'packages/agent-runtime/templates/sales-bdr-pipeline/.shogo/**', 'packages/agent-runtime/templates/sales-bdr-pipeline/template.json', 'scripts/postinstall.ts', 'scripts/db-generate-all.ts', 'scripts/materialize-runtime-template.ts', 'packages/agent-runtime/scripts/build-template-dists.ts') }}
+
+      - name: Restore bun dependencies
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-ci-bun${{ steps.setup-bun.outputs.bun-version }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-ci-bun${{ steps.setup-bun.outputs.bun-version }}-
+
+      - name: Install dependencies
+        # Same rationale as the `typecheck` job's install step.
+        run: bun install --frozen-lockfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build workspace packages
+        if: steps.rbac-prepared-cache.outputs.cache-hit != 'true'
+        run: bun run build:packages
+
+      - name: Remote workspace, checked live (one file per process)
+        if: matrix.suite == 'live'
+        working-directory: apps/api
+        env:
+          FILES: ${{ matrix.files }}
+        run: |
+          set -e
+          for f in $FILES; do
+            echo "::group::remote workspace · $f"
+            bun --no-env-file test "src/__tests__/remote-workspace/$f.e2e.test.ts" --timeout 600000
+            echo "::endgroup::"
+          done
+
       - name: Cloud web build (for the machine workspace UI suite)
+        if: matrix.suite == 'ui'
         working-directory: apps/mobile
         env:
           EXPO_NO_DOTENV: '1'
         run: bun run build
 
       - name: Install Playwright Chromium (machine workspace UI suite)
+        if: matrix.suite == 'ui'
         run: npx playwright install --with-deps chromium
 
       - name: Machine workspace in the cloud UI (paired desktop)
+        if: matrix.suite == 'ui'
         run: npx playwright test --config e2e/machine-vm/playwright.config.ts
 
       - name: Upload machine workspace UI report
-        if: failure()
+        if: failure() && matrix.suite == 'ui'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: machine-vm-ui-report
@@ -1394,9 +1688,13 @@ jobs:
   # clearer signal in the PR checks UI than "skipped").
   ci:
     name: Lint, Typecheck, Test
-    needs: [prelude, typecheck, typecheck-mobile, test, rbac-postgres, test-windows, workflow-lint, metal-agent-bundle]
+    needs: [prelude, typecheck, typecheck-mobile, test, rbac-postgres, rbac-live, test-windows, workflow-lint, metal-agent-bundle]
     runs-on: ubuntu-latest
     if: always()
+    # Naming the leg that was stopped at its time cap means reading this run's
+    # job list back from the Actions API (SHO-579).
+    permissions:
+      actions: read
     steps:
       - name: Check upstream job results
         env:
@@ -1407,20 +1705,44 @@ jobs:
           TYPECHECK_MOBILE: ${{ needs.typecheck-mobile.result }}
           TEST: ${{ needs.test.result }}
           RBAC_POSTGRES: ${{ needs.rbac-postgres.result }}
+          RBAC_LIVE: ${{ needs.rbac-live.result }}
           TEST_WINDOWS: ${{ needs.test-windows.result }}
           WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
           METAL_AGENT_BUNDLE: ${{ needs.metal-agent-bundle.result }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           echo "prelude: ${PRELUDE} (verified=${VERIFIED}, windows-needed=${WINDOWS_RELEVANT})"
           echo "typecheck: ${TYPECHECK}"
           echo "typecheck-mobile: ${TYPECHECK_MOBILE}"
           echo "test: ${TEST}"
           echo "rbac-postgres: ${RBAC_POSTGRES}"
+          echo "rbac-live: ${RBAC_LIVE}"
           echo "test-windows: ${TEST_WINDOWS}"
           echo "workflow-lint: ${WORKFLOW_LINT}"
           echo "metal-agent-bundle: ${METAL_AGENT_BUNDLE}"
           # Jobs a queue-verified push skips outright; anywhere else they must pass.
           skippable() { [ "$1" == "success" ] || { [ "$VERIFIED" == "true" ] && [ "$1" == "skipped" ]; }; }
-          if [ "$PRELUDE" != "success" ] || [ "$TYPECHECK" != "success" ] || [ "$TYPECHECK_MOBILE" != "success" ] || [ "$TEST" != "success" ] || ! skippable "$RBAC_POSTGRES" || ! skippable "$WORKFLOW_LINT" || ! skippable "$METAL_AGENT_BUNDLE" || { [ "$TEST_WINDOWS" != "success" ] && [ "$TEST_WINDOWS" != "skipped" ]; }; then
+          if [ "$PRELUDE" != "success" ] || [ "$TYPECHECK" != "success" ] || [ "$TYPECHECK_MOBILE" != "success" ] || [ "$TEST" != "success" ] || ! skippable "$RBAC_POSTGRES" || ! skippable "$RBAC_LIVE" || ! skippable "$WORKFLOW_LINT" || ! skippable "$METAL_AGENT_BUNDLE" || { [ "$TEST_WINDOWS" != "success" ] && [ "$TEST_WINDOWS" != "skipped" ]; }; then
+            # A job stopped at its wall-clock cap reports `cancelled`, and that
+            # is not a failing test: its tests never ran. The gate still fails —
+            # letting it pass would merge code nothing exercised — but it must
+            # not read like a red test in the diff. Name the leg so the next
+            # reader re-queues instead of hunting for a bug (SHO-579).
+            cancelled="$(
+              gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100&filter=latest" --paginate 2>/dev/null |
+                jq -s -r 'map(.jobs) | add // [] | map(select(.conclusion == "cancelled") | .name) | unique | join(", ")' 2>/dev/null
+            )" || cancelled=""
+            if [ -n "${cancelled}" ]; then
+              echo "::error title=Timed out, not a test failure::${cancelled} was cancelled before it finished — a job that ran out of its time budget (or was cancelled), not a failing test. This gate fails because those tests never ran. Re-run this workflow or re-queue the PR instead of looking for a bug in the diff."
+              {
+                echo "### Timed out, not a test failure"
+                echo ""
+                echo "\`${cancelled}\` was cancelled before it finished — an over-budget job, not a red test."
+                echo ""
+                echo "This gate **fails** because those tests never ran. Re-run the workflow or re-queue the PR; the diff was not shown to be at fault."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 1
           fi

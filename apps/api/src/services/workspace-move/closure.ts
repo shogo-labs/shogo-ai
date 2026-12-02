@@ -50,6 +50,11 @@ export const MOVE_CLOSURE: Record<string, ClosureRule> = {
   WorkspaceAgentProfile: { mode: 'always' },
   SubagentModelOverride: { mode: 'always' },
   WorkspaceModelVisibility: { mode: 'always' },
+  // SHO-417: the access policy is workspace furniture — a move that dropped it
+  // would silently widen every member's access in the destination. The audit
+  // trail is not listed: its export scope is `exclude`, so it stays behind
+  // rather than being replayed as if it happened in the target.
+  AccessPolicy: { mode: 'always' },
   CustomEmoji: { mode: 'always' },
   Member: { mode: 'always' },
   Invitation: { mode: 'always' },
@@ -57,6 +62,14 @@ export const MOVE_CLOSURE: Record<string, ClosureRule> = {
   UserGroup: { mode: 'always' },
   UserIntegrationWorkspaceGrant: { mode: 'always' },
   MeetingTemplate: { mode: 'always' },
+  // A domain and its suppression list are the workspace's sending identity.
+  MailDomain: { mode: 'always' },
+  MailSuppression: { mode: 'always' },
+
+  // SHO-428: a course purchase belongs to the workspace as a whole, never to
+  // one channel or project — the same as WorkspaceAgentProfile. A partial move
+  // carries it, so the buyer keeps the course they paid for.
+  CourseEnrollment: { mode: 'always' },
 
   // ── the things the user picks ─────────────────────────────────────
   Conversation: { mode: 'root' },
@@ -65,11 +78,17 @@ export const MOVE_CLOSURE: Record<string, ClosureRule> = {
   // ── a channel's own content ───────────────────────────────────────
   Board: { mode: 'conversation', fields: ['conversationId'] },
   Meeting: { mode: 'conversation', fields: ['conversationId'] },
+  // A mailbox is its conversation; its threads and mail follow it as children.
+  Mailbox: { mode: 'conversation', fields: ['conversationId'] },
 
   // ── reachable through a foreign key ───────────────────────────────
   // A chat with an agent belongs to the project it is about; a schedule
   // belongs to the chat it reports into; a trigger to the channel it posts to.
-  ChatSession: { mode: 'via', fields: ['projectId'] },
+  // A project chat carries its project in `contextId` (there is no `projectId`
+  // column), so without it a projects-only move took no transcripts — and then
+  // died on the first schedule whose `chatSessionId` pointed at one that had
+  // stayed behind.
+  ChatSession: { mode: 'via', fields: ['projectId', 'contextId'] },
   ChatReminder: { mode: 'via', fields: ['chatSessionId', 'conversationId'] },
   StarredProject: { mode: 'via', fields: ['projectId'] },
   WorkItem: { mode: 'via', fields: ['boardId'] },
@@ -78,7 +97,12 @@ export const MOVE_CLOSURE: Record<string, ClosureRule> = {
   ProblemOccurrence: { mode: 'via', fields: ['projectId', 'problemId'] },
   AgentSchedule: { mode: 'via', fields: ['chatSessionId', 'notifyConversationId', 'goalId'] },
   Goal: { mode: 'via', fields: ['projectId', 'chatSessionId', 'conversationId'] },
-  EventSubscription: { mode: 'via', fields: ['notifyConversationId', 'installId'] },
+  // A trigger aimed at a project (`target: 'project'`) names it in
+  // `targetProjectId`; the chat session it reports into names it too.
+  EventSubscription: {
+    mode: 'via',
+    fields: ['notifyConversationId', 'installId', 'targetProjectId', 'chatSessionId'],
+  },
   AgentTask: { mode: 'via', fields: ['projectId', 'chatSessionId'] },
   VoiceProjectConfig: { mode: 'via', fields: ['projectId'] },
   SocialAutomation: { mode: 'via', fields: ['projectId'] },
@@ -112,6 +136,21 @@ export function closureRuleFor(model: string): ClosureRule | null {
 /** Every included model that still needs a decision — the coverage test. */
 export function modelsWithoutClosureRule(): string[] {
   return insertOrder().filter((model) => !closureRuleFor(model))
+}
+
+/**
+ * Whether a model is workspace furniture: the rows every move carries because
+ * they belong to the workspace as a whole (members, the agent profile, groups,
+ * access policy, folders, sending identity).
+ *
+ * A move into a workspace that already exists must not carry them (SHO-631):
+ * the target's own membership, agent profile and settings are authoritative,
+ * and re-creating them would either collide or quietly overwrite the target.
+ * So this is the one predicate both the plan and the records stream use to
+ * decide what a partial move into an existing workspace leaves behind.
+ */
+export function isWorkspaceFurniture(model: string): boolean {
+  return closureRuleFor(model)?.mode === 'always'
 }
 
 function fkFields(model: string, rule: ClosureRule, row: MoveRow): string[] {

@@ -23,9 +23,18 @@ mock.module("../../../lib/agent-fetch", () => ({
     fetched.push(url)
     return new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "video/mp4" } })
   },
+  nativeAuthHeaders: () => ({}),
 }))
 mock.module("../../../lib/agent-image-source", () => ({
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
+  getAgentImageSource: (uri: string) => ({ uri }),
 }))
 mock.module("../../../lib/api-url", () => ({ API_URL: "https://api.test" }))
 

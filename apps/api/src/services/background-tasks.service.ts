@@ -12,13 +12,16 @@
  *
  * A settled task that the agent has not seen yet (`consumed`) wakes its
  * session: finished tasks are coalesced for a moment, then one queued message
- * of kind `task_notification` per task is dispatched through the normal chat
- * queue, so each result arrives as its own [Task update].
+ * of kind `task_notification` per task is written, so retry, stale-drop and the
+ * UI stay per task. The dispatcher merges the ones waiting at the head of the
+ * queue into one turn — several [Task update] blocks in a single wake — and a
+ * task created with `wake: "alone"` keeps a turn of its own (SHO-604).
  * The runtime also hands over its own finished tasks (`notifyLocalTasks`) when
  * the session is idle, so the queue is the one wake path.
  */
 
 import { prisma } from '../lib/prisma'
+import { sessionAgentRef } from '../lib/session-agent-ref'
 import { envInt } from './conversation-agent-chain'
 
 const db = prisma as any
@@ -90,6 +93,8 @@ export interface BackgroundTaskRow {
   heldUntil?: Date | null
   /** Where the task's work is happening (channel thread, card, project session, log). */
   link?: unknown
+  /** `wake: "alone"`: its [Task update] gets a turn of its own, never a shared one. */
+  wakeAlone?: boolean
   finishedAt: Date | null
   expiresAt: Date
   createdAt: Date
@@ -316,6 +321,8 @@ export interface CreateTaskInput {
   until?: string | null
   /** Where the task's thread lives, so the dock can open it instead of an empty log. */
   link?: unknown
+  /** `wake: "alone"` — this task's [Task update] gets its own turn (SHO-604). */
+  wakeAlone?: boolean
 }
 
 const REMOTE_SOURCES = new Set(['project_call', 'agent_reply', 'work_item'])
@@ -329,6 +336,14 @@ export async function createTask(input: CreateTaskInput): Promise<BackgroundTask
   const existing = await db.backgroundTask.findUnique({ where: { id: input.id } })
   if (existing) return existing
   const link = normalizeTaskLink(input.link)
+  // A hand-off watch is for the card's whole life, and every runtime restart or
+  // new run minted a fresh id for it, so one chat ended up with several live
+  // rows on the same card and each of them woke it (SHO-636). One watch per chat
+  // per card instead: the live row is the watch, whatever id was asked for.
+  if (input.source === 'work_item') {
+    const live = await adoptableWatch(input)
+    if (live) return live
+  }
   const row = await db.backgroundTask.create({
     data: {
       id: input.id,
@@ -338,6 +353,7 @@ export async function createTask(input: CreateTaskInput): Promise<BackgroundTask
       title: String(input.title || input.source).slice(0, 300),
       until: input.until ?? null,
       ...(link ? { link: link as any } : {}),
+      ...(input.wakeAlone ? { wakeAlone: true } : {}),
       // A background project call has no time limit, so its task lives as long as a card's.
       expiresAt: new Date(
         Date.now() + (input.source === 'work_item' || input.source === 'project_call' ? CARD_TASK_TTL_MS : TASK_TTL_MS),
@@ -345,6 +361,50 @@ export async function createTask(input: CreateTaskInput): Promise<BackgroundTask
     },
   })
   return (await settleIfAlreadyDone(row)) ?? row
+}
+
+/**
+ * This chat's live watch on the card, when a `createTask` for the same chat and
+ * card should reuse it instead of minting another row.
+ *
+ * The hand-off watch lasts the card's life and is created again on every run
+ * and after every runtime restart — with a new id each time. Each of those
+ * rows woke the same chat for the same milestone (SHO-636). The id path above
+ * stays first, so a retried create is still idempotent.
+ */
+async function adoptableWatch(input: CreateTaskInput): Promise<BackgroundTaskRow | null> {
+  const live: BackgroundTaskRow | null = await db.backgroundTask.findFirst({
+    where: {
+      chatSessionId: input.chatSessionId,
+      source: 'work_item',
+      targetRef: input.targetRef.trim().slice(0, 500),
+      // A watch `expireStale` gave up on is dead, not a watch: it stays
+      // `failed`/`notify: false` whatever we write, so adopting it would leave
+      // this chat deaf to the card for good. `expireStale` is the only writer of
+      // `notify: false`, and it runs just above, so this is the ordinary path.
+      notify: true,
+      // Running, or finished with its wake still owed (or held) and not yet
+      // claimed: both are live. A claimed row (`notifiedAt` set) already has its
+      // wake queued for the previous milestone and only returns to `running` on
+      // delivery, so adopting it would leave the card unwatched until then —
+      // exactly what a [Task update] must not wait for. `enqueueTaskWake`'s own
+      // selection uses this same trio (SHO-636 regression, samsara P1-7).
+      OR: [{ status: 'running' }, { consumed: false, notifiedAt: null }],
+    },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  })
+  if (!live) return null
+  const link = normalizeTaskLink(input.link)
+  return db.backgroundTask.update({
+    where: { id: live.id },
+    data: {
+      // A hand-off watch (`until` set) upgrades a lazy one; a null never clears it.
+      ...(input.until ? { until: input.until } : {}),
+      ...(link && !live.link ? { link: link as any } : {}),
+      ...(!live.title ? { title: String(input.title || input.source).slice(0, 300) } : {}),
+      expiresAt: new Date(Date.now() + CARD_TASK_TTL_MS),
+    },
+  })
 }
 
 /**
@@ -406,7 +466,7 @@ export async function waitForTask(
   for (;;) {
     if (!row) return null
     if (isFinal(row.status)) return { row, matched: false }
-    if (until && until.test(row.output)) {
+    if (until && until.test(row.source === 'work_item' ? cardMilestoneOutput(row.output) : row.output)) {
       if (row.source === 'work_item') {
         const settled = await settle(row, 'completed', `matched ${opts.until}`)
         return { row: settled, matched: true }
@@ -472,6 +532,12 @@ export interface TaskEvent {
   line?: string
   summary?: string
   /**
+   * The event's own kind (`moved`, `commented`, `agent_stopped`, …) for a
+   * `work_item` event. A watch settles on a milestone only, whatever the
+   * rendered line happens to say (SHO-369).
+   */
+  kind?: string
+  /**
    * Machine-readable card state for a `work_item` event: where the move landed
    * and who holds the card now. A watch reads this to tell a terminal move from
    * a milestone, instead of re-parsing the rendered line.
@@ -500,6 +566,21 @@ export interface CardEventState {
 export function replyEvent(agentStatus: string | null | undefined, text: string | null | undefined): TaskEvent {
   const status = agentStatus === 'error' ? 'failed' : agentStatus === 'stopped' ? 'cancelled' : 'completed'
   return { status, line: text?.trim() || undefined, summary: agentStatus === 'error' ? 'the agent hit an error' : 'replied' }
+}
+
+/** The card events that can settle a watch. Every other line is only recorded. */
+const CARD_MILESTONE_KINDS = new Set(['moved', 'agent_stopped', 'agent_failed'])
+
+/**
+ * A card watch's `until` reads the timeline, where a comment is somebody's
+ * prose: a comment that quotes "moved to QA (review)" is news about the card,
+ * not the card moving (SHO-369).
+ */
+const CARD_NOTES_LINE = /^(comment: |assigned to |updated )/
+
+/** The part of a card watch's output its `until` may be tested against. */
+function cardMilestoneOutput(output: string): string {
+  return output.split('\n').filter((line) => !CARD_NOTES_LINE.test(line)).join('\n')
 }
 
 async function settle(row: BackgroundTaskRow, status: Exclude<BackgroundTaskStatus, 'running'>, summary?: string): Promise<BackgroundTaskRow> {
@@ -560,7 +641,7 @@ export async function releaseTasks(rows: BackgroundTaskRow[], line?: string): Pr
 
 /**
  * Put a card watch back to watching, in place, once the milestone that woke it
- * is safely in the queue.
+ * has been **delivered** to the agent (`deliveredTaskWake`).
  *
  * A hand-off watch is for the card's whole life: QA → Review and the bounce
  * back to Changes Requested must wake the assigner too, not just the first
@@ -568,6 +649,12 @@ export async function releaseTasks(rows: BackgroundTaskRow[], line?: string): Pr
  * for the card, so `consecutiveWakeWaits` does not count each milestone as a
  * new wait and the card-only wake cap is not burned by a five-column board; the
  * row's `expiresAt` (`CARD_TASK_TTL_MS`) bounds the chain.
+ *
+ * Re-arming when the wake was only *queued* is what delivered one update
+ * hundreds of times (SHO-369): the row went back to `running` with its output
+ * cleared, so the next card event settled it again and stacked a second queued
+ * row for the same task. A queued watch stays live through `emitTaskEvent`
+ * instead, and nothing is armed until the agent has the update.
  *
  * The guard is the card's state right now, not the text of the event: a closed
  * or archived card, a cleared holder, or a watch past its expiry all end it for
@@ -601,6 +688,31 @@ export async function rearmCardWatch(row: BackgroundTaskRow): Promise<Background
   })
 }
 
+/**
+ * A queued wake reached the agent (or was dropped as too old): the update is
+ * out of the queue, so a live card watch can go back to watching its card.
+ *
+ * This is the only place a watch re-arms (SHO-369). Doing it when the wake was
+ * queued instead left the row `running` with an empty output while its wake was
+ * still pending, so the next card event settled it again and queued another row
+ * for the same task — hundreds of identical `[Task update]`s out of one card.
+ * A watch whose wake is still owed stays non-running; `emitTaskEvent` keeps it
+ * on the timeline and the note is rendered from the row when it is delivered.
+ */
+export async function deliveredTaskWake(ids: string[]): Promise<number> {
+  const consumed = await consumeTasks(ids)
+  const clean = ids.filter((id) => typeof id === 'string' && id.length <= 64).slice(0, 200)
+  if (!clean.length) return consumed
+  const rows: BackgroundTaskRow[] = await db.backgroundTask.findMany({
+    where: { id: { in: clean }, source: 'work_item' },
+  })
+  for (const row of rows) {
+    if (row.status === 'running') continue
+    await rearmCardWatch(row).catch(() => null)
+  }
+  return consumed
+}
+
 async function applyEvent(row: BackgroundTaskRow, event: TaskEvent): Promise<BackgroundTaskRow> {
   let current = row
   if (event.line) {
@@ -610,14 +722,43 @@ async function applyEvent(row: BackgroundTaskRow, event: TaskEvent): Promise<Bac
   if (event.status) return settle(current, event.status, event.summary)
   // The card was closed outright (archived): the watch is done with it whether
   // or not the rendered line matched the pattern.
-  if (event.card?.terminal === true) return settle(current, 'completed', 'the card is closed')
-  const until = compileUntil(current.until)
-  if (until && until.test(current.output)) {
-    // A card watch that the card has closed is done; anything else is a
-    // milestone, and `rearmCardWatch` puts the same row back to watching once
-    // this wake is safely in the queue.
+  if (event.card?.terminal === true) {
+    if (current.source === 'work_item' && current.status !== 'running') {
+      // Its wake is already on its way: the note the agent gets is rendered
+      // from this row when the queue claims it, so only the summary changes.
+      // Settling again would queue a second wake for the same milestone.
+      current = await db.backgroundTask.update({ where: { id: row.id }, data: { summary: 'the card is closed' } })
+      signal(row.id)
+      return current
+    }
+    return settle(current, 'completed', 'the card is closed')
+  }
+  if (current.source === 'work_item') {
+    // A watch settles on this event's milestone line only (SHO-369): never on
+    // the accumulated output, where a comment quoting "moved to QA (review)"
+    // would pass for the card moving.
+    const until = compileUntil(current.until)
+    const milestone = !!until && !!event.line && CARD_MILESTONE_KINDS.has(event.kind ?? '') && until.test(event.line)
+    if (current.status !== 'running') {
+      // Its wake is already on its way and the note is rendered from this row
+      // when the queue claims it, so a later milestone is just timeline. A card
+      // that closed in the meantime still changes the summary.
+      if (milestone && isClosedCategory(event.card?.to?.category)) {
+        current = await db.backgroundTask.update({ where: { id: row.id }, data: { summary: 'the card is closed' } })
+      }
+      signal(row.id)
+      return current
+    }
+    if (!milestone) {
+      signal(row.id)
+      return current
+    }
     const closed = isClosedCategory(event.card?.to?.category)
     return settle(current, 'completed', closed ? 'the card is closed' : `matched ${current.until}`)
+  }
+  const until = compileUntil(current.until)
+  if (until && until.test(current.output)) {
+    return settle(current, 'completed', `matched ${current.until}`)
   }
   signal(row.id)
   return current
@@ -627,12 +768,12 @@ async function applyEvent(row: BackgroundTaskRow, event: TaskEvent): Promise<Bac
  * Something happened to `targetRef`. Every task watching it gets the line; a
  * status settles it. Never throws: producers call this inline.
  *
- * A card watch is live from the moment it matches until its wake is *claimed*
- * (`notifiedAt`), not just while its row says `running`: a milestone settles the
- * row, and the re-arm waits for the coalesce timer, so a second move landing in
- * that window would otherwise be dropped — a card that goes QA → Done inside it
- * would never tell the watcher it finished. Joining the queued wake is the
- * point: the agent is told the latest state, once.
+ * A card watch is live from the moment it matches until its wake is *delivered*
+ * (`deliveredTaskWake` re-arms it), not just while its row says `running`: a
+ * milestone settles the row and the wake sits in the queue behind a busy
+ * session, so a second move landing in that window would otherwise be dropped —
+ * a card that goes QA → Done inside it would never tell the watcher it finished.
+ * Joining the queued wake is the point: the agent is told the latest state, once.
  */
 export async function emitTaskEvent(source: string, targetRef: string, event: TaskEvent): Promise<number> {
   try {
@@ -642,8 +783,8 @@ export async function emitTaskEvent(source: string, targetRef: string, event: Ta
         targetRef,
         OR: [
           { status: 'running' },
-          // Already matched, wake queued (or held), nobody told yet.
-          { status: 'completed', notify: true, consumed: false, notifiedAt: null, until: { not: null } },
+          // Already matched, wake queued (or held) and not delivered yet.
+          { status: 'completed', notify: true, consumed: false, until: { not: null } },
         ],
       },
       take: 50,
@@ -673,18 +814,26 @@ export async function emitTaskEvent(source: string, targetRef: string, event: Ta
  */
 async function watchedByAgent(rows: BackgroundTaskRow[], agentRef: string | undefined): Promise<Set<string>> {
   if (!agentRef || !rows.length) return new Set()
+  const agentOf = await agentsOfSessions(rows.map((row) => row.chatSessionId))
+  return new Set(rows.filter((row) => agentOf.get(row.chatSessionId) === agentRef).map((row) => row.id))
+}
+
+/** Which agent each of these sessions speaks for, by session id. */
+async function agentsOfSessions(sessionIds: string[]): Promise<Map<string, string>> {
+  const ids = [...new Set(sessionIds)].filter(Boolean)
+  const out = new Map<string, string>()
+  if (!ids.length) return out
   const sessions: Array<{ id: string; contextType: string | null; contextId: string | null }> = await db.chatSession
     .findMany({
-      where: { id: { in: [...new Set(rows.map((row) => row.chatSessionId))] } },
+      where: { id: { in: ids } },
       select: { id: true, contextType: true, contextId: true },
     })
     .catch(() => [])
-  const mine = new Set(
-    sessions
-      .filter((s) => (s.contextType === 'project' && s.contextId ? `project:${s.contextId}` : 'workspace') === agentRef)
-      .map((s) => s.id),
-  )
-  return new Set(rows.filter((row) => mine.has(row.chatSessionId)).map((row) => row.id))
+  for (const session of sessions) {
+    const agentRef = sessionAgentRef(session)
+    if (agentRef) out.set(session.id, agentRef)
+  }
+  return out
 }
 
 export function newTaskId(): string {
@@ -735,6 +884,8 @@ export interface LocalTaskNotice {
   title: string
   status: string
   text: string
+  /** The task was created with `wake: "alone"`: its update gets its own turn. */
+  wakeAlone?: boolean
 }
 
 /**
@@ -773,6 +924,7 @@ export async function notifyLocalTasks(chatSessionId: string, tasks: LocalTaskNo
     // row that was never delivered is still owed its wake, so it passes through.
     if (existing && existing.status === status && (existing.notifiedAt !== null || existing.consumed)) continue
     const now = new Date()
+    const wakeAlone = task.wakeAlone === true
     await db.backgroundTask.upsert({
       where: { id: task.id },
       create: {
@@ -784,10 +936,11 @@ export async function notifyLocalTasks(chatSessionId: string, tasks: LocalTaskNo
         status,
         summary: status,
         note: String(task.text || '').slice(0, 8_000),
+        ...(wakeAlone ? { wakeAlone: true } : {}),
         finishedAt: now,
         expiresAt: new Date(now.getTime() + TASK_TTL_MS),
       },
-      update: { status, note: String(task.text || '').slice(0, 8_000), finishedAt: now },
+      update: { status, note: String(task.text || '').slice(0, 8_000), finishedAt: now, ...(wakeAlone ? { wakeAlone: true } : {}) },
     })
     n++
   }
@@ -850,11 +1003,124 @@ const isSessionWorkspacePaused = (session: {
   import('./workspace-pause.service').then((module) => module.isSessionWorkspacePaused(session))
 
 /**
+ * Write (or refresh) the one queued wake this task has (SHO-369).
+ *
+ * A task whose wake is already waiting behind a busy session gets its row
+ * rewritten in place: two updates for the same task are one `[Task update]`, and
+ * stacking a second row only made the batch deliver the same card twice.
+ * Returns the new queue tail when it created a row, `null` when it rewrote one.
+ */
+async function queueTaskWakeMessage(
+  chatSessionId: string,
+  userId: string,
+  task: BackgroundTaskRow,
+  position: number,
+): Promise<number | null> {
+  const text = formatTaskNote(task)
+  const pending: Array<{ id: string; body: string | null }> = await db.chatQueuedMessage.findMany({
+    where: { sessionId: chatSessionId, status: 'pending', kind: 'task_notification' },
+    orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+    select: { id: true, body: true },
+    take: 200,
+  })
+  const existing = pending.find((row) => taskWakeIdsFromBody(row.body).includes(task.id))
+  if (existing) {
+    const previous = parseJson<{ text?: string; taskNotification?: Record<string, unknown> }>(existing.body, {})
+    const taskIds = taskWakeIdsFromBody(existing.body)
+    const taskNotification = { ...(previous.taskNotification ?? {}), taskIds: taskIds.length ? taskIds : [task.id] }
+    const parts = JSON.stringify([
+      { type: 'text', text },
+      { type: 'data-task-notification', data: taskNotification },
+    ])
+    await db.chatQueuedMessage.update({
+      where: { id: existing.id },
+      data: { content: text, parts, body: JSON.stringify({ ...previous, text, taskNotification }) },
+    })
+    return null
+  }
+  const taskIds = [task.id]
+  const taskNotification = { taskIds, ...(task.wakeAlone ? { alone: true } : {}) }
+  const next = position + 1
+  await db.chatQueuedMessage.create({
+    data: {
+      sessionId: chatSessionId,
+      userId,
+      position: next,
+      status: 'pending',
+      kind: 'task_notification',
+      content: text,
+      parts: JSON.stringify([
+        { type: 'text', text },
+        { type: 'data-task-notification', data: taskNotification },
+      ]),
+      body: JSON.stringify({ text, taskNotification }),
+    },
+  })
+  return next
+}
+
+/**
+ * One `[Task update]` per agent per card (SHO-636).
+ *
+ * A hand-off watch is held by the chat that made it, and an agent hands the
+ * same card on from several chats (its card thread, a sweep chat, status
+ * chats). Every one of those chats woke on every milestone: Samsara delivered
+ * one card's move seven times across five chats for two agents. Which chat of
+ * an agent gets the update does not matter — that the agent hears once does —
+ * so the most recent watch per agent is kept and the rest of that agent's rows
+ * are consumed here.
+ *
+ * It looks at finished-and-undelivered rows only, including ones already
+ * claimed (`notifiedAt` set, wake queued), so a sibling arriving later sees the
+ * keeper was chosen. A claim's wake for a consumed row is dropped when the
+ * queue reaches it, and `deliveredTaskWake` only re-arms ids it delivered, so
+ * the collapsed rows never come back. Rows still `running` are left alone: a
+ * chat `wait`ing with its own `until` keeps its long poll.
+ *
+ * The keeper is the newest row (`createdAt`, then `id`), which is
+ * deterministic, so two callers racing on the same card pick the same one.
+ */
+async function collapseCardWatches(itemId: string): Promise<Set<string>> {
+  const dropped = new Set<string>()
+  const rows: BackgroundTaskRow[] = await db.backgroundTask.findMany({
+    where: { source: 'work_item', targetRef: itemId, status: { not: 'running' }, notify: true, consumed: false },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: 200,
+  })
+  if (rows.length < 2) return dropped
+  const agentOf = await agentsOfSessions(rows.map((row) => row.chatSessionId))
+  const kept = new Set<string>()
+  for (const row of rows) {
+    const agentRef = agentOf.get(row.chatSessionId)
+    if (!agentRef) continue
+    if (!kept.has(agentRef)) {
+      kept.add(agentRef)
+      continue
+    }
+    dropped.add(row.id)
+  }
+  if (!dropped.size) return dropped
+  await db.backgroundTask.updateMany({
+    where: { id: { in: [...dropped] } },
+    data: { consumed: true, summary: 'sent to another chat of the same agent' },
+  })
+  return dropped
+}
+
+/**
  * Queue one wake message per finished, unseen task in the session, in finish
- * order: one [Task update] per message, so the agent acts on each result as it
- * lands instead of on a batch. The dispatcher re-checks `consumed` just before
- * sending a row, and the turn-end hook chains the rest, so a burst is delivered
- * one turn each. The coalesce timers upstream only delay the burst.
+ * order: one `[Task update]` per row, so retry, stale-drop, release and the UI
+ * chip all stay per task.
+ *
+ * Delivery is where the rows are merged: the dispatcher claims the oldest row
+ * and takes the wakes queued behind it into the same turn, so a burst that
+ * lands while the session is idle costs one turn instead of one per task
+ * (SHO-604). A task created with `wake: "alone"` is marked on its row's body and
+ * runs by itself. The coalesce timers upstream only delay the burst.
+ *
+ * Queueing arms nothing: a card watch goes back to watching when its wake is
+ * delivered (`deliveredTaskWake`), so a row that is still waiting cannot settle
+ * itself again and stack a copy (SHO-369).
  */
 export async function enqueueTaskWake(chatSessionId: string, opts: { dispatch?: boolean } = {}): Promise<boolean> {
   const session = await db.chatSession.findUnique({
@@ -875,6 +1141,14 @@ export async function enqueueTaskWake(chatSessionId: string, opts: { dispatch?: 
     take: 20,
   })
   if (!tasks.length) return false
+  // One update per agent per card: collapse the agent's other chats' watches on
+  // each card in this batch before anything is claimed. This one point covers
+  // every producer (settle, hold expiry, release, pause release, the sweep).
+  const collapsed = new Set<string>()
+  for (const ref of new Set(tasks.filter((t) => t.source === 'work_item').map((t) => t.targetRef))) {
+    const dropped = await collapseCardWatches(ref).catch(() => new Set<string>())
+    for (const id of dropped) collapsed.add(id)
+  }
   const userId = await wakeUserFor(session)
   if (!userId) return false
   const latest = await db.chatQueuedMessage.findFirst({
@@ -885,8 +1159,12 @@ export async function enqueueTaskWake(chatSessionId: string, opts: { dispatch?: 
   let position = latest?.position ?? -1
   let queued = 0
   for (const task of tasks) {
+    if (collapsed.has(task.id)) continue
+    // `consumed: false` here too: a concurrent collapse may have taken this row
+    // between the batch read and the claim, and its wake would be dropped as
+    // already-delivered a moment later anyway.
     const claimed = await db.backgroundTask.updateMany({
-      where: { id: task.id, notifiedAt: null },
+      where: { id: task.id, notifiedAt: null, consumed: false },
       data: { notifiedAt: new Date() },
     })
     if (claimed.count === 0) continue
@@ -895,27 +1173,8 @@ export async function enqueueTaskWake(chatSessionId: string, opts: { dispatch?: 
     // claim, and the agent must hear the state now rather than the one that was
     // true a moment ago.
     const fresh = (await getTask(task.id)) ?? task
-    const text = formatTaskNote(fresh)
-    const taskIds = [fresh.id]
-    position += 1
-    await db.chatQueuedMessage.create({
-      data: {
-        sessionId: chatSessionId,
-        userId,
-        position,
-        status: 'pending',
-        kind: 'task_notification',
-        content: text,
-        parts: JSON.stringify([
-          { type: 'text', text },
-          { type: 'data-task-notification', data: { taskIds } },
-        ]),
-        body: JSON.stringify({ text, taskNotification: { taskIds } }),
-      },
-    })
-    // The milestone is in the queue, so the watch can go back to watching the
-    // same card without losing this wake (see `rearmCardWatch`).
-    await rearmCardWatch(fresh).catch(() => null)
+    const next = await queueTaskWakeMessage(chatSessionId, userId, fresh, position)
+    if (next !== null) position = next
     queued++
   }
   if (queued === 0) return false
@@ -1005,6 +1264,14 @@ export function taskWakeResetsRun(parts: string | null | undefined): boolean {
 /** Same mark, read off a queued wake row's body. */
 export function taskWakeBodyResetsRun(body: string | null | undefined): boolean {
   return parseJson<{ taskNotification?: { wakeRunReset?: unknown } }>(body, {}).taskNotification?.wakeRunReset === true
+}
+
+/**
+ * The task behind this wake was created with `wake: "alone"`: its update gets a
+ * turn of its own, never merged with the wakes waiting behind it (SHO-604).
+ */
+export function taskWakeBodyIsAlone(body: string | null | undefined): boolean {
+  return parseJson<{ taskNotification?: { alone?: unknown } }>(body, {}).taskNotification?.alone === true
 }
 
 /**

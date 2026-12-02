@@ -6,12 +6,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { Fragment, createElement, createRef, forwardRef, useImperativeHandle, useRef } from 'react'
 import { Linking } from 'react-native'
 import { createReactNativeMock } from '../../../test/react-native-mock'
+import { BUDDY_AVATARS } from '../../../lib/buddy-assets'
 
 const sentTyping: string[] = []
 const copied: string[] = []
 const pins: Array<{ id: string; pinned: boolean }> = []
 const reminders: Array<{ messageId: string; remindAt: string }> = []
 const uploaded: string[] = []
+/** When set, `api.upload` waits on it, so a test can hold an upload in flight. */
+let uploadHold: Promise<void> | null = null
 const updates: Array<{ id: string; patch: unknown }> = []
 const decisions: Array<{ id: string; decision: string }> = []
 const sentWakes: string[] = []
@@ -20,7 +23,7 @@ let decisionError: string | null = null
 const deletes: string[] = []
 let deleteError: string | null = null
 /** The viewer's own Shogo buddy look, as the buddy-look context reports it. */
-const personalLook = { color: '#FF7A8A', topper: 'cat-ears' }
+const personalPreset = 'party'
 /** What `useMentionables` answers; null until a test needs the workspace agent. */
 const hookMentionables: { value: unknown } = { value: null }
 /** Layout handlers the View shim captured, so a test can report a width. */
@@ -111,7 +114,7 @@ mock.module('react-native', () =>
         onKeyDown: (e: any) => onKeyPress?.({ nativeEvent: { key: e.key, shiftKey: e.shiftKey }, preventDefault: () => e.preventDefault() }),
       })
     }),
-    FlatList: forwardRef(function List({ data, renderItem, keyExtractor, ListEmptyComponent, ListFooterComponent, onViewableItemsChanged }: any, ref: any) {
+    FlatList: forwardRef(function List({ data, renderItem, keyExtractor, ListEmptyComponent, ListFooterComponent, contentContainerStyle, onViewableItemsChanged }: any, ref: any) {
       // The list's own scroll node, as react-native-web reports it — where its
       // native `wheel` listener lives.
       const scroller = useRef<HTMLDivElement | null>(null)
@@ -127,7 +130,7 @@ mock.module('react-native', () =>
       }))
       return createElement(
         'div',
-        { ref: scroller, 'data-scroll-node': 'true' },
+        { ref: scroller, 'data-scroll-node': 'true', 'data-content-padding-top': contentContainerStyle?.paddingTop },
         data.length
           ? data.map((item: any, index: number) => createElement(Fragment, { key: keyExtractor ? keyExtractor(item, index) : index }, renderItem({ item, index })))
           : ListEmptyComponent,
@@ -185,6 +188,7 @@ mock.module('../../../lib/team-chat-api', () => ({
     workLog: (id: string) => { workLogs.push(id); return workLogResult() },
     upload: async (_id: string, file: { name: string }) => {
       uploaded.push(file.name)
+      if (uploadHold) await uploadHold
       return { id: `att-${file.name}`, name: file.name, mimeType: 'text/plain', size: 1, width: null, height: null, url: '/f' }
     },
     update: async (id: string, patch: unknown) => {
@@ -285,11 +289,11 @@ const routed: any[] = []
 mock.module('expo-router', () => ({ useRouter: () => ({ push: (r: any) => routed.push(r) }) }))
 // The real buddy draws on a canvas; here it just reports the look it was given.
 mock.module('../../island/buddy/ShogoBuddy', () => ({
-  ShogoBuddy: ({ look }: any) => createElement('div', { 'data-rn-shim': 'buddy', 'data-topper': look.topper, 'data-color': look.color }),
+  ShogoBuddy: ({ preset, look }: any) => createElement('div', { 'data-rn-shim': 'buddy', 'data-preset': preset ?? look }),
 }))
 // The viewer's own Shogo, as the account-level buddy-look context holds it.
 mock.module('../../../contexts/buddy-look', () => ({
-  useBuddyLook: () => ({ look: personalLook, setLook: () => {}, saving: false, error: '' }),
+  useBuddyLook: () => ({ look: personalPreset, setLook: () => {}, saving: false, error: '' }),
 }))
 // The composer is the shared ChatInput; stub its agent-only dependencies.
 mock.module('@/components/ui/popover', () => ({
@@ -314,7 +318,10 @@ mock.module('@/components/ui/button', () => ({
     createElement('div', { role: 'button', 'aria-label': accessibilityLabel, onClick: onPress }, children),
   ButtonText: ({ children }: any) => createElement('div', null, children),
 }))
-mock.module('../../../lib/platform-config', () => ({ usePlatformConfig: () => ({ features: { billing: false, ezMode: false } }) }))
+mock.module('../../../lib/platform-config', () => ({
+  usePlatformConfig: () => ({ features: { billing: false, ezMode: false } }),
+  isLocalMode: () => false,
+}))
 // Dictation is unavailable in a DOM test, so `canRecord` is a switch: it is how
 // the composer's two voice affordances are told apart.
 const voiceInputState = { canRecord: false }
@@ -416,6 +423,21 @@ function type(input: HTMLElement, value: string) {
 }
 
 const composerInput = () => screen.getByLabelText('Message') as HTMLTextAreaElement
+
+/** True when `node` renders before the composer input in the tree — i.e. above it. */
+function rendersAboveInput(node: Node): boolean {
+  return Boolean(node.compareDocumentPosition(composerInput()) & Node.DOCUMENT_POSITION_FOLLOWING)
+}
+
+/** Hold every upload until the returned release runs, so "Uploading…" stays up. */
+function holdUploads(): () => void {
+  let release!: () => void
+  uploadHold = new Promise<void>((resolve) => { release = resolve })
+  return () => {
+    uploadHold = null
+    release()
+  }
+}
 
 describe('Composer', () => {
   test('@ autocomplete inserts a mention that is sent as a wire token', async () => {
@@ -564,10 +586,42 @@ describe('Composer on a phone', () => {
     fireEvent.click(screen.getByTestId('project-composer-plus'))
     fireEvent.click(screen.getByLabelText('Also send to channel'))
     expect(screen.getByText('Also sending to the channel')).toBeTruthy()
+    // Above the input, not under it where it would sit on the pager indicator.
+    expect(rendersAboveInput(screen.getByText('Also sending to the channel'))).toBe(true)
     await act(async () => {
       fireEvent.click(screen.getByLabelText('Send message'))
     })
     expect(onSend).toHaveBeenCalledWith({ text: 'done', attachmentIds: [], alsoSentToChannel: true })
+  })
+
+  test('"Uploading…" sits above the input while an attachment uploads, and goes when it sends', async () => {
+    const onSend = mock(async () => {})
+    const ref = createRef<ComposerHandle>()
+    const release = holdUploads()
+    try {
+      render(
+        <PhoneLayoutOverrideProvider value>
+          <Composer ref={ref} workspaceId="ws" conversationId="c1" placeholder="Message Ana" mentionables={mentionables} me="u-me" onSend={onSend} />
+        </PhoneLayoutOverrideProvider>,
+      )
+      await act(async () => {
+        ref.current!.addFiles([new File(['notes'], 'notes.txt', { type: 'text/plain' })])
+      })
+      await waitFor(() => expect(screen.getByText('notes.txt')).toBeTruthy())
+
+      const input = composerInput()
+      type(input, 'see attached')
+      await act(async () => {
+        fireEvent.click(screen.getByLabelText('Send message'))
+      })
+
+      const status = await screen.findByText('Uploading…')
+      expect(rendersAboveInput(status)).toBe(true)
+    } finally {
+      await act(async () => { release() })
+    }
+    await waitFor(() => expect(screen.queryByText('Uploading…')).toBeNull())
+    expect(onSend).toHaveBeenCalledWith({ text: 'see attached', attachmentIds: ['att-notes.txt'], alsoSentToChannel: undefined })
   })
 })
 
@@ -793,9 +847,9 @@ describe('MessageRow', () => {
       text: 'Invoice sent', agentStatus: 'done',
     })
     const { container } = render(<MessageRow message={agentReply} grouped={false} me="u-me" names={names} canManage={false} {...h} />)
-    // A project agent shows its buddy, not its project's screenshot.
-    expect(container.querySelector('img')).toBeNull()
-    expect(shims('buddy').length).toBeGreaterThan(0)
+    // A project agent shows its buddy's static head crop, not its project's screenshot.
+    expect(container.querySelector('img[src*="billing.png"]')).toBeNull()
+    expect(shims('buddy-avatar')).toHaveLength(1)
     expect(screen.queryByTestId('agent-profile-card')).toBeNull()
     fireEvent.click(screen.getAllByLabelText('Billing Bot profile')[0])
     expect(await screen.findByText('Sends invoices')).toBeTruthy()
@@ -904,6 +958,25 @@ describe('MessageRow', () => {
     const row = container.querySelector('[accessibilitylabel]')
     expect(row?.getAttribute('accessibilitylabel')).toBe(`Channel update: ${line}`)
     // A record of what happened, not a message from Shogo.
+    expect(screen.queryByText('Shogo')).toBeNull()
+  })
+
+  test('a removal line keeps who removed them, and is not a message from anybody', () => {
+    const text = 'Swastik Ranjan was removed from 🔒 client-itau-col by Eby.'
+    const { container } = render(
+      <MessageRow
+        message={message({
+          authorType: 'system', author: null, authorUserId: null,
+          text,
+          blocks: { type: 'membership', removedUserIds: ['u-2'], removedById: 'u-1' },
+        })}
+        grouped={false} me="u-me" names={names} canManage={false} {...handlers()}
+      />,
+    )
+    expect(screen.getByText(text)).toBeTruthy()
+    const row = container.querySelector('[accessibilitylabel]')
+    expect(row?.getAttribute('accessibilitylabel')).toBe(`Channel update: ${text}`)
+    // A record of what happened, not a message from anybody in particular.
     expect(screen.queryByText('Shogo')).toBeNull()
   })
 
@@ -1894,7 +1967,8 @@ describe('ConversationHeader channel editing', () => {
 
 describe('desktop header overflow', () => {
   // The desktop channel header's actions, in the order the header builds them.
-  const actions = ['agent-profile', 'edit', 'notify', 'star', 'pins', 'files', 'catchup', 'members', 'leave', 'archive', 'delete'].map((key) => ({ key }))
+  // Files is a tab, not a header action, so it is not in this list.
+  const actions = ['agent-profile', 'edit', 'notify', 'star', 'pins', 'catchup', 'members', 'leave', 'archive', 'delete'].map((key) => ({ key }))
   const keys = (list: Array<{ key: string }>) => list.map((a) => a.key)
 
   test('an unmeasured or wide header keeps every action inline', () => {
@@ -1903,15 +1977,15 @@ describe('desktop header overflow', () => {
   })
 
   test('More appears only once the actions no longer fit', () => {
-    // 196px of fixed room plus 36px per icon: all 11 actions need 592px.
-    expect(splitHeaderActions(actions, 592).overflow).toEqual([])
-    expect(splitHeaderActions(actions, 591).overflow.length).toBeGreaterThan(0)
+    // 196px of fixed room plus 36px per icon: all 10 actions need 556px.
+    expect(splitHeaderActions(actions, 556).overflow).toEqual([])
+    expect(splitHeaderActions(actions, 555).overflow.length).toBeGreaterThan(0)
   })
 
   test('a narrow header keeps the most useful actions inline and moves the rest under More', () => {
     const { inline, overflow } = splitHeaderActions(actions, 480)
-    expect(keys(inline)).toEqual(['notify', 'star', 'pins', 'files', 'catchup', 'members'])
-    expect(keys(overflow)).toEqual(['agent-profile', 'edit', 'leave', 'archive', 'delete'])
+    expect(keys(inline)).toEqual(['agent-profile', 'notify', 'star', 'pins', 'catchup', 'members'])
+    expect(keys(overflow)).toEqual(['edit', 'leave', 'archive', 'delete'])
   })
 
   test('below the compact width only More remains, with every action under it', () => {
@@ -2050,15 +2124,17 @@ describe('agent avatars', () => {
 
   test('agents get their own buddy instead of the robot icon, and different agents look different', () => {
     const h = handlers()
-    const toppers: string[] = []
+    // List avatars are the static head crop: no loops play in a busy channel.
+    const heads: string[] = []
     for (const id of ['proj-a', 'proj-b', 'proj-c', 'proj-d', 'proj-e', 'proj-f']) {
-      const { unmount } = render(<MessageRow message={agentReply(id)} grouped={false} me="u-me" names={names} canManage={false} {...h} />)
-      const buddy = shims('buddy')[0]
-      expect(buddy).toBeTruthy()
-      toppers.push(`${buddy.getAttribute('data-topper')}:${buddy.getAttribute('data-color')}`)
+      const { container, unmount } = render(<MessageRow message={agentReply(id)} grouped={false} me="u-me" names={names} canManage={false} {...h} />)
+      expect(shims('buddy')).toHaveLength(0)
+      const avatar = container.querySelector('[data-rn-shim="buddy-avatar"], [data-testid="buddy-avatar"]')
+      expect(avatar).toBeTruthy()
+      heads.push(String(avatar!.querySelector('img')?.getAttribute('data-expo-image')))
       unmount()
     }
-    expect(new Set(toppers).size).toBeGreaterThan(3)
+    expect(new Set(heads).size).toBeGreaterThan(3)
   })
 
   test("the workspace agent's uploaded picture still wins over its buddy", () => {
@@ -2079,11 +2155,10 @@ describe('Shogo on its own messages', () => {
 
   test("a notice from Shogo wears the viewer's own Shogo, still", () => {
     const { container } = renderNotice()
-    const buddy = shims('buddy')[0]
-    expect(buddy).toBeTruthy()
-    expect(buddy.getAttribute('data-color')).toBe(personalLook.color)
-    expect(buddy.getAttribute('data-topper')).toBe(personalLook.topper)
-    expect(shims('buddy-avatar')).toHaveLength(1)
+    const avatar = container.querySelector('[data-rn-shim="buddy-avatar"], [data-testid="buddy-avatar"]')
+    expect(avatar).toBeTruthy()
+    expect(avatar!.querySelector('img')?.getAttribute('data-expo-image')).toBe(String(BUDDY_AVATARS[personalPreset]))
+    expect(shims('buddy')).toHaveLength(0)
     // Shogo is not a person who can be present, so no dot.
     expect(container.querySelector('[data-rn-shim^="presence-"]')).toBeNull()
   })
@@ -2161,61 +2236,6 @@ describe('agent profile links', () => {
     expect(screen.queryByLabelText('Side panel')).toBeNull()
     fireEvent.click(screen.getByLabelText('View profile'))
     expect(routed).toEqual([{ pathname: '/(app)/agents/[key]', params: { key: 'ws' } }])
-  })
-})
-
-describe('ConversationHeader agent DMs', () => {
-  const dm = (projectId: string | null, overrides: Record<string, unknown> = {}): any => ({
-    id: 'dm1', workspaceId: 'ws', kind: 'dm', name: null, slug: null, topic: null, lastSeq: 0, lastMessageAt: null,
-    archivedAt: null, createdAt: '2026-09-29T10:00:00.000Z', joined: true, starred: false, muted: false, notifyLevel: 'default',
-    lastReadSeq: 0, canPost: true, canReply: true, canManage: false,
-    members: [
-      { id: 'm1', type: 'user', userId: 'u-me', name: 'Me' },
-      { id: 'm2', type: 'agent', projectId, name: 'Billing Bot', agentTrigger: 'mention' },
-    ],
-    ...overrides,
-  })
-  const header = (conversation: any, extra: Record<string, unknown> = {}) =>
-    render(<ConversationHeader conversation={conversation} mentionables={null} me="u-me" onChanged={() => {}} onLeft={() => {}} {...extra} />)
-
-  test('a project agent DM links to the profile and project, and the side panel when there is room', () => {
-    routed.length = 0
-    const pane = mock(() => {})
-    header(dm('proj-1'), { onOpenProjectPane: pane })
-    expect(shims('buddy').length).toBeGreaterThan(0)
-    fireEvent.click(screen.getByLabelText('Open project'))
-    fireEvent.click(screen.getByLabelText('View profile'))
-    fireEvent.click(screen.getByLabelText('Show in side panel'))
-    expect(routed).toEqual([
-      { pathname: '/(app)/projects/[id]', params: { id: 'proj-1' } },
-      { pathname: '/(app)/agents/[key]', params: { key: 'proj-1' } },
-    ])
-    expect(pane).toHaveBeenCalledWith('proj-1', 'Billing Bot')
-  })
-
-  test('no side panel action without a handler', () => {
-    header(dm('proj-1'))
-    expect(screen.getByLabelText('Open project')).toBeTruthy()
-    expect(screen.queryByLabelText('Show in side panel')).toBeNull()
-  })
-
-  test('the workspace agent has a profile but no project; people DMs have neither', () => {
-    header(dm(null), { onOpenProjectPane: mock(() => {}) })
-    expect(screen.getByLabelText('View profile')).toBeTruthy()
-    expect(screen.queryByLabelText('Open project')).toBeNull()
-    expect(screen.queryByLabelText('Show in side panel')).toBeNull()
-    cleanup()
-
-    header(dm('proj-1', { members: [{ id: 'm1', type: 'user', userId: 'u-me', name: 'Me' }, { id: 'm3', type: 'user', userId: 'u-ana', name: 'Ana' }] }), { onOpenProjectPane: mock(() => {}) })
-    expect(screen.queryByLabelText('View profile')).toBeNull()
-    expect(screen.queryByLabelText('Open project')).toBeNull()
-  })
-
-  test('the phone header puts Open project beside Catch me up', () => {
-    routed.length = 0
-    header(dm('proj-1'), { floating: true, onBack: () => {} })
-    fireEvent.click(screen.getAllByLabelText('Open project')[0])
-    expect(routed).toEqual([{ pathname: '/(app)/projects/[id]', params: { id: 'proj-1' } }])
   })
 })
 
@@ -2389,6 +2409,88 @@ describe('running agents in a channel', () => {
     const footer = shim('floating-composer')
     expect(footer).toBeTruthy()
     expect(footer!.querySelector('[data-rn-shim="running-agents-dock"]')).not.toBeNull()
+    // The wide overlay is the other branch's; a phone must not get both.
+    expect(shim('composer-footer')).toBeNull()
+  })
+
+  /** What a layout pass on the footer reports, once it has been measured. */
+  const reportFooterHeight = (height: number) => {
+    const footer = shim('composer-footer') as Element
+    const handler = layoutHandlers.get(footer)
+    if (!handler) throw new Error('the composer footer registered no onLayout')
+    act(() => handler({ nativeEvent: { layout: { width: 900, height } } }))
+  }
+
+  /** The list's visual bottom padding — `paddingTop`, because the list is inverted. */
+  const listBottomInset = () => {
+    const scroller = document.querySelector('[data-scroll-node="true"]') as HTMLElement
+    return Number(scroller.dataset.contentPaddingTop) - 8
+  }
+
+  test('the wide pane lays the composer over the transcript instead of under it', () => {
+    renderChannel()
+    const footer = shim('composer-footer')
+    expect(footer).toBeTruthy()
+    // The composer lives inside the overlay, so it is what the list scrolls behind.
+    expect(footer!.contains(document.querySelector('textarea[aria-label="Message"]'))).toBe(true)
+    // Nothing is pulled up until the pane has measured the footer.
+    expect(parseFloat(footer!.style.marginTop)).toBe(0)
+    expect(listBottomInset()).toBe(0)
+
+    reportFooterHeight(120)
+
+    expect(parseFloat(shim('composer-footer')!.style.marginTop)).toBe(-120)
+    // The list keeps its newest message clear of the footer, as it did before.
+    expect(listBottomInset()).toBe(120)
+  })
+
+  test('a taller footer — a running agent docked — re-insets the list', () => {
+    activityTimeline.messages = [runningReply('r1', 'proj-1', 'Billing Bot')]
+    renderChannel()
+    reportFooterHeight(96)
+    expect(listBottomInset()).toBe(96)
+    reportFooterHeight(140)
+    expect(listBottomInset()).toBe(140)
+    expect(shim('composer-footer')!.querySelector('[data-rn-shim="running-agents-dock"]')).not.toBeNull()
+  })
+
+  test('the wide footer reserves the typing slot but draws nothing in it', () => {
+    renderChannel()
+    const slot = shim('typing-slot')
+    expect(slot).toBeTruthy()
+    // The height that keeps the composer from jumping, and no backing of its own.
+    expect(slot!.className).toContain('min-h-[30px]')
+    expect(slot!.className).not.toContain('bg-')
+    expect(slot!.textContent).toBe('')
+  })
+
+  test('a typing line over a scrolled message gets a backing of its own', () => {
+    typingUsers.push({ id: 'pat', name: 'Pat' })
+    renderChannel()
+    const slot = shim('typing-slot')!
+    expect(slot.textContent).toContain('Pat is typing')
+    expect(slot.querySelector('[class*="bg-background/90"]')).not.toBeNull()
+  })
+
+  test('the typing pill cannot grow the slot it sits in', () => {
+    renderChannel()
+    const empty = shim('typing-slot')!
+    expect(empty.textContent).toBe('')
+
+    cleanup()
+    typingUsers.push({ id: 'pat', name: 'Pat' })
+    renderChannel()
+    const filled = shim('typing-slot')!
+    expect(filled.textContent).toContain('Pat is typing')
+
+    // Same box either way — the footer, and the composer under it, measure the
+    // same height, so #1776's "the composer never jumps" still holds.
+    expect(filled.className).toBe(empty.className)
+    // The pill's 1-unit vertical padding is cancelled in layout, so its 24px
+    // stays inside the 20px the 30px slot reserves below its 10px gap.
+    const pill = filled.querySelector('[class*="bg-background/90"]') as HTMLElement
+    expect(pill.className.split(' ')).toContain('-my-1')
+    expect(pill.className.split(' ')).toContain('py-1')
   })
 })
 

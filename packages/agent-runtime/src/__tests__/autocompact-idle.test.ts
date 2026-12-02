@@ -10,6 +10,9 @@
  *   - after a wait longer than the 5-minute cache the write is happening
  *     either way, so summarizing then is free and the write is smaller.
  *
+ * SHO-641 adds the floor to the second rule: an idle conversation under 150k
+ * tokens is never summarized, and the cap moved from 235k to 300k.
+ *
  * These tests drive a real `AgentGateway.agentTurn` for the between-turn rule
  * and the real `MidTurnAutocompactor` with an injected clock for the in-turn
  * one.
@@ -22,10 +25,12 @@ import type { Message, UserMessage } from '@mariozechner/pi-ai'
 import { AgentGateway } from '../gateway'
 import {
   DEFAULT_AUTOCOMPACT_TOKENS,
+  DEFAULT_IDLE_COMPACT_FLOOR_TOKENS,
   IDLE_COMPACT_AFTER_MS,
+  SessionManager,
   resolveAutoCompactTokens,
   resolveIdleCompactAfterMs,
-  type SessionManager,
+  resolveIdleCompactFloorTokens,
 } from '../session-manager'
 import { resolveInLoopContextBudgetTokens } from '../stable-compaction'
 import { MIDTURN_KEEP_RECENT_MESSAGES, MidTurnAutocompactor } from '../midturn-autocompact'
@@ -40,6 +45,11 @@ const RESERVE = 16_384 + 15_000
  * path fires before the idle path can be observed.
  */
 const CAP = 120_000
+/**
+ * The idle floor these cheap-cap cases pin, so they keep testing the idle
+ * *trigger* rather than the 150k default (40% of the cap, as before SHO-641).
+ */
+const FLOOR = 48_000
 
 const user = (text: string): UserMessage => ({ role: 'user', content: text, timestamp: 1 })
 
@@ -106,11 +116,16 @@ async function harness(name: string, responses: string[]): Promise<Harness> {
 
 const prevAutocompact = process.env.AGENT_AUTOCOMPACT_TOKENS
 const prevIdle = process.env.AGENT_IDLE_COMPACT_MINUTES
+const prevFloor = process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS
 afterEach(() => {
-  if (prevAutocompact === undefined) delete process.env.AGENT_AUTOCOMPACT_TOKENS
-  else process.env.AGENT_AUTOCOMPACT_TOKENS = prevAutocompact
-  if (prevIdle === undefined) delete process.env.AGENT_IDLE_COMPACT_MINUTES
-  else process.env.AGENT_IDLE_COMPACT_MINUTES = prevIdle
+  for (const [key, prev] of [
+    ['AGENT_AUTOCOMPACT_TOKENS', prevAutocompact],
+    ['AGENT_IDLE_COMPACT_MINUTES', prevIdle],
+    ['AGENT_IDLE_COMPACT_FLOOR_TOKENS', prevFloor],
+  ] as const) {
+    if (prev === undefined) delete process.env[key]
+    else process.env[key] = prev
+  }
 })
 
 beforeAll(() => {
@@ -119,13 +134,13 @@ beforeAll(() => {
 })
 afterAll(() => { rmSync(ROOT, { recursive: true, force: true }) })
 
-describe('SHO-259 AC1: the cap moves to 235k', () => {
-  test('a 1M window summarizes at 235k and checkpoints at 235k', () => {
+describe('SHO-641 AC1: the cap moves to 300k', () => {
+  test('a 1M window summarizes at 300k and checkpoints at 300k', () => {
     delete process.env.AGENT_AUTOCOMPACT_TOKENS
     delete process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS
-    expect(DEFAULT_AUTOCOMPACT_TOKENS).toBe(235_000)
-    expect(resolveAutoCompactTokens({ contextWindowTokens: 1_000_000 })).toBe(235_000)
-    expect(resolveInLoopContextBudgetTokens(235_000)).toBe(235_000)
+    expect(DEFAULT_AUTOCOMPACT_TOKENS).toBe(300_000)
+    expect(resolveAutoCompactTokens({ contextWindowTokens: 1_000_000 })).toBe(300_000)
+    expect(resolveInLoopContextBudgetTokens(300_000)).toBe(300_000)
     // A 200k-window model still summarizes at its own window minus the reserve.
     expect(resolveAutoCompactTokens({ contextWindowTokens: 200_000 })).toBe(200_000 - RESERVE)
   })
@@ -176,6 +191,7 @@ describe('SHO-259 AC3/AC5: between turns, a wait over 10 minutes summarizes', ()
     })
     const h = await harness('ac3', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 120_000) // ~60k: above the 48k floor, well under the 120k cap
       await h.turn('first')
       const session = h.sm.get('sess-idle')!
@@ -196,6 +212,7 @@ describe('SHO-259 AC3/AC5: between turns, a wait over 10 minutes summarizes', ()
     process.env.AGENT_AUTOCOMPACT_TOKENS = String(CAP)
     const h = await harness('ac3-short', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 120_000)
       await h.turn('first')
       h.sm.get('sess-idle')!.lastActivityAt = Date.now() - 9 * 60_000
@@ -210,6 +227,7 @@ describe('SHO-259 AC3/AC5: between turns, a wait over 10 minutes summarizes', ()
     process.env.AGENT_AUTOCOMPACT_TOKENS = String(CAP)
     const h = await harness('ac5', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 60_000) // ~30k, under the 48k floor
       await h.turn('first')
       h.sm.get('sess-idle')!.lastActivityAt = Date.now() - 60 * 60_000
@@ -225,6 +243,7 @@ describe('SHO-259 AC3/AC5: between turns, a wait over 10 minutes summarizes', ()
     process.env.AGENT_IDLE_COMPACT_MINUTES = '0'
     const h = await harness('ac6-off', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 120_000) // above the floor, so only the env switch can stop it
       await h.turn('first')
       h.sm.get('sess-idle')!.lastActivityAt = Date.now() - 60 * 60_000
@@ -237,8 +256,11 @@ describe('SHO-259 AC3/AC5: between turns, a wait over 10 minutes summarizes', ()
 })
 
 describe('SHO-259 AC4: inside a turn, a gap over 10 minutes summarizes', () => {
-  const CAP_TOKENS = 235_000
-  const FLOOR = 94_000
+  const CAP_TOKENS = 300_000
+  /** 40% of the cap, the production tail budget. */
+  const TAIL = 120_000
+  /** What `SessionManager.idleCompactFloorTokens` resolves to at this cap. */
+  const FLOOR = 150_000
 
   function makeIdleCompactor(opts: {
     idleCompactAfterMs?: number
@@ -250,14 +272,16 @@ describe('SHO-259 AC4: inside a turn, a gap over 10 minutes summarizes', () => {
     const compactor = new MidTurnAutocompactor({
       autoCompactTokens: CAP_TOKENS,
       keepRecentMessages: MIDTURN_KEEP_RECENT_MESSAGES,
-      tailBudgetTokens: FLOOR,
+      tailBudgetTokens: TAIL,
       minKeepMessages: 1,
       promptOverheadTokens: 1_000,
       idleCompactAfterMs: opts.idleCompactAfterMs ?? 10 * 60_000,
       idleCompactFloorTokens: opts.idleCompactFloorTokens ?? FLOOR,
       now: () => opts.clock.now,
       summarize: async (head, prev) => `${prev ?? ''} folded ${head.length}`,
-      apply: (summary, splitIndex) => applied.push({ summary, splitIndex }),
+      apply: (summary, splitIndex) => {
+        applied.push({ summary, splitIndex })
+      },
     })
     const transform = async (messages: Message[]) => {
       const out = await compactor.transform(messages)
@@ -267,12 +291,14 @@ describe('SHO-259 AC4: inside a turn, a gap over 10 minutes summarizes', () => {
     return { compactor, transform, events, applied }
   }
 
-  /** ~120k tokens: above the floor, well under the cap. */
-  const bigHistory = (): Message[] => {
+  /** Make ~`tokens` of history: 80k chars per message, so 4k tokens each. */
+  const history = (tokens: number): Message[] => {
     const messages: Message[] = []
-    for (let i = 0; i < 6; i++) messages.push(user(`MARKER_${i} ${'z'.repeat(80_000)}`))
+    for (let i = 0; i < tokens / 20_000; i++) messages.push(user(`MARKER_${i} ${'z'.repeat(80_000)}`))
     return messages
   }
+  /** ~160k tokens: above the 150k floor, well under the 300k cap. */
+  const bigHistory = (): Message[] => history(160_000)
 
   test('an 11-minute gap under the cap summarizes as reason `idle`', async () => {
     const clock = { now: 1_000_000 }
@@ -330,5 +356,115 @@ describe('SHO-259 AC4: inside a turn, a gap over 10 minutes summarizes', () => {
     const out = await transform(messages)
     expect(out.event).toBeNull()
     expect(events).toHaveLength(0)
+  })
+})
+
+describe('SHO-641: an idle conversation under 150k is never summarized', () => {
+  test('pre-turn: 140k idle is left alone, 160k idle is summarized as `idle`', async () => {
+    delete process.env.AGENT_AUTOCOMPACT_TOKENS
+    delete process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS
+
+    // 7 x 80k chars = exactly 140k tokens: under the floor.
+    const low = await harness('sho641-low', ['ok', 'ok'])
+    try {
+      low.seed(7, 80_000)
+      await low.turn('first')
+      expect(low.sm.get('sess-idle')!.compactionCount).toBe(0)
+
+      low.sm.get('sess-idle')!.lastActivityAt = Date.now() - 11 * 60_000
+      const frames = await low.turn('after the wait')
+      expect(low.sm.get('sess-idle')!.compactionCount).toBe(0)
+      expect(framesOf(frames, 'data-context-summarizing')).toHaveLength(0)
+    } finally {
+      await low.stop()
+    }
+
+    // 8 x 80k chars = 160k: over the floor, still under the 300k cap, so only
+    // the idle rule can fire.
+    const high = await harness('sho641-high', ['ok', 'ok'])
+    try {
+      high.seed(8, 80_000)
+      await high.turn('first')
+      high.sm.get('sess-idle')!.lastActivityAt = Date.now() - 11 * 60_000
+      const frames = await high.turn('after the wait')
+
+      expect(high.sm.get('sess-idle')!.compactionCount).toBe(1)
+      const summarizing = framesOf(frames, 'data-context-summarizing')
+      expect(summarizing).toHaveLength(1)
+      expect(summarizing[0].data.trigger).toBe('idle')
+    } finally {
+      await high.stop()
+    }
+  }, 120_000)
+
+  test('mid-turn, with the gateway floor: 140k idle is left alone, 160k is `idle`', async () => {
+    /** `count` messages of 80k chars: 20k tokens each. */
+    const seedHistory = (count: number): Message[] => {
+      const messages: Message[] = []
+      for (let i = 0; i < count; i++) messages.push(user(`MARKER_${i} ${'z'.repeat(80_000)}`))
+      return messages
+    }
+    // The same two values the gateway reads off the session, so this case
+    // fails if either one is reverted to the bare tail budget.
+    const session = new SessionManager({ contextWindowTokens: 1_000_000 })
+    const idleEvents = async (count: number) => {
+      const clock = { now: 1_000_000 }
+      const events: any[] = []
+      const compactor = new MidTurnAutocompactor({
+        autoCompactTokens: 300_000,
+        keepRecentMessages: MIDTURN_KEEP_RECENT_MESSAGES,
+        tailBudgetTokens: session.compactionTailBudgetTokens,
+        minKeepMessages: 1,
+        promptOverheadTokens: 1_000,
+        idleCompactAfterMs: 10 * 60_000,
+        idleCompactFloorTokens: session.idleCompactFloorTokens,
+        now: () => clock.now,
+        summarize: async (head, prev) => `${prev ?? ''} folded ${head.length}`,
+        apply: () => {},
+      })
+      const messages = seedHistory(count)
+      await compactor.transform(messages) // starts the idle clock
+      clock.now += 11 * 60_000
+      const out = await compactor.transform(messages)
+      if (out.event) events.push(out.event)
+      return events
+    }
+
+    expect(await idleEvents(7)).toHaveLength(0)
+    const high = await idleEvents(8)
+    expect(high).toHaveLength(1)
+    expect(high[0].reason).toBe('idle')
+  })
+
+  test('resolveIdleCompactFloorTokens: default 150k, env override, garbage falls back', () => {
+    expect(DEFAULT_IDLE_COMPACT_FLOOR_TOKENS).toBe(150_000)
+    expect(resolveIdleCompactFloorTokens(undefined)).toBe(150_000)
+    expect(resolveIdleCompactFloorTokens('')).toBe(150_000)
+    expect(resolveIdleCompactFloorTokens('lots')).toBe(150_000)
+    expect(resolveIdleCompactFloorTokens('0')).toBe(150_000)
+    expect(resolveIdleCompactFloorTokens('-5')).toBe(150_000)
+    expect(resolveIdleCompactFloorTokens('120000')).toBe(120_000)
+  })
+
+  test('idleCompactFloorTokens is the max of the floor and the kept tail budget', () => {
+    delete process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS
+    // A 300k cap keeps 120k verbatim, which is under the floor: the floor wins.
+    const standard = new SessionManager({ contextWindowTokens: 1_000_000 })
+    expect(standard.compactionTailBudgetTokens).toBe(120_000)
+    expect(standard.idleCompactFloorTokens).toBe(150_000)
+
+    // A tail budget larger than the floor wins, so a summary always folds
+    // something away.
+    const bigTail = new SessionManager({
+      contextWindowTokens: 1_000_000,
+      compactionTailBudgetTokens: 200_000,
+    })
+    expect(bigTail.idleCompactFloorTokens).toBe(200_000)
+
+    // The env knob is honoured, and still never drops under the tail budget.
+    process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = '180000'
+    expect(standard.idleCompactFloorTokens).toBe(180_000)
+    process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = '50000'
+    expect(standard.idleCompactFloorTokens).toBe(120_000)
   })
 })

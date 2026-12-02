@@ -41,7 +41,15 @@
  *    `regionKeyColumn` proves the schema actually enforces the
  *    region-discriminated unique key the allowlist claims.
  *
- * 2. Schema-level uniques registry.
+ * 2. Job scopes.
+ *    Every `KNOWN_JOB_IDS` entry in `apps/api/src/lib/global-job-lock.ts` must
+ *    declare `spec('<id>', 'global' | 'region', '<reason>'[, '<partitionedBy>'])`.
+ *    A `global` job runs only in `PRIMARY_REGION` while a mesh is active, so an
+ *    entry with no scope would silently run in every region — which is how the
+ *    2026-12-01 v2.7.0 deploy re-sent 20 lifecycle emails from EU. A `region`
+ *    job must name the `HOME_REGION_PARTITIONED` fn that proves its partition.
+ *
+ * 3. Schema-level uniques registry.
  *    Every `@unique` / `@@unique` in `prisma/schema.prisma` must be
  *    categorised in `ACCEPTED_UNIQUE_KEYS` below. New uniques fail
  *    the check until a human classifies them as one of:
@@ -104,6 +112,10 @@ const STORAGE_SERVICE_PATH = join(
 const ANALYTICS_DIGEST_PATH = join(
   REPO_ROOT,
   'apps/api/src/lib/analytics-digest-collector.ts',
+)
+const ABUSE_CHECK_JOB_PATH = join(
+  REPO_ROOT,
+  'apps/api/src/lib/abuse-check-job.ts',
 )
 const GLOBAL_JOB_LOCK_PATH = join(
   REPO_ROOT,
@@ -175,7 +187,7 @@ const HOME_REGION_PARTITIONED: HomeRegionPartitioned[] = [
     fn: 'runExpireSignupCredits',
     file: 'apps/api/src/jobs/expire-signup-credits.ts',
     reason:
-      'Each region zeroes only the expired signup promo credit on usage_wallets it owns, via homeWorkspaceIds() inside expireSignupCredits(). usage_wallets is never replicated, so a global lock would let one region settle a peer-owned wallet it cannot see.',
+      'Each region settles only the expired signup Shogo credit grants (shogo_credit_grants) on workspaces it owns, via homeWorkspaceIds() inside expireSignupCredits(). Grants are published (every region holds a copy) but have one writer per workspace — its home region — so a global lock would serialize peers while one region settled a grant against its peer-owned copy, which last_update_wins cannot merge.',
     partitionKeyColumn: 'Workspace.homeRegion',
   },
   {
@@ -204,6 +216,13 @@ const HOME_REGION_PARTITIONED: HomeRegionPartitioned[] = [
     file: 'apps/api/src/jobs/run-agent-task-dispatch.ts',
     reason:
       'Each region dispatches only AgentTask rows whose workspace is owned by that region via homeRegionWorkspaceWhere(); this keeps queued claims, stale-lease updates, and runtime writes in the workspace home region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runStorageUsageBill',
+    file: 'apps/api/src/jobs/storage-usage-bill.ts',
+    reason:
+      'storage_usage_daily is region-local and each pass measures only the workspaces this region homes, so both the read set and the wallet debit are already home-partitioned via homeRegionWorkspaceWhere(). A global lock would let one region bill days it cannot see (SHO-345); claimRegionPeriod only de-dupes pods inside the region.',
     partitionKeyColumn: 'Workspace.homeRegion',
   },
   {
@@ -262,6 +281,41 @@ const HOME_REGION_PARTITIONED: HomeRegionPartitioned[] = [
       'Each region refills only the workspaces it is the home-writer for (homeRegionWorkspaceWhere(): workspace.homeRegion === REGION_ID, plus null-homeRegion rows on the primary — the same ownership rule the home-region write router uses). usage_wallets is deliberately excluded from shogo_all_pub (see k8s/cnpg/logical-replication/exclude-region-local-tables.sql), so a wallet exists only in its home region; partitioning keeps every region\'s write set disjoint, which is exactly the guarantee the removed global lock used to provide. All request/webhook wallet writes are home-routed by the billing service (routeWalletProvision / consumeUsage), and the lazy first-call refill inside consumeUsage is home-routed too, so workspace.homeRegion is the sole writer-identity for usage_wallets.',
     partitionKeyColumn: 'Workspace.homeRegion',
   },
+  {
+    fn: 'runDiskAddonDaily',
+    file: 'apps/api/src/jobs/disk-addon-daily.ts',
+    reason:
+      'Each region meters only the workspaces it is the home-writer for (homeRegionWorkspaceWhere()). Both rows it writes — the usage_wallets debit and the Workspace.diskAddonBilledThrough watermark — are home-region rows (usage_wallets is excluded from shogo_all_pub), so the per-region write sets are disjoint and a global lock would only serialize peers over rows they cannot see. claimRegionPeriod de-duplicates the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'recalculateAllStorageUsage',
+    file: 'apps/api/src/services/storage.service.ts',
+    reason:
+      'measureStorageForWorkspaces() applies homeRegionWorkspaceWhere(), so each pass measures and upserts storage_usage/storage_usage_daily rows only for workspaces this region homes — and both tables are region-local (excluded from shogo_all_pub). The freshness gate reads this region\'s own slice, so a peer\'s pass says nothing about ours. The advisory lock only stops two pods in one region measuring at once.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runMailSender',
+    file: 'apps/api/src/jobs/run-channel-workers.ts',
+    reason:
+      'sendDueMail and wakeSnoozedThreads both filter on `mailbox: { workspace: homeRegionWorkspaceWhere() }`, so a scheduled send or a snooze wake is only ever performed by the workspace home region; mail_messages replicates, and the claim is a local conditional UPDATE. The advisory lock only serialises the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runMailSync',
+    file: 'apps/api/src/jobs/run-channel-workers.ts',
+    reason:
+      'recheckPendingDomains filters on `workspace: homeRegionWorkspaceWhere()` and syncDueAccounts on `mailbox: { workspace: homeRegionWorkspaceWhere() }`, so each domain recheck and each IMAP pull runs in the workspace home region only; the rows they write (mail_domains, mail_accounts, mail_messages) replicate. The advisory lock only serialises the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runVmUsageBill',
+    file: 'apps/api/src/jobs/vm-usage-bill.ts',
+    reason:
+      'runVmUsageBill keeps only the pending vm_usage_hours rows whose workspaceId is in homeWorkspaceIds(), so no region consumes usage for a workspace another region bills — the wallet is home-region state. claimRegionPeriod plus the advisory lock only de-duplicate the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
 ]
 
 interface UniqueKeyRule {
@@ -287,6 +341,13 @@ interface UniqueKeyRule {
 }
 
 const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
+  // --- project object storage (SHO-491) -----------------------------------
+  {
+    key: 'ProjectBucketObject.(key,projectId,visibility)',
+    category: 'single_tenant_upsert',
+    reason:
+      'One object per key per visibility per project, written by `prisma.projectBucketObject.upsert` on this key from the upload-complete route; a project lives in one workspace and only requests pinned to that project write it, so the two regions never write the same row.',
+  },
   // --- native release (SHO-323) -------------------------------------------
   {
     key: 'NativeApp.projectId',
@@ -344,6 +405,12 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     reason:
       'Stripe assigns the card fingerprint and it is globally stable per card. The dedupe check is racy only if the same card starts two trials in two regions within the same second; the second is still cancelled by the subscription webhook path.',
   },
+  {
+    key: 'ShogoCreditGrant.(source,sourceRef)',
+    category: 'request_scoped',
+    reason:
+      'SHO-572, corrected by SHO-639: the ref embeds the workspace id (`signup:<workspaceId>:stage1`, a LinkedIn share ref), so a duplicate key can only ever collide inside one workspace\'s own grants — never across tenants. Every writer now goes to the workspace\'s home region (signup, verification, admin approve/revoke and ban forward through `POST /api/internal/shogo-credit`; debits are home-routed inside the billing transaction that already home-routed the wallet), and `grantShogoCredit` refuses to run outside it, so two regions cannot race the same key at all. Within the home region a repeat insert hits the unique index and `grantShogoCredit` treats it as the same grant (P2002 → existing row) instead of a second payout.',
+  },
   // --- random secrets / cryptographically-unique tokens --------------------
   {
     key: 'User.email',
@@ -373,6 +440,12 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     category: 'request_scoped',
     reason:
       '`region` is part of the unique key, so two regions can never mint the same key: the row written in US is (us-ashburn-1, device, version) and the one in EU is (eu-*, device, version). A peer\'s row is a second tag for the same (device, version) rather than a conflict, and the analytics reader collapses tags through a `Set` (analytics.service.ts adoption series). Before 2026-10-22 the key was (deviceId, version) — an insert/insert there aborts the apply worker, which is exactly what took `sub_from_us` down (SHO-142) and why this is no longer "a conflict is deduped by the unique index".',
+  },
+  {
+    key: 'DeviceActiveDay.(day,deviceId,region)',
+    category: 'request_scoped',
+    reason:
+      '`region` is part of the unique key, so two regions can never mint the same key: a device active in US writes (us-ashburn-1, device, day) and the same device active again from EU writes (eu-*, device, day). A peer row is a second tag for the same (device, day) rather than a conflict, and the analytics reader collapses tags per (device, day), keeping the newest `lastSeenAt` (analytics.service.ts getDeviceActivityTimeseries). Written from the same request paths that gate DeviceVersionEvent — heartbeat proxy touch, resolveApiKey and mint.',
   },
   {
     key: 'Huddle.roomName',
@@ -505,6 +578,12 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
       'workspace-models.service.ts setAllowedModelIds deletes+recreates a workspace\'s allowlist in one transaction from an owner/admin PUT request; per-workspace, not a global/cron writer.',
   },
   {
+    key: 'AccessPolicy.(subjectId,subjectType,workspaceId)',
+    category: 'single_tenant_upsert',
+    reason:
+      'One policy per subject per workspace, upserted by access-policy.service.ts from an owner/admin PUT in the workspace home region; a cross-region duplicate needs a failover mid-write and the upsert is idempotent.',
+  },
+  {
     key: 'GitHubConnection.projectId',
     category: 'single_tenant_upsert',
     reason: 'github.service.ts:309 upserts on projectId from a user request.',
@@ -598,6 +677,54 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     reason:
       'Stripe webhook is single-source per Stripe account; collision needs cross-region webhook redelivery.',
   },
+  // --- WhatsApp Embedded Signup (SHO-463) ----------------------------------
+  {
+    key: 'WhatsAppNumberBinding.phoneNumberId',
+    category: 'external_global_id',
+    reason:
+      'channels-whatsapp.ts connect-link callback: upserts a binding keyed on the Meta-assigned phone_number_id. ' +
+      'The id is global and unique within Meta, assigned before the Shogo row is created. ' +
+      'Two concurrent inserts for the same number would require the same user to complete two Embedded Signup ' +
+      'flows for the same WABA number simultaneously — not a cron writer and not a cross-region leader-election path.',
+  },
+  // --- Solo Founder course (SHO-428) ---------------------------------------
+  {
+    key: 'CourseEnrollment.stripeCheckoutSessionId',
+    category: 'external_global_id',
+    reason:
+      'Stripe-assigned checkout session id; the fulfillment write happens only in `checkout.session.completed`, whose one ingest path is the same as `Subscription.stripeSubscriptionId`. The unique is what makes a redelivered event land on the existing enrollment instead of installing the course twice.',
+  },
+  {
+    key: 'CourseEnrollment.(courseId,userId)',
+    category: 'single_tenant_upsert',
+    reason:
+      'One enrollment per user per course, upserted by `soloFounderService.enroll()`; a user is homed to one region and both writers (`checkout.session.completed` and `customer.subscription.created`) resolve to that same home.',
+  },
+  // --- learn.shogo.ai progress + badges -------------------------------------
+  {
+    key: 'LearnLessonCompletion.(courseId,lessonId,userId)',
+    category: 'request_scoped',
+    reason:
+      "Written only by the learner's own POST /api/learn/progress (+ /progress/import, /certificate). The route inserts missing rows and treats P2002 as already-done, so a cross-region retry converges on the one row; no cron writes it.",
+  },
+  {
+    key: 'LearnBadge.(badgeId,userId)',
+    category: 'request_scoped',
+    reason:
+      "Awarded inside the learner's own learn request (progress, import, certificate, /me) after recomputing from their rows; insert-if-missing with P2002 ignored, so a duplicate award from a retry is a no-op. No cron writes it.",
+  },
+  {
+    key: 'LearnReward.(courseId,userId)',
+    category: 'request_scoped',
+    reason:
+      "Written only in the wallet workspace's home region, by `grantLearnRewardLocal`: the LinkedIn callback runs it directly when it is served there and otherwise forwards it via `POST /api/internal/shogo-credit` (`routeToHomeRegion`), so a peer region never inserts. One row per learner per course is the payout idempotency key: the second insert gets P2002 and the route reads the existing row instead of paying again. No cron touches it.",
+  },
+  {
+    key: 'LearnReward.(courseId,linkedinMemberHash)',
+    category: 'request_scoped',
+    reason:
+      "Same write path, same home region. One reward per LinkedIn account per course stops a second Shogo account claiming the same share; the hash is keyed on the OIDC sub and the check happens before the post is published, so a race narrows to the one row two callbacks can both read. No cron touches it.",
+  },
   {
     key: 'LiveSessionMeter.sessionId',
     category: 'external_global_id',
@@ -633,6 +760,13 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     category: 'cron_locked',
     reason:
       'Written by recalculateAllStorageUsage (boot + 6h cron) and only by that cron. Wrapped in withGlobalJobLock (de-dupes pods within a region) and filtered to homeRegionWorkspaceWhere() (PERF-8), so each region upserts only its own home workspaces and the workspaceId unique never collides across regions.',
+    writer: 'storage-recalculate-all',
+  },
+  {
+    key: 'StorageUsageDaily.(day,workspaceId)',
+    category: 'cron_locked',
+    reason:
+      'Inserted only by upsertDailyRow inside recalculateAllStorageUsage, the same withGlobalJobLock-ed, homeRegionWorkspaceWhere()-filtered pass as storage_usage; the table is region-local (excluded from shogo_all_pub), so two regions can never insert the same (workspace, day).',
     writer: 'storage-recalculate-all',
   },
   {
@@ -694,6 +828,14 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     category: 'request_scoped',
     reason:
       'creator-gamification.service.ts:189 creates; non-atomic check-then-create. P2 follow-up.',
+  },
+  // --- Abuse detection (SHO-459) -------------------------------------------
+  {
+    key: 'AbuseFlag.(category,runDate,userId)',
+    category: 'cron_locked',
+    reason:
+      'One flag per user per category per day, written only by runAbuseCheck which runs under withGlobalJobLock(abuse-check-daily); single-region scheduler (shouldScheduleAbuseCheck) pins to the main region.',
+    writer: 'abuse-check-daily',
   },
   // --- Native MLM affiliate program -----------------------------------------
   {
@@ -797,6 +939,12 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     category: 'request_scoped',
     reason:
       'Written when a user attaches a project to a workspace-scoped chat session (generated chat-session-project route). One user request per attach; the unique pair just dedupes a double-attach of the same project to the same session.',
+  },
+  {
+    key: 'ChatSession.directKey',
+    category: 'request_scoped',
+    reason:
+      'agent-chat.service.ts:openAgentChatSession find-or-creates the one chat a person has with an agent, keyed `a:<workspaceId>:<userId>:<projectId|ws>`, from a user-pinned request; a cross-region duplicate insert is caught and resolved to the row that won the index. The boot-time agent-DM migration writes the same key for the same person and agent.',
   },
   {
     key: 'Plan.(filename,projectId)',
@@ -951,6 +1099,51 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
       'chat-providers/installations.ts linkIdentity upserts on the provider user id from a single user-initiated account-link callback.',
   },
   {
+    key: 'MailDomain.(domain,workspaceId)',
+    category: 'single_tenant_upsert',
+    reason: 'Add-domain under Mail admin routes under /api/workspaces/:workspaceId/mail (resolved to the workspace home region): find-then-create per (workspace, domain).',
+  },
+  {
+    key: 'Mailbox.(domainId,localPart)',
+    category: 'single_tenant_upsert',
+    reason: 'Create-mailbox under Mail admin routes under /api/workspaces/:workspaceId/mail (resolved to the workspace home region): find-then-create per (domain, local part).',
+  },
+  {
+    key: 'Mailbox.conversationId',
+    category: 'request_scoped',
+    reason: 'The conversation is created in the same request that creates the mailbox (home region), so its id is fresh.',
+  },
+  {
+    key: 'MailThread.rootMessageId',
+    category: 'request_scoped',
+    reason: 'Written once when the thread root message is posted; inbound mail is forwarded to the workspace home region before it is stored (services/mail/mail-inbound.ts).',
+  },
+  {
+    key: 'MailMessage.(mailboxId,rfcMessageId)',
+    category: 'external_global_id',
+    reason: 'RFC Message-IDs are globally unique by construction (ours are <uuid@domain>); inbound replays are create-or-ignore in the home region.',
+  },
+  {
+    key: 'MailMessage.conversationMessageId',
+    category: 'request_scoped',
+    reason: 'Set in the same home-region request that posts the conversation message it describes.',
+  },
+  {
+    key: 'MailSender.(address,mailboxId)',
+    category: 'single_tenant_upsert',
+    reason: 'Screener decision upsert under Mail admin routes under /api/workspaces/:workspaceId/mail (resolved to the workspace home region).',
+  },
+  {
+    key: 'MailSuppression.(address,workspaceId)',
+    category: 'single_tenant_upsert',
+    reason: 'Upserted by the provider event handler after the event is routed to the workspace home region, or by an admin under the mail routes.',
+  },
+  {
+    key: 'MailAccount.(address,mailboxId)',
+    category: 'single_tenant_upsert',
+    reason: 'Connect-account under Mail admin routes under /api/workspaces/:workspaceId/mail (resolved to the workspace home region): find-then-create per (mailbox, address).',
+  },
+  {
     key: 'ConversationMember.(conversationId,userId)',
     category: 'single_tenant_upsert',
     reason:
@@ -1087,6 +1280,28 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     reason:
       'Rows are written only by jobs/published-usage.ts, and runPublishedUsageCollect samples only environments whose workspace is homed in the writing region (homeRegionWorkspaceWhere), so the two regions write disjoint (environmentId, minute) sets — the peer never inserts a key the other one already has. Within a region the advisory lock plus the per-region PlatformSetting claim let exactly one pod write each minute. runPublishedUsageBill bills and stamps billedAt only on its own region\'s environments.',
     writer: 'runPublishedUsageCollect',
+  },
+  // --- workspace root secrets (SHO-384) ------------------------------------
+  {
+    key: 'WorkspaceRootSecret.runtimeKey',
+    category: 'single_tenant_upsert',
+    reason:
+      'One sealed blob per runtime (`ws:<workspaceId>` or `ws:proj:<anchorProjectId>`), upserted by that runtime\'s own internal PUT. A runtime is homed to one region with its workspace, so the writer for a given key is always the same region and a retry updates the same row instead of duplicating it.',
+  },
+  // --- workspace compute (SHO-424) ----------------------------------------
+  {
+    key: 'VmUsageHour.(cause,hostId,hour,memMiB,projectId,vcpus,workspaceId)',
+    category: 'request_scoped',
+    reason:
+      'Inserted only by the metal register heartbeat (/api/internal/metal -> lib/vm-metering/ingest.ts), and `hostId` is in the key: a metal host heartbeats to exactly one region, so in steady state only that region writes a given key and the peer never has one to collide with. The hourly biller only UPDATEs rows it already read (stamping billedAt/chargedUsd by id) and is globally locked, so it cannot insert a duplicate. Residual risk, acknowledged rather than solved: a heartbeat RETRIED into the peer region inside the replication window would insert the same tuple under a different id and halt the apply worker on this unique. The fix is to pin host->region at ingest (reject a heartbeat for a host homed elsewhere) rather than to exclude the table — these rows have to stay fleet-visible, because the biller and the admin panel read the hours of a workspace regardless of which region produced them.',
+    writer: 'ingestMetalMeters',
+  },
+  {
+    key: 'VmMeterCursor.(assignedAt,hostId,vmId)',
+    category: 'request_scoped',
+    reason:
+      'Per-VM ingest cursor, written only by the metal register heartbeat, keyed by the same hostId that makes VmUsageHour region-disjoint. Within a region the delta is applied with a compare-and-swap on the (agentMs, appMs, idleMs) triple in the same transaction as the usage row, so two pods ingesting one host cannot both charge the same seconds; a losing insert is caught as P2002 and treated as the peer having got there first. Same residual as VmUsageHour: a heartbeat retried across regions inside the replication window could collide. Excluding this table (the proxy_turns precedent for host-local state) is the escape hatch if that ever bites, but exclusion would re-bill a whole VM lifetime if a host were rehomed, so it stays published.',
+    writer: 'ingestMetalMeters',
   },
 ]
 
@@ -1262,6 +1477,7 @@ function enumerateCronEntries(): CronEntry[] {
   const extras: Array<{ fn: string; file: string }> = [
     { fn: 'recalculateAllStorageUsage', file: STORAGE_SERVICE_PATH },
     { fn: 'generateDigest', file: ANALYTICS_DIGEST_PATH },
+    { fn: 'runAbuseCheck', file: ABUSE_CHECK_JOB_PATH },
   ]
   for (const extra of extras) {
     if (!existsSync(extra.file)) continue
@@ -1417,6 +1633,71 @@ function readKnownJobIds(): Set<string> {
   }
   visit(sf)
   return found
+}
+
+/**
+ * One `KNOWN_JOB_IDS` entry as declared in `global-job-lock.ts`: the job name
+ * plus the `spec(...)` arguments the scope check reads.
+ */
+export interface JobScopeSpec {
+  name: string
+  scope?: string
+  reason?: string
+  partitionedBy?: string
+  /** The lock id literal (first `spec(...)` argument), for error messages. */
+  id?: string
+}
+
+/**
+ * Parse `KNOWN_JOB_IDS` for every entry's `spec(<id>, <scope>, <reason>,
+ * <partitionedBy?>)` arguments. A plain `jobNameToLockId(...)` initializer (the
+ * pre-SHO-648 shape) yields an entry with no `scope`, which is exactly what
+ * `checkJobScopes` must report.
+ */
+function readKnownJobSpecs(): Map<string, JobScopeSpec> {
+  const specs = new Map<string, JobScopeSpec>()
+  if (!existsSync(GLOBAL_JOB_LOCK_PATH)) return specs
+  const sf = loadSourceFile(GLOBAL_JOB_LOCK_PATH)
+
+  const literal = (node: ts.Expression | undefined): string | undefined =>
+    node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
+      ? node.text
+      : undefined
+
+  function visit(node: ts.Node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'KNOWN_JOB_IDS' &&
+      node.initializer
+    ) {
+      let init: ts.Expression = node.initializer
+      if (ts.isAsExpression(init)) init = init.expression
+      if (
+        ts.isCallExpression(init) &&
+        ts.isPropertyAccessExpression(init.expression) &&
+        init.expression.name.text === 'freeze'
+      ) {
+        init = init.arguments[0]
+      }
+      if (!init || !ts.isObjectLiteralExpression(init)) return
+      for (const prop of init.properties) {
+        if (!ts.isPropertyAssignment(prop) || !ts.isStringLiteral(prop.name)) continue
+        const spec: JobScopeSpec = { name: prop.name.text }
+        const value = ts.isAsExpression(prop.initializer) ? prop.initializer.expression : prop.initializer
+        if (ts.isCallExpression(value)) {
+          spec.id = literal(value.arguments[0])
+          spec.scope = literal(value.arguments[1])
+          spec.reason = literal(value.arguments[2])
+          spec.partitionedBy = literal(value.arguments[3])
+        }
+        specs.set(prop.name.text, spec)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return specs
 }
 
 // ===========================================================================
@@ -1592,6 +1873,66 @@ function checkHomeRegionPartitionedSchema(
   return violations
 }
 
+/**
+ * Every `KNOWN_JOB_IDS` entry must declare a scope and a reason, because the
+ * scope is what decides whether the job runs outside the primary region
+ * (SHO-648: `lifecycle-nurture` was `global` in behaviour long before it was
+ * `global` in the registry, and EU re-sent 20 emails because of it).
+ *
+ * A `region` entry must name the `HOME_REGION_PARTITIONED` function that
+ * proves its writes are partitioned — otherwise "region scope" is an
+ * unverified claim, and a job that in fact writes across the whole table would
+ * silently run in both regions.
+ */
+function checkJobScopes(specs: Map<string, JobScopeSpec>): Violation[] {
+  const violations: Violation[] = []
+  const partitioned = new Set(HOME_REGION_PARTITIONED.map((r) => r.fn))
+
+  for (const [name, spec] of specs) {
+    const where = 'apps/api/src/lib/global-job-lock.ts'
+    if (!spec.scope) {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` does not declare a scope. Every entry must be \`spec('<id>', 'global' | 'region', '<reason>'\`): the scope decides whether the job runs in the primary region only or in every region.`,
+      })
+      continue
+    }
+    if (spec.scope !== 'global' && spec.scope !== 'region') {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` declares scope \`${spec.scope}\`; expected \`global\` or \`region\`.`,
+      })
+      continue
+    }
+    if (!spec.reason || spec.reason.trim() === '') {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` declares scope \`${spec.scope}\` without a reason. Write down why, next to the entry — the next person has to be able to check it against the query.`,
+      })
+    }
+    if (spec.scope === 'region') {
+      if (!spec.partitionedBy) {
+        violations.push({
+          where,
+          message: `KNOWN_JOB_IDS.\`${name}\` is scope \`region\` but names no \`partitionedBy\` function, so nothing proves its writes are home-region partitioned. Add the HOME_REGION_PARTITIONED fn, or make the entry \`global\`.`,
+        })
+      } else if (!partitioned.has(spec.partitionedBy)) {
+        violations.push({
+          where,
+          message: `KNOWN_JOB_IDS.\`${name}\`.partitionedBy=\`${spec.partitionedBy}\` is not a HOME_REGION_PARTITIONED entry in scripts/check-multiregion-cron-locks.ts. A \`region\` job must be backed by a written, schema-checked partition justification.`,
+        })
+      }
+    } else if (spec.partitionedBy) {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` is scope \`global\` but names partitionedBy=\`${spec.partitionedBy}\`. A partitioned job should be scope \`region\`; a global one has nothing to point at.`,
+      })
+    }
+  }
+
+  return violations
+}
+
 function checkUniqueRegistry(
   models: Map<string, SchemaModel>,
   knownJobIds: Set<string>,
@@ -1708,20 +2049,24 @@ function main(argv: string[]): number {
   const models = parseSchema(SCHEMA_PATH)
   const modelToTable = buildModelToTable(SCHEMA_PATH)
   const knownJobIds = readKnownJobIds()
+  const jobSpecs = readKnownJobSpecs()
   const cronEntries = enumerateCronEntries()
 
   const violations: Violation[] = [
     ...checkIntentionallyRegionalSchema(models, modelToTable),
     ...checkHomeRegionPartitionedSchema(models, modelToTable),
     ...checkCronWrappers(cronEntries, knownJobIds),
+    ...checkJobScopes(jobSpecs),
     ...checkUniqueRegistry(models, knownJobIds),
   ]
 
   if (violations.length === 0) {
     if (!quiet) {
+      const regionScoped = [...jobSpecs.values()].filter((s) => s.scope === 'region').length
       console.log(
         `[check-multiregion-cron-locks] OK — ${cronEntries.length} cron entries, ` +
-          `${knownJobIds.size} wrapped, ${INTENTIONALLY_REGIONAL.length} intentionally regional, ` +
+          `${knownJobIds.size} wrapped (${knownJobIds.size - regionScoped} global, ${regionScoped} region), ` +
+          `${INTENTIONALLY_REGIONAL.length} intentionally regional, ` +
           `${HOME_REGION_PARTITIONED.length} home-region partitioned, ` +
           `${ACCEPTED_UNIQUE_KEYS.length} classified unique constraints.`,
       )
@@ -1761,7 +2106,9 @@ export {
   enumerateCronEntries,
   findOutermostLockCall,
   readKnownJobIds,
+  readKnownJobSpecs,
   checkCronWrappers,
+  checkJobScopes,
   checkIntentionallyRegionalSchema,
   checkHomeRegionPartitionedSchema,
   checkUniqueRegistry,
