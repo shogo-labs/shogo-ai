@@ -17,6 +17,7 @@ import { API_MAX_REQUEST_BODY_BYTES } from '../request-body-limit'
 const apiRoot = join(import.meta.dir, '..', '..')
 const serverSource = readFileSync(join(apiRoot, 'server.ts'), 'utf8')
 const localServerSource = readFileSync(join(apiRoot, 'local-server.ts'), 'utf8')
+const entrySource = readFileSync(join(apiRoot, 'entry.ts'), 'utf8')
 const routeSource = readFileSync(join(apiRoot, 'routes', 'project-export-import.ts'), 'utf8')
 
 /** `const NAME = 500 * 1024 * 1024` → 524288000. */
@@ -35,6 +36,13 @@ describe('API request-body cap (SHO-661)', () => {
 
   it('leaves the local server unbounded (SHO-627)', () => {
     expect(localServerSource).toContain('maxRequestBodySize: Number.MAX_SAFE_INTEGER')
+  })
+
+  it('is booted by cloud: the API entry serves server.ts’s default export', () => {
+    // `apps/api/Dockerfile` runs `src/entry.ts`; without this hop the cap above
+    // would sit in a module nothing serves on cloud.
+    expect(entrySource).toContain(": await import('./server')")
+    expect(entrySource).toContain('export default server.default')
   })
 
   it('sits above the Pro+ import cap and the Hono body limit', () => {
