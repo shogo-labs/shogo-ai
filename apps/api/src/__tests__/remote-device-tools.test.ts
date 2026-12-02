@@ -257,6 +257,14 @@ describe('GET /devices', () => {
     expect(anonymous.status).toBe(200)
     expect(anonymous.body.devices).toEqual([])
   })
+
+  test('a Personal workspace with nobody behind the turn still lists its owner’s devices', async () => {
+    // A heartbeat or a schedule in Personal is the owner's own work — the
+    // fallback that has always answered this call (SHO-665 keeps it).
+    const res = await listDevices(personal)
+    expect(res.status).toBe(200)
+    expect(res.body.devices.map((d: any) => d.id)).toEqual([ownerDevice])
+  })
 })
 
 // ---------------------------------------------------------------------------
