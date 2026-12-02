@@ -47,6 +47,7 @@ import {
   assertArtifacts,
   computeRootfsIdentity,
   createSnapshotStore,
+  type ObjectSink,
   type SnapshotMeta,
   type SnapshotStore,
 } from './snapshot-store'
@@ -520,7 +521,13 @@ export interface ProjectStatus {
   ready: boolean
   replicas: number
   url?: string
-  state: 'assigned' | 'suspended' | 'none'
+  /**
+   * `assigning` is an in-flight assign (the singleflight open, or a VM still
+   * booting behind it). It HOLDS the key: the control plane must treat it as
+   * running when deciding whether a second copy may be placed, even though the
+   * guest does not answer yet (SHO-666).
+   */
+  state: 'assigned' | 'suspended' | 'assigning' | 'none'
   /** Whether the running guest / local snapshot is on the host's current rootfs. */
   rootfsFresh?: boolean
   assignedAt?: number
@@ -1143,10 +1150,24 @@ export interface ForeignMemberDrainResult {
   detail?: string
 }
 
+/**
+ * What `discardCopy()` did (SHO-666). `refused` means the VM still runs and its
+ * unique state was not touched; `harvested` lists the quarantine keys a copy's
+ * unique work was parked at before it was dropped.
+ */
+export interface DiscardReport {
+  discarded: boolean
+  refused?: boolean
+  reason?: string
+  harvested?: string[]
+  alreadyStopped?: boolean
+  droppedLocal?: boolean
+}
+
 /** What `recycle()` did. `aborted` means nothing was removed. */
 export interface RecycleReport {
   runtimeKey: string
-  state: 'assigned' | 'suspended' | 'none'
+  state: 'assigned' | 'suspended' | 'assigning' | 'none'
   resumed: boolean
   forced: boolean
   aborted: boolean
@@ -6407,6 +6428,144 @@ export class MetalWarmPool {
     }
   }
 
+  /**
+   * Drop this host's copy of a runtime and write NOTHING durable (SHO-666).
+   *
+   * Every other stop path is wrong for a split-brain's extra copy: `/stop`
+   * uploads a snapshot and its state (and would overwrite the good copy's
+   * durable objects), `/recycle` backs everything up first, `/destroy` deletes
+   * the durable copy. So the audit's repair needs a path that stops the VM and
+   * forgets it locally, and only that — the durable objects are left exactly as
+   * the kept copy wrote them.
+   *
+   * It refuses (`refused: true`) when the guest holds git history or writable
+   * state the durable copies do not have, because dropping it would destroy the
+   * only copy of that work. With `harvestTo` the unique state is uploaded to
+   * that quarantine prefix first (never to the live keys) and reported back.
+   */
+  async discardCopy(runtimeKey: string, opts: { harvestTo?: string } = {}): Promise<DiscardReport> {
+    const a = this.assigned.get(runtimeKey)
+    if (!a) {
+      // Only cached artifacts here. Dropping them writes nothing durable, so
+      // there is nothing to refuse.
+      const droppedLocal = await this.dropLocalCopy(runtimeKey)
+      return { discarded: true, alreadyStopped: true, ...(droppedLocal ? { droppedLocal: true } : {}) }
+    }
+
+    const unique = this.discardUniqueState(a)
+    if (unique && !opts.harvestTo) return { discarded: false, refused: true, reason: unique }
+    const harvested = unique ? await this.harvestForQuarantine(a, opts.harvestTo!) : []
+
+    await this.mgr.stopVM(a.handle).catch(() => {})
+    if (a.restoredFrom) {
+      for (const p of [a.restoredFrom.vmstate, a.restoredFrom.mem]) {
+        try {
+          rmSync(p, { force: true })
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    this.closeMeter(a)
+    this.assigned.delete(runtimeKey)
+    this.live.remove(runtimeKey)
+    await this.dropLocalCopy(runtimeKey)
+    this.publishGauges()
+    console.log(
+      `[pool] discarded local copy of ${runtimeKey}` +
+        (harvested.length ? ` (harvested to ${harvested.join(', ')})` : ''),
+    )
+    return { discarded: true, ...(harvested.length ? { harvested } : {}) }
+  }
+
+  /** Anything this VM holds that a cold boot from durable would NOT restore. */
+  private discardUniqueState(a: AssignedVm): string | null {
+    if (!this.repoDurable(a)) {
+      return a.repoUntrustedReason
+        ? `git history is untrusted (${a.repoUntrustedReason})`
+        : `HEAD ${a.repoHeadSha?.slice(0, 12) ?? 'unknown'} is not in the durable repo`
+    }
+    if (a.dataSnapshotFailure) return `writable state not persisted (${a.dataSnapshotFailure.message})`
+    if (a.dataUntrustedReason) return `writable state untrusted (${a.dataUntrustedReason})`
+    const lastActivity = a.lastRealActivityAt ?? a.assignedAt
+    const lastExport = a.dataLastUploadAt ?? 0
+    if (lastActivity > lastExport) return 'writable state changed since the last durable export'
+    return null
+  }
+
+  /** Drop staged + suspended local artifacts for a key. Never touches durable. */
+  private async dropLocalCopy(runtimeKey: string): Promise<boolean> {
+    let dropped = await this.dropStaged(runtimeKey)
+    const s = this.suspended.get(runtimeKey)
+    if (s) {
+      await this.deleteLocalArtifacts(s.snapshot)
+      this.suspended.delete(runtimeKey)
+      this.index.remove(runtimeKey)
+      dropped = true
+    }
+    return dropped
+  }
+
+  /**
+   * Park a discarded copy's unique state under `prefix` so a human can look at
+   * it later. The live durable keys are never written: this is the one thing
+   * that makes discarding a split's extra copy safe when somebody worked in it.
+   */
+  private async harvestForQuarantine(a: AssignedVm, prefix: string): Promise<string[]> {
+    const sink = this.store as unknown as Partial<ObjectSink>
+    const putFile = sink.putFile
+    if (typeof putFile !== 'function') throw new Error('no object store to harvest to')
+    const written: string[] = []
+    const base = prefix.replace(/\/+$/, '')
+
+    const put = async (kind: string, body: ArchiveBody | null) => {
+      if (!body) return
+      const inMemory = body instanceof Uint8Array
+      const path = inMemory ? join(this.exportSpoolDir, `${a.handle.id}-${kind}-${Date.now()}`) : body.name
+      if (!path) throw new Error(`harvest: no local file for ${kind}`)
+      if (inMemory) {
+        mkdirSync(this.exportSpoolDir, { recursive: true })
+        writeFileSync(path, body)
+      }
+      const key = `${base}/${kind}`
+      try {
+        await putFile.call(sink, key, path)
+        written.push(key)
+      } finally {
+        if (inMemory) rmSync(path, { force: true })
+      }
+    }
+
+    // `.git` first: it is the part a cold boot cannot reconstruct.
+    const repo = await this.fetchRepoExport(a.handle, a.runtimeToken, { skipLfsPush: true }).catch((err) => {
+      console.error(`[pool] harvest: repo export for ${a.projectId} failed:`, err?.message ?? err)
+      return null
+    })
+    if (repo) {
+      try {
+        await put('repo.git.tar.gz', repo.bytes as ArchiveBody)
+      } finally {
+        repo.dispose?.()
+      }
+    } else if (!this.repoDurable(a)) {
+      // A HEAD the durable repo does not have is the state being harvested, so
+      // a harvest that could not get the `.git` must not proceed: discarding
+      // now would destroy the only copy of those commits.
+      throw new Error(`harvest failed: the guest's .git could not be exported — refusing to discard ${a.projectId}`)
+    }
+
+    const source = await this.fetchExport(a.handle, a.runtimeToken).catch((err) => {
+      console.error(`[pool] harvest: source export for ${a.projectId} failed:`, err?.message ?? err)
+      return null
+    })
+    try {
+      await put('project-src.tar.gz', source)
+    } finally {
+      this.disposeExport(source)
+    }
+    return written
+  }
+
   private writeIndex(s: SuspendedVm, index = this.index): void {
     const vmClass = s.snapshot.vmClass ?? 'standard'
     const e: CacheEntry = {
@@ -9638,6 +9797,20 @@ export class MetalWarmPool {
         state: 'suspended',
         rootfsFresh: !this.localSnapshotIsStale(s),
         snapshotRootfsIdentity: s.rootfsIdentity,
+        ...(staged ? { stagedSnapshotIdentity: staged.rootfsIdentity } : {}),
+      }
+    }
+    // An assign in flight (cold boot, resume, or a pre-warm) is this host
+    // HOLDING the key even though nothing answers yet: the control plane asks
+    // /status after an /assign it did not hear back from, and "none" there is
+    // what let it fail the project over onto a second host while the first was
+    // still booting it (SHO-666).
+    if (this.openFlight.has(projectId)) {
+      return {
+        exists: true,
+        ready: false,
+        replicas: 0,
+        state: 'assigning',
         ...(staged ? { stagedSnapshotIdentity: staged.rootfsIdentity } : {}),
       }
     }

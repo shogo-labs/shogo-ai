@@ -1,0 +1,158 @@
+# SigNoz alert: metal runtime split-brain
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts`. Schema notes: see the module
+# README.
+#
+# Why: `metal.runtime.invariant_violations{kind="duplicate_split"}` is the
+# placement audit's count of runtimes held by TWO hosts that are both running
+# (see lib/metal-runtime-audit.ts). Both copies can write the project's durable
+# state, so a split is silent corruption, not a slow request: on 2026-12-02 four
+# prod projects were split, one of them for nine days, and each split outlived
+# every release because agent self-update adopted both live VMs.
+#
+# The audit now repairs a split on its own when it is provably safe (SHO-666),
+# in the same reconcile tick. 10 minutes above zero means either the repair
+# could not prove it safe (a busy copy, or a copy holding unsaved work) or the
+# repair itself is failing — either way a person is needed and the
+# `SPLIT NEEDS A PERSON` log line says which.
+#
+# `duplicate_stale_copy` is a second host holding only a SNAPSHOT of a key. One
+# copy is running, so nothing is written twice; it wastes disk and can resurrect
+# the wrong tree if routing ever moves. The 6h warning is for exactly that.
+
+alert: MetalRuntimeSplitBrain
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.runtime.invariant_violations
+              timeAggregation: avg
+              spaceAggregation: max
+          filter:
+            expression: "kind = 'duplicate_split'"
+          legend: "split runtimes (both copies running)"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: critical
+        op: above
+        matchType: at_least_once
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 10m
+    frequency: 1m
+labels:
+  severity: critical
+  team: platform
+  incident_class: metal
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 1h
+    alertStates: [firing]
+annotations:
+  summary: "Metal split-brain: {{$value}} runtime(s) running on two hosts"
+  description: |
+    At least one project is running on two metal hosts at once, so both copies
+    can write the same durable objects. The audit repairs a split automatically
+    when the placement owner is clear and the other copy is idle, clean and
+    holds nothing durable lacks; if this is firing, it could not — or the
+    repair is failing.
+
+    Triage:
+    1. `[metal-audit] INVARIANT VIOLATION duplicate_host (split): <key> is held
+       by <host>, <host>` names the key and both hosts.
+    2. `[metal-audit] REPAIRED split ...` or `[metal-audit] SPLIT NEEDS A
+       PERSON <key>: <reason>` — the reason is the whole diagnosis: no
+       placement, the copy is busy, or it holds unsaved work.
+    3. Never `/stop`, `/recycle` or `/destroy` the extra copy by hand: `/stop`
+       uploads its snapshot and state over the good copy, `/recycle` backs it
+       up, and `/destroy` deletes the durable copy. Use the repair path —
+       `discardCopy` on the controller, or `/stop {discard:true}` on the host —
+       which writes nothing durable and refuses when the copy holds unique work
+       (pass `harvestTo` to park that work under `quarantine/split/...` first).
+    4. Once the split is gone, `invalidateUrlCache` on every API replica (or
+       wait out METAL_URL_CACHE_TTL_MS, 15s) so no request keeps proxying to the
+       discarded copy.
+
+    Metric: metal.runtime.split_repairs{outcome="repaired|needs_person"}.
+    Runbook: docs/runbooks/metal-fleet.md
+---
+# Warning: a second host has held a SNAPSHOT of this key for 6 hours. Only one
+# copy runs, so this is disk and a stale-tree hazard rather than corruption.
+
+alert: MetalRuntimeStaleCopy
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.runtime.invariant_violations
+              timeAggregation: avg
+              spaceAggregation: max
+          filter:
+            expression: "kind = 'duplicate_stale_copy'"
+          legend: "stale snapshot copies"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: warning
+        op: above
+        matchType: at_least_once
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 6h
+    frequency: 5m
+labels:
+  severity: warning
+  team: platform
+  incident_class: metal
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 12h
+    alertStates: [firing]
+annotations:
+  summary: "Metal stale copy: {{$value}} runtime(s) cached on a host that is not their owner"
+  description: |
+    A non-owner host holds a local snapshot of a runtime it should not have — the
+    leftover of an earlier failover, or an agent self-update that adopted a copy.
+    Nothing is being written twice today, but it will leak the disk until GC and
+    could be resumed by a routing mistake.
+
+    Triage: `[metal-audit] INVARIANT VIOLATION duplicate_host (stale_copy)`
+    names the key and the hosts. Discard the copy on the non-owner with the
+    repair path (`discardCopy`), which drops the local snapshot without touching
+    durable. Do NOT loop `/recycle` or `/stop` at a stale copy: it is kept alive
+    by adopt and re-appears on the next release.
+
+    Runbook: docs/runbooks/metal-fleet.md

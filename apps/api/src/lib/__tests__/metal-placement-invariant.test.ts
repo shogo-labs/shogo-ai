@@ -73,6 +73,13 @@ class FakeHost {
   agentUp = true
   /** Next /assign boots the VM but the caller sees a timeout (the agent keeps booting). */
   slowNext = false
+  /**
+   * Next /assign answers 500 while the VM is still booting (QA saw
+   * `FC API socket never appeared`). `/status` then reports `assigning` (SHO-666).
+   */
+  assignFailsNext = false
+  /** An assign in flight: the host holds the key, but no guest answers yet. */
+  assigning = false
   constructor(
     readonly id: string,
     readonly ip: string,
@@ -113,9 +120,16 @@ class Fleet {
     }
     const { projectId } = JSON.parse(init.body) as { projectId: string }
     if (u.pathname === '/status') {
-      return Response.json({ state: host.vms.get(projectId) ?? 'none', hostId: host.id })
+      const s = host.vms.get(projectId)
+      return Response.json({ state: s ?? (host.assigning ? 'assigning' : 'none'), hostId: host.id })
     }
     if (u.pathname === '/assign') {
+      if (host.assignFailsNext) {
+        // The VM is booting; the guest never came up in time for this call.
+        host.assignFailsNext = false
+        host.assigning = true
+        return new Response('FC API socket never appeared', { status: 500 })
+      }
       const had = host.vms.get(projectId)
       if (!had) {
         const other = this.holders(projectId).find(
@@ -131,6 +145,7 @@ class Fleet {
         }
       }
       this.staleDups.delete(`${host.id}|${projectId}`)
+      host.assigning = false
       host.vms.set(projectId, 'assigned')
       if (host.slowNext) {
         host.slowNext = false
@@ -535,6 +550,101 @@ describe('metal placement invariant: named regressions through the real route + 
     await w.open(1, 'p0')
     expect(w.fleet.holders('p0')).toHaveLength(1)
     expect(w.fleet.violations).toEqual([])
+  })
+})
+
+/**
+ * SHO-666: the three holes that let a project run on two hosts at once.
+ *
+ * Every one of them is "the control plane could not hear the host that owns the
+ * key and placed a copy somewhere else". What they have in common is that the
+ * owner was never gone — a restart, a slow boot, or a lost race, never a dead
+ * VM — so each test asserts both halves: the placement is KEPT, and no second
+ * copy exists.
+ */
+describe('SHO-666: never place a second copy while the first still holds the key', () => {
+  /** Move every replica's clock without touching the fake fleet. */
+  function freeze(w: World, at: () => number): void {
+    for (const r of w.replicas) (r as any).now = at
+  }
+
+  it('hole 2: a placed host out of the live set inside the grace window keeps the placement', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const t0 = Date.now()
+    // Its agent went down for a self-update: no heartbeat for 2 minutes. That is
+    // past HOST_TTL_MS (90s), which used to mean "re-place the project".
+    freeze(w, () => t0 + 120_000)
+    for (const r of w.replicas) r.invalidateUrlCache('p0')
+
+    const err: any = await (w.replicas[1] as any).getMetalProjectUrl('p0').catch((e: any) => e)
+
+    expect(err?.code).toBe('METAL_OWNER_GRACE')
+    expect(w.fleet.holders('p0').map((h) => h.id)).toEqual([owner.id])
+    expect(await w.placementHost('p0')).toBe(owner.id)
+  })
+
+  it('hole 2: past METAL_HOST_DEAD_MS the project IS re-placed', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const other = w.fleet.hosts.find((h) => h !== owner)!
+    const t0 = Date.now()
+    const clock = () => t0 + 11 * 60_000 // past the 10-minute grace window
+    freeze(w, clock)
+    // The surviving host is heartbeating; the owner has been gone 11 minutes.
+    for (const r of w.replicas) r.registerHost(REG(other))
+    // A copy that outlives the re-place is the audit's to discard (Part C), not
+    // a placement bug, so the model's I1 check does not apply here.
+    w.fleet.strictI1 = false
+
+    await w.open(1, 'p0')
+
+    expect(await w.placementHost('p0')).toBe(other.id)
+    expect(other.vms.get('p0')).toBe('assigned')
+  })
+
+  it('hole 1: a lease loser with an existing placement assigns ONLY on that host', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    // The loser joins the key the resolver leases on — `ws:proj:<anchor>` for a
+    // project canvas — so the winner's placement lives under that key.
+    await w.registry.setPlacement('ws:proj:p0', owner.id, 'local')
+    // Make the owner the worst host by load: candidate ordering alone would
+    // pick someone else, which is exactly the bug.
+    for (const r of w.replicas) r.registerHost({ ...REG(owner), load: { available: 0, assigned: 70, suspended: 0 } })
+    for (const r of w.replicas) r.invalidateUrlCache('ws:proj:p0')
+
+    const url = await (w.replicas[1] as any).resolveRuntime(
+      'ws:proj:p0',
+      async () => ({ PROJECT_ID: 'p0' }),
+      undefined,
+      { onlyPlacement: true },
+    )
+
+    expect(url).toContain(owner.ip)
+    expect(w.fleet.holders('p0').map((h) => h.id)).toEqual([owner.id])
+  })
+
+  it('hole 3: an /assign 500 while the host reports `assigning` keeps the placement', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    // The VM is mid-boot: no guest yet, so /status reports `assigning`, and the
+    // /assign the control plane retried answers 500.
+    owner.vms.delete('p0')
+    owner.assigning = true
+    owner.assignFailsNext = true
+    for (const r of w.replicas) r.invalidateUrlCache('p0')
+
+    const err: any = await (w.replicas[1] as any).getMetalProjectUrl('p0').catch((e: any) => e)
+
+    expect(err).toBeTruthy()
+    expect(await w.placementHost('p0')).toBe(owner.id)
+    // Nothing booted it anywhere else.
+    expect(w.fleet.hosts.filter((h) => h.vms.has('p0')).map((h) => h.id)).toEqual([])
   })
 })
 

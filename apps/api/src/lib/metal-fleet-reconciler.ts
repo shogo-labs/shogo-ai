@@ -36,7 +36,7 @@ import { getMetalWarmPoolController, MAX_VMS_PER_HOST, type MetalWarmPoolControl
 import { getMetalPlacementRegistry, type BurstHostRecord, type MetalPlacementRegistry } from './metal-placement-registry'
 import { getLatitudeClient, type LatitudeClient } from './latitude-client'
 import { buildBurstUserData } from './metal-cloud-init'
-import { auditMetalRuntimes } from './metal-runtime-audit'
+import { auditMetalRuntimes, repairSplitViolations } from './metal-runtime-audit'
 
 const meter = metrics.getMeter('shogo-metal-fleet')
 const scaleActionsCounter = meter.createCounter('metal.fleet.scale_actions', {
@@ -325,7 +325,27 @@ export class MetalFleetReconciler {
     // Placement invariant (one runtime per project, in its home region). Asked of
     // the fleet every tick so a duplicate is an alert, not a user report. Never
     // throws and never blocks the plan below.
-    await auditMetalRuntimes({ listRuntimes: () => this.controller.listProjects() })
+    const audit = await auditMetalRuntimes({ listRuntimes: () => this.controller.listProjects() })
+    // ...and REPAIR what is provably safe (SHO-666). Logging alone let a split
+    // outlive every release: both copies kept running, and agent self-update
+    // adopted both. A repair drops the extra copy without writing anything
+    // durable; anything it cannot prove safe is logged as needing a person.
+    if (audit) {
+      try {
+        const repaired = await repairSplitViolations(audit, {
+          getPlacement: (key) => this.registry.getPlacement(key),
+          hostStatus: (key, hostId) => this.controller.runtimeStatusOn(hostId, key),
+          discardCopy: (key, hostId) => this.controller.discardCopy(key, hostId),
+          now: () => this.now(),
+        })
+        for (const r of repaired) {
+          if (r.outcome === 'repaired') this.controller.invalidateUrlCache(r.key)
+        }
+      } catch (err: any) {
+        reconcileErrorsCounter.add(1, { phase: 'split_repair' })
+        console.error('[metal-fleet] split repair failed:', err?.message ?? err)
+      }
+    }
 
     // Always surface baseline drift (observe-only, no actuation).
     for (const a of plan.actions) {
