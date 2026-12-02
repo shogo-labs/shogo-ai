@@ -1179,11 +1179,15 @@ export class WorkerRuntimeManager implements RuntimeResolver {
       // sync strategy: git → commit+push on flush, files → PUT per file.
       if (auto.watch !== false && !this.watchers.has(projectId)) {
         try {
+          // `s3-mirror` on purpose: a worker-run project's runtime *is* this
+          // worker, so routing the watcher through the project's agent-proxy
+          // would loop back to itself (SHO-656).
           const transport = new CloudFileTransport({
             apiUrl: config.cloudUrl,
             apiKey: config.apiKey,
             projectId,
             localDir: projectDir,
+            target: 's3-mirror',
           });
           const finalMode = this.syncModes.get(projectId) ?? 'files';
           const watcher = new CloudSyncWatcher({
@@ -1226,11 +1230,14 @@ export class WorkerRuntimeManager implements RuntimeResolver {
     log: Pick<Console, 'log' | 'warn' | 'error'>,
   ): Promise<void> {
     log.log(`[WorkerRuntimeManager] auto-pull: file-transport clone of ${projectId} into ${projectDir}`);
+    // Downloading through the mirror keeps this path off the agent-proxy: on a
+    // worker-run project, agent-proxy resolves back to this same worker.
     const transport = new CloudFileTransport({
       apiUrl: config.cloudUrl,
       apiKey: config.apiKey,
       projectId,
       localDir: projectDir,
+      target: 's3-mirror',
     });
     const stats = await transport.downloadAll();
     log.log(
@@ -1257,6 +1264,7 @@ export class WorkerRuntimeManager implements RuntimeResolver {
         apiKey: config.apiKey,
         projectId,
         localDir: projectDir,
+        target: 's3-mirror',
       });
       const manifest = await transport.listManifest();
       const shogoEntries = manifest.filter((e: { path: string }) => e.path === '.shogo' || e.path.startsWith('.shogo/'));

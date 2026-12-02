@@ -259,6 +259,13 @@ jobs:
   merge:
     name: Merge multi-arch manifest
     needs: [build]
+    # Explicit status function (SHO-658): without it GitHub applies the implicit
+    # `success()` to this job, which sees the skipped `wait-for-sdk-publish`
+    # ancestor and skips the job — and everything hanging off it — on every main
+    # push and every dispatch from a branch, while the run still reports success.
+    # `!cancelled()`, never `always()`: `concurrency: cancel-in-progress` must
+    # still stop a superseded run (SHO-647 QA note). Do not delete as noise.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     runs-on: ubuntu-latest
     outputs:
@@ -337,7 +344,9 @@ jobs:
   publish:
     name: Publish public multi-arch image (GHCR)
     needs: [build, merge]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Explicit status function (SHO-658) — see `merge`. Without it a skipped
+    # ancestor skips this job instead of its own tag condition deciding.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     # Same environment as `merge`: the OCIR credentials it reads are
     # environment-scoped secrets.
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
@@ -458,7 +467,7 @@ jobs:
   smoke:
     name: Smoke-test the published image (read-only root)
     needs: [publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.publish.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     # The workflow default is `contents: read` only, so a GITHUB_TOKEN login here
     # cannot pull the package `publish` just pushed: the smoke test failed every
@@ -494,6 +503,7 @@ jobs:
   docker-class:
     name: Publish docker-class runtime image
     needs: [merge]
+    if: ${{ !cancelled() && needs.merge.result == 'success' }}
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     runs-on: ubuntu-latest
     steps:
@@ -550,6 +560,7 @@ jobs:
   stack-cache:
     name: Publish stack-cache image
     needs: [merge]
+    if: ${{ !cancelled() && needs.merge.result == 'success' }}
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     runs-on: ubuntu-latest
     steps:
@@ -625,7 +636,7 @@ jobs:
     # for v2.6.0). This is by design — do not add a paths: filter here.
     # A boolean input arrives as a real boolean, but compare against the string
     # too: a mistyped `-f converge_fleet=false` must not be read as "true".
-    if: ${{ (inputs.environment || 'staging') == 'production' && inputs.converge_fleet != false && inputs.converge_fleet != 'false' }}
+    if: ${{ !cancelled() && needs.merge.result == 'success' && (inputs.environment || 'staging') == 'production' && inputs.converge_fleet != false && inputs.converge_fleet != 'false' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

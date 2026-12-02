@@ -219,7 +219,12 @@ const defaultDeps: CloudContentSyncDeps = {
   cloneProject: defaultCloneProject,
   gitIsAvailable: defaultGitIsAvailable,
   isGitRepo: defaultIsGitRepo,
-  makeTransport: (o) => new CloudFileTransport(o) as unknown as TransportLike,
+  // The desktop pulls a *cloud* project into its own directory and downloads
+  // through `/s3/presign`, so this stays on the mirror target: its manifest
+  // must describe the mirror it reads from. `shogo project push/pull` (CLI and
+  // SDK) go through the project runtime instead (SHO-656).
+  makeTransport: (o) =>
+    new CloudFileTransport({ ...o, target: 's3-mirror' }) as unknown as TransportLike,
   makeWatcher: (o) => new CloudSyncWatcher(o),
   mkdir: (d) => mkdirSync(d, { recursive: true }),
   dirIsEmpty: (d) => {

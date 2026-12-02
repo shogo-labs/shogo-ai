@@ -216,6 +216,7 @@ import { getPostHogSnapshot } from "../../contexts/posthog"
 import { EVENTS, trackEvent } from "../../lib/analytics"
 import { usageLimitHitKey, usageLimitHitProps } from "./usage-limit-hit"
 import { API_URL, api, createHttpClient } from "../../lib/api"
+import { readTrialOffer, clearTrialOffer, type TrialOffer } from "../../lib/trial-offer"
 import { workspaceHttp } from "../../lib/workspace-http"
 import { agentProxyBase } from "../../lib/agent-proxy-base"
 import {
@@ -352,6 +353,12 @@ import { useChatFileIndex } from "./useChatFileIndex"
 import { useIdeBridge } from "./ideBridge"
 
 import { TurnList } from "./turns"
+import { TrialOfferCard } from "./turns/TrialOfferCard"
+import {
+  offerTurnDoneFromTranscript as offerTurnDoneFromTranscriptOf,
+  shouldShowTrialOffer,
+  trialOfferOffersTrial,
+} from "./turns/trial-offer-visibility"
 import {
   createTranscriptScrollSignal,
   optOutOfBrowserScrollAnchoring,
@@ -3355,6 +3362,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
       if (dataPart.type === "data-turn-complete") {
         turnCompletedRef.current = true
         const d = (dataPart as any).data ?? {}
+        // The trial offer waits for a turn that finished on its own (SHO-662):
+        // a stop, an abort or an errored turn is not a finished first build.
+        if (
+          (!d.status || d.status === "completed") &&
+          !userInitiatedStopRef.current
+        ) {
+          setCompletedTurnSessionId(currentSessionIdRef.current)
+        }
         if (
           typeof d.lastSeq === "number" &&
           d.lastSeq > turnLastSeqRef.current
@@ -4824,6 +4839,101 @@ const ChatPanelContent = observer(function ChatPanelContent({
     () => resolveRejoinView({ messages: displayMessages, rejoining }),
     [displayMessages, rejoining],
   )
+
+  // ─── Trial offer at the end of the first build (SHO-662) ─────────────────
+  // A pricing-trial sign-up that typed an idea builds first; onboarding kept
+  // the plan/trial and tied it to this session (`lib/trial-offer.ts`). The
+  // offer appears only in that session, only once its first turn is finished.
+  const [trialOffer, setTrialOffer] = useState<TrialOffer | null>(null)
+  const [completedTurnSessionId, setCompletedTurnSessionId] = useState<string | null>(null)
+  const trialOfferShownRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!currentSessionId) {
+      setTrialOffer(null)
+      return
+    }
+    const offer = readTrialOffer()
+    setTrialOffer(offer && offer.chatSessionId === currentSessionId ? offer : null)
+    setCompletedTurnSessionId(null)
+  }, [currentSessionId])
+
+  // A finished first turn, whether it just streamed (`data-turn-complete`) or
+  // this is a reload of the same session (history rows carry the same
+  // completion marker). A stalled, stopped or still-running turn is not
+  // finished, and neither is a session with no reply yet.
+  const offerTurnDoneFromTranscript = useMemo(
+    () =>
+      offerTurnDoneFromTranscriptOf({
+        messages: rejoinView.messages as UIMessage[],
+        isStreaming: !!isStreaming,
+        historyLoaded: isInitialLoadComplete,
+      }),
+    [rejoinView.messages, isStreaming, isInitialLoadComplete],
+  )
+
+  // Only the session onboarding created, only once its first build finished,
+  // only while the workspace is still on Free.
+  const showTrialOffer = shouldShowTrialOffer({
+    offer: trialOffer,
+    sessionId: currentSessionId,
+    billingEnabled: platformFeatureFlags.billing,
+    hasActiveSubscription,
+    // `trialMaxSeats` only exists once `/billing/workspace-plan` answered, so
+    // the CTA never renders with a guess at eligibility.
+    trialStatusKnown: !!billingData || ownBillingData.trialMaxSeats !== undefined,
+    completedTurn: completedTurnSessionId === currentSessionId,
+    turnDoneFromTranscript: offerTurnDoneFromTranscript,
+  })
+
+  useEffect(() => {
+    if (!showTrialOffer || !trialOffer) return
+    if (trialOfferShownRef.current === trialOffer.chatSessionId) return
+    trialOfferShownRef.current = trialOffer.chatSessionId
+    trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_SHOWN, {
+      plan: trialOffer.plan,
+      trial: trialOfferOffersTrial(trialOffer, trialEligible),
+    })
+  }, [showTrialOffer, trialOffer, trialEligible])
+
+  /**
+   * Clear the offer for good: this browser (so a reload drops the card) and the
+   * account (`DELETE /onboarding/intent`, so it stays gone on another device).
+   */
+  const clearTrialOfferEverywhere = useCallback(() => {
+    clearTrialOffer()
+    setTrialOffer(null)
+    void api
+      .clearOnboardingIntent(workspaceHttp())
+      .catch((err) =>
+        console.warn("[ChatPanel] Cleared the trial offer locally only:", err),
+      )
+  }, [])
+
+  const handleTrialOfferStart = useCallback(() => {
+    if (!trialOffer) return
+    const withTrial = trialOfferOffersTrial(trialOffer, trialEligible)
+    trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_CLICKED, {
+      plan: trialOffer.plan,
+      trial: withTrial,
+    })
+    clearTrialOfferEverywhere()
+    router.push({
+      pathname: "/(app)/billing",
+      params: withTrial
+        ? { trial: trialOffer.plan }
+        : { checkout: trialOffer.plan },
+    } as any)
+  }, [trialOffer, trialEligible, clearTrialOfferEverywhere, router])
+
+  const handleTrialOfferDismiss = useCallback(() => {
+    if (!trialOffer) return
+    trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_DISMISSED, {
+      plan: trialOffer.plan,
+      trial: trialOfferOffersTrial(trialOffer, trialEligible),
+    })
+    clearTrialOfferEverywhere()
+  }, [trialOffer, trialEligible, clearTrialOfferEverywhere])
 
   /**
    * Paints the user's own bubble. `ChatInput` clears the composer synchronously
@@ -11332,27 +11442,37 @@ const ChatPanelContent = observer(function ChatPanelContent({
                     </Pressable>
                   )}
                   {rejoinView.messages.length > 0 || rejoinView.showRejoinRow ? (
-                    <MessageEditProvider
-                      {...messageEditValue}
-                      onInlineEditingChange={
-                        Platform.OS === "web"
-                          ? undefined
-                          : setNativeInlineEditing
-                      }
-                    >
-                      <TurnFooterProvider {...turnFooterValue}>
-                        <TurnList
-                          messages={rejoinView.messages as UIMessage[]}
-                          isStreaming={isStreaming || rejoining}
-                          rejoining={rejoinView.showRejoinRow}
-                          phase={phase}
-                          subagentToolCalls={accumulatedSubagentTools}
-                          scrollSignal={transcriptScrollSignalRef.current}
-                          onContentShift={handleTurnWindowContentShift}
-                          resetKey={currentSessionId}
+                    <>
+                      <MessageEditProvider
+                        {...messageEditValue}
+                        onInlineEditingChange={
+                          Platform.OS === "web"
+                            ? undefined
+                            : setNativeInlineEditing
+                        }
+                      >
+                        <TurnFooterProvider {...turnFooterValue}>
+                          <TurnList
+                            messages={rejoinView.messages as UIMessage[]}
+                            isStreaming={isStreaming || rejoining}
+                            rejoining={rejoinView.showRejoinRow}
+                            phase={phase}
+                            subagentToolCalls={accumulatedSubagentTools}
+                            scrollSignal={transcriptScrollSignalRef.current}
+                            onContentShift={handleTurnWindowContentShift}
+                            resetKey={currentSessionId}
+                          />
+                        </TurnFooterProvider>
+                      </MessageEditProvider>
+                      {showTrialOffer && trialOffer ? (
+                        <TrialOfferCard
+                          plan={trialOffer.plan}
+                          trial={trialOfferOffersTrial(trialOffer, trialEligible)}
+                          onStart={handleTrialOfferStart}
+                          onDismiss={handleTrialOfferDismiss}
                         />
-                      </TurnFooterProvider>
-                    </MessageEditProvider>
+                      ) : null}
+                    </>
                   ) : transcriptLoaderVisible({
                     hasSession: !!currentSessionId,
                     isComplete: isInitialLoadComplete,

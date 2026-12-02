@@ -1294,6 +1294,7 @@ export function UserActivityTable({
         <Text className="w-14 text-[10px] font-medium text-muted-foreground text-right">Projects</Text>
         <Text className="w-14 text-[10px] font-medium text-muted-foreground text-right">Msgs</Text>
         <Text className="w-16 text-[10px] font-medium text-muted-foreground text-right">Spend</Text>
+        <Text className="w-16 text-[10px] font-medium text-muted-foreground text-right">API/Desktop</Text>
       </View>
 
       {/* Rows */}
@@ -2525,6 +2526,8 @@ export interface WorkspaceActivityEntry {
   messages: number
   toolCalls: number
   spendUsd: number
+  /** Part of `spendUsd` from API-key calls with no project (desktop app, CLI, API) — their messages stay on the caller's machine. */
+  apiSpendUsd?: number
 }
 
 export interface WorkspaceActivityData {
@@ -2592,6 +2595,7 @@ export function WorkspaceActivityTable({
           <Text className="w-14 text-xs text-foreground text-right">{w.members}</Text>
           <Text className="w-14 text-xs text-foreground text-right">{formatNumber(w.messages)}</Text>
           <Text className="w-16 text-xs text-foreground text-right">{formatDollarCost(w.spendUsd)}</Text>
+          <Text className="w-16 text-xs text-muted-foreground text-right">{formatDollarCost(w.apiSpendUsd ?? 0)}</Text>
         </View>
       ))}
 

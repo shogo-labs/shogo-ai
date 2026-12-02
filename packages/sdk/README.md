@@ -896,7 +896,13 @@ await transport.downloadAll()
 ```
 
 The `agent-runtime` running on a paired machine reuses this same transport
-under the hood when auto-pull is enabled — see
+under the hood when auto-pull is enabled, with `target: 's3-mirror'`: a
+worker-run project's runtime *is* the worker, so its sync cannot go through the
+project's own agent-proxy.
+
+By default (`target: 'runtime'`) the transport writes to the project's runtime
+through the API's agent-proxy — the copy `publish` builds from and the agent
+reads — and flushes git afterwards so the push survives a suspend. See
 [Cloning projects to a paired machine](https://docs.shogo.ai/docs/features/my-machines/project-pull).
 
 ## Voice (ElevenLabs convai)

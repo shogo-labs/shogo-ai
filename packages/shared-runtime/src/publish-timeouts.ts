@@ -85,6 +85,25 @@ export function publishStepTimeouts(env: NodeJS.ProcessEnv = process.env): Publi
   }
 }
 
+/**
+ * How many files the publish upload PUTs at once (SHO-659).
+ *
+ * A static export is a few thousand small objects, so the upload is almost all
+ * round-trip and almost no bytes: one PUT at a time could not finish a ~1,400
+ * file build (Shogo Bench) inside the upload budget, while 16 of them overlap
+ * the latency without swamping the bucket or the API pod's sockets. Clamped to
+ * 50 because the SDK's Node HTTP handler keeps at most 50 sockets per client.
+ */
+export const DEFAULT_PUBLISH_UPLOAD_CONCURRENCY = 16
+export const PUBLISH_UPLOAD_CONCURRENCY_MAX = 50
+
+/** {@link DEFAULT_PUBLISH_UPLOAD_CONCURRENCY}, overridable per region. */
+export function publishUploadConcurrency(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Math.floor(Number(env.PUBLISH_UPLOAD_CONCURRENCY))
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_PUBLISH_UPLOAD_CONCURRENCY
+  return Math.min(n, PUBLISH_UPLOAD_CONCURRENCY_MAX)
+}
+
 /** {@link DEFAULT_PUBLISH_ARTIFACT_MAX_BYTES}, overridable per region. */
 export function publishArtifactMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
   return positiveMs(env.PUBLISH_ARTIFACT_MAX_BYTES, DEFAULT_PUBLISH_ARTIFACT_MAX_BYTES)
