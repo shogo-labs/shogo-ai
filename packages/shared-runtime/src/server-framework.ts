@@ -23,10 +23,12 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'fs'
 import { join } from 'path'
+import { timingSafeEqual } from 'crypto'
 import { initInstrumentation, traceOperation } from './instrumentation'
 import { createLogger } from './logger'
 import { configureAIProxy } from './ai-proxy'
 import { checkSelfAssign, POOL_ASSIGNMENT_MARKER } from './self-assign'
+import { resolveApiUrl, isStandalone } from './standalone'
 import { startTokenRefreshLoop, type TokenRefreshHandle } from './token-refresh'
 
 export interface RuntimeAppConfig {
@@ -81,6 +83,12 @@ export interface RuntimeAppConfig {
     activeChildren?: number
     /** Current git HEAD; metal host uses a change to trigger repo.git.tar.gz export. */
     repoHeadSha?: string | null
+    /**
+     * Whether the runtime's root actually holds a git repo. A workspace runtime
+     * keeps its projects' repos in subfolders and reports `false`, so a host can
+     * stop asking for a HEAD it can never export (SHO-540).
+     */
+    repoPresent?: boolean
     /** Per-project API sidecar state; the metal host recycles a runtime stuck unhealthy. */
     previewHealth?: Array<{ projectId: string; apiPhase: string; apiReady: boolean }>
   }
@@ -206,6 +214,30 @@ export function classifyActivity(path: string): ActivityClass {
  * stayed resident and hosts filled with guests nobody had asked for. A prefix
  * cannot be forgotten by the next endpoint.
  */
+export const POOL_BOOTSTRAP_HEADER = 'x-pool-bootstrap-secret'
+
+/**
+ * Which /pool/* calls an unassigned warm runtime serves (SEC-30). Returns the
+ * refusal, or null to let the request through.
+ */
+export function checkUnassignedPoolAccess(
+  path: string,
+  presented: string | undefined,
+  bootstrapSecret: string,
+): { status: 401 | 403; error: string } | null {
+  if (path === '/pool/activity') return null
+  if (path !== '/pool/assign') {
+    return { status: 403, error: 'Runtime is not assigned' }
+  }
+  if (!bootstrapSecret) return null
+  const given = Buffer.from(presented ?? '')
+  const want = Buffer.from(bootstrapSecret)
+  if (given.length !== want.length || !timingSafeEqual(given, want)) {
+    return { status: 401, error: 'Missing or invalid pool bootstrap secret' }
+  }
+  return null
+}
+
 export function isInternalRuntimePath(path: string, extra?: ReadonlySet<string>): boolean {
   if (extra?.has(path)) return true
   if (path === '/health' || path === '/ready') return true
@@ -464,17 +496,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Runtim
   const K8S_SA_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
 
   function deriveApiUrl(): string | null {
-    if (process.env.SHOGO_API_URL) return process.env.SHOGO_API_URL
-    if (process.env.API_URL) return process.env.API_URL
-    const proxyUrl = process.env.AI_PROXY_URL
-    if (proxyUrl) {
-      try {
-        const url = new URL(proxyUrl)
-        return `${url.protocol}//${url.host}`
-      } catch { /* invalid URL */ }
-    }
-    const systemNs = process.env.SYSTEM_NAMESPACE || 'shogo-system'
-    return `http://api.${systemNs}.svc.cluster.local`
+    return resolveApiUrl()
   }
 
   function getInternalAuthHeaders(): Record<string, string> {
@@ -591,6 +613,23 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Runtim
       (secret): secret is string => Boolean(secret),
     )
     if (envSecrets.some((secret) => auth === `Bearer ${secret}` || runtimeToken === secret)) return null
+
+    // Standalone: `RUNTIME_AUTH_SECRET` is the only accepted token. There is no
+    // API to validate a scoped/preview token against, so the byte-compare above
+    // is the whole check — no slow path, no preview-token callback (SHO-418).
+    if (isStandalone()) {
+      logRuntimeAuthRejection(runtimeToken || (auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : ''), undefined, 'standalone')
+      return c.json(
+        {
+          error: 'Unauthorized — missing or invalid runtime token',
+          code: 'auth_mismatch',
+          tokenScope: tokenScopeOf(runtimeToken || (auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '')),
+          apiVerdict: 'standalone',
+        },
+        401,
+      )
+    }
+
     if (runtimeToken && config.acceptsScopedToken?.(c.req.path, runtimeToken)) return null
 
     const candidate = runtimeToken || (auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '')
@@ -705,18 +744,26 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Runtim
   function isPublicChannelPath(path: string): boolean {
     if (publicPaths.has(path)) return true
     if (path.startsWith('/agent/channels/webchat/events/')) return true
-    if (path.startsWith('/agent/channels/whatsapp/')) return true
-    if (path.startsWith('/agent/channels/teams/')) return true
+    if (path === '/agent/channels/whatsapp/webhook') return true
+    if (path === '/agent/channels/teams/messages') return true
     if (path.startsWith('/agent/canvas/')) return true
     if (path.startsWith('/canvas/') || path === '/canvas') return true
     return false
   }
 
+  // SEC-30: an unassigned warm runtime has no token to check, so it used to
+  // pass every /pool/* call through. Any neighbour that could reach it could
+  // then hydrate files into, or claim, the VM the next customer is handed.
+  // Before assignment only the assign call and the activity poll are served,
+  // and assign must carry the pool bootstrap secret when the platform set one.
+  const poolBootstrapSecret = process.env.POOL_BOOTSTRAP_SECRET || ''
   const authPrefixes = config.authPrefixes ?? [`/${config.runtimeType === 'project' ? 'preview' : 'agent'}`, '/pool']
   for (const prefix of authPrefixes) {
     if (prefix === '/pool') {
       app.use(`${prefix}/*`, async (c, next) => {
         if (IS_POOL_MODE && !state.poolAssigned) {
+          const denied = checkUnassignedPoolAccess(c.req.path, c.req.header(POOL_BOOTSTRAP_HEADER), poolBootstrapSecret)
+          if (denied) return c.json({ error: denied.error }, denied.status)
           await next()
           return
         }
@@ -796,6 +843,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Runtim
       lastAgentRequestAt: state.lastAgentRequestAt || null,
       poolAssigned: state.poolAssigned,
       repoHeadSha: activityStats.repoHeadSha ?? null,
+      ...(activityStats.repoPresent !== undefined ? { repoPresent: activityStats.repoPresent } : {}),
       ...(activityStats.previewHealth ? { previewHealth: activityStats.previewHealth } : {}),
     })
   })

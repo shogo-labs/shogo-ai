@@ -120,6 +120,12 @@ export async function runMove(input: RunnerInput): Promise<RunnerResult> {
     }
 
     // ── 2. records ────────────────────────────────────────────────
+    const existingTarget = Boolean(input.plan.target?.existing)
+    const projectNames = Object.fromEntries(
+      input.plan.projects
+        .filter((project) => project.targetName && project.targetName !== project.name)
+        .map((project) => [project.id, project.targetName as string]),
+    )
     const stream = input.source.streamRecords(
       {
         workspaceId: input.sourceWorkspaceId,
@@ -128,6 +134,8 @@ export async function runMove(input: RunnerInput): Promise<RunnerResult> {
         selection: input.selection,
         moveId: input.moveId,
         targetWorkspaceId,
+        existingTarget,
+        projectNames,
       },
       { model: progress.records?.model, cursor: progress.records?.cursor },
     )
@@ -154,7 +162,10 @@ export async function runMove(input: RunnerInput): Promise<RunnerResult> {
       mode: 'copy' | 'git-relink'
       git?: { remote: string; branch: string }
     }> = [
-      { id: WORKSPACE_ROOT_ID, name: '(workspace root)', mode: 'copy' },
+      // The workspace's own root belongs to whichever workspace it is: a move
+      // into a workspace that already exists never writes its `CLAUDE.md` /
+      // `.shogo/` over the target's own (SHO-631).
+      ...(existingTarget ? [] : [{ id: WORKSPACE_ROOT_ID, name: '(workspace root)', mode: 'copy' as const }]),
       // The plan lists the workspace root too (its bytes count against the
       // quota), so drop it here rather than walking and hashing it twice.
       ...input.plan.projects

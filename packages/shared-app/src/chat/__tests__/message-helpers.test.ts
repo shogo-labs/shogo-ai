@@ -9,6 +9,7 @@ import {
   formatToolName,
   getToolCategory,
   ERROR_CODE_MESSAGES,
+  fillErrorCodeMessage,
   parseTaskUpdates,
   parseUsageLimitError,
   projectCallOf,
@@ -108,6 +109,35 @@ describe('ERROR_CODE_MESSAGES', () => {
   it('overage_cap_reached message references the spending cap', () => {
     expect(ERROR_CODE_MESSAGES.overage_cap_reached).toMatch(/spending cap/i)
   })
+
+  it('trial_seat_limit names the cap and the way out', () => {
+    expect(ERROR_CODE_MESSAGES.trial_seat_limit).toMatch(/end your trial/i)
+    expect(fillErrorCodeMessage('trial_seat_limit', { maxSeats: 5 })).toMatch(/5 seats/i)
+  })
+
+  // SHO-417: the workspace rate limit is set per role/group/member, so the
+  // client copy must carry the number the API sent — a generic "slow down"
+  // line would hide the only thing the person needs to judge when to retry.
+  it('rate_limited names the hourly limit the API set', () => {
+    expect(fillErrorCodeMessage('rate_limited', { requestsPerHour: 20 })).toMatch(/20 requests per hour/i)
+  })
+
+  // A per-route throttle (chat send, file share) also answers `rate_limited`
+  // but sends no hourly number. The fill fails on the missing value, so the
+  // caller shows the server's own message rather than a half-filled template.
+  it('rate_limited falls back to the server message when no limit is sent', () => {
+    expect(fillErrorCodeMessage('rate_limited', {})).toBeNull()
+    expect(fillErrorCodeMessage('rate_limited', undefined)).toBeNull()
+  })
+
+  // The two shapes the API actually sends, end to end through the formatter.
+  it('a workspace 429 shows its hourly limit; a router throttle shows its own reason', () => {
+    const policyBody = JSON.stringify({ error: { code: 'rate_limited', requestsPerHour: 20, message: 'Rate limit reached (20/hour).' } })
+    expect(formatErrorMessage(policyBody)).toBe(ERROR_CODE_MESSAGES.rate_limited.replace('{requestsPerHour}', '20'))
+
+    const throttleBody = JSON.stringify({ error: { code: 'rate_limited', message: 'Slow down a moment.' } })
+    expect(formatErrorMessage(throttleBody)).toBe('Slow down a moment.')
+  })
 })
 
 describe('isTunnelDisconnectError', () => {
@@ -177,6 +207,14 @@ describe('formatErrorMessage', () => {
   it('returns raw message when not JSON and no pattern match', () => {
     expect(formatErrorMessage('Some random error')).toBe('Some random error')
   })
+
+  // The AI SDK throws `new Error('')` when a failed chat request carried no
+  // body, so the banner rendered as nothing at all — Android users reported a
+  // send that failed "with no message" (SHOGO-ANDROID-5).
+  it('never renders an empty message as an empty banner', () => {
+    expect(formatErrorMessage('')).toBe('The request failed. Please tap Retry to try again.')
+    expect(formatErrorMessage('   ')).toBe('The request failed. Please tap Retry to try again.')
+  })
 })
 
 describe('formatToolName', () => {
@@ -239,6 +277,33 @@ describe('parseTaskUpdates', () => {
       },
       { taskId: 't_99', title: '@Ops reply', outcome: 'was cancelled', detail: '' },
     ])
+  })
+
+  it('splits a batched wake into three entries, one per task (SHO-604)', () => {
+    const text = [
+      '[Task update] bun test (a) (t_aaa) completed.',
+      'Last output:',
+      'ok',
+      '',
+      '[Task update] @Ops reply (t_bbb) completed.',
+      '',
+      '[Task update] SHO-604 moved to QA & Review (t_ccc) completed.',
+    ].join('\n')
+    const updates = parseTaskUpdates(text)
+    expect(updates).toHaveLength(3)
+    expect(updates.map((u) => u.taskId)).toEqual(['t_aaa', 't_bbb', 't_ccc'])
+    expect(updates[0]!.detail).toBe('Last output:\nok')
+
+    // The same message still resolves to every task it carries, so the UI can
+    // render one chip per task.
+    const notification = taskNotificationOf({
+      parts: [
+        { type: 'text', text },
+        { type: 'data-task-notification', data: { taskIds: ['t_aaa', 't_bbb', 't_ccc'] } },
+      ],
+    })
+    expect(notification?.taskIds).toHaveLength(3)
+    expect(notification?.updates).toHaveLength(3)
   })
 
   it('ignores text without task updates', () => {

@@ -109,7 +109,7 @@ test.describe("Team workspace: phone dock and tab screens", () => {
     await expect(page.getByTestId("dms-screen")).toBeVisible()
     await expect(tab(page, "DMs")).toHaveAttribute("aria-selected", "true")
 
-    const row = page.getByTestId("dms-screen").getByRole("link", { name: new RegExp(`^${seed.dmAgent}`) })
+    const row = page.getByTestId("dms-screen").getByRole("link", { name: new RegExp(`^${seed.dmPeer}`) })
     await expect(row).toBeVisible({ timeout: 30_000 })
     await expect(row).toContainText("flaky checkout tests")
 
@@ -152,16 +152,39 @@ test.describe("Team workspace: phone dock and tab screens", () => {
     await expect(page).toHaveURL(/\/more/)
     const more = page.getByTestId("more-screen")
     await expect(more).toBeVisible()
-    // Analytics is the one row every workspace kind gets (`moreItems` pushes it
+    const rows = more.getByRole("link")
+    // SHO-570: the phone More screen lists Projects first, because the full
+    // Projects screen has no tab of its own on a phone. Analytics follows it —
+    // the one row every workspace kind gets (`moreItems` pushes it
     // unconditionally); the Tasks row this used to assert is behind
     // TASKS_NAV_HIDDEN, which is `true` on main.
-    const rows = more.getByRole("link")
-    await expect(rows.first()).toHaveAccessibleName("Analytics")
+    await expect(rows.first()).toHaveAccessibleName("Projects")
+    await expect(rows.first()).toContainText("Every project in this workspace")
+    await expect(rows.nth(1)).toHaveAccessibleName("Analytics")
     // SHO-7: the overflow screen names Settings, and it is always the last row.
     await expect(rows.last()).toHaveAccessibleName("Settings")
     await expect(rows.last()).toContainText("Account, workspace, integrations and billing")
     await more.getByRole("link", { name: "Analytics" }).click()
     await expect(page).toHaveURL(/\/analytics/)
+  })
+
+  test("Projects from More opens the full Projects screen, with the dock on More and Back to More", async ({ page }) => {
+    await tab(page, "More").click()
+    await page.getByTestId("more-screen").getByRole("link", { name: "Projects" }).click()
+    // The full screen, not the Home feed's section: it has the search box and
+    // the sort / view controls.
+    await expect(page).toHaveURL(/\/projects(\?|$)/)
+    await expect(page.getByLabel("Search projects").first()).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByLabel(/^Sort projects: /).first()).toBeVisible()
+    // SHO-570: the Projects list belongs to the More tab, so the dock says so.
+    await expect(tab(page, "More")).toHaveAttribute("aria-selected", "true")
+    await expect(tab(page, "Home")).toHaveAttribute("aria-selected", "false")
+    // The header's leading control is the standard glass Back, not the sidebar
+    // menu, and it returns to More.
+    await expect(page.getByRole("button", { name: "Open menu" })).toHaveCount(0)
+    await page.getByTestId("phone-back-button").click()
+    await expect(page).toHaveURL(/\/more/, { timeout: 30_000 })
+    await expect(page.getByTestId("more-screen")).toBeVisible()
   })
 
   test("the Settings row in More opens the settings screen", async ({ page }) => {
@@ -182,7 +205,7 @@ test.describe("Team workspace: phone dock and tab screens", () => {
     await expect(page).toHaveURL(/\/account/)
   })
 
-  test("New message is a full screen with people and agents, not a dialog", async ({ page }) => {
+  test("New message is a full screen with people, not a dialog", async ({ page }) => {
     await tab(page, "DMs").click()
     await page.getByRole("button", { name: "Create", exact: true }).click()
     await page.getByRole("menuitem", { name: "New message" }).click()
@@ -194,31 +217,30 @@ test.describe("Team workspace: phone dock and tab screens", () => {
     await expect(dock(page)).not.toBeVisible()
 
     const picker = page.getByTestId("new-message-picker")
-    await expect(picker.getByRole("button", { name: `${seed.idleAgent}, agent` })).toBeVisible({ timeout: 30_000 })
-    // The local workspace has one member, so only the agents section is populated;
-    // people rows are covered by new-message-picker.rtl.test.tsx.
-    await expect(picker.getByRole("tab", { name: "People" })).toBeVisible()
+    // Agents are not in the picker: a chat with an agent is a project chat, and
+    // the Agents tab is where you start one (SHO-412).
+    // People are checkboxes (the picker also starts group messages and
+    // huddles), so a person is checked and then "Start message" opens the DM.
+    const person = picker.getByRole("checkbox", { name: seed.dmPeer })
+    await expect(person).toBeVisible({ timeout: 30_000 })
+    await expect(picker.getByRole("checkbox", { name: seed.idleAgent })).toHaveCount(0)
 
-    // An agent opens its DM straight away.
-    await picker.getByRole("button", { name: `${seed.idleAgent}, agent` }).click()
-    await expect(page).toHaveURL(/\/c\/(?!new)[^/]+/, { timeout: 30_000 })
+    await person.click()
+    await picker.getByRole("button", { name: "Start message" }).click()
+    await expect(page).toHaveURL(new RegExp(`/c/${seed.dmId}`), { timeout: 30_000 })
     await expect(page.getByTestId("new-conversation-screen")).not.toBeVisible()
   })
 
-  test("Message an agent from DMs opens the same screen on the agents list", async ({ page }) => {
-    await tab(page, "DMs").click()
-    await page.getByTestId("dms-screen").getByText("Message an agent", { exact: true }).click()
-    await expect(page).toHaveURL(/\/c\/new\?mode=agent/)
-    await expect(page.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true")
-    await expect(page.getByTestId("new-message-picker").getByRole("button", { name: `${seed.idleAgent}, agent` })).toBeVisible({ timeout: 30_000 })
-  })
-
-  test("a project has a Message agent button that opens the agent's DM", async ({ page }) => {
+  test("a project has a Message agent button that opens the project chat", async ({ page }) => {
     await page.goto(`/projects/${seed.dmAgentProjectId}`)
     const message = page.getByTestId("project-message-agent").or(page.getByRole("button", { name: "Message agent" })).first()
     await expect(message).toBeVisible({ timeout: 60_000 })
     await message.click()
-    await expect(page).toHaveURL(new RegExp(`/c/${seed.dmId}`), { timeout: 30_000 })
+    // A chat with an agent is a project chat now, not a DM (SHO-412). From a
+    // project's own header the chat opens beside the project (`wide`), so the
+    // route is the project with the session, not `/project-chat/<id>`.
+    await expect(page).toHaveURL(new RegExp(`/projects/${seed.dmAgentProjectId}`), { timeout: 30_000 })
+    await expect(page).toHaveURL(/chatSessionId=/, { timeout: 30_000 })
   })
 
   test("the floating + leads with agents", async ({ page }) => {

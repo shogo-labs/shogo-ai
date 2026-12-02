@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono'
 import { prisma, type Meeting } from '../lib/prisma'
+import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
 import {
   isLocalTranscriptionAvailable,
   getSherpaOfflinePath,
@@ -349,7 +350,7 @@ meetingRoutes.get('/api/local/meetings/transcription-status', async (c) => {
 
   return c.json({
     localAvailable: isLocalTranscriptionAvailable(model),
-    cloudAvailable: !!(process.env.OPENAI_API_KEY || process.env.AI_PROXY_URL),
+    cloudAvailable: !!(getNativeProviderApiKeySync('openai') || process.env.AI_PROXY_URL),
     binaryInstalled,
     installedModels,
     diarizationAvailable,

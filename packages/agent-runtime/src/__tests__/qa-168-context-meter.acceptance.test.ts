@@ -96,7 +96,7 @@ afterAll(() => {
 })
 
 describe('SHO-168 acceptance: summarize budget is the meter denominator', () => {
-  test('AC1: a 1M-window turn that compacts reports 200k in every frame', async () => {
+  test('AC1: a 1M-window turn that compacts reports the summarize cap in every frame', async () => {
     const r = await runCompactingTurn({ name: 'ac1' })
     expect(r.modelWindow).toBe(1_000_000)
     expect(r.threshold).toBe(DEFAULT_AUTOCOMPACT_TOKENS)

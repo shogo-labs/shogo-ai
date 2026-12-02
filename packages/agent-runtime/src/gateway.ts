@@ -27,7 +27,6 @@ import { Type } from '@sinclair/typebox'
 import type { ChannelAdapter, IncomingMessage, AgentStatus, ChannelStatus, StreamChunkConfig, SandboxConfig } from './types'
 import { loadAllSkills, migrateFromLegacySkills, matchSkill, buildSkillsPromptSection, buildSkillMatchPrompt, type Skill } from './skills'
 import { loadQuickActions, buildQuickActionsPromptSection, type QuickAction } from './quick-actions'
-import { SkillServerManager } from './skill-server-manager'
 import { setLoadedSkills } from './gateway-tools'
 import {
   buildPlanContinuationPrompt,
@@ -69,7 +68,11 @@ import {
 } from './stable-compaction'
 import { MIDTURN_KEEP_RECENT_MESSAGES, MidTurnAutocompactor } from './midturn-autocompact'
 import { advertisedTools, createPromptOverheadReader, toolSchemaChars } from './prompt-overhead'
-import { scrubInvalidImages } from './image-size-guard'
+import {
+  MAX_REQUEST_MEDIA_BASE64_BYTES,
+  scrubInvalidImages,
+  type MediaBudgetTrimInfo,
+} from './image-size-guard'
 import {
   CACHE_BOUNDARY,
   fingerprintMessages,
@@ -82,6 +85,7 @@ import { BlockChunker } from './block-chunker'
 import { canvasModeStableGuides } from './canvas-v2-prompt'
 import { buildCapabilityStatusSection, resolveCapabilitiesForScope, resolveRuntimeCapabilities } from './capability-status-prompt'
 import { buildWakeStatusSection } from './wake-status-prompt'
+import { buildRepoDurabilitySection } from './repo-durability-prompt'
 import { BOARDS_GUIDE, COMPANY_OPS_GUIDE } from './board-tools'
 import { TASK_WAKE_RETRY_MS } from './remote-tasks'
 import { buildViewerContextPrompt, parseCanvasViewer } from './viewer-context'
@@ -123,6 +127,7 @@ import { mergeAgentModelIntoConfig, type AgentModelSnapshot } from './agent-mode
 import { UI_UX_DESIGN_GUIDE } from './ui-ux-guide-prompt'
 import { MCPClientManager, type MCPServerConfig, type RemoteMCPServerConfig } from './mcp-client'
 import { WorkspaceLSPManager, resolveBin, WorktreeManager, notifyProxyAuthFailure } from '@shogo/shared-runtime'
+import { pinnedAgentModel } from '@shogo/shared-runtime/standalone'
 import type { MergeResult as WorktreeMergeResult, WorktreeStatus } from '@shogo/shared-runtime'
 import {
   isForeignWorkspaceDir,
@@ -134,7 +139,9 @@ import {
 } from './workspace-runtime-mode'
 import { initComposioSession, resetComposioSession, isComposioEnabled, isComposioInitialized } from './composio'
 import { createIntegrationCredentialWrapper } from './integration-credentials'
-import { deriveApiUrl, fetchReachableChats, fetchWorkspacePause, getInternalHeaders, getProjectConfig, getProjectToolUsage, getSessionWakeState, getWorkspaceConfig, hasInternalApiCredentials, notifyTaskCompletions, postCostMetric, postInterruptedResume, projectScopedId, runtimeServesProjectId, type SessionWakeState, type WorkspaceAgentsPause } from './internal-api'
+import { REQUESTER_TICKET_HEADER } from './credential-scope'
+import { agentBoardsRequest, deriveApiUrl, fetchReachableChats, fetchWorkspacePause, getInternalHeaders, getProjectConfig, getProjectToolUsage, getSessionWakeState, getWorkspaceConfig, hasInternalApiCredentials, notifyTaskCompletions, postCostMetric, postInterruptedResume, projectScopedId, runtimeServesProjectId, type SessionWakeState, type WorkspaceAgentsPause } from './internal-api'
+import { fetchEffectiveAbilities } from './access-gate'
 import { buildWorkspaceRootConflictContext, currentWorkspaceRootSync } from './workspace-root-sync'
 import {
   createToolProfile,
@@ -163,7 +170,8 @@ import { buildGuideRegistry, buildCapabilitiesIndex } from './guide-registry'
 import { AgentManager } from './agent-manager'
 import { loadWorkspaceCustomAgents } from './subagent'
 import { TaskRegistry, formatTaskNotification, type TaskLink, type TaskSource, type TaskStatus } from './task-registry'
-import { readDeclaredServices, shellQuote } from './services-registry'
+import { dedupeDeclaredServices, readDeclaredServices, shellQuote, undeclareService } from './services-registry'
+import { reapChildLedger } from '@shogo-ai/sdk/child-ledger'
 import { cleanupTaskOutputs, listTaskOutputRows, taskOutputBody, taskOutputDir, taskOutputRoot } from './task-output'
 import { createApiTaskClient } from './remote-tasks'
 import { releaseSessionBrowsers, reapOrphanChromium } from './browser-pool'
@@ -176,7 +184,7 @@ import {
   previewConsoleLogPath,
 } from './runtime-log-paths'
 import { shouldInjectPreviewUrl, buildPreviewUrlBlock } from './preview-url-context'
-import { detectLocalMode } from './preview-manager'
+import { detectLocalMode, type EnsureApiServerResult } from './preview-manager'
 import { LocalhostLinkRewriter, rewriteLocalhostLinks } from './preview-link-rewrite'
 import { extractShareLinkTokens, repairShareLinks } from './share-link-repair'
 
@@ -316,8 +324,68 @@ function parseAutoTierOverride(raw: string | undefined): AutoTierOverride | unde
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-const FALLBACK_SUMMARIZER_MODEL = { id: 'claude-haiku-4-5', provider: 'anthropic' }
+/**
+ * Parse the per-turn Auto tier map the API stamps on a chat body (SHO-417).
+ * Accepts a plain `{ economy: 'model-id' }` (an older API), the
+ * `{ economy: { id, provider?, upstream? } }` shape the API now sends (the
+ * cloud's tier entries carry their provider, SHO-481), and the same object
+ * shape `AGENT_AUTO_TIER_MAP` uses, so one parser covers all of them.
+ * Malformed input is ignored: the process map then applies.
+ */
+export function parseTurnAutoTiers(raw: unknown): AutoTierOverride | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const out: AutoTierOverride = {}
+  for (const tier of ['economy', 'standard', 'premium'] as const) {
+    const entry = src[tier]
+    if (typeof entry === 'string') {
+      const id = entry.trim()
+      if (id) out[tier] = { id }
+      continue
+    }
+    if (!entry || typeof entry !== 'object') continue
+    const e = entry as Record<string, unknown>
+    const id = typeof e.id === 'string' ? e.id.trim() : ''
+    if (!id) continue
+    const provider = typeof e.provider === 'string' && e.provider.trim() ? e.provider.trim() : undefined
+    const upstream = typeof e.upstream === 'string' && e.upstream.trim() ? e.upstream.trim() : undefined
+    out[tier] = { id, provider, upstream }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
 
+/**
+ * Merge the per-turn map over the process-wide one. The per-turn map wins on
+ * the model id (it is the person/cap-narrowed one, SHO-417), but a tier whose
+ * id matches the process-wide entry inherits its provider/upstream: an opaque
+ * cloud id cannot be inferred from its own string, and the env map is where
+ * that routing lives (SHO-481).
+ */
+export function mergeAutoTierOverrides(
+  turn: AutoTierOverride | undefined,
+  processWide: AutoTierOverride | undefined,
+): AutoTierOverride | undefined {
+  if (!turn) return processWide
+  if (!processWide) return turn
+  const out: AutoTierOverride = {}
+  for (const tier of ['economy', 'standard', 'premium'] as const) {
+    const t = turn[tier]
+    const p = processWide[tier]
+    if (!t) {
+      if (p) out[tier] = p
+      continue
+    }
+    const inherited = p?.id === t.id ? p : undefined
+    out[tier] = {
+      id: t.id,
+      provider: t.provider ?? inherited?.provider,
+      upstream: t.upstream ?? inherited?.upstream,
+    }
+  }
+  return out
+}
+
+const FALLBACK_SUMMARIZER_MODEL = { id: 'claude-haiku-4-5', provider: 'anthropic' }
 /**
  * True when the agent loop ended because the user pressed Stop. Such a turn
  * can legitimately have no text (e.g. stopped during a tool call) and must not
@@ -352,6 +420,8 @@ export function isEmptyTurnResult(result: {
  * connected to a cloud that predates the setting.
  */
 export function resolveSummarizerModel(raw: string | undefined): { id: string; provider: string } {
+  const pin = pinnedAgentModel()
+  if (pin) return { id: pin.id, provider: pin.provider }
   if (!raw) return FALLBACK_SUMMARIZER_MODEL
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
@@ -485,6 +555,23 @@ export function selectCrossFamilyFallback(opts: {
  */
 function resolveModelAlias(modelId: string): string {
   return resolveModelId(modelId)
+}
+
+/**
+ * The model alias a turn sends: the session override, else `config.json`'s
+ * model — unless `AGENT_MODEL` pins the process.
+ *
+ * A pin wins over both, and because a pinned id is never `auto` it also skips
+ * the Auto router, so a standalone runtime with one endpoint can never route
+ * itself onto a model that endpoint does not serve (SHO-418).
+ */
+export function resolveTurnModelAliasFor(
+  modelOverride: string | undefined,
+  configModelName: string,
+): string {
+  const pin = pinnedAgentModel()
+  if (pin) return pin.id
+  return modelOverride || configModelName
 }
 
 /**
@@ -887,6 +974,50 @@ export function capIntegrationMockResult(toolName: string, data: unknown): Agent
   return textResult(raw + annotation)
 }
 
+/** A paired desktop as the API's device list describes it. */
+export interface PairedDeviceSummary {
+  id: string
+  name: string
+  os: string | null
+  online: boolean
+  lastSeenAt: string | null
+}
+
+/**
+ * The model-facing "Your devices" block (SHO-285 Update 2, SHO-506). Pure so the
+ * guidance the model reads is asserted in tests: `device_offline` means stop,
+ * `device_connecting` means wait `retryAfterSeconds` and call once more.
+ */
+export function renderDevicesContext(devices: PairedDeviceSummary[]): string {
+  const lines = devices.map((device) => {
+    const state = device.online
+      ? 'online'
+      : `offline${device.lastSeenAt ? `, last seen ${device.lastSeenAt}` : ''}`
+    const where = device.os ? ` — ${device.os}` : ''
+    return `- **${device.name}** (${state})${where}`
+  })
+  return [
+    '## Your devices',
+    '',
+    "These are the user's paired desktops. Pass `device: \"<name>\"` to `exec`, `exec_wait`,",
+    '`exec_list`, `read_file`, `write_file`, `edit_file`, `delete_file` or `search` to run that',
+    "tool on one of them; each desktop resolves paths in its own runtime (use an absolute path to",
+    'reach beyond its workspace) and its own settings decide what is allowed: its owner can turn',
+    'remote tools off, and a command or file change waits for their approval on that computer.',
+    'An offline device answers `device_offline` with its last-seen time: do not retry it, say the',
+    'machine is asleep or away. A desktop that is online but whose connection is still opening',
+    'answers `device_connecting` with `retryAfterSeconds` — wait that long and make the call once',
+    'more. One that has not allowed remote tools answers `remote_device_tools_disabled`: say so',
+    'rather than retrying.',
+    'A request nobody approves on that computer answers `remote_approval_timeout` (or',
+    '`remote_approval_unavailable` when no Shogo window opened in time): ask the user to approve it',
+    'there, then try again.',
+    '',
+    ...lines,
+    '',
+  ].join('\n')
+}
+
 export class AgentGateway {
   private workspaceDir: string
   /**
@@ -1014,8 +1145,14 @@ export class AgentGateway {
   } | null = null
   /** Optional label for eval tracing — included in log prefix when set */
   private evalLabel: string | null = null
-  /** Manages the per-workspace skill server process (.shogo/server/) */
-  private skillServerManager: SkillServerManager
+  /**
+   * Resolves which projects' API servers this runtime owns: `resolve` maps a
+   * project id, folder name or file path to that project's `PreviewManager`
+   * (anchor when called with nothing), `all` lists every attached project
+   * that could have one. Injected by `server.ts`; without it every call
+   * resolves to the anchor.
+   */
+  private apiServerHost: import('./preview-manager').ApiServerHost | null = null
   /** Multi-language LSP manager for read_lints diagnostics */
   private lspManager: WorkspaceLSPManager | null = null
   /**
@@ -1063,6 +1200,18 @@ export class AgentGateway {
    * screenshot.
    */
   private sessionImageMaxDimensions = new Map<string, number>()
+  /**
+   * Per-session cut the whole-request media budget last made (SHO-663): how many
+   * oldest media blocks it replaced, and how many the transcript carried at the
+   * time. A trim goes down to half the budget and this remembers the cut, so
+   * later calls replace at least the same blocks: without it the cut would move
+   * one block forward for every new screenshot and break the cached prompt
+   * prefix on every call. The count is what makes the cut safe to apply — a
+   * checkpoint, microcompact or snip that drops media makes the remembered cut
+   * describe a prefix the request no longer has, and it is ignored. Cleared with
+   * the history, like `sessionImageMaxDimensions`.
+   */
+  private sessionMediaBudgetCutoff = new Map<string, { replacedBlocks: number; mediaBlocks: number }>()
 
   /**
    * The workspace agent's own capability toggles (`Workspace.settings`), held
@@ -1113,12 +1262,10 @@ export class AgentGateway {
    */
   private canvasTypecheckGate: CanvasTypecheckGate | null = null
   /**
-   * Direct handle on the runtime's PreviewManager (set by
-   * `attachApiServer`). Held in addition to the `skillServerManager`
-   * shim because we need to surface its `depsReady` deferred to the
-   * canvas build manager — going through the shim would require
-   * forwarding the promise through a layer whose contract is
-   * "skill-server-like API server", not "preview lifecycle".
+   * Direct handle on the runtime's anchor PreviewManager (set by
+   * `attachApiServer`). We need it for its `depsReady` deferred (fed to the
+   * canvas build manager) and for the anchor's API-server state; per-project
+   * work goes through {@link apiServerHost}.
    *
    * `null` is tolerated by `CanvasBuildManager`: missing waitForDeps
    * just means the build proceeds without the gate (e.g. tests, or
@@ -1149,6 +1296,13 @@ export class AgentGateway {
    * `AGENT_AUTO_TIER_MAP` env var. Undefined keeps the hardcoded defaults.
    */
   private autoTierOverride?: AutoTierOverride
+  /**
+   * The Auto tier map for the turn in flight, narrowed to the person it acts
+   * for (SHO-417). Set from the chat body on every request; when present it
+   * wins over `autoTierOverride`, so an Auto fallback cannot walk outside the
+   * person's effective set.
+   */
+  private turnAutoTiers?: AutoTierOverride
 
   // ── BETA: per-chat git worktrees ──────────────────────────────────────────
   /** Lazily-created worktree manager (null until first use when enabled). */
@@ -1196,7 +1350,6 @@ export class AgentGateway {
     this.sessionManager = new SessionManager(this.config.session)
     this.fileStateCache.setWorkspaceDir(workspaceDir)
     this.mcpClientManager.setWorkspaceDir(workspaceDir)
-    this.skillServerManager = new SkillServerManager({ workspaceDir })
 
     // Apply admin-configured agent model overrides from injected env vars
     const envOverrides: Record<string, string> = {}
@@ -1327,6 +1480,17 @@ export class AgentGateway {
     this.userTimezone = tz
   }
 
+  /**
+   * The Auto tier map for the turn about to run, narrowed to the person it acts
+   * for (SHO-417). Replaced on every chat request, like `setViewerContext`: the
+   * process-wide `AGENT_AUTO_TIER_MAP` is one map for the whole workspace, so a
+   * per-person cap has to ride on the turn. `undefined` clears it and the
+   * process map applies again.
+   */
+  setTurnAutoTiers(raw: unknown): void {
+    this.turnAutoTiers = parseTurnAutoTiers(raw)
+  }
+
   /** Live canvas preview size from the Studio client (iPhone vs desktop).
    *  The gateway is a process singleton — call this on every chat request,
    *  including with `undefined`, so a missing payload clears the last hint. */
@@ -1344,9 +1508,11 @@ export class AgentGateway {
   setAccountContext(ctx: AccountContext): void {
     this.accountContext = {
       ...(ctx.planId ? { planId: ctx.planId } : {}),
+      ...(ctx.desktopUnlimited ? { desktopUnlimited: true } : {}),
       ...(typeof ctx.canPublishSubdomain === 'boolean'
         ? { canPublishSubdomain: ctx.canPublishSubdomain }
         : {}),
+      ...(ctx.publishHosting ? { publishHosting: ctx.publishHosting } : {}),
       ...(ctx.teamWorkspaceNames ? { teamWorkspaceNames: ctx.teamWorkspaceNames } : {}),
     }
   }
@@ -1462,6 +1628,7 @@ export class AgentGateway {
     if (!result) return null
     // Compaction rewrote the prefix — the same reset the autocompact paths do.
     this.contentReplacementStates.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     return { messagesBefore: result.messagesBefore, messagesAfter: result.messagesAfter }
   }
 
@@ -1658,7 +1825,7 @@ export class AgentGateway {
    * survives) cannot disagree with the turn itself.
    */
   private resolveTurnModelAlias(modelOverride: string | undefined): string {
-    return modelOverride || this.config.model.name
+    return resolveTurnModelAliasFor(modelOverride, this.config.model.name)
   }
 
   /**
@@ -1767,13 +1934,25 @@ export class AgentGateway {
     // Backfill a widget key for an already-connected webchat channel that has
     // none (channels connected from the Studio panel before SHO-380 never got
     // one), so existing embeds start working without a reconnect.
-    const webchatConfigPath = resolveWorkspaceConfigFilePath(this.workspaceDir, 'config.json')
-    if (webchatConfigPath) {
+    const sharedConfigPath = resolveWorkspaceConfigFilePath(this.workspaceDir, 'config.json')
+    if (sharedConfigPath) {
       const { backfillWebchatWidgetSecret } = await import('./channels/webchat-key')
-      const widgetSecret = backfillWebchatWidgetSecret(webchatConfigPath)
+      const widgetSecret = backfillWebchatWidgetSecret(sharedConfigPath)
       if (widgetSecret) {
         const entry = this.config.channels.find((c) => c.type === 'webchat')
         if (entry) entry.config = { ...entry.config, widgetSecret }
+      }
+
+      // Backfill a secret for any webhook channel that was saved before SHO-462
+      // (when the secret was optional). The channel rejects every request without
+      // one, so a missing secret at boot means no one can call it; generating
+      // one here makes existing channels work without a reconnect.
+      const { backfillChannelSecret } = await import('./channels/channel-secret')
+      const { generateWebhookSecret } = await import('./channels/webhook')
+      const webhookSecret = backfillChannelSecret(sharedConfigPath, 'webhook', 'secret', generateWebhookSecret)
+      if (webhookSecret) {
+        const entry = this.config.channels.find((c) => c.type === 'webhook')
+        if (entry) entry.config = { ...entry.config, secret: webhookSecret }
       }
     }
 
@@ -1810,16 +1989,14 @@ export class AgentGateway {
       }
     }
 
-    // The API server (root server.tsx) is owned by PreviewManager — see
-    // server.ts. The shim below just exposes its status to tools/prompts.
-    try {
-      const { started, port } = await this.skillServerManager.start()
-      if (started) {
-        console.log(`[AgentGateway] API server already running on port ${port}`)
-      }
-    } catch (error: any) {
-      console.error('[AgentGateway] API server status check error:', error.message)
-    }
+    // Make sure the project's API server (`server.tsx`) is up. It is owned by
+    // PreviewManager, which starts it as part of the preview lifecycle when
+    // that runs; on a cold runtime (a schedule, trigger or chat turn before
+    // any preview start) nothing has, so start it here. Non-blocking: the
+    // turn's `/api/*` calls go through the proxy, which ensures it for real.
+    void this.previewManager?.ensureApiServer().catch((error: any) => {
+      console.error('[AgentGateway] API server ensure failed:', error?.message ?? error)
+    })
 
     // Composio session init is deferred to per-request (processChatMessageStream)
     // so it uses the real authenticated user ID, not a static default.
@@ -1840,10 +2017,19 @@ export class AgentGateway {
     // Bring back every service the agent declared with
     // `exec({ service: true })` — a cold boot and the first boot after a VM
     // recycle both land here, and for the recycle this is what makes the
-    // declaration worth having (SHO-399). Not awaited: a service that hangs on
-    // startup must not hold the gateway's own start, and each failure is
-    // logged with its name.
-    void this.restartDeclaredServices().catch((err: any) => {
+    // declaration worth having (SHO-399).
+    //
+    // Before that, clear what a previous run left behind (SHO-509): process
+    // groups whose owner is dead, duplicate declarations of the same command,
+    // and services whose card already finished. Each of those is a slot this
+    // boot does not need to spend, and a pile of them is what exhausted the
+    // process table. Not awaited: a service that hangs on startup must not hold
+    // the gateway's own start, and each failure is logged with its name.
+    void (async () => {
+      this.reapOrphanedProcessGroups()
+      await this.reapDeclaredServices()
+      await this.restartDeclaredServices()
+    })().catch((err: any) => {
       console.error('[AgentGateway] service restart failed:', err?.message ?? err)
     })
 
@@ -1905,7 +2091,11 @@ export class AgentGateway {
     // (SHO-327) instead of a copy that measures itself.
     const summarizerModel = resolveSummarizerModel(process.env.AGENT_SUMMARIZER_MODEL)
     console.log(`[AgentGateway] Summarizer model: ${summarizerModel.id} (provider=${summarizerModel.provider})`)
-    this.sessionManager.setSummarizeFn(createCompactionSummarizer({ model: summarizerModel }))
+    // The summarizer's own window clamps the per-call chunk budget: the chunks
+    // are 100k by default, and a smaller summarizer must not be handed one.
+    this.sessionManager.setSummarizeFn(createCompactionSummarizer({ model: summarizerModel }), {
+      contextWindowTokens: getContextWindowTokens(summarizerModel.id),
+    })
 
     // Finish (or at least explain) turns this runtime was killed in the middle
     // of, before pruning can drop their sessions (SHO-121).
@@ -2195,7 +2385,6 @@ export class AgentGateway {
 
     this.sessionManager.destroy()
     this.sessionPersistence?.close()
-    await this.skillServerManager.stop()
     this.canvasBuildManager?.stop()
     this.canvasTypecheckGate?.stop()
     // Without this, the `vite build --watch` child PreviewManager
@@ -2517,6 +2706,7 @@ export class AgentGateway {
     this.sessionChatContexts.delete(sessionId)
     this.contentReplacementStates.delete(sessionId)
     this.sessionImageMaxDimensions.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     this.turnCounters.delete(sessionId)
     this.turnPrefixes.delete(sessionId)
     this.turnReachable.delete(sessionId)
@@ -2546,6 +2736,19 @@ export class AgentGateway {
   async processMessage(input: IncomingMessage): Promise<void> {
     this.emitLog(`Channel message from ${input.channelType || 'unknown'}: "${(input.text || '').substring(0, 100)}"`)
     const sessionId = input.channelId || 'default'
+
+    // Coexistence handoff: add the message to session history without running
+    // an AI turn. Used by the WhatsApp adapter when the owner has taken over
+    // a conversation from the WhatsApp Business app (smb_message_echoes).
+    if (input.metadata?.suppressTurn) {
+      await this.sessionManager.getOrCreateAsync(sessionId)
+      if (input.text.trim()) {
+        const msg = { role: 'user', content: input.text, timestamp: Date.now() } as unknown as Message
+        this.sessionManager.addMessages(sessionId, msg)
+      }
+      return
+    }
+
     const qs = this.getQueueState(sessionId)
     // Same load-on-miss rule as the chat path: a channel turn on a cold pod
     // must read the stored conversation, not create an empty one (SHO-137).
@@ -2980,6 +3183,10 @@ export class AgentGateway {
         // A late `wait` on a task whose entry was evicted reads the result back
         // from its log instead of reporting the task as unknown.
         resolveOutputRow: (id) => listTaskOutputRows(outputDir).find((row) => row.taskId === id) ?? null,
+        // A foreground command handed back on soft timeout holds its slot until
+        // this session goes quiet; the registry reads the session's own idle
+        // clock rather than keeping a second one (SHO-509).
+        sessionIdleMs: () => this.sessionManager.idleGapMs(sessionId),
       })
       reg = registry
 
@@ -3115,6 +3322,7 @@ export class AgentGateway {
       title: n.title,
       status: n.status,
       text: formatTaskNotification(n),
+      ...(n.wakeAlone ? { wakeAlone: true } : {}),
     })))
     if (res.ok) {
       reg.markReported(notes.map((n) => n.taskId))
@@ -3383,6 +3591,38 @@ export class AgentGateway {
     return this.getOrCreateCommandRegistry(sessionId).kill(runId)
   }
 
+  /**
+   * Remember the request media budget cut a scrub made for a session, and say
+   * so once per trim (SHO-663). A trim is easy to mistake for a dropped
+   * screenshot later, so it gets a log line where the drop is visible.
+   */
+  private recordMediaBudgetTrim(sessionId: string, info: MediaBudgetTrimInfo): void {
+    // Always the latest cut: it was computed against this request, so it is the
+    // one that describes the prefix later calls will send.
+    this.sessionMediaBudgetCutoff.set(sessionId, {
+      replacedBlocks: info.replacedBlocks,
+      mediaBlocks: info.mediaBlocks,
+    })
+    console.warn(
+      `${this.logPrefix} Media budget trim for session ${sessionId}: ${info.totalBefore} -> ` +
+        `${info.totalAfter} base64 bytes of media, replaced ${info.replacedBlocks} of ` +
+        `${info.mediaBlocks} block(s)`,
+    )
+  }
+
+  /**
+   * The remembered media-budget cut for a session, as scrub options (SHO-663).
+   * Empty when there is none, so a first trim is taken from scratch.
+   */
+  private mediaBudgetCutOptions(sessionId: string): {
+    minReplacedMediaBlocks?: number
+    mediaBlocksAtCut?: number
+  } {
+    const cut = this.sessionMediaBudgetCutoff.get(sessionId)
+    if (!cut) return {}
+    return { minReplacedMediaBlocks: cut.replacedBlocks, mediaBlocksAtCut: cut.mediaBlocks }
+  }
+
   /** Wipe a session's history and everything tied to it, including its background tasks. */
   clearSessionHistory(sessionId: string): void {
     this.sessionManager.clearHistory(sessionId)
@@ -3390,6 +3630,7 @@ export class AgentGateway {
     // so fresh decisions are taken against the new (empty) history.
     this.contentReplacementStates.delete(sessionId)
     this.sessionImageMaxDimensions.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     this.turnCounters.delete(sessionId)
     this.turnPrefixes.delete(sessionId)
     this.shellCwd.delete(sessionId)
@@ -3528,10 +3769,13 @@ export class AgentGateway {
     this.quickActions = loadQuickActions(this.workspaceDir)
     setLoadedSkills(this.skills)
 
-    // Start the skill server if it was just created (no-op if already running)
-    if (!this.skillServerManager.isRunning) {
-      this.skillServerManager.start().catch(() => {})
-    }
+    // Every turn (chat, schedule, trigger, heartbeat) goes through here. A
+    // cold runtime has never started the project's API server, so start it
+    // now rather than waiting for the model to notice a 503 and work around
+    // it. Non-blocking: the turn's `/api/*` requests go through the runtime
+    // proxy, which ensures the sidecar for real and answers 503 only on a
+    // genuine failure.
+    void this.ensureApiServerForTurn(sessionId).catch(() => {})
 
     // Per-turn trust refresh. Reconciles the runtime's view of
     // `trustLevel` with the DB at the boundary of every chat turn so
@@ -3586,8 +3830,12 @@ export class AgentGateway {
     let autoSelectedTier: AutoTierCeiling | undefined
 
     if (autoRouting) {
-      autoTiers = buildAutoTierMap(autoTierIds(this.autoTierOverride))
-      autoProviderHints = autoTierProviderHints(this.autoTierOverride)
+      // A per-turn map (narrowed to the person this run acts for) wins over the
+      // process-wide one, so an Auto fallback cannot leave their effective set;
+      // it inherits the env map's provider for ids the two share (SHO-481).
+      const tierOverride = mergeAutoTierOverrides(this.turnAutoTiers, this.autoTierOverride)
+      autoTiers = buildAutoTierMap(autoTierIds(tierOverride))
+      autoProviderHints = autoTierProviderHints(tierOverride)
       const estimatedTokens = this.sessionManager.estimateTokens(session)
       const classInput: SpawnClassificationInput = {
         prompt,
@@ -3637,7 +3885,10 @@ export class AgentGateway {
       // whole pipeline to Hoshi 2.0. Honor the API server's native provider
       // hint when present; otherwise infer from the RESOLVED id.
       modelId = resolveModelAlias(effectiveAlias)
-      provider = session.modelProvider ?? inferProviderFromModel(modelId, this.config.model.provider)
+      const pin = pinnedAgentModel()
+      provider = pin
+        ? pin.provider
+        : (session.modelProvider ?? inferProviderFromModel(modelId, this.config.model.provider))
       console.log(`${this.logPrefix} LLM turn: model=${modelId} (alias=${modelAlias}) provider=${provider}${session.modelProvider ? ' (hint)' : ''} baseUrl=${process.env[provider === 'openai' ? 'OPENAI_BASE_URL' : 'ANTHROPIC_BASE_URL'] || '(not set)'}`)
     }
 
@@ -3648,8 +3899,11 @@ export class AgentGateway {
     const allowVideoInput = modelSupportsVideoInput(modelId)
 
     // The device list is fetched once per turn, before the (synchronous) prompt
-    // builder runs, so the agent knows which desktops it can reach.
-    this.devicesContext = await this.buildDevicesContext()
+    // builder runs, so the agent knows which desktops it can reach. It carries
+    // this turn's requester ticket: outside a tool call there is no credential
+    // scope to read one from, and without it the API cannot tell whose devices
+    // to list (SHO-665).
+    this.devicesContext = await this.buildDevicesContext(requesterTicket)
 
     // Pull the shared workspace root before the (synchronous) prompt builder
     // runs. Without this a file another device wrote a second ago is only on
@@ -3699,6 +3953,9 @@ export class AgentGateway {
 
     const commandRegistry = sessionId ? this.getOrCreateCommandRegistry(sessionId) : undefined
     const persistedProgressMessages = new Set<Message>()
+    // SHO-417: the acting person's abilities for this turn, fetched once. A
+    // denied tool is hidden from the model; the server refuses it anyway.
+    const abilities = await fetchEffectiveAbilities(requesterTicket)
     const toolContext: ToolContext = {
       workspaceDir: sessionWorkspaceDir,
       channels: this.channels,
@@ -3722,6 +3979,7 @@ export class AgentGateway {
       permissionEngine: this.permissionEngine ?? undefined,
       userId: this.currentUserId,
       requesterTicket,
+      abilities,
       aiProxyUrl: process.env.AI_PROXY_URL,
       aiProxyToken: process.env.AI_PROXY_TOKEN,
       uiWriter,
@@ -3739,7 +3997,9 @@ export class AgentGateway {
       depsReady: this.previewManager?.depsSettled,
       fileStateCache: this.fileStateCache,
       agentManager: this.agentManager,
-      skillServerManager: this.skillServerManager,
+      // Tools that touch `prisma/schema.prisma` or `custom-routes.ts` act on
+      // the project that owns the edited file, not this runtime's anchor.
+      resolveApiServer: (ref?: string) => this.resolveApiServerTarget(ref),
       sessionPersistence: this.sessionPersistence ?? undefined,
       teamManager: this.teamManager,
       indexEngine: this.indexEngine ?? undefined,
@@ -3747,7 +4007,7 @@ export class AgentGateway {
       effectiveModel: modelId,
       effectiveProvider: provider,
       autoRouting,
-      autoTierOverride: this.autoTierOverride,
+      autoTierOverride: mergeAutoTierOverrides(this.turnAutoTiers, this.autoTierOverride),
       dualPlan,
       shellState: sessionId ? {
         getCwd: () => this.shellCwd.get(sessionId!) || this.initialShellCwd(sessionWorkspaceDir),
@@ -3755,6 +4015,8 @@ export class AgentGateway {
         initialCwd: this.initialShellCwd(sessionWorkspaceDir),
       } : undefined,
       commandRegistry,
+      cancelServiceByName: (name: string, options?: { undeclare?: boolean }) => this.cancelServiceByName(name, options),
+      onCardFinished: (cardKey: string) => this.releaseCardServices(cardKey),
       guideRegistry: this.currentGuideRegistry,
       listWorktreeStatuses: this.isWorktreesEnabled() ? () => this.listWorktreeStatuses() : undefined,
       toolMockFns: this.toolMocks.size > 0 ? this.toolMocks : undefined,
@@ -4062,7 +4324,7 @@ export class AgentGateway {
     // Multi-layer context compaction pipeline (Layers 1-4)
     //
     // One cap, in one place: the resolved model's real window minus the
-    // output/buffer reserve, capped at AGENT_AUTOCOMPACT_TOKENS (235k). Until
+    // output/buffer reserve, capped at AGENT_AUTOCOMPACT_TOKENS (300k). Until
     // SHO-96 nothing ever set the window, so a 1M-window haiku/opus turn was
     // budgeted at 200k while the provider accepted 400k, and summarization —
     // which could only run at a turn boundary anyway — never fired mid-turn.
@@ -4094,20 +4356,52 @@ export class AgentGateway {
     // if the turn is resuming after a wait long enough that the prompt cache
     // is already cold (SHO-259) — summarizing then costs no cache and makes
     // the full write the next request pays smaller. The idle path keeps a
-    // floor: below it the kept tail is the whole context, so a summary would
-    // fold nothing and only lose detail.
+    // floor (`idleCompactFloorTokens`: 150k, and never below the kept tail):
+    // an idle conversation under it is never summarized, because folding it
+    // would only lose detail (SHO-641).
     const contextBeforeLayer4 = this.sessionManager.estimateTokens(session)
+    // Live status for a compaction whose summarizer calls are running. Without
+    // it a 350k head is 2–5 minutes of a turn that has visibly not started
+    // (SHO-556). Transient on purpose: the API persists only
+    // `data-context-summarized`, so a reload can never show a stuck spinner.
+    const emitContextSummarizing = (data: {
+      trigger: 'pre-turn' | 'idle' | 'mid-turn' | 'reactive' | 'manual'
+      tokensBefore: number
+      chunks: number
+    }) => {
+      try {
+        uiWriter?.write({ type: 'data-context-summarizing', data })
+      } catch { /* client disconnected mid-turn — this is status, nothing to persist */ }
+    }
+    /**
+     * The frame that resolves the "Summarizing…" row into the transcript
+     * divider. Persisted API-side, so the divider survives a reload.
+     */
+    const emitContextSummarized = (data: Record<string, unknown>) => {
+      try {
+        uiWriter?.write({ type: 'data-context-summarized', data })
+      } catch { /* client disconnected mid-turn — the row still persists API-side */ }
+    }
     const idleCompactAfterMs = resolveIdleCompactAfterMs()
     const idleCompaction =
       idleCompactAfterMs > 0 &&
       idleGapMs > idleCompactAfterMs &&
-      contextBeforeLayer4 > this.sessionManager.compactionTailBudgetTokens
+      contextBeforeLayer4 > this.sessionManager.idleCompactFloorTokens
     if (contextBeforeLayer4 > this.sessionManager.autocompactThreshold || idleCompaction) {
       const compactionTrigger = idleCompaction ? 'idle' : 'pre-turn'
       const fileStateSummary = this.fileStateCache.size > 0
         ? this.fileStateCache.getSummary(this.workspaceDir)
         : undefined
-      const preCompactResult = await this.sessionManager.compact(sessionId, fileStateSummary)
+      const preCompactResult = await this.sessionManager.compact(
+        sessionId,
+        fileStateSummary,
+        undefined,
+        ({ chunks }) => emitContextSummarizing({
+          trigger: compactionTrigger,
+          tokensBefore: contextBeforeLayer4,
+          chunks,
+        }),
+      )
       if (preCompactResult) {
         turnCompaction = { before: preCompactResult.messagesBefore, after: preCompactResult.messagesAfter }
         recordCompaction({
@@ -4120,12 +4414,24 @@ export class AgentGateway {
           toolsUsed: preCompactResult.toolsUsed ?? [],
           foldedRounds: preCompactResult.foldedRounds ?? 0,
         })
+        // The turn-boundary compaction is a transcript row too: without it the
+        // "Summarizing…" row emitted above would never resolve.
+        emitContextSummarized({
+          trigger: 'auto',
+          tokensBefore: contextBeforeLayer4,
+          tokensAfter: this.sessionManager.estimateTokens(session),
+          messagesBefore: preCompactResult.messagesBefore,
+          messagesAfter: preCompactResult.messagesAfter,
+          summaryChars: preCompactResult.summary.length,
+          contextWindowTokens: autoCompactTokens,
+        })
         console.log(
           `${this.logPrefix} ${idleCompaction ? 'Idle' : 'Pre-turn'} autocompact after ${Math.round(idleGapMs / 1000)}s idle: ${preCompactResult.messagesBefore} -> ${preCompactResult.messagesAfter} messages`
         )
         // Autocompact rewrites the prefix — drop stable-compaction state so
         // the new transformContext decisions are taken against the new history.
         this.contentReplacementStates.delete(sessionId)
+        this.sessionMediaBudgetCutoff.delete(sessionId)
         history = this.sessionManager.buildHistory(sessionId)
         history = applyToolResultBudget(history, contextBudgetChars)
         history = microcompact(history).messages
@@ -4847,9 +5153,14 @@ export class AgentGateway {
         sessionId !== 'chat' &&
         sessionId !== 'default' &&
         sessionId !== 'webhook'
-      const extraHeaders: Record<string, string> | undefined = isRealChatSession
-        ? { 'x-chat-session-id': sessionId }
-        : undefined
+      const extraHeaders: Record<string, string> | undefined = {
+        ...(isRealChatSession ? { 'x-chat-session-id': sessionId } : {}),
+        // SHO-417: the person this turn acts for, on the LLM call itself. The
+        // proxy resolves the acting user from this ticket, so a turn started by
+        // person A in a project whose token belongs to person B is still A's
+        // turn — for the model gate and for per-seat billing alike.
+        ...(requesterTicket ? { 'X-Requester-Ticket': requesterTicket } : {}),
+      }
 
       // Mid-turn summarization (SHO-96). pi-agent-core drives the tool loop, so
       // `transformContext` is the only point we control between tool calls —
@@ -4891,11 +5202,19 @@ export class AgentGateway {
         // A gap longer than this between two model calls means the loop was off
         // the model (a `wait`, a blocking subagent/project call, a long `exec`)
         // and the prompt cache is cold, so summarizing costs no cache and makes
-        // the next full write smaller (SHO-259). Floor: below it the kept tail
-        // is the whole context, so a summary would only lose detail.
+        // the next full write smaller (SHO-259). Floor: an idle conversation
+        // under 150k (or the kept tail, if larger) is never summarized — there
+        // is nothing to save and the summary would only lose detail (SHO-641).
         idleCompactAfterMs: resolveIdleCompactAfterMs(),
-        idleCompactFloorTokens: this.sessionManager.compactionTailBudgetTokens,
+        idleCompactFloorTokens: this.sessionManager.idleCompactFloorTokens,
         summarize: (head, previousSummary) => this.sessionManager.summarizeHead(head, previousSummary),
+        // Say "Summarizing…" before the calls run, with how many calls are
+        // coming, so the user sees the reason the turn has not answered yet.
+        onSummarizeStart: ({ head, tokensBefore, reason }) => emitContextSummarizing({
+          trigger: reason === 'manual' ? 'manual' : reason === 'idle' ? 'idle' : 'mid-turn',
+          tokensBefore,
+          chunks: this.sessionManager.planSummarizeChunks(head).count,
+        }),
         apply: (summary, splitIndex, opts) => {
           // Session-relative index: the loop's array may include a head that a
           // previous compaction already folded away.
@@ -4990,9 +5309,17 @@ export class AgentGateway {
         },
         extraHeaders,
         // Stage 1 of the image-400 repair ladder: drop only the blocks that
-        // provably cannot decode, instead of every image in history.
+        // provably cannot decode, instead of every image in history. The same
+        // scrub enforces the whole-request media budget, so a transcript that
+        // is simply too big is repaired here too (SHO-663).
         scrubInvalidImages: (msgs, opts) =>
-          scrubInvalidImages(msgs, { ...opts, allowVideo: allowVideoInput }),
+          scrubInvalidImages(msgs, {
+            ...opts,
+            allowVideo: allowVideoInput,
+            maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+            ...this.mediaBudgetCutOptions(sessionId),
+            onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
+          }),
         // Anthropic names a per-image pixel cap on a long image-heavy request
         // ("… many-image requests: 3000 pixels"). Keep it for the session so
         // later screenshots are replaced before they go out.
@@ -5012,7 +5339,17 @@ export class AgentGateway {
           const fileStateSummary = this.fileStateCache.size > 0
             ? this.fileStateCache.getSummary(this.workspaceDir)
             : undefined
-          const r = await this.sessionManager.compact(sessionId, fileStateSummary, 4)
+          const tokensBeforeReactive = this.sessionManager.estimateTokens(session)
+          const r = await this.sessionManager.compact(
+            sessionId,
+            fileStateSummary,
+            4,
+            ({ chunks }) => emitContextSummarizing({
+              trigger: 'reactive',
+              tokensBefore: tokensBeforeReactive,
+              chunks,
+            }),
+          )
           if (!r) return null
           turnCompaction = { before: r.messagesBefore, after: r.messagesAfter }
           recordCompaction({
@@ -5025,12 +5362,24 @@ export class AgentGateway {
             toolsUsed: r.toolsUsed ?? [],
             foldedRounds: r.foldedRounds ?? 0,
           })
+          emitContextSummarized({
+            trigger: 'auto',
+            tokensBefore: tokensBeforeReactive,
+            tokensAfter: this.sessionManager.estimateTokens(session),
+            messagesBefore: r.messagesBefore,
+            messagesAfter: r.messagesAfter,
+            summaryChars: r.summary.length,
+            contextWindowTokens: autoCompactTokens,
+          })
           console.log(`${this.logPrefix} Reactive compaction: ${r.messagesBefore} -> ${r.messagesAfter} messages`)
           // LLM autocompact rewrites the prefix — drop per-session replacement
           // decisions so fresh ones are taken against the new history. Keeping
           // stale entries is correctness-safe (inert) but wastes memory and
           // can mis-freeze an id that survived into the summary.
           this.contentReplacementStates.delete(sessionId)
+          // Same for the media budget cut: compaction is what removes media, so
+          // a cut counted against the old history would now over-trim it.
+          this.sessionMediaBudgetCutoff.delete(sessionId)
           let h = this.sessionManager.buildHistory(sessionId)
           h = applyToolResultBudget(h, contextBudgetChars)
           h = microcompact(h).messages
@@ -5062,16 +5411,25 @@ export class AgentGateway {
               `${this.logPrefix} In-loop checkpoint: cleared ${result.stats.checkpointCleared} older tool results ` +
               `(budget ${inLoopBudgetTokens} tokens) for session ${sessionId}`,
             )
+            // The checkpoint empties tool results (and their images): the
+            // remembered media-budget cut was counted against a longer history,
+            // so it would now replace media it never counted — including this
+            // turn's screenshot. Take a fresh cut against what is left.
+            this.sessionMediaBudgetCutoff.delete(sessionId)
           }
           // Final guard: self-heal any image block in history that no provider
           // can accept — corrupt/truncated bytes, an unsupported format, an
-          // oversized payload, or (once this session has been told the cap)
-          // dimensions over it — before it reaches the wire. Deterministic, so it
+          // oversized payload, (once this session has been told the cap)
+          // dimensions over it, or media whose total puts the request over the
+          // provider's ceiling — before it reaches the wire. Deterministic, so it
           // does not disturb the stable-compaction byte-identical prefix
           // invariant.
           const wire = scrubInvalidImages(result.messages, {
             maxDimension: this.sessionImageMaxDimensions.get(sessionId),
             allowVideo: allowVideoInput,
+            maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+            ...this.mediaBudgetCutOptions(sessionId),
+            onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
           })
           const compacted = await midTurnCompactor.transform(wire)
           const event = compacted.event
@@ -5080,6 +5438,7 @@ export class AgentGateway {
             // fresh ones are taken against the new history (same rule as the
             // turn-boundary and reactive paths).
             this.contentReplacementStates.delete(sessionId)
+            this.sessionMediaBudgetCutoff.delete(sessionId)
             runningContextEstimate = event.tokensAfter
             recordCompaction({
               sessionId,
@@ -5654,6 +6013,11 @@ export class AgentGateway {
       // summary, instead of stalling on a blank/boilerplate "ran out of steps"
       // turn. Synthetic continuation prompts accumulate into history so message
       // alternation stays valid; usage is folded forward for accurate billing.
+      //
+      // `maxIterationsExhausted` is also set when a provider error cut the turn
+      // short after real tool work (SHO-517): the call that failed is worth one
+      // more attempt, and the retry gets told to shrink a big write instead of
+      // sending the same oversized call again.
       const maxAutoContinuations = parseInt(process.env.AGENT_MAX_AUTO_CONTINUATIONS || '3', 10)
       let autoContinuations = 0
       const accumulatedNewMessages = [...result.newMessages]
@@ -5667,12 +6031,20 @@ export class AgentGateway {
       ) {
         autoContinuations++
         console.warn(
-          `${this.logPrefix} Auto-continuing after iteration ceiling (pass ${autoContinuations}/${maxAutoContinuations}) for session ${sessionId}`,
+          `${this.logPrefix} Auto-continuing after ${result.incompleteReason ?? 'iteration ceiling'} (pass ${autoContinuations}/${maxAutoContinuations}) for session ${sessionId}`,
         )
         const contHistory = [...history, ...accumulatedNewMessages]
+        // A failed large tool call (a whole file written in one request, on a
+        // huge context) is the one retry that must change shape, not just
+        // repeat: the provider had no first byte for over two minutes.
+        const splitWrites =
+          result.incompleteReason === 'provider_error'
+            ? ' If the call that failed was writing a large file in one go, split it: write_file for the first part, then append the rest in chunks of about 300 lines.'
+            : ''
         const contPrompt =
           'Continue — you ran out of steps before finishing. Pick up exactly where you left off and complete the remaining work. ' +
-          'When everything is done, end with a short summary of what you changed; if you are still not finished, say what remains.'
+          'When everything is done, end with a short summary of what you changed; if you are still not finished, say what remains.' +
+          splitWrites
         const contResult = await runAgentLoop({
           ...loopOptions,
           history: contHistory,
@@ -6680,6 +7052,14 @@ export class AgentGateway {
       if (wake) pushDynamic('wake-status', wake)
     }
 
+    // 12c. The workspace's git history is not reaching durable storage. Same
+    // reason as above for the cache boundary: it comes and goes per turn, and
+    // the agent is the one still writing files while it is failing (SHO-442).
+    {
+      const durability = buildRepoDurabilitySection()
+      if (durability) pushDynamic('repo-durability', durability)
+    }
+
     this.lastPromptBreakdown = sections
 
     const stableText = stableParts.join(SECTION_SEPARATOR)
@@ -6768,20 +7148,23 @@ export class AgentGateway {
    * reach, so the agent knows what it can ask for before it tries. Refreshed
    * every turn like the runtime logs, and silent when the API cannot answer —
    * a device list is never worth failing a turn over.
+   *
+   * `requesterTicket` is the person this turn acts for. The API lists *their*
+   * devices, so a turn with nobody behind it (a heartbeat, a schedule) gets
+   * none — and a signed-in desktop relays the list to the cloud with its
+   * sign-in key, which needs the ticket to know it is the sign-in owner's own
+   * turn (SHO-665).
    */
-  private async buildDevicesContext(): Promise<string | null> {
+  private async buildDevicesContext(requesterTicket?: string): Promise<string | null> {
     const apiUrl = deriveApiUrl()
     if (!apiUrl) return null
-    let devices: Array<{
-      id: string
-      name: string
-      os: string | null
-      online: boolean
-      lastSeenAt: string | null
-    }> = []
+    let devices: PairedDeviceSummary[] = []
     try {
       const res = await fetch(`${apiUrl}/api/internal/devices`, {
-        headers: getInternalHeaders(),
+        headers: {
+          ...getInternalHeaders(),
+          ...(requesterTicket ? { [REQUESTER_TICKET_HEADER]: requesterTicket } : {}),
+        },
         signal: AbortSignal.timeout(5_000),
       })
       if (!res.ok) return null
@@ -6790,30 +7173,7 @@ export class AgentGateway {
       return null
     }
     if (!devices.length) return null
-    const lines = devices.map((device) => {
-      const state = device.online
-        ? 'online'
-        : `offline${device.lastSeenAt ? `, last seen ${device.lastSeenAt}` : ''}`
-      const where = device.os ? ` — ${device.os}` : ''
-      return `- **${device.name}** (${state})${where}`
-    })
-    return [
-      '## Your devices',
-      '',
-      "These are the user's paired desktops. Pass `device: \"<name>\"` to `exec`, `exec_wait`,",
-      '`exec_list`, `read_file`, `write_file`, `edit_file`, `delete_file` or `search` to run that',
-      "tool on one of them; each desktop resolves paths in its own runtime (use an absolute path to",
-      'reach beyond its workspace) and its own settings decide what is allowed: its owner can turn',
-      'remote tools off, and a command or file change waits for their approval on that computer.',
-      'An offline device answers `device_offline` with its last-seen time, and one that has not',
-      'allowed remote tools answers `remote_device_tools_disabled` — say which, rather than retrying.',
-      'A request nobody approves on that computer answers `remote_approval_timeout` (or',
-      '`remote_approval_unavailable` when no Shogo window opened in time): ask the user to approve it',
-      'there, then try again.',
-      '',
-      ...lines,
-      '',
-    ].join('\n')
+    return renderDevicesContext(devices)
   }
 
   /**
@@ -7036,11 +7396,17 @@ export class AgentGateway {
   private buildSkillServerPromptSection(): string | null {
     if (this.config.shellEnabled === false) return null
 
-    const phase = this.skillServerManager.phase
-    const genError = this.skillServerManager.lastGenerateError
-    const activeRoutes = this.skillServerManager.getActiveRoutes()
-    const schemaModels = this.skillServerManager.getSchemaModels()
-    const url = this.skillServerManager.url
+    let pm: import('./preview-manager').PreviewManager
+    try {
+      pm = this.resolveApiServerTarget()
+    } catch {
+      return null
+    }
+    const phase = pm.apiServerPhase
+    const genError = pm.apiLastGenerateError
+    const activeRoutes = pm.getActiveRoutes()
+    const schemaModels = pm.getSchemaModels()
+    const url = pm.apiServerUrl
 
     const regenGuide = [
       '### How schema regeneration works',
@@ -7067,7 +7433,7 @@ export class AgentGateway {
       '**Do NOT** manually run `prisma generate`, `shogo generate`, or `npm run db:generate` — it is all automatic.',
     ].join('\n')
 
-    if (this.skillServerManager.isRunning) {
+    if (phase === 'healthy') {
       const lines = [
         '## Project Server',
         '',
@@ -7413,7 +7779,7 @@ export class AgentGateway {
       }
       case 'whatsapp': {
         const { WhatsAppAdapter } = await import('./channels/whatsapp')
-        adapter = new WhatsAppAdapter(config)
+        adapter = new WhatsAppAdapter({ ...config, _workspaceDir: this.workspaceDir })
         break
       }
       case 'webhook': {
@@ -7436,7 +7802,7 @@ export class AgentGateway {
     }
 
     adapter.onMessage((msg) => this.processMessage(msg))
-    await adapter.connect(config)
+    await adapter.connect(config, this.workspaceDir)
     this.channels.set(type, adapter)
     console.log(`[AgentGateway] Connected channel: ${type}`)
   }
@@ -7446,49 +7812,86 @@ export class AgentGateway {
   }
 
   /**
-   * Wire the runtime's `PreviewManager` (owner of the API server) into
-   * the gateway's prompt builder + tools. Called from server.ts after
-   * both have been constructed.
+   * Wire the runtime's API-server owner (`PreviewManager`) into the gateway's
+   * prompt builder + tools. Called from server.ts after both have been
+   * constructed.
    *
-   * Once we finish the refactor, the gateway should hold a
-   * `PreviewManager` reference directly and the `SkillServerManager`
-   * shim can be deleted entirely.
+   * `host` maps a project id, folder name or file path to the
+   * `PreviewManager` for THAT project, so a tool acting on
+   * `<otherProject>/custom-routes.ts` syncs the other project rather than the
+   * anchor. Omitted (tests, single-project runtimes) → always the anchor.
    */
-  attachApiServer(pm: import('./preview-manager').PreviewManager): void {
-    this.skillServerManager.attach(pm)
+  attachApiServer(
+    pm: import('./preview-manager').PreviewManager,
+    host?: import('./preview-manager').ApiServerHost,
+  ): void {
     // Keep a direct handle so `start()` can pass `pm.depsReady` into
     // CanvasBuildManager. The order matters: `server.ts` calls
     // `attachApiServer()` BEFORE `start()`, so the handle is always
     // populated by the time we wire it.
     this.previewManager = pm
+    this.apiServerHost = host ?? null
   }
 
-  getSkillServerPort(): number | null {
-    // Return the configured port regardless of running state. The shim's
-    // `.port` already falls back to the resolved `API_SERVER_PORT` /
-    // `SKILL_SERVER_PORT` / 3001 chain when the manager hasn't attached
-    // yet, so callers (eg. the runtime-checks endpoint) probe the right
-    // port even while the API server is still booting. Returning `null`
-    // here used to short-circuit a stale `?? 4100` fallback that targeted
-    // the retired skill server's port — no longer correct now that the
-    // port is dynamic per-project.
-    return this.skillServerManager.port
+  /**
+   * The API server a tool or API call means: the project that owns `ref` (a
+   * project id, folder name, or a file inside it), falling back to this
+   * runtime's own (anchor) project when `ref` is absent or unknown.
+   */
+  resolveApiServerTarget(ref?: string): import('./preview-manager').PreviewManager {
+    const resolved = (ref ? this.apiServerHost?.resolve(ref) : null) ?? this.apiServerHost?.resolve() ?? this.previewManager
+    if (!resolved) {
+      throw new Error('API server provider not attached')
+    }
+    return resolved
   }
 
-  getSkillServerPhase(): string {
-    return this.skillServerManager.phase
+  /**
+   * Start the API server(s) a turn may need, without blocking the turn.
+   *
+   * In a workspace runtime every attached project with a `server.tsx` gets
+   * its own sidecar and the agent may work in any of them, so all of them are
+   * ensured; a single-project runtime only has the anchor. Schedules,
+   * triggers and heartbeats reach the same call as chat — they all go through
+   * `processChatMessageStream`.
+   */
+  private async ensureApiServerForTurn(_sessionId: string): Promise<void> {
+    const targets = this.apiServerHost?.all() ?? (this.previewManager ? [this.previewManager] : [])
+    await Promise.all(
+      targets.map((pm) =>
+        pm.ensureApiServer().catch((err: any) => {
+          console.error(`[AgentGateway] API server ensure failed for ${pm.projectId ?? 'project'}:`, err?.message ?? err)
+        }),
+      ),
+    )
   }
 
-  getSkillServerActiveRoutes(): string[] {
-    return this.skillServerManager.getActiveRoutes()
+  getApiServerPort(): number | null {
+    return this.previewManager?.apiServerPort ?? null
   }
 
-  getSkillServerSchemaModels(): string[] {
-    return this.skillServerManager.getSchemaModels()
+  getApiServerPhase(): string {
+    return this.previewManager?.apiServerPhase ?? 'idle'
   }
 
-  async syncSkillServer(): Promise<{ ok: boolean; phase: string }> {
-    return this.skillServerManager.sync()
+  async getApiServerActiveRoutes(): Promise<string[]> {
+    if (!this.previewManager) return []
+    return (await this.previewManager.fetchActiveRoutes()).routes
+  }
+
+  getApiServerSchemaModels(): string[] {
+    return this.previewManager?.getSchemaModels() ?? []
+  }
+
+  /**
+   * Force a regenerate + restart of a project's API server (`sync`), then
+   * report where it stands. Backs `POST /agent/api-server/sync` and the
+   * `server_sync` tool's `sync` mode.
+   */
+  async syncApiServer(project?: string): Promise<EnsureApiServerResult> {
+    const pm = this.resolveApiServerTarget(project)
+    await pm.sync()
+    return pm.ensureApiServer()
   }
 
   getMcpClientManager(): MCPClientManager {
@@ -8141,6 +8544,7 @@ export class AgentGateway {
     // The prefix was rewritten — drop stable-compaction decisions, exactly as
     // every other compaction path does.
     this.contentReplacementStates.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     // Keep the durable copy: the API stores the summary on the ChatSession so
     // losing sessions.db cannot lose it (SHO-137 round 3, R4). Best-effort.
     if (result.summary) {
@@ -8329,8 +8733,117 @@ export class AgentGateway {
   }
 
   /**
-   * Bring every service declared in `.shogo/services.json` back up. Runs once on
-   * gateway start (cold boot, or the first boot after a recycle) and is what
+   * Stop a declared service by name (SHO-509).
+   *
+   * The name is the only handle the registry file gives — a re-declaration
+   * replaces a tree it can only identify by name, and a card that reaches Done
+   * owns its services by name. Searches every session's registry. By default it
+   * also removes the declaration so the next boot cannot bring it back; a
+   * replacement passes `{ undeclare: false }` so a failed spawn leaves the
+   * declaration in place and the service still comes back on the next boot.
+   */
+  async cancelServiceByName(name: string, options: { undeclare?: boolean } = {}): Promise<boolean> {
+    let found = false
+    for (const registry of this.commandRegistries.values()) {
+      const entry = registry.listAll().find((t) => t.service && t.name === name)
+      if (!entry) continue
+      found = true
+      try {
+        await registry.cancel(entry.id)
+      } catch (err: any) {
+        console.error(`[AgentGateway] could not cancel service ${name}: ${err?.message ?? err}`)
+      }
+    }
+    if (options.undeclare === false) return found
+    const undeclared = undeclareService(this.workspaceDir, name)
+    if (undeclared) console.log(`[AgentGateway] undeclared service ${name}`)
+    return found || undeclared
+  }
+
+  /**
+   * Undeclare every service declared for a card that has finished (SHO-509).
+   *
+   * A card's dev server is not needed after the card reaches Done/Dismissed,
+   * and leaving it declared is what built up 9 stale services across 4 projects
+   * until the process table ran out. Called when a card lands in a terminal
+   * column and again at boot for services whose card finished while the app was
+   * closed.
+   */
+  async releaseCardServices(cardKey: string): Promise<string[]> {
+    const key = cardKey.trim().toUpperCase()
+    if (!key) return []
+    const owned = readDeclaredServices(this.workspaceDir).filter(
+      (svc) => (svc.workItemKey ?? '').toUpperCase() === key,
+    )
+    const released: string[] = []
+    for (const svc of owned) {
+      if (await this.cancelServiceByName(svc.name)) released.push(svc.name)
+    }
+    if (released.length) {
+      console.log(`[AgentGateway] released ${released.length} service(s) for finished card ${key}: ${released.join(', ')}`)
+    }
+    return released
+  }
+
+  /**
+   * Drop declarations a boot should not resurrect (SHO-509).
+   *
+   * Two kinds: the same command declared twice (dedupe keeps the newest), and a
+   * service whose card is already Done/Dismissed. Both are read-only checks
+   * that need no fork, so this runs even when the machine is out of slots.
+   */
+  async reapDeclaredServices(): Promise<{ deduped: string[]; finished: string[] }> {
+    const deduped = dedupeDeclaredServices(this.workspaceDir)
+    if (deduped.length) {
+      console.log(`[AgentGateway] dropped duplicate service declarations: ${deduped.join(', ')}`)
+    }
+    const finished: string[] = []
+    const workspaceId = process.env.WORKSPACE_ID
+    for (const svc of readDeclaredServices(this.workspaceDir)) {
+      if (!svc.workItemKey || !workspaceId) continue
+      try {
+        const r = await agentBoardsRequest(workspaceId, 'GET', `/agent-work-items/${encodeURIComponent(svc.workItemKey)}`, {
+          query: { projectId: this.projectId },
+        })
+        const category = r.ok ? (r.data?.item?.column?.category ?? r.data?.item?.category) : undefined
+        if (category === 'done' || category === 'dismissed') {
+          undeclareService(this.workspaceDir, svc.name)
+          finished.push(svc.name)
+        }
+      } catch {
+        // A card we cannot read is not proof it finished: keep the service.
+      }
+    }
+    if (finished.length) {
+      console.log(`[AgentGateway] undeclared ${finished.length} service(s) whose card finished: ${finished.join(', ')}`)
+    }
+    return { deduped, finished }
+  }
+
+  /**
+   * Reap process groups a previous app run left behind (SHO-509).
+   *
+   * The child ledger records every contained group the runtime spawned. On a
+   * cold boot the owner that recorded them is gone, so anything still alive is
+   * an orphan holding slots this run needs. `spareLiveOwners` keeps a group
+   * whose owner is still alive (a sibling runtime sharing the workspace).
+   */
+  reapOrphanedProcessGroups(): { reaped: number; spared: number } {
+    try {
+      const result = reapChildLedger(this.workspaceDir, { spareLiveOwners: true, reapOwnerless: true })
+      const reaped = result.reaped?.length ?? 0
+      const spared = result.spared?.length ?? 0
+      if (reaped) console.log(`[AgentGateway] reaped ${reaped} orphaned process group(s) from a previous run`)
+      return { reaped, spared }
+    } catch (err: any) {
+      console.error(`[AgentGateway] process-group reap failed: ${err?.message ?? err}`)
+      return { reaped: 0, spared: 0 }
+    }
+  }
+
+  /**
+   * Bring every service declared in `.shogo/services.json` back up. Runs once
+   * on gateway start (cold boot, or the first boot after a recycle) and is what
    * makes `exec({ service: true })` mean something (SHO-399).
    *
    * Each service is restarted through the `exec` tool itself rather than a

@@ -111,6 +111,8 @@ class FakeRedis {
 mock.module('ioredis', () => ({ default: FakeRedis }))
 
 const tr = await import('../tunnel-redis')
+const { REMOTE_IMPORT_MAX_BASE64_CHARS } = await import('../remote-tool-policy')
+const { TRANSFER_MAX_ARCHIVE_BASE64_CHARS } = await import('@shogo/shared-runtime/project-transfer-limits')
 
 // initPromise inside the module is memoized after the first init and is
 // never cleared on success — meaning shutdown()+init() in beforeEach does
@@ -847,5 +849,150 @@ describe('coverage closer: isTunnelConnectedAnywhere error path', () => {
       console.warn = origWarn
     }
     expect(warns.some((w) => /isTunnelConnectedAnywhere failed/.test(String(w[0])))).toBe(true)
+  })
+})
+
+describe('relay payload cap (SHO-410)', () => {
+  const ourChannel = () => `tunnel:pod:${tr.getPodId()}:request`
+
+  /** Publish one logical payload as chunk frames, the way publishFrame splits it. */
+  function publishChunked(payload: string, chunkBytes: number) {
+    const id = `t${Math.random().toString(36).slice(2, 8)}`
+    const parts: string[] = []
+    for (let offset = 0; offset < payload.length; offset += chunkBytes) {
+      parts.push(payload.slice(offset, offset + chunkBytes))
+    }
+    for (let seq = 0; seq < parts.length; seq++) {
+      pub().publish(ourChannel(), JSON.stringify({ relayChunk: { id, seq, total: parts.length, data: parts[seq] } }))
+    }
+    return parts.length
+  }
+
+  /** A probe request padded to `bodyChars`, so a dispatch is visible as one reply. */
+  function probePayload(bodyChars: number): string {
+    return JSON.stringify({
+      relayId: 'r-big',
+      instanceId: '__probe__',
+      replyPod: tr.getPodId(),
+      request: { type: 'request', requestId: 'q-big', method: 'POST', path: '/p', body: 'A'.repeat(bodyChars) },
+    })
+  }
+
+  function repliesSince(before: number) {
+    return pub().publishLog.slice(before).filter((f) => !f.message.startsWith('{"relayChunk"'))
+  }
+
+  it('reassembles a payload the size of a 100 MB archive and dispatches it once', async () => {
+    const payload = probePayload(TRANSFER_MAX_ARCHIVE_BASE64_CHARS)
+    // Over the old 64 MB relay cap, which is what silently dropped it before.
+    expect(payload.length).toBeGreaterThan(64 * 1024 * 1024)
+    expect(payload.length).toBeLessThan(tr.RELAY_CHUNK_MAX_BYTES)
+
+    const before = pub().publishLog.length
+    publishChunked(payload, 256 * 1024)
+
+    const replies = repliesSince(before)
+    expect(replies).toHaveLength(1)
+    expect(JSON.parse(replies[0]!.message).response.status).toBe(200)
+  })
+
+  it('still drops a payload over the relay cap', async () => {
+    const payload = probePayload(tr.RELAY_CHUNK_MAX_BYTES)
+    expect(payload.length).toBeGreaterThan(tr.RELAY_CHUNK_MAX_BYTES)
+
+    const before = pub().publishLog.length
+    publishChunked(payload, Math.ceil(payload.length / 2))
+
+    expect(repliesSince(before)).toHaveLength(0)
+  })
+
+  it('the copy cap is defined once and the relay carries it', () => {
+    expect(REMOTE_IMPORT_MAX_BASE64_CHARS).toBe(TRANSFER_MAX_ARCHIVE_BASE64_CHARS)
+    expect(tr.RELAY_CHUNK_MAX_BYTES).toBeGreaterThan(TRANSFER_MAX_ARCHIVE_BASE64_CHARS)
+  })
+})
+
+/**
+ * SHO-546: a cross-pod relay of an agent turn is bounded by silence, not by the
+ * wall clock. The windows are env-tunable, so these tests shrink them to tens of
+ * milliseconds instead of waiting out the production ten minutes.
+ */
+describe('cross-pod stream relay — agent turns are bounded by silence (SHO-546)', () => {
+  const MAX_MS = 80
+  const IDLE_MS = 80
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  function setWindows(max: number, idle: number) {
+    process.env.SHOGO_TUNNEL_STREAM_RELAY_TIMEOUT_MS = String(max)
+    process.env.SHOGO_TUNNEL_STREAM_RELAY_IDLE_TIMEOUT_MS = String(idle)
+  }
+
+  afterEach(() => {
+    delete process.env.SHOGO_TUNNEL_STREAM_RELAY_TIMEOUT_MS
+    delete process.env.SHOGO_TUNNEL_STREAM_RELAY_IDLE_TIMEOUT_MS
+  })
+
+  /** Act as the owning pod: answer a stream request with `chunks`, `gapMs` apart. */
+  function answerWith(chunks: string[], gapMs: number, opts: { end?: boolean } = {}) {
+    sub().subscriptions.add('tunnel:pod:peer:stream-request')
+    sub().on('message', async (channel: string, message: string) => {
+      if (channel !== 'tunnel:pod:peer:stream-request') return
+      const parsed = JSON.parse(message)
+      for (const data of chunks) {
+        await pub().publish(`tunnel:pod:${parsed.replyPod}:stream-request`, JSON.stringify({
+          relayId: parsed.relayId,
+          chunk: { type: 'stream-chunk', requestId: parsed.request.requestId, data },
+        }))
+        await sleep(gapMs)
+      }
+      if (opts.end !== false) {
+        await pub().publish(`tunnel:pod:${parsed.replyPod}:stream-request`, JSON.stringify({
+          relayId: parsed.relayId,
+          chunk: { type: 'stream-end', requestId: parsed.request.requestId },
+        }))
+      }
+    })
+  }
+
+  it('a turn that keeps streaming outlives the relay wall clock', async () => {
+    setWindows(MAX_MS, IDLE_MS)
+    // 12 chunks 25 ms apart ≈ 300 ms, nearly 4× the wall-clock window.
+    answerWith(Array.from({ length: 12 }, (_, i) => `data-turn-seq ${i}`), 25)
+    const chunks: any[] = []
+    const handle = tr.relayTunnelStreamRequest('peer', 'i-agent', {
+      type: 'request', requestId: 'sr-agent', method: 'GET', path: '/agent/chat/s-1/stream?fromSeq=0',
+    }, (c) => chunks.push(c))
+    await sleep(500)
+    handle.cancel()
+
+    expect(chunks.filter((c) => c.type === 'stream-chunk')).toHaveLength(12)
+    expect(chunks.some((c) => c.type === 'stream-error')).toBe(false)
+    expect(chunks.some((c) => c.type === 'stream-end')).toBe(true)
+  })
+
+  it('a turn relay that goes silent is still killed', async () => {
+    setWindows(MAX_MS, IDLE_MS)
+    answerWith(['only one chunk'], 10_000, { end: false })
+    const chunks: any[] = []
+    const handle = tr.relayTunnelStreamRequest('peer', 'i-quiet', {
+      type: 'request', requestId: 'sr-quiet', method: 'GET', path: '/agent/chat/s-1/stream?fromSeq=0',
+    }, (c) => chunks.push(c))
+    await sleep(300)
+    handle.cancel()
+
+    expect(chunks.some((c) => c.type === 'stream-error' && /timed out/.test(c.error))).toBe(true)
+  })
+
+  it('a non-agent stream keeps its wall-clock cap even while streaming', async () => {
+    setWindows(MAX_MS, IDLE_MS)
+    answerWith(Array.from({ length: 20 }, (_, i) => `frame ${i}`), 20)
+    const chunks: any[] = []
+    const handle = tr.relayTunnelStreamRequest('peer', 'i-canvas', {
+      type: 'request', requestId: 'sr-canvas', method: 'GET', path: '/agent/files/list',
+    }, (c) => chunks.push(c))
+    await sleep(300)
+    handle.cancel()
+
+    expect(chunks.some((c) => c.type === 'stream-error' && /timed out/.test(c.error))).toBe(true)
   })
 })

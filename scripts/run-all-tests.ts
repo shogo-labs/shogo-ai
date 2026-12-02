@@ -31,6 +31,7 @@ import { join, resolve } from 'path'
 import { Database } from 'bun:sqlite'
 import { spawnSync } from 'child_process'
 import { runPackagePool, type PackagePoolJob, type PackagePoolResult } from './lib/package-pool'
+import { clockOffsetPreloadArgs } from './lib/test-clock-offset'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -150,6 +151,14 @@ const IN_PROCESS_E2E_SUITES: readonly InProcessE2ESuite[] = [
     files: ['e2e/share-file-roundtrip.integration.test.ts'],
     env: {},
   },
+  // SHO-656: the real CloudFileTransport against the real runtime file routes
+  // over real HTTP, and a real git repo standing in for the pod's workspace.
+  // Binds two ephemeral-port servers, so it gets its own process.
+  {
+    name: 'project push runtime roundtrip',
+    files: ['e2e/sho-656-project-push-runtime-roundtrip.integration.test.ts'],
+    env: {},
+  },
   // SHO-63: `system_apply` against a real HTTP API that answers 401 to an
   // attach from the workspace anchor — the failure that produced six
   // meaningless errors on every workspace apply. Sets its own runtime env,
@@ -259,7 +268,12 @@ function createPackageTestJob(
   delete childEnv.AI_PROXY_URL
   delete childEnv.AI_PROXY_TOKEN
   const args = ['run', scriptName]
-  if (shard) args.push('--', '--shard', shard)
+  // The future-clock job shifts the wall clock through this preload when
+  // libfaketime can't reach Bun's Date. Packages whose `test` script routes
+  // through scripts/run-tests-isolated.ts already add it per file; the preload
+  // installs once per process, so adding it here too is harmless.
+  const extra = [...clockOffsetPreloadArgs(), ...(shard ? ['--shard', shard] : [])]
+  if (extra.length > 0) args.push('--', ...extra)
 
   return {
     name: pkg,

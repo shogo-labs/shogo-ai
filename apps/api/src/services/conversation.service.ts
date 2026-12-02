@@ -10,14 +10,16 @@
 import { prisma } from '../lib/prisma'
 import { accessibleProjectsWhere, loadAccess as loadAuthzAccess } from '../lib/authz'
 import { publishConversationEvent } from '../lib/conversation-bus'
+import { routeToHomeRegion } from '../lib/home-region-route'
+import { RAW_REGION_ID } from '../lib/region'
 import { deleteConversationFile, previewForAttachments } from '../lib/conversation-files'
 import { flattenMarkdownBlocks, loadNamesForTexts, parseMentions, renderMentionsAsText, type AgentTarget, type ParsedMention } from './conversation-mentions'
-import { addedMembersNoticeText, membershipChannelLabel } from './conversation-membership-notice'
+import { addedMembersNoticeText, leftMembersNoticeText, membershipChannelLabel, removedMembersNoticeText } from './conversation-membership-notice'
 import { assertNativeChat } from './chat-mode'
 import type { AgentChain } from './conversation-agent-chain'
 import { publicBlocks } from './conversation-message-kind'
 import { publicPreview } from './conversation-file-preview'
-import { normalizeBuddyLook, type BuddyLook } from '../../../../packages/shared-app/src/buddy-look'
+import { buddyLookWire, normalizeBuddyLook, type BuddyLookWire } from '../../../../packages/shared-app/src/buddy-look'
 import { normalizeCapabilitySettings } from '@shogo/shared-runtime/capability-settings'
 import { parseProjectSettings } from '../lib/project-settings'
 import { unreadInboxSnapshot } from './chat-inbox'
@@ -26,11 +28,11 @@ import { cancelDelayedPushes } from './push-delay-queue'
 const db = prisma as any
 
 /** A stored look (JSON text) read leniently; null when nothing usable is saved. */
-export function storedAgentBuddyLook(raw: string | null | undefined): BuddyLook | null {
+export function storedAgentBuddyLook(raw: string | null | undefined): BuddyLookWire | null {
   if (!raw) return null
   try {
     const value = JSON.parse(raw)
-    return value && typeof value === 'object' && !Array.isArray(value) ? normalizeBuddyLook(value) : null
+    return value && typeof value === 'object' && !Array.isArray(value) ? buddyLookWire(normalizeBuddyLook(value)) : null
   } catch {
     return null
   }
@@ -46,7 +48,7 @@ export type WorkspaceRole = 'owner' | 'admin' | 'member' | 'viewer'
 
 export class ConversationError extends Error {
   constructor(
-    public status: 400 | 403 | 404 | 409 | 502,
+    public status: 400 | 403 | 404 | 409 | 502 | 503,
     public code: string,
     message: string,
     public details?: Record<string, unknown>,
@@ -54,6 +56,12 @@ export class ConversationError extends Error {
     super(message)
   }
 }
+
+/**
+ * The home region's half of a forwarded `postMessage` (`POST
+ * /api/internal/conversations/post-message`). Mirrors `MAIL_FORWARD_PATH`.
+ */
+export const POST_MESSAGE_FORWARD_PATH = '/api/internal/conversations/post-message'
 
 const notFound = () => new ConversationError(404, 'not_found', 'Conversation not found')
 
@@ -250,6 +258,50 @@ export function serializeMessage(row: any) {
 }
 
 export type SerializedMessage = ReturnType<typeof serializeMessage>
+
+/**
+ * Announce message rows a machine sync just wrote (SHO-486).
+ *
+ * A hosted workspace is written by both sides. The cloud's own `postMessage`
+ * publishes to the conversation bus, but everything the desktop writes arrives
+ * as synced rows — and the sync used to land them silently, so a reply posted or
+ * run on the desktop only appeared to a cloud client after a refresh. This
+ * republishes exactly what `postMessage` would have, from rows that are already
+ * final: no seq allocation, no mentions, no wakes, no hooks.
+ *
+ * `created` are messages this side had never seen; `updated` are messages whose
+ * row (or reactions, or a thread root's counters) changed under them.
+ */
+export async function announceSyncedMessages(
+  writes: { created?: Iterable<string>; updated?: Iterable<string> },
+): Promise<number> {
+  const createdIds = [...new Set(writes.created ?? [])]
+  const created = new Set(createdIds)
+  const updatedIds = [...new Set(writes.updated ?? [])].filter((id) => !created.has(id))
+  const ids = [...createdIds, ...updatedIds]
+  if (!ids.length) return 0
+
+  const rows = await db.conversationMessage.findMany({ where: { id: { in: ids } }, include: MESSAGE_INCLUDE })
+  if (!rows.length) return 0
+  const conversationIds = [...new Set(rows.map((row: any) => String(row.conversationId)))]
+  const conversations = new Map<string, { id: string; kind: string; workspaceId: string }>(
+    (
+      (await db.conversation.findMany({
+        where: { id: { in: conversationIds } },
+        select: { id: true, kind: true, workspaceId: true },
+      })) as Array<{ id: string; kind: string; workspaceId: string }>
+    ).map((conversation) => [conversation.id, conversation]),
+  )
+
+  let published = 0
+  for (const row of rows) {
+    const conversation = conversations.get(String(row.conversationId))
+    if (!conversation) continue
+    await publish(conversation, { type: created.has(row.id) ? 'message.created' : 'message.updated', message: serializeMessage(row) }, row)
+    published++
+  }
+  return published
+}
 
 /**
  * Re-send a message after something it carries was filled in later. Used when a
@@ -715,6 +767,7 @@ export async function getConversationForUser(conversationId: string, userId: str
   const access = await loadAccess(conversationId, userId)
   const members = await listMembers(access.conversation.workspaceId, conversationId)
   const docs = await docUpdatedAts([conversationId])
+  const movedToChatSessionId = await movedAgentDmChatSession(access.conversation)
   return serializeConversation(access.conversation, {
     hasDoc: docs.has(conversationId),
     docUpdatedAt: docs.get(conversationId) ?? null,
@@ -728,8 +781,26 @@ export async function getConversationForUser(conversationId: string, userId: str
     canManage: canManage(access),
     canDelete: deleteBlocker(access) === null,
     systemManaged: !!access.conversation.systemManagedBy,
+    movedToChatSessionId,
     members,
   })
+}
+
+/**
+ * An old `/c/<agentDmId>` link: the chat that DM became, so the client can
+ * redirect instead of showing a retired conversation (SHO-412).
+ */
+async function movedAgentDmChatSession(conversation: any): Promise<string | null> {
+  const dmKey = conversation?.dmKey
+  if (conversation?.kind !== 'dm' || typeof dmKey !== 'string' || !dmKey.startsWith('a:')) return null
+  const rest = dmKey.slice(2)
+  const sep = rest.lastIndexOf(':')
+  if (sep <= 0) return null
+  const personId = rest.slice(0, sep)
+  const target = rest.slice(sep + 1)
+  const directKey = `a:${conversation.workspaceId}:${personId}:${target}`
+  const session = await db.chatSession.findUnique({ where: { directKey }, select: { id: true } }).catch(() => null)
+  return session?.id ?? null
 }
 
 async function listMembers(workspaceId: string, conversationId: string) {
@@ -871,6 +942,7 @@ export async function leaveConversation(conversationId: string, userId: string) 
   const audience = await conversationAudience(access.conversation)
   await db.conversationMember.delete({ where: { id: access.membership.id } })
   publishConversationEvent(access.conversation.workspaceId, { type: 'member.left', conversationId, userId }, audience)
+  await postLeaveNotice(conversationId, userId)
 }
 
 /**
@@ -953,9 +1025,39 @@ async function displayNamesFor(userIds: string[]): Promise<string[]> {
 }
 
 /**
+ * Posts one membership line on the channel and returns its seq, or 0 when the
+ * line could not be written. Best-effort on purpose — a failed notice must
+ * never fail the membership change it records.
+ */
+async function postMembershipLine(
+  conversationId: string,
+  userIds: string[],
+  blocks: Record<string, unknown>,
+  buildText: (names: string[], channel: string) => string,
+): Promise<number> {
+  try {
+    const conv = await db.conversation.findUnique({
+      where: { id: conversationId },
+      select: { id: true, kind: true, name: true },
+    })
+    if (!conv) return 0
+    const names = await displayNamesFor(userIds)
+    const result = await postMessage({
+      conversationId,
+      authorType: 'system',
+      text: buildText(names, membershipChannelLabel(conv.kind, conv.name ?? 'channel')),
+      blocks: { type: 'membership', ...blocks },
+    })
+    return Number((result.row as { seq?: number } | undefined)?.seq ?? 0)
+  } catch (err) {
+    console.error('[conversations] membership notice failed:', (err as Error).message)
+    return 0
+  }
+}
+
+/**
  * Posts the "who added whom" line and catches the new members' read position up
- * past it, so being added doesn't arrive as unread. Best-effort on purpose — a
- * failed notice must never fail the add itself.
+ * past it, so being added doesn't arrive as unread.
  */
 async function postMembershipNotice(
   conversationId: string,
@@ -963,29 +1065,46 @@ async function postMembershipNotice(
   actorName: string | null,
   addedById: string | null,
 ): Promise<void> {
+  const seq = await postMembershipLine(
+    conversationId,
+    addedIds,
+    { addedUserIds: addedIds, addedById },
+    (names, channel) => addedMembersNoticeText(names, actorName, channel),
+  )
+  if (seq <= 0) return
   try {
-    const conv = await db.conversation.findUnique({
-      where: { id: conversationId },
-      select: { id: true, kind: true, name: true },
+    await db.conversationMember.updateMany({
+      where: { conversationId, userId: { in: addedIds }, lastReadSeq: { lt: seq } },
+      data: { lastReadSeq: seq, lastReadAt: new Date() },
     })
-    if (!conv) return
-    const names = await displayNamesFor(addedIds)
-    const result = await postMessage({
-      conversationId,
-      authorType: 'system',
-      text: addedMembersNoticeText(names, actorName, membershipChannelLabel(conv.kind, conv.name ?? 'channel')),
-      blocks: { type: 'membership', addedUserIds: addedIds, addedById },
-    })
-    const seq = Number((result.row as { seq?: number } | undefined)?.seq ?? 0)
-    if (seq > 0) {
-      await db.conversationMember.updateMany({
-        where: { conversationId, userId: { in: addedIds }, lastReadSeq: { lt: seq } },
-        data: { lastReadSeq: seq, lastReadAt: new Date() },
-      })
-    }
   } catch (err) {
-    console.error('[conversations] membership notice failed:', (err as Error).message)
+    console.error('[conversations] membership read catch-up failed:', (err as Error).message)
   }
+}
+
+/** The record of a removal, kept for the people who can still read the channel. */
+async function postRemovalNotice(
+  conversationId: string,
+  removedIds: string[],
+  actorName: string | null,
+  removedById: string | null,
+): Promise<void> {
+  await postMembershipLine(
+    conversationId,
+    removedIds,
+    { removedUserIds: removedIds, removedById },
+    (names, channel) => removedMembersNoticeText(names, actorName, channel),
+  )
+}
+
+/** The record of somebody leaving of their own accord. */
+async function postLeaveNotice(conversationId: string, leftId: string): Promise<void> {
+  await postMembershipLine(
+    conversationId,
+    [leftId],
+    { leftUserIds: [leftId] },
+    (names, channel) => leftMembersNoticeText(names, channel),
+  )
 }
 
 export async function addUserMembers(conversationId: string, actorId: string, userIds: string[]) {
@@ -1069,6 +1188,10 @@ export async function removeMember(conversationId: string, actorId: string, memb
   publishConversationEvent(access.conversation.workspaceId, {
     type: 'member.left', conversationId, userId: row.userId ?? undefined, memberId,
   }, audience)
+  if (row.memberType === 'user' && row.userId) {
+    const actorName = (await displayNamesFor([actorId]))[0] ?? null
+    await postRemovalNotice(conversationId, [row.userId], actorName, actorId)
+  }
 }
 
 export async function updateMembership(
@@ -1293,6 +1416,12 @@ export interface PostMessageInput {
   agentChain?: AgentChain | null
   /** Record mentions (and notify) on a system message. Off by default so join/leave notices stay quiet. */
   systemMentions?: boolean
+  /**
+   * Store the text as written: no `@Name` resolution and no mention rows. For
+   * content written outside Shogo (an email), where an `@` must never page a
+   * person or wake an agent.
+   */
+  skipMentions?: boolean
   createdAt?: Date
 }
 
@@ -1318,7 +1447,7 @@ async function resolveForInsert(
   conversation: { workspaceId: string; provider?: string | null },
   text: string,
 ): Promise<{ text: string; warnings: string[] }> {
-  if (conversation.provider !== 'shogo' || input.authorType === 'system' || !text.includes('@')) {
+  if (conversation.provider !== 'shogo' || input.authorType === 'system' || input.skipMentions || !text.includes('@')) {
     return { text, warnings: [] }
   }
   try {
@@ -1363,6 +1492,129 @@ export async function postMessage(input: PostMessageInput): Promise<PostMessageR
 
   const conversation = await db.conversation.findUnique({ where: { id: input.conversationId } })
   if (!conversation) throw notFound()
+
+  const forwarded = await forwardPostMessage(input, conversation)
+  if (forwarded) return forwarded
+
+  return insertMessage(input, conversation, { text, attachmentIds })
+}
+
+/**
+ * The home region's half of a forwarded `postMessage` (`POST
+ * /api/internal/conversations/post-message`). Runs the insert here — seq,
+ * mentions, wakes and hooks happen in this region, once — and never routes
+ * again.
+ */
+export async function postMessageInHomeRegion(input: PostMessageInput & { createdAt?: string | Date | null }): Promise<PostMessageResult> {
+  return insertMessageWithForwardingDisabled({
+    ...input,
+    createdAt: input.createdAt ? new Date(input.createdAt) : undefined,
+  })
+}
+
+/** `postMessage` with the home-region guard skipped (the caller already routed). */
+async function insertMessageWithForwardingDisabled(input: PostMessageInput): Promise<PostMessageResult> {
+  const text = (input.text ?? '').toString()
+  const attachmentIds = (input.attachmentIds ?? []).filter((id) => typeof id === 'string')
+  const conversation = await db.conversation.findUnique({ where: { id: input.conversationId } })
+  if (!conversation) throw notFound()
+  return insertMessage(input, conversation, { text, attachmentIds })
+}
+
+/**
+ * Forward a message insert to the conversation's home region when this region
+ * does not own it. Returns the home region's result, or null to insert locally.
+ *
+ * The guard lives here, at the single insert point, because `postMessage` has
+ * ~40 callers (work boards, the agent dispatcher, chat providers, huddles,
+ * polls, approvals, mail) and many are background paths no HTTP router ever
+ * sees — exactly how Odin's EU channel ended up with rows written in both
+ * regions (SHO-585). A caller that forwards gets the home region's message and
+ * must not re-run its own side effects; `unavailable` is a retryable 503, never
+ * a local write.
+ */
+async function forwardPostMessage(
+  input: PostMessageInput,
+  conversation: { workspaceId: string },
+): Promise<PostMessageResult | null> {
+  const routed = await routeToHomeRegion<{ result: PostMessageResult }>(
+    conversation.workspaceId,
+    POST_MESSAGE_FORWARD_PATH,
+    { input: { ...input, createdAt: input.createdAt ? input.createdAt.toISOString() : null } },
+  )
+  if (routed.outcome === 'local') return null
+  if (routed.outcome === 'rejected') {
+    // The home region understood and refused (empty, too long, not a member).
+    // That answer is final — retrying it would loop — so hand it back as the
+    // caller's own error rather than a 503 that invites another attempt.
+    const answer = routed.error as { error?: unknown; message?: unknown } | null
+    throw new ConversationError(
+      refusedStatus(routed.status),
+      typeof answer?.error === 'string' ? answer.error : 'home_region_refused',
+      typeof answer?.message === 'string' ? answer.message : 'The region that serves this conversation refused the message',
+    )
+  }
+  if (routed.outcome !== 'forwarded' || !routed.data?.result) {
+    throw new ConversationError(
+      503,
+      'home_region_unavailable',
+      'This workspace is served from another region right now — retry in a moment',
+    )
+  }
+  console.log('[region-write] forwarded postMessage', {
+    workspaceId: conversation.workspaceId,
+    conversationId: input.conversationId,
+    authorType: input.authorType ?? 'user',
+    caller: postMessageCaller(),
+    from: RAW_REGION_ID,
+  })
+  return reviveForwardedResult(routed.data.result, conversation)
+}
+
+/**
+ * The home region's refusal as a `ConversationError` status. Only the codes the
+ * error class models are passed through; anything else is a conflict, which is
+ * the honest default — the write was refused, and the caller must not retry.
+ */
+function refusedStatus(status: number | undefined): 400 | 403 | 404 | 409 {
+  return status === 400 || status === 403 || status === 404 || status === 409 ? status : 409
+}
+
+/** The first frame outside this module — how we learn which caller wrote it. */
+function postMessageCaller(): string {
+  const frames = (new Error().stack ?? '').split('\n').slice(2)
+  for (const frame of frames) {
+    if (frame.includes('conversation.service.ts')) continue
+    const match = frame.match(/([^\s(]+\.tsx?:\d+)/)
+    if (match) return match[1]
+  }
+  return 'unknown'
+}
+
+/**
+ * JSON turned the home region's `Date`s into strings. Callers here expect the
+ * same shape `postMessage` returns, and the conversation row is theirs (the
+ * home region's copy catches up by replication), so restore both.
+ */
+function reviveForwardedResult(result: any, conversation: any): PostMessageResult {
+  const toDate = (value: unknown) => (typeof value === 'string' ? new Date(value) : value)
+  if (result?.message) {
+    result.message.createdAt = toDate(result.message.createdAt)
+    result.message.lastReplyAt = toDate(result.message.lastReplyAt)
+  }
+  for (const key of ['createdAt', 'updatedAt', 'lastReplyAt', 'editedAt', 'deletedAt']) {
+    if (result?.row?.[key]) result.row[key] = toDate(result.row[key])
+  }
+  return { ...result, conversation }
+}
+
+/** The insert itself. Everything below here runs in one region, once. */
+async function insertMessage(
+  input: PostMessageInput,
+  conversation: any,
+  prepared: { text: string; attachmentIds: string[] },
+): Promise<PostMessageResult> {
+  const { text, attachmentIds } = prepared
 
   if (input.clientMsgId) {
     const existing = await db.conversationMessage.findFirst({
@@ -1409,7 +1661,7 @@ export async function postMessage(input: PostMessageInput): Promise<PostMessageR
   }
   const resolved = await resolveForInsert(input, conversation, text)
   const storedText = resolved.text
-  const mentions = input.authorType === 'system' && !input.systemMentions
+  const mentions = input.skipMentions || (input.authorType === 'system' && !input.systemMentions)
     ? []
     : await expandGroupMentions(conversation.workspaceId, parseMentions(storedText))
 
@@ -1578,6 +1830,36 @@ export async function deleteMessage(messageId: string, userId: string) {
   return updateMessageInternal(messageId, { text: '', blocks: null, deletedAt: new Date() })
 }
 
+/**
+ * Who a `from` filter selects: one person, or one agent. `projectId: null` is
+ * the workspace agent, which has no project of its own.
+ */
+export type MessageAuthorFilter =
+  | { type: 'user'; userId: string }
+  | { type: 'agent'; projectId: string | null }
+
+const INVALID_FROM = 'from must be user:<userId>, agent:<projectId> or agent:ws'
+
+/**
+ * Parse the `from` query param (SHO-419): `user:<userId>`, `agent:<projectId>`,
+ * or `agent:ws` for the workspace agent. Anything else is a 400 rather than a
+ * silently unfiltered page.
+ */
+export function parseFromParam(raw: string | null | undefined): MessageAuthorFilter | undefined {
+  const value = (raw ?? '').trim()
+  if (!value) return undefined
+  if (value === 'agent:ws') return { type: 'agent', projectId: null }
+  if (value.startsWith('user:')) {
+    const userId = value.slice('user:'.length)
+    if (userId) return { type: 'user', userId }
+  }
+  if (value.startsWith('agent:')) {
+    const projectId = value.slice('agent:'.length)
+    if (projectId) return { type: 'agent', projectId }
+  }
+  throw new ConversationError(400, 'invalid_from', INVALID_FROM)
+}
+
 export interface ListMessagesOptions {
   beforeSeq?: number
   afterSeq?: number
@@ -1590,6 +1872,12 @@ export interface ListMessagesOptions {
    * through as changed rows even though `seq` did not move.
    */
   changedSince?: Date
+  /**
+   * Only the messages this member sent — top-level posts and thread replies
+   * alike — newest first (SHO-419). Exclusive with the thread and delta reads:
+   * it is its own view of the conversation, not a narrowing of the timeline.
+   */
+  from?: MessageAuthorFilter
 }
 
 /**
@@ -1632,6 +1920,16 @@ export async function listMessages(conversationId: string, userId: string, opts:
 
 export async function listMessagesUnchecked(conversationId: string, opts: ListMessagesOptions = {}) {
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200)
+  if (opts.from) {
+    if (opts.threadRootId || opts.afterSeq !== undefined || opts.changedSince) {
+      throw new ConversationError(
+        400,
+        'invalid_filter',
+        'from cannot be combined with threadRootId, afterSeq or changedSince',
+      )
+    }
+    return listMessagesFrom(conversationId, opts.from, opts.beforeSeq, limit)
+  }
   if (opts.threadRootId) {
     const root = await db.conversationMessage.findUnique({ where: { id: opts.threadRootId }, include: MESSAGE_INCLUDE })
     if (!root || root.conversationId !== conversationId) throw new ConversationError(404, 'not_found', 'Thread not found')
@@ -1702,6 +2000,79 @@ export async function listMessagesUnchecked(conversationId: string, opts: ListMe
   }
 }
 
+/**
+ * One member's messages in a conversation — top-level posts and thread replies
+ * alike — newest first, paged by `beforeSeq` (SHO-419).
+ *
+ * The author match runs in SQL rather than as a Prisma `where`: `authorAgentRef`
+ * is `Json` on Postgres and a JSON string on SQLite, and Prisma cannot express
+ * "this agent" on both. Matching after the page was taken would hand back short
+ * pages with a wrong `hasMore`, which is exactly the bug global search has.
+ */
+async function listMessagesFrom(
+  conversationId: string,
+  from: MessageAuthorFilter,
+  beforeSeq: number | undefined,
+  limit: number,
+) {
+  const ids = await authorMessageIds(conversationId, from, beforeSeq, limit + 1)
+  const page = ids.slice(0, limit)
+  const rows = page.length
+    ? await db.conversationMessage.findMany({ where: { id: { in: page } }, include: MESSAGE_INCLUDE })
+    : []
+  const byId = new Map<string, any>(rows.map((row: any) => [row.id, row] as [string, any]))
+  const ordered = page.map((id) => byId.get(id)).filter(Boolean)
+  return {
+    messages: ordered.map(serializeMessage),
+    hasMore: ids.length > limit,
+    cursor: pageCursor(ordered),
+  }
+}
+
+/**
+ * Ids of one member's messages in a conversation, newest first. Written once
+ * against a small dialect (placeholders, the enum cast, JSON access) so desktop
+ * and cloud run the same statement shape on the same columns.
+ */
+async function authorMessageIds(
+  conversationId: string,
+  from: MessageAuthorFilter,
+  beforeSeq: number | undefined,
+  take: number,
+): Promise<string[]> {
+  const sqlite = process.env.SHOGO_LOCAL_MODE === 'true'
+  const params: unknown[] = []
+  const bind = (value: unknown) => {
+    params.push(value)
+    return sqlite ? '?' : `$${params.length}`
+  }
+  const where = [
+    `m."conversationId" = ${bind(conversationId)}`,
+    `m."deletedAt" IS NULL`,
+    sqlite ? `m."authorType" <> 'system'` : `m."authorType"::text <> 'system'`,
+  ]
+  if (from.type === 'user') {
+    where.push(sqlite ? `m."authorType" = 'user'` : `m."authorType"::text = 'user'`)
+    where.push(`m."authorUserId" = ${bind(from.userId)}`)
+  } else {
+    where.push(sqlite ? `m."authorType" = 'agent'` : `m."authorType"::text = 'agent'`)
+    // The workspace agent's ref carries `projectId: null`; a ref that is not
+    // valid JSON (nothing writes one) is treated the same way rather than
+    // making `json_extract` raise and take the whole page down.
+    where.push(
+      sqlite
+        ? `(CASE WHEN json_valid(m."authorAgentRef") THEN json_extract(m."authorAgentRef", '$.projectId') END) IS ${bind(from.projectId)}`
+        : `m."authorAgentRef"->>'projectId' IS NOT DISTINCT FROM ${bind(from.projectId)}`,
+    )
+  }
+  if (beforeSeq !== undefined) where.push(`m."seq" < ${bind(beforeSeq)}`)
+  const rows = await db.$queryRawUnsafe(
+    `SELECT m."id" FROM conversation_messages m WHERE ${where.join(' AND ')} ORDER BY m."seq" DESC LIMIT ${bind(take)}`,
+    ...params,
+  )
+  return rows.map((row: any) => row.id)
+}
+
 export async function getMessage(messageId: string, userId: string) {
   const row = await db.conversationMessage.findUnique({ where: { id: messageId }, include: MESSAGE_INCLUDE })
   if (!row) throw new ConversationError(404, 'not_found', 'Message not found')
@@ -1714,6 +2085,51 @@ export async function getMessage(messageId: string, userId: string) {
   return {
     ...serializeMessage(row),
     conversation: { id: conversation.id, name: conversation.name ?? null, kind: conversation.kind },
+  }
+}
+
+/** Most messages one quote batch may ask for. */
+export const MESSAGE_BATCH_LIMIT = 50
+
+/**
+ * Several messages at once, for quote cards: a channel that links eight
+ * messages opens with one request instead of eight. Each message is checked
+ * exactly as {@link getMessage} checks it, and one the reader may not see —
+ * deleted, elsewhere, or never existed — is listed in `missing` without saying
+ * which, the same neutral answer the single read gives.
+ */
+export async function getMessages(messageIds: string[], userId: string) {
+  const ids = [...new Set(messageIds.filter((id) => typeof id === 'string' && id.length > 0))]
+  if (ids.length > MESSAGE_BATCH_LIMIT) {
+    throw new ConversationError(400, 'too_many_ids', `At most ${MESSAGE_BATCH_LIMIT} messages per request`)
+  }
+  if (ids.length === 0) return { messages: [], missing: [] as string[] }
+  const rows = await db.conversationMessage.findMany({ where: { id: { in: ids } }, include: MESSAGE_INCLUDE })
+  const accessByConversation = new Map<string, Promise<ConversationAccess | null>>()
+  const accessFor = (conversationId: string) => {
+    let pending = accessByConversation.get(conversationId)
+    if (!pending) {
+      pending = loadAccess(conversationId, userId).catch((err) => {
+        if (err instanceof ConversationError) return null
+        throw err
+      })
+      accessByConversation.set(conversationId, pending)
+    }
+    return pending
+  }
+  const byId = new Map<string, any>()
+  for (const row of rows) {
+    const access = await accessFor(row.conversationId)
+    if (!access || !canSeeMessage(row, userId)) continue
+    const { conversation } = access
+    byId.set(row.id, {
+      ...serializeMessage(row),
+      conversation: { id: conversation.id, name: conversation.name ?? null, kind: conversation.kind },
+    })
+  }
+  return {
+    messages: ids.filter((id) => byId.has(id)).map((id) => byId.get(id)),
+    missing: ids.filter((id) => !byId.has(id)),
   }
 }
 

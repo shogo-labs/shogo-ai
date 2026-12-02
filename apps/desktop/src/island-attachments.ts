@@ -3,9 +3,10 @@
 
 export const ISLAND_MAX_FILES = 10
 /**
- * The island is local mode, which resolves to a paid plan — so files and
- * archives share the 500 MB paid ceiling (SHO-370). There is no separate
- * archive limit any more.
+ * The cloud ceiling for one attachment, in bytes. The island runs inside the
+ * desktop app, which is local mode and has no ceiling (SHO-627); this is the
+ * number a cloud workspace's API still enforces, and the value to pass when a
+ * caller wants the cloud check applied here too.
  */
 export const ISLAND_MAX_FILE_SIZE = 500 * 1024 * 1024
 export const ISLAND_MAX_ARCHIVE_SIZE = ISLAND_MAX_FILE_SIZE
@@ -26,14 +27,21 @@ function formatMb(bytes: number): string {
   return `${bytes / (1024 * 1024)}MB`
 }
 
+export interface IslandFileLimits {
+  /** Omitted or `null` = no ceiling. */
+  maxFileSizeBytes?: number | null
+}
+
 export function validateIslandFiles(
   files: readonly { name: string; size: number; type: string }[],
+  limits: IslandFileLimits = {},
 ): string | null {
   if (files.length > ISLAND_MAX_FILES) {
     return `Maximum ${ISLAND_MAX_FILES} files allowed`
   }
+  const limit = limits.maxFileSizeBytes ?? null
+  if (limit === null) return null
   for (const file of files) {
-    const limit = isIslandArchive(file.name, file.type) ? ISLAND_MAX_ARCHIVE_SIZE : ISLAND_MAX_FILE_SIZE
     if (file.size > limit) {
       return `File "${file.name}" exceeds ${formatMb(limit)} limit`
     }

@@ -11,8 +11,9 @@ import { loadAccess } from '../lib/authz'
 import { agentIconUrl, ConversationError, storedAgentBuddyLook } from './conversation.service'
 import { serializeSettings, getSettingsRow, timeInZone, toStatus, type UserStatus } from './chat-settings'
 import { publishConversationEvent } from '../lib/conversation-bus'
+import { loadLearnProfile, type LearnProfileSummary } from './learn-profile.service'
 import { resolveAgentRunModelLabel } from './agent-run-model.service'
-import { parseBuddyLook, type BuddyLook } from '../../../../packages/shared-app/src/buddy-look'
+import { buddyLookWire, parseBuddyLook, type BuddyLookWire } from '../../../../packages/shared-app/src/buddy-look'
 import {
   agentMentionToken,
   ambiguousMentionsIn,
@@ -123,7 +124,7 @@ export interface AgentCard {
   name: string
   iconUrl: string | null
   /** The look saved on the agent; null means it shows the one generated from its id. */
-  buddyLook: BuddyLook | null
+  buddyLook: BuddyLookWire | null
   /** The viewer may change this agent's look: its project's creator or a workspace owner/admin. */
   canEdit: boolean
   /** What the agent is for: a project's description, or the workspace agent's tagline. */
@@ -151,7 +152,7 @@ export async function loadAgentCard(workspaceId: string, projectId: string | nul
   let name: string
   let role: string | null
   let owner: AgentCard['owner'] = null
-  let buddyLook: BuddyLook | null = null
+  let buddyLook: BuddyLookWire | null = null
   let canEdit: boolean
   if (projectId) {
     const project = await db.project.findFirst({
@@ -223,6 +224,8 @@ export interface UserCard {
   localTime: string | null
   localTimeLabel: string | null
   status: UserStatus | null
+  /** Their Shogo Learn level and badges; null until they start learning. */
+  learn: LearnProfileSummary | null
 }
 
 /**
@@ -257,6 +260,7 @@ export async function loadUserCard(workspaceId: string, userId: string, viewerId
     localTime,
     localTimeLabel: localTime ? `${localTime} local time` : null,
     status: toStatus(row, now),
+    learn: await loadLearnProfile(user.id, { tz: timezone }).catch(() => null),
   }
 }
 
@@ -277,16 +281,18 @@ export async function setAgentBuddyLook(
   userId: string,
   key: string,
   look: unknown,
-): Promise<{ projectId: string | null; buddyLook: BuddyLook | null }> {
+): Promise<{ projectId: string | null; buddyLook: BuddyLookWire | null }> {
   const projectId = agentKeyToProjectId(key)
-  let next: BuddyLook | null = null
+  let next: BuddyLookWire | null = null
   if (look !== null && look !== undefined) {
     const parsed = parseBuddyLook(look)
     if (!parsed.ok) throw new ConversationError(400, 'invalid_look', parsed.error)
-    next = parsed.look
+    next = buddyLookWire(parsed.look.preset)
   }
   const principal = { userId, via: 'session' as const }
-  const data = { buddyLook: next ? JSON.stringify(next) : null }
+  // Store the id alone; the accessory fields are derived on read, so a later
+  // preset can gain them without a migration.
+  const data = { buddyLook: next ? JSON.stringify({ preset: next.preset }) : null }
   if (projectId) {
     const project = await db.project.findFirst({ where: { id: projectId, workspaceId }, select: { createdBy: true } })
     const access = project ? await loadAccess(principal, { projectId }) : null

@@ -80,6 +80,24 @@ export interface ProxyTokenPayload {
    * `'session'` (a browser session) are not.
    */
   authKind?: 'api-key' | 'runtime' | 'proxy-jwt' | 'session'
+  /**
+   * The person this request acts for (SHO-417), resolved once by the proxy
+   * auth wrapper: a valid `X-Requester-Ticket` wins, else `userId`. Not part
+   * of the signed token — it is stamped per request. Policy checks and
+   * per-seat billing both read this, so they can never disagree.
+   */
+  actingUserId?: string
+  /**
+   * Usage attribution for a call a paired desktop forwarded from a workspace
+   * that machine hosts (SHO-590). Set only by the proxy auth validator, only
+   * for a device key, and only after `resolveHostedUsageAttribution` proved the
+   * binding — never trusted from the request. Read by the usage writers and
+   * their cache invalidation; the wallet, the gates and per-member limits keep
+   * using `workspaceId` / `actingUserId` above.
+   */
+  usageWorkspaceId?: string
+  usageProjectId?: string | null
+  usageMemberId?: string | null
 }
 
 // =============================================================================

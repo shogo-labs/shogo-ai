@@ -15,12 +15,21 @@
  * local API, middleware and SQLite DB that the relay lands on.
  *
  *   E2E_LOCAL_START_STACK=1 npx playwright test --config e2e/local/playwright.config.ts machine-workspaces-tunnel
+ *
+ * Against an API you started yourself, boot it with the same tunnel secret this
+ * spec sends (`SHOGO_TUNNEL_AUTH_SECRET=e2e-local-tunnel-secret`), or every
+ * tunnelled call answers 401 — which is the point of SHO-654.
  */
 import { test, expect, request as playwrightRequest, type Page } from "@playwright/test"
+import { TUNNEL_SECRET_HEADERS } from "./helpers"
 
 const API = process.env.E2E_API_URL || "http://localhost:8002"
-/** What the cloud relay puts on every forwarded call. */
-const TUNNEL_HEADERS = { "x-tunnel-auth-user-id": "cloud-user-sho54" }
+/**
+ * What the cloud relay puts on every forwarded call — the user it verified, plus
+ * the per-process secret the desktop's tunnel handler stamps when it replays the
+ * request against the local API (SHO-654). The bare identity is not believed.
+ */
+const TUNNEL_HEADERS = { "x-tunnel-auth-user-id": "cloud-user-sho54", ...TUNNEL_SECRET_HEADERS }
 const suffix = Date.now().toString(36)
 
 async function api(

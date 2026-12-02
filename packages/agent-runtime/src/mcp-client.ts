@@ -19,7 +19,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Type } from '@sinclair/typebox'
 import type { AgentTool, AgentToolResult } from '@mariozechner/pi-agent-core'
-import { isPreinstalledMcpId, isMcpServerAllowed, isCatalogEntry, getPreinstalledPackages, builtinCapabilityRefusal } from './mcp-catalog'
+import { isMcpServerAllowed, isCatalogEntry, builtinCapabilityRefusal } from './mcp-catalog'
 import { getSanitizedEnv } from './sandbox-exec'
 import { withoutWorkspaceRuntimeToken } from './project-process-env'
 import { shouldRouteThroughCloud, getCloudDispatcher, type McpTransportPin } from './lib/cloud-fetcher'
@@ -315,6 +315,47 @@ export class MCPClientManager {
     return this.resolvePreinstalled(npxConfig)
   }
 
+  /**
+   * True when this runtime ships pre-installed MCP packages. The cloud runtime
+   * image no longer bakes any (SHO-649 removed ~0.9 GB of `@latest` servers);
+   * the desktop bundle still ships computer-use-mcp and points
+   * MCP_PREINSTALL_DIR at its own resources dir. A missing directory is a
+   * normal state, not an error.
+   */
+  hasImagePreinstall(): boolean {
+    return existsSync(join(getMcpPreinstallDir(), 'node_modules'))
+  }
+
+  /**
+   * Resolve a catalog `npx` config against the image pre-install dir, and when
+   * the image has no pre-installed packages, install into the workspace-local
+   * `.mcp-packages` cache instead of letting npx download into its throwaway
+   * npm cache. `.mcp-packages` is persisted with the workspace (S3), so a cold
+   * pod pays the install once rather than on every boot.
+   */
+  private async prepareConfig(config: MCPServerConfig): Promise<MCPServerConfig> {
+    const resolved = this.resolvePreinstalled(config)
+    // A different object means either the image pre-install dir or the
+    // workspace cache already had the package — both are direct `node` runs.
+    if (resolved !== config || config.command !== 'npx' || !this.workspaceDir || this.hasImagePreinstall()) {
+      return resolved
+    }
+    const args = config.args || []
+    const pkgArg = args.find(a => !a.startsWith('-'))
+    if (!pkgArg) return resolved
+    try {
+      const installed = await this.installPackageLocally(
+        pkgArg,
+        args.filter(a => a !== '-y' && a !== '--yes' && a !== pkgArg),
+        config.env,
+      )
+      return { ...installed, ...(config.cwd ? { cwd: config.cwd } : {}) }
+    } catch (err: any) {
+      console.warn(`[MCPClient] Workspace install of ${pkgArg} failed, falling back to npx: ${err.message}`)
+      return resolved
+    }
+  }
+
   async startServer(name: string, config: MCPServerConfig): Promise<AgentTool[]> {
     if (!isMcpServerAllowed(name)) {
       throw new Error(builtinCapabilityRefusal(name) ?? `MCP server "${name}" is not in the catalog. Use a catalog server ID or a remote MCP URL.`)
@@ -325,7 +366,7 @@ export class MCPClientManager {
       return this.servers.get(name)!.tools
     }
 
-    config = this.resolvePreinstalled(config)
+    config = await this.prepareConfig(config)
 
     const fullCommand = `${config.command} ${(config.args || []).join(' ')}`
     console.log(`[MCPClient] Starting MCP server "${name}": ${fullCommand}`)
@@ -450,6 +491,16 @@ export class MCPClientManager {
     if (entries.length === 0) return allTools
 
     const allowed = entries.filter(([name]) => {
+      // A config.json entry that names a built-in capability (a `fetch` server
+      // removed from the catalog in SHO-653, say) must not be retried on every
+      // boot: local mode allows any name, so it would otherwise spawn a server
+      // that can never answer and log a raw -32000. Computer-use is in the
+      // catalog and stays startable, so catalog membership wins.
+      const refusal = isCatalogEntry(name) ? undefined : builtinCapabilityRefusal(name)
+      if (refusal) {
+        console.warn(`[MCPClient] Skipping MCP server "${name}" from config.json: ${refusal}`)
+        return false
+      }
       if (!isMcpServerAllowed(name)) {
         console.warn(`[MCPClient] Skipping non-catalog MCP server "${name}" from config.json`)
         return false

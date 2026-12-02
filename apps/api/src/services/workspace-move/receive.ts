@@ -13,6 +13,8 @@
  */
 
 import { join } from 'node:path'
+import { INSTANCE_SIZES, type InstanceSizeName } from '../../config/instance-sizes'
+import { RAW_REGION_ID } from '../../lib/region'
 import { checkWorkspaceCreateAllowance } from '../workspace-create-limit.service'
 import { workspacesDir } from '../workspace-export/files'
 import { isIncludedModel } from '../workspace-export/manifest'
@@ -31,7 +33,7 @@ import { moveIgnoreRules } from './ignores'
 import type { HandoverKind } from './handover'
 import { shouldMoveModel } from './records'
 import { assertRowsInWorkspace } from './scope'
-import type { MoveFileEntry, MoveFileManifest, MoveRow } from './types'
+import type { MoveFileEntry, MoveFileManifest, MoveRow, MoveTargetSnapshot } from './types'
 import { WORKSPACE_ROOT_ID, WorkspaceMoveError } from './types'
 
 export interface InitTargetInput {
@@ -39,6 +41,11 @@ export interface InitTargetInput {
   sourceWorkspaceId: string
   /** The member who becomes owner of the new workspace. */
   ownerUserId: string
+  /**
+   * Land in this workspace instead of creating one (SHO-631). The caller must
+   * be an owner or admin of it; nothing about it is written here.
+   */
+  targetWorkspaceId?: string
 }
 
 export interface InitTargetResult {
@@ -68,6 +75,13 @@ function isLocalMode(): boolean {
  * moves a workspace to a bigger runtime.
  */
 export async function initTargetWorkspace(db: any, input: InitTargetInput): Promise<InitTargetResult> {
+  // A move that lands in a workspace the user already has (SHO-631) attaches to
+  // it: no create, no billing gate, and — most importantly — no second
+  // `Member` / `WorkspaceAgentProfile` row in the target. Its own membership,
+  // agent profile, settings, schedules and channels are the target's business.
+  if (input.targetWorkspaceId) {
+    return attachTargetWorkspace(db, input.targetWorkspaceId, input.ownerUserId)
+  }
   if (!isLocalMode()) {
     const allowance = await checkWorkspaceCreateAllowance(input.ownerUserId, 'team')
     if (!allowance.ok) {
@@ -95,6 +109,169 @@ export async function initTargetWorkspace(db: any, input: InitTargetInput): Prom
 
 function clientFor(db: any, model: string): any {
   return db[model.charAt(0).toLowerCase() + model.slice(1)]
+}
+
+/** The roles that may land a move in a workspace they did not create. */
+const TARGET_ROLES = new Set(['owner', 'admin'])
+
+/**
+ * The caller's role in a workspace, from its workspace-scoped `Member` row.
+ *
+ * Project-scoped rows (`projectId` set) are a different membership and must not
+ * count: a project admin is not a workspace admin.
+ */
+async function workspaceRoleFor(db: any, userId: string, workspaceId: string): Promise<string | null> {
+  const member = await db.member.findFirst({
+    where: { userId, workspaceId, projectId: null },
+    select: { role: true },
+  })
+  return member?.role ?? null
+}
+
+/**
+ * The regions of a set of workspaces, when this deployment has the column.
+ *
+ * `homeRegion` is a Shogo Cloud column: the local/desktop schema has no such
+ * field, and a `select` naming it fails the whole query there. Local mode is
+ * single-region anyway — the region is this instance — so it answers null and
+ * never asks.
+ */
+async function homeRegionsFor(db: any, workspaceIds: string[]): Promise<Map<string, string | null>> {
+  if (RAW_REGION_ID === null || !workspaceIds.length) return new Map()
+  const rows: Array<{ id: string; homeRegion: string | null }> = await db.workspace
+    .findMany({ where: { id: { in: workspaceIds } }, select: { id: true, homeRegion: true } })
+    .catch(() => [])
+  return new Map(rows.map((row) => [row.id, row.homeRegion ?? null]))
+}
+
+/**
+ * Assert that `userId` may land a move in `workspaceId`, and say what it is.
+ *
+ * Owners and admins only: a move reads another workspace's content and writes
+ * new projects into this one, so a plain member gets a 403 (`workspace:move` is
+ * granted to owner and admin, never to member or viewer).
+ */
+async function assertTargetAccess(
+  db: any,
+  workspaceId: string,
+  userId: string,
+): Promise<{ id: string; name: string; homeRegion: string | null; instanceSize: string | null }> {
+  const workspace = await db.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { id: true, name: true, instanceSize: true },
+  })
+  if (!workspace) {
+    throw new WorkspaceMoveError('That workspace does not exist.', 404, 'workspace_move_target_not_found')
+  }
+  const role = await workspaceRoleFor(db, userId, workspaceId)
+  if (!role || !TARGET_ROLES.has(role)) {
+    throw new WorkspaceMoveError(
+      'Only an owner or admin of the destination workspace can move projects into it.',
+      403,
+      'workspace_move_target_forbidden',
+    )
+  }
+  return { ...workspace, homeRegion: (await homeRegionsFor(db, [workspaceId])).get(workspaceId) ?? null }
+}
+
+/**
+ * Attach a move to a workspace that already exists.
+ *
+ * Deliberately writes nothing: the target's membership, agent profile and
+ * settings are already correct, and re-creating them is the one thing this path
+ * must never do (SHO-631).
+ */
+export async function attachTargetWorkspace(
+  db: any,
+  targetWorkspaceId: string,
+  userId: string,
+): Promise<InitTargetResult> {
+  const workspace = await assertTargetAccess(db, targetWorkspaceId, userId)
+  return { workspaceId: workspace.id, name: workspace.name }
+}
+
+/** Bytes the target already holds, from its latest measurement. */
+async function usedBytesFor(db: any, workspaceId: string): Promise<number> {
+  const usage = await db.storageUsage
+    .findUnique({ where: { workspaceId }, select: { totalBytes: true } })
+    .catch(() => null)
+  const total = usage?.totalBytes
+  return total == null ? 0 : Number(total)
+}
+
+function limitBytesFor(instanceSize: string | null | undefined): number | null {
+  const spec = INSTANCE_SIZES[(instanceSize ?? 'micro') as InstanceSizeName]
+  return spec?.storageLimitBytes ?? null
+}
+
+/**
+ * Describe a workspace a move could land in: its name, region, real usage,
+ * allowance and the project names already taken there.
+ *
+ * The driver is usually the desktop, which holds none of this, so the plan step
+ * asks the receiving instance for it (SHO-631) instead of guessing `usedBytes:
+ * 0` and planning a move the target has no room for.
+ */
+export async function describeTargetWorkspace(
+  db: any,
+  input: { workspaceId: string; userId: string },
+): Promise<MoveTargetSnapshot> {
+  const workspace = await assertTargetAccess(db, input.workspaceId, input.userId)
+  const projects: Array<{ name: string }> = await db.project
+    .findMany({ where: { workspaceId: workspace.id }, select: { name: true } })
+    .catch(() => [])
+  return {
+    workspaceId: workspace.id,
+    name: workspace.name,
+    region: workspace.homeRegion,
+    usedBytes: await usedBytesFor(db, workspace.id),
+    limitBytes: limitBytesFor(workspace.instanceSize),
+    projectNames: projects.map((project) => project.name),
+  }
+}
+
+export interface MoveTargetSummary {
+  workspaceId: string
+  name: string
+  region: string | null
+  usedBytes: number
+  limitBytes: number | null
+  kind: string
+}
+
+/**
+ * The workspaces this person could land a move in: the ones they own or
+ * administer. A workspace they are only a member of is not offered, because the
+ * plan would refuse it later with a 403 — a picker that shows it would be a lie.
+ */
+export async function listMoveTargets(db: any, userId: string): Promise<MoveTargetSummary[]> {
+  const memberships: Array<{ workspaceId: string | null }> = await db.member
+    .findMany({
+      where: { userId, projectId: null, role: { in: ['owner', 'admin'] }, workspaceId: { not: null } },
+      select: { workspaceId: true },
+    })
+    .catch(() => [])
+  const ids = [...new Set(memberships.map((row) => String(row.workspaceId)))]
+  if (!ids.length) return []
+  const workspaces: Array<{ id: string; name: string; instanceSize: string | null; kind: string }> =
+    await db.workspace.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true, instanceSize: true, kind: true },
+      orderBy: { name: 'asc' },
+    })
+  const usage: Array<{ workspaceId: string; totalBytes: bigint | number }> = await db.storageUsage
+    .findMany({ where: { workspaceId: { in: ids } }, select: { workspaceId: true, totalBytes: true } })
+    .catch(() => [])
+  const used = new Map(usage.map((row) => [row.workspaceId, Number(row.totalBytes)]))
+  const regions = await homeRegionsFor(db, ids)
+  return workspaces.map((workspace) => ({
+    workspaceId: workspace.id,
+    name: workspace.name,
+    region: regions.get(workspace.id) ?? null,
+    usedBytes: used.get(workspace.id) ?? 0,
+    limitBytes: limitBytesFor(workspace.instanceSize),
+    kind: String(workspace.kind ?? 'team'),
+  }))
 }
 
 /**

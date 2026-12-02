@@ -23,7 +23,7 @@
  */
 
 import { execSync as nodeExecSync, spawn, type StdioOptions } from './child-process'
-import { existsSync, readlinkSync, lstatSync } from 'node:fs'
+import { existsSync, readFileSync, readlinkSync, lstatSync } from 'node:fs'
 import { isAbsolute, join, resolve as resolvePath, dirname } from 'node:path'
 import { ensureSqliteWal, pushedSqliteFiles } from './sqlite-wal'
 
@@ -96,12 +96,197 @@ export function isNodeAvailableOnUnix(pathEnv: string | undefined = process.env.
   return found
 }
 
-/** Reset the cached node-availability probe — only used by tests. */
-export function _resetUnixNodeCache(): void { _unixNodeAvailable = null }
+let _unixNodeVersion: string | null | undefined
+
+/**
+ * Reset the cached probes (node availability and node version) — only used by
+ * tests, which fake PATH and the `node -v` output.
+ */
+export function _resetUnixNodeCache(): void {
+  _unixNodeAvailable = null
+  _unixNodeVersion = undefined
+}
+
+/**
+ * The `node` version a project's `.bin` shims would run under — `22.23.3` — or
+ * `null` when it can't be determined. Probed once per process: `node -v` costs
+ * a process spawn, and an installed runtime doesn't change mid-session.
+ *
+ * Callers use it to decide whether the user's node is new enough for a tool
+ * (`engines.node`); see `resolveBinInvocation`.
+ */
+export function systemNodeVersion(): string | null {
+  if (_unixNodeVersion !== undefined) return _unixNodeVersion
+  try {
+    const out = String(
+      nodeExecSync('node -v', { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }),
+    )
+    const match = /^v?(\d+\.\d+\.\d+)/.exec(out.trim())
+    _unixNodeVersion = match ? match[1] : null
+  } catch {
+    _unixNodeVersion = null
+  }
+  return _unixNodeVersion
+}
+
+type SemverTriple = [number, number, number]
+
+const SEMVER_TOKEN = /^(>=|<=|>|<|=|\^|~)?\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:[-+][0-9A-Za-z.-]+)?$/
+
+function toTriple(major: string, minor?: string, patch?: string): SemverTriple {
+  const num = (part: string | undefined): number => (part && /^\d+$/.test(part) ? parseInt(part, 10) : 0)
+  return [num(major), num(minor), num(patch)]
+}
+
+function compareVersions(a: SemverTriple, b: SemverTriple): number {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1
+  }
+  return 0
+}
+
+function caretUpperBound(base: SemverTriple): SemverTriple {
+  if (base[0] > 0) return [base[0] + 1, 0, 0]
+  if (base[1] > 0) return [0, base[1] + 1, 0]
+  return [0, 0, base[2] + 1]
+}
+
+function tokenSatisfied(token: string, version: SemverTriple): boolean | null {
+  if (/^[xX*]$/.test(token)) return true
+  const match = SEMVER_TOKEN.exec(token)
+  if (!match) return null
+  const [, op = '=', major, minor, patch] = match
+  const base = toTriple(major, minor, patch)
+  switch (op) {
+    case '>=': return compareVersions(version, base) >= 0
+    case '>': return compareVersions(version, base) > 0
+    case '<=': return compareVersions(version, base) <= 0
+    case '<': return compareVersions(version, base) < 0
+    case '^': return compareVersions(version, base) >= 0 && compareVersions(version, caretUpperBound(base)) < 0
+    case '~': {
+      const upper: SemverTriple = minor === undefined ? [base[0] + 1, 0, 0] : [base[0], base[1] + 1, 0]
+      return compareVersions(version, base) >= 0 && compareVersions(version, upper) < 0
+    }
+    default:
+      // Bare or `=` version; `22.x` / `22.23.x` match by prefix.
+      if (minor === undefined || /^[xX*]$/.test(minor)) return version[0] === base[0]
+      if (patch === undefined || /^[xX*]$/.test(patch)) {
+        return version[0] === base[0] && version[1] === base[1]
+      }
+      return compareVersions(version, base) === 0
+  }
+}
+
+/**
+ * Whether `version` satisfies a semver range as written in `engines.node` —
+ * `">=22.23.4"`, `"^20.19.0 || >=22.12.0"`, `">=18 <21"`.
+ *
+ * Returns `null` when the range can't be evaluated. An unknown range must not
+ * change behaviour, so callers keep the direct shim.
+ *
+ * Uses Bun's bundled semver when running under bun; otherwise a small local
+ * comparator covering what `engines.node` actually uses (comparators, `^`,
+ * `~`, AND lists, `||`). No new dependency — this package ships none.
+ */
+export function _nodeSatisfiesRange(version: string, range: string): boolean | null {
+  // A version we can't parse is an unknown, never a "no" — an unknown must not
+  // change which binary runs.
+  if (!/^v?\d+\.\d+\.\d+/.test(version.trim())) return null
+  // `>= 22.23.4` is legal semver but Bun reads it as unsatisfiable; close the
+  // gap before either comparator sees it.
+  const normalized = range.replace(/([<>]=?|[=^~])\s+(?=\d|v\d)/g, '$1')
+  const bunSemver = (globalThis as { Bun?: { semver?: { satisfies?: (v: string, r: string) => boolean } } }).Bun
+    ?.semver
+  if (typeof bunSemver?.satisfies === 'function') {
+    try {
+      return bunSemver.satisfies(version, normalized) === true
+    } catch {
+      // Invalid range for Bun — the local comparator answers `null` for it.
+    }
+  }
+  return _localSatisfiesNodeRange(version, normalized)
+}
+
+/**
+ * The dependency-free half of `_nodeSatisfiesRange` — exported so tests can
+ * cover it while the process runs under bun, where Bun's semver answers first.
+ */
+export function _localSatisfiesNodeRange(version: string, range: string): boolean | null {
+  const target = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim())
+  if (!target) return null
+  const parsed: SemverTriple = [Number(target[1]), Number(target[2]), Number(target[3])]
+  let parsedAnyToken = false
+  for (const alternative of range.split('||')) {
+    const tokens = alternative.trim().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) return true
+    let matched = true
+    for (const token of tokens) {
+      const ok = tokenSatisfied(token, parsed)
+      if (ok === null) return null
+      parsedAnyToken = true
+      if (!ok) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return true
+  }
+  return parsedAnyToken ? false : null
+}
+
+/**
+ * The package.json nearest a resolved bin entry, reduced to the two fields
+ * that matter here (`name`, `engines.node`). Walks up from the entry (its
+ * `bin/` directory, then the package root) and stops at the filesystem root.
+ */
+function readToolManifest(jsEntry: string): { name?: string; nodeRange?: string } | null {
+  let dir = dirname(jsEntry)
+  for (let depth = 0; depth < 8; depth++) {
+    const candidate = join(dir, 'package.json')
+    if (existsSync(candidate)) {
+      try {
+        const manifest = JSON.parse(String(readFileSync(candidate, 'utf8')))
+        const range = manifest?.engines?.node
+        return {
+          name: typeof manifest?.name === 'string' ? manifest.name : undefined,
+          nodeRange: typeof range === 'string' && range.trim() ? range.trim() : undefined,
+        }
+      } catch {
+        return null
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
+/**
+ * The JS file a `.bin` shim points at, or `null` when the shim isn't a symlink
+ * (some installs write wrapper scripts — bun's hardlink-fallback mode can do
+ * this), its target is missing, or it can't be read. Callers then keep the
+ * direct-shim invocation.
+ */
+function resolveShimEntry(shim: string): string | null {
+  try {
+    if (!lstatSync(shim).isSymbolicLink()) return null
+    const target = readlinkSync(shim)
+    const jsEntry = isAbsolute(target) ? target : resolvePath(dirname(shim), target)
+    return existsSync(jsEntry) ? jsEntry : null
+  } catch {
+    return null
+  }
+}
+
+function bundledBunBinary(): string {
+  return process.env.SHOGO_BUN_PATH || 'bun'
+}
 
 /**
  * Resolve a `node_modules/.bin/<name>` invocation that works whether
- * or not a system `node` is on PATH.
+ * or not a system `node` is on PATH — and whether or not that `node` is
+ * recent enough for the tool.
  *
  * Why this exists: npm publishes its `.bin/<tool>` shims with
  * `#!/usr/bin/env node` at the top of the underlying JS file. The
@@ -115,18 +300,28 @@ export function _resetUnixNodeCache(): void { _unixNodeAvailable = null }
  *   [CanvasBuildManager] Build error: env: node: No such file or directory
  *   [preview-manager] Vite build --watch exited (code=127, signal=null)
  *
+ * The same shebang also runs whichever node the user happens to have, which
+ * may be too old for the tool: Astro 7.4.13 declares
+ * `engines.node: ">=22.23.4"` and Homebrew ships node 22.23.3, so
+ * `astro build` exits with "Node.js v22.23.3 is not supported by Astro!"
+ * before doing any work (SHO-657). The bundled bun reports
+ * `process.versions.node` 26.x, so it satisfies that requirement.
+ *
  * Returns `null` if the shim doesn't exist (caller should treat
  * this exactly like the historical `existsSync(viteBin)` no-op
  * path). Otherwise returns `{ cmd, argsPrefix }`:
- *   - On Windows, or when `node` is on PATH: the shim itself with
- *     no prefix args (preserves the current behavior — fastest path).
- *   - When node is missing on Unix: `readlinkSync` resolves the shim
- *     to its underlying `.../bin/<tool>.js`, and we route through
- *     the bundled `bun` (`{ cmd: bunBinary, argsPrefix: [jsEntry] }`),
- *     which executes the JS directly and treats the shebang as a
- *     comment. Bun's CLI compatibility is a superset of node for
- *     the bundler tools we ship (vite, expo) — same exit codes,
- *     same flag parsing.
+ *   - On Windows: the shim itself with no prefix args (`.CMD` shims
+ *     resolve node themselves — unchanged).
+ *   - On Unix when `node` is on PATH and satisfies the tool's
+ *     `engines.node` (or the tool declares none): the shim itself,
+ *     the fastest path.
+ *   - Otherwise on Unix — node missing, or present but too old for the
+ *     tool's `engines.node` — `readlinkSync` resolves the shim to its
+ *     underlying `.../bin/<tool>.js`, and we route through the bundled
+ *     `bun` (`{ cmd: bunBinary, argsPrefix: [jsEntry] }`), which executes
+ *     the JS directly and treats the shebang as a comment. Bun's CLI
+ *     compatibility is a superset of node for the bundler tools we ship
+ *     (vite, expo, astro) — same exit codes, same flag parsing.
  */
 export function resolveBinInvocation(
   workspaceDir: string,
@@ -144,24 +339,30 @@ export function resolveBinInvocation(
   // they're outside this fix's scope.
   if (isWindows) return { cmd: shim, argsPrefix: [] }
 
-  if (isNodeAvailableOnUnix()) return { cmd: shim, argsPrefix: [] }
+  const jsEntry = resolveShimEntry(shim)
 
-  // Node missing — readlink the shim and route through bundled bun.
-  // If the shim isn't a symlink (some installs write wrapper scripts
-  // instead — bun's hardlink-fallback mode can do this), fall back
-  // to direct invocation; that path will still fail with code 127 but
-  // we've done what we can.
-  try {
-    const st = lstatSync(shim)
-    if (!st.isSymbolicLink()) return { cmd: shim, argsPrefix: [] }
-    const target = readlinkSync(shim)
-    const jsEntry = isAbsolute(target) ? target : resolvePath(dirname(shim), target)
-    if (!existsSync(jsEntry)) return { cmd: shim, argsPrefix: [] }
-    const bun = process.env.SHOGO_BUN_PATH || 'bun'
-    return { cmd: bun, argsPrefix: [jsEntry] }
-  } catch {
+  if (isNodeAvailableOnUnix()) {
+    // Node is there, but the tool may need a newer one than the user has.
+    // When it does, take the same bun route as the node-missing case.
+    const manifest = jsEntry ? readToolManifest(jsEntry) : null
+    const range = manifest?.nodeRange
+    const version = range ? systemNodeVersion() : null
+    if (jsEntry && range && version && _nodeSatisfiesRange(version, range) === false) {
+      console.log(
+        `[pkg] system node v${version} does not satisfy ${manifest?.name ?? binName}'s ` +
+          `engines.node "${range}"; running through bundled bun`,
+      )
+      return { cmd: bundledBunBinary(), argsPrefix: [jsEntry] }
+    }
     return { cmd: shim, argsPrefix: [] }
   }
+
+  // Node missing — route through bundled bun. If the shim isn't a symlink
+  // (some installs write wrapper scripts instead), fall back to direct
+  // invocation; that path will still fail with code 127 but we've done
+  // what we can.
+  if (!jsEntry) return { cmd: shim, argsPrefix: [] }
+  return { cmd: bundledBunBinary(), argsPrefix: [jsEntry] }
 }
 
 export interface PkgExecOptions {

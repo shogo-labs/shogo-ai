@@ -25,24 +25,60 @@
 
 import { assignResponseBody } from './assign-response'
 import { type AuthMode, bucketPath, decideControlAuth, parseAuthMode } from './auth'
-import { config } from './config'
+import { assertHostId, config } from './config'
 import { injectE2eFault } from './e2e-faults'
 import { ControlFirewall } from './control-firewall'
+import { headroomPctFor } from './gc-policy'
+import { GuestIsolation } from './guest-isolation'
 import { type GuardedInterval, guardedInterval } from './guarded-interval'
 import { HYDRATE_STREAM_PREFIX } from './hydrate-proxy'
 import { currentIdleWindow } from './idle-policy'
+import { memProbe } from './mem-probe'
 import { M, metrics } from './metrics'
-import { ForeignMemberError, MetalWarmPool, StagedRootfsUnavailableError, type SuspendOutcome } from './pool'
+import {
+  ForeignMemberError,
+  MetalWarmPool,
+  StagedRootfsUnavailableError,
+  isVmCause,
+  type SuspendOutcome,
+  type VmCause,
+} from './pool'
 import { PortForward } from './port-forward'
 import { announceRestarting, reportPlacement, startRegistration } from './register'
 import { RequestDrain } from './request-drain'
-import { getRootfsRevision, getRootfsSha, getStagedRootfs, imagesToKeep, maybeImageGc } from './self-update'
+import {
+  getRejectedRootfs,
+  getRootfsFailed,
+  getRootfsPrev,
+  getRootfsRevision,
+  getRootfsSha,
+  getRootfsWatch,
+  getStagedRootfs,
+  imagesToKeep,
+  keptRootfsImage,
+  maybeImageGc,
+  restartAgent,
+  rollbackRootfs,
+  type KeptImageName,
+} from './self-update'
 import { SerialWatcher } from './serial-watcher'
+
+// Refuse to boot without a stable host id, before anything registers or holds a
+// TAP: a host that cannot name itself must not guess (see config.readHostId).
+assertHostId()
+
 const pool = new MetalWarmPool()
 // Pre-mesh data path: DNAT a public host port to each assigned guest and hand
 // back http://{publicHost}:{port}. No-op (returns the private guest URL) unless
 // METAL_PUBLIC_HOST is set.
 const fwd = new PortForward()
+// An on-demand eviction (SHO-444) suspends a warm VM to make room for another
+// project's assign. The project is no longer resident here, so drop its DNAT
+// forward and tell the control plane now rather than at the next heartbeat.
+pool.onEvicted = (projectId) => {
+  fwd.remove(projectId)
+  reportPlacement('suspended', projectId)
+}
 if (fwd.enabled) console.log(`[metal-agent] public port-forward on: ${config.publicHost}:${config.fwdPortBase}-${config.fwdPortBase + config.fwdPortSpan - 1} allow=${config.fwdAllowCidr || 'any'}`)
 
 // Packet filter on our own control port, under the METAL_AUTH_MODE bearer.
@@ -55,6 +91,14 @@ try {
   console.log(`[metal-agent] control firewall: ${ctrlFirewall.describe()}`)
 } catch (err: any) {
   console.error(`[metal-agent] control firewall FAILED to apply (port stays open): ${err?.message ?? err}`)
+}
+
+// SEC-31: no guest may open a connection to another guest on this host.
+try {
+  new GuestIsolation().apply()
+  console.log('[metal-agent] guest isolation: tap-to-tap forwarding dropped')
+} catch (err: any) {
+  console.error(`[metal-agent] guest isolation FAILED to apply (guests can reach each other): ${err?.message ?? err}`)
 }
 
 async function json(req: Request): Promise<any> {
@@ -98,6 +142,12 @@ function stoppedResponse(projectId: string, outcome: SuspendOutcome) {
     reportPlacement('cold', projectId, { refresh: 'stale-rootfs' })
     return { ok: true, suspended: false, retired: true }
   }
+  // Refused: the VM's current HEAD is not in the durable repo, so stopping it
+  // would cold-start over unsaved work. It is still running — say so, so the
+  // control plane retries instead of believing it is stopped (SHO-442).
+  if (outcome.kind === 'refused') {
+    return { ok: true, suspended: false, refused: true, reason: outcome.reason }
+  }
   // A pre-warmed snapshot doesn't change what serves the project's next open.
   if (!outcome.staged) reportPlacement('suspended', projectId)
   return {
@@ -111,7 +161,23 @@ function stoppedResponse(projectId: string, outcome: SuspendOutcome) {
 
 /** How long a restart waits for in-flight control calls before exiting anyway. */
 const DRAIN_TIMEOUT_MS = 10_000
+/**
+ * How much longer a restart waits for a cold OPEN already hydrating (SHO-584).
+ *
+ * An `/assign` on a cold host pulls the member, `.git`, data and home and takes
+ * about a minute — far past the 10 s above. Cutting one off used to leave a
+ * half-hydrated VM the next agent adopted as a normal assigned one, which could
+ * never back up (no lineage) and therefore never stop: 10,391 quarantine copies
+ * of 525 MB in six days. It is bounded on purpose (the control plane retries a
+ * failed open), but generous enough for the archives prod actually has.
+ */
+const DRAIN_OPEN_TIMEOUT_MS = 180_000
 const drain = new RequestDrain()
+
+/** Routes whose normal duration is minutes, not milliseconds (an open). */
+function isLongControlCall(path: string, method: string): boolean {
+  return method === 'POST' && (path === '/assign' || path === '/resume')
+}
 
 const server = Bun.serve({
   hostname: config.listenHost,
@@ -122,7 +188,8 @@ const server = Bun.serve({
     // an /assign still in flight is waiting on it.
     const exempt =
       req.method === 'GET' || path === '/status' || path === '/touch' || path.startsWith(HYDRATE_STREAM_PREFIX)
-    return drain.run(() => handle(req, srv), { exempt })
+    const long = isLongControlCall(path, req.method)
+    return drain.run(() => handle(req, srv), { exempt, long })
   },
 })
 
@@ -161,9 +228,58 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
           rootfsSha: getRootfsSha(),
           rootfsRevision: getRootfsRevision(),
           stagedRootfs: getStagedRootfs(),
+          // The rollback state (SHO-552): what a rollback would put back, whether
+          // the live image is still on probation, and what was rejected last —
+          // otherwise none of it is visible without catting the markers.
+          rootfsPrevious: getRootfsPrev(),
+          rootfsWatch: getRootfsWatch(),
+          // The generation a rollback took out of service and kept for inspection
+          // (SHO-563): what it was, why, and where its evidence is.
+          rootfsFailed: getRootfsFailed(),
+          rootfsRejected: getRejectedRootfs(),
         })
       }
       if (path === '/vms') return Response.json(pool.status())
+
+
+      // Manual rollback (SHO-552): put `<base>.prev` back now, instead of waiting
+      // for the watch to decide. The automatic path covers a host whose cold
+      // boots fail; this covers the failure a boot cannot see (a bad kernel
+      // config, a project that could never boot on the new image) and a
+      // watchdog-only host. Same auth tier as /gc.
+      if (path === '/admin/rollback-rootfs' && req.method === 'POST') {
+        const res = await rollbackRootfs('manual', {
+          // Let this response flush before the process goes down: the handler
+          // lives in the agent being restarted.
+          restart: () => setTimeout(restartAgent, 500),
+        })
+        return Response.json(res, { status: res.ok ? 200 : 409 })
+      }
+
+      // Boot a kept image on demand (SHO-563): `live`, `prev`, `staged` or
+      // `failed`. This is how an operator answers "would that image have
+      // booted?" without activating it, and how the image a rollback kept is
+      // inspected after the fact. It boots real VMs and holds them for `holdMs`
+      // (default METAL_ROOTFS_PROBE_HOLD_MS), so it is slow by design; it never
+      // touches the live image, the pool or the watch ledger, and a probe VM is
+      // never counted as a cold boot of the live image.
+      if (path === '/admin/probe-rootfs' && req.method === 'POST') {
+        const body = await json(req).catch(() => ({}) as any)
+        const name = String(body?.image ?? '').trim() as KeptImageName
+        if (!['live', 'prev', 'staged', 'failed'].includes(name)) {
+          return Response.json(
+            { error: `image must be one of live, prev, staged, failed (got '${body?.image ?? ''}')` },
+            { status: 400 },
+          )
+        }
+        const vmClass = body?.vmClass === 'docker' ? 'docker' : 'standard'
+        const holdMs = Number.isFinite(body?.holdMs) ? Math.max(0, Math.min(10 * 60_000, Number(body.holdMs))) : undefined
+        if (!keptRootfsImage(name, vmClass)) {
+          return Response.json({ ok: false, error: `no ${name} image for the ${vmClass} class on this host` }, { status: 404 })
+        }
+        const res = await pool.probeKeptRootfs(name, vmClass, holdMs)
+        return Response.json(res, { status: res.ok ? 200 : 422 })
+      }
       if (path === '/metrics') return new Response(metrics.prometheus(), { headers: { 'Content-Type': 'text/plain; version=0.0.4' } })
 
       // A guest redeeming a hydrate grant. Not part of the control-plane API:
@@ -176,7 +292,7 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
       }
 
       if (path === '/assign' && req.method === 'POST') {
-        const { projectId, workspaceId, attachedProjectIds, anchorProjectId, env, rootfs } = await json(req)
+        const { projectId, workspaceId, attachedProjectIds, anchorProjectId, env, rootfs, cause } = await json(req)
         if (!projectId && !workspaceId) return Response.json({ error: 'projectId or workspaceId required' }, { status: 400 })
         // An anchored project preview must receive its own merged-root VM.
         // A workspace-only key is reserved for workspace-session runtimes.
@@ -187,8 +303,14 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         // Resume-or-assign under one singleflight key (no double cold-boot on a
         // concurrent burst). A stale/cold miss falls through to a fresh assign.
         // `rootfs: 'staged'` is the switch-over pre-warm (see pool.openStaged).
+        // Why this VM is being started, for billing. An older control plane sends
+        // nothing: `user_open` is the safe default (billable), and the agent
+        // never trusts the label for anything but the price.
+        const vmCause: VmCause = isVmCause(cause) ? cause : 'user_open'
         const r =
-          rootfs === 'staged' ? await pool.openStaged(runtimeKey, env ?? {}, bind) : await pool.open(runtimeKey, env ?? {}, bind)
+          rootfs === 'staged'
+            ? await pool.openStaged(runtimeKey, env ?? {}, bind)
+            : await pool.open(runtimeKey, env ?? {}, bind, { cause: vmCause })
         if (r.mode === 'prewarmed') return Response.json(r)
         const url = await fwd.ensure(runtimeKey, r.handle.guestIp)
         return Response.json(assignResponseBody(r, url))
@@ -212,12 +334,16 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
       }
 
       if (path === '/resume' && req.method === 'POST') {
-        const { projectId, env } = await json(req)
+        const { projectId, env, cause } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
-        const r = await pool.resume(projectId, env ?? {})
+        // Same contract as /assign (SHO-533): a resume nobody asked for must not
+        // look like a user opening the project, or `userSeenSinceAssign` hands it
+        // the relaxed idle window. Absent/unknown `cause` stays `user_open`, so
+        // every existing caller behaves exactly as before.
+        const r = await pool.resume(projectId, env ?? {}, undefined, isVmCause(cause) ? cause : 'user_open')
         if (!r) return Response.json({ error: 'no restorable snapshot (cold miss)' }, { status: 409 })
         const url = await fwd.ensure(projectId, r.assigned.handle.guestIp)
-        return Response.json({ url, source: r.source, readyMs: r.readyMs })
+        return Response.json({ url, source: r.source, readyMs: r.readyMs, suspendReason: r.suspendReason })
       }
 
       if (path === '/touch' && req.method === 'POST') {
@@ -361,9 +487,13 @@ console.log(
   `[metal-agent] control auth: ${authMode}` +
     (config.registerToken ? '' : ' (NO TOKEN CONFIGURED — enforce would refuse every non-loopback caller)'),
 )
+// The agent's own memory, attributed: `[mem]` lines whenever RSS is over
+// METAL_MEM_LOG_MIB, plus the metal_agent_* gauges published on every status
+// tick (SHO-593).
+memProbe.start()
 console.log('[metal-agent] warming pool...')
 pool.start().then(
-  (adoption) => {
+  async (adoption) => {
     console.log('[metal-agent] pool ready')
     // Rolling deploy: adopt() re-attached live VMs that survived this restart.
     // Re-assert their (persisted) DNAT rules and tear down forwards for any VM
@@ -381,7 +511,7 @@ pool.start().then(
     // Reclaim files left over from a prior run once the suspended index is
     // rehydrated (start() calls rehydrate()), so a deploy doesn't leak disk.
     try {
-      const n = pool.reclaimOrphans()
+      const n = await pool.reclaimOrphans()
       if (n) console.log(`[metal-agent] startup reclaimed ${n} orphaned artifact(s)`)
     } catch (err: any) {
       console.error('[metal-agent] startup orphan reclaim failed:', err?.message ?? err)
@@ -465,13 +595,24 @@ if (config.idleSuspendMs > 0) {
       })
       .catch((err) => console.error('[metal-agent] api watchdog error:', err?.message ?? err))
       .then(() => {
-        const w = currentIdleWindow(pool.status().assigned.length)
+        const w = currentIdleWindow(pool.status().liveness.active)
         if (w.tier !== lastIdleTier || w.reason !== lastIdleReason) {
           console.log(`[metal-agent] idle window: ${w.tier} ${w.idleMs}ms (${w.reason})`)
           lastIdleTier = w.tier
           lastIdleReason = w.reason
         }
         metrics.gauge(M.idleWindowMs, w.idleMs)
+        // Before the reaper: a VM idle enough to reclaim is idle enough to be
+        // about to be suspended, and reclaiming first means the snapshot path
+        // finds a balloon already inflated (it tops it up rather than starting
+        // from scratch). Always-on VMs are only ever reached by this pass — they
+        // are never suspended, so their RAM was never given back at all (SHO-534).
+        return pool.reclaimIdleVms().then((reclaimed) => ({ w, reclaimed }))
+      })
+      .then(({ w, reclaimed }) => {
+        if (reclaimed.length) {
+          console.log(`[metal-agent] idle-reclaimed (balloon): ${reclaimed.join(', ')}`)
+        }
         const retired: string[] = []
         return pool.reapIdle(w.idleMs, { tier: w.tier, retired }).then((ids) => ({ ids, retired }))
       })
@@ -488,6 +629,14 @@ if (config.idleSuspendMs > 0) {
         if (retired.length) console.log(`[metal-agent] idle-retired (stale rootfs): ${retired.join(', ')}`)
       })
       .catch((err) => console.error('[metal-agent] idle reap error:', err?.message ?? err))
+      // Keep a couple of slots free so most assigns never pay for an on-demand
+      // eviction (SHO-444). Runs after the idle pass, so a VM the window already
+      // suspended is not evicted twice; `onEvicted` handles the forward/placement.
+      .then(() => pool.evictForHeadroom())
+      .then((ids) => {
+        if (ids.length) console.log(`[metal-agent] evicted for headroom: ${ids.join(', ')}`)
+      })
+      .catch((err) => console.error('[metal-agent] headroom eviction error:', err?.message ?? err))
       .then(() => pool.rotateStale())
       .then(({ retired, alwaysOn }) => {
         for (const id of retired) {
@@ -510,49 +659,89 @@ if (config.idleSuspendMs > 0) {
   )
 }
 
+// Idle-VM reclaim on a host with no reaper (SHO-534). The reclaim pass is
+// normally the step just before `reapIdle` in the tick above, because it needs a
+// fresh activity poll to know nobody is using a VM. With idle-suspend disabled —
+// an operator's choice, and how the density soak runs — that tick does not exist,
+// so reclaim gets its own small loop: poll, then reclaim. Nothing else from the
+// reaper runs here.
+let reclaimLoop: GuardedInterval | null = null
+if (config.idleSuspendMs <= 0 && config.idleReclaim) {
+  console.log(
+    `[metal-agent] idle reclaim on (no idle-suspend): idleMs=${config.idleReclaimMs} scan=${config.reapIntervalMs}ms`,
+  )
+  reclaimLoop = guardedInterval('idle reclaim', config.reapIntervalMs, () =>
+    pool
+      .pollActivity()
+      .catch(() => {})
+      .then(() => pool.reclaimIdleVms())
+      .then((ids) => {
+        if (ids.length) console.log(`[metal-agent] idle-reclaimed (balloon): ${ids.join(', ')}`)
+      })
+      .catch((err) => console.error('[metal-agent] idle reclaim error:', err?.message ?? err)),
+  )
+}
+
 // GC sweep: reclaim orphans + evict LRU suspended snapshots under disk pressure
 // (treats NVMe as a bounded cache backed by the durable store).
 let gc: ReturnType<typeof setInterval> | null = null
 if (config.gcIntervalMs > 0) {
   console.log(
     `[metal-agent] gc on: interval=${config.gcIntervalMs}ms high=${config.diskHighPct}% low=${config.diskLowPct}% ` +
-      `cacheMax=${config.cacheMaxBytes || 'off'} rootfsCow=${config.rootfsCow}`,
+      `headroom=${headroomPctFor(config) || 'off'}% cacheMax=${config.cacheMaxBytes || 'off'} ` +
+      `evictWithoutStore=${config.gcEvictWithoutStore} store=${config.snapStore} rootfsCow=${config.rootfsCow}`,
   )
-  gc = setInterval(() => {
-    // Safety net: SIGKILL any firecracker process orphaned by a failure/race
-    // path (the churn leak). Normally 0 — every failure path now stops its own
-    // VM — but this guarantees the host can't accumulate untracked FC processes.
+  // Single-flight: the sweep's teardown calls are child processes now (awaited,
+  // so they no longer block the loop and starve a boot's socket waiter), which
+  // means one sweep can outlive the interval. Two overlapping sweeps would
+  // reconcile the same orphans twice, so a tick that arrives mid-sweep is
+  // dropped and the next one picks it up.
+  let sweeping = false
+  const sweep = async (): Promise<void> => {
+    if (sweeping) return
+    sweeping = true
     try {
-      pool.reapOrphanProcs()
-    } catch (err: any) {
-      console.error('[metal-agent] orphan-proc reap error:', err?.message ?? err)
-    }
-    // Reclaim leaked tap devices, which each hold a /30 out of a finite space
-    // (16384 per host). Runs before the disk GC because exhausting it fails
-    // every new VM outright, and it fills silently.
-    try {
-      pool.reapOrphanTaps()
-    } catch (err: any) {
-      console.error('[metal-agent] orphan-tap reap error:', err?.message ?? err)
-    }
-    // Reclaim leaked dm devices / loops / CoW files from teardown races (bounded
-    // per sweep so a large backlog drains gradually without stalling the timer).
-    try {
-      const n = pool.reconcileOrphanDevices()
-      if (n) console.log(`[metal-agent] reconciled ${n} orphaned dm device(s)/CoW`)
-    } catch (err: any) {
-      console.error('[metal-agent] orphan-device reconcile error:', err?.message ?? err)
-    }
-    pool.gcSweep().then(
-      (report) => {
+      // Safety net: SIGKILL any firecracker process orphaned by a failure/race
+      // path (the churn leak). Normally 0 — every failure path now stops its own
+      // VM — but this guarantees the host can't accumulate untracked FC processes.
+      try {
+        pool.reapOrphanProcs()
+      } catch (err: any) {
+        console.error('[metal-agent] orphan-proc reap error:', err?.message ?? err)
+      }
+      // Reclaim leaked tap devices, which each hold a /30 out of a finite space
+      // (16384 per host). Runs before the disk GC because exhausting it fails
+      // every new VM outright, and it fills silently.
+      try {
+        await pool.reapOrphanTaps()
+      } catch (err: any) {
+        console.error('[metal-agent] orphan-tap reap error:', err?.message ?? err)
+      }
+      // Reclaim leaked dm devices / loops / CoW files from teardown races
+      // (bounded per sweep so a large backlog drains gradually without stalling
+      // the timer).
+      try {
+        const n = await pool.reconcileOrphanDevices()
+        if (n) console.log(`[metal-agent] reconciled ${n} orphaned dm device(s)/CoW`)
+      } catch (err: any) {
+        console.error('[metal-agent] orphan-device reconcile error:', err?.message ?? err)
+      }
+      try {
+        const report = await pool.gcSweep()
         for (const id of report.evicted) reportPlacement(report.durableRemoved.includes(id) ? 'cold' : 'evicted', id)
         // Same shape as an LRU eviction from the registry's point of view: the
         // local copy is gone, the durable one is not. Told promptly so routing
         // stops preferring this host for a snapshot it can no longer restore.
         for (const id of report.staleReclaimed) reportPlacement('evicted', id)
-      },
-      (err) => console.error('[metal-agent] gc error:', err?.message ?? err),
-    )
+      } catch (err: any) {
+        console.error('[metal-agent] gc error:', err?.message ?? err)
+      }
+    } finally {
+      sweeping = false
+    }
+  }
+  gc = setInterval(() => {
+    void sweep().catch((err: any) => console.error('[metal-agent] gc sweep error:', err?.message ?? err))
   }, config.gcIntervalMs)
 }
 
@@ -640,17 +829,18 @@ process.on('SIGTERM', async () => {
   stopRegistration()
   serialWatcher?.stop()
   reaper?.stop()
+  reclaimLoop?.stop()
   if (gc) clearInterval(gc)
   if (pubDataExporter) clearInterval(pubDataExporter)
   projectDataExporter?.stop()
   imageGc?.stop()
   await announceRestarting(pool).catch(() => {})
   const inFlight = drain.active
-  const drained = await drain.drain(DRAIN_TIMEOUT_MS)
+  const drained = await drain.drain(DRAIN_TIMEOUT_MS, { openTimeoutMs: DRAIN_OPEN_TIMEOUT_MS })
   if (inFlight) {
     console.log(
       `[metal-agent] ${drained ? 'drained' : 'timed out draining'} ${inFlight} in-flight request(s)` +
-        (drained ? '' : ` (${drain.active} still running)`),
+        (drained ? '' : ` (${drain.active} still running, ${drain.activeLong} open(s))`),
     )
   }
   server.stop(false)

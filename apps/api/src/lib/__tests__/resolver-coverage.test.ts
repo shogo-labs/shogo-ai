@@ -66,6 +66,12 @@ const EXEMPT: Record<string, string> = {
   workspaceEvent: 'Append-only outbox written as a side effect of the workspace mutation that raised it (same request, same region) or by the signed Composio webhook; never mutated via REST.',
   huddle: 'Mutated via /api/conversations/:conversationId/huddle/{join,leave} — resolved by the conversation lookup; LiveKit webhooks forward to the home region parsed from the room name (services/huddle.service.ts).',
   budgetAlert: 'Mutated via /api/workspaces/:id/... budget routes — resolved by path workspaceId.',
+  mailDomain: 'Shogo Mail: mutated only via /api/workspaces/:workspaceId/mail/domains/... — resolved by path workspaceId; the DNS recheck worker is partitioned by home region (KNOWN_JOB_IDS).',
+  mailbox: 'Shogo Mail: mutated only via /api/workspaces/:workspaceId/mail/mailboxes/... — resolved by path workspaceId.',
+  mailThread: 'Shogo Mail: mutated via /api/workspaces/:workspaceId/mail/threads/... and /api/internal/workspaces/:workspaceId/agent-mail/... (path workspaceId); inbound mail is written in the home region (provider webhooks forward to /api/internal/mail/apply there).',
+  mailMessage: 'Shogo Mail: written via the workspace-scoped mail routes (path workspaceId) and by inbound ingest, which provider webhooks forward to the workspace home region; the send/snooze workers are partitioned by home region.',
+  mailSuppression: 'Shogo Mail: written only by delivery events (bounce/complaint), which the webhook forwards to the workspace home region; never mutated via REST.',
+  mailAccount: 'Shogo Mail: mutated via /api/workspaces/:workspaceId/mail/... account routes (path workspaceId); the IMAP sync worker only syncs home-region workspaces (homeRegionWorkspaceWhere).',
   chatInboxItem: 'Mutated via workspace-scoped chat inbox routes — resolved by path workspaceId.',
   socialProfile: 'Created and renamed only via /api/workspaces/:workspaceId/social/... (create-on-first-connect, ensureProfile) — resolved by path workspaceId.',
   socialAccount: 'Mutated only via /api/workspaces/:workspaceId/social/{accounts,connect} routes — resolved by path workspaceId.',
@@ -77,6 +83,7 @@ const EXEMPT: Record<string, string> = {
   socialAutomation: 'Mutated only via /api/workspaces/:workspaceId/social/automations* (create, pause/resume, delete) — resolved by path workspaceId; the relay records a desktop-created row and verifies ownership of it by zernioResourceId.',
   socialAutomationRun: 'Append-only execution rows written as a side effect of the provider run webhook (keyed on the globally unique execution id) — never mutated via REST.',
   chatInstallation: 'Mutated via /api/workspaces/:workspaceId/chat-installations routes (path workspaceId, admin-gated), the Slack OAuth callback (workspaceId from signed OAuth state), and the `connect <code>` chat command (workspaceId from a signed connect code).',
+  whatsAppNumberBinding: 'Written only by /api/channels/whatsapp/connect/complete (workspaceId/projectId from the signed connect state), updated by the signed Meta platform webhook (which forwards each change to the binding\'s home region via chat-region-pin) and deleted via /api/internal/projects/:projectId/channels/whatsapp/bindings/... — never mutated via a standalone /api/<resource>/:id route.',
   chatReminder: 'Mutated via workspace-scoped chat reminder routes — resolved by path workspaceId.',
   chatUserSettings: 'Mutated via workspace-scoped chat settings routes — resolved by path workspaceId.',
   conversationMember: 'Mutated only via /api/conversations/:id/... (members, join, leave, agents) — resolved by the conversations lookup.',
@@ -109,21 +116,35 @@ const EXEMPT: Record<string, string> = {
   projectAttachment: 'Mutated via /api/projects/:projectId/attachments — resolved by path projectId.',
   projectAuthConfig: 'Mutated via /api/projects/:projectId/auth — resolved by path projectId.',
   projectAuthSignIn: 'Mutated via /api/projects/:projectId/auth — resolved by path projectId.',
+  projectBucketObject: 'SHO-491: the row is an index of the project bucket bytes, created and deleted only by /api/projects/:projectId/bucket/objects/... (and the desktop upload target) — resolved by path projectId; there is no standalone /api/<resource>/:id mutation.',
   projectCheckpoint: 'Mutated via /api/projects/:projectId/checkpoints — resolved by path projectId.',
   proxyTurn: 'Written as a side effect of the AI proxy request; the turn key is workspace-scoped and deduplicates retries without a standalone REST mutation route.',
   slackProjectRoutingRule: 'Mutated via /api/integrations/slack/workspaces/:workspaceId/routing-rules — resolved by path workspaceId (admin-gated).',
   slackWorkspaceInstallation: 'Mutated via /api/integrations/slack/workspaces/:workspaceId routes (path workspaceId) and the OAuth callback (workspaceId from signed OAuth state).',
   scheduledMessage: 'Mutated via workspace-scoped scheduled-message routes — resolved by path workspaceId.',
+  // SHO-572, corrected by SHO-639
+  shogoCreditGrant:
+    'SHO-639: every writer goes to the workspace\'s home region, which is the only region that may write its grants and its `usage_wallets` row. (a) Signup, email verification, admin approve/revoke and ban call `grantPromoCredit` / `approveSignupCredit` / `revokeSignupCredit`, which run the write through `routeToHomeRegion` → `POST /api/internal/shogo-credit`; `grantShogoCredit` and `revokeShogoCredit` themselves throw `ShogoCreditNotInHomeRegionError` outside the home region. (b) Debits happen in `consumeUsageLocal`, which runs in the home region because Hoshi calls come from the workspace\'s runtime (held there by `runtime-home-region-guard`) and, with `USAGE_WALLET_HOME_WRITER=enforce`, are routed via `/api/internal/billing/consume`. (c) The hourly expiry job is home-region partitioned (see check-multiregion-cron-locks.ts). (d) The one-off backfill script runs against the primary and now skips workspaces homed elsewhere. There is no standalone /api/<resource>/:id mutation.',
+  // SHO-573, corrected by SHO-639
+  learnReward:
+    'SHO-639: written only in the wallet workspace\'s home region, by `grantLearnRewardLocal` (the reward row and its credit land in one transaction). The LinkedIn callback runs it directly when the region that served the GET is that home region and otherwise forwards it through `runInCreditHomeRegion` → `POST /api/internal/shogo-credit`, and `grantShogoCredit` refuses to write outside the home region, so the row cannot appear anywhere else. The learner-facing /reward/start mints a signed state and posts nothing; there is no standalone /api/<resource>/:id mutation.',
   storageUsage: 'Counter table written via workspace-scoped usage routes — resolved by path workspaceId.',
+  storageUsageDaily: 'SHO-423: written only by the 6h measurement pass and the daily bill job (both home-region locked — see check-multiregion-cron-locks.ts) and read via /api/workspaces/:id/storage or the super-admin views; there is no standalone row mutation route.',
   subagentModelOverride: 'Mutated via workspace/project-scoped routes — resolved by path params.',
   trialRedemption: 'Written only by the signed Stripe webhook (/api/webhooks/stripe, skipped by the router) alongside the subscription and usage wallet rows the same event updates (services/trial.service.ts); never mutated via REST.',
+  courseEnrollment:
+    'SHO-428: written by the signed Stripe webhook (/api/webhooks/stripe, skipped by the router) and by the buyer\'s return trip /api/billing/verify-checkout (path workspaceId), read by /api/billing/solo-founder (workspaceId in the query), and its `progress` is a side effect of the work-item move that already resolved its board\'s workspace. Never mutated via a standalone /api/<resource>/:id route.',
   userGroup: 'Mutated via workspace-scoped user-group routes — resolved by path workspaceId.',
   userIntegrationGrant: 'Mutated via /api/projects/:projectId/integrations/:provider/connect (path projectId), /api/me/integrations (the user\'s own rows), /api/workspaces/:workspaceId/integrations/:provider/my-access/agents/:projectId (path workspaceId), and the GitHub OAuth callback (projectId from signed state).',
   userIntegrationWorkspaceGrant: 'Mutated via /api/workspaces/:workspaceId/integrations/:provider/my-access (path workspaceId), /api/projects/:projectId/integrations/:provider/connect (path projectId; the grant is for that project\'s workspace), and DELETE /api/me/integrations/:provider (revokes the user\'s own rows).',
+  vmUsageHour: 'Written only by the metal meter ingest (lib/vm-metering/ingest.ts) from agent heartbeats, on the region that owns the reporting host — it has no /api/<resource>/:id mutation, so there is no row to route a request by. Reads go through /api/compute/* and /api/admin/compute, both read-only and scoped by the caller.',
   voiceCallMeter: 'Counter table written via project-scoped voice routes — resolved by path projectId.',
   voiceProjectConfig: 'Mutated via /api/projects/:projectId/voice — resolved by path projectId.',
   workspaceAgentProfile: 'Mutated via /api/workspaces/:workspaceId/agent-profile — resolved by path workspaceId (routes/workspace-agent.ts, mounted publicly and internally with the same handler); single-tenant upsert (see check-multiregion-cron-locks.ts).',
   workspaceModelVisibility: 'Mutated via /api/workspaces/:id/... — resolved by path workspaceId.',
+  accessPolicy: 'Mutated only via /api/workspaces/:workspaceId/access/policies (routes/access-policies.ts) and the access-request decision — resolved by path workspaceId; single-tenant upsert (see check-multiregion-cron-locks.ts).',
+  accessAuditEvent: 'Append-only audit trail written as a side effect of the access write or denial it records (same request, same region) and read via /api/workspaces/:workspaceId/access/audit — never mutated via REST.',
+  workspaceRootSecret: 'SHO-384: written and read only via /api/internal/workspaces/:workspaceId/root-secrets (the pod↔API transport for a cloud runtime) — resolved by path workspaceId; there is no standalone /api/<resource>/:id row mutation.',
 }
 
 function parseModelsWithTenantKey(schema: string): string[] {

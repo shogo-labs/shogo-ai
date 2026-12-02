@@ -17,8 +17,17 @@
 import { prisma } from '../../lib/prisma'
 import { getShogoCloudUrl } from '../../lib/cloud-urls'
 import { buildHandover, readHandover, switchBack, switchOver } from './handover'
-import { HttpMoveSource, HttpMoveTarget, LocalMoveSource, LocalMoveTarget, type MoveSource, type MoveTarget } from './link'
+import {
+  HttpMoveSource,
+  HttpMoveTarget,
+  HttpMoveTargets,
+  LocalMoveSource,
+  LocalMoveTarget,
+  type MoveSource,
+  type MoveTarget,
+} from './link'
 import { buildMovePlan, collectMoveRows, normaliseSelection } from './plan'
+import { describeTargetWorkspace, listMoveTargets, type MoveTargetSummary } from './receive'
 import { runMove } from './runner'
 import type {
   MoveDirection,
@@ -26,6 +35,7 @@ import type {
   MoveProgress,
   MoveSelection,
   MoveStatus,
+  MoveTargetSnapshot,
 } from './types'
 import { WorkspaceMoveError } from './types'
 
@@ -70,6 +80,75 @@ function remoteOptions(moveId: string) {
   return { apiUrl, apiKey, moveId }
 }
 
+/** The cloud link the destination picker and its plan use, when signed in. */
+function cloudMoveClient(): HttpMoveTargets | null {
+  const apiUrl = getShogoCloudUrl()
+  const apiKey = process.env.SHOGO_API_KEY
+  if (!apiUrl || !apiKey) return null
+  return new HttpMoveTargets({ apiUrl, apiKey })
+}
+
+/**
+ * The workspaces the caller could land a move in (SHO-631).
+ *
+ * A desktop → cloud move is asked of the cloud: the desktop holds none of those
+ * workspaces, so its own table would list the wrong ones. A move that lands on
+ * a desktop lists this instance's workspaces, because here this instance *is*
+ * the target.
+ */
+export async function moveTargetsFor(input: {
+  requesterId: string
+  direction: MoveDirection
+}): Promise<MoveTargetSummary[]> {
+  if (input.direction === 'desktop_to_cloud') {
+    const cloud = cloudMoveClient()
+    return cloud ? cloud.list() : []
+  }
+  return listMoveTargets(prisma, input.requesterId)
+}
+
+/**
+ * What the receiving side knows about a target that already exists, asked of
+ * whichever side holds it.
+ *
+ * The snapshot is an input to the plan rather than something the plan reads:
+ * the desktop cannot see the cloud's storage usage or project names, and a plan
+ * built from `usedBytes: 0` would approve a move the target has no room for.
+ */
+async function targetSnapshotFor(input: {
+  targetWorkspaceId?: string
+  requesterId: string
+}): Promise<MoveTargetSnapshot | undefined> {
+  if (!input.targetWorkspaceId) return undefined
+  const cloud = cloudMoveClient()
+  if (cloud) return cloud.describe(input.targetWorkspaceId)
+  return describeTargetWorkspace(prisma, {
+    workspaceId: input.targetWorkspaceId,
+    userId: input.requesterId,
+  })
+}
+
+/**
+ * v1 of "move into an existing workspace" takes projects only (SHO-631).
+ *
+ * Channels, boards, mailboxes and agent profiles collide with rows the target
+ * already has, and each collision needs its own rule. Saying so at plan time is
+ * better than a move that half lands: the message names what to do instead.
+ */
+export function assertExistingTargetSelection(selection: MoveSelection): void {
+  if (
+    selection.mode !== 'selected' ||
+    selection.conversationIds.length > 0 ||
+    selection.projectIds.length === 0
+  ) {
+    throw new WorkspaceMoveError(
+      'Moving into an existing workspace carries projects only for now: pick the projects to publish and leave channels behind.',
+      400,
+      'workspace_move_existing_projects_only',
+    )
+  }
+}
+
 /**
  * Wire the two ends for a direction. `direction` is from the driver's point of
  * view: `desktop_to_cloud` means this process is the desktop.
@@ -93,9 +172,12 @@ export async function planMove(input: {
   selection: unknown
   targetKind?: 'cloud' | 'desktop'
   targetName?: string
+  targetWorkspaceId?: string
   db?: any
 }): Promise<MovePlan> {
   const selection = normaliseSelection(input.selection)
+  if (input.targetWorkspaceId) assertExistingTargetSelection(selection)
+  const targetSnapshot = await targetSnapshotFor(input)
   const { plan } = await buildMovePlan({
     remote: input.direction === 'cloud_to_desktop' ? planningRemote() : undefined,
     workspaceId: input.workspaceId,
@@ -105,6 +187,8 @@ export async function planMove(input: {
     direction: input.direction,
     targetKind: input.targetKind,
     targetName: input.targetName,
+    targetWorkspaceId: input.targetWorkspaceId,
+    targetSnapshot,
     db: input.db,
   })
   return plan
@@ -118,16 +202,19 @@ export async function createMove(input: {
   selection: unknown
   targetName?: string
   targetKind?: 'cloud' | 'desktop'
+  targetWorkspaceId?: string
   db?: any
 }): Promise<{ move: any; plan: MovePlan }> {
   const db: any = input.db ?? prisma
   const selection = normaliseSelection(input.selection)
+  if (input.targetWorkspaceId) assertExistingTargetSelection(selection)
   const workspace = await db.workspace.findUnique({
     where: { id: input.workspaceId },
     select: { id: true, name: true },
   })
   if (!workspace) throw new WorkspaceMoveError('Workspace not found', 404, 'workspace_not_found')
 
+  const targetSnapshot = await targetSnapshotFor(input)
   const { plan, rows } = await buildMovePlan({
     remote: input.direction === 'cloud_to_desktop' ? planningRemote() : undefined,
     workspaceId: input.workspaceId,
@@ -137,6 +224,8 @@ export async function createMove(input: {
     direction: input.direction,
     targetKind: input.targetKind,
     targetName: input.targetName,
+    targetWorkspaceId: input.targetWorkspaceId,
+    targetSnapshot,
     db,
   })
   if (!plan.quota.ok) {
@@ -157,6 +246,10 @@ export async function createMove(input: {
       status: 'planning',
       sourceWorkspaceId: input.workspaceId,
       sourceName: workspace.name,
+      // A move into an existing workspace knows its target from the start: the
+      // runner skips the create phase entirely, which is what keeps it from
+      // minting the `(moved)` workspace this feature exists to avoid.
+      targetWorkspaceId: input.targetWorkspaceId ?? null,
       targetName: plan.target.name,
       // Persisted so a resume is the same job the plan was built for — see the
       // model comment. `runMoveJob` reads these, never the caller's context.
@@ -240,7 +333,11 @@ async function runMoveJob(
 
   const plan = (row.plan ?? {}) as MovePlan
   const handover = readHandover(row.handover)
-  const selection = (ctx?.selection ?? (row.selection as MoveSelection)) as MoveSelection
+  // Through the normaliser: a resume reads the selection back from the row, and
+  // a move paused by an older SQLite build stored its id lists stringified.
+  // Collecting `projectIds: "[\"p-1\"]"` yielded no rows and failed the move on
+  // its first file manifest instead of resuming it.
+  const selection = normaliseSelection(ctx?.selection ?? row.selection)
   // Identity from the row, never the caller: a resume has no request context.
   const jobContext = moveJobContext(row, ctx)
   const { source, target } = endpointsFor(row.direction as MoveDirection, moveId, db)
@@ -298,6 +395,21 @@ async function runMoveJob(
 }
 
 /**
+ * Which automations a switch flips.
+ *
+ * A whole-workspace move flips everything that travelled. A move that landed in
+ * an existing workspace flips only the selected projects' automations — the rest
+ * of the source keeps running, which is the difference between "this project
+ * moved" and "this workspace moved" (SHO-631).
+ */
+function handoverScopeFor(row: any): { projectIds: string[] | null } {
+  const plan = (row.plan ?? {}) as MovePlan
+  if (!plan?.target?.existing) return { projectIds: null }
+  const projectIds = (plan.selection?.projects ?? []).map((project) => project.id)
+  return { projectIds: projectIds.length ? projectIds : null }
+}
+
+/**
  * The single "Switch over" action. Source first, target second — see
  * `handover.ts` for why the order is the contract.
  */
@@ -316,7 +428,8 @@ export async function switchOverMove(moveId: string, db: any = prisma): Promise<
     {
       source: {
         setEnabled: (input) => source.setEnabled({ ...input, workspaceId: row.sourceWorkspaceId }),
-        markMoved: (targetWorkspaceId) => source.markMoved({ workspaceId: row.sourceWorkspaceId, targetWorkspaceId }),
+        markMoved: (targetWorkspaceId, projectIds) =>
+          source.markMoved({ workspaceId: row.sourceWorkspaceId, targetWorkspaceId, projectIds }),
       },
       target: {
         setEnabled: (input) => target.setEnabled({ ...input, workspaceId: row.targetWorkspaceId }),
@@ -324,6 +437,7 @@ export async function switchOverMove(moveId: string, db: any = prisma): Promise<
     },
     handover,
     row.targetWorkspaceId,
+    handoverScopeFor(row),
   )
   await db.workspaceMove.update({ where: { id: moveId }, data: { switchedOverAt: new Date() } })
 }
@@ -340,13 +454,15 @@ export async function switchBackMove(moveId: string, db: any = prisma): Promise<
     {
       source: {
         setEnabled: (input) => source.setEnabled({ ...input, workspaceId: row.sourceWorkspaceId }),
-        markMoved: (targetWorkspaceId) => source.markMoved({ workspaceId: row.sourceWorkspaceId, targetWorkspaceId }),
+        markMoved: (targetWorkspaceId, projectIds) =>
+          source.markMoved({ workspaceId: row.sourceWorkspaceId, targetWorkspaceId, projectIds }),
       },
       target: {
         setEnabled: (input) => target.setEnabled({ ...input, workspaceId: row.targetWorkspaceId }),
       },
     },
     handover,
+    handoverScopeFor(row),
   )
   await db.workspaceMove.update({ where: { id: moveId }, data: { switchedOverAt: null } })
 }

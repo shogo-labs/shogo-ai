@@ -445,19 +445,24 @@ test.describe.serial("SHO-215 — OS file drops in the IDE", () => {
     await expect(page.getByText("Drop to upload")).toHaveCount(0)
   })
 
-  test("a file over 25 MB is skipped by name and the rest still upload", async () => {
+  test("a file over 25 MB lands in local mode — there is no drop ceiling", async () => {
+    // SHO-627: `dropFileLimit` is `undefined` for a local-mode workspace, so the
+    // 25 MB base64-over-JSON ceiling skips nothing and the bytes are streamed
+    // to this machine's disk instead (`svc.uploadFile`). Cloud keeps 25 MB —
+    // that half is covered by `apps/mobile/lib/__tests__/upload-limits.test.ts`.
+    const big = "x".repeat(26 * 1024 * 1024)
     await dropOsFiles(page, row("notes"), [
-      { path: "too-big.bin", content: "x".repeat(26 * 1024 * 1024) },
+      { path: "big.bin", content: big },
       { path: "small.txt", content: "small" },
     ])
 
-    await expect(page.getByText(/too-big\.bin is larger than 25 MB — skipped/).first()).toBeVisible({
-      timeout: 30_000,
-    })
     await expect
       .poll(async () => (await readFile("notes/small.txt"))?.content, { timeout: 30_000 })
       .toBe("small")
-    expect(await exists("notes/too-big.bin")).toBe(false)
+    await expect
+      .poll(async () => (await readFile("notes/big.bin"))?.bytes, { timeout: 120_000 })
+      .toBe(big.length)
+    await expect(page.getByText(/larger than .*— skipped/)).toHaveCount(0)
   })
 
   test("dragging a tree row onto a folder still moves it, with no upload", async () => {

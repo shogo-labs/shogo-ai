@@ -50,6 +50,8 @@
 
 import { describeObject, type ArchiveRef } from './archive-ref'
 import type { MetalConfig } from './config'
+import { archiveBodySha256, archiveBodySize, type ArchiveBody } from './archive-body'
+import { quarantinedCopy, quarantineDailyCap, type QuarantineBookkeeping } from './quarantine'
 import { conditionalPutObject, copyObject, type S3Target } from './s3-conditional'
 import { workspaceS3 } from './workspace-archive'
 
@@ -301,14 +303,23 @@ export async function describeProjectDataArchive(
 /** Park bytes we would not write, so an operator can still recover them. */
 async function quarantine(
   projectId: string,
-  bytes: Uint8Array,
+  bytes: ArchiveBody,
   cfg: MetalConfig,
+  bookkeeping?: QuarantineBookkeeping,
 ): Promise<string | null> {
   const s3 = workspaceS3(cfg)
   if (!s3) return null
   const key = dataQuarantineKey(projectId)
-  await s3.client.write(key, bytes, { type: 'application/gzip' })
-  return key
+  return quarantinedCopy({
+    projectId,
+    kind: 'data',
+    body: { size: archiveBodySize(bytes), sha256: () => archiveBodySha256(bytes) },
+    key,
+    write: (k) => s3.client.write(k, bytes, { type: 'application/gzip' }).then(() => {}),
+    state: bookkeeping?.state,
+    onChange: bookkeeping?.onChange,
+    dailyCap: quarantineDailyCap(cfg),
+  })
 }
 
 /**
@@ -322,17 +333,18 @@ async function quarantine(
  */
 export async function uploadProjectDataGuarded(
   projectId: string,
-  bytes: Uint8Array,
-  opts: { lineage: DataLineage; preserveOnRefusal?: boolean },
+  bytes: ArchiveBody,
+  opts: { lineage: DataLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
   cfg: MetalConfig,
 ): Promise<DataWriteOutcome> {
-  if (bytes.byteLength > DATA_MAX_BYTES) {
-    return { status: 'too-large', bytes: bytes.byteLength, limit: DATA_MAX_BYTES }
+  const size = archiveBodySize(bytes)
+  if (size > DATA_MAX_BYTES) {
+    return { status: 'too-large', bytes: size, limit: DATA_MAX_BYTES }
   }
 
   const plan = planDataWrite(opts.lineage)
   if (plan.action === 'refuse') {
-    const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg) : null
+    const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg, opts.quarantine) : null
     return { status: 'refused', reason: plan.reason, quarantineKey: qkey }
   }
 
@@ -347,7 +359,7 @@ export async function uploadProjectDataGuarded(
   if (plan.action === 'create-only') {
     const s3 = workspaceS3(cfg)
     if (s3 && (await s3.client.file(dataArchiveKey(projectId)).exists())) {
-      const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg) : null
+      const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg, opts.quarantine) : null
       return { status: 'conflict', quarantineKey: qkey, reason: 'raced-create' }
     }
   }
@@ -370,7 +382,7 @@ export async function uploadProjectDataGuarded(
   // The server rejected the precondition, so the archive is not the one this
   // writer descends from and was left alone. A create-only writer losing here
   // simply means the archive now exists — normal during rollout.
-  const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg) : null
+  const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg, opts.quarantine) : null
   return {
     status: 'conflict',
     quarantineKey: qkey,

@@ -12,8 +12,10 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'fs'
+import { readFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import * as tar from 'tar'
 import { PublishedDataSync, createPublishedDataSyncFromEnv } from '../published-data-sync'
 
 const ENV_KEYS = [
@@ -132,7 +134,120 @@ describe('PublishedDataSync.restore', () => {
       }
       const restored = await sync.restore()
       expect(restored).toBe(false)
+      // A missing archive is the first-boot case, not a fault.
+      expect(sync.lastRestoreOutcome).toBe('missing')
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a hard read failure is distinguishable from a missing archive', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pubdata-hard-'))
+    try {
+      const sync = new PublishedDataSync({
+        bucket: 'b',
+        prefix: 'p',
+        localDir: dir,
+        endpoint: 'https://ns.compat.objectstorage.eu-frankfurt-1.oraclecloud.com',
+      }) as any
+      sync.client = {
+        send: async () => {
+          const err: any = new Error('Hostname/IP does not match certificate altnames')
+          err.code = 'ERR_TLS_CERT_ALTNAME_INVALID'
+          throw err
+        },
+      }
+      const restored = await sync.restore()
+      // Before this field existed, both branches answered the same `false` and
+      // "the archive is unreadable" was invisible in every plane.
+      expect(restored).toBe(false)
+      expect(sync.lastRestoreOutcome).toBe('failed')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a successful restore reports itself', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pubdata-ok-'))
+    const src = mkdtempSync(join(tmpdir(), 'pubdata-ok-src-'))
+    try {
+      mkdirSync(join(src, 'prisma'), { recursive: true })
+      writeFileSync(join(src, 'prisma', 'dev.db'), 'sqlite-state')
+      const archive = join(src, 'data.tar.gz')
+      await tar.create({ gzip: true, file: archive, cwd: src, portable: true }, ['prisma/dev.db'])
+      const payload = await readFile(archive)
+
+      const sync = new PublishedDataSync({ bucket: 'b', prefix: 'p', localDir: dir }) as any
+      sync.client = { send: async () => ({ Body: { transformToByteArray: async () => payload } }) }
+
+      expect(await sync.restore()).toBe(true)
+      expect(sync.lastRestoreOutcome).toBe('restored')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(src, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('PublishedDataSync flush failure accounting', () => {
+  test('consecutive flush failures accumulate and reset on success', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pubdata-flush-'))
+    const logs: string[] = []
+    const realError = console.error
+    try {
+      mkdirSync(join(dir, 'prisma'), { recursive: true })
+      writeFileSync(join(dir, 'prisma', 'dev.db'), 'sqlite-state')
+
+      const sync = new PublishedDataSync({ bucket: 'b', prefix: 'p', localDir: dir }) as any
+      sync.client = {
+        send: async () => {
+          const err: any = new Error('Hostname/IP does not match certificate altnames')
+          err.code = 'ERR_TLS_CERT_ALTNAME_INVALID'
+          throw err
+        },
+      }
+      console.error = (...args: unknown[]) => void logs.push(args.map(String).join(' '))
+
+      expect(await sync.flush()).toBe(false)
+      expect(sync.consecutiveFlushFailures).toBe(1)
+      expect(await sync.flush()).toBe(false)
+      expect(sync.consecutiveFlushFailures).toBe(2)
+      // The alert's match string, and the count that separates a blip from
+      // "nothing has persisted since publish".
+      expect(logs.some((l) => l.includes('[PublishedDataSync] flush() failed (consecutive=2)'))).toBe(true)
+      expect(logs.some((l) => l.includes('ERR_TLS_CERT_ALTNAME_INVALID') || l.includes('certificate altnames'))).toBe(true)
+
+      // A PUT that works clears the streak.
+      sync.client = { send: async () => ({}) }
+      expect(await sync.flush()).toBe(true)
+      expect(sync.consecutiveFlushFailures).toBe(0)
+    } finally {
+      console.error = realError
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('the init line names the transport the client actually uses', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pubdata-init-'))
+    const logs: string[] = []
+    const realLog = console.log
+    try {
+      console.log = (...args: unknown[]) => void logs.push(args.map(String).join(' '))
+      new PublishedDataSync({
+        bucket: 'shogo-published-data-staging',
+        prefix: 'august-29th-celebration-portal',
+        localDir: dir,
+        endpoint: 'https://ns.compat.objectstorage.eu-frankfurt-1.oraclecloud.com',
+      })
+      console.log = realLog
+      const init = logs.find((l) => l.includes('Initialized for')) ?? ''
+      // One grep answers "is this pod addressing the endpoint path-style?" —
+      // virtual-hosted addressing against OCI is the cert failure this class
+      // spent days misreading.
+      expect(init).toContain('pathStyle=true')
+      expect(init).toContain('endpoint=ns.compat.objectstorage.eu-frankfurt-1.oraclecloud.com')
+    } finally {
+      console.log = realLog
       rmSync(dir, { recursive: true, force: true })
     }
   })

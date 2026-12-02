@@ -7,7 +7,7 @@
  * recent personal chat, creating one when they have none.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
-import { ActivityIndicator, AppState, Platform, Pressable, Text, View, useWindowDimensions } from "react-native"
+import { AppState, Platform, Pressable, Text, View, useWindowDimensions } from "react-native"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { useRouter } from "expo-router"
 import { observer } from "mobx-react-lite"
@@ -69,11 +69,17 @@ import { PlansPanel } from "../project/panels/PlansPanel"
 import { ShareFileProvider, type ShareFileTarget } from "../chat/share-file-context"
 import { ShareFileView } from "../chat/ShareFileViewer"
 import { WorkspaceFileViewer } from "./WorkspaceFileViewer"
+import { buildWorkingSetDockPanel, useWorkingSetRevision } from "./WorkingSetDockPanel"
 import { useFileLinkArrival } from "./use-file-link-arrival"
 import { filePaneTarget } from "../chat/remote-project-paths"
 import { projectAgentProxyBase } from "../../lib/agent-proxy-base"
 import { ProjectSidePane } from "../team-chat/ProjectSidePane"
 import { TaskThreadPaneHost } from "../chat/task/TaskThreadPaneHost"
+import {
+  SidePaneResizeHandle,
+  SIDE_PANE_CHAT_MIN_WIDTH,
+  useSidePaneWidth,
+} from "../layout/SidePaneResizer"
 import type { RestoreDraftRequest } from "../chat/ChatInput"
 import { NativePhoneSheet } from "../phone/NativePhoneSheet"
 import { PersonalAgentHeader } from "../personal/PersonalAgentHeader"
@@ -81,16 +87,31 @@ import { PersonalAgentMobileHeader } from "../personal/PersonalAgentMobileHeader
 import { BuddyLookSheet } from "../personal/BuddyLookSheet"
 import { useWelcomeMessage } from "../personal/useWelcomeMessage"
 import { buildDefaultProfileActions } from "../personal/ProfileActionMenu"
-import type { BuddyState } from "../island/buddy/engine"
+import type { BuddyState } from "../island/buddy/buddy-state"
 import { useMobileWorkspaceChrome } from "../layout/MobileWorkspaceChromeContext"
 import {
   publishCurrentWorkspaceSession,
   publishWorkspaceSessionScopeChanged,
   subscribeWorkspaceSessionScopeChanged,
 } from "./workspace-agent-session-bus"
+import { Spinner } from '@/components/ui/spinner'
 
 /** Wide enough to show a project beside the chat (same as team chat's side pane). */
 const PROJECT_SIDE_PANE_MIN_WIDTH = 1024
+/** Share of the row a right-hand pane takes until the user drags it. */
+const SIDE_PANE_DEFAULT_RATIO = 0.45
+/** Narrowest a plan or project pane may be dragged (team chat's project pane floor). */
+const SIDE_PANE_MIN_WIDTH = 420
+/** The file pane opens on a wider canvas, so it tolerates a narrower column. */
+const FILE_SIDE_PANE_MIN_WIDTH = 320
+
+/**
+ * How far below the top inset `MobileWorkspaceShell`'s floating chrome reaches:
+ * it places its menu (left) and notification bell (right) buttons — `h-11`, so
+ * 44 pt tall — at `insets.top + 10`, which puts their bottom edge at 54 pt.
+ * Phone content that has to stay clear of them adds this to `insets.top`.
+ */
+const SHELL_CHROME_ROW_BOTTOM = 10 + 44
 
 interface ProjectPaneState extends OpenProjectPaneRequest {
   /** Changes on every open so a new request re-targets the pane. */
@@ -207,6 +228,10 @@ export const WorkspaceAgentChatScreen = observer(
     const usesMobileWorkspaceChrome = useMobileWorkspaceChrome()
     const insets = useSafeAreaInsets()
     const { width, height } = useWindowDimensions()
+    // Measured width of the row the right-hand panes open into — the window
+    // without the app's sidebar — so dragging a pane can never starve the chat.
+    const [rowWidth, setRowWidth] = useState(0)
+    const [taskThreadPaneWidth, setTaskThreadPaneWidth] = useState<number | null>(null)
     const [projectPane, setProjectPane] = useState<ProjectPaneState | null>(null)
     const [planPane, setPlanPane] = useState<PlanPaneState | null>(null)
     const [filePane, setFilePane] = useState<FilePaneState | null>(null)
@@ -535,6 +560,43 @@ export const WorkspaceAgentChatScreen = observer(
     }, [sessionId])
 
     const hasSidePane = width >= PROJECT_SIDE_PANE_MIN_WIDTH && !usesMobileWorkspaceChrome
+    // Plan, file and project panes each remember their own width (SHO-569).
+    // They share the one right-hand slot, so each may be as wide as the row
+    // minus the chat column and minus the task-thread pane when that is open.
+    const measuredWidth = rowWidth || width
+    const paneDefaultWidth = Math.max(
+      SIDE_PANE_MIN_WIDTH,
+      Math.round(measuredWidth * SIDE_PANE_DEFAULT_RATIO),
+    )
+    const paneMaxWidth = measuredWidth - SIDE_PANE_CHAT_MIN_WIDTH - (taskThreadPaneWidth ?? 0)
+    const planPaneWidth = useSidePaneWidth({
+      storageKey: "shogo.workspaceChat.planPaneWidth",
+      defaultWidth: paneDefaultWidth,
+      minWidth: SIDE_PANE_MIN_WIDTH,
+      maxWidth: paneMaxWidth,
+    })
+    const filePaneWidth = useSidePaneWidth({
+      storageKey: "shogo.workspaceChat.filePaneWidth",
+      defaultWidth: paneDefaultWidth,
+      minWidth: FILE_SIDE_PANE_MIN_WIDTH,
+      maxWidth: paneMaxWidth,
+    })
+    const projectPaneWidth = useSidePaneWidth({
+      storageKey: "shogo.workspaceChat.projectPaneWidth",
+      defaultWidth: paneDefaultWidth,
+      minWidth: SIDE_PANE_MIN_WIDTH,
+      maxWidth: paneMaxWidth,
+    })
+    // The dock re-renders a panel's body only when its `revision` changes (it
+    // ignores `render`, see `panelsObservablyEqual`), so the Working set's
+    // revision has to follow what its chips show — above all which project the
+    // side pane holds, which no other observable field carries.
+    const workingSetRevision = useWorkingSetRevision({
+      attachments,
+      focusedProjectId,
+      hasSidePane,
+      paneProjectId: projectPane?.projectId ?? null,
+    })
     // Plan, project, and file panes share one slot: opening any of them closes the others.
     const openProjectPane = useCallback((request: OpenProjectPaneRequest) => {
       setPlanPane(null)
@@ -797,7 +859,7 @@ export const WorkspaceAgentChatScreen = observer(
             </>
           ) : loadingView === "spinner" ? (
             <>
-              <ActivityIndicator />
+              <Spinner />
               <Text className="mt-3 text-sm text-muted-foreground">
                 Preparing Workspace Agent Chat…
               </Text>
@@ -821,6 +883,43 @@ export const WorkspaceAgentChatScreen = observer(
     const projectName = (projectId: string) =>
       projects.all.find((project: any) => project.id === projectId)?.name ??
       `Project ${projectId.slice(0, 8)}`
+    /**
+     * A working-set project opens beside this chat on a wide screen, in the same
+     * slot a thread's agent uses (SHO-427) — the chat stays mounted and the URL
+     * does not change. Phones have no side slot, so their chip keeps opening the
+     * scope sheet and "Open" still goes to the project page.
+     */
+    const openWorkingSetProject = (projectId: string) => {
+      if (!hasSidePane) return false
+      openProjectPane({
+        projectId,
+        name: projectName(projectId),
+        tab: "canvas",
+      })
+      return true
+    }
+    const pressWorkingSetChip = (projectId: string) => {
+      // The project already in the pane: a second press puts it away.
+      if (projectPane?.projectId === projectId) {
+        closeProjectPane()
+        return
+      }
+      openWorkingSetProject(projectId)
+    }
+    const openProjectFromSheet = (projectId: string) => {
+      if (!openWorkingSetProject(projectId)) {
+        router.push({
+          pathname: "/(app)/projects/[id]",
+          params: {
+            id: projectId,
+            chatSessionId: sessionId,
+            chatScope: "workspace",
+          },
+        } as any)
+        return
+      }
+      setScopeSheetOpen(false)
+    }
     const attachableProjects = projects.all.filter(
       (project: any) =>
         project.workspaceId === workspace.id &&
@@ -882,6 +981,9 @@ export const WorkspaceAgentChatScreen = observer(
           sessionId,
           attachment.projectId,
         )
+        // The project left the working set, so the pane showing it has nothing
+        // left to describe (SHO-427).
+        if (projectPane?.projectId === attachment.projectId) closeProjectPane()
         publishWorkspaceSessionScopeChanged(workspace.id, sessionId)
       } catch {
         setAttachments((current) =>
@@ -982,12 +1084,65 @@ export const WorkspaceAgentChatScreen = observer(
       )
     ) : null
 
+    // Width the task-thread pane has to leave free: whichever right-hand pane
+    // is open beside the chat. They share one slot, so at most one is open.
+    const openRightPaneWidth = !hasSidePane
+      ? 0
+      : plansPanel
+        ? planPaneWidth.width
+        : filePaneContent
+          ? filePaneWidth.width
+          : activePane
+            ? projectPaneWidth.width
+            : 0
+
+    // The Working set is a chat-dock panel now, on desktop and phone alike
+    // (SHO-484) — one "Working set" card above the composer instead of a row
+    // between the header and the transcript. Its chips keep SHO-427's split:
+    // a side-pane press selects the pane, a phone press opens the project.
+    const workingSetDockPanels =
+      attachments.length > 0
+        ? [
+            buildWorkingSetDockPanel({
+              attachments,
+              focusedProjectId,
+              projectName,
+              hasSidePane,
+              paneProjectId: activePane?.projectId ?? null,
+              onPressChip: hasSidePane
+                ? pressWorkingSetChip
+                : openProjectFromSheet,
+              onManage: () => setScopeSheetOpen(true),
+              revision: workingSetRevision,
+            }),
+          ]
+        : undefined
+
     return (
       <PlanStreamProvider>
       <ShareFileProvider open={openShareFile}>
-      <View className="flex-1 flex-row bg-background">
+      <View
+        className="flex-1 flex-row bg-background"
+        onLayout={(e) => setRowWidth(Math.round(e.nativeEvent.layout.width))}
+      >
       <View className="min-w-0 flex-1 bg-background">
-        {usesMobileWorkspaceChrome ? (
+        {header ? (
+          // Opened from a team chat message: the way back up (`#shogo-dev ›
+          // Thread › Shogo · session`) is this screen's header — the companion
+          // identity block below sits it out, the way a project agent's session
+          // shows nothing above its trail (SHO-438). On a phone the trail is
+          // the first thing in normal flow, so it only clears the shell's
+          // floating menu (left) and bell (right) row.
+          <View
+            style={
+              usesMobileWorkspaceChrome
+                ? { paddingTop: insets.top + SHELL_CHROME_ROW_BOTTOM }
+                : undefined
+            }
+          >
+            {header}
+          </View>
+        ) : usesMobileWorkspaceChrome ? (
           <PersonalAgentMobileHeader
             profile={profile}
             actions={profileActions}
@@ -1001,22 +1156,20 @@ export const WorkspaceAgentChatScreen = observer(
             compact
           />
         )}
-        {header ? (
-          // Opened from a team chat message: the trail back. On phones the
-          // floating header needs the same clearance the content below gets.
-          <View style={usesMobileWorkspaceChrome ? { paddingTop: insets.top + 112 } : undefined}>
-            {header}
-          </View>
-        ) : null}
         {usesMobileWorkspaceChrome &&
         !header &&
-        ((isPersonalWorkspace && showWelcome) || attachments.length > 0) ? (
+        isPersonalWorkspace &&
+        showWelcome ? (
           // `PersonalAgentMobileHeader` floats above this content instead of
-          // reserving layout space, so the welcome card / working-set chip —
-          // the first normal-flow content on this screen — need their own
-          // clearance to avoid starting underneath the avatar/name
-          // cluster (and the shell's floating menu/bell buttons).
-          <View style={{ height: insets.top + 112 }} />
+          // reserving layout space, so the welcome card — the first normal-flow
+          // content on this screen — needs its own clearance to avoid starting
+          // underneath the avatar/name cluster (and the shell's floating
+          // menu/bell buttons). The transcript below clears the same header
+          // itself (`phoneTranscriptTopPadding`), so only the card needs this.
+          <View
+            testID="workspace-welcome-clearance"
+            style={{ height: insets.top + 112 }}
+          />
         ) : null}
         {linkError ? (
           <View
@@ -1079,31 +1232,6 @@ export const WorkspaceAgentChatScreen = observer(
             </View>
           </View>
         ) : null}
-        {attachments.length > 0 ? (
-          <View className="mx-auto w-full max-w-[760px] flex-row items-center gap-2 px-4 pb-2 pt-3">
-            <Text className="text-xs font-medium text-muted-foreground">
-              Working set
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Manage project scope"
-              onPress={() => setScopeSheetOpen(true)}
-              className="max-w-[190px] rounded-full border border-border bg-card px-2.5 py-1 active:bg-muted"
-            >
-              <Text
-                className="text-xs font-medium text-foreground"
-                numberOfLines={1}
-              >
-                {projectName(focusedProjectId ?? attachments[0].projectId)}
-              </Text>
-            </Pressable>
-            {attachments.length > 1 ? (
-              <Text className="text-xs text-muted-foreground">
-                +{attachments.length - 1}
-              </Text>
-            ) : null}
-          </View>
-        ) : null}
         <View className="min-h-0 flex-1">
           <ChatPanel
             featureId={null}
@@ -1131,6 +1259,7 @@ export const WorkspaceAgentChatScreen = observer(
             className="flex-1"
             isActive
             ownsPlanStream
+            dockPanels={workingSetDockPanels}
             phoneTranscriptTopPadding={
               usesMobileWorkspaceChrome ? "floating-agent" : "chrome"
             }
@@ -1194,16 +1323,12 @@ export const WorkspaceAgentChatScreen = observer(
                       <Text className="text-xs text-destructive">Detach</Text>
                     </Pressable>
                     <Pressable
-                      onPress={() =>
-                        router.push({
-                          pathname: "/(app)/projects/[id]",
-                          params: {
-                            id: attachment.projectId,
-                            chatSessionId: sessionId,
-                            chatScope: "workspace",
-                          },
-                        } as any)
-                      }
+                      onPress={() => openProjectFromSheet(attachment.projectId)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${projectName(
+                        attachment.projectId,
+                      )}`}
+                      testID={`scope-open-${attachment.projectId}`}
                       className="rounded-lg px-2.5 py-1.5 active:bg-muted"
                     >
                       <Text className="text-xs text-primary">Open</Text>
@@ -1290,20 +1415,53 @@ export const WorkspaceAgentChatScreen = observer(
         ) : null}
       </View>
       {hasSidePane && plansPanel ? (
-        <View className="w-[45%] min-w-[420px] border-l border-border" testID="workspace-plan-pane">
+        <View
+          className="relative shrink-0 border-l border-border"
+          style={{ width: planPaneWidth.width }}
+          testID="workspace-plan-pane"
+        >
+          <SidePaneResizeHandle
+            width={planPaneWidth.width}
+            minWidth={SIDE_PANE_MIN_WIDTH}
+            maxWidth={paneMaxWidth}
+            onResize={planPaneWidth.setWidth}
+            onResizeEnd={planPaneWidth.commit}
+            onReset={planPaneWidth.reset}
+          />
           {plansPanel}
         </View>
       ) : null}
       {hasSidePane && filePane ? (
         <View
-          className="w-[45%] min-w-[420px] border-l border-border"
+          className="relative shrink-0 border-l border-border"
+          style={{ width: filePaneWidth.width }}
           testID={filePane.kind === "share" ? "workspace-share-file-pane" : "workspace-file-pane"}
         >
+          <SidePaneResizeHandle
+            width={filePaneWidth.width}
+            minWidth={FILE_SIDE_PANE_MIN_WIDTH}
+            maxWidth={paneMaxWidth}
+            onResize={filePaneWidth.setWidth}
+            onResizeEnd={filePaneWidth.commit}
+            onReset={filePaneWidth.reset}
+          />
           {filePaneContent}
         </View>
       ) : null}
       {activePane ? (
-        <View className="w-[45%] min-w-[420px] border-l border-border" testID="workspace-project-pane">
+        <View
+          className="relative shrink-0 border-l border-border"
+          style={{ width: projectPaneWidth.width }}
+          testID="workspace-project-pane"
+        >
+          <SidePaneResizeHandle
+            width={projectPaneWidth.width}
+            minWidth={SIDE_PANE_MIN_WIDTH}
+            maxWidth={paneMaxWidth}
+            onResize={projectPaneWidth.setWidth}
+            onResizeEnd={projectPaneWidth.commit}
+            onReset={projectPaneWidth.reset}
+          />
           <ProjectSidePane
             key={`${activePane.projectId}:${activePane.chatSessionId ?? ""}:${activePane.nonce}`}
             projectId={activePane.projectId}
@@ -1317,7 +1475,11 @@ export const WorkspaceAgentChatScreen = observer(
       ) : null}
       {/* The thread a pressed background task runs in — beside the chat on
           desktop, in a sheet on phones. Never replaces this chat. */}
-      <TaskThreadPaneHost />
+      <TaskThreadPaneHost
+        containerWidth={measuredWidth}
+        reservedWidth={openRightPaneWidth}
+        onWidthChange={setTaskThreadPaneWidth}
+      />
       </View>
       </ShareFileProvider>
       </PlanStreamProvider>

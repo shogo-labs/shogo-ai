@@ -5,14 +5,14 @@ import { Modal, Pressable, ScrollView, Text, View } from "react-native"
 import { useBuddyLook } from "../../contexts/buddy-look"
 import { useIslandAccent } from "../island/island-accent"
 import { BuddyCustomizer } from "../island/buddy/BuddyCustomizer"
-import type { BuddyLook } from "../island/buddy/look"
+import type { BuddyPresetId } from "../island/buddy/look"
 import { NativePhoneSheet } from "../phone/NativePhoneSheet"
 import { usePhoneLayout } from "../../lib/native-phone-layout"
 
 /** Edit a look other than the signed-in user's (an agent's, say). Without it the sheet edits your own Shogo. */
 export interface BuddyLookTarget {
-  look: BuddyLook
-  onChange: (look: BuddyLook) => void
+  look: BuddyPresetId
+  onChange: (look: BuddyPresetId) => void
   error?: string
   /** Sheet title; defaults to "Dress up your Shogo". */
   title?: string

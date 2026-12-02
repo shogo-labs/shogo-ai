@@ -22,6 +22,7 @@
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.37",
     "@ai-sdk/openai-compatible": "^2.0.41",
+    "@aiden0z/pptx-renderer": "1.4.0",
     "@aws-sdk/client-s3": "^3.975.0",
     "@aws-sdk/client-ses": "^3.700.0",
     "@aws-sdk/s3-request-presigner": "^3.700.0",
@@ -58,13 +59,17 @@
     "ai": "^6.0.73",
     "better-auth": "^1.2.8",
     "croner": "^10.0.1",
+    "docx-preview": "0.4.1",
     "fflate": "^0.8.2",
     "hono": "^4.7.10",
+    "imapflow": "^1.2.10",
     "ioredis": "^5.10.1",
+    "jszip": "3",
     "livekit-server-sdk": "^2.19.1",
     "nanoid": "^5.0.9",
     "nodemailer": "^8.0.3",
     "pg": "^8.13.1",
+    "postal-mime": "^4.2.1",
     "prisma-adapter-bun-sqlite": "^0.7.1",
     "stripe": "^20.2.0",
     "tar": "^7.4.3",
@@ -76,6 +81,7 @@
     "@types/nodemailer": "^7.0.11",
     "@types/pg": "^8.16.0",
     "bun-types": "^1.3.6",
+    "openai": "^6.26.0",
     "prisma": "^7.3.0",
     "typescript": "^6.0.2"
   }

@@ -266,6 +266,66 @@ describe('GET/POST /api/workspaces/:workspaceId/agent-proxy/*', () => {
     expect(capturedInit.headers.get('x-runtime-token')).toBe('mock-workspace-runtime-token')
   })
 
+  test('forwards a media range and answers 206 with the range headers, like the project route (SHO-625)', async () => {
+    let capturedUrl = ''
+    let capturedInit: any = null
+    store.fetchImpl = async (url, init) => {
+      capturedUrl = url
+      capturedInit = init
+      return new Response(new Uint8Array([0x89]), {
+        status: 206,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-length': '1',
+          'content-range': 'bytes 0-0/14000000',
+          'accept-ranges': 'bytes',
+          etag: '"v1"',
+        },
+      })
+    }
+
+    const app = buildApp()
+    const res = await app.fetch(
+      new Request(
+        'http://x/api/workspaces/ws-1/agent-proxy/agent/workspace/download//Users/me/clip.mp4',
+        { headers: { range: 'bytes=0-0', 'if-range': '"v1"', accept: 'video/mp4' } },
+      ),
+    )
+
+    // The runtime must see the range: without it, a probe pulls the whole file
+    // (one 16 MiB-capped tunnel frame) and AVPlayer can never seek.
+    expect(capturedUrl).toBe('http://pod.internal:8080/agent/workspace/download//Users/me/clip.mp4')
+    expect(capturedInit.headers.get('range')).toBe('bytes=0-0')
+    expect(capturedInit.headers.get('if-range')).toBe('"v1"')
+    expect(capturedInit.headers.get('accept')).toBe('video/mp4')
+    expect(capturedInit.headers.get('x-runtime-token')).toBe('mock-workspace-runtime-token')
+
+    // …and the client must see the 206 as a 206, with the headers that make it
+    // a range answer instead of a truncated body.
+    expect(res.status).toBe(206)
+    expect(res.headers.get('content-range')).toBe('bytes 0-0/14000000')
+    expect(res.headers.get('accept-ranges')).toBe('bytes')
+    expect(res.headers.get('content-type')).toBe('video/mp4')
+    expect(res.headers.get('etag')).toBe('"v1"')
+    expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual([0x89])
+  })
+
+  test('a waking host refusal still carries retry-after through the pass-through (SHO-538)', async () => {
+    store.fetchImpl = async () =>
+      new Response(JSON.stringify({ error: { code: 'workspace_starting' } }), {
+        status: 503,
+        headers: { 'content-type': 'application/json', 'retry-after': '7' },
+      })
+
+    const app = buildApp()
+    const res = await app.fetch(
+      new Request('http://x/api/workspaces/ws-1/agent-proxy/agent/workspace/download/images/a.png'),
+    )
+
+    expect(res.status).toBe(503)
+    expect(res.headers.get('retry-after')).toBe('7')
+  })
+
   test('returns 502 when the pod fetch throws (runtime unreachable)', async () => {
     store.fetchImpl = async () => {
       throw new Error('ECONNREFUSED')

@@ -317,8 +317,9 @@ export function periodToWindow(
   period?: AnalyticsPeriod,
   fromIso?: string,
   toIso?: string,
+  clock?: Date,
 ): { from: Date; to: Date } {
-  const now = new Date()
+  const now = clock ?? new Date()
   if (fromIso && toIso) {
     const from = new Date(fromIso)
     const to = new Date(toIso)
@@ -355,14 +356,20 @@ interface TimeSeriesPoint {
 // Helpers
 // ============================================================================
 
-function periodToDate(period: AnalyticsPeriod): Date {
-  return periodToWindow(period).from
+function periodToDate(period: AnalyticsPeriod, clock?: Date): Date {
+  return periodToWindow(period, undefined, undefined, clock).from
 }
 
-/** Start of a rolling `period` window that ends at `asOf` instead of now. */
+/**
+ * Start of a rolling `period` window that ends at `asOf` instead of now.
+ *
+ * The clock is read once: resolving the window from `asOf` and then subtracting
+ * the gap to "now" would read the wall clock twice, and the two reads drift by
+ * however long the caller takes — a window that shifts under a pinned clock is
+ * how SHO-505 turned a passing suite into a main-red time bomb.
+ */
 function periodStartAsOf(period: AnalyticsPeriod, asOf?: Date): Date {
-  const from = periodToDate(period)
-  return asOf ? new Date(from.getTime() - (Date.now() - asOf.getTime())) : from
+  return periodToDate(period, asOf ?? new Date())
 }
 
 /**
@@ -1260,7 +1267,7 @@ export async function getMemberInsights(
     ...(options.userId ? { memberId: options.userId } : {}),
   }
 
-  const [usageEvents, sessions, workspaceMembers] = await Promise.all([
+  const [usageEvents, sessionIds, workspaceMembers] = await Promise.all([
     prisma.usageEvent.findMany({
       where: usageWhere,
       select: {
@@ -1272,15 +1279,7 @@ export async function getMemberInsights(
         createdAt: true,
       },
     }),
-    prisma.chatSession.findMany({
-      where: {
-        OR: [
-          { workspaceId },
-          { project: { workspaceId } },
-        ],
-      },
-      select: { id: true },
-    }),
+    workspaceSessionIds([workspaceId]),
     prisma.member.findMany({
       where: {
         workspaceId,
@@ -1291,7 +1290,6 @@ export async function getMemberInsights(
     }),
   ])
 
-  const sessionIds = sessions.map((session) => session.id)
   const toolCalls = sessionIds.length === 0
     ? []
     : await prisma.toolCallLog.findMany({
@@ -2544,6 +2542,8 @@ export interface AppVersionAdoptionPoint {
   date: string
   version: string
   channel: ReleaseChannel
+  client: DeviceClient
+  os: DeviceOs
   devices: number
 }
 
@@ -2588,6 +2588,8 @@ export async function getAppVersions(options: { days?: number } = {}): Promise<A
         deviceId: true,
         version: true,
         channel: true,
+        client: true,
+        os: true,
         firstSeenAt: true,
         lastSeenAt: true,
       },
@@ -2600,7 +2602,10 @@ export async function getAppVersions(options: { days?: number } = {}): Promise<A
   const partitioned = partitionRowsByClient(toInstallRows(keys), currentVersions)
   const deployedVersion = deployedAppVersion()
 
-  const byDay = new Map<string, { version: string; channel: ReleaseChannel; devices: Set<string> }>()
+  const byDay = new Map<
+    string,
+    { version: string; channel: ReleaseChannel; client: DeviceClient; os: DeviceOs; devices: Set<string> }
+  >()
   for (const event of events) {
     let cursor = new Date(event.firstSeenAt)
     cursor.setUTCHours(0, 0, 0, 0)
@@ -2611,14 +2616,18 @@ export async function getAppVersions(options: { days?: number } = {}): Promise<A
     // last week should not keep inflating 2.3.5 today.
     const lastDay = new Date(event.lastSeenAt)
     lastDay.setUTCHours(0, 0, 0, 0)
+    const eventClient = (event.client as DeviceClient) || 'desktop'
+    const eventOs = (event.os as DeviceOs) || 'unknown'
     while (cursor <= lastDay) {
       const day = isoDay(cursor)
-      const key = `${day}\u0000${event.version}`
+      const key = `${day}\u0000${eventClient}\u0000${eventOs}\u0000${event.version}`
       let bucket = byDay.get(key)
       if (!bucket) {
         bucket = {
           version: event.version,
           channel: (event.channel as ReleaseChannel) || parseChannel(event.version),
+          client: eventClient,
+          os: eventOs,
           devices: new Set<string>(),
         }
         byDay.set(key, bucket)
@@ -2633,6 +2642,8 @@ export async function getAppVersions(options: { days?: number } = {}): Promise<A
       date: key.slice(0, key.indexOf('\u0000')),
       version: bucket.version,
       channel: bucket.channel,
+      client: bucket.client,
+      os: bucket.os,
       devices: bucket.devices.size,
     }))
     .sort((a, b) => b.date.localeCompare(a.date) || b.devices - a.devices)
@@ -2864,11 +2875,112 @@ export async function getActiveUsersTimeseries(
 }
 
 // ============================================================================
+// Active devices per day
+// ============================================================================
+
+export interface DeviceActivityPoint {
+  date: string
+  /** Distinct devices active that UTC day. */
+  daily: number
+  /** Distinct devices active in the rolling 7 days ending that day. */
+  weekly: number
+  /** Distinct devices active in the rolling 30 days ending that day. */
+  monthly: number
+  byOs: { macos: number; windows: number; linux: number; unknown: number }
+  byClient: { desktop: number; cli: number }
+}
+
+export interface DeviceActivityTimeseries {
+  /** Earliest `day` in the table, or null before the first device is seen. */
+  trackingSince: string | null
+  points: DeviceActivityPoint[]
+}
+
+/**
+ * Devices active per day from `device_active_days`.
+ *
+ * The per-device list only knows each machine's *last* heartbeat, so it can
+ * answer "how many are alive now" but not "how many were alive on 3 November".
+ * This series comes from the day rows the touch path writes (SHO-477).
+ *
+ * Rolling windows read 29 days before the window so the first day it reports
+ * is a full 30-day count, not a partial one. Days with no rows are zero-filled,
+ * so the chart never jumps a gap; only days before the table's first row are
+ * meaningless, and `trackingSince` lets the caller drop them.
+ */
+export async function getDeviceActivityTimeseries(
+  options: { days?: number } = {},
+): Promise<DeviceActivityTimeseries> {
+  const days = Math.min(Math.max(Math.trunc(options.days ?? 30) || 30, 1), 365)
+  const dayMs = 24 * 60 * 60 * 1000
+  const to = new Date()
+  to.setUTCHours(0, 0, 0, 0)
+  const from = new Date(to.getTime() - (days - 1) * dayMs)
+  const lookbackStart = new Date(from.getTime() - 29 * dayMs)
+
+  const [rows, earliest] = await Promise.all([
+    prisma.deviceActiveDay.findMany({
+      where: { day: { gte: isoDay(lookbackStart), lte: isoDay(to) } },
+      select: { deviceId: true, day: true, os: true, client: true, lastSeenAt: true },
+    }),
+    prisma.deviceActiveDay.findFirst({ orderBy: { day: 'asc' }, select: { day: true } }),
+  ])
+
+  // One count per device per day. Two regions can each tag the same
+  // (device, day), so collapse on the newest sighting here rather than in the
+  // query — that keeps `byOs` and `byClient` summing to `daily` by
+  // construction instead of double-counting a device tagged twice.
+  const perDay = new Map<string, Map<string, { os: string; client: string; at: number }>>()
+  for (const row of rows) {
+    const day = String(row.day).slice(0, 10)
+    let devices = perDay.get(day)
+    if (!devices) {
+      devices = new Map()
+      perDay.set(day, devices)
+    }
+    const at = row.lastSeenAt ? new Date(row.lastSeenAt).getTime() : 0
+    const seen = devices.get(row.deviceId)
+    if (seen && seen.at > at) continue
+    devices.set(row.deviceId, { os: row.os ?? 'unknown', client: row.client ?? 'desktop', at })
+  }
+
+  const byDay = new Map<string, Set<string>>()
+  for (const [day, devices] of perDay) byDay.set(day, new Set(devices.keys()))
+
+  const points: DeviceActivityPoint[] = []
+  const cursor = new Date(from)
+  while (cursor <= to) {
+    const date = isoDay(cursor)
+    const devices = perDay.get(date)
+    const byOs = { macos: 0, windows: 0, linux: 0, unknown: 0 }
+    const byClient = { desktop: 0, cli: 0 }
+    for (const device of devices?.values() ?? []) {
+      if (device.os === 'macos' || device.os === 'windows' || device.os === 'linux') byOs[device.os] += 1
+      else byOs.unknown += 1
+      if (device.client === 'cli') byClient.cli += 1
+      else byClient.desktop += 1
+    }
+    points.push({
+      date,
+      daily: devices?.size ?? 0,
+      weekly: rollingUnionSize(byDay, cursor, 7),
+      monthly: rollingUnionSize(byDay, cursor, 30),
+      byOs,
+      byClient,
+    })
+    cursor.setUTCDate(cursor.getUTCDate() + 1)
+  }
+
+  return { trackingSince: earliest?.day ?? null, points }
+}
+
+// ============================================================================
 // Quality & Efficiency Timeseries
 // ============================================================================
 
 export interface QualityTimeseriesPoint {
   date: string
+  /** Prompt-cache hit rate as a percentage (0-100), like every other rate here. */
   cacheHitRatio: number
   costPerMessage: number
   costPerActiveUser: number
@@ -3028,7 +3140,9 @@ export async function getQualityTimeseries(
     const activeUsers = a?.activeUsers ?? 0
     days.push({
       date: key,
-      cacheHitRatio: a ? promptCacheHitRatio(a.cached, a.input, a.cacheWrite) : 0,
+      // `promptCacheHitRatio` is a 0-1 fraction (per-model rows and the
+      // cache-efficiency eval report it that way); this series is 0-100.
+      cacheHitRatio: a ? 100 * promptCacheHitRatio(a.cached, a.input, a.cacheWrite) : 0,
       // A hosting hour is not a message cost: the per-message figure stays on
       // chat spend, while cost per active user is everything the user costs.
       costPerMessage: a && a.messages > 0 ? a.chatSpend / a.messages : 0,
@@ -3328,7 +3442,7 @@ export async function getUsageSummary(
   // Also get tool call counts per user (from ToolCallLog → ChatSession → Project)
   // We aggregate tool calls through the workspace scope if available
   const totalToolCalls = await prisma.toolCallLog.count({
-    where: toolCallWhereFor(scope, since),
+    where: await toolCallWhereFor(scope, since),
   })
 
   const summaries: UsageSummaryEntry[] = [...aggregateMap.values()]
@@ -3392,24 +3506,76 @@ export async function getUsageSummary(
 }
 
 /**
- * `ToolCallLog` has no workspace column: it reaches the workspace through its
- * chat session. A session can belong to a workspace directly (`workspaceId`
- * set, `contextId` null) or through a project, and the old project-only join
- * silently dropped the first kind — so a workspace's tool-call total was
- * low (SHO-140).
+ * The one definition of "this chat session belongs to workspace W" (SHO-598).
+ *
+ * A session belongs to a workspace directly (`workspaceId` set, `contextId`
+ * null — the workspace's own agent chats) or through the project it runs in.
+ * Both kinds count; a project-only join silently dropped the first (SHO-140).
+ *
+ * The rule used to be written as an `OR` across the two relations in every
+ * reader. Prisma renders that as LEFT JOINs plus a post-join `OR`, so Postgres
+ * could not drive the scan from the workspace: it walked every tenant's rows in
+ * the window and joined each one. `tool_call_logs` took 53–119 s in prod that
+ * way; resolving the workspace to its session ids with an indexed subquery
+ * (`chat_sessions.workspaceId`, `projects.workspaceId`) takes 0.39 s warm for
+ * the same window on the same data.
+ *
+ * `UNION ALL` can repeat an id (a session with both a `workspaceId` and a
+ * project `contextId`); every use is inside `IN`, where a duplicate is
+ * harmless, so no `DISTINCT` is paid for on the hot path.
  */
-function toolCallWhereFor(scope: AnalyticsScope, since?: Date): any {
+function workspaceSessionIdUnion(d: SqlDialect, workspaceIds: string[]): string {
+  // Bound per branch: `?` is positional on SQLite, so a placeholder cannot be
+  // reused there the way Postgres reuses `$1`.
+  const idsFor = () => workspaceIds.map((id) => d.bind(id)).join(', ')
+  return 'SELECT "id" FROM "chat_sessions"'
+    + ` WHERE "workspaceId" IN (${idsFor()})`
+    + ' UNION ALL SELECT cs."id" FROM "chat_sessions" cs'
+    + ' JOIN "projects" p ON p."id" = cs."contextId"'
+    + ` WHERE p."workspaceId" IN (${idsFor()})`
+}
+
+/**
+ * The workspace's session ids as a subquery, for a raw-SQL predicate
+ * (`"chatSessionId" IN ${workspaceSessionIdsSql(d, [id])}`).
+ *
+ * An empty scope is not "every workspace": `IN (NULL)` matches nothing, which
+ * is what a reader must return for a scope it was given nothing for.
+ */
+export function workspaceSessionIdsSql(d: SqlDialect, workspaceIds: string[]): string {
+  if (workspaceIds.length === 0) return '(NULL)'
+  return `(${workspaceSessionIdUnion(d, workspaceIds)})`
+}
+
+/**
+ * The same ids as a plain list, for Prisma callers (`chatSessionId: { in: ids }`
+ * / `sessionId: { in: ids }`). Resolve once per read, not per query: the
+ * biggest workspace has ~2.9k sessions, far under both bind limits.
+ */
+export async function workspaceSessionIds(workspaceIds: string[]): Promise<string[]> {
+  if (workspaceIds.length === 0) return []
+  const d = sqlDialect()
+  const rows = await prisma.$queryRawUnsafe<{ id: string }[]>(
+    `SELECT DISTINCT "id" FROM (${workspaceSessionIdUnion(d, workspaceIds)}) ws`,
+    ...d.params,
+  )
+  return rows.map((row) => String(row.id))
+}
+
+/**
+ * `ToolCallLog` has no workspace column: it reaches the workspace through its
+ * chat session, and the session ids come from {@link workspaceSessionIds} —
+ * never a relation `OR` (SHO-598).
+ */
+async function toolCallWhereFor(scope: AnalyticsScope, since?: Date): Promise<any> {
   const where: any = { status: 'complete' }
   if (scope.userId) where.userId = scope.userId
   if (scope.projectId) {
     where.chatSession = { contextId: scope.projectId }
   } else if (scope.workspaceId) {
-    where.chatSession = {
-      OR: [
-        { workspaceId: scope.workspaceId },
-        { project: { workspaceId: scope.workspaceId } },
-      ],
-    }
+    // No sessions is zero tool calls: Prisma answers an empty `in` with a
+    // never-matching predicate, so no second query and no special case.
+    where.chatSessionId = { in: await workspaceSessionIds([scope.workspaceId]) }
   }
   if (since) where.createdAt = { gte: since }
   return where
@@ -3551,7 +3717,7 @@ export async function getUsageDashboard(
         select: { id: true, name: true, email: true, image: true },
       }),
     modelRegistry.resolveModelLabels(models),
-    prisma.toolCallLog.count({ where: toolCallWhereFor(scope, from) }),
+    toolCallWhereFor(scope, from).then((where) => prisma.toolCallLog.count({ where })),
   ])
   const userMap = new Map(users.map((u) => [u.id, u]))
   const labelFor = (model: string, actionType?: string) =>
@@ -4336,11 +4502,20 @@ export async function getChatAnalytics(
 
   // Counted in the database (SHO-311): the page needs four numbers and a daily
   // series, not one row per session plus a per-session message count.
+  //
+  // Every number here is bounded by the period's start (SHO-598): the session
+  // series always was, so an unbounded message count divided all-time messages
+  // by the window's sessions and reported a nonsense average.
+  //
+  // Workspace scope matches sessions by id, the same rule `toolCallWhereFor`
+  // uses (SHO-140): a session belongs to the workspace directly or through its
+  // project. The old project-only `EXISTS` also left workspace-level chats out
+  // of the tile entirely.
   const sessionScope = (d: SqlDialect, alias: string) =>
     scope.projectId
       ? `${alias}."contextId" = ${d.bind(scope.projectId)}`
       : scope.workspaceId
-        ? `EXISTS (SELECT 1 FROM "projects" p WHERE p."id" = ${alias}."contextId" AND p."workspaceId" = ${d.bind(scope.workspaceId)})`
+        ? `${alias}."id" IN ${workspaceSessionIdsSql(d, [scope.workspaceId])}`
         : null
 
   const dayDialect = sqlDialect()
@@ -4351,7 +4526,11 @@ export async function getChatAnalytics(
     countByDay(dayDialect, '"chat_sessions" t', dayConditions),
     (() => {
       const d = sqlDialect()
-      const conditions = [`t."role" = 'user'`, `t."agent" = 'technical'`]
+      const conditions = [
+        `t."role" = 'user'`,
+        `t."agent" = 'technical'`,
+        `t."createdAt" >= ${d.bind(since)}`,
+      ]
       const scoped = sessionScope(d, 'cs')
       if (scoped) conditions.push(scoped)
       return prisma
@@ -4365,12 +4544,14 @@ export async function getChatAnalytics(
     })(),
     (() => {
       const d = sqlDialect()
+      const conditions = [`t."createdAt" >= ${d.bind(since)}`]
       const scoped = sessionScope(d, 'cs')
+      if (scoped) conditions.push(scoped)
       return prisma
         .$queryRawUnsafe<any[]>(
           'SELECT COUNT(*) AS "count" FROM "tool_call_logs" t'
             + ' JOIN "chat_sessions" cs ON cs."id" = t."chatSessionId"'
-            + (scoped ? ` WHERE ${scoped}` : ''),
+            + ` WHERE ${conditions.join(' AND ')}`,
           ...d.params,
         )
         .then((rows) => toNum(rows[0]?.count))
@@ -5095,7 +5276,7 @@ function toolCallFailedSql(d: SqlDialect, column = 'tc."result"'): string {
 /**
  * Tool-call usage and success-rate analytics. Per-tool counts + success rate,
  * overall totals, and a zero-filled daily {calls, errors, successRate} series.
- * Scope-aware via the chat session → project relation.
+ * Scope-aware through the shared workspace session scope (SHO-598).
  */
 export async function getToolCallAnalytics(
   scope: AnalyticsScope = {},
@@ -5108,13 +5289,17 @@ export async function getToolCallAnalytics(
 
   const internal = options.excludeInternal ? await getInternalUserIds() : null
 
-  const from_ = `FROM "tool_call_logs" tc`
+  // The project join is only there for `excludeInternal`, which reads the
+  // project's owner: joining it always would hand the planner a join it cannot
+  // use (SHO-598). The session join stays — every row must still reach a
+  // session to be in scope at all.
+  const fromFor = (withProject: boolean) => `FROM "tool_call_logs" tc`
     + ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"'
-    + ' LEFT JOIN "projects" pj ON pj."id" = cs."contextId"'
+    + (withProject ? ' LEFT JOIN "projects" pj ON pj."id" = cs."contextId"' : '')
   // Same session scope as `toolCallWhereFor`: a session belongs to a workspace
-  // directly or through its project, and the project-only join silently dropped
-  // the first kind (SHO-140). No `status` filter here — an error row is a call
-  // the page counts *and* classifies.
+  // directly or through its project, and the ids come from one indexed
+  // subquery instead of a post-join `OR` (SHO-140, SHO-598). No `status` filter
+  // here — an error row is a call the page counts *and* classifies.
   const conditionsFor = (d: SqlDialect) => {
     const conditions = [
       `tc."createdAt" >= ${d.bind(from)}`,
@@ -5123,13 +5308,14 @@ export async function getToolCallAnalytics(
     if (scope.userId) conditions.push(`tc."userId" = ${d.bind(scope.userId)}`)
     if (scope.projectId) conditions.push(`cs."contextId" = ${d.bind(scope.projectId)}`)
     else if (scope.workspaceId) {
-      conditions.push(`(cs."workspaceId" = ${d.bind(scope.workspaceId)} OR pj."workspaceId" = ${d.bind(scope.workspaceId)})`)
+      conditions.push(`tc."chatSessionId" IN ${workspaceSessionIdsSql(d, [scope.workspaceId])}`)
     }
     if (internal && internal.size > 0) {
       conditions.push(`(pj."createdBy" IS NULL OR pj."createdBy" NOT IN (${[...internal].map((id) => d.bind(id)).join(', ')}))`)
     }
     return conditions
   }
+  const from_ = fromFor(!!internal && internal.size > 0)
 
   const totals = await (async () => {
     const d = sqlDialect()
@@ -5240,6 +5426,8 @@ export interface WorkspaceActivity {
   messages: number
   toolCalls: number
   spendUsd: number
+  /** Part of `spendUsd` from model calls made with a Shogo API key and no project (desktop, CLI, API). */
+  apiSpendUsd: number
 }
 
 /**
@@ -5295,51 +5483,57 @@ export async function getWorkspaceActivityTable(
     return { workspaces: [], total, page, limit }
   }
 
-  const [projectCounts, memberCounts, messageRows, toolRows] = await Promise.all([
+  // A chat belongs to a workspace through its project (`contextId`) or, for a
+  // workspace-context chat (companion, workspace agent), directly through
+  // `chat_sessions.workspaceId` with no `contextId`. Counting only the project
+  // join showed 0 messages for workspaces whose chats are all workspace chats.
+  // Two index-friendly branches (project → sessions, workspace → sessions)
+  // summed per workspace, rather than a COALESCE no index can serve.
+  const perWorkspaceCount = (table: string, sessionFk: string, extraWhere: string) => {
+    const inIds = isSqlite ? `IN (${ids.map(() => '?').join(',')})` : '= ANY($2::text[])'
+    const since$ = isSqlite ? '?' : '$1'
+    const count = isSqlite ? 'CAST(COUNT(t."id") AS INTEGER)' : 'COUNT(t."id")::int'
+    const sql = `
+      SELECT x."wid" AS "wid", ${isSqlite ? 'CAST(SUM(x."n") AS INTEGER)' : 'SUM(x."n")::int'} AS "count" FROM (
+        SELECT p."workspaceId" AS "wid", ${count} AS "n"
+        FROM "${table}" t
+        JOIN "chat_sessions" cs ON cs."id" = t."${sessionFk}"
+        JOIN "projects" p ON p."id" = cs."contextId"
+        WHERE ${extraWhere} t."createdAt" >= ${since$} AND p."workspaceId" ${inIds}
+        GROUP BY p."workspaceId"
+        UNION ALL
+        SELECT cs."workspaceId" AS "wid", ${count} AS "n"
+        FROM "${table}" t
+        JOIN "chat_sessions" cs ON cs."id" = t."${sessionFk}"
+        WHERE ${extraWhere} t."createdAt" >= ${since$} AND cs."contextId" IS NULL AND cs."workspaceId" ${inIds}
+        GROUP BY cs."workspaceId"
+      ) x
+      GROUP BY x."wid"
+    `
+    return isSqlite
+      ? prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(sql, since, ...ids, since, ...ids)
+      : prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(sql, since, ids)
+  }
+  const [projectCounts, memberCounts, messageRows, toolRows, apiSpendRows] = await Promise.all([
     prisma.project.groupBy({ by: ['workspaceId'], where: { workspaceId: { in: ids } }, _count: true }),
     prisma.member.groupBy({ by: ['workspaceId'], where: { workspaceId: { in: ids }, projectId: null }, _count: true }),
-    isSqlite
-      ? prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", CAST(COUNT(cm."id") AS INTEGER) AS "count"
-          FROM "chat_messages" cm
-          JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE cm."role" = 'user' AND cm."agent" = 'technical'
-            AND cm."createdAt" >= ? AND p."workspaceId" IN (${ids.map(() => '?').join(',')})
-          GROUP BY p."workspaceId"
-        `, since, ...ids)
-      : prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", COUNT(cm."id")::int AS "count"
-          FROM "chat_messages" cm
-          JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE cm."role" = 'user' AND cm."agent" = 'technical'
-            AND cm."createdAt" >= $1 AND p."workspaceId" = ANY($2::text[])
-          GROUP BY p."workspaceId"
-        `, since, ids),
-    isSqlite
-      ? prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", CAST(COUNT(tcl."id") AS INTEGER) AS "count"
-          FROM "tool_call_logs" tcl
-          JOIN "chat_sessions" cs ON cs."id" = tcl."chatSessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE tcl."createdAt" >= ? AND p."workspaceId" IN (${ids.map(() => '?').join(',')})
-          GROUP BY p."workspaceId"
-        `, since, ...ids)
-      : prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", COUNT(tcl."id")::int AS "count"
-          FROM "tool_call_logs" tcl
-          JOIN "chat_sessions" cs ON cs."id" = tcl."chatSessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE tcl."createdAt" >= $1 AND p."workspaceId" = ANY($2::text[])
-          GROUP BY p."workspaceId"
-        `, since, ids),
+    perWorkspaceCount('chat_messages', 'sessionId', `t."role" = 'user' AND t."agent" = 'technical' AND`),
+    perWorkspaceCount('tool_call_logs', 'chatSessionId', ''),
+    // Model calls billed with no project: a Shogo API key (the desktop app's
+    // "Shogo Local" key, the CLI, the OpenAI-compatible API). Their messages
+    // live on the caller's machine, so this explains spend with few messages.
+    prisma.usageEvent.groupBy({
+      by: ['workspaceId'],
+      where: { workspaceId: { in: ids }, projectId: null, actionType: 'ai_proxy_completion', createdAt: { gte: since } },
+      _sum: { billedUsd: true },
+    }),
   ])
 
   const projectMap = new Map(projectCounts.map((r) => [r.workspaceId!, toNum(r._count)]))
   const memberMap = new Map(memberCounts.map((r) => [r.workspaceId!, toNum(r._count)]))
   const messageMap = new Map(messageRows.map((r) => [r.wid, toNum(r.count)]))
   const toolMap = new Map(toolRows.map((r) => [r.wid, toNum(r.count)]))
+  const apiSpendMap = new Map(apiSpendRows.map((r) => [r.workspaceId, toNum(r._sum.billedUsd)]))
 
   const result: WorkspaceActivity[] = pageRows.map((w) => ({
     workspaceId: w.id,
@@ -5349,6 +5543,7 @@ export async function getWorkspaceActivityTable(
     messages: messageMap.get(w.id) ?? 0,
     toolCalls: toolMap.get(w.id) ?? 0,
     spendUsd: w.spendUsd,
+    apiSpendUsd: apiSpendMap.get(w.id) ?? 0,
   }))
 
   return { workspaces: result, total, page, limit }

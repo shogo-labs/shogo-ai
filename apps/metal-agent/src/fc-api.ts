@@ -56,7 +56,6 @@ export class FcApi {
 
   private async req(method: string, path: string, body?: unknown): Promise<void> {
     const res = await fetch(`http://localhost${path}`, {
-      // @ts-expect-error - Bun-specific: route this fetch over a Unix socket.
       unix: this.socketPath,
       method,
       headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
@@ -76,7 +75,6 @@ export class FcApi {
 
   private async get<T>(path: string): Promise<T> {
     const res = await fetch(`http://localhost${path}`, {
-      // @ts-expect-error - Bun-specific: route this fetch over a Unix socket.
       unix: this.socketPath,
       method: 'GET',
       headers: { Accept: 'application/json' },
@@ -124,7 +122,10 @@ export class FcApi {
    * around it. `path_on_host` must be the same file the drive was attached with.
    */
   patchDrive(driveId: string, pathOnHost: string) {
-    return this.patch(`/drives/${driveId}`, { path_on_host: pathOnHost })
+    // Firecracker requires `drive_id` in the PATCH body too (it 400s with
+    // "missing field drive_id" otherwise) — the path segment alone is not
+    // enough. SHO-401.
+    return this.patch(`/drives/${driveId}`, { drive_id: driveId, path_on_host: pathOnHost })
   }
 
   /**
@@ -133,8 +134,19 @@ export class FcApi {
    * poll the guest's available/actual sizes — this MUST be set pre-boot, FC
    * refuses to enable stats after InstanceStart. `ballooning=false` skips the
    * device entirely.
+   *
+   * `freePageReporting` asks the guest to report pages as it frees them, so FC
+   * drops them from the host continuously instead of only when the balloon is
+   * inflated — an active VM gets smaller too. Pre-boot only: FC's BalloonUpdate
+   * (PATCH /balloon) takes `amount_mib` alone, so it cannot be switched on later.
    */
-  machineConfig(vcpus: number, memMiB: number, ballooning = true, statsIntervalS = 0) {
+  machineConfig(
+    vcpus: number,
+    memMiB: number,
+    ballooning = true,
+    statsIntervalS = 0,
+    freePageReporting = false,
+  ) {
     return this.put('/machine-config', {
       vcpu_count: vcpus,
       mem_size_mib: memMiB,
@@ -146,6 +158,9 @@ export class FcApi {
             amount_mib: 0,
             deflate_on_oom: true,
             stats_polling_interval_s: Math.max(0, Math.floor(statsIntervalS)),
+            // Only sent when asked for: an older FC that predates the field
+            // rejects the whole PUT, so the default body stays byte-identical.
+            ...(freePageReporting ? { free_page_reporting: true } : {}),
           })
         : undefined,
     )

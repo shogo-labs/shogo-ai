@@ -320,6 +320,19 @@ export class LocalFs implements WorkspaceService {
     await w.close();
   }
 
+  /**
+   * Write a picked `File`/`Blob` straight through `createWritable()`, which
+   * streams it from disk — no in-memory copy, whatever its size (SHO-627).
+   */
+  async uploadFile(path: string, file: Blob): Promise<void> {
+    const { parent, name } = await this.resolve(path, { create: true });
+    if (!name) throw new Error("Invalid path");
+    const handle = await parent.getFileHandle(name, { create: true });
+    const w = await handle.createWritable();
+    await w.write(file as unknown as FileSystemWriteChunkType);
+    await w.close();
+  }
+
   async mkdir(path: string) {
     const parts = path.split("/").filter(Boolean);
     let cur: FileSystemDirectoryHandle = this.root;

@@ -1,0 +1,105 @@
+# =============================================================================
+# Store captures
+# =============================================================================
+# Shoots the App Store / Google Play screenshot set from the shipped app: the web
+# build (`expo export --platform web`) is served as a static SPA, a throwaway
+# local-mode stack is seeded (apps/mobile/store-assets/seed.ts), and Playwright
+# (apps/mobile/store-assets/capture.ts) opens each slide's seeded chat at each
+# device's exact store viewport.
+#
+#   gh workflow run store-captures.yml -f devices=all
+#
+# Because the capture source is the web build, this runs on ubuntu: no Xcode, no
+# simulator, no Android SDK, and it can be re-run from a branch (workflow_dispatch
+# works either way). The raw captures and the rendered `out/` set come back as one
+# artifact; commit them with:
+#
+#   bun run store-assets        # out/<device>/NN.png at the exact store sizes
+#
+# Re-run after any UI change so the listing never shows an old build.
+name: Store captures
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: Which renderers to run
+        type: choice
+        options: [all, ios, ipad, play]
+        default: all
+  # `workflow_dispatch` alone cannot be exercised before this file reaches the
+  # default branch (a dispatch of a workflow that is not on the default branch
+  # is a 404), so the pipeline would merge unproven. The paths filter runs it on
+  # exactly the PRs that can break it — the capture code, the runner, this file.
+  pull_request:
+    paths:
+      - '.github/workflows/store-captures.yml'
+      - 'scripts/ci/store-captures.sh'
+      - 'apps/mobile/store-assets/**'
+
+concurrency:
+  group: store-captures-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  STORE_CAPTURES_API_PORT: '8002'
+  STORE_CAPTURE_PORT: '8010'
+
+jobs:
+  capture:
+    name: Capture and render
+    # Playwright 1.58 has no ubuntu26.04 deps; unpin when @playwright/test supports it
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+
+      - name: Install dependencies
+        # `GITHUB_TOKEN` is required so `@vscode/ripgrep`'s postinstall
+        # authenticates its `api.github.com/repos/microsoft/ripgrep-prebuilt`
+        # lookup; without it GitHub-hosted runners share the 60/hr anonymous
+        # quota. See `scripts/check-ci-bun-install-token.ts`.
+        run: bun install --frozen-lockfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build workspace packages
+        run: bun run build:packages
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Device flags
+        id: flags
+        run: |
+          case "${{ inputs.devices }}" in
+            ios) echo "flags=--ios-6.9" >> "$GITHUB_OUTPUT" ;;
+            ipad) echo "flags=--ipad-13" >> "$GITHUB_OUTPUT" ;;
+            play) echo "flags=--play-phone" >> "$GITHUB_OUTPUT" ;;
+            *) echo "flags=" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Seed, capture and render
+        env:
+          STORE_CAPTURES_STACK: '1'
+          STORE_CAPTURES_DEVICES: ${{ steps.flags.outputs.flags }}
+        run: bash scripts/ci/store-captures.sh
+
+      - name: Upload the set
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: store-captures
+          path: |
+            apps/mobile/store-assets/captures
+            apps/mobile/store-assets/out
+            apps/mobile/store-assets/contact
+            test-results/store-captures/api.log
+          if-no-files-found: warn

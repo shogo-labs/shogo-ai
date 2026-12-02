@@ -1,0 +1,210 @@
+{
+  "$comment": "One entry per slide: the headline above the capture, the app screen it shows, and how the web capture run reaches it. Captures come from the shipped app's own web build (`expo export --platform web`) driven by store-assets/capture.ts — see README.md. `expect` is the text the capture asserts before it shoots, so a slide can never ship a screen that is still loading or the wrong chat.",
+  "devices": {
+    "ios-6.9": {
+      "width": 1290,
+      "height": 2796,
+      "scale": 3,
+      "statusBar": 177,
+      "head": "9.2vw",
+      "bezel": "0.95vw",
+      "radius": "5.6vw",
+      "store": "ios",
+      "capture": "ios-6.9"
+    },
+    "ipad-13": {
+      "width": 2064,
+      "height": 2752,
+      "scale": 2,
+      "statusBar": 48,
+      "head": "8.4vw",
+      "bezel": "1.1vw",
+      "radius": "3.4vw",
+      "store": "ios",
+      "capture": "ipad-13"
+    },
+    "play-phone": {
+      "width": 1080,
+      "height": 1920,
+      "scale": 2.5,
+      "statusBar": 60,
+      "head": "9.2vw",
+      "bezel": "0.95vw",
+      "radius": "5.6vw",
+      "store": "play",
+      "capture": "play-phone"
+    }
+  },
+  "featureGraphic": {
+    "file": "feature-graphic",
+    "width": 1024,
+    "height": 500,
+    "dir": "play"
+  },
+  "slides": [
+    {
+      "id": "hero",
+      "kind": "hero",
+      "headline": "",
+      "screen": "No phone. The rendered 3D buddy the app ships, matted onto the slide's own background.",
+      "component": "apps/mobile/assets/buddy/classic/*.webp (rendered from the same set)"
+    },
+    {
+      "id": "build",
+      "kind": "capture",
+      "headline": "Build apps\njust by asking",
+      "screen": "Personal chat: the ask, the tool rows folded into \"Worked for 2m 14s\", and the reply saying the studio page is built and running. No preview pane in this set — the seed writes chats, not a running project.",
+      "component": "components/chat/ChatPanel.tsx, components/chat/turns/WorkGroup.tsx, components/chat/MarkdownText.tsx",
+      "expect": [
+        "Still Point Yoga is built and running",
+        "Worked for 2m 14s"
+      ]
+    },
+    {
+      "id": "week",
+      "kind": "capture",
+      "headline": "Your whole week,\nsorted in one ask",
+      "screen": "Personal chat: an agent reply with the week as a markdown table, plus the real Google Calendar tool rows.",
+      "component": "components/chat/MarkdownText.tsx, components/chat/ToolCallDisplay.tsx",
+      "expand": true,
+      "expect": [
+        "moved the dentist to Thu",
+        "Investor call"
+      ],
+      "scroll": "top"
+    },
+    {
+      "id": "approve",
+      "kind": "capture",
+      "headline": "Nothing goes out\nwithout your OK",
+      "screen": "Team chat: an agent's drafted email in EmailCard — \"Nothing is sent until someone approves it\" with Send / Edit / Discard.",
+      "component": "components/team-chat/EmailCard.tsx"
+    },
+    {
+      "id": "receipt",
+      "kind": "capture",
+      "headline": "Snap a receipt.\nIt's filed.",
+      "screen": "Chat: a user message with a photo attachment, then the agent's markdown reply and its Google Sheets tool row.",
+      "component": "components/chat/ChatPanel.tsx (photo attachment), components/chat/MarkdownText.tsx",
+      "expand": true,
+      "expect": [
+        "client meals",
+        "Expenses 2026"
+      ],
+      "scroll": "top"
+    },
+    {
+      "id": "trip",
+      "kind": "capture",
+      "headline": "Plan the trip.\nSkip the 40 tabs.",
+      "screen": "Chat: the agent's itinerary in markdown, then the Alfama photo the seeded `file` part renders as a chat image — the same photo part the composer's attachment produces, not the generate-image widget (which needs a live generation).",
+      "component": "components/chat/turns/messageParts.ts, components/chat/MarkdownText.tsx",
+      "expect": [
+        "Belém in the morning",
+        "Sintra"
+      ]
+    },
+    {
+      "id": "numbers",
+      "kind": "capture",
+      "headline": "Know your numbers\nbefore coffee",
+      "screen": "Chat: an agent reply with last week's numbers as a markdown table and the one-line insight.",
+      "component": "components/chat/MarkdownText.tsx",
+      "expect": [
+        "Average order",
+        "Refunds"
+      ],
+      "scroll": "top"
+    },
+    {
+      "id": "voice",
+      "kind": "capture",
+      "headline": "Just say\nwhat you need",
+      "screen": "Chat with the composer mid-dictation: VoiceWaveform while text is being spoken (no voice-mode orb — that overlay is web-only).",
+      "component": "components/chat/useVoiceInput.ts, components/chat/VoiceWaveform.tsx"
+    },
+    {
+      "id": "leads",
+      "kind": "capture",
+      "headline": "Every lead answered\nin minutes",
+      "screen": "Chat: the agent's message, then real Gmail send and Calendar create tool rows and its markdown follow-up.",
+      "component": "components/chat/ToolCallDisplay.tsx, components/chat/MarkdownText.tsx",
+      "expand": true,
+      "expect": [
+        "Dana Kim",
+        "Harbor Dental"
+      ],
+      "scroll": "top"
+    },
+    {
+      "id": "connect",
+      "kind": "capture",
+      "headline": "Connects to the\napps you use",
+      "screen": "Settings → Integrations with the demo workspace's connections really connected.",
+      "component": "components/settings/IntegrationsTab.tsx"
+    },
+    {
+      "id": "wake",
+      "kind": "capture",
+      "headline": "Wake up to\nfinished work",
+      "spare": true,
+      "screen": "Personal chat: the overnight summary as a markdown table.",
+      "component": "components/chat/MarkdownText.tsx",
+      "expect": [
+        "Here’s the night shift",
+        "Support inbox"
+      ],
+      "scroll": "top",
+      "note": "Spare, not dropped for cause: three of the eight slides are already a markdown table (week, numbers, this one), and the buddy picker took this slot as the most on-theme screen we have. Its chat is still seeded, so a future re-shoot can put it back by editing storeOrder alone."
+    },
+    {
+      "id": "buddy",
+      "kind": "capture",
+      "headline": "Pick the buddy\nthat's you",
+      "screen": "The \"Dress up your Shogo\" sheet with the 12 presets, opened from the buddy in a chat's header.",
+      "component": "components/island/buddy/BuddyCustomizer.tsx via components/personal/BuddyLookSheet.tsx",
+      "open": "Personal chat → tap the buddy in the header (\"… profile and settings\") → Change avatar",
+      "chat": "build",
+      "expect": [
+        "Dress up your Shogo",
+        "Classic"
+      ]
+    }
+  ],
+  "storeOrder": {
+    "ios": [
+      "hero",
+      "build",
+      "week",
+      "receipt",
+      "trip",
+      "numbers",
+      "leads",
+      "buddy"
+    ],
+    "play": [
+      "hero",
+      "build",
+      "week",
+      "receipt",
+      "trip",
+      "numbers",
+      "leads",
+      "buddy"
+    ]
+  },
+  "blocked": [
+    {
+      "id": "approve",
+      "reason": "The drafted-email card lives on a mailbox conversation (components/team-chat/EmailCard.tsx renders blocks.email off the mail API). Seeding a mailbox + its domain is its own task; the slide returns once the seed can write one."
+    },
+    {
+      "id": "connect",
+      "reason": "Needs the demo workspace's real integration connections (Settings → Integrations), which means seeded credential rows the app resolves through the integration gateway — not something a capture run can fake."
+    },
+    {
+      "id": "voice",
+      "reason": "Dictation only reads in a still if the composer is mid-utterance, which needs real microphone input. And voice mode itself is web-only, so it must never appear in a capture. Dropped in favour of the overnight slide."
+    }
+  ]
+}

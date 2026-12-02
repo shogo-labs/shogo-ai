@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppState, Pressable, Text, View } from 'react-native'
 import { usePathname, useRouter } from 'expo-router'
 import AsyncStorage from '@react-native-async-storage/async-storage'
+import { setStorageItem, setStorageJson } from '@/lib/storage'
 import { Check, ChevronDown, ChevronRight, ChevronUp, X } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { useAuth } from '../../contexts/auth'
@@ -29,6 +30,7 @@ import { EVENTS, trackEvent } from '../../lib/analytics'
 import { usePlatformConfig } from '../../lib/platform-config'
 import { openInWorkspace } from '../../lib/switch-workspace'
 import { pickTeamWorkspace } from '../../lib/team-workspace'
+import { useInviteDialog } from '../workspace/invite-dialog-context'
 
 const DISMISSED_KEY = 'shogo:getting-started-dismissed:'
 const SEEN_KINDS_KEY = 'shogo:getting-started-seen-kinds:'
@@ -58,6 +60,7 @@ function isActiveConnection(status: string | undefined): boolean {
 
 export function useGettingStarted(enabled = true): GettingStartedState {
   const router = useRouter()
+  const inviteDialog = useInviteDialog()
   const posthog = usePostHogSafe()
   const { user } = useAuth()
   const http = useDomainHttp()
@@ -125,7 +128,7 @@ export function useGettingStarted(enabled = true): GettingStartedState {
     setSeenKinds((prev) => {
       if (prev.includes(kind)) return prev
       const next = [...prev, kind]
-      AsyncStorage.setItem(SEEN_KINDS_KEY + user.id, JSON.stringify(next)).catch(() => {})
+      setStorageJson(SEEN_KINDS_KEY + user.id, next).catch(() => {})
       return next
     })
   }, [current?.id, eligible, kind, user?.id])
@@ -189,7 +192,11 @@ export function useGettingStarted(enabled = true): GettingStartedState {
       title: 'Invite a teammate',
       description: 'Build together in your Team workspace.',
       done: !!progress?.invitedTeammate,
-      onPress: go('invite', teamId, `/(app)/settings?tab=people${teamId ? `&workspace=${teamId}` : ''}`),
+      // Opens the invite dialog itself, not Settings (SHO-454).
+      onPress: () => {
+        track('invite')
+        inviteDialog.openInviteDialog(teamId ?? current?.id ?? null)
+      },
     }
     const otherSpace: ChecklistItem =
       kind === 'personal'
@@ -210,14 +217,14 @@ export function useGettingStarted(enabled = true): GettingStartedState {
     return kind === 'personal'
       ? [firstMessage, otherSpace, connectTool, firstAgent, invite]
       : [firstAgent, invite, connectTool, otherSpace, firstMessage]
-  }, [current?.id, hasConnection, kind, personalId, progress, projects, router, seenKinds, teamId, track])
+  }, [current?.id, hasConnection, kind, personalId, progress, projects, router, seenKinds, teamId, track, inviteDialog])
 
   const completedCount = items.filter((i) => i.done).length
 
   const dismiss = useCallback(() => {
     setDismissed(true)
     trackEvent(posthog, EVENTS.GETTING_STARTED_DISMISSED, { completed_count: completedCount })
-    if (user?.id) AsyncStorage.setItem(DISMISSED_KEY + user.id, 'true').catch(() => {})
+    if (user?.id) setStorageItem(DISMISSED_KEY + user.id, 'true').catch(() => {})
   }, [completedCount, posthog, user?.id])
 
   const visible =

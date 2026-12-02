@@ -87,6 +87,11 @@ export interface WorkspaceService {
   rename(from: string, to: string): Promise<void>;
   /** Write raw bytes (OS drag-and-drop upload). Optional: hidden when missing. */
   writeFileBytes?(path: string, bytes: Uint8Array): Promise<void>;
+  /**
+   * Write a picked `File`/`Blob` without reading it into memory first — the
+   * large-drop path (SHO-627). Optional: callers fall back to `writeFileBytes`.
+   */
+  uploadFile?(path: string, file: Blob): Promise<void>;
   /** Copy a file or folder. Optional: backends without it hide Duplicate/Paste. */
   copy?(from: string, to: string): Promise<void>;
   /**

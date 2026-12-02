@@ -3,6 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
 import * as realStripePrices from '../../config/stripe-prices'
+import { SOLO_FOUNDER_OVERAGE_CAP_USD, TRIAL_MAX_SEATS } from '../../config/usage-plans'
 
 // ============================================================================
 // In-memory prisma mock
@@ -21,6 +22,8 @@ type Sub = {
   currentPeriodEnd: Date
   cancelAtPeriodEnd: boolean
   createdAt: Date
+  /** Set once the card has paid a real invoice; null while trialing. */
+  firstPaidAt?: Date | null
 }
 type Wallet = {
   workspaceId: string
@@ -76,8 +79,38 @@ const wallets = new Map<string, Wallet>()
 const grants = new Map<string, Grant[]>() // by workspaceId
 const usageEvents: UsageEvent[] = []
 const billingAccounts = new Map<string, BillingAccount>()
+/**
+ * Shogo credit grants (SHO-572). The balance lives in one row per grant now,
+ * not on the wallet, so the fake delegate below has to answer the same queries
+ * `shogo-credit.service` makes.
+ */
+type CreditGrant = {
+  id: string
+  workspaceId: string
+  source: string
+  sourceRef: string
+  amountUsd: number
+  remainingUsd: number
+  expiresAt: Date | null
+  revokedAt: Date | null
+  createdAt: Date
+}
+const creditGrants: CreditGrant[] = []
+let creditGrantSeq = 1
+
+function liveCreditGrants(workspaceId: string, now = new Date()): CreditGrant[] {
+  return creditGrants.filter(
+    (g) =>
+      g.workspaceId === workspaceId &&
+      g.remainingUsd > 0 &&
+      g.revokedAt === null &&
+      (g.expiresAt === null || g.expiresAt.getTime() > now.getTime()),
+  )
+}
+
 const members: Member[] = []
-const workspaces = new Map<string, { id: string; name: string; slug: string; parentWorkspaceId?: string | null }>()
+const workspaces = new Map<string, { id: string; name: string; slug: string; parentWorkspaceId?: string | null; hostInstanceId?: string | null }>()
+const instances = new Map<string, { id: string; workspaceId: string; userId: string | null }>()
 
 let usageEventCreateImpl: (data: any) => Promise<any> | any = (data) => {
   const ev: UsageEvent = {
@@ -112,9 +145,22 @@ const prismaApi = {
       if (orderBy?.createdAt === 'desc') candidates = [...candidates].sort((a, b) => +b.createdAt - +a.createdAt)
       const s = candidates[0]
       if (!s) return null
-      if (!select) return s
+      // Mirror the migration's backfill: an active/past_due row that predates
+      // `firstPaidAt` has been charged, so it reads as paid. A trialing row
+      // stays null (its first invoice is $0). Tests that need an untrusted
+      // active row set `firstPaidAt: null` explicitly.
+      const firstPaidAt =
+        s.firstPaidAt !== undefined
+          ? s.firstPaidAt
+          : s.status === 'active' || s.status === 'past_due'
+            ? (s.currentPeriodStart ?? s.createdAt ?? new Date())
+            : null
+      if (!select) return { ...s, firstPaidAt }
       const out: any = {}
-      for (const k of Object.keys(select)) if (select[k]) out[k] = (s as any)[k]
+      for (const k of Object.keys(select)) {
+        if (!select[k]) continue
+        out[k] = k === 'firstPaidAt' ? firstPaidAt : (s as any)[k]
+      }
       return out
     },
     findMany: async ({ where, orderBy }: any) => {
@@ -139,6 +185,18 @@ const prismaApi = {
         if (s) { Object.assign(s, data); return s }
       }
       throw new Error('sub not found')
+    },
+    updateMany: async ({ where, data }: any) => {
+      let count = 0
+      for (const arr of subs.values()) {
+        for (const s of arr) {
+          if (where.stripeCustomerId !== undefined && s.stripeCustomerId !== where.stripeCustomerId) continue
+          if (where.firstPaidAt === null && s.firstPaidAt != null) continue
+          Object.assign(s, data)
+          count++
+        }
+      }
+      return { count }
     },
   },
   usageWallet: {
@@ -275,6 +333,9 @@ const prismaApi = {
       })
     },
   },
+  instance: {
+    findUnique: async ({ where }: any) => instances.get(where.id) ?? null,
+  },
   workspace: {
     findUnique: async ({ where }: any) => workspaces.get(where.id) ?? null,
     findMany: async ({ where }: any) => {
@@ -290,6 +351,81 @@ const prismaApi = {
       const fresh = { id: where.id, ...create }
       workspaces.set(where.id, fresh)
       return fresh
+    },
+  },
+  shogoCreditGrant: {
+    findFirst: async ({ where }: any) => {
+      const now = where?.OR?.[1]?.expiresAt?.gt ?? new Date()
+      const rows = liveCreditGrants(where.workspaceId, now).sort((a, b) => {
+        const at = a.expiresAt?.getTime() ?? Number.POSITIVE_INFINITY
+        const bt = b.expiresAt?.getTime() ?? Number.POSITIVE_INFINITY
+        return at - bt || a.createdAt.getTime() - b.createdAt.getTime()
+      })
+      return rows[0] ?? null
+    },
+    findMany: async ({ where }: any) => creditGrants.filter((g) => {
+      if (where.workspaceId !== undefined && g.workspaceId !== where.workspaceId) return false
+      if (where.source !== undefined && g.source !== where.source) return false
+      if (where.revokedAt === null && g.revokedAt !== null) return false
+      if (where.remainingUsd?.gt !== undefined && !(g.remainingUsd > where.remainingUsd.gt)) return false
+      if (where.expiresAt?.lte !== undefined) {
+        if (!g.expiresAt || g.expiresAt.getTime() > new Date(where.expiresAt.lte).getTime()) return false
+      }
+      return true
+    }),
+    create: async ({ data }: any) => {
+      if (creditGrants.some((g) => g.source === data.source && g.sourceRef === data.sourceRef)) {
+        throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
+      }
+      const row: CreditGrant = {
+        id: `cg-${creditGrantSeq++}`,
+        remainingUsd: data.amountUsd,
+        revokedAt: null,
+        expiresAt: null,
+        createdAt: new Date(),
+        ...data,
+      }
+      creditGrants.push(row)
+      return { ...row }
+    },
+    updateMany: async ({ where, data }: any) => {
+      const ids: string[] = where.id?.in ?? (where.id ? [where.id] : [])
+      const rows = creditGrants.filter((g) => {
+        if (ids.length > 0 && !ids.includes(g.id)) return false
+        if (where.revokedAt === null && g.revokedAt !== null) return false
+        if (where.remainingUsd?.gt !== undefined && !(g.remainingUsd > where.remainingUsd.gt)) return false
+        if (where.remainingUsd?.gte !== undefined && !(g.remainingUsd >= where.remainingUsd.gte)) return false
+        return true
+      })
+      for (const g of rows) {
+        if (data.remainingUsd?.decrement !== undefined) g.remainingUsd -= data.remainingUsd.decrement
+        else if (typeof data.remainingUsd === 'number') g.remainingUsd = data.remainingUsd
+        if ('revokedAt' in data) g.revokedAt = data.revokedAt
+      }
+      return { count: rows.length }
+    },
+    count: async ({ where }: any) => creditGrants.filter((g) => {
+      if (where.workspaceId !== undefined && g.workspaceId !== where.workspaceId) return false
+      if (where.source !== undefined && g.source !== where.source) return false
+      return true
+    }).length,
+    aggregate: async ({ _sum, where }: any) => {
+      const rows = creditGrants.filter((g) => {
+        if (where.workspaceId !== undefined && g.workspaceId !== where.workspaceId) return false
+        if (where.source !== undefined && g.source !== where.source) return false
+        if (where.revokedAt === null && g.revokedAt !== null) return false
+        if (where.remainingUsd?.gt !== undefined && !(g.remainingUsd > where.remainingUsd.gt)) return false
+        if (where.OR) {
+          const live = g.expiresAt === null || g.expiresAt.getTime() > new Date(where.OR[1].expiresAt.gt).getTime()
+          if (!live) return false
+        }
+        return true
+      })
+      const sums: Record<string, number | null> = {}
+      for (const field of Object.keys(_sum ?? {})) {
+        sums[field] = rows.length > 0 ? rows.reduce((t, g) => t + ((g as any)[field] ?? 0), 0) : null
+      }
+      return { _sum: sums }
     },
   },
   $transaction: async (fn: any) => fn(prismaApi),
@@ -354,6 +490,19 @@ class FakeStripe {
 
 mock.module('stripe', () => ({ default: FakeStripe }))
 
+// Signup trust holds are a separate module that reads its own prisma calls;
+// pin the answer per test so the refusal branches (incl. the trust hold) are
+// reachable without modelling `signup_risk_assessments` here.
+let trustHold: 'email_verification_required' | 'account_review_required' | 'account_banned' | null = null
+mock.module('../../lib/signup-trust', () => ({
+  SIGNUP_TRUST_MESSAGES: {
+    email_verification_required: 'verify your email',
+    account_review_required: 'account under review',
+    account_banned: 'account suspended',
+  },
+  getBillingWorkspaceTrustHold: async () => trustHold,
+}))
+
 const billing = await import('../billing.service')
 
 // ============================================================================
@@ -366,10 +515,13 @@ beforeEach(() => {
   subs.clear()
   wallets.clear()
   grants.clear()
+  creditGrants.length = 0
+  creditGrantSeq = 1
   usageEvents.length = 0
   billingAccounts.clear()
   members.length = 0
   workspaces.clear()
+  instances.clear()
   stripeCalls.length = 0
   logs.length = 0
   usageEventCreateImpl = (data) => {
@@ -390,6 +542,7 @@ beforeEach(() => {
     usageEvents.push(ev)
     return ev
   }
+  trustHold = null
   console.log = (...a) => logs.push(a)
   console.warn = (...a) => logs.push(a)
   console.error = (...a) => logs.push(a)
@@ -603,6 +756,16 @@ describe('allocateMonthlyIncluded', () => {
     const w = await billing.allocateMonthlyIncluded('w1', 'pro', 1)
     expect(w.overageHardLimitUsd).toBe(250)
   })
+  // SHO-428 AC6: the $50 cap the Solo Founder offer applies is not the
+  // grant-only default ($5), so the monthly reset must leave it alone — the
+  // promise in the checkout disclosure is "$50/mo", not "until the first
+  // reset". Annual subscriptions refill monthly, and every refill lands here.
+  it('keeps the Solo Founder $50 cap through the monthly reset', async () => {
+    wallets.set('w1', freshWallet({ overageHardLimitUsd: SOLO_FOUNDER_OVERAGE_CAP_USD }))
+    const w = await billing.allocateMonthlyIncluded('w1', 'business', 1)
+    expect(w.overageHardLimitUsd).toBe(SOLO_FOUNDER_OVERAGE_CAP_USD)
+    expect(w.alertsSentThisPeriod).toEqual({})
+  })
   it('basic single user ignores seats > 1', async () => {
     const w = await billing.allocateMonthlyIncluded('w1', 'basic', 5)
     expect(w.monthlyIncludedUsd).toBe(10)
@@ -669,55 +832,6 @@ describe('plan helpers (no local mode)', () => {
 })
 
 // ============================================================================
-// canRunTechStackOnInstanceSize — the workspace.instanceSize (compute
-// add-on) gate for Docker-class stacks, independent of the seat-plan checks
-// above.
-// ============================================================================
-describe('canRunTechStackOnInstanceSize', () => {
-  it('allows any instance size for a stack with no declared minimum (e.g. vite-react)', async () => {
-    workspaces.set('w-none', { id: 'w-none', name: 'x', slug: 'x', instanceSize: 'micro' } as any)
-    const out = await billing.canRunTechStackOnInstanceSize('w-none', 'vite-react')
-    expect(out).toEqual({ allowed: true, currentSize: 'micro', requiredSize: null })
-  })
-
-  it('allows a stack with no techStackId at all', async () => {
-    workspaces.set('w-empty', { id: 'w-empty', name: 'x', slug: 'x', instanceSize: 'micro' } as any)
-    const out = await billing.canRunTechStackOnInstanceSize('w-empty', undefined)
-    expect(out.allowed).toBe(true)
-    expect(out.requiredSize).toBeNull()
-  })
-
-  it('refuses docker-compose (requires large) on a micro workspace', async () => {
-    workspaces.set('w-micro', { id: 'w-micro', name: 'x', slug: 'x', instanceSize: 'micro' } as any)
-    const out = await billing.canRunTechStackOnInstanceSize('w-micro', 'docker-compose')
-    expect(out).toEqual({ allowed: false, currentSize: 'micro', requiredSize: 'large' })
-  })
-
-  it('refuses docker-compose on small/medium (still below large)', async () => {
-    workspaces.set('w-small', { id: 'w-small', name: 'x', slug: 'x', instanceSize: 'small' } as any)
-    expect((await billing.canRunTechStackOnInstanceSize('w-small', 'docker-compose')).allowed).toBe(false)
-    workspaces.set('w-medium', { id: 'w-medium', name: 'x', slug: 'x', instanceSize: 'medium' } as any)
-    expect((await billing.canRunTechStackOnInstanceSize('w-medium', 'docker-compose')).allowed).toBe(false)
-  })
-
-  it('allows docker-compose exactly at the large floor', async () => {
-    workspaces.set('w-large', { id: 'w-large', name: 'x', slug: 'x', instanceSize: 'large' } as any)
-    const out = await billing.canRunTechStackOnInstanceSize('w-large', 'docker-compose')
-    expect(out).toEqual({ allowed: true, currentSize: 'large', requiredSize: 'large' })
-  })
-
-  it('allows docker-compose above the large floor (xlarge)', async () => {
-    workspaces.set('w-xlarge', { id: 'w-xlarge', name: 'x', slug: 'x', instanceSize: 'xlarge' } as any)
-    expect((await billing.canRunTechStackOnInstanceSize('w-xlarge', 'docker-compose')).allowed).toBe(true)
-  })
-
-  it('defaults currentSize to micro when the workspace is missing (still refuses docker-compose)', async () => {
-    const out = await billing.canRunTechStackOnInstanceSize('w-does-not-exist', 'docker-compose')
-    expect(out).toEqual({ allowed: false, currentSize: 'micro', requiredSize: 'large' })
-  })
-})
-
-// ============================================================================
 // hasBalance
 // ============================================================================
 // Build a Sub row with the minimum fields resolveEffectivePlan reads
@@ -728,6 +842,18 @@ function setPlan(planId: string, seats = 1, workspaceId = 'w1') {
     stripeCustomerId: 'cus_x', planId, seats, status: 'active',
     billingInterval: 'monthly', currentPeriodStart: today, currentPeriodEnd: today,
     cancelAtPeriodEnd: false, createdAt: today,
+  }
+  subs.set(workspaceId, [s])
+}
+
+// A trialing subscription: a paid tier whose card has never been charged
+// (`firstPaidAt` null). Overage must not apply to it (SHO-409).
+function setTrialPlan(planId: string, seats = 1, workspaceId = 'w1') {
+  const s: Sub = {
+    id: `sub_trial_${planId}`, workspaceId, stripeSubscriptionId: `stripe_trial_${planId}`,
+    stripeCustomerId: 'cus_trial', planId, seats, status: 'trialing',
+    billingInterval: 'monthly', currentPeriodStart: today, currentPeriodEnd: today,
+    cancelAtPeriodEnd: false, createdAt: today, firstPaidAt: null,
   }
   subs.set(workspaceId, [s])
 }
@@ -868,6 +994,28 @@ describe('checkUsageBalance', () => {
     expect(await billing.checkUsageBalance('w1', 5)).toEqual({ ok: false, reason: 'overage_cap_reached' })
   })
 
+  // SHO-408: a cap at or below the block size used to carry the remainder
+  // forward forever. The refusal now kicks a partial invoice for it.
+  it('kicks a cap invoice for the unbilled remainder when the spend cap is reached', async () => {
+    process.env.STRIPE_SECRET_KEY = 'sk_test'
+    setPlan('pro')
+    wallets.set('w1', freshWallet({
+      overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 9.98,
+      fiveHourWindowStart: now0(), fiveHourUsedUsd: 50,
+      weeklyWindowStart: now0(), weeklyUsedUsd: 50,
+    }))
+    expect(await billing.checkUsageBalance('w1', 5)).toEqual({ ok: false, reason: 'overage_cap_reached' })
+
+    // The kick is fire-and-forget; give its chain of awaits a few ticks.
+    for (let i = 0; i < 20 && !stripeCalls.some((c) => c.method === 'invoiceItems.create'); i++) {
+      await new Promise((r) => setTimeout(r, 0))
+    }
+    const item = stripeCalls.find((c) => c.method === 'invoiceItems.create')
+    expect(item?.args[0].amount).toBe(998)
+    expect(item?.args[0].metadata).toMatchObject({ reason: 'cap', partial: 'true' })
+    expect(wallets.get('w1')!.overageBilledUsd).toBe(9.98)
+  })
+
   // The core regression: `overageEnabled: true` (the user's on-demand toggle
   // reads as "on") but the grant backing it expired, so `paidTier` is false.
   it('reason "entitlement_expired" when overageEnabled is true but the paid grant has expired, and self-heals the flag', async () => {
@@ -920,7 +1068,7 @@ describe('getOverageStatus', () => {
   it('overageActive is true only when both overageEnabled and paidTier are true', async () => {
     setPlan('pro')
     wallets.set('w1', freshWallet({ overageEnabled: true }))
-    expect(await billing.getOverageStatus('w1')).toEqual({ overageEnabled: true, paidTier: true, overageActive: true })
+    expect(await billing.getOverageStatus('w1')).toEqual({ overageEnabled: true, paidTier: true, overageTrusted: true, overageActive: true })
   })
 
   // This is exactly the client-visible symptom of the bug: the raw wallet
@@ -929,13 +1077,95 @@ describe('getOverageStatus', () => {
   // would show on-demand usage as enabled while every request is blocked.
   it('overageActive is false when overageEnabled is true but there is no live paid entitlement', async () => {
     wallets.set('w1', freshWallet({ overageEnabled: true }))
-    expect(await billing.getOverageStatus('w1')).toEqual({ overageEnabled: true, paidTier: false, overageActive: false })
+    expect(await billing.getOverageStatus('w1')).toEqual({ overageEnabled: true, paidTier: false, overageTrusted: true, overageActive: false })
   })
 
   it('overageActive is false when overageEnabled is false, regardless of paidTier', async () => {
     setPlan('pro')
     wallets.set('w1', freshWallet({ overageEnabled: false }))
-    expect(await billing.getOverageStatus('w1')).toEqual({ overageEnabled: false, paidTier: true, overageActive: false })
+    expect(await billing.getOverageStatus('w1')).toEqual({ overageEnabled: false, paidTier: true, overageTrusted: true, overageActive: false })
+  })
+})
+
+describe('overage requires a paid invoice (SHO-409)', () => {
+  const exhausted = {
+    overageEnabled: true, overageHardLimitUsd: null,
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 50,
+    weeklyWindowStart: now0(), weeklyUsedUsd: 50,
+  }
+
+  it('checkUsageBalance refuses a trialing workspace with overage_requires_payment', async () => {
+    setTrialPlan('pro')
+    wallets.set('w1', freshWallet(exhausted))
+    expect(await billing.checkUsageBalance('w1', 1)).toEqual({ ok: false, reason: 'overage_requires_payment' })
+  })
+
+  it('consumeUsage refuses a trialing workspace, records no overage, and keeps the toggle on', async () => {
+    setTrialPlan('pro')
+    wallets.set('w1', freshWallet(exhausted))
+    const r = await billing.consumeUsage({
+      workspaceId: 'w1', projectId: null, memberId: 'u1',
+      actionType: 'chat_message', billedUsd: 5,
+    })
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('overage_requires_payment')
+    const w = wallets.get('w1')!
+    expect(w.overageAccumulatedUsd).toBe(0)
+    // The user's setting is not healed away — it switches on after payment.
+    expect(w.overageEnabled).toBe(true)
+  })
+
+  it('chargeOverageBlocks returns 0 and creates no invoice for a trialing workspace', async () => {
+    setTrialPlan('pro')
+    wallets.set('w1', freshWallet({
+      overageEnabled: true, overageHardLimitUsd: null,
+      overageAccumulatedUsd: 30, overageBilledUsd: 0,
+    }))
+    const before = stripeCalls.length
+    expect(await billing.chargeOverageBlocks('w1')).toBe(0)
+    expect(stripeCalls.length).toBe(before)
+  })
+
+  it('overage applies once firstPaidAt is set (the card has paid)', async () => {
+    setPlan('pro') // active sub, backfilled firstPaidAt
+    wallets.set('w1', freshWallet(exhausted))
+    const r = await billing.consumeUsage({
+      workspaceId: 'w1', projectId: null, memberId: 'u1',
+      actionType: 'chat_message', billedUsd: 5,
+    })
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('overage')
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(5)
+  })
+
+  it('getOverageStatus reports overageActive false for a trialing workspace', async () => {
+    setTrialPlan('pro')
+    wallets.set('w1', freshWallet({ overageEnabled: true }))
+    expect(await billing.getOverageStatus('w1')).toEqual({
+      overageEnabled: true, paidTier: true, overageTrusted: false, overageActive: false,
+    })
+  })
+})
+
+describe('markSubscriptionFirstPaid (SHO-409)', () => {
+  it('sets firstPaidAt on a null row for a real payment', async () => {
+    setTrialPlan('pro')
+    expect(await billing.markSubscriptionFirstPaid('cus_trial', 2500)).toBe(1)
+    expect(subs.get('w1')![0].firstPaidAt).toBeInstanceOf(Date)
+  })
+
+  it('does nothing for a $0 invoice (a trial invoice)', async () => {
+    setTrialPlan('pro')
+    expect(await billing.markSubscriptionFirstPaid('cus_trial', 0)).toBe(0)
+    expect(subs.get('w1')![0].firstPaidAt).toBeNull()
+  })
+
+  it('is idempotent: a second payment does not move an already-set firstPaidAt', async () => {
+    setTrialPlan('pro')
+    await billing.markSubscriptionFirstPaid('cus_trial', 2500)
+    const first = subs.get('w1')![0].firstPaidAt
+    expect(await billing.markSubscriptionFirstPaid('cus_trial', 2500)).toBe(0)
+    expect(subs.get('w1')![0].firstPaidAt).toBe(first)
   })
 })
 
@@ -1455,6 +1685,121 @@ describe('syncSeatsFromMembership', () => {
       stripeSubscriptionsRetrieve = orig
     }
   })
+  it('clamps a trialing subscription to TRIAL_MAX_SEATS', async () => {
+    subs.set('w1', [{
+      id: 's1', workspaceId: 'w1', stripeSubscriptionId: 's', stripeCustomerId: 'c',
+      planId: 'pro', seats: 1, status: 'trialing', billingInterval: 'monthly',
+      currentPeriodStart: today, currentPeriodEnd: today, cancelAtPeriodEnd: false, createdAt: today,
+    }])
+    for (let i = 1; i <= TRIAL_MAX_SEATS + 3; i++) {
+      members.push({ workspaceId: 'w1', userId: `u${i}`, projectId: null })
+    }
+    const r = await billing.syncSeatsFromMembership('w1')
+    expect(r.ok).toBe(true)
+    expect(r.seats).toBe(TRIAL_MAX_SEATS)
+    expect(subs.get('w1')?.[0].seats).toBe(TRIAL_MAX_SEATS)
+  })
+  it('does not clamp an active subscription', async () => {
+    subs.set('w1', [{
+      id: 's1', workspaceId: 'w1', stripeSubscriptionId: 's', stripeCustomerId: 'c',
+      planId: 'pro', seats: 1, status: 'active', billingInterval: 'monthly',
+      currentPeriodStart: today, currentPeriodEnd: today, cancelAtPeriodEnd: false, createdAt: today,
+    }])
+    for (let i = 1; i <= TRIAL_MAX_SEATS + 3; i++) {
+      members.push({ workspaceId: 'w1', userId: `u${i}`, projectId: null })
+    }
+    const r = await billing.syncSeatsFromMembership('w1')
+    expect(r.seats).toBe(TRIAL_MAX_SEATS + 3)
+  })
+})
+
+// ============================================================================
+// assertTrialSeatRoom — the trial seat cap (SHO-422)
+// ============================================================================
+
+function seedTrial(workspaceId: string, status = 'trialing') {
+  subs.set(workspaceId, [{
+    id: `s_${workspaceId}`, workspaceId, stripeSubscriptionId: 's', stripeCustomerId: 'c',
+    planId: 'pro', seats: 1, status, billingInterval: 'monthly',
+    currentPeriodStart: today, currentPeriodEnd: today, cancelAtPeriodEnd: false, createdAt: today,
+  }])
+}
+
+function seedMembers(workspaceId: string, count: number) {
+  for (let i = 1; i <= count; i++) {
+    members.push({ workspaceId, userId: `${workspaceId}_u${i}`, projectId: null })
+  }
+}
+
+describe('assertTrialSeatRoom', () => {
+  it('allows any seat count when the workspace is not trialing', async () => {
+    seedTrial('w1', 'active')
+    seedMembers('w1', TRIAL_MAX_SEATS + 5)
+    expect(await billing.assertTrialSeatRoom('w1')).toEqual({ ok: true })
+  })
+
+  it('allows any seat count with no subscription at all', async () => {
+    seedMembers('w1', TRIAL_MAX_SEATS + 5)
+    expect(await billing.assertTrialSeatRoom('w1')).toEqual({ ok: true })
+  })
+
+  it('allows the join that lands exactly on the cap', async () => {
+    seedTrial('w1')
+    seedMembers('w1', TRIAL_MAX_SEATS - 1)
+    expect(await billing.assertTrialSeatRoom('w1')).toEqual({ ok: true })
+  })
+
+  it('refuses the join that would exceed the cap', async () => {
+    seedTrial('w1')
+    seedMembers('w1', TRIAL_MAX_SEATS)
+    expect(await billing.assertTrialSeatRoom('w1')).toEqual({
+      ok: false,
+      code: 'trial_seat_limit',
+      maxSeats: TRIAL_MAX_SEATS,
+    })
+  })
+
+  it('refuses a multi-seat add that would exceed the cap', async () => {
+    seedTrial('w1')
+    seedMembers('w1', TRIAL_MAX_SEATS - 1)
+    expect((await billing.assertTrialSeatRoom('w1', 2)).ok).toBe(false)
+  })
+
+  it('counts granted free seats against the cap', async () => {
+    seedTrial('w1')
+    seedMembers('w1', TRIAL_MAX_SEATS + 1)
+    grants.set('w1', [{
+      id: 'g1', workspaceId: 'w1', freeSeats: 2, monthlyIncludedUsd: 0, planId: null,
+      startsAt: new Date(today.getTime() - 86_400_000), expiresAt: null,
+    }])
+    expect(await billing.assertTrialSeatRoom('w1')).toEqual({ ok: true })
+  })
+
+  it('counts a child workspace against the parent trial', async () => {
+    workspaces.set('parent', { id: 'parent', name: 'Parent', slug: 'parent', parentWorkspaceId: null })
+    workspaces.set('child', { id: 'child', name: 'Child', slug: 'child', parentWorkspaceId: 'parent' })
+    seedTrial('parent')
+    seedMembers('parent', TRIAL_MAX_SEATS)
+    expect((await billing.assertTrialSeatRoom('child')).ok).toBe(false)
+  })
+})
+
+describe('canManageBilling', () => {
+  it('allows the owner', () => {
+    expect(billing.canManageBilling({ role: 'owner', isBillingAdmin: false })).toBe(true)
+  })
+  it('allows an admin', () => {
+    expect(billing.canManageBilling({ role: 'admin', isBillingAdmin: false })).toBe(true)
+  })
+  it('allows a member granted billing admin', () => {
+    expect(billing.canManageBilling({ role: 'member', isBillingAdmin: true })).toBe(true)
+  })
+  it('refuses a plain member', () => {
+    expect(billing.canManageBilling({ role: 'member', isBillingAdmin: false })).toBe(false)
+  })
+  it('refuses a non-member', () => {
+    expect(billing.canManageBilling(null)).toBe(false)
+  })
 })
 
 // ============================================================================
@@ -1832,13 +2177,118 @@ describe('pooled child workspaces', () => {
 })
 
 // ============================================================================
-// Signup credit reaches the personal workspace
+// Desktop-hosted workspaces (SHO-472): plan inherited from host's workspace
+// ============================================================================
+// A workspace with hostInstanceId set has no subscription of its own.
+// resolveBillingWorkspaceId must follow hostInstanceId → Instance.workspaceId
+// so the host's entitlement is used for model-tier and usage-window checks.
+describe('desktop-hosted workspace inherits the host workspace plan (SHO-472)', () => {
+  function setupHosted({
+    instanceUserId = 'russell',
+    instanceMemberOfHosted = true,
+    payerRole = 'owner',
+    payerBillingAdmin = false,
+  }: {
+    instanceUserId?: string | null
+    instanceMemberOfHosted?: boolean
+    payerRole?: 'owner' | 'admin' | 'member' | null
+    payerBillingAdmin?: boolean
+  } = {}) {
+    // Hosted workspace: no subscription, no grant — only a hostInstanceId.
+    workspaces.set('hosted', {
+      id: 'hosted',
+      name: 'Local User Personal',
+      slug: 'hosted',
+      parentWorkspaceId: null,
+      hostInstanceId: 'inst-1',
+    })
+    // The desktop owner's cloud workspace — has an enterprise grant.
+    workspaces.set('odin', {
+      id: 'odin',
+      name: 'Odin AI',
+      slug: 'odin',
+      parentWorkspaceId: null,
+    })
+    // The pairing instance: registered under the owner's cloud workspace.
+    instances.set('inst-1', { id: 'inst-1', workspaceId: 'odin', userId: instanceUserId ?? null })
+    // Owner is a member of the hosted workspace (the safety guard).
+    if (instanceMemberOfHosted && instanceUserId) {
+      members.push({ workspaceId: 'hosted', userId: instanceUserId, projectId: null })
+    }
+    // The desktop owner's standing in the paying workspace (SEC-29).
+    if (payerRole && instanceUserId) {
+      members.push({ workspaceId: 'odin', userId: instanceUserId, projectId: null, role: payerRole, isBillingAdmin: payerBillingAdmin } as any)
+    }
+    // Enterprise grant on the host's cloud workspace (not on the hosted workspace).
+    const future = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)
+    grants.set('odin', [{ id: 'g1', workspaceId: 'odin', freeSeats: 0, monthlyIncludedUsd: 0, planId: 'enterprise', startsAt: new Date(0), expiresAt: future }])
+  }
+
+  it('resolveBillingWorkspaceId returns the host workspace id', async () => {
+    setupHosted()
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('odin')
+  })
+
+  it('getEffectivePlanId for a hosted workspace resolves to the host plan', async () => {
+    setupHosted()
+    expect(await billing.getEffectivePlanId('hosted')).toBe('enterprise')
+  })
+
+  it('workspace-plan paidTier is true for a hosted workspace whose host has a grant', async () => {
+    setupHosted()
+    wallets.set('odin', freshWallet({ workspaceId: 'odin' }))
+    const status = await billing.getOverageStatus('hosted')
+    expect(status.paidTier).toBe(true)
+  })
+
+  it('falls back to the hosted workspace plan when the instance owner is not a member', async () => {
+    setupHosted({ instanceMemberOfHosted: false })
+    // No membership → safety guard blocks the hop → resolve to self → free
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('hosted')
+    expect(await billing.getEffectivePlanId('hosted')).toBe('free')
+  })
+
+  it('SEC-29: a plain member of the paying workspace cannot lend its plan', async () => {
+    setupHosted({ payerRole: 'member' })
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('hosted')
+    expect(await billing.getEffectivePlanId('hosted')).toBe('free')
+  })
+
+  it('SEC-29: an admin who is not a billing admin cannot lend its plan', async () => {
+    setupHosted({ payerRole: 'admin' })
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('hosted')
+  })
+
+  it('SEC-29: a billing admin of the paying workspace can', async () => {
+    setupHosted({ payerRole: 'member', payerBillingAdmin: true })
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('odin')
+  })
+
+  it('SEC-29: someone removed from the paying workspace keeps nothing', async () => {
+    setupHosted({ payerRole: null })
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('hosted')
+    expect(await billing.getEffectivePlanId('hosted')).toBe('free')
+  })
+
+  it('falls back when the instance has no userId (legacy row)', async () => {
+    setupHosted({ instanceUserId: null })
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('hosted')
+  })
+
+  it('falls back when the instance row is missing (unpaired or deleted)', async () => {
+    workspaces.set('hosted', { id: 'hosted', name: 'Orphan', slug: 'orphan', parentWorkspaceId: null, hostInstanceId: 'gone' })
+    expect(await billing.resolveBillingWorkspaceId('hosted')).toBe('hosted')
+  })
+})
+
+// ============================================================================
+// Shogo credit reaches the personal workspace
 // ============================================================================
 // Credit is granted on the user's team workspace, but a new user's first
-// messages often land in their personal one. Without the fallback the free
+// messages often land in their personal one. Without the fallback the spent
 // window blocked them while untouched credit sat one workspace over.
-describe('personal workspace draws the owner\'s signup credit', () => {
-  function setupPersonalWithCredit(creditOver: Partial<Wallet> = {}) {
+describe("personal workspace draws the owner's Shogo credit", () => {
+  function setupPersonalWithCredit(creditOver: Partial<CreditGrant> = {}) {
     const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
     workspaces.set('personal', { id: 'personal', name: 'Personal', slug: 'personal', kind: 'personal', parentWorkspaceId: null } as any)
     workspaces.set('team', { id: 'team', name: 'Team', slug: 'team', kind: 'team', parentWorkspaceId: null } as any)
@@ -1850,40 +2300,269 @@ describe('personal workspace draws the owner\'s signup credit', () => {
     wallets.set('personal', freshWallet({
       workspaceId: 'personal',
       fiveHourWindowStart: new Date(),
-      fiveHourUsedUsd: 0.2,
+      fiveHourUsedUsd: 0.5,
       weeklyWindowStart: new Date(),
-      weeklyUsedUsd: 0.5,
+      weeklyUsedUsd: 2,
     }))
-    wallets.set('team', freshWallet({
+    wallets.set('team', freshWallet({ workspaceId: 'team' }))
+    creditGrants.push({
+      id: 'cg-team',
       workspaceId: 'team',
-      promoCreditUsd: 10,
-      promoCreditExpiresAt: future,
+      source: 'signup',
+      sourceRef: 'signup:team:stage1',
+      amountUsd: 10,
+      remainingUsd: 10,
+      expiresAt: future,
+      revokedAt: null,
+      createdAt: new Date(),
       ...creditOver,
-    }))
+    })
   }
 
-  it('checkUsageBalance admits a call on the team wallet\'s credit', async () => {
+  it('admits a chat turn on the team workspace\'s credit', async () => {
     setupPersonalWithCredit()
-    expect((await billing.checkUsageBalance('personal')).ok).toBe(true)
+    const check = await billing.checkUsageBalance('personal', 0.001, undefined, { shogoCredit: 'turn' })
+    expect(check.ok).toBe(true)
   })
 
-  it('consumeUsage debits the credit from the team wallet, not the personal one', async () => {
+  // Credit is opt-in at the call site: the same workspace with the same balance
+  // is refused when the caller did not ask for it (voice, media, jobs, …).
+  it('refuses the same call when the caller did not opt in', async () => {
+    setupPersonalWithCredit()
+    const check = await billing.checkUsageBalance('personal', 0.001)
+    expect(check.ok).toBe(false)
+  })
+
+  it('debits a Hoshi call from the team workspace grant, attributing the event to the personal one', async () => {
     setupPersonalWithCredit()
     const result = await billing.consumeUsage({
       workspaceId: 'personal',
       memberId: 'm1',
+      projectId: null,
       actionType: 'ai_proxy_completion',
       billedUsd: 0.05,
       rawUsd: 0.02,
+      shogoCreditModel: 'hoshi-2.0',
     })
     expect(result.success).toBe(true)
     expect(result.source).toBe('promo')
-    expect(wallets.get('team')!.promoCreditUsd).toBeCloseTo(9.95, 10)
-    expect(wallets.get('personal')!.promoCreditUsd).toBe(0)
+    expect(creditGrants[0].remainingUsd).toBeCloseTo(9.95, 10)
+    expect(usageEvents.at(-1)).toMatchObject({ workspaceId: 'personal', source: 'promo' })
+    expect(usageEvents.at(-1)!.actionMetadata).toMatchObject({ shogoCreditGrantIds: ['cg-team'] })
+  })
+
+  it('refuses a non-Hoshi call with the reason that sends the user to Hoshi', async () => {
+    setupPersonalWithCredit()
+    const result = await billing.consumeUsage({
+      workspaceId: 'personal',
+      memberId: 'm1',
+      projectId: null,
+      actionType: 'ai_proxy_completion',
+      billedUsd: 0.05,
+      rawUsd: 0.02,
+      shogoCreditModel: 'claude-opus-4-7',
+    })
+    expect(result.success).toBe(false)
+    expect(result.reason).toBe('shogo_credit_hoshi_only')
+    expect(creditGrants[0].remainingUsd).toBe(10)
   })
 
   it('blocks when the credit has expired', async () => {
-    setupPersonalWithCredit({ promoCreditExpiresAt: new Date(Date.now() - 1000) })
-    expect((await billing.checkUsageBalance('personal')).ok).toBe(false)
+    setupPersonalWithCredit({ expiresAt: new Date(Date.now() - 1000) })
+    const check = await billing.checkUsageBalance('personal', 0.001, undefined, { shogoCredit: 'turn' })
+    expect(check.ok).toBe(false)
+  })
+})
+
+// ============================================================================
+// Every paid call leaves a usage row (SHO-599)
+//
+// The proxy and the session closer debit only after the provider has already
+// charged us. A refused debit used to write nothing at all, which is how
+// $5,126 of a $17,266 Anthropic bill vanished from `usage_events`.
+// ============================================================================
+describe('a refused debit still records the provider spend (SHO-599)', () => {
+  const debit = (over: Record<string, unknown> = {}) => ({
+    workspaceId: 'w1',
+    projectId: null,
+    memberId: 'u1',
+    actionType: 'ai_proxy_completion' as const,
+    rawUsd: 3,
+    billedUsd: 3,
+    ...over,
+  })
+
+  const exhaustedFree = {
+    overageEnabled: false,
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 0.5, // free 5h cap 0.2
+    weeklyWindowStart: now0(), weeklyUsedUsd: 2,        // free weekly cap 0.5
+  }
+  // Pro limits are $1.60 / 5h and $4 / week; both windows have to be full for
+  // the "a window is exhausted" branch to be reached on that plan.
+  const exhaustedPro = {
+    overageEnabled: false,
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 2,
+    weeklyWindowStart: now0(), weeklyUsedUsd: 5,
+  }
+
+  function expectOneRefusedRow(reason: string) {
+    expect(usageEvents).toHaveLength(1)
+    const row = usageEvents[0]!
+    expect(row.billedUsd).toBe(0)
+    expect(row.rawUsd).toBe(3)
+    expect(row.source).toBe('refused')
+    expect(row.balanceBefore).toBe(0)
+    expect(row.balanceAfter).toBe(0)
+    expect(row.actionMetadata.refused).toBe(true)
+    expect(row.actionMetadata.refusalReason).toBe(reason)
+    expect(row.actionMetadata.attemptedBilledUsd).toBe(3)
+  }
+
+  it('usage_limit_reached leaves one $0 row with the real cost', async () => {
+    wallets.set('w1', freshWallet(exhaustedFree))
+    const before = wallets.get('w1')!
+    const r = await billing.consumeUsage(debit({ actionMetadata: { model: 'sonnet' } }))
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('usage_limit_reached')
+    expectOneRefusedRow('usage_limit_reached')
+    // The caller's own metadata rides along, so the row is attributable.
+    expect(usageEvents[0]!.actionMetadata.model).toBe('sonnet')
+    // Nothing charged and nothing moved, so the refusal is not a debit.
+    expect(before.fiveHourUsedUsd).toBe(0.5)
+    expect(before.weeklyUsedUsd).toBe(2)
+    expect(before.overageAccumulatedUsd).toBe(0)
+  })
+
+  it('overage_requires_payment leaves a row', async () => {
+    setTrialPlan('pro')
+    wallets.set('w1', freshWallet({ ...exhaustedPro, overageEnabled: true }))
+    const r = await billing.consumeUsage(debit())
+    expect(r.reason).toBe('overage_requires_payment')
+    expectOneRefusedRow('overage_requires_payment')
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+    // A trial's toggle stays on: it switches on by itself after payment.
+    expect(wallets.get('w1')!.overageEnabled).toBe(true)
+  })
+
+  it('overage_cap_reached leaves a row', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({
+      ...exhaustedPro,
+      overageEnabled: true,
+      overageHardLimitUsd: 25,
+      overageAccumulatedUsd: 25,
+    }))
+    const r = await billing.consumeUsage(debit())
+    expect(r.reason).toBe('overage_cap_reached')
+    expectOneRefusedRow('overage_cap_reached')
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(25)
+  })
+
+  it('overage_payment_pending leaves a row', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({
+      ...exhaustedPro,
+      overageEnabled: true,
+      overageOutstandingInvoiceId: 'in_open',
+    }))
+    const r = await billing.consumeUsage(debit())
+    expect(r.reason).toBe('overage_payment_pending')
+    expectOneRefusedRow('overage_payment_pending')
+  })
+
+  it('entitlement_expired leaves a row and still heals the stale overage flag', async () => {
+    // Overage on, but no paid entitlement behind it (free workspace).
+    wallets.set('w1', freshWallet({ ...exhaustedFree, overageEnabled: true }))
+    const r = await billing.consumeUsage(debit())
+    expect(r.reason).toBe('entitlement_expired')
+    expectOneRefusedRow('entitlement_expired')
+    expect(wallets.get('w1')!.overageEnabled).toBe(false)
+  })
+
+  it('a signup trust hold leaves a row', async () => {
+    trustHold = 'account_review_required'
+    wallets.set('w1', freshWallet(exhaustedFree))
+    const r = await billing.consumeUsage(debit())
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('account_review_required')
+    expectOneRefusedRow('account_review_required')
+  })
+
+  it('a workspace with no wallet leaves a row', async () => {
+    const origCreate = prismaApi.usageWallet.create
+    prismaApi.usageWallet.create = async () => {
+      const err: any = new Error('Foreign key constraint violated')
+      err.code = 'P2003'
+      throw err
+    }
+    try {
+      const r = await billing.consumeUsage(debit())
+      expect(r.success).toBe(false)
+      expect(r.error).toContain('No usage wallet')
+      expectOneRefusedRow('usage_limit_reached')
+      expect(usageEvents[0]!.actionMetadata.refusalDetail).toBe('no_usage_wallet')
+    } finally {
+      prismaApi.usageWallet.create = origCreate
+    }
+  })
+})
+
+describe('the gate and the debit agree: an admitted call is debited (SHO-599)', () => {
+  const call = (billedUsd = 3) => ({
+    workspaceId: 'w1',
+    projectId: null,
+    memberId: 'u1',
+    actionType: 'ai_proxy_completion' as const,
+    rawUsd: billedUsd,
+    billedUsd,
+  })
+
+  // Pro limits are $1.60 / 5h and $4 / week, so this leaves $0.40 of room in
+  // both windows — the state that used to admit a $3 call and then refuse it.
+  const almostFull = {
+    overageEnabled: true,
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 1.2,
+    weeklyWindowStart: now0(), weeklyUsedUsd: 3.6,
+  }
+
+  it('the last window room absorbs the whole call, then the gate refuses', async () => {
+    setTrialPlan('pro') // paid tier whose card has never been charged
+    wallets.set('w1', freshWallet(almostFull))
+    expect((await billing.checkUsageBalance('w1')).ok).toBe(true)
+
+    const first = await billing.consumeUsage(call(3))
+    expect(first.success).toBe(true)
+    expect(first.source).toBe('window')
+    const w = wallets.get('w1')!
+    expect(w.fiveHourUsedUsd).toBeCloseTo(4.2, 10)
+    expect(w.weeklyUsedUsd).toBeCloseTo(6.6, 10)
+    expect(usageEvents).toHaveLength(1)
+    expect(usageEvents[0]!.source).toBe('window')
+    expect(usageEvents[0]!.billedUsd).toBe(3)
+
+    // The loop is closed: the next gate call sees no room and says why.
+    expect(await billing.checkUsageBalance('w1')).toEqual({
+      ok: false,
+      reason: 'overage_requires_payment',
+    })
+
+    // A third call has no room to absorb, so it is refused — and recorded.
+    const third = await billing.consumeUsage(call(3))
+    expect(third.success).toBe(false)
+    expect(third.reason).toBe('overage_requires_payment')
+    expect(usageEvents).toHaveLength(2)
+    expect(usageEvents[1]!.source).toBe('refused')
+    expect(usageEvents[1]!.rawUsd).toBe(3)
+    // Still no further movement.
+    expect(wallets.get('w1')!.fiveHourUsedUsd).toBeCloseTo(4.2, 10)
+  })
+
+  it('a call that fits keeps the plain window path', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet())
+    const r = await billing.consumeUsage(call(0.5))
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('window')
+    expect(wallets.get('w1')!.fiveHourUsedUsd).toBeCloseTo(0.5, 10)
   })
 })

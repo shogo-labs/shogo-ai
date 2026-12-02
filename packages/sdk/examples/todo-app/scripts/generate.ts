@@ -1,6 +1,6 @@
+#!/usr/bin/env bun
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
-#!/usr/bin/env bun
 /**
  * Shogo Generate Script
  *

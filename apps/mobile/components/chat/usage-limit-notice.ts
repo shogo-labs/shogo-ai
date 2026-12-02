@@ -8,8 +8,12 @@ export interface UsageLimitNotice {
   variant: "blocked" | "stopped"
   title: string
   body: string
-  /** Opens billing. `Start free trial` opens Billing with the Business trial selected. */
-  primaryLabel: "Upgrade" | "Open billing" | "Start free trial"
+  /**
+   * Opens billing. `Start free trial` opens Billing with the Business trial
+   * selected. `Verify email` opens the verification screen; `Contact support`
+   * opens the support mail link.
+   */
+  primaryLabel: "Upgrade" | "Open billing" | "Start free trial" | "Verify email" | "Contact support"
   /** `Retry` re-sends the refused message; `Continue` resumes the stopped turn. */
   secondaryLabel: "Retry" | "Continue"
 }
@@ -25,21 +29,48 @@ function resetSentence(resetsAt: string | undefined, format: (d: Date) => string
 
 /**
  * The at-the-block copy: the exact reset time first, then the one way out.
- * A user who has never had a trial gets the trial (card required, $0 today);
- * everyone else gets Upgrade. Leading with the reset makes a hard limit read
- * as temporary instead of as an error.
+ * Leading with the reset makes a hard limit read as temporary instead of as an
+ * error.
+ *
+ * Free before paid (SHO-614): while the sign-up email is unverified and credit
+ * is waiting behind it, verifying is the free way out, so it takes the place of
+ * the paid sentence — which is dropped entirely here, because it would point at
+ * a button this notice doesn't show. A user who has never had a trial gets the
+ * trial (card required, $0 today); everyone else gets Upgrade.
  */
 function capBody(
   resetsAt: string | undefined,
   format: (d: Date) => string,
   trialEligible: boolean,
   tail: string,
+  verifyForCredit: string | null,
 ): string {
   const reset = resetSentence(resetsAt, format).trim()
+  if (verifyForCredit) return [reset, verifyForCredit, tail].filter(Boolean).join(" ")
   const cta = trialEligible
     ? "Start the 7-day free Business trial to keep going now."
     : "Upgrade to keep going now."
   return [reset, cta, tail].filter(Boolean).join(" ")
+}
+
+/** `$8` for whole dollars, `$8.50` otherwise — the amount is never hardcoded. */
+function formatUsd(usd: number): string {
+  return `$${usd % 1 === 0 ? usd.toFixed(0) : usd.toFixed(2)}`
+}
+
+/**
+ * "Verify your email to unlock $8 more credit." — only when the account's
+ * email is unverified and credit is actually waiting behind it. The dollar
+ * figure comes from the plan (`promoCredit.pendingVerificationUsd`), never a
+ * constant, so a pricing change can't leave the copy lying.
+ */
+function verifyForCreditSentence(input: {
+  promoPendingUsd?: number
+  emailVerified?: boolean
+}): string | null {
+  const pending = input.promoPendingUsd ?? 0
+  if (!(pending > 0) || input.emailVerified !== false) return null
+  return `Verify your email to unlock ${formatUsd(pending)} more credit.`
 }
 
 export function usageLimitNoticeFor(input: {
@@ -51,11 +82,20 @@ export function usageLimitNoticeFor(input: {
   currentSessionId: string | null | undefined
   /** From `GET /api/billing/workspace-plan`: the user can still start a trial. */
   trialEligible?: boolean
+  /** `promoCredit.pendingVerificationUsd` — credit that unlocks on verification. */
+  promoPendingUsd?: number
+  /** `promoCredit.emailVerified`. */
+  emailVerified?: boolean
   formatResetsAt?: (d: Date) => string
 }): UsageLimitNotice | null {
   const format = input.formatResetsAt ?? defaultFormatResetsAt
   const trialEligible = input.trialEligible === true
-  const primaryLabel: UsageLimitNotice["primaryLabel"] = trialEligible ? "Start free trial" : "Upgrade"
+  const verifyForCredit = verifyForCreditSentence(input)
+  const primaryLabel: UsageLimitNotice["primaryLabel"] = verifyForCredit
+    ? "Verify email"
+    : trialEligible
+      ? "Start free trial"
+      : "Upgrade"
 
   const blocked = input.error && !input.errorDismissed ? parseUsageLimitError(input.error) : null
   if (blocked) {
@@ -68,7 +108,44 @@ export function usageLimitNoticeFor(input: {
           format,
           trialEligible,
           "Your message wasn't sent; tap Retry after it resets.",
+          verifyForCredit,
         ),
+        primaryLabel,
+        secondaryLabel: "Retry",
+      }
+    }
+    // A held account (SHO-416): the way out is verifying the email, not paying.
+    // Leading with billing here would send a real person to a checkout page
+    // that cannot help them.
+    if (blocked.code === "email_verification_required") {
+      return {
+        variant: "blocked",
+        title: "Verify your email",
+        body: `${ERROR_CODE_MESSAGES[blocked.code]} Your message wasn't sent; tap Retry once you've verified.`,
+        primaryLabel: "Verify email",
+        secondaryLabel: "Retry",
+      }
+    }
+    if (blocked.code === "account_review_required") {
+      return {
+        variant: "blocked",
+        title: "Account under review",
+        body: `${ERROR_CODE_MESSAGES[blocked.code]} Your message wasn't sent; tap Retry once that's sorted.`,
+        primaryLabel: "Contact support",
+        secondaryLabel: "Retry",
+      }
+    }
+    // Windows are spent and the workspace holds Shogo credit it cannot spend
+    // here (SHO-572): the credit is Hoshi-only, so switching models is free and
+    // is the way out. Leading with billing would sell a plan for a problem the
+    // user can fix themselves in the composer.
+    if (blocked.code === "shogo_credit_hoshi_only") {
+      return {
+        variant: "blocked",
+        title: "Switch to Hoshi",
+        body: `${ERROR_CODE_MESSAGES[blocked.code]} Switch the model to Hoshi and tap Retry, or ${
+          trialEligible ? "start the 7-day free Business trial" : "upgrade"
+        } to keep using this one.`,
         primaryLabel,
         secondaryLabel: "Retry",
       }
@@ -95,6 +172,7 @@ export function usageLimitNoticeFor(input: {
         format,
         trialEligible,
         "The agent stopped partway through; completed work is saved and picks up exactly where it stopped once your usage resets.",
+        verifyForCredit,
       ),
       primaryLabel,
       secondaryLabel: "Continue",

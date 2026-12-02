@@ -8,7 +8,7 @@
  * generated routes match the schema models.
  *
  * Route discovery reads `src/generated/routes/index.{ts,tsx}` (output of
- * `bunx shogo generate`) to extract the real paths the server registered,
+ * `bun run generate`) to extract the real paths the server registered,
  * rather than reimplementing pluralization.
  */
 

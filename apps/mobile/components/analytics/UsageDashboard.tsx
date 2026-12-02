@@ -14,7 +14,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, Pressable, View } from 'react-native'
+import { Pressable, View } from 'react-native'
 import {
   CalendarDays,
   CheckCircle2,
@@ -47,10 +47,11 @@ import {
   type RecentWorkItem,
 } from '../../lib/engagement-utils'
 import { Text } from '../settings/account-sheet-chrome'
-import { StatCard, CostSplitLines, formatDollarCost } from './SharedAnalytics'
+import { StatCard, formatDollarCost, splitTotalUsd } from './SharedAnalytics'
 import { STACKED_PALETTE, StackedAreaChart } from './StackedAreaChart'
 import { ActivityHeatmap, HourOfWeekGrid } from './ActivityHeatmap'
 import { ModelShareDonut } from './ModelShareDonut'
+import { Spinner } from '@/components/ui/spinner'
 
 export type DashboardSource =
   | { kind: 'me' }
@@ -258,7 +259,7 @@ export function UsageDashboard({
         {header}
         <View className="rounded-xl border border-border bg-card p-8 items-center justify-center gap-2">
           {loading ? (
-            <ActivityIndicator />
+            <Spinner />
           ) : (
             <>
               <Text className="text-sm text-muted-foreground">{error ?? 'No activity data'}</Text>
@@ -317,10 +318,11 @@ export function UsageDashboard({
         />
         <StatCard
           label="Spend"
-          value={formatDollarCost(t.spendUsd)}
+          // `spendUsd` is the billed total; older payloads (and local usage,
+          // billed 0 with the cost in rawUsd) need the split fields to show it.
+          value={formatDollarCost(splitTotalUsd({ ...t, totalBilledUsd: t.spendUsd }))}
           icon={Coins}
           subtitle={`${compactNumber(t.agentRequests)} agent requests`}
-          footer={<CostSplitLines entry={t} className="mt-0.5" />}
           comfortable={comfortable}
         />
       </View>

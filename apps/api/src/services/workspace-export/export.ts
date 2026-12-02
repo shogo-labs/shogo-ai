@@ -275,6 +275,20 @@ export async function collectWorkspaceSnapshot(
         found = [row]
       } else if (scope.kind === 'workspace') {
         found = await client.findMany({ where: { workspaceId } })
+        // A project chat carries no `workspaceId` — its workspace is its
+        // project's — so the query above never sees it, even though the
+        // manifest declares ChatSession as "every agent chat session in the
+        // workspace (project- and workspace-scoped)". A projects-only move
+        // therefore took no transcripts, and then failed on the first schedule
+        // whose `chatSessionId` pointed at one that had stayed behind (SHO-631).
+        if (model === 'ChatSession' && projectIds.length) {
+          found = [
+            ...found,
+            ...(await client.findMany({
+              where: { workspaceId: null, contextType: 'project', contextId: { in: projectIds } },
+            })),
+          ]
+        }
       } else if (scope.kind === 'project') {
         found = projectIds.length
           ? await client.findMany({ where: { projectId: { in: projectIds } } })

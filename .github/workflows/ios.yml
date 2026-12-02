@@ -431,13 +431,11 @@ jobs:
           fi
           echo "Resolved API URL for ${{ needs.check-fingerprint.outputs.environment }}: $(grep url= $GITHUB_OUTPUT | tail -1)"
 
-      - name: Select latest Xcode (require 26+ for App Store Connect)
-        # Apple began rejecting App Store Connect uploads built with iOS SDK
-        # < 26 in 2026 ("This app was built with the iOS 18.5 SDK. All iOS
-        # and iPadOS apps must be built with the iOS 26 SDK or later").
-        # macos-latest installs multiple Xcode versions side by side at
-        # /Applications/Xcode_*.app — pick the highest-versioned one and
-        # fail loudly here (cheap) instead of 15 minutes later in altool.
+      - name: Select latest Xcode (require Xcode 27 and iOS 27 SDK)
+        # Apple warned that uploads must use the iOS 27 SDK (Xcode 27+) from
+        # April 2027. macos-latest installs multiple Xcode versions side by
+        # side at /Applications/Xcode_*.app — pick the highest-versioned one,
+        # then fail before archiving if that runner image has not caught up.
         run: |
           set -euo pipefail
 
@@ -450,6 +448,8 @@ jobs:
           fi
 
           sudo xcode-select -s "$XCODE/Contents/Developer"
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
           # Capture once to a file. Piping `xcodebuild -version` directly
           # (e.g. `xcodebuild -version | head -1`) aborts with NSException
@@ -461,8 +461,20 @@ jobs:
           cat "$XC_VERSION_FILE"
 
           XC_MAJOR=$(awk 'NR==1 {print $2}' "$XC_VERSION_FILE" | cut -d. -f1)
-          if [ -z "$XC_MAJOR" ] || [ "$XC_MAJOR" -lt 26 ]; then
-            echo "::error title=Xcode SDK too old::Selected Xcode major version $XC_MAJOR is < 26. Apple now requires Xcode 26+/iOS 26 SDK for App Store Connect submissions."
+          IOS_SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          IOS_SDK_MAJOR=${IOS_SDK_VERSION%%.*}
+          echo "Selected Xcode major: $XC_MAJOR"
+          echo "Selected iOS SDK: $IOS_SDK_VERSION"
+
+          if [[ ! "$XC_MAJOR" =~ ^[0-9]+$ ]] || (( XC_MAJOR < 27 )); then
+            echo "::error title=Xcode SDK too old::Selected Xcode major version '$XC_MAJOR'; Xcode 27 or later is required."
+            echo "Available Xcodes on this runner:"
+            ls /Applications/ | grep -E '^Xcode' || true
+            exit 1
+          fi
+
+          if [[ ! "$IOS_SDK_MAJOR" =~ ^[0-9]+$ ]] || (( IOS_SDK_MAJOR < 27 )); then
+            echo "::error title=iOS SDK too old::Selected iOS SDK '$IOS_SDK_VERSION'; iOS 27 or later is required."
             echo "Available Xcodes on this runner:"
             ls /Applications/ | grep -E '^Xcode' || true
             exit 1
@@ -531,6 +543,11 @@ jobs:
       - name: Expo prebuild iOS
         working-directory: apps/mobile
         env:
+          # `EXPO_UPDATES_CHANNEL` pins the binary to its own EAS Update branch
+          # and `SENTRY_PROJECT` names the Sentry project this platform's
+          # native uploads belong to; `app.config.js` bakes both into the
+          # generated native project (see apps/mobile/config/expo-env-config.js).
+          SENTRY_PROJECT: shogo-ios
           EXPO_PUBLIC_API_URL: ${{ steps.api-url.outputs.url }}
           EXPO_PUBLIC_APP_ENV: ${{ needs.check-fingerprint.outputs.environment }}_app
           EXPO_PUBLIC_APP_VERSION: ${{ needs.check-fingerprint.outputs.app_version }}

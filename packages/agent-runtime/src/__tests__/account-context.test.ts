@@ -79,4 +79,106 @@ describe('buildAccountContextPrompt', () => {
     expect(out).toContain('subdomain is available')
     expect(out).not.toMatch(/requires Pro/)
   })
+
+  // SHO-362: the agent used to guess at hosting ("the pod sleeps, use a VPS")
+  // because the account context only carried the plan, not what publishing can
+  // actually do. The stamp now renders one line, and the line never claims more
+  // than the substrate and the plan allow.
+  test('renders the publishing line from the stamp', () => {
+    const out = buildAccountContextPrompt({
+      planId: 'pro',
+      publishHosting: { substrate: 'knative', alwaysOn: true, maxReplicas: 5, staging: true },
+    })!
+    expect(out).toContain('- Publishing: full-stack hosting')
+    expect(out).toContain('up to 5 replicas')
+    expect(out).toContain('staging available')
+    expect(out).toContain('always-on available')
+  })
+
+  test('on a metal substrate it claims one instance and no staging, whatever the plan says', () => {
+    const out = buildAccountContextPrompt({
+      planId: 'business',
+      publishHosting: { substrate: 'metal', alwaysOn: true, maxReplicas: 1, staging: false },
+    })!
+    expect(out).toContain('one instance (no replicas)')
+    expect(out).not.toMatch(/up to \d+ replicas/)
+    expect(out).toContain('no staging environment')
+  })
+
+  test('a free workspace has no always-on, and the line says so', () => {
+    const out = buildAccountContextPrompt({
+      planId: 'free',
+      canPublishSubdomain: false,
+      publishHosting: { substrate: 'knative', alwaysOn: false, maxReplicas: 1, staging: false },
+    })!
+    expect(out).toContain('no always-on on this plan')
+    expect(out).toContain('no staging environment')
+    expect(out).toContain('one instance (no replicas)')
+  })
+
+  test('unlimited replicas render as unlimited, not as a number', () => {
+    const out = buildAccountContextPrompt({
+      publishHosting: { substrate: 'knative', alwaysOn: true, maxReplicas: null, staging: true },
+    })!
+    expect(out).toContain('unlimited replicas')
+  })
+
+  // QA round 1: desktop advertised the cloud capabilities. It has none of them
+  // — a desktop publish is a static upload, and a server-backed project is
+  // refused with `server_backed_requires_cloud_project`.
+  test('a desktop stamp says static-only and claims no cloud capability', () => {
+    const out = buildAccountContextPrompt({
+      planId: 'pro',
+      publishHosting: { substrate: 'desktop', alwaysOn: false, maxReplicas: 1, staging: false },
+    })!
+    expect(out).toContain('static hosting only')
+    expect(out).toContain('no server, no database, no always-on, no replicas and no staging')
+    expect(out).toContain('synced to Shogo Cloud')
+    expect(out).not.toMatch(/up to \d+ replicas/)
+    expect(out).not.toContain('staging available')
+    expect(out).not.toContain('always-on available')
+  })
+
+  test('drops a malformed hosting stamp rather than rendering a half-truth', () => {
+    expect(parseAccountContext({ publishHosting: { substrate: 'lambda', alwaysOn: true, maxReplicas: 5, staging: true } }).publishHosting)
+      .toBeUndefined()
+    expect(parseAccountContext({ publishHosting: { substrate: 'knative', alwaysOn: 'yes', maxReplicas: 5, staging: true } }).publishHosting)
+      .toBeUndefined()
+    expect(parseAccountContext({ publishHosting: { substrate: 'knative', alwaysOn: true, maxReplicas: 0, staging: true } }).publishHosting)
+      .toBeUndefined()
+    expect(parseAccountContext({ publishHosting: 'metal' })).toEqual({})
+    expect(buildAccountContextPrompt({ publishHosting: undefined as any })).toBeNull()
+  })
+
+  // SHO-508: desktop was stamped "Workspace plan: **Free**" because it has no
+  // Subscription row, and agents used it to refuse heartbeats, schedules and
+  // models that work on the machine. The flag wins over the plan framing.
+  test('a desktop install says it has no plan limits instead of a plan gate', () => {
+    const out = buildAccountContextPrompt({
+      desktopUnlimited: true,
+      planId: 'pro',
+      publishHosting: { substrate: 'desktop', alwaysOn: false, maxReplicas: 1, staging: false },
+    })!
+    expect(out).toContain('Desktop install: this machine has no plan limits')
+    expect(out).toContain('Heartbeats, schedules, models')
+    expect(out).toContain('Linked Shogo Cloud account plan: **Pro**')
+    expect(out).not.toContain('Workspace plan')
+    expect(out).not.toContain('Free')
+  })
+
+  test('an unlinked desktop renders no plan line at all, only the no-limits line', () => {
+    const out = buildAccountContextPrompt({ desktopUnlimited: true })!
+    expect(out).toContain('no plan limits')
+    expect(out).not.toMatch(/Workspace plan:/)
+    expect(out).not.toMatch(/Linked Shogo Cloud account plan/)
+  })
+
+  test('the desktop flag is only ever read as strictly true', () => {
+    expect(parseAccountContext({ desktopUnlimited: true }).desktopUnlimited).toBe(true)
+    expect(parseAccountContext({ desktopUnlimited: 'yes' })).toEqual({})
+    expect(parseAccountContext({ desktopUnlimited: false })).toEqual({})
+    // Cloud mode: no flag, so a Free workspace keeps the paywall framing.
+    expect(buildAccountContextPrompt({ planId: 'free', canPublishSubdomain: false }))
+      .toContain('Workspace plan: **Free**')
+  })
 })

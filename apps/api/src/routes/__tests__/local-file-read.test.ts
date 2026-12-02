@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
  * Local-only read route for a `file://` share on the desktop (SHO-302).
- * Serves a file that is already on this machine's disk, but only from inside
- * the workspaces dir or a folder-linked project root, and only with a session.
+ * Serves any absolute file that is already on this machine's disk, with a
+ * session (SHO-651 dropped the folder allowlist): a path that names nothing is
+ * 404, and one that is not a file path on this OS is 400.
  */
 
 import { afterAll, beforeAll, describe, expect, it, mock } from 'bun:test'
@@ -12,13 +13,10 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Hono } from 'hono'
 
-const externalRoots: string[] = []
+// The module imports the resolver, which imports the Prisma client; nothing
+// here reaches the database, so a stub keeps the suite off a real connection.
 mock.module('../../lib/prisma', () => ({
-  prisma: {
-    project: {
-      findMany: async () => externalRoots.map((path) => ({ projectFolders: [{ path }] })),
-    },
-  },
+  prisma: { project: { findMany: async () => [], findUnique: async () => null } },
 }))
 
 const { localFileReadRoutes } = await import('../local-file-read')
@@ -33,7 +31,7 @@ function appWithSession(authenticated: boolean) {
     c.set('auth', { isAuthenticated: authenticated })
     await next()
   })
-  app.route('/', localFileReadRoutes({ workspacesDir }))
+  app.route('/', localFileReadRoutes())
   return app
 }
 
@@ -62,7 +60,6 @@ beforeAll(() => {
   writeFileSync(join(outsideDir, 'secret.txt'), 'nope')
   symlinkSync(outsideDir, join(workspacesDir, 'proj-a', 'escape'))
   writeFileSync(join(externalDir, 'linked.txt'), 'linked project file')
-  externalRoots.push(externalDir)
 })
 
 afterAll(() => {
@@ -115,23 +112,43 @@ describe('GET /api/local-files', () => {
     expect(await res.text()).toBe('linked project file')
   })
 
-  it('refuses a path outside the allowed roots', async () => {
-    const res = await get('/etc/passwd')
-    expect(res.status).toBe(403)
-    expect((await res.json()).error.code).toBe('forbidden_path')
+  it('serves a file in the OS temp dir, outside every Shogo folder', async () => {
+    const res = await get(join(outsideDir, 'secret.txt'))
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('nope')
   })
 
-  it('refuses a .. path that resolves outside the roots', async () => {
+  it('serves a .. path that resolves outside the workspaces dir', async () => {
     const outsideName = outsideDir.split('/').pop()!
     const traversal = `${workspacesDir}/proj-a/../../${outsideName}/secret.txt`
     const res = await get(traversal)
-    expect(res.status).toBe(403)
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('nope')
   })
 
-  it('refuses a symlink that escapes the roots', async () => {
+  it('follows a symlink inside a workspace that points outside it', async () => {
     const res = await get(join(workspacesDir, 'proj-a', 'escape', 'secret.txt'))
-    expect(res.status).toBe(403)
-    expect((await res.json()).error.code).toBe('forbidden_path')
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('nope')
+  })
+
+  it('answers 400 invalid_path for a relative path', async () => {
+    const res = await get('proj-a/out/report.pdf')
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.code).toBe('invalid_path')
+  })
+
+  it('answers 400 invalid_path for a path written for another OS', async () => {
+    const otherOs = process.platform === 'win32' ? '/Users/russell/report.pdf' : 'C:\\Users\\russell\\report.pdf'
+    const res = await get(otherOs)
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.code).toBe('invalid_path')
+  })
+
+  it('answers 404 file_not_found for a directory', async () => {
+    const res = await get(join(workspacesDir, 'proj-a', 'out'))
+    expect(res.status).toBe(404)
+    expect((await res.json()).error.code).toBe('file_not_found')
   })
 
   it('answers 404 file_not_found for a deleted file', async () => {

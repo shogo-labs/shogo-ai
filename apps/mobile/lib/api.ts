@@ -5,9 +5,13 @@ import { HttpClient } from '@shogo-ai/sdk'
 import type { Permission, ProjectRole, WorkspaceRole } from '@shogo/authz'
 import { API_URL } from './api-url'
 import { authClient } from './auth-client'
+import { errorMessage } from './error-message'
 import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
 import { routeUrl } from './workspace-route'
+import type { BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import { usageLogCsvUrl } from './usage-log-csv'
+import { billingApiBase } from '@shogo/shared-app/hooks'
+import type { SignupIntent } from '@shogo/shared-app/signup-intent'
 
 export { API_URL } from './api-url'
 
@@ -15,6 +19,20 @@ function getNativeAuthCookie(): string | null {
   const getCookie = (authClient as { getCookie?: () => string | null }).getCookie
   return typeof getCookie === 'function' ? getCookie() || null : null
 }
+
+/**
+ * How long a GET may go without an answer on mobile.
+ *
+ * A phone on a dying connection can leave a request open indefinitely: the
+ * socket is still up, the answer never comes, and the screen sits on a spinner
+ * that looks like the app has frozen (SHO-580). 20 s is well past a slow 3G
+ * round trip and short enough that a person sees an error and a retry instead of
+ * waiting. It measures silence, not slowness: the SDK clock only runs while the
+ * JS thread can watch the request, and it stops the moment the answer arrives,
+ * so a busy or cold-starting phone is never cut off (SHO-582). Non-GET requests,
+ * streams and uploads keep no deadline.
+ */
+export const MOBILE_REQUEST_TIMEOUT_MS = 20_000
 
 /**
  * Create a standalone HttpClient for contexts where the SDK domain
@@ -26,6 +44,7 @@ export function createHttpClient(baseUrl?: string): HttpClient {
     baseUrl: baseUrl ?? API_URL!,
     credentials: Platform.OS === 'web' ? 'include' : 'omit',
     getAuthCookie: Platform.OS === 'web' ? undefined : getNativeAuthCookie,
+    requestTimeoutMs: MOBILE_REQUEST_TIMEOUT_MS,
   })
 }
 
@@ -66,6 +85,8 @@ export interface WorkspaceDeletionPreview {
   channelCount: number
   boardCount: number
   chatCount: number
+  /** `totalBytes` includes this: media in the workspace's project buckets. */
+  bucketBytes: number
   totalBytes: number | null
 }
 
@@ -75,6 +96,24 @@ export interface WorkspacePermissionsData {
   role: WorkspaceRole | null
   isSuperAdmin: boolean
   permissions: Permission[]
+  /** Who may invite (SHO-454): `members` (any Editor) or `admins`. */
+  invitePolicy?: 'members' | 'admins'
+  /** The one boolean every invite entry point gates on. */
+  canInvite?: boolean
+}
+
+/** A workspace join link (`/api/invite-links`), as the invite dialog reads it. */
+export interface WorkspaceInviteLink {
+  id: string
+  token: string
+  role: 'owner' | 'admin' | 'member' | 'viewer'
+  workspaceId: string | null
+  projectId: string | null
+  enabled: boolean
+  expiresAt: string | null
+  useCount: number
+  createdBy: string
+  createdAt: string
 }
 
 /** `GET /api/projects/:id/permissions` payload. */
@@ -207,6 +246,7 @@ import type {
   GoalPlanStep as SharedGoalPlanStep,
   GoalDeliverable as SharedGoalDeliverable,
   AgentTaskSummary as SharedAgentTaskSummary,
+  WorkspaceActiveChatPeek as SharedActiveChatPeek,
 } from '@shogo/shared-app'
 
 export type PersonalGoalStatus = SharedGoalStatus
@@ -219,6 +259,7 @@ export type PersonalGoalEvent = SharedGoalEventRecord
 export type PersonalGoalPlanStep = SharedGoalPlanStep
 export type PersonalGoalDeliverable = SharedGoalDeliverable
 export type PersonalAgentTaskSummary = SharedAgentTaskSummary
+export type ActiveChatPeek = SharedActiveChatPeek
 
 /** A marketplace creator's admin stats: marketplace metrics + platform spend. */
 export interface AdminCreatorStat {
@@ -337,6 +378,50 @@ export interface CheckoutParams {
   trial?: boolean
 }
 
+/**
+ * `POST /api/billing/checkout` body for the $99 Solo Founder offer (SHO-428).
+ * Same route as a plan checkout, but the server owns plan, seats, interval,
+ * the course line and the first-year discount, so none of them are sent.
+ */
+export interface SoloFounderCheckoutParams {
+  workspaceId: string
+  offer: 'solo_founder'
+  /** Buyer's own Stripe promotion code, instead of the default $78 coupon. */
+  promoCode?: string
+  userEmail?: string
+  referralId?: string
+  successUrl?: string
+  cancelUrl?: string
+}
+
+/** `GET /api/billing/solo-founder` — what the Billing panel shows for the offer. */
+export interface SoloFounderState {
+  ok: boolean
+  offer: 'solo_founder'
+  pricing: {
+    businessAnnualUsd: number
+    courseUsd: number
+    firstYearDiscountUsd: number
+    firstYearUsd: number
+    renewalUsd: number
+    overageCapUsd: number
+  }
+  enrolled: boolean
+  /** Enrollment status: 'active' once paid, 'rejected_prepaid' when refused. */
+  status: string | null
+  /** Pack install: 'pending' | 'installing' | 'installed' | 'failed'. */
+  installStatus: string | null
+  installError: string | null
+  courseBoardId: string | null
+  courseChannelId: string | null
+  totalLessons: number
+  completedLessons: string[]
+  completedAt: string | null
+  eligibility:
+    | { eligible: true }
+    | { eligible: false; code: 'offer_not_eligible' | 'already_enrolled' | 'risk_review'; reason: string }
+}
+
 export interface WorkspaceCheckoutParams {
   workspaceName: string
   planId: string
@@ -429,7 +514,43 @@ export interface BillingInvoice {
   hostedInvoiceUrl: string | null
   invoicePdf: string | null
   description: string | null
+  /** Tax included in `total`, when Stripe reports it. */
+  tax?: number | null
+  /** `total` before tax, when Stripe reports it. */
+  totalExcludingTax?: number | null
   lines: { description: string | null; amount: number }[]
+}
+
+/**
+ * `POST /api/billing/change-plan/preview` — what a plan change costs before the
+ * customer confirms it (SHO-451).
+ */
+export interface PlanChangePreview {
+  planId: string
+  billingInterval: 'monthly' | 'annual'
+  seats: number
+  /** Recurring amount the workspace pays today. */
+  currentPriceUsd: number
+  /** Recurring amount after the change. */
+  newPriceUsd: number
+  /** Charged today for the proration. */
+  prorationUsd: number
+  /** ISO timestamp the change takes effect. */
+  effectiveAt: string
+  /** What the next renewal will be. */
+  nextInvoiceUsd: number
+  /** Unix seconds the preview was computed at; sent back on apply. */
+  prorationDate: number
+}
+
+/** `POST /api/billing/change-plan` result. */
+export interface PlanChangeResult {
+  ok: true
+  planId: string
+  billingInterval: 'monthly' | 'annual'
+  seats: number
+  status: string
+  currentPeriodEnd: string | null
 }
 
 /** One DNS record a user must add to point a custom domain at their app. */
@@ -712,6 +833,19 @@ function throwIfBetterAuthErrorPayload(data: unknown): void {
 
 // ─── Published environments (SHO-308) ─────────────────────────
 
+/**
+ * The answer to POST /publish and /republish: the publish was accepted and is
+ * running server-side (SHO-542). `status` is the publish status it starts at —
+ * follow `getPublishState` for the outcome rather than the response.
+ */
+export interface PublishAccepted {
+  accepted: boolean
+  status: string
+  subdomain?: string
+  url?: string
+  environment?: 'production' | 'staging'
+}
+
 export type PublishedSize = 's' | 'm' | 'l'
 
 export interface PublishedScaleSettings {
@@ -770,17 +904,29 @@ export interface PublishedEnvironmentMetrics {
   projectionUsd: number
 }
 
-/** `GET/PUT /api/projects/:id/disk` (SHO-349). */
+/** `GET/PUT /api/projects/:id/disk` and `/api/workspaces/:id/disk` (SHO-349, SHO-401). */
 export interface ProjectDiskState {
   /** What the project asked for; null = never set (fleet default). */
   requestedGiB: number | null
-  /** The size in force, clamped to the tier ceiling. */
+  /** The size in force, clamped to the ceiling. */
   effectiveGiB: number
   defaultGiB: number
-  /** Largest size this workspace's tier may ask for. */
+  /** GiB this tier includes before the paid add-on. */
+  includedGiB: number
+  /** Largest size this workspace may ask for (200 when it can buy the add-on). */
   maxGiB: number
+  /** GiB above the tier's included amount — the part that is billed. */
+  addonGiB: number
+  /** USD per GiB-month for the add-on. */
+  pricePerGiBMonthUsd: number
+  /** Monthly price of the current add-on GiB. */
+  addonMonthlyUsd: number
   canIncrease: boolean
-  reason?: string
+  reason?: 'plan_ceiling' | 'plan_required'
+  /** True when this workspace may buy disk above what its tier includes. */
+  canBuyAddon: boolean
+  /** Why not, when `canBuyAddon` is false. */
+  buyBlockedReason?: 'plan_required' | 'usage_limit_reached'
   /** Live usage from the guest; null while the project isn't running. */
   usage: { usedBytes: number; totalBytes: number; measuredAt: string } | null
   substrate: 'metal' | 'knative' | 'local'
@@ -795,15 +941,28 @@ export interface ProjectMachineState {
     label: string
     vcpus: number
     memMiB: number
-    allowed: boolean
-    /** Smallest workspace plan that allows this size; null for Standard. */
-    requiredTier: string | null
+    /** USD for one active hour of this size, from the platform's VM pricing. */
+    hourlyUsd: number
   }>
   instanceSize: string
   substrate: 'metal' | 'knative' | 'local'
   running: boolean
   canChange: boolean
   canRestart: boolean
+}
+
+export interface RecentAgentChat {
+  chatSessionId: string
+  title: string
+  projectId: string | null
+  agentKey: string
+  agentName: string | null
+  lastActiveAt: string
+  preview: string | null
+  /** The person pinned this chat, so it leads the list. */
+  isPinned: boolean
+  /** A turn is running in it right now. */
+  running: boolean
 }
 
 export const api = {
@@ -832,6 +991,20 @@ export const api = {
 
   async createCheckoutSession(http: HttpClient, params: CheckoutParams) {
     const res = await http.post<{ url?: string }>('/api/billing/checkout', params)
+    return res.data
+  },
+
+  /** Start the $99 Solo Founder checkout. Server answers with a Checkout URL. */
+  async createSoloFounderCheckout(http: HttpClient, params: SoloFounderCheckoutParams) {
+    const res = await http.post<{ url?: string; sessionId?: string }>('/api/billing/checkout', params)
+    return res.data
+  },
+
+  /** The Solo Founder offer's state for this workspace (also retries a lost install). */
+  async getSoloFounderState(http: HttpClient, workspaceId: string) {
+    const res = await http.get<SoloFounderState>(
+      `/api/billing/solo-founder?workspaceId=${encodeURIComponent(workspaceId)}`
+    )
     return res.data
   },
 
@@ -877,7 +1050,7 @@ export const api = {
     } catch (cause: any) {
       const apiError = cause?.details?.error
       if (apiError?.code) {
-        const error = new Error(apiError.message ?? cause.message) as Error & { code?: string }
+        const error = new Error(apiError.message ?? errorMessage(cause)) as Error & { code?: string }
         error.code = apiError.code
         throw error
       }
@@ -894,7 +1067,7 @@ export const api = {
   },
 
   async verifyCheckout(http: HttpClient, sessionId: string) {
-    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string }>('/api/billing/verify-checkout', { sessionId })
+    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean }>('/api/billing/verify-checkout', { sessionId })
     return res.data
   },
 
@@ -917,12 +1090,90 @@ export const api = {
     return res.data
   },
 
+  /**
+   * POST /api/billing/end-trial — end a free trial and pay now (SHO-422).
+   * Owners and billing admins only. `status` is Stripe's subscription status
+   * after the change; `latestInvoiceStatus` says whether the charge went
+   * through (`paid`) or is still open (`open`/`draft`).
+   */
+  async endTrial(http: HttpClient, workspaceId: string) {
+    const res = await http.post<{ ok?: boolean; status?: string; latestInvoiceStatus?: string | null }>(
+      `/api/billing/end-trial?workspaceId=${encodeURIComponent(workspaceId)}`,
+      {},
+    )
+    return res.data
+  },
+
   /** GET /api/billing/invoices — recent Stripe invoices for the workspace. */
   async listInvoices(http: HttpClient, workspaceId: string, limit = 12) {
     const res = await http.get<{ ok?: boolean; invoices?: BillingInvoice[] }>(
       `/api/billing/invoices?workspaceId=${encodeURIComponent(workspaceId)}&limit=${limit}`,
     )
     return res.data?.invoices ?? []
+  },
+
+  /**
+   * POST /api/billing/change-plan/preview — what a plan change costs before the
+   * customer confirms it. Never opens a second Checkout.
+   */
+  async previewPlanChange(
+    http: HttpClient,
+    params: {
+      workspaceId: string
+      planId: string
+      billingInterval: 'monthly' | 'annual'
+      seats?: number
+      localMode?: boolean
+    },
+  ) {
+    const { localMode, ...body } = params
+    const res = await http.post<PlanChangePreview & { ok?: boolean }>(
+      `${billingApiBase(Boolean(localMode))}/change-plan/preview`,
+      body,
+    )
+    return res.data
+  },
+
+  /**
+   * POST /api/billing/change-plan — apply the change to the existing Stripe
+   * subscription. `prorationDate` comes from the preview so the charge matches
+   * what the customer was shown.
+   */
+  async changePlan(
+    http: HttpClient,
+    params: {
+      workspaceId: string
+      planId: string
+      billingInterval: 'monthly' | 'annual'
+      seats?: number
+      prorationDate?: number
+      localMode?: boolean
+    },
+  ) {
+    const { localMode, ...body } = params
+    const res = await http.post<PlanChangeResult>(
+      `${billingApiBase(Boolean(localMode))}/change-plan`,
+      body,
+    )
+    return res.data
+  },
+
+  /** POST /api/billing/cancel — cancel at period end; access runs to the end. */
+  async cancelSubscription(http: HttpClient, workspaceId: string, localMode = false) {
+    const res = await http.post<{ ok?: boolean; cancelAtPeriodEnd?: boolean; accessEndsAt?: string | null }>(
+      `${billingApiBase(localMode)}/cancel`,
+      { workspaceId },
+    )
+    return res.data
+  },
+
+  /** POST /api/billing/resume — undo a scheduled cancellation. */
+  async resumeSubscription(http: HttpClient, workspaceId: string, localMode = false) {
+    const res = await http.post<{ ok?: boolean; cancelAtPeriodEnd?: boolean; accessEndsAt?: string | null }>(
+      `${billingApiBase(localMode)}/resume`,
+      { workspaceId },
+    )
+    return res.data
   },
 
   /** GET /api/notifications/unread-count — unread inbox count for the bell badge. */
@@ -1041,17 +1292,6 @@ export const api = {
     return res.data
   },
 
-  async createInstanceCheckout(http: HttpClient, params: {
-    workspaceId: string
-    instanceSize: string
-    billingInterval: string
-    successUrl?: string
-    cancelUrl?: string
-  }) {
-    const res = await http.post<{ url?: string }>('/api/billing/instance-checkout', params)
-    return res.data
-  },
-
   async createInstancePortal(http: HttpClient, workspaceId: string, returnUrl?: string) {
     const res = await http.post<{ url?: string }>(
       `/api/billing/instance-portal?workspaceId=${encodeURIComponent(workspaceId)}`,
@@ -1062,6 +1302,17 @@ export const api = {
 
   async getWorkspaceInstance(http: HttpClient, workspaceId: string) {
     const res = await http.get<any>(`/api/workspaces/${workspaceId}/instance`)
+    return res.data
+  },
+
+  /**
+   * This period's metered VM compute (SHO-424). The server decides how much to
+   * return: owners/admins get the per-project, per-size and per-state split, a
+   * member gets the period total only. Instance sizes are no longer sold, so
+   * this replaces the old size-purchase cards.
+   */
+  async getWorkspaceComputeUsage(http: HttpClient, workspaceId: string) {
+    const res = await http.get<any>(`/api/workspaces/${workspaceId}/compute-usage`)
     return res.data
   },
 
@@ -1101,13 +1352,28 @@ export const api = {
   // ─── Desktop <-> cloud workspace move (SHO-246) ───────────────────
 
   /** Channels and projects the move picker offers. No file walk, so it is cheap. */
-  async getWorkspaceMoveOptions(http: HttpClient, workspaceId: string) {
+  async getWorkspaceMoveOptions(
+    http: HttpClient,
+    workspaceId: string,
+    direction: 'desktop_to_cloud' | 'cloud_to_desktop' = 'desktop_to_cloud',
+  ) {
     const res = await http.get<{
       conversations: Array<{ id: string; name: string; kind: string }>
       projects: Array<{ id: string; name: string }>
       /** The caller's own linked desktop (Settings → My Machines), if any. */
       desktop: { linked: boolean; name: string | null; lastSeenAt: string | null }
-    }>(`/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}`)
+      /** Workspaces this move could land in — the ones the caller owns/admins (SHO-631). */
+      targets: Array<{
+        workspaceId: string
+        name: string
+        region: string | null
+        usedBytes: number
+        limitBytes: number | null
+        kind: string
+      }>
+    }>(
+      `/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}&direction=${direction}`,
+    )
     return res.data
   },
 
@@ -1120,6 +1386,8 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      /** Land in a workspace the caller already has instead of a new one (SHO-631). */
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ plan: any }>('/api/workspace-moves/plan', input)
@@ -1134,6 +1402,7 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ move: any; plan: any }>('/api/workspace-moves', input)
@@ -1475,6 +1744,21 @@ export const api = {
     return res.data
   },
 
+  /** Workspace-runtime drive size + live usage (SHO-401, Settings → Workspace → Disk). */
+  async getWorkspaceDisk(http: HttpClient, workspaceId: string) {
+    const res = await http.get<ProjectDiskState>(`/api/workspaces/${workspaceId}/disk`)
+    return res.data
+  },
+
+  /** Ask for a bigger workspace-runtime drive. Errors carry the server's message. */
+  async updateWorkspaceDisk(http: HttpClient, workspaceId: string, sizeGiB: number) {
+    const res = await http.put<ProjectDiskState & { growError?: string }>(
+      `/api/workspaces/${workspaceId}/disk`,
+      { sizeGiB },
+    )
+    return res.data
+  },
+
   /** Machine size (vCPU + memory) for a project, Settings → Machine. */
   async getProjectMachine(http: HttpClient, projectId: string) {
     const res = await http.get<ProjectMachineState>(`/api/projects/${projectId}/machine`)
@@ -1512,6 +1796,14 @@ export const api = {
       publishedCommitSha?: string
       publishedTag?: string
       publishStatus?: string
+      /**
+       * The code the last publish failed with. `publish_interrupted` means the
+       * pipeline died with its server (a publish runs in the background now,
+       * SHO-542) — publish again rather than waiting for it.
+       */
+      publishError?: string
+      /** One line of user-facing text for `publishError`. */
+      publishErrorMessage?: string
       /** Whether the published app keeps a warm pod (min-scale=1). */
       alwaysOn?: boolean
       /** Pooled always-on slots for the workspace; null = unlimited. */
@@ -1662,13 +1954,10 @@ export const api = {
   // the site doesn't already have a password salted by this subdomain. The
   // server hashes it; the raw value is never persisted.
   //
-  // Publishing can take a while (build + upload + provisioning), but every
-  // step on the server now has its own timeout (60s each, see publish.ts) —
-  // so bounding the whole request at a generous 5 minutes here is purely a
-  // backstop against a request that never got a response at all (dropped
-  // connection, proxy hiccup), not against normal publish latency. Without
-  // this, a hung connection leaves the Publish button spinner running
-  // indefinitely with no way to retry.
+  // This returns as soon as the publish is ACCEPTED (202): the build → upload →
+  // configure pipeline runs server-side, past Cloudflare's ~100 s edge limit
+  // (SHO-542). Callers follow `getPublishState` until `live`/`failed`; there is
+  // no request to abort because there is no long request any more.
   async publishProject(
     http: HttpClient,
     projectId: string,
@@ -1676,17 +1965,11 @@ export const api = {
     accessLevel: string,
     password?: string,
   ) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 5 * 60_000)
-    try {
-      const res = await http.request<{ subdomain: string; publishedAt: number; accessLevel?: string; hasPassword?: boolean }>(
-        `/api/projects/${projectId}/publish`,
-        { method: 'POST', body: { subdomain, accessLevel, ...(password ? { password } : {}) }, signal: controller.signal },
-      )
-      return res.data
-    } finally {
-      clearTimeout(timer)
-    }
+    const res = await http.request<PublishAccepted>(
+      `/api/projects/${projectId}/publish`,
+      { method: 'POST', body: { subdomain, accessLevel, ...(password ? { password } : {}) } },
+    )
+    return res.data
   },
 
   async unpublishProject(http: HttpClient, projectId: string) {
@@ -1724,10 +2007,9 @@ export const api = {
 
   // Rebuild + re-upload the current commit to the same subdomain (and re-tag
   // HEAD as the new live commit). Used by the "Publish latest changes" action.
+  // Accepted (202) like `publishProject` — follow `getPublishState` after it.
   async republishProject(http: HttpClient, projectId: string) {
-    const res = await http.post<{ url: string; subdomain: string; publishedAt: number }>(
-      `/api/projects/${projectId}/republish`,
-    )
+    const res = await http.post<PublishAccepted>(`/api/projects/${projectId}/republish`)
     return res.data
   },
 
@@ -2502,6 +2784,46 @@ export const api = {
     return res.data?.chats ?? []
   },
 
+  async getActiveChatPeek(
+    http: HttpClient,
+    workspaceId: string,
+    chatSessionId: string,
+  ): Promise<ActiveChatPeek | null> {
+    try {
+      const res = await http.get<ActiveChatPeek | { error: string }>(
+        `/api/workspaces/${encodeURIComponent(workspaceId)}/active-chats/${encodeURIComponent(chatSessionId)}/peek`,
+      )
+      // `HttpClient` answers `{ data, status, headers }` and has no `ok` flag —
+      // testing one here made every peek resolve to null, so `useRunPeek` read
+      // every live run as ended and the hover card closed as it opened (SHO-501).
+      if (res.data && 'error' in res.data) return null
+      return (res.data ?? null) as ActiveChatPeek | null
+    } catch (err) {
+      // A turn that ended between the poll and the hover is a 404 from this
+      // route, which means "nothing to peek at", not a failed request.
+      if ((err as { status?: number } | null)?.status === 404) return null
+      throw err
+    }
+  },
+
+
+  async listRecentAgentChats(
+    http: HttpClient,
+    workspaceId: string,
+    opts: { limit?: number; perAgent?: boolean; includePinned?: boolean } = {},
+  ): Promise<RecentAgentChat[]> {
+    const params = new URLSearchParams()
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit))
+    if (opts.perAgent) params.set('perAgent', '1')
+    if (opts.includePinned) params.set('includePinned', '1')
+    const query = params.toString() ? `?${params}` : ''
+    const res = await http.get<{ chats?: RecentAgentChat[] }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/agent-chats/recent${query}`,
+    )
+    return res.data?.chats ?? []
+  },
+
+  
   /** Attach a project to an existing workspace session. */
   async attachProject(
     http: HttpClient,
@@ -3138,22 +3460,9 @@ export const api = {
     return res.data
   },
 
-  /** Saves the Shogo buddy look; the server rejects unknown accessories. */
-  async setBuddyLook(
-    http: HttpClient,
-    look: {
-      topper: string
-      face: string
-      tail: string
-      eyewear: string
-      neck: string
-      bolts: boolean
-      blush: boolean
-      color: string | null
-      finish: string
-    },
-  ) {
-    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: look })
+  /** Saves the Shogo buddy preset; the server rejects an unknown id. */
+  async setBuddyLook(http: HttpClient, preset: BuddyPresetId) {
+    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: { preset } })
     return res.data
   },
 
@@ -3241,9 +3550,33 @@ export const api = {
     return res.data
   },
 
-  async completeOnboarding(http: HttpClient, body?: { intent?: OnboardingIntent }) {
+  async completeOnboarding(
+    http: HttpClient,
+    body?: { intent?: OnboardingIntent; keepPlanOffer?: boolean },
+  ) {
     const res = await http.post<{ ok: boolean }>('/api/onboarding/complete', body)
     return res.data
+  },
+
+  /**
+   * Forget the kept plan offer (SHO-662) once the trial offer card was acted on
+   * or dismissed, so it does not come back on another device.
+   */
+  async clearOnboardingIntent(http: HttpClient) {
+    const res = await http.delete<{ ok: boolean }>('/api/onboarding/intent')
+    return res.data
+  },
+
+  /**
+   * The sign-up intent the server stored at sign-up (SHO-614). The app's own
+   * copy lives in localStorage; this covers verifying the email on a device
+   * that never opened the marketing link.
+   */
+  async getOnboardingIntent(http: HttpClient): Promise<SignupIntent | null> {
+    const res = await http.get<{ ok: boolean; data?: { intent?: SignupIntent | null } }>(
+      '/api/onboarding/intent',
+    )
+    return res.data?.data?.intent ?? null
   },
 
   async getGettingStarted(http: HttpClient): Promise<GettingStartedProgress | null> {
@@ -3445,6 +3778,92 @@ export const api = {
   async getWorkspacePermissions(http: HttpClient, workspaceId: string) {
     const res = await http.get<{ ok?: boolean; data?: WorkspacePermissionsData }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/permissions`,
+    )
+    return res.data?.data ?? null
+  },
+
+  /**
+   * GET /api/invite-links?workspaceId= — the workspace's shareable join links.
+   * The workspaceId rides in the query so a desktop cloud workspace routes the
+   * call through `/api/cloud/<id>` (SHO-454).
+   */
+  async getWorkspaceInviteLinks(http: HttpClient, workspaceId: string) {
+    const res = await http.get<{ ok?: boolean; items?: WorkspaceInviteLink[] }>(
+      `/api/invite-links?workspaceId=${encodeURIComponent(workspaceId)}`,
+    )
+    return res.data?.items ?? []
+  },
+
+  /** POST /api/invite-links — create a workspace join link with a role and expiry. */
+  async createWorkspaceInviteLink(
+    http: HttpClient,
+    params: { workspaceId: string; role: 'admin' | 'member' | 'viewer'; expiresInDays?: 7 | 30 | null },
+  ) {
+    const res = await http.post<{ ok?: boolean; data?: WorkspaceInviteLink }>(
+      `/api/invite-links?workspaceId=${encodeURIComponent(params.workspaceId)}`,
+      {
+        workspaceId: params.workspaceId,
+        role: params.role,
+        expiresInDays: params.expiresInDays === undefined ? 7 : params.expiresInDays,
+      },
+    )
+    return res.data?.data ?? null
+  },
+
+  /** PATCH /api/invite-links/:id — enable or disable a link (managers only). */
+  async setWorkspaceInviteLinkEnabled(http: HttpClient, workspaceId: string, linkId: string, enabled: boolean) {
+    await http.patch(
+      `/api/invite-links/${encodeURIComponent(linkId)}?workspaceId=${encodeURIComponent(workspaceId)}`,
+      { enabled },
+    )
+  },
+
+  /** DELETE /api/invite-links/:id — revoke a link (managers only). */
+  async deleteWorkspaceInviteLink(http: HttpClient, workspaceId: string, linkId: string) {
+    await http.delete(
+      `/api/invite-links/${encodeURIComponent(linkId)}?workspaceId=${encodeURIComponent(workspaceId)}`,
+    )
+  },
+
+  /**
+   * PATCH /api/workspaces/:id/invite-policy — who may invite (SHO-454).
+   * Owners and admins only (`workspace.settings:manage`).
+   */
+  async setWorkspaceInvitePolicy(
+    http: HttpClient,
+    workspaceId: string,
+    invitePolicy: 'members' | 'admins',
+  ) {
+    await http.patch(`/api/workspaces/${encodeURIComponent(workspaceId)}/invite-policy`, { invitePolicy })
+  },
+
+  /**
+   * POST /api/invitations — invite one address to a workspace by email.
+   *
+   * The `workspaceId` goes in the query as well as the body on purpose: on the
+   * desktop, `routePath` only rewrites a call to `/api/cloud/<id>/…` when the
+   * path or the query names the workspace, so a body-only workspaceId would
+   * send a cloud workspace's invitation to the local server (SHO-454).
+   */
+  async sendInvitation(
+    http: HttpClient,
+    params: { workspaceId: string; email: string; role: 'admin' | 'member' | 'viewer' },
+  ) {
+    const res = await http.post<{ ok?: boolean; data?: unknown }>(
+      `/api/invitations?workspaceId=${encodeURIComponent(params.workspaceId)}`,
+      { email: params.email, role: params.role, workspaceId: params.workspaceId, status: 'pending' },
+    )
+    return res.data?.data ?? null
+  },
+
+  /**
+   * POST /api/invitations/:id/resend — send a pending invitation's email again
+   * and push its expiry out another 7 days (SHO-454).
+   */
+  async resendInvitation(http: HttpClient, workspaceId: string, invitationId: string) {
+    const res = await http.post<{ ok?: boolean; data?: unknown }>(
+      `/api/invitations/${encodeURIComponent(invitationId)}/resend?workspaceId=${encodeURIComponent(workspaceId)}`,
+      {},
     )
     return res.data?.data ?? null
   },

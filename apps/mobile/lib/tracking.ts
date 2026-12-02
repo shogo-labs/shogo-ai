@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { Platform } from 'react-native'
 import { PLAN_PRICING } from './billing-config'
+import { signupEventId, trialEventId } from '@shogo/shared-app/conversion-events'
 
 declare global {
   interface Window {
@@ -29,19 +30,29 @@ function gtag(...args: unknown[]) {
   window.gtag?.(...args)
 }
 
-export function trackSignUp(method: 'email' | 'google' | 'apple') {
-  const eventId = generateEventId('signup')
-
+/**
+ * A new account was created. The id is `signup_<userId>` so the server's
+ * CompleteRegistration (Conversions API, sent from `user.create.after`) and
+ * this pixel event are one conversion to Meta, not two (SHO-611). The caller
+ * passes the id it just got — `signUp`'s result, or the signed-in `user.id`
+ * after an OAuth round trip.
+ */
+export function trackSignUp(method: 'email' | 'google' | 'apple', userId: string) {
   fbq('track', 'CompleteRegistration', {
     content_name: method,
     status: true,
-  }, { eventID: eventId })
+  }, { eventID: signupEventId(userId) })
 
   gtag('event', 'sign_up', { method })
 }
 
+/**
+ * A sign-in, not a sign-up. This used to report `Lead`, which made every
+ * returning user look like a new ad lead and trained Meta on the wrong event
+ * (SHO-611). It is a custom event now; nothing in the app fires `Lead`.
+ */
 export function trackLogin(method: 'email' | 'google' | 'apple') {
-  fbq('track', 'Lead', {
+  fbq('trackCustom', 'Login', {
     content_name: method,
   })
 
@@ -99,6 +110,18 @@ export function trackInitiateCheckout(params: {
   })
 }
 
+/**
+ * A checkout was paid. `sessionId` is the Stripe checkout session id, which is
+ * also the server's event id, so Stripe's webhook and this pixel event dedupe
+ * to one conversion (SHO-611).
+ *
+ * `Purchase` is the only revenue event (SHO-635): Meta was shown `Purchase`
+ * *and* `Subscribe` for the same money, so any report that sums conversions
+ * doubled revenue. The browser sends nothing else.
+ *
+ * With no session id there is no id to dedupe on, so the pixel events are
+ * skipped entirely — the server event still counts the purchase.
+ */
 export function trackPurchase(params: {
   planId?: string
   billingInterval?: string
@@ -114,26 +137,20 @@ export function trackPurchase(params: {
       ? lookupPlanValue(params.planId, params.billingInterval, params.seats)
       : undefined)
   const currency = hasChargedValue && params.currency ? params.currency.toUpperCase() : 'USD'
-  const eventId = params.sessionId ?? generateEventId('purchase')
+  const eventId = params.sessionId
 
-  // Primary conversion event for ad optimization
-  fbq('track', 'Purchase', {
-    content_ids: params.planId ? [params.planId] : undefined,
-    content_name: params.planId,
-    content_category: 'subscription',
-    content_type: 'product',
-    currency,
-    value,
-    num_items: 1,
-  }, { eventID: eventId })
-
-  // Subscription-specific event for Meta reporting
-  fbq('track', 'Subscribe', {
-    content_name: params.planId,
-    currency,
-    value,
-    predicted_ltv: value != null ? value * 12 : undefined,
-  }, { eventID: `${eventId}_sub` })
+  if (eventId) {
+    // Primary conversion event for ad optimization
+    fbq('track', 'Purchase', {
+      content_ids: params.planId ? [params.planId] : undefined,
+      content_name: params.planId,
+      content_category: 'subscription',
+      content_type: 'product',
+      currency,
+      value,
+      num_items: 1,
+    }, { eventID: eventId })
+  }
 
   gtag('event', 'purchase', {
     currency,
@@ -146,5 +163,137 @@ export function trackPurchase(params: {
       price: value,
       quantity: 1,
     }],
+  })
+}
+
+/**
+ * A free trial started (SHO-635). A $0 trial checkout charges nothing, so it
+ * never reported a purchase: an account that had already given a card looked
+ * exactly like one that had not, which is a worse signal to optimize on than
+ * the sign-up itself.
+ *
+ * `StartTrial` is Meta's standard event for it. The id is the checkout session
+ * (`trial_<cs_…>`), which the server sends from the webhook with the same id,
+ * so the two dedupe into one conversion.
+ */
+export function trackTrialStart(params: {
+  planId?: string
+  currency?: string
+  sessionId?: string
+}) {
+  if (!params.sessionId) return
+
+  fbq('track', 'StartTrial', {
+    content_ids: params.planId ? [params.planId] : undefined,
+    content_name: params.planId,
+    content_category: 'subscription',
+    currency: (params.currency ?? 'USD').toUpperCase(),
+    value: 0,
+  }, { eventID: trialEventId(params.sessionId) })
+}
+
+/**
+ * The billing page was opened (SHO-451). Fires once per mount so we can see
+ * how often people land on billing and what plan they land on.
+ */
+export function trackBillingView(params: {
+  workspaceId?: string
+  planId?: string
+  hasSubscription: boolean
+}) {
+  fbq('trackCustom', 'BillingView', {
+    content_name: params.planId,
+    content_category: 'billing',
+    has_subscription: params.hasSubscription,
+  })
+
+  gtag('event', 'view_billing', {
+    plan_id: params.planId,
+    has_subscription: params.hasSubscription,
+    workspace_id: params.workspaceId,
+  })
+}
+
+/**
+ * A plan button was pressed. `action` says which path it took, so a click that
+ * opens Checkout is never confused with one that changes the existing
+ * subscription in place.
+ */
+export function trackPlanClick(params: {
+  planId: string
+  action: 'checkout' | 'trial' | 'change' | 'contact'
+  billingInterval?: string
+  seats?: number
+  workspaceId?: string
+}) {
+  const value = params.billingInterval
+    ? lookupPlanValue(params.planId, params.billingInterval, params.seats)
+    : undefined
+
+  fbq('trackCustom', 'PlanClick', {
+    content_ids: [params.planId],
+    content_name: params.planId,
+    content_category: 'subscription',
+    action: params.action,
+    currency: 'USD',
+    value,
+  })
+
+  gtag('event', 'select_plan', {
+    plan_id: params.planId,
+    action: params.action,
+    billing_interval: params.billingInterval,
+    seats: params.seats,
+    currency: 'USD',
+    value,
+    workspace_id: params.workspaceId,
+  })
+}
+
+/** A plan change was applied to the existing subscription. */
+export function trackPlanChange(params: {
+  fromPlanId?: string
+  planId: string
+  billingInterval?: string
+  seats?: number
+  workspaceId?: string
+}) {
+  const value = params.billingInterval
+    ? lookupPlanValue(params.planId, params.billingInterval, params.seats)
+    : undefined
+
+  fbq('trackCustom', 'PlanChange', {
+    content_name: params.planId,
+    content_category: 'subscription',
+    previous_plan: params.fromPlanId,
+    currency: 'USD',
+    value,
+  })
+
+  gtag('event', 'change_plan', {
+    plan_id: params.planId,
+    previous_plan_id: params.fromPlanId,
+    billing_interval: params.billingInterval,
+    seats: params.seats,
+    currency: 'USD',
+    value,
+    workspace_id: params.workspaceId,
+  })
+}
+
+/** A subscription was cancelled at period end, or a cancellation was undone. */
+export function trackCancel(params: {
+  planId?: string
+  action: 'cancel' | 'resume'
+  workspaceId?: string
+}) {
+  fbq('trackCustom', params.action === 'cancel' ? 'CancelSubscription' : 'ResumeSubscription', {
+    content_name: params.planId,
+    content_category: 'subscription',
+  })
+
+  gtag('event', params.action === 'cancel' ? 'cancel_subscription' : 'resume_subscription', {
+    plan_id: params.planId,
+    workspace_id: params.workspaceId,
   })
 }

@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { classConfig, config, isVmClassSupported, VM_CLASSES, type MetalConfig } from './config'
+import { assertHostId, classConfig, config, isVmClassSupported, readHostId, VM_CLASSES, type MetalConfig } from './config'
 
 function fakeCfg(overrides: Partial<MetalConfig> = {}): MetalConfig {
   return { ...config, ...overrides } as MetalConfig
@@ -98,5 +98,45 @@ describe('classConfig', () => {
 
   test('VM_CLASSES lists exactly standard + docker', () => {
     expect(VM_CLASSES).toEqual(['standard', 'docker'])
+  })
+})
+
+describe('idle reclaim + free page reporting defaults (SHO-534)', () => {
+  // Both features change the host's memory behaviour, so shipping them on by
+  // default would apply them to prod without the staging numbers that authorise
+  // it. A host that exports neither variable must read exactly as today does.
+  test.skipIf(!!process.env.METAL_IDLE_RECLAIM || !!process.env.METAL_BALLOON_FREE_PAGE_REPORTING)(
+    'both are off unless the host turns them on',
+    () => {
+      expect(config.idleReclaim).toBe(false)
+      expect(config.balloonFreePageReporting).toBe(false)
+    },
+  )
+
+  test('the idle floor defaults to the snapshot floor (one headroom number)', () => {
+    expect(config.idleReclaimFloorMiB).toBe(config.balloonFloorMiB)
+  })
+
+  test('the idle window is short enough to fire before the idle-suspend window', () => {
+    // bootstrapped hosts run METAL_IDLE_SUSPEND_MS=900000 (15m); reclaim is 5m
+    expect(config.idleReclaimMs).toBe(300_000)
+  })
+})
+
+describe('METAL_HOST_ID is required (no hostname fallback)', () => {
+  // The fallback was `os.hostname`: two agents that both fell back registered
+  // under one id, `registerHost` kept whichever heartbeat arrived last, and the
+  // control plane showed one host where there were two — a live host's
+  // load/disk/capacity overwritten every 30s by another machine's numbers.
+  test('readHostId never substitutes the hostname', () => {
+    expect(readHostId({ HOSTNAME: 'ip-10-0-0-7' })).toBe('')
+    expect(readHostId({ HOSTNAME: 'ip-10-0-0-7', METAL_HOST_ID: '  ' })).toBe('')
+    expect(readHostId({ METAL_HOST_ID: 'latitude-dal-1' })).toBe('latitude-dal-1')
+  })
+
+  test('assertHostId refuses to boot without one, naming the variable', () => {
+    expect(() => assertHostId({ hostId: '' })).toThrow(/METAL_HOST_ID/)
+    expect(() => assertHostId({ hostId: '' })).toThrow(/cloud-init/i)
+    expect(() => assertHostId({ hostId: 'latitude-dal-1' })).not.toThrow()
   })
 })

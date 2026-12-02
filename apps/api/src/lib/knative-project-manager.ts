@@ -36,6 +36,7 @@ import type { InstanceSizeName } from '../config/instance-sizes'
 import { buildAiProxyUrl, buildToolsProxyUrl } from './cloud-urls'
 import { fnv1a64 } from './advisory-lock'
 import { parseProjectSettings } from './project-settings'
+import { publishedRevisionState } from './published-revision-status'
 import {
   buildPublishedScaleAnnotations,
   publishedContainerResources,
@@ -1187,18 +1188,41 @@ export class KnativeProjectManager {
     timeoutMs: number = 5000,
     environment: PublishedEnvironmentName = 'production',
   ): Promise<boolean> {
-    const url = this.publishedServiceUrl(projectId, environment)
-    try {
-      const response = await fetch(`${url}/ready`, {
-        method: "GET",
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      return response.ok
-    } catch {
-      // Timeout / connection refused / still cold-starting — not ready yet. The
-      // request still reached the activator, so scale-from-zero is in flight.
-      return false
+    return this.probePublishedHealth(this.publishedServiceUrl(projectId, environment), timeoutMs)
+  }
+
+  /**
+   * Does the published pod's API answer, or is only its static build being served?
+   *
+   * `response.ok` was never evidence of readiness: a published app answers every
+   * unmatched path with `index.html`, so `/ready` on a deployed artifact returns
+   * the SPA document with a 200 (measured on two staging pods — `/ready` was
+   * `text/html`, `/health` was the app's JSON). A status-only probe therefore
+   * went green for a pod whose inner API was down. Readiness has to be a JSON
+   * body from a route the app itself serves: `/health` on a generated server,
+   * `/ready` on the shared runtime in published mode. HTML from either is not
+   * ready, and neither is a 2xx that carries no JSON.
+   */
+  private async probePublishedHealth(baseUrl: string, timeoutMs: number): Promise<boolean> {
+    for (const path of ["/health", "/ready"]) {
+      try {
+        const response = await fetch(`${baseUrl}${path}`, {
+          method: "GET",
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!response.ok) continue
+        const contentType = response.headers.get("content-type") ?? ""
+        if (!contentType.includes("json")) continue
+        const body = (await response.json().catch(() => null)) as
+          | { ok?: boolean; ready?: boolean }
+          | null
+        if (body?.ok === true || body?.ready === true) return true
+      } catch {
+        // Timeout / connection refused / still cold-starting — not ready yet. The
+        // request still reached the activator, so scale-from-zero is in flight.
+      }
     }
+    return false
   }
 
   /**
@@ -1210,17 +1234,9 @@ export class KnativeProjectManager {
     return `http://${name}.${this.namespace}.svc.cluster.local`
   }
 
-  /** `/ready` probe of a ksvc addressed by name (rehearsal services). */
+  /** Readiness probe of a ksvc addressed by name (rehearsal services). */
   async healthCheckServiceName(name: string, timeoutMs: number = 5000): Promise<boolean> {
-    try {
-      const response = await fetch(`${this.serviceUrlForName(name)}/ready`, {
-        method: "GET",
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      return response.ok
-    } catch {
-      return false
-    }
+    return this.probePublishedHealth(this.serviceUrlForName(name), timeoutMs)
   }
 
   /**
@@ -1391,6 +1407,91 @@ export class KnativeProjectManager {
         name: serviceName,
       })
       return svc?.status?.latestReadyRevisionName ?? svc?.status?.latestCreatedRevisionName ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * The revision this publish just created — `latestCreatedRevisionName`, not
+   * `latestReadyRevisionName`, which still names the previous one while the new
+   * one boots (SHO-536 §C).
+   */
+  async getPublishedCreatedRevision(
+    projectId: string,
+    environment: PublishedEnvironmentName = 'production',
+  ): Promise<string | null> {
+    const serviceName = publishedServiceName(projectId, environment)
+    const api = getCustomApi()
+    try {
+      const svc: any = await api.getNamespacedCustomObject({
+        group: KNATIVE_GROUP,
+        version: KNATIVE_VERSION,
+        namespace: this.namespace,
+        plural: 'services',
+        name: serviceName,
+      })
+      return svc?.status?.latestCreatedRevisionName ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Wait for a published revision to be Ready, or report why it is not.
+   *
+   * Two checks, both required: the Revision's own Ready condition (which is what
+   * turns an ExitCode137 or a `RevisionFailed` into a name) and the pod's
+   * `/ready` probe (which is what a visit would actually hit). A publish that
+   * records a deployment only after this returns true cannot claim `ready` for a
+   * revision that never served (SHO-536 §C).
+   */
+  async waitForPublishedRevisionReady(
+    projectId: string,
+    opts: {
+      timeoutMs: number
+      revisionName?: string | null
+      environment?: PublishedEnvironmentName
+    },
+  ): Promise<{ ready: true } | { ready: false; reason: string }> {
+    const environment = opts.environment ?? 'production'
+    const deadline = Date.now() + opts.timeoutMs
+    let revisionName = opts.revisionName ?? null
+    let last = 'the published service reported no revision'
+    for (;;) {
+      if (!revisionName) revisionName = await this.getPublishedCreatedRevision(projectId, environment)
+      const revision = await this.readPublishedRevision(revisionName)
+      const state = publishedRevisionState(revision)
+      if (state.state === 'failed') return { ready: false, reason: state.reason }
+      if (state.state === 'ready') {
+        const name = revision?.metadata?.name ?? revisionName ?? 'the new revision'
+        if (await this.healthCheckPublished(projectId, 5000, environment)) return { ready: true }
+        last = `${name} reports Ready but its pod does not answer /ready yet`
+      } else {
+        last = state.reason
+      }
+      if (Date.now() + 2000 > deadline) {
+        return {
+          ready: false,
+          reason: `not Ready within ${Math.round(opts.timeoutMs / 1000)}s — ${last}`,
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+  }
+
+  /** One Revision by name, or null when it does not exist (yet). */
+  private async readPublishedRevision(revisionName: string | null): Promise<any | null> {
+    if (!revisionName) return null
+    const api = getCustomApi()
+    try {
+      return await api.getNamespacedCustomObject({
+        group: KNATIVE_GROUP,
+        version: KNATIVE_VERSION,
+        namespace: this.namespace,
+        plural: 'revisions',
+        name: revisionName,
+      })
     } catch {
       return null
     }
@@ -2098,6 +2199,11 @@ export class KnativeProjectManager {
       { name: "SCHEMAS_PATH", value: "/app/.schemas" },
       // Published-mode switches: run server.tsx, no agent gateway.
       { name: "SHOGO_PUBLISHED_MODE", value: "true" },
+      // Pages come from the bundle this publish uploaded (the Worker serves
+      // them from the bucket), so the pod must not re-run `expo export` — a
+      // cold Metro build needs ~2 GB and OOM-killed a size-`s` pod before
+      // server.tsx started (SHO-587).
+      { name: "SHOGO_PUBLISHED_WEB", value: "artifact" },
       { name: "PUBLISHED_ENVIRONMENT", value: environment },
       { name: "PUBLISHED_SUBDOMAIN", value: subdomain },
       { name: "PUBLISH_DOMAIN", value: publishDomain },
