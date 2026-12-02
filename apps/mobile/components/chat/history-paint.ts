@@ -29,7 +29,7 @@ export interface PaintableMessage {
   id?: string | null
   role?: string | null
   content?: string | null
-  parts?: readonly PaintablePart[] | null
+  parts?: unknown
 }
 
 export interface HistoryPaintInput<T extends PaintableMessage> {
@@ -255,7 +255,7 @@ function resolveWindowedHistoryPaint<T extends PaintableMessage>(
   // whole reply), so this only trusts a page that lines up row for row with the
   // window it covers and ends on the same reply. Then painting is not just safe,
   // it is the paint that adopts the server's row.
-  const tailText = replyText(currentTail)
+  const tailText = messageText(currentTail)
   if (
     tailText &&
     current.length === history.length &&
@@ -264,7 +264,7 @@ function resolveWindowedHistoryPaint<T extends PaintableMessage>(
     const newestSavedReply = [...history]
       .reverse()
       .find((message) => isAssistant(message) && carriesReplyContent(message))
-    if (newestSavedReply && replyText(newestSavedReply) === tailText) {
+    if (newestSavedReply && messageText(newestSavedReply) === tailText) {
       return paint("history-has-reply")
     }
   }
@@ -373,7 +373,7 @@ export interface RemovedReply {
 }
 
 /** What a message says, whatever shape it arrived in (row or live SDK message). */
-function replyText(message: PaintableMessage | undefined): string {
+export function messageText(message: PaintableMessage | undefined): string {
   if (typeof message?.content === "string" && message.content.trim() !== "") {
     return message.content.trim()
   }
@@ -415,16 +415,16 @@ export function findRemovedReplies(
   if (repliesOnScreen.length <= repliesPainted) return []
   const nextIds = new Set(next.map((message) => String(message?.id ?? "")).filter(Boolean))
   const nextTexts = new Set(
-    next.filter((message) => isAssistant(message) && carriesReplyContent(message)).map(replyText),
+    next.filter((message) => isAssistant(message) && carriesReplyContent(message)).map(messageText),
   )
   const missing = repliesOnScreen.filter((message) => {
     const id = String(message?.id ?? "")
     if (id && nextIds.has(id)) return false
-    return !nextTexts.has(replyText(message))
+    return !nextTexts.has(messageText(message))
   })
   // Only the shortfall is a loss; a repaint may legitimately keep every id.
   return missing.slice(0, repliesOnScreen.length - repliesPainted).map((message) => ({
     id: String(message?.id ?? ""),
-    contentLength: replyText(message).length,
+    contentLength: messageText(message).length,
   }))
 }
