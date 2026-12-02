@@ -1294,6 +1294,7 @@ export async function getMemberInsights(
         billedUsd: true,
         rawUsd: true,
         actionType: true,
+        source: true,
         actionMetadata: true,
         createdAt: true,
       },
@@ -1390,17 +1391,20 @@ export async function getMemberInsights(
   // A turn that folded image/video/3D/music spend into its `chat_message` row is
   // re-split into one line per media kind, so a member's per-model rows show
   // where the money went instead of charging it all to the chat model (SHO-355).
-  const usageLines = usageEvents.flatMap((event) =>
-    expandUsageEvent(event).map((line) => ({
+  const usageLines = usageEvents.flatMap((event) => {
+    // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our
+    // own list price, not a provider's bill (SHO-670).
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    return expandUsageEvent(event).map((line) => ({
       memberId: event.memberId,
       actionType: line.actionType,
       billedUsd: line.billedUsd,
-      rawUsd: line.rawUsd,
+      rawUsd: refusedZero ? 0 : line.rawUsd,
       actionMetadata: line.meta,
       createdAt: event.createdAt,
       requests: line.requests,
-    })),
-  )
+    }))
+  })
 
   const { aggregateMap: usageByModel } = aggregateUsageByModel(usageLines, {
     modelForEvent: (event, meta) => usageLabelFor(String(event.actionType ?? ''), meta).model,
@@ -6455,6 +6459,8 @@ async function scanHeartbeatChargesInNode(
       projectId: true,
       billedUsd: true,
       rawUsd: true,
+      actionType: true,
+      source: true,
       actionMetadata: true,
       createdAt: true,
     },
@@ -6476,7 +6482,10 @@ async function scanHeartbeatChargesInNode(
     const projectId = (heartbeat ? heartbeatSessionProjectId(sessionId) : null) ?? event.projectId ?? ''
     const billedUsd = Number(event.billedUsd ?? 0)
     const metaRaw = numOrNull('rawUsd') ?? numOrNull('dollarCost') ?? 0
-    const rawUsd = event.rawUsd ?? metaRaw
+    // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our
+    // own list price, not a provider's bill (SHO-670).
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    const rawUsd = refusedZero ? 0 : event.rawUsd ?? metaRaw
     const totalTokensField = num('totalTokens')
     const totalTokens = totalTokensField !== 0
       ? totalTokensField
@@ -6487,8 +6496,10 @@ async function scanHeartbeatChargesInNode(
     const key = `${day}::${projectId}::${heartbeat ? 1 : 0}::${model}`
     const split = splitUsageCost({
       billedUsd: event.billedUsd,
-      rawUsd: event.rawUsd,
+      rawUsd: refusedZero ? 0 : event.rawUsd,
       actionMetadata: meta,
+      actionType: event.actionType,
+      source: event.source,
     })
 
     let group = groups.get(key)
@@ -6537,17 +6548,23 @@ async function scanHeartbeatChargesInSql(
   const totalTokens = num('totalTokens')
   const metaRaw = `COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0)`
   const rawKnown = `COALESCE("rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
+  // A refused hosting/storage charge cost us nothing (SHO-670): its `rawUsd` is
+  // our own list price, so it is 0 in every money column here too.
+  const refusedZero = refusedZeroCostSql('')
   const modelCost = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN LEAST(COALESCE(${rawKnown}, 0), "billedUsd")
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
         END`
   const shogoFee = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 AND ${rawKnown} IS NOT NULL
             THEN "billedUsd" - LEAST(${rawKnown}, "billedUsd")
           ELSE 0
         END`
   const unitemized = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 AND ${rawKnown} IS NULL THEN "billedUsd"
           ELSE 0
         END`
@@ -6562,12 +6579,15 @@ async function scanHeartbeatChargesInSql(
       COUNT(*)                         AS "charges",
       COALESCE(SUM(
         CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN "billedUsd"
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
         END
       ), 0)                            AS "billedUsd",
-      COALESCE(SUM(COALESCE("rawUsd", ${metaRaw})), 0) AS "rawUsd",
+      COALESCE(SUM(
+        CASE WHEN ${refusedZero} THEN 0 ELSE COALESCE("rawUsd", ${metaRaw}) END
+      ), 0)                            AS "rawUsd",
       COALESCE(SUM(${modelCost}), 0)   AS "modelCostUsd",
       COALESCE(SUM(${shogoFee}), 0)    AS "shogoFeeUsd",
       COALESCE(SUM(${unitemized}), 0)  AS "unitemizedUsd",

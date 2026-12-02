@@ -309,6 +309,33 @@ describe('splitUsageCost', () => {
       expect(split.modelCostUsd + split.shogoFeeUsd + split.unitemizedUsd).toBeCloseTo(costUsd as number, 10)
     }
   })
+
+  // SHO-670: a refused hosting charge carries our own list price in `rawUsd`
+  // (for published hosting, the whole cumulative backlog, rewritten hourly
+  // before this fix), so it must not appear as spend.
+  it('costs nothing for a refused hosting or storage charge', () => {
+    for (const actionType of ['published_hosting', 'vm_compute', 'storage', 'disk_addon']) {
+      expect(
+        splitUsageCost({ billedUsd: 0, rawUsd: 42, actionType, source: 'refused' }),
+      ).toEqual({ modelCostUsd: 0, shogoFeeUsd: 0, unitemizedUsd: 0 })
+    }
+  })
+
+  it('still counts a refused AI row as the provider cost it really was (SHO-599)', () => {
+    const split = splitUsageCost({
+      billedUsd: 0,
+      rawUsd: 3,
+      actionType: 'chat_message',
+      source: 'refused',
+    })
+    expect(split.modelCostUsd).toBe(3)
+    expect(split.shogoFeeUsd).toBe(0)
+  })
+
+  it('counts a hosting row that was actually charged', () => {
+    const split = splitUsageCost({ billedUsd: 2, rawUsd: null, actionType: 'published_hosting', source: 'deployed' })
+    expect(split.unitemizedUsd).toBe(2)
+  })
 })
 
 describe('calculateUsageCost pricedAs', () => {
