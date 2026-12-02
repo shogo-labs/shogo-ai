@@ -155,12 +155,14 @@ export async function renderWorkspaceTranscript(
   sessionId: string,
   options: { workspaceId: string; userId?: string | null; from?: number; limit?: number; maxBytes?: number },
 ) {
-  const result = await searchWorkspaceSession(sessionId, options)
+  const from = Math.max(0, options.from ?? 0)
+  const take = Math.max(0, Math.min(options.limit ?? 100, 200))
+  const result = await searchWorkspaceSession(sessionId, options, { skip: from, take })
   if (!result) return null
   const messages: Array<{ role: string; text: string; createdAt: string }> = []
   const maxBytes = Math.min(256 * 1024, Math.max(1024, options.maxBytes ?? 64 * 1024))
   let used = 0
-  for (const message of result.messages.slice(options.from ?? 0, (options.from ?? 0) + Math.min(options.limit ?? 100, 200))) {
+  for (const message of result.messages) {
     const text = textOf(message)
     if (!text) continue
     const clipped = text.slice(0, Math.max(0, maxBytes - used))
@@ -168,9 +170,20 @@ export async function renderWorkspaceTranscript(
     used += clipped.length
     if (clipped.length < text.length) break
   }
+  // The page may not hold the chat's first user message, which names an
+  // untitled chat; read just that one row when the session has no name.
+  const firstUser = result.name?.trim() || result.inferredName?.trim()
+    ? []
+    : await (prisma as any).chatMessage.findMany({
+        where: { sessionId, role: 'user' },
+        orderBy: { createdAt: 'asc' },
+        take: 1,
+        select: { role: true, content: true },
+      })
   return {
-    sessionId, title: titleOf(result), ...(result.project ? { projectId: result.project.id, projectName: result.project.name } : {}),
-    messages, truncated: used >= maxBytes || messages.length < result.messages.length,
+    sessionId, title: titleOf({ ...result, messages: firstUser }),
+    ...(result.project ? { projectId: result.project.id, projectName: result.project.name } : {}),
+    messages, truncated: used >= maxBytes || messages.length < (result._count?.messages ?? result.messages.length),
   }
 }
 
@@ -207,14 +220,34 @@ export async function readRuntimeChatTranscript(
   }
 }
 
-async function searchWorkspaceSession(sessionId: string, options: { workspaceId: string; userId?: string | null }) {
+/**
+ * One page of a chat's transcript. The page is cut in the query (PERF-38): it
+ * used to load every message of the session and slice in Node, so a client
+ * paging a long chat one message at a time read the whole chat per page.
+ */
+async function searchWorkspaceSession(
+  sessionId: string,
+  options: { workspaceId: string; userId?: string | null },
+  page: { skip: number; take: number },
+) {
   const includeWorkspace = await canReadWorkspaceLevel(options.workspaceId, options.userId)
   const ids = await projectIds(options.workspaceId, options.userId)
   const scope = chatScope(options.workspaceId, ids, includeWorkspace, undefined, options.userId)
   if (!scope) return null
+  const transcriptRoles = { role: { in: ['user', 'assistant'] } }
   return (prisma as any).chatSession.findFirst({
     where: { id: sessionId, ...scope },
-    include: { project: { select: { id: true, name: true } }, messages: { where: { role: { in: ['user', 'assistant'] } }, orderBy: { createdAt: 'asc' } } },
+    include: {
+      project: { select: { id: true, name: true } },
+      messages: {
+        where: transcriptRoles,
+        orderBy: { createdAt: 'asc' },
+        skip: page.skip,
+        take: page.take,
+        select: { role: true, content: true, createdAt: true },
+      },
+      _count: { select: { messages: { where: transcriptRoles } } },
+    },
   })
 }
 
