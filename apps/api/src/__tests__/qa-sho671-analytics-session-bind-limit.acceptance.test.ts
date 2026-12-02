@@ -71,24 +71,31 @@ let emptyWorkspaceId = ''
 
 const sessionIds: string[] = []
 
+/** `?` on SQLite, `$1..$n` on Postgres — the suite runs on either track. */
+function directSql(build: (bind: (value: unknown) => string) => string): { sql: string; values: unknown[] } {
+  const values: unknown[] = []
+  const bind = (value: unknown) => {
+    values.push(value)
+    return process.env.CHANNELS_TEST_PG_URL ? `$${values.length}` : '?'
+  }
+  return { sql: build(bind), values }
+}
+
 /**
  * The expected tool-call count, written as its own query: the workspace's
  * sessions resolve inside SQL, exactly as the service does it, but without
  * touching the service's code.
  */
 async function directToolCallCount(since: Date): Promise<number> {
-  const [row] = await db.$queryRawUnsafe(
+  const { sql, values } = directSql((bind) => (
     'SELECT COUNT(*) AS "count" FROM "tool_call_logs" tc'
-      + ' WHERE tc."status" = ? AND tc."createdAt" >= ?'
+      + ` WHERE tc."status" = ${bind('complete')} AND tc."createdAt" >= ${bind(since)}`
       + ' AND tc."chatSessionId" IN ('
-      + 'SELECT "id" FROM "chat_sessions" WHERE "workspaceId" = ?'
+      + `SELECT "id" FROM "chat_sessions" WHERE "workspaceId" = ${bind(workspaceId)}`
       + ' UNION ALL SELECT cs."id" FROM "chat_sessions" cs'
-      + ' JOIN "projects" p ON p."id" = cs."contextId" WHERE p."workspaceId" = ?)',
-    'complete',
-    since,
-    workspaceId,
-    workspaceId,
-  )
+      + ` JOIN "projects" p ON p."id" = cs."contextId" WHERE p."workspaceId" = ${bind(workspaceId)})`
+  ))
+  const [row] = await db.$queryRawUnsafe(sql, ...values)
   return Number(row?.count ?? 0)
 }
 
@@ -304,12 +311,12 @@ describe('SHO-671: scopes that were already correct stay correct', () => {
   })
 
   test('a project scope counts only its own sessions', async () => {
-    const [row] = await db.$queryRawUnsafe(
+    const direct = directSql((bind) => (
       'SELECT COUNT(*) AS "count" FROM "tool_call_logs" tc'
         + ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"'
-        + ' WHERE tc."status" = \'complete\' AND cs."contextId" = ?',
-      projectId,
-    )
+        + ` WHERE tc."status" = ${bind('complete')} AND cs."contextId" = ${bind(projectId)}`
+    ))
+    const [row] = await db.$queryRawUnsafe(direct.sql, ...direct.values)
     expect(Number(row.count)).toBe(PROJECT_SESSIONS * CALLS_PER_SESSION)
 
     const dashboard = await analytics.getUsageDashboard(
