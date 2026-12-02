@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
 
 type EnvRow = {
   id: string
@@ -93,6 +93,12 @@ const {
   setEnvironmentScale,
   setProductionAlwaysOn,
 } = await import('../published-environments.service')
+
+// The refusal state machine is reasoned about in fixed dates, so pin the clock:
+// a file that seeds a literal and reads the real clock is a bomb that goes off
+// in a few days (SHO-505, check-test-clock).
+beforeAll(() => setSystemTime(new Date('2026-11-01T00:00:00.000Z')))
+afterAll(() => setSystemTime())
 
 beforeEach(() => {
   envs = []

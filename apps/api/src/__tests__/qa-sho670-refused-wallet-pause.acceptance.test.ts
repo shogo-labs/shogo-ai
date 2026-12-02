@@ -15,7 +15,7 @@
 // back, capped by the plan), plus the QA round-1 defects D1 (marker write is
 // retried) and D2 (the marker is removed when the site comes back).
 
-import { beforeEach, describe, expect, test, mock } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, test, mock, setSystemTime } from 'bun:test'
 
 // `isKubernetes()` reads this, so the ops layer takes the real Knative path.
 process.env.KUBERNETES_SERVICE_HOST = '10.0.0.1'
@@ -121,6 +121,12 @@ const { applyExhaustedWalletClamp, applyWalletRestore, deleteEnvironment } = awa
 const DAY = 24 * 60 * 60 * 1000
 const GRACE = 7 * DAY
 const REFUSED_SINCE = new Date('2026-11-05T00:00:00.000Z')
+
+// Every tick's `now` is passed in explicitly, but the file still seeds fixed
+// dates: pin the clock so it can never start disagreeing with the wall clock as
+// the grace period is reasoned about in days (SHO-505, check-test-clock).
+beforeAll(() => setSystemTime(REFUSED_SINCE))
+afterAll(() => setSystemTime())
 
 function production(overrides: Partial<EnvRow> = {}): EnvRow {
   const row: EnvRow = {
