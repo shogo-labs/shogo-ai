@@ -540,4 +540,52 @@ describe('runPublishedUsageBill', () => {
     expect(restoreCalls).toEqual(['p-a'])
     expect(s.restored).toBe(1)
   })
+
+  it('a 24-hour unpaid stretch writes no second refused row and pays the whole backlog once', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    // The stretch began 24h ago; the six hours of minutes below are its backlog.
+    e.walletRefusedAt = new Date(HOUR_LATER.getTime() - 24 * 3600_000)
+    envs = [e]
+    pendingRows = Array.from({ length: 6 }, (_, i) => ({
+      id: `r${i}`,
+      environmentId: 'a',
+      minute: new Date(HOUR_LATER.getTime() - (6 - i) * 3600_000),
+      podSeconds: 60,
+      egressBytes: 0n,
+      dbStorageBytes: 0n,
+      billedAt: null,
+    }))
+    checkBalanceResult = { ok: false }
+
+    // 24 hourly ticks with the wallet still empty: every one probes read-only,
+    // so the one `refused` row the stretch already wrote is never repeated and
+    // no debit is attempted.
+    const refuseResults: Array<{ ok: boolean }> = []
+    for (let hour = 0; hour < 24; hour++) {
+      refuseResults.push(await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + hour * 3600_000)))
+    }
+    expect(consumeCalls).toHaveLength(0)
+    expect(checkBalanceCalls).toHaveLength(24)
+    expect(refuseResults.every((r) => r.refused === 1)).toBe(true)
+    expect(pendingRows.every((r) => r.billedAt === null)).toBe(true)
+    expect(restoreCalls).toHaveLength(0)
+
+    // The wallet has room: one debit for the whole backlog, then the site is back.
+    checkBalanceResult = { ok: true }
+    const paid = await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + 25 * 3600_000))
+    expect(consumeCalls).toHaveLength(1)
+    // Every unbilled row, in one charge — not one per hour of backlog.
+    const { computePublishedCost, roundUsd } = await import('../../config/published-pricing')
+    const expected = roundUsd(computePublishedCost({
+      podSeconds: { s: 6 * 60 },
+      egressBytes: 0,
+      dbStorageBytes: 0,
+      monthFraction: 0,
+    }).podUsd)
+    expect(consumeCalls[0].billedUsd).toBe(expected)
+    expect(pendingRows.every((r) => r.billedAt !== null)).toBe(true)
+    expect(restoreCalls).toEqual(['p-a'])
+    expect(paid.restored).toBe(1)
+  })
 })
