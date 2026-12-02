@@ -2020,6 +2020,64 @@ export class MetalWarmPoolController {
     return out
   }
 
+  /**
+   * Have every host that runs `projectId` write its source backup now
+   * (`{projectId}/project-src.tar.gz`), which is what a published microVM boots
+   * from. Without it the archive is only as new as the editing runtime's last
+   * suspend. `failed` is a runtime that holds the project and could not write
+   * it; `unreachable` is a host that did not answer or predates
+   * `/backup-source`, which may or may not hold it.
+   */
+  async backupProjectSource(projectId: string): Promise<{
+    saved: string[]
+    failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
+    unreachable: Array<{ hostId: string; reason: string }>
+  }> {
+    const hosts = await this.liveHostsShared()
+    const saved: string[] = []
+    const failed: Array<{ hostId: string; runtimeKey: string; reason: string }> = []
+    const unreachable: Array<{ hostId: string; reason: string }> = []
+    await Promise.all(
+      hosts.map(async (h) => {
+        try {
+          const res = await this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/backup-source`, {
+            method: 'POST',
+            headers: this.agentHeaders(),
+            body: JSON.stringify({ projectId }),
+            signal: AbortSignal.timeout(10 * 60_000),
+          })
+          const body = (await res.json().catch(() => ({}))) as {
+            hostId?: string
+            saved?: string[]
+            failed?: Array<{ runtimeKey: string; reason: string }>
+            error?: string
+          }
+          const hostId = body.hostId ?? h.hostId
+          if (!res.ok) {
+            unreachable.push({ hostId, reason: res.status === 404 ? 'host agent predates /backup-source' : body.error ?? `HTTP ${res.status}` })
+            return
+          }
+          saved.push(...(body.saved ?? []))
+          for (const f of body.failed ?? []) failed.push({ hostId, ...f })
+        } catch (err) {
+          unreachable.push({ hostId: h.hostId, reason: (err as any)?.message ?? String(err) })
+        }
+      }),
+    )
+    return { saved, failed, unreachable }
+  }
+
+  /**
+   * Retire a project's running published microVM so the next resolve
+   * cold-boots it from the current source backup. The host exports the site's
+   * data before it stops the VM, and keeps the VM when that export fails.
+   * A suspended snapshot needs nothing: it is stamped with the source ETag it
+   * booted from and is refused once the backup moves on.
+   */
+  async refreshPublished(projectId: string): Promise<RecycleResult> {
+    return this.recycleRuntime(publishedRuntimeKey(projectId), { reason: 'republished' })
+  }
+
   /** Ask every live host to unmount members that are not the runtime's own project. */
   async drainForeignMembers(): Promise<MetalHostDrainReport[]> {
     const hosts = await this.liveHostsShared()

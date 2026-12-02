@@ -381,6 +381,12 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         return Response.json({ hostId: config.hostId, holders: await pool.memberHolders(projectId) })
       }
 
+      if (path === '/backup-source' && req.method === 'POST') {
+        const { projectId } = await json(req)
+        if (typeof projectId !== 'string' || !projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        return Response.json({ hostId: config.hostId, ...(await pool.backupSourceNow(projectId)) })
+      }
+
       if (path.startsWith('/runtimes/') && path.includes('/members/') && req.method === 'DELETE') {
         const marker = '/members/'
         const markerIndex = path.indexOf(marker)
