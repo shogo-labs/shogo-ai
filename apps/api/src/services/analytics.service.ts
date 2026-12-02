@@ -5426,6 +5426,8 @@ export interface WorkspaceActivity {
   messages: number
   toolCalls: number
   spendUsd: number
+  /** Part of `spendUsd` from model calls made with a Shogo API key and no project (desktop, CLI, API). */
+  apiSpendUsd: number
 }
 
 /**
@@ -5481,51 +5483,57 @@ export async function getWorkspaceActivityTable(
     return { workspaces: [], total, page, limit }
   }
 
-  const [projectCounts, memberCounts, messageRows, toolRows] = await Promise.all([
+  // A chat belongs to a workspace through its project (`contextId`) or, for a
+  // workspace-context chat (companion, workspace agent), directly through
+  // `chat_sessions.workspaceId` with no `contextId`. Counting only the project
+  // join showed 0 messages for workspaces whose chats are all workspace chats.
+  // Two index-friendly branches (project → sessions, workspace → sessions)
+  // summed per workspace, rather than a COALESCE no index can serve.
+  const perWorkspaceCount = (table: string, sessionFk: string, extraWhere: string) => {
+    const inIds = isSqlite ? `IN (${ids.map(() => '?').join(',')})` : '= ANY($2::text[])'
+    const since$ = isSqlite ? '?' : '$1'
+    const count = isSqlite ? 'CAST(COUNT(t."id") AS INTEGER)' : 'COUNT(t."id")::int'
+    const sql = `
+      SELECT x."wid" AS "wid", ${isSqlite ? 'CAST(SUM(x."n") AS INTEGER)' : 'SUM(x."n")::int'} AS "count" FROM (
+        SELECT p."workspaceId" AS "wid", ${count} AS "n"
+        FROM "${table}" t
+        JOIN "chat_sessions" cs ON cs."id" = t."${sessionFk}"
+        JOIN "projects" p ON p."id" = cs."contextId"
+        WHERE ${extraWhere} t."createdAt" >= ${since$} AND p."workspaceId" ${inIds}
+        GROUP BY p."workspaceId"
+        UNION ALL
+        SELECT cs."workspaceId" AS "wid", ${count} AS "n"
+        FROM "${table}" t
+        JOIN "chat_sessions" cs ON cs."id" = t."${sessionFk}"
+        WHERE ${extraWhere} t."createdAt" >= ${since$} AND cs."contextId" IS NULL AND cs."workspaceId" ${inIds}
+        GROUP BY cs."workspaceId"
+      ) x
+      GROUP BY x."wid"
+    `
+    return isSqlite
+      ? prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(sql, since, ...ids, since, ...ids)
+      : prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(sql, since, ids)
+  }
+  const [projectCounts, memberCounts, messageRows, toolRows, apiSpendRows] = await Promise.all([
     prisma.project.groupBy({ by: ['workspaceId'], where: { workspaceId: { in: ids } }, _count: true }),
     prisma.member.groupBy({ by: ['workspaceId'], where: { workspaceId: { in: ids }, projectId: null }, _count: true }),
-    isSqlite
-      ? prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", CAST(COUNT(cm."id") AS INTEGER) AS "count"
-          FROM "chat_messages" cm
-          JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE cm."role" = 'user' AND cm."agent" = 'technical'
-            AND cm."createdAt" >= ? AND p."workspaceId" IN (${ids.map(() => '?').join(',')})
-          GROUP BY p."workspaceId"
-        `, since, ...ids)
-      : prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", COUNT(cm."id")::int AS "count"
-          FROM "chat_messages" cm
-          JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE cm."role" = 'user' AND cm."agent" = 'technical'
-            AND cm."createdAt" >= $1 AND p."workspaceId" = ANY($2::text[])
-          GROUP BY p."workspaceId"
-        `, since, ids),
-    isSqlite
-      ? prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", CAST(COUNT(tcl."id") AS INTEGER) AS "count"
-          FROM "tool_call_logs" tcl
-          JOIN "chat_sessions" cs ON cs."id" = tcl."chatSessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE tcl."createdAt" >= ? AND p."workspaceId" IN (${ids.map(() => '?').join(',')})
-          GROUP BY p."workspaceId"
-        `, since, ...ids)
-      : prisma.$queryRawUnsafe<{ wid: string; count: number }[]>(`
-          SELECT p."workspaceId" AS "wid", COUNT(tcl."id")::int AS "count"
-          FROM "tool_call_logs" tcl
-          JOIN "chat_sessions" cs ON cs."id" = tcl."chatSessionId"
-          JOIN "projects" p ON p."id" = cs."contextId"
-          WHERE tcl."createdAt" >= $1 AND p."workspaceId" = ANY($2::text[])
-          GROUP BY p."workspaceId"
-        `, since, ids),
+    perWorkspaceCount('chat_messages', 'sessionId', `t."role" = 'user' AND t."agent" = 'technical' AND`),
+    perWorkspaceCount('tool_call_logs', 'chatSessionId', ''),
+    // Model calls billed with no project: a Shogo API key (the desktop app's
+    // "Shogo Local" key, the CLI, the OpenAI-compatible API). Their messages
+    // live on the caller's machine, so this explains spend with few messages.
+    prisma.usageEvent.groupBy({
+      by: ['workspaceId'],
+      where: { workspaceId: { in: ids }, projectId: null, actionType: 'ai_proxy_completion', createdAt: { gte: since } },
+      _sum: { billedUsd: true },
+    }),
   ])
 
   const projectMap = new Map(projectCounts.map((r) => [r.workspaceId!, toNum(r._count)]))
   const memberMap = new Map(memberCounts.map((r) => [r.workspaceId!, toNum(r._count)]))
   const messageMap = new Map(messageRows.map((r) => [r.wid, toNum(r.count)]))
   const toolMap = new Map(toolRows.map((r) => [r.wid, toNum(r.count)]))
+  const apiSpendMap = new Map(apiSpendRows.map((r) => [r.workspaceId, toNum(r._sum.billedUsd)]))
 
   const result: WorkspaceActivity[] = pageRows.map((w) => ({
     workspaceId: w.id,
@@ -5535,6 +5543,7 @@ export async function getWorkspaceActivityTable(
     messages: messageMap.get(w.id) ?? 0,
     toolCalls: toolMap.get(w.id) ?? 0,
     spendUsd: w.spendUsd,
+    apiSpendUsd: apiSpendMap.get(w.id) ?? 0,
   }))
 
   return { workspaces: result, total, page, limit }
