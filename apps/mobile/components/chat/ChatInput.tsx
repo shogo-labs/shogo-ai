@@ -3353,6 +3353,10 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                     selectedEffort={selectedReasoningEffort}
                     onSelect={onReasoningEffortChange}
                     disabled={disabled || isProcessingFiles}
+                    triggerStyle={{ maxWidth: modelTriggerMaxWidth }}
+                    chevronColor={chatgptComposer.icon}
+                    chevronStrokeWidth={NATIVE_PHONE_ICON_STROKE}
+                    hitSlop={6}
                   />
                 ) : null}
                 {useProminentComposer ? null : (

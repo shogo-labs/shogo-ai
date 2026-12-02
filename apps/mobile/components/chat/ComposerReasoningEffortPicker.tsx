@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import React, { useState } from "react"
-import { Pressable, Text, View } from "react-native"
+import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native"
 import { AUTO_MODEL_ID } from "@shogo/model-catalog"
 import { Check, ChevronDown } from "lucide-react-native"
 import {
@@ -31,6 +31,10 @@ interface ComposerReasoningEffortPickerProps {
   selectedEffort?: ReasoningEffort
   onSelect: (modelId: string, effort: ReasoningEffort | null) => void
   disabled?: boolean
+  triggerStyle?: StyleProp<ViewStyle>
+  chevronColor?: string
+  chevronStrokeWidth?: number
+  hitSlop?: number
 }
 
 /** A separate composer control for the selected model's supported effort. */
@@ -39,6 +43,10 @@ export function ComposerReasoningEffortPicker({
   selectedEffort,
   onSelect,
   disabled = false,
+  triggerStyle,
+  chevronColor,
+  chevronStrokeWidth,
+  hitSlop,
 }: ComposerReasoningEffortPickerProps) {
   const models = useModelPickerList()
   const [open, setOpen] = useState(false)
@@ -65,21 +73,30 @@ export function ComposerReasoningEffortPicker({
       trigger={(triggerProps) => (
         <Pressable
           {...triggerProps}
+          hitSlop={hitSlop}
           testID="reasoning-effort-picker-trigger"
           accessibilityRole="button"
           accessibilityLabel={`Reasoning effort for ${model.displayName}: ${currentLabel}`}
           accessibilityState={{ expanded: open, disabled }}
           disabled={disabled}
-          className="h-8 flex-row items-center gap-1.5 rounded-lg bg-muted px-2.5 active:opacity-70"
+          className="h-7 shrink-0 flex-row items-center gap-0.5 rounded-full bg-muted px-2.5"
+          style={triggerStyle}
         >
-          <Text className="text-xs font-medium text-foreground">{currentLabel}</Text>
-          <ChevronDown className="text-muted-foreground" size={13} />
+          <Text className="text-[12px] text-foreground" numberOfLines={1}>
+            {currentLabel}
+          </Text>
+          <ChevronDown
+            className={chevronColor ? "flex-shrink-0" : "flex-shrink-0 text-muted-foreground/70"}
+            color={chevronColor}
+            strokeWidth={chevronStrokeWidth}
+            size={12}
+          />
         </Pressable>
       )}
     >
       <PopoverBackdrop />
-      <PopoverContent className="w-[164px] p-1 rounded-xl">
-        <View className="gap-0.5">
+      <PopoverContent className="w-[160px] p-1 rounded-lg">
+        <View>
           {options.map((option) => {
             const selected = option.value === (activeEffort ?? null)
             return (
@@ -93,7 +110,7 @@ export function ComposerReasoningEffortPicker({
                   onSelect(modelId, option.value)
                   setOpen(false)
                 }}
-                className={`min-h-9 flex-row items-center justify-between rounded-md px-2.5 py-1.5 ${
+                className={`h-7 flex-row items-center justify-between rounded-md px-2.5 py-1 ${
                   selected ? "bg-muted" : "active:bg-muted/70"
                 }`}
               >
