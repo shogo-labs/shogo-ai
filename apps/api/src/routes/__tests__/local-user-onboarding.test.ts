@@ -114,6 +114,79 @@ describe('POST /api/onboarding/complete', () => {
     const res = await makeApp(null).request('/api/onboarding/complete', { method: 'POST' })
     expect(res.status).toBe(401)
   })
+
+  /**
+   * SHO-662: build-first onboarding sends the prompt but keeps the plan/trial
+   * for the offer card at the end of the first build. Everything else in the
+   * intent — the prompt, the template, the campaign — goes.
+   */
+  test('keepPlanOffer keeps exactly plan + trial and drops the prompt', async () => {
+    s.user = {
+      signupIntent: JSON.stringify({
+        prompt: 'A booking page for my salon',
+        template: 'salon-booking',
+        plan: 'business',
+        trial: true,
+        intent: 'hero_prompt',
+      }),
+    }
+    const res = await makeApp().request('/api/onboarding/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ intent: 'team', keepPlanOffer: true }),
+    })
+    expect(res.status).toBe(200)
+    expect(s.userUpdates[0].data).toEqual({
+      onboardingCompleted: true,
+      onboardingIntent: 'team',
+      signupIntent: JSON.stringify({ plan: 'business', trial: true }),
+    })
+  })
+
+  test('keepPlanOffer without a trial keeps only the plan', async () => {
+    s.user = { signupIntent: JSON.stringify({ prompt: 'build me a site', plan: 'basic' }) }
+    await makeApp().request('/api/onboarding/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ keepPlanOffer: true }),
+    })
+    expect(s.userUpdates[0].data.signupIntent).toBe(JSON.stringify({ plan: 'basic' }))
+  })
+
+  test('keepPlanOffer with no plan still clears the whole intent', async () => {
+    s.user = { signupIntent: JSON.stringify({ prompt: 'build me a site' }) }
+    await makeApp().request('/api/onboarding/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ keepPlanOffer: true }),
+    })
+    expect(s.userUpdates[0].data.signupIntent).toBeNull()
+  })
+
+  test('without keepPlanOffer the whole intent is cleared (unchanged)', async () => {
+    s.user = { signupIntent: JSON.stringify({ prompt: 'build me a site', plan: 'business', trial: true }) }
+    await makeApp().request('/api/onboarding/complete', { method: 'POST' })
+    expect(s.userUpdates[0].data.signupIntent).toBeNull()
+  })
+})
+
+describe('DELETE /api/onboarding/intent', () => {
+  test('clears the kept plan offer', async () => {
+    s.user = { signupIntent: JSON.stringify({ plan: 'business', trial: true }) }
+    const res = await makeApp().request('/api/onboarding/intent', { method: 'DELETE' })
+    expect(res.status).toBe(200)
+    expect((await res.json()).ok).toBe(true)
+    expect(s.userUpdates[0]).toEqual({
+      where: { id: 'u-1' },
+      data: { signupIntent: null },
+    })
+  })
+
+  test('401s when unauthenticated and writes nothing', async () => {
+    const res = await makeApp(null).request('/api/onboarding/intent', { method: 'DELETE' })
+    expect(res.status).toBe(401)
+    expect(s.userUpdates).toHaveLength(0)
+  })
 })
 
 describe('GET /api/onboarding/intent', () => {

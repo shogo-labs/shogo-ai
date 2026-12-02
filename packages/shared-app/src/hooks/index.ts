@@ -3,6 +3,7 @@
 export {
   useBillingData,
   type BillingDataState,
+  type TrialIneligibleReason,
   type UsageWindowView,
   type UsageWindows,
 } from './useBillingData'

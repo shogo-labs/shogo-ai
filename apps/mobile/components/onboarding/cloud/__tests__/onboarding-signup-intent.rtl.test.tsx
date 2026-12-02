@@ -80,7 +80,8 @@ mock.module('../../steps/TeamSetupStep', () => ({ TeamSetupStep: () => <div data
 mock.module('../../cloud/JoinedStep', () => ({ JoinedStep: () => null }))
 mock.module('../../cloud/SettingUp', () => ({ SettingUp: ({ message }: any) => <div data-testid="setting-up">{message}</div> }))
 
-const { SIGNUP_INTENT_STORAGE_KEY } = await import('../../../../lib/signup-intent')
+const { SIGNUP_INTENT_STORAGE_KEY, readSignupIntent } = await import('../../../../lib/signup-intent')
+const { readTrialOffer } = await import('../../../../lib/trial-offer')
 const { CloudOnboarding } = await import('../CloudOnboarding')
 
 const PROMPT = 'A booking page for my salon'
@@ -250,5 +251,54 @@ describe('a prompt carried from the marketing site', () => {
     // The old flow keeps its team step and seeds the prompt from the slug.
     await screen.findByText('Set up your team workspace')
     expect(screen.queryByTestId('onboarding-auto-run')).toBeNull()
+  })
+
+  /**
+   * SHO-662: a pricing-trial link that also carries an idea builds first and is
+   * offered its trial when that build finishes. Before this, `finish()` sent
+   * the visitor to the agent and cleared the whole sign-up intent, so typing an
+   * idea silently dropped a trial they had already tapped.
+   */
+  test('keeps the tapped trial for the end of the first build', async () => {
+    seedCapturedIntent({ prompt: PROMPT, plan: 'business', trial: '1' })
+    render(<CloudOnboarding />)
+    await screen.findByText('What do you want to build?')
+    await screen.findByTestId('onboarding-auto-run')
+
+    fireEvent.click(screen.getByTestId('onboarding-edit-first'))
+    fireEvent.click(screen.getByTestId('onboarding-continue-build-prompt'))
+
+    await waitFor(() => expect(replace).toHaveBeenCalled())
+
+    // The account keeps `{ plan, trial }`; the prompt goes.
+    expect(completeOnboarding).toHaveBeenCalledWith({}, { intent: 'team', keepPlanOffer: true })
+    // The offer is tied to the session the build runs in...
+    expect(createWorkspaceSession).toHaveBeenCalledTimes(1)
+    expect(readTrialOffer()).toEqual({
+      plan: 'business',
+      trial: true,
+      chatSessionId: 'sess-1',
+    })
+    // ...and this browser keeps only the keys the offer card needs.
+    expect(readSignupIntent()).toEqual({ plan: 'business', trial: '1' })
+    // Nothing opens a checkout before the build: the visitor still lands on it.
+    expect((replace.mock.calls[replace.mock.calls.length - 1] as any[])[0].pathname).toBe(
+      '/(app)/agent',
+    )
+  })
+
+  test('an idea with no plan keeps nothing to offer', async () => {
+    seedCapturedIntent({ prompt: PROMPT })
+    render(<CloudOnboarding />)
+    await screen.findByText('What do you want to build?')
+    await screen.findByTestId('onboarding-auto-run')
+
+    fireEvent.click(screen.getByTestId('onboarding-edit-first'))
+    fireEvent.click(screen.getByTestId('onboarding-continue-build-prompt'))
+
+    await waitFor(() => expect(replace).toHaveBeenCalled())
+    expect(completeOnboarding).toHaveBeenCalledWith({}, { intent: 'team' })
+    expect(readTrialOffer()).toBeNull()
+    expect(readSignupIntent()).toEqual({})
   })
 })
