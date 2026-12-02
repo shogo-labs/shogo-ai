@@ -3133,9 +3133,17 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
   /**
    * A paired desktop's runtime calls the same internal URLs the cloud pod does;
    * only the local API can't answer them, because it holds no object-store
-   * credentials and no tunnel registry. When it is signed in to the cloud and
-   * knows a key for this workspace, it forwards the call with that key and
+   * credentials, no tunnel registry and no device rows — the pairings live in
+   * Shogo Cloud. When it is signed in to the cloud it forwards the call and
    * returns the answer untouched. `null` means "answer it here".
+   *
+   * Two credentials can carry a forward. A workspace's own routes use the
+   * per-workspace key the desktop holds for a **cloud** workspace. The device
+   * routes use the desktop's **sign-in key** (`opts.credential: 'signin'`): a
+   * local workspace has no per-workspace key, and the only person that key can
+   * speak for is its owner — so the person's id goes in the cross-workspace
+   * requester header and no requester ticket is sent, because the cloud cannot
+   * verify one signed by this desktop (SHO-665).
    *
    * The forward is written as one helper over an upstream path so the root
    * routes and the device relay cannot drift apart.
@@ -3145,17 +3153,25 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     workspaceId: string | undefined,
     upstreamPath: string,
     body?: unknown,
+    opts?: { credential: 'signin'; requesterUserId: string },
   ): Promise<Response | null> {
     if (process.env.SHOGO_LOCAL_MODE !== 'true') return null
-    if (!workspaceId) return null
-    const { cloudWorkspaceKey } = await import('../services/cloud-workspaces')
-    const key = await cloudWorkspaceKey(workspaceId).catch(() => null)
+    /** The signed-in person, for the sign-in-key forward; null for every other call. */
+    const signin = opts?.credential === 'signin' ? opts.requesterUserId : null
+    if (!signin && !workspaceId) return null
+    const { copyResponseHeaders, fetchUpstream, getUpstreamCredential } = await import('../lib/federated-upstream')
+    let key: string | null
+    if (signin) {
+      key = await getUpstreamCredential().catch(() => null)
+    } else {
+      const { cloudWorkspaceKey } = await import('../services/cloud-workspaces')
+      key = await cloudWorkspaceKey(workspaceId as string).catch(() => null)
+    }
     if (!key) return null
-    const { copyResponseHeaders, fetchUpstream } = await import('../lib/federated-upstream')
     // The cloud repeats the checks this API made; it needs the caller's ticket
     // to do that, and `fetchUpstream` authenticates as the workspace, not as
     // the person.
-    const ticket = c.req.header(REQUESTER_TICKET_HEADER)
+    const ticket = signin ? undefined : c.req.header(REQUESTER_TICKET_HEADER)
     // A cross-workspace write carries its approval with it (SHO-389): the
     // side that runs the write mints and spends it, so forwarding is the whole
     // point of these headers.
@@ -3164,6 +3180,8 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       CROSS_WORKSPACE_TOOL_HEADER,
       CROSS_WORKSPACE_ARGS_HEADER,
       CROSS_WORKSPACE_TARGET_HEADER,
+      CROSS_WORKSPACE_FROM_HEADER,
+      CROSS_WORKSPACE_REQUESTER_HEADER,
     } = await import('../lib/cross-workspace')
     const crossHeaders: Record<string, string> = {}
     for (const name of [
@@ -3175,14 +3193,17 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       const value = c.req.header(name)
       if (value) crossHeaders[name] = value
     }
-    // Who the call is for: the cloud can't re-verify the ticket (different
-    // signing secret), so the desktop names the person and the Personal
-    // workspace it acted in, and the cloud believes them only from a device key.
-    {
+    if (signin) {
+      // A sign-in key speaks only for its owner, and the cloud checks that the
+      // name matches the key before it believes it.
+      crossHeaders[CROSS_WORKSPACE_REQUESTER_HEADER] = signin
+    } else {
+      // Who the call is for: the cloud can't re-verify the ticket (different
+      // signing secret), so the desktop names the person and the Personal
+      // workspace it acted in, and the cloud believes them only from a device key.
       const identity = await authenticate(c)
       const requesterUserId = scopeRequesterUserId(c)
       if (identity?.kind === 'workspace' && requesterUserId) {
-        const { CROSS_WORKSPACE_FROM_HEADER, CROSS_WORKSPACE_REQUESTER_HEADER } = await import('../lib/cross-workspace')
         crossHeaders[CROSS_WORKSPACE_FROM_HEADER] = identity.workspaceId
         crossHeaders[CROSS_WORKSPACE_REQUESTER_HEADER] = requesterUserId
       }
@@ -3522,6 +3543,11 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
    * knows which machines it can reach before it tries. Nobody else's devices
    * are listed, and no filesystem location is part of the answer: a device is
    * a name, an OS and whether it is reachable.
+   *
+   * The person is the signed ticket's, or — for a call a signed-in desktop
+   * relayed with its sign-in key — the key's owner (SHO-665). On a desktop the
+   * pairings only exist here in the cloud, so the local API forwards this call
+   * instead of reading its empty table.
    */
   app.get('/devices', async (c) => {
     const identity = await authenticate(c)
@@ -3537,7 +3563,29 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
         401,
       )
     }
-    let userId = ticket?.userId ?? null
+
+    if (process.env.SHOGO_LOCAL_MODE === 'true') {
+      // Pairings live in Shogo Cloud, so the table below is empty on a desktop
+      // (SHO-665). Ask the cloud as the person this machine is signed in to,
+      // and only for that person's own turn: a heartbeat, a schedule, a
+      // teammate's turn in a hosted workspace, or a signed-out desktop has no
+      // devices to list here, and the runtime treats "no list" as silence.
+      const { getUpstreamIdentity } = await import('../lib/federated-upstream')
+      const signedInAs = ticket ? (await getUpstreamIdentity().catch(() => null))?.userId ?? null : null
+      if (ticket && signedInAs === ticket.userId) {
+        const relayed = await relayToCloud(c, workspaceId, '/api/internal/devices', undefined, {
+          credential: 'signin',
+          requesterUserId: ticket.userId,
+        })
+        // The cloud's answer is the one shape and the one 2-minute online
+        // rule; its own failures are not worth a failed turn.
+        if (relayed?.ok) return relayed
+      }
+      return c.json({ devices: [] })
+    }
+
+    const { relayedDeviceRequester } = await import('../lib/cross-workspace')
+    let userId = ticket?.userId ?? (await relayedDeviceRequester(c))
     if (!userId && (await getWorkspaceKind(workspaceId)) === 'personal') {
       // A Personal workspace has exactly one member, and a call with no person
       // behind it (a heartbeat, a schedule) is that member's own work.
@@ -3580,11 +3628,13 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
    * desktop's own `/agent/remote/tool`, where that desktop's settings decide
    * what is allowed.
    *
-   * Only the person whose device it is reaches it, only from their own
-   * Personal workspace, and only with a signed requester ticket — a turn with
-   * no person behind it (a heartbeat, a schedule, a webhook with no owner) is
-   * refused. An offline device answers `device_offline` with its last-seen
-   * time rather than hanging.
+   * Only the person whose device it is reaches it, and only with a person
+   * behind the turn — a heartbeat, a schedule, a webhook with no owner is
+   * refused. The workspace they ask from only has to be one they belong to, so
+   * a device tool works from a team workspace too (SHO-665); the tunnel target
+   * is still their own Personal workspace, the only one a device may reach
+   * (`host-tunnel.ts`). An offline device answers `device_offline` with its
+   * last-seen time rather than hanging.
    */
   app.post('/devices/:instanceId/remote-tool', async (c) => {
     const identity = await authenticate(c)
@@ -3592,8 +3642,14 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     const workspaceId = await identityWorkspaceId(identity)
     if (!workspaceId) return c.json({ error: 'Unauthorized' }, 401)
 
+    const instanceId = c.req.param('instanceId')
     const ticket = await verifyRequesterTicketInWorkspace(c.req.header(REQUESTER_TICKET_HEADER), workspaceId)
-    if (!ticket) {
+    // A signed-in desktop relays the person's turn with its own sign-in key and
+    // no ticket, because the cloud cannot verify a ticket this desktop signed
+    // (SHO-665). A key only ever speaks for its owner, and that is checked.
+    const { relayedDeviceRequester } = await import('../lib/cross-workspace')
+    const requesterUserId = ticket?.userId ?? (await relayedDeviceRequester(c))
+    if (!requesterUserId) {
       return c.json(
         {
           error: {
@@ -3605,46 +3661,13 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       )
     }
 
-    const instanceId = c.req.param('instanceId')
-    const instance = (await prisma.instance.findUnique({
-      where: { id: instanceId },
-      select: { id: true, name: true, userId: true, lastSeenAt: true },
-    })) as { id: string; name: string; userId: string | null; lastSeenAt: Date | null } | null
-    if (!instance?.userId) {
-      return c.json({ error: { code: 'device_not_found', message: 'No such device' } }, 404)
-    }
-    if (instance.userId !== ticket.userId) {
-      return c.json(
-        {
-          error: {
-            code: 'device_not_yours',
-            message: `${instance.name} is someone else's computer. Ask that person to run it there.`,
-            instanceId,
-          },
-        },
-        403,
-      )
-    }
-    const abilityDenied = await enforceAbility(c, workspaceId, ticket.userId, 'instance.commands:run')
+    // The checks that need no instance row: the ability to run a command, then
+    // the person's own membership in the workspace they asked from. A desktop
+    // has no device rows to check first, so these run before any lookup here.
+    const abilityDenied = await enforceAbility(c, workspaceId, requesterUserId, 'instance.commands:run')
     if (abilityDenied) return abilityDenied
-    if ((await getWorkspaceKind(workspaceId)) !== 'personal') {
-      return c.json(
-        {
-          error: {
-            code: 'device_tools_personal_only',
-            message: 'Device tools run from your Personal workspace only.',
-            instanceId,
-          },
-        },
-        403,
-      )
-    }
-    // The tunnel target below is keyed by this workspace, so the requester has
-    // to be the member it belongs to — a Personal workspace with someone else
-    // in it is not the owner's own workspace and is refused here rather than
-    // trusted.
     const ownMembership = await prisma.member.findFirst({
-      where: { workspaceId, userId: ticket.userId, projectId: null },
+      where: { workspaceId, userId: requesterUserId, projectId: null },
       select: { id: true },
     })
     if (!ownMembership) {
@@ -3668,31 +3691,71 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       return c.json({ error: { code: 'bad_request', message: 'args must be an object' } }, 400)
     }
 
-    // A desktop's runtime calls this against the **local** API, which has no
-    // tunnel registry: it forwards the whole call to the cloud and returns the
-    // answer. The cloud branch below is dead code in the desktop bundle
-    // (`SHOGO_LOCAL_MODE` is defined at build time), which is what keeps the
-    // cloud-only islands — `routes/instances` and its Redis billing sessions —
-    // out of it.
+    // A desktop's runtime calls this against the **local** API, which holds no
+    // device rows — the pairings live in Shogo Cloud — and no tunnel registry:
+    // it forwards the whole call there and returns the answer. The cloud branch
+    // below is dead code in the desktop bundle (`SHOGO_LOCAL_MODE` is defined at
+    // build time), which is what keeps the cloud-only islands —
+    // `routes/instances` and its Redis billing sessions — out of it.
     if (process.env.SHOGO_LOCAL_MODE === 'true') {
+      const { getUpstreamIdentity } = await import('../lib/federated-upstream')
+      const signedInAs = (await getUpstreamIdentity().catch(() => null))?.userId ?? null
+      // The sign-in key speaks for exactly one person: the one this desktop is
+      // signed in as. Anybody else's turn cannot reach this machine through it.
+      if (signedInAs && signedInAs !== requesterUserId) {
+        return c.json(
+          {
+            error: {
+              code: 'device_not_yours',
+              message: 'That device belongs to the person this desktop is signed in to. Sign in as them to reach it.',
+              instanceId,
+            },
+          },
+          403,
+        )
+      }
       const relayed = await relayToCloud(
         c,
         workspaceId,
         `/api/internal/devices/${encodeURIComponent(instanceId)}/remote-tool`,
         body,
+        { credential: 'signin', requesterUserId },
       )
       if (relayed) return relayed
+      // Signed out of the cloud, so there is no way to reach any device.
+      const local = (await prisma.instance
+        .findUnique({ where: { id: instanceId }, select: { name: true } })
+        .catch(() => null)) as { name: string } | null
       return c.json(
         {
           error: {
             code: 'device_relay_unavailable',
-            message: `${instance.name} can only be reached through Shogo Cloud from here.`,
+            message: `${local?.name ?? 'That device'} can only be reached through Shogo Cloud from here.`,
             instanceId,
           },
         },
         503,
       )
     } else {
+      const instance = (await prisma.instance.findUnique({
+        where: { id: instanceId },
+        select: { id: true, name: true, userId: true, lastSeenAt: true },
+      })) as { id: string; name: string; userId: string | null; lastSeenAt: Date | null } | null
+      if (!instance?.userId) {
+        return c.json({ error: { code: 'device_not_found', message: 'No such device' } }, 404)
+      }
+      if (instance.userId !== requesterUserId) {
+        return c.json(
+          {
+            error: {
+              code: 'device_not_yours',
+              message: `${instance.name} is someone else's computer. Ask that person to run it there.`,
+              instanceId,
+            },
+          },
+          403,
+        )
+      }
       const { wakeHostTunnel } = await import('../routes/instances')
       const { hostTunnelRuntimeUrl } = await import('../lib/host-tunnel')
       const { wakeRefusal } = await import('../lib/host-wake')
@@ -3706,8 +3769,15 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
 
       // The desktop's workspace agent proxy, reached through the same host tunnel
       // every cloud→desktop turn uses: one transport, one auth header, one place
-      // that answers `host_offline`.
-      const tunnelUrl = `${hostTunnelRuntimeUrl(instanceId, { workspaceId })}/agent/remote/tool`
+      // that answers `host_offline`. The tunnel only lets a device-tools call
+      // through to a Personal workspace owned by the device's user
+      // (`host-tunnel.ts`), so the target is the requester's own Personal
+      // workspace — not the workspace they happened to ask from (SHO-665).
+      const personalWorkspace = (await prisma.workspace.findFirst({
+        where: { kind: 'personal', personalOwnerId: requesterUserId },
+        select: { id: true },
+      })) as { id: string } | null
+      const tunnelUrl = `${hostTunnelRuntimeUrl(instanceId, { workspaceId: personalWorkspace?.id ?? workspaceId })}/agent/remote/tool`
       const timeoutMs = Math.min(Math.max(Number(body.timeoutMs ?? 5 * 60_000) || 0, 10_000), 20 * 60_000)
       try {
         const response = await fetch(tunnelUrl, {
@@ -3715,7 +3785,7 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
           headers: {
             'content-type': 'application/json',
             [REMOTE_DEVICE_CALL_HEADER]: '1',
-            ...(ticket.userId ? { [REMOTE_DEVICE_REQUESTER_HEADER]: ticket.userId } : {}),
+            ...(requesterUserId ? { [REMOTE_DEVICE_REQUESTER_HEADER]: requesterUserId } : {}),
           },
           body: JSON.stringify({ tool: body.tool.trim(), args: body.args ?? {} }),
           signal: AbortSignal.timeout(timeoutMs),

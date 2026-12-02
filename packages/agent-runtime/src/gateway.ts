@@ -135,6 +135,7 @@ import {
 } from './workspace-runtime-mode'
 import { initComposioSession, resetComposioSession, isComposioEnabled, isComposioInitialized } from './composio'
 import { createIntegrationCredentialWrapper } from './integration-credentials'
+import { REQUESTER_TICKET_HEADER } from './credential-scope'
 import { agentBoardsRequest, deriveApiUrl, fetchReachableChats, fetchWorkspacePause, getInternalHeaders, getProjectConfig, getProjectToolUsage, getSessionWakeState, getWorkspaceConfig, hasInternalApiCredentials, notifyTaskCompletions, postCostMetric, postInterruptedResume, projectScopedId, runtimeServesProjectId, type SessionWakeState, type WorkspaceAgentsPause } from './internal-api'
 import { fetchEffectiveAbilities } from './access-gate'
 import { buildWorkspaceRootConflictContext, currentWorkspaceRootSync } from './workspace-root-sync'
@@ -3847,8 +3848,11 @@ export class AgentGateway {
     const allowVideoInput = modelSupportsVideoInput(modelId)
 
     // The device list is fetched once per turn, before the (synchronous) prompt
-    // builder runs, so the agent knows which desktops it can reach.
-    this.devicesContext = await this.buildDevicesContext()
+    // builder runs, so the agent knows which desktops it can reach. It carries
+    // this turn's requester ticket: outside a tool call there is no credential
+    // scope to read one from, and without it the API cannot tell whose devices
+    // to list (SHO-665).
+    this.devicesContext = await this.buildDevicesContext(requesterTicket)
 
     // Pull the shared workspace root before the (synchronous) prompt builder
     // runs. Without this a file another device wrote a second ago is only on
@@ -7071,14 +7075,23 @@ export class AgentGateway {
    * reach, so the agent knows what it can ask for before it tries. Refreshed
    * every turn like the runtime logs, and silent when the API cannot answer —
    * a device list is never worth failing a turn over.
+   *
+   * `requesterTicket` is the person this turn acts for. The API lists *their*
+   * devices, so a turn with nobody behind it (a heartbeat, a schedule) gets
+   * none — and a signed-in desktop relays the list to the cloud with its
+   * sign-in key, which needs the ticket to know it is the sign-in owner's own
+   * turn (SHO-665).
    */
-  private async buildDevicesContext(): Promise<string | null> {
+  private async buildDevicesContext(requesterTicket?: string): Promise<string | null> {
     const apiUrl = deriveApiUrl()
     if (!apiUrl) return null
     let devices: PairedDeviceSummary[] = []
     try {
       const res = await fetch(`${apiUrl}/api/internal/devices`, {
-        headers: getInternalHeaders(),
+        headers: {
+          ...getInternalHeaders(),
+          ...(requesterTicket ? { [REQUESTER_TICKET_HEADER]: requesterTicket } : {}),
+        },
         signal: AbortSignal.timeout(5_000),
       })
       if (!res.ok) return null
