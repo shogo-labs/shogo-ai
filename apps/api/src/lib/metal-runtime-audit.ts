@@ -369,7 +369,14 @@ export async function repairSplitViolations(
       continue
     }
     if (status.durability?.state && status.durability.state !== 'ok') {
-      needsPerson(`${victim} holds work durable does not (durability=${status.durability.state})`)
+      // Often the owner is the copy that just booted and saved, so the work is
+      // on the copy we would otherwise drop. Say so plainly: the repair is a
+      // swap, which needs a person to name the copy to keep.
+      needsPerson(
+        `${victim} holds work durable does not (durability=${status.durability.state}) — ` +
+          `if ${placement.hostId} is the empty copy, discard the OWNER instead: ` +
+          `discardCopy(${v.key}, ${placement.hostId}, { keepHostId: '${victim}' })`,
+      )
       continue
     }
 

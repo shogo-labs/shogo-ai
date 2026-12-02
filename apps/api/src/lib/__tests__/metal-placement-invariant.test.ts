@@ -104,6 +104,9 @@ class Fleet {
   /** Assert I1 (see the header). Off in the hostile mode. */
   strictI1 = true
 
+  /** `hostId|projectId` for every copy the repair dropped. */
+  discards: string[] = []
+
   constructor(n: number) {
     this.hosts = Array.from({ length: n }, (_, i) => new FakeHost(`host-${i + 1}`, `10.8.0.${i + 2}`))
   }
@@ -157,6 +160,17 @@ class Fleet {
         source: 'local',
         reused: had === 'assigned',
       })
+    }
+    if (u.pathname === '/stop') {
+      // `discard: true` is the split repair: the VM goes and nothing durable is
+      // written (there is no durable store in this fake to write to).
+      if (init.body && JSON.parse(init.body).discard === true) {
+        const had = host.vms.get(projectId)
+        host.vms.delete(projectId)
+        this.discards.push(`${host.id}|${projectId}`)
+        return Response.json({ discarded: true, ...(had ? {} : { alreadyStopped: true }) })
+      }
+      return Response.json({ stopped: true })
     }
     return new Response('not found', { status: 404 })
   }) as any
@@ -645,6 +659,36 @@ describe('SHO-666: never place a second copy while the first still holds the key
     expect(await w.placementHost('p0')).toBe(owner.id)
     // Nothing booted it anywhere else.
     expect(w.fleet.hosts.filter((h) => h.vms.has('p0')).map((h) => h.id)).toEqual([])
+  })
+
+  it('the repair can discard the placement owner when the owner is the empty copy, and re-points the placement', async () => {
+    // The shape the evidence found twice in prod (83137f42, 171d5ff4): the
+    // non-owner holds the work, the owner booted later and saved over durable.
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const keeper = w.fleet.hosts.find((h) => h.id !== owner.id)!
+    keeper.vms.set('p0', 'assigned')
+    const replica = w.replicas[0] as any
+
+    // Discarding the owner without naming the copy to keep is refused.
+    const noKeep: any = await replica.discardCopy('p0', owner.id).catch((e: any) => e)
+    expect(noKeep.message).toContain('it is the placement owner')
+    expect(owner.vms.has('p0')).toBe(true)
+
+    // Naming a host that does not hold it is refused too.
+    const missing = w.fleet.hosts.find((h) => h.id !== owner.id && h.id !== keeper.id)!
+    const notHeld: any = await replica.discardCopy('p0', owner.id, { keepHostId: missing.id }).catch((e: any) => e)
+    expect(notHeld.message).toContain('does not hold it')
+    expect(owner.vms.has('p0')).toBe(true)
+
+    // With the real keeper named it discards the owner and moves the placement.
+    const r = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id })
+    expect(r.discarded).toBe(true)
+    expect(w.fleet.discards).toEqual([`${owner.id}|p0`])
+    expect(owner.vms.has('p0')).toBe(false)
+    expect(keeper.vms.get('p0')).toBe('assigned')
+    expect(await w.placementHost('p0')).toBe(keeper.id)
   })
 })
 

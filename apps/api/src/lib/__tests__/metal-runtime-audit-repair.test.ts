@@ -96,6 +96,9 @@ describe('repairSplitViolations', () => {
 
     expect(out[0]).toMatchObject({ outcome: 'needs_person' })
     expect((out[0] as { reason: string }).reason).toContain('saving-failing')
+    // The message must name the way out, because the owner is often the empty
+    // copy that just booted and saved over the other one.
+    expect((out[0] as { reason: string }).reason).toContain("keepHostId: 'dal-2'")
     expect(h.discarded).toEqual([])
   })
 

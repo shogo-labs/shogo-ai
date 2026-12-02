@@ -1906,19 +1906,40 @@ export class MetalWarmPoolController {
    *
    * This is the split-brain repair's only mutation: the host stops the VM and
    * forgets it locally, and the durable objects stay exactly as the kept copy
-   * wrote them. It refuses outright when `hostId` is the placement owner — the
-   * owner is the copy the control plane routes to, so it is the one that must
-   * survive. The agent refuses too (409) when the copy holds work durable does
+   * wrote them. The agent refuses (409) when the copy holds work durable does
    * not; `harvestTo` parks that work under the quarantine prefix first.
+   *
+   * The placement owner is normally the copy that must survive, so discarding
+   * it is refused unless the caller names the copy to keep with `keepHostId`.
+   * That case is real: a re-place can boot the second copy and have *it* write
+   * the durable store, leaving the owner empty while the other copy holds the
+   * work (SHO-666 evidence, ws:proj:83137f42 and ws:proj:171d5ff4, where the
+   * owner had done no work and the non-owner held an hour of it). When the
+   * owner is discarded the placement is re-pointed at the kept copy, or the
+   * next resolve would assign a third.
    */
   async discardCopy(
     runtimeKey: string,
     hostId: string,
-    opts: { harvestTo?: string } = {},
+    opts: { harvestTo?: string; keepHostId?: string } = {},
   ): Promise<{ discarded: boolean; alreadyStopped?: boolean; refused?: boolean; reason?: string; harvested?: string[] }> {
     const placement = await this.registry.getPlacement(runtimeKey).catch(() => null)
-    if (placement?.hostId === hostId) {
-      throw new Error(`refusing to discard ${runtimeKey} on ${hostId}: it is the placement owner`)
+    const discardingOwner = placement?.hostId === hostId
+    if (discardingOwner) {
+      if (!opts.keepHostId) {
+        throw new Error(
+          `refusing to discard ${runtimeKey} on ${hostId}: it is the placement owner — pass keepHostId to replace it`,
+        )
+      }
+      if (opts.keepHostId === hostId) {
+        throw new Error(`refusing to discard ${runtimeKey} on ${hostId}: keepHostId is the host being discarded`)
+      }
+      const kept = await this.runtimeStatusOn(opts.keepHostId, runtimeKey)
+      if (!kept || (kept.state !== 'assigned' && kept.state !== 'assigning')) {
+        throw new Error(
+          `refusing to discard ${runtimeKey} on ${hostId}: the copy to keep (${opts.keepHostId}) does not hold it (state=${kept?.state ?? 'unreachable'})`,
+        )
+      }
     }
     const host = (await this.liveHostsShared()).find((h) => h.hostId === hostId) ?? this.hosts.get(hostId)
     if (!host) return { discarded: false, reason: `host ${hostId} is not known here` }
@@ -1937,12 +1958,22 @@ export class MetalWarmPoolController {
           reason: body?.reason ?? body?.error ?? `host answered ${res.status}`,
         }
       }
-      return {
+      const out = {
         discarded: body?.discarded === true,
         alreadyStopped: body?.alreadyStopped === true,
         ...(Array.isArray(body?.harvested) ? { harvested: body.harvested as string[] } : {}),
         ...(typeof body?.reason === 'string' ? { reason: body.reason } : {}),
       }
+      // The owner's copy is gone: point the placement at the copy we kept, or
+      // the next resolve finds no owner and assigns a third.
+      if (out.discarded && discardingOwner && opts.keepHostId) {
+        await this.registry.setPlacement(runtimeKey, opts.keepHostId, placement?.tier ?? 'local')
+        this.invalidateUrlCache(runtimeKey)
+        console.log(
+          `[metal] split repair moved the placement for ${runtimeKey}: ${hostId} → ${opts.keepHostId}`,
+        )
+      }
+      return out
     } catch (err) {
       return { discarded: false, reason: (err as any)?.message ?? String(err) }
     }
