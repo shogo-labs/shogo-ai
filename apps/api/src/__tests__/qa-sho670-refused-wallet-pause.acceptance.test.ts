@@ -69,12 +69,19 @@ const prismaApi = {
       envs.push(row)
       return { ...row }
     },
+    delete: async ({ where }: any) => {
+      const idx = envs.findIndex((e) => e.id === where.id)
+      return envs.splice(idx, 1)[0]
+    },
   },
 }
 
 mock.module('../lib/prisma', () => ({ prisma: prismaApi }))
 mock.module('../services/billing.service', () => ({
   getEffectivePlanId: async () => planId,
+}))
+mock.module('../services/published-database.service', () => ({
+  dropEnvironmentDatabase: async () => ({ dropped: true }),
 }))
 mock.module('../lib/cloudflare-server-backed-kv', () => ({
   setPublishedPaused: async (subdomain: string) => {
@@ -91,6 +98,7 @@ mock.module('../lib/cloudflare-server-backed-kv', () => ({
     paused.delete(`paused:${subdomain}`)
     return true
   },
+  clearServerBackedFlag: async () => true,
 }))
 mock.module('../lib/knative-project-manager', () => ({
   getKnativeProjectManager: () => ({
@@ -101,10 +109,12 @@ mock.module('../lib/knative-project-manager', () => ({
     ) => {
       scales.push({ name, ...settings })
     },
+    deletePublishedService: async () => {},
+    deletePublishedDomainMapping: async () => {},
   }),
 }))
 
-const { applyExhaustedWalletClamp, applyWalletRestore } = await import(
+const { applyExhaustedWalletClamp, applyWalletRestore, deleteEnvironment } = await import(
   '../services/published-ops.service'
 )
 
@@ -236,5 +246,21 @@ describe('SHO-670 AC3 / D2: paying puts the site back and takes the page down', 
     expect(env.maxReplicas).toBe(1)
     expect(env.minReplicas).toBeLessThanOrEqual(1)
     expect(scales).toEqual([{ name: 'production', minReplicas: env.minReplicas, maxReplicas: 1, size: 's' }])
+  })
+
+  test('deleting a paused environment clears its marker, so staging the subdomain again is not 503', async () => {
+    const staging = production({ id: 'env_stg', name: 'staging', subdomain: 'acme--staging' })
+    await applyExhaustedWalletClamp('p1', { refusedSince: REFUSED_SINCE, now: REFUSED_SINCE })
+    await applyExhaustedWalletClamp('p1', { now: new Date(REFUSED_SINCE.getTime() + GRACE) })
+    expect(paused.has('paused:acme--staging')).toBe(true)
+
+    deleteCalls = []
+    const res = await deleteEnvironment('p1', 'staging')
+
+    expect(res.ok).toBe(true)
+    // The row is gone, so no restore can ever run: the marker has to go now.
+    expect(deleteCalls).toEqual(['acme--staging'])
+    expect(paused.has('paused:acme--staging')).toBe(false)
+    expect(envs.find((e) => e.id === staging.id)).toBeUndefined()
   })
 })
