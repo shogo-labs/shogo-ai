@@ -67,6 +67,7 @@ mock.module('../../services/conversation-file-index', () => ({
 }))
 mock.module('../../services/conversation-semantic', () => ({
   embeddingProvider: () => ({ model: 'test', embed: async () => [] }),
+  embeddingPaused: () => false,
   indexPendingMessages: async (_now?: Date, _batch?: number, windowMs?: number) => {
     state.indexCalls.push(windowMs ?? FULL_WINDOW_MS)
     return 0

@@ -52,9 +52,14 @@ mock.module('../conversation-agent-dispatcher', () => ({
 mock.module('../conversation-mentions', () => ({ renderMentionsAsText: (text: string) => text }))
 mock.module('../conversation-search', () => ({ searchMessages: async () => [] }))
 
-const { indexPendingMessages, _setEmbeddingProviderForTests, _resetEmbeddingFailuresForTests } = await import(
-  '../conversation-semantic'
-)
+const {
+  indexPendingMessages,
+  embeddingPaused,
+  EmbeddingHttpError,
+  _setEmbeddingProviderForTests,
+  _resetEmbeddingFailuresForTests,
+  _resetEmbeddingBackoffForTests,
+} = await import('../conversation-semantic')
 
 /** The backoff is about the store failing, not the window, so give it room. */
 const WIDE_WINDOW_MS = 90 * 24 * 60 * MINUTE
@@ -72,6 +77,7 @@ beforeEach(() => {
   state.failStore = false
   warnings.length = 0
   _resetEmbeddingFailuresForTests()
+  _resetEmbeddingBackoffForTests()
   _setEmbeddingProviderForTests({
     model: 'toy',
     embed: async (texts: string[]) => {
@@ -144,5 +150,68 @@ describe('a message whose embedding will not store', () => {
     state.failStore = false
     expect(await indexPendingMessages(new Date(NOW.getTime() + 122 * MINUTE), 64, WIDE_WINDOW_MS)).toBe(1)
     expect(state.storeAttempts).toBe(3)
+  })
+})
+
+/**
+ * The provider is rate-limited (or its key is dead), and every tick used to ask
+ * it again 60 s later: 1,440 guaranteed-to-fail calls a day per cluster, each
+ * one aborting the pass so chunking never ran either.
+ */
+describe('a provider that refuses to embed', () => {
+  /** A provider that answers the first call with `status`, then works. */
+  function refusingProvider(status: number) {
+    let calls = 0
+    return {
+      model: 'toy',
+      embed: async (texts: string[]) => {
+        state.embedCalls++
+        if (calls++ === 0) throw new EmbeddingHttpError(status)
+        return texts.map(() => [0.5, 0.5])
+      },
+    }
+  }
+
+  it('pauses instead of asking again on the next tick, and still rejects', async () => {
+    state.rows = [row('limited', 60_000)]
+    _setEmbeddingProviderForTests(refusingProvider(429))
+
+    await expect(indexPendingMessages(NOW, 64, WIDE_WINDOW_MS)).rejects.toThrow('Embedding request failed (429)')
+    expect(state.embedCalls).toBe(1)
+
+    // Same minute, then 50 s in: inside the first 60 s backoff, the provider is
+    // not called at all — today's code calls it every time (embedCalls === 3).
+    const soon = new Date(NOW.getTime() + 10_000)
+    expect(await indexPendingMessages(soon, 64, WIDE_WINDOW_MS)).toBe(0)
+    expect(await indexPendingMessages(new Date(NOW.getTime() + 50_000), 64, WIDE_WINDOW_MS)).toBe(0)
+    expect(state.embedCalls).toBe(1)
+    expect(embeddingPaused(soon)).toBe(true)
+  })
+
+  it('reaches the provider once the backoff expires, and a success clears it', async () => {
+    state.rows = [row('limited', 60_000)]
+    _setEmbeddingProviderForTests(refusingProvider(429))
+
+    await expect(indexPendingMessages(NOW, 64, WIDE_WINDOW_MS)).rejects.toThrow()
+    // The first failure pauses one minute, so 61 s later the row is retried.
+    const after = new Date(NOW.getTime() + 61_000)
+    expect(embeddingPaused(after)).toBe(false)
+    expect(await indexPendingMessages(after, 64, WIDE_WINDOW_MS)).toBe(1)
+    expect(state.embedCalls).toBe(2)
+    expect(embeddingPaused(new Date(NOW.getTime() + 2 * MINUTE))).toBe(false)
+  })
+
+  it('treats a rejected credential as permanent and pauses the full 30 minutes at once', async () => {
+    state.rows = [row('unauthorized', 60_000)]
+    _setEmbeddingProviderForTests(refusingProvider(401))
+
+    await expect(indexPendingMessages(NOW, 64, WIDE_WINDOW_MS)).rejects.toThrow('Embedding request failed (401)')
+    expect(embeddingPaused(new Date(NOW.getTime() + 29 * MINUTE))).toBe(true)
+    expect(embeddingPaused(new Date(NOW.getTime() + 31 * MINUTE))).toBe(false)
+
+    // And the backoff does not ramp back up on a second 401: still the cap.
+    _setEmbeddingProviderForTests(refusingProvider(401))
+    await expect(indexPendingMessages(new Date(NOW.getTime() + 31 * MINUTE), 64, WIDE_WINDOW_MS)).rejects.toThrow()
+    expect(embeddingPaused(new Date(NOW.getTime() + 31 * MINUTE + 29 * MINUTE))).toBe(true)
   })
 })
