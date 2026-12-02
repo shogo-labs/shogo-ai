@@ -49,6 +49,8 @@ import {
 } from '../services/access-policy.service'
 import { REQUESTER_TICKET_HEADER, verifyRequesterTicketInWorkspace } from '../lib/requester-ticket'
 import { getRbacMode } from '../lib/authz/mode'
+import { authorize, denialResponse } from '../lib/authz'
+import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from '../lib/internal-proxy-config'
 import { isModelAccessibleForWorkspace } from '../lib/model-access'
 import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
 import {
@@ -4390,6 +4392,9 @@ const INTERNAL_USAGE_TAG_HEADER = 'x-shogo-usage-tag'
 /** Allowlisted internal usage tags the server may request via the header. */
 const INTERNAL_USAGE_TAGS = new Set<string>(['title_generation', 'analytics_digest', 'learn_coach'])
 
+/** Longest lifetime `POST /ai/proxy/tokens` will mint. */
+const MAX_MINTED_TOKEN_HOURS = 24
+
 /**
  * Sentinel `projectId` values that never correspond to a real `Project` row:
  * - `'api-key'` — workspace-scoped Shogo API key auth (no single project).
@@ -4422,13 +4427,17 @@ export function runtimeTouchKeys(payload: ProxyTokenPayload | null): string[] {
 /**
  * Resolve the internal (non-billable) usage tag for a request, if any.
  *
- * Security: only the server's own proxy-JWT (`authKind === 'proxy-jwt'`) is
- * trusted to mark a completion non-billable. Workspace API keys (`api-key`) and
- * per-project pod runtime tokens (`runtime`) MUST NOT be able to dodge billing
- * by setting this header, so they're rejected here.
+ * Security: only the API server's own proxy JWT — `authKind === 'proxy-jwt'`
+ * minted for the `system` project and workspace by `lib/internal-proxy-config`
+ * — may mark a completion non-billable. Every other proxy JWT (the one each
+ * pod gets as `AI_PROXY_TOKEN`, workspace runtime and meeting tokens, tokens
+ * from `POST /ai/proxy/tokens`) is held by code a user controls, as are
+ * workspace API keys (`api-key`) and pod runtime tokens (`runtime`), so the
+ * header is ignored for all of them and the call is billed.
  */
-function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): { actionType: string } | null {
+export function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): { actionType: string } | null {
   if (tokenPayload.authKind !== 'proxy-jwt') return null
+  if (tokenPayload.projectId !== SYSTEM_PROJECT_ID || tokenPayload.workspaceId !== SYSTEM_WORKSPACE_ID) return null
   const tag = c.req.header(INTERNAL_USAGE_TAG_HEADER)
   if (tag && INTERNAL_USAGE_TAGS.has(tag)) return { actionType: tag }
   return null
@@ -7249,17 +7258,38 @@ export function aiProxyRoutes() {
   // =========================================================================
   // POST /ai/proxy/tokens - Generate a proxy token for a project
   // =========================================================================
+  // `/api/ai/` is a public prefix (the proxy authenticates its own tokens), so
+  // this route checks the session itself: a token bills the project's
+  // workspace, so minting one needs a signed-in person who can edit the
+  // project, the token carries that person, and it lives at most a day.
   router.post('/ai/proxy/tokens', async (c) => {
     try {
-      const body = await c.req.json()
-      const { projectId, workspaceId, userId, expiryHours } = body
+      const authUserId = (c.get('auth') as { userId?: string } | undefined)?.userId
+      if (!authUserId) {
+        return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+      }
 
-      if (!projectId || !workspaceId) {
+      const body = await c.req.json().catch(() => ({}))
+      const { projectId, workspaceId, expiryHours } = body ?? {}
+
+      if (!projectId || !workspaceId || typeof projectId !== 'string' || typeof workspaceId !== 'string') {
         return c.json(
           { error: { code: 'invalid_request', message: 'projectId and workspaceId are required' } },
           400
         )
       }
+      if (
+        expiryHours !== undefined &&
+        (typeof expiryHours !== 'number' || !Number.isFinite(expiryHours) || expiryHours <= 0 || expiryHours > MAX_MINTED_TOKEN_HOURS)
+      ) {
+        return c.json(
+          { error: { code: 'invalid_request', message: `expiryHours must be a number between 0 and ${MAX_MINTED_TOKEN_HOURS}` } },
+          400
+        )
+      }
+
+      const decision = await authorize(c, 'project:update', { projectId })
+      if (!decision.ok) return denialResponse(c, decision)
 
       // Validate project exists and belongs to workspace
       const project = await prisma.project.findFirst({
@@ -7279,7 +7309,7 @@ export function aiProxyRoutes() {
         ? expiryHours * 60 * 60 * 1000
         : undefined // Default: 24 hours
 
-      const token = await generateProxyToken(projectId, workspaceId, userId, expiryMs)
+      const token = await generateProxyToken(projectId, workspaceId, authUserId, expiryMs)
 
       return c.json({
         token,
