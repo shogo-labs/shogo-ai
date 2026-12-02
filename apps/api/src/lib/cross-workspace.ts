@@ -252,6 +252,28 @@ export async function relayedCrossWorkspaceRequester(c: {
   return userId
 }
 
+/**
+ * The person a device call relayed from a signed-in desktop is made for
+ * (SHO-665).
+ *
+ * A desktop's turn carries a requester ticket signed with *its* secret, which
+ * this cloud cannot verify. What it can verify is the desktop's sign-in key:
+ * the key names the person, and the requester name the desktop forwards has to
+ * be that same person. A key therefore never speaks for anyone but its owner,
+ * and app install tokens (which are not a person's credential) never qualify.
+ */
+export async function relayedDeviceRequester(c: {
+  req: { header: (n: string) => string | undefined }
+}): Promise<string | null> {
+  const auth = c.req.header('Authorization')
+  if (!auth?.startsWith('Bearer shogo_sk_')) return null
+  const claimed = c.req.header(CROSS_WORKSPACE_REQUESTER_HEADER)
+  if (!claimed) return null
+  const { resolveApiKey } = await import('../routes/api-keys')
+  const key = await resolveApiKey(auth.slice('Bearer '.length)).catch(() => null)
+  return key?.userId && key.userId === claimed ? claimed : null
+}
+
 /** Membership facts for a person in a target workspace (the person's own view). */
 export async function targetWorkspaceAccess(userId: string, targetWorkspaceId: string): Promise<AccessContext> {
   return loadAccess({ userId, via: 'session' }, { workspaceId: targetWorkspaceId })
