@@ -60,6 +60,53 @@ export function serverBackedValue(backend: ServerBackedBackend, regionCode: stri
 }
 
 /**
+ * Write one raw value into the SERVER_BACKED namespace. Best-effort: false when
+ * unconfigured or the API refused, never throws.
+ */
+async function putServerBackedValue(key: string, value: string): Promise<boolean> {
+  const cfg = getServerBackedKvConfig()
+  if (!cfg) return false
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/accounts/${cfg.accountId}/storage/kv/namespaces/${cfg.kvNamespaceId}/values/${encodeURIComponent(key)}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${cfg.apiToken}`,
+          'Content-Type': 'text/plain',
+        },
+        body: value,
+      },
+    )
+    if (!res.ok) throw new Error(`KV put ${res.status}`)
+    return true
+  } catch (err: any) {
+    console.error(`[cf-server-backed] KV set ${key} failed (non-fatal):`, err?.message ?? err)
+    return false
+  }
+}
+
+/** Remove one raw key from the SERVER_BACKED namespace. Best-effort. */
+async function deleteServerBackedValue(key: string): Promise<boolean> {
+  const cfg = getServerBackedKvConfig()
+  if (!cfg) return false
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/accounts/${cfg.accountId}/storage/kv/namespaces/${cfg.kvNamespaceId}/values/${encodeURIComponent(key)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${cfg.apiToken}` },
+      },
+    )
+    if (!res.ok && res.status !== 404) throw new Error(`KV delete ${res.status}`)
+    return true
+  } catch (err: any) {
+    console.error(`[cf-server-backed] KV clear ${key} failed (non-fatal):`, err?.message ?? err)
+    return false
+  }
+}
+
+/**
  * Flag a published subdomain as server-backed so the Worker proxies its
  * `/api/*` to the right backend (`knative` = Kourier, `metal` = API published
  * endpoint). Best-effort; returns false when unconfigured. Defaults to
@@ -75,27 +122,7 @@ export async function setServerBackedFlag(
   backend: ServerBackedBackend = 'knative',
   regionCode: string | null = getRegionCode(),
 ): Promise<boolean> {
-  const cfg = getServerBackedKvConfig()
-  if (!cfg) return false
-  const value = serverBackedValue(backend, regionCode)
-  try {
-    const res = await fetch(
-      `${CF_API_BASE}/accounts/${cfg.accountId}/storage/kv/namespaces/${cfg.kvNamespaceId}/values/${encodeURIComponent(subdomain)}`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${cfg.apiToken}`,
-          'Content-Type': 'text/plain',
-        },
-        body: value,
-      },
-    )
-    if (!res.ok) throw new Error(`KV put ${res.status}`)
-    return true
-  } catch (err: any) {
-    console.error(`[cf-server-backed] KV set ${subdomain} failed (non-fatal):`, err?.message ?? err)
-    return false
-  }
+  return putServerBackedValue(subdomain, serverBackedValue(backend, regionCode))
 }
 
 /**
@@ -223,6 +250,9 @@ export async function listServerBackedEntries(): Promise<
         result_info?: { cursor?: string | null; count?: number }
       }
       for (const key of body.result ?? []) {
+        // Refusal markers share this namespace with the routing map; they are
+        // not subdomains, so a sweep must never read one as an app (SHO-670).
+        if (key.name.startsWith(PUBLISHED_PAUSED_KEY_PREFIX)) continue
         const read = await readServerBackedValue(key.name)
         // A failed per-key read must fail the whole listing, not silently look
         // like an empty entry (the sweep would then "skip" a real app).
@@ -243,20 +273,37 @@ export async function listServerBackedEntries(): Promise<
 
 /** Remove the server-backed flag for a subdomain. Best-effort. */
 export async function clearServerBackedFlag(subdomain: string): Promise<boolean> {
-  const cfg = getServerBackedKvConfig()
-  if (!cfg) return false
-  try {
-    const res = await fetch(
-      `${CF_API_BASE}/accounts/${cfg.accountId}/storage/kv/namespaces/${cfg.kvNamespaceId}/values/${encodeURIComponent(subdomain)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${cfg.apiToken}` },
-      },
-    )
-    if (!res.ok && res.status !== 404) throw new Error(`KV delete ${res.status}`)
-    return true
-  } catch (err: any) {
-    console.error(`[cf-server-backed] KV clear ${subdomain} failed (non-fatal):`, err?.message ?? err)
-    return false
-  }
+  return deleteServerBackedValue(subdomain)
+}
+
+/**
+ * Prefix of the refusal markers in the SERVER_BACKED namespace. A published
+ * site whose owner's wallet refused its hosting charge stops serving its app
+ * after the grace period and serves the "paused, billing" page instead
+ * (SHO-670). The Worker reads `paused:<subdomain>`; nothing else may treat
+ * these keys as subdomains, so every lister skips them.
+ */
+export const PUBLISHED_PAUSED_KEY_PREFIX = 'paused:'
+
+/** The reason value the Worker answers `{ error: 'site_paused', reason }` with. */
+export const PUBLISHED_PAUSED_REASON_BILLING = 'billing'
+
+/**
+ * Put a subdomain on the edge's paused page. Written once the unpaid stretch
+ * outlives the grace period. Custom hostnames need no marker of their own: the
+ * Worker resolves every custom hostname to its subdomain before it looks at
+ * `paused:`, so one key covers the platform subdomain and every custom domain
+ * mapped to it. Best-effort: a failed write leaves the site cold but serving,
+ * never down.
+ */
+export async function setPublishedPaused(
+  subdomain: string,
+  reason: string = PUBLISHED_PAUSED_REASON_BILLING,
+): Promise<boolean> {
+  return putServerBackedValue(`${PUBLISHED_PAUSED_KEY_PREFIX}${subdomain}`, reason)
+}
+
+/** Take a subdomain off the paused page. Best-effort. */
+export async function clearPublishedPaused(subdomain: string): Promise<boolean> {
+  return deleteServerBackedValue(`${PUBLISHED_PAUSED_KEY_PREFIX}${subdomain}`)
 }

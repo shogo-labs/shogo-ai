@@ -6305,6 +6305,15 @@ model PublishedEnvironment {
   /// the response body can no longer carry it.
   publishNotice       String?
   publishStatusAt     DateTime?
+  /// Refused-wallet state (SHO-670). Set on the first exhausted-wallet refusal:
+  /// when the current unpaid stretch began, when the site went to the paused
+  /// edge page, and the scale to put back once the wallet can pay again.
+  walletRefusedAt        DateTime?
+  /// Set once the unpaid stretch outlived `PUBLISHED_REFUSED_GRACE_MS` and the
+  /// edge started serving the "paused, billing" page for this subdomain.
+  walletPausedAt         DateTime?
+  preRefusalMinReplicas  Int?
+  preRefusalMaxReplicas  Int?
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 

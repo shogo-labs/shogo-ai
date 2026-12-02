@@ -39,6 +39,13 @@ export interface PublishedEnvironmentRow {
   /** What a successful publish left out (a Postgres seed's orphan report). */
   publishNotice: string | null
   currentDeploymentId: string | null
+  /** Start of the current unpaid stretch; null unless the wallet refused. */
+  walletRefusedAt?: Date | string | null
+  /** When the edge started serving the "paused, billing" page. */
+  walletPausedAt?: Date | string | null
+  /** The scale to restore once the wallet can pay again. */
+  preRefusalMinReplicas?: number | null
+  preRefusalMaxReplicas?: number | null
   /** Set once uploads are served from the shared bucket rather than a pod dir. */
   uploadsShared?: boolean
 }
@@ -55,6 +62,32 @@ export type PublishedOpsOk<T> = { ok: true; value: T }
 
 function fail(code: string, message: string, status = 400, details?: Record<string, unknown>): PublishedOpsError {
   return { ok: false, code, message, status, details }
+}
+
+/**
+ * How long a refused-wallet site keeps serving before the edge replaces it with
+ * the "paused, billing" page (SHO-670). Measured from the start of the unpaid
+ * stretch (`walletRefusedAt`), not from the moment the refusal was noticed, so a
+ * site that has been unpaid for a week pauses on the first tick after deploy.
+ */
+export const PUBLISHED_REFUSED_GRACE_MS = 7 * 24 * 60 * 60 * 1000
+
+/** Replicas while the wallet is refused: no warm pod, one pod cold-starting on traffic. */
+const REFUSED_MIN_REPLICAS = 0
+const REFUSED_MAX_REPLICAS = 1
+
+function timeOf(value: Date | string | null | undefined): number | null {
+  if (!value) return null
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime()
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * A refused site still answers traffic (cold) until the grace period ends.
+ * `walletRefusedAt` is the only marker callers need to branch on.
+ */
+export function isWalletRefused(env: Pick<PublishedEnvironmentRow, 'walletRefusedAt'>): boolean {
+  return timeOf(env.walletRefusedAt) !== null
 }
 
 /** The workspace plan caps that apply to a project's published environments. */
@@ -109,15 +142,25 @@ export async function ensureProductionEnvironment(
   if (existing) {
     // The row's minReplicas is what the substrate applies, so an always-on
     // project must never publish from a row that still allows scale-to-zero.
+    // A refused site is the exception: its warm pod is stored as the intent to
+    // restore, so a republish cannot re-add it (SHO-670).
     const raiseMin = opts?.alwaysOn === true && existing.minReplicas < 1
-    if (existing.subdomain !== subdomain || raiseMin) {
-      const updated = await prisma.publishedEnvironment.update({
-        where: { id: existing.id },
-        data: { subdomain, ...(raiseMin ? { minReplicas: 1 } : {}) },
-      })
-      return updated as PublishedEnvironmentRow
+    const data: {
+      subdomain?: string
+      minReplicas?: number
+      preRefusalMinReplicas?: number
+      preRefusalMaxReplicas?: number
+    } = {}
+    if (existing.subdomain !== subdomain) data.subdomain = subdomain
+    if (raiseMin && isWalletRefused(existing)) {
+      data.preRefusalMinReplicas = 1
+      data.preRefusalMaxReplicas = Math.max(existing.preRefusalMaxReplicas ?? existing.maxReplicas, 1)
+    } else if (raiseMin) {
+      data.minReplicas = 1
     }
-    return existing
+    if (Object.keys(data).length === 0) return existing
+    const updated = await prisma.publishedEnvironment.update({ where: { id: existing.id }, data })
+    return updated as PublishedEnvironmentRow
   }
   const created = await prisma.publishedEnvironment.create({
     data: {
@@ -141,6 +184,22 @@ export async function setProductionAlwaysOn(projectId: string, alwaysOn: boolean
   const existing = await getEnvironment(projectId, 'production')
   if (!existing) return
   const minReplicas = alwaysOn ? Math.max(existing.minReplicas, 1) : 0
+  // A refused site keeps its warm pod as the intent to restore, not as a scale
+  // that runs now (SHO-670).
+  if (isWalletRefused(existing)) {
+    if (existing.preRefusalMinReplicas === minReplicas) return
+    await prisma.publishedEnvironment.update({
+      where: { id: existing.id },
+      data: {
+        preRefusalMinReplicas: minReplicas,
+        preRefusalMaxReplicas: Math.max(
+          existing.preRefusalMaxReplicas ?? existing.maxReplicas,
+          minReplicas,
+        ),
+      },
+    })
+    return
+  }
   if (minReplicas === existing.minReplicas) return
   await prisma.publishedEnvironment.update({
     where: { id: existing.id },
@@ -172,10 +231,19 @@ export async function setEnvironmentScale(
   if (!env) return fail('environment_not_found', `No ${name} environment for this project`, 404)
 
   const current = scaleSettingsOf(env)
+  // A refused site's stored scale is the clamp (0/1), not what the owner asked
+  // for, so a partial change is merged onto the remembered scale instead.
+  const baseline = isWalletRefused(env)
+    ? {
+        minReplicas: env.preRefusalMinReplicas ?? current.minReplicas,
+        maxReplicas: env.preRefusalMaxReplicas ?? current.maxReplicas,
+        size: current.size,
+      }
+    : current
   const validated = validatePublishedScale({
-    minReplicas: requested.minReplicas ?? current.minReplicas,
-    maxReplicas: requested.maxReplicas ?? current.maxReplicas,
-    size: requested.size ?? current.size,
+    minReplicas: requested.minReplicas ?? baseline.minReplicas,
+    maxReplicas: requested.maxReplicas ?? baseline.maxReplicas,
+    size: requested.size ?? baseline.size,
   })
   if (!validated.ok) return fail(validated.code, validated.message, 400)
 
@@ -213,13 +281,23 @@ export async function setEnvironmentScale(
 
   const updated = await prisma.publishedEnvironment.update({
     where: { id: env.id },
-    data: {
-      minReplicas: validated.settings.minReplicas,
-      maxReplicas: validated.settings.maxReplicas,
-      size: validated.settings.size,
-    },
+    data: isWalletRefused(env)
+      ? {
+          // The wallet refused this site, so the replicas it asks for are an
+          // intent, not a scale: remember them for the restore and stay at the
+          // clamp, so a refused site cannot add its warm pod back (SHO-670).
+          // `size` is applied now — it does not start a replica.
+          size: validated.settings.size,
+          preRefusalMinReplicas: validated.settings.minReplicas,
+          preRefusalMaxReplicas: validated.settings.maxReplicas,
+        }
+      : {
+          minReplicas: validated.settings.minReplicas,
+          maxReplicas: validated.settings.maxReplicas,
+          size: validated.settings.size,
+        },
   })
-  return { ok: true, value: { environment: updated as PublishedEnvironmentRow, settings: validated.settings } }
+  return { ok: true, value: { environment: updated as PublishedEnvironmentRow, settings: scaleSettingsOf(updated as PublishedEnvironmentRow) } }
 }
 
 /**
@@ -279,33 +357,110 @@ export async function deleteEnvironmentRow(
 }
 
 /**
- * Out-of-funds clamp (SHO-308 §9): prod is never taken down. When the wallet is
- * exhausted, prod's max-scale is clamped to 1 and staging is scaled to zero.
- * Returns the environments whose settings changed so the caller can push them.
+ * Out-of-funds clamp (SHO-308 §9, state machine by SHO-670).
+ *
+ * `consumeUsage` reports the wallet is exhausted → the environment stops
+ * keeping a warm pod (`min 0`, both environments). Production still answers
+ * traffic; it cold-starts. The first refusal also records when the unpaid
+ * stretch began (`refusedSince`, the oldest unbilled minute) and the scale to
+ * restore later, and once a stretch outlives `PUBLISHED_REFUSED_GRACE_MS` the
+ * environment is marked paused so the caller can put the edge page up.
+ *
+ * Returns every environment this call wrote, so the caller can push the scale
+ * to Knative and (for `paused`) write the edge marker.
  */
+export interface ExhaustedWalletChange {
+  environment: PublishedEnvironmentRow
+  settings: PublishedScaleSettings
+  /** The grace period just ran out: the subdomain should serve the paused page. */
+  paused: boolean
+}
+
 export async function clampEnvironmentsForExhaustedWallet(
   projectId: string,
-): Promise<Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings }>> {
+  opts: { refusedSince?: Date | null; now?: Date } = {},
+): Promise<ExhaustedWalletChange[]> {
+  const now = opts.now ?? new Date()
   const envs = await listEnvironments(projectId)
-  const changed: Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings }> = []
+  const changed: ExhaustedWalletChange[] = []
   for (const env of envs) {
-    if (env.name === 'production') {
-      if (env.maxReplicas <= 1 && env.minReplicas <= 1) continue
-      const updated = await prisma.publishedEnvironment.update({
-        where: { id: env.id },
-        data: { maxReplicas: 1, minReplicas: Math.min(env.minReplicas, 1) },
-      })
-      changed.push({ environment: updated as PublishedEnvironmentRow, settings: scaleSettingsOf(updated as PublishedEnvironmentRow) })
-    } else {
-      // Staging is allowed to scale to zero and is capped at one replica: the
-      // wallet is empty, so nothing may fan out until funds return.
-      if (env.minReplicas === 0 && env.maxReplicas <= 1) continue
-      const updated = await prisma.publishedEnvironment.update({
-        where: { id: env.id },
-        data: { minReplicas: 0, maxReplicas: 1 },
-      })
-      changed.push({ environment: updated as PublishedEnvironmentRow, settings: scaleSettingsOf(updated as PublishedEnvironmentRow) })
-    }
+    const firstRefusal = !isWalletRefused(env)
+    const refusedAt = firstRefusal ? (opts.refusedSince ?? now) : new Date(timeOf(env.walletRefusedAt)!)
+    const pauseDue =
+      env.walletPausedAt == null &&
+      now.getTime() - refusedAt.getTime() >= PUBLISHED_REFUSED_GRACE_MS
+    const alreadyRefusedScale =
+      env.minReplicas === REFUSED_MIN_REPLICAS && env.maxReplicas <= REFUSED_MAX_REPLICAS
+    if (!firstRefusal && alreadyRefusedScale && !pauseDue) continue
+    const updated = await prisma.publishedEnvironment.update({
+      where: { id: env.id },
+      data: {
+        ...(firstRefusal
+          ? {
+              // What the site ran before we cut it off, never what the clamp
+              // itself left behind: a second refusal must not overwrite it.
+              preRefusalMinReplicas: env.minReplicas,
+              preRefusalMaxReplicas: Math.max(env.maxReplicas, REFUSED_MAX_REPLICAS),
+              walletRefusedAt: refusedAt,
+            }
+          : {}),
+        ...(pauseDue ? { walletPausedAt: now } : {}),
+        minReplicas: REFUSED_MIN_REPLICAS,
+        maxReplicas: REFUSED_MAX_REPLICAS,
+      },
+    })
+    changed.push({
+      environment: updated as PublishedEnvironmentRow,
+      settings: scaleSettingsOf(updated as PublishedEnvironmentRow),
+      paused: pauseDue,
+    })
   }
   return changed
+}
+
+export interface WalletRestoredChange {
+  environment: PublishedEnvironmentRow
+  settings: PublishedScaleSettings
+  /** The site was on the paused page and has to be served again. */
+  wasPaused: boolean
+}
+
+/**
+ * The wallet paid (SHO-670): put back the scale the site ran before the
+ * refusal — capped by the plan's current caps, which may have shrunk while it
+ * was unpaid — and clear the whole refusal state. A site that was paused serves
+ * its app again with no action from the owner.
+ */
+export async function restoreEnvironmentsAfterWalletPaid(
+  projectId: string,
+): Promise<WalletRestoredChange[]> {
+  const envs = await listEnvironments(projectId)
+  const refused = envs.filter(isWalletRefused)
+  if (refused.length === 0) return []
+  const caps = await getProjectPublishedCaps(projectId)
+  const restored: WalletRestoredChange[] = []
+  for (const env of refused) {
+    const wasPaused = env.walletPausedAt != null
+    let maxReplicas = Math.max(REFUSED_MAX_REPLICAS, env.preRefusalMaxReplicas ?? env.maxReplicas)
+    if (caps.maxReplicas !== null) maxReplicas = Math.min(maxReplicas, caps.maxReplicas)
+    maxReplicas = Math.max(REFUSED_MAX_REPLICAS, maxReplicas)
+    const minReplicas = Math.min(Math.max(0, env.preRefusalMinReplicas ?? 0), maxReplicas)
+    const updated = await prisma.publishedEnvironment.update({
+      where: { id: env.id },
+      data: {
+        minReplicas,
+        maxReplicas,
+        walletRefusedAt: null,
+        walletPausedAt: null,
+        preRefusalMinReplicas: null,
+        preRefusalMaxReplicas: null,
+      },
+    })
+    restored.push({
+      environment: updated as PublishedEnvironmentRow,
+      settings: scaleSettingsOf(updated as PublishedEnvironmentRow),
+      wasPaused,
+    })
+  }
+  return restored
 }

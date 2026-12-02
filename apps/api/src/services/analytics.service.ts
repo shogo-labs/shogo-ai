@@ -27,8 +27,10 @@ import * as modelRegistry from './model-registry.service'
 import {
   BILLED_USAGE_ACTION_TYPE_LIST,
   BILLED_USAGE_ACTION_TYPES,
+  REFUSED_ZERO_COST_ACTION_TYPES,
   USAGE_CATEGORY_LABELS,
   USAGE_CATEGORY_ORDER,
+  isRefusedZeroCostUsage,
   usageActionLabel,
   isUnknownModel,
   usageCategoryFor,
@@ -59,6 +61,23 @@ import {
   newestVersionPerDevice,
   type DeviceVersionObservation,
 } from '../lib/device-version-events'
+
+/**
+ * SQL predicate for a refused row that cost us nothing: a hosting or storage
+ * charge whose debit was turned down. `rawUsd` on such a row is our own list
+ * price, not a provider's bill — for published hosting it is the whole
+ * cumulative backlog — so it contributes 0 to cost, model cost and fee (SHO-670).
+ * Refused AI rows keep counting their provider cost (SHO-599). One definition
+ * for the three cost statements, so they cannot drift.
+ *
+ * `prefix` is the table alias of the statement the fragment goes into (`t.` in
+ * the per-event queries, empty in the grouped one).
+ */
+function refusedZeroCostSql(prefix = 't.'): string {
+  const types = REFUSED_ZERO_COST_ACTION_TYPES.map((type) => `'${type}'`).join(', ')
+  return `(${prefix}"source" = 'refused' AND ${prefix}"actionType" IN (${types}))`
+}
+
 
 /** Parse actionMetadata that may have been double-JSON-stringified. */
 function parseMeta(raw: unknown): Record<string, any> {
@@ -1643,20 +1662,25 @@ export async function getSpendTimeseries(
     const numOrNull = (key: string) => d.jsonNumber('t."actionMetadata"', key)
     const metaRaw = `COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0)`
     const rawKnown = `COALESCE(t."rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
+    const refusedZero = refusedZeroCostSql('t')
     // Same per-event split as `splitUsageCost`, so the three lines add up to the
     // cost the chart draws and the clamp stays per row.
-    const modelCost = `CASE WHEN t."billedUsd" > 0 THEN (CASE WHEN COALESCE(${rawKnown}, 0) < t."billedUsd"`
+    const modelCost = `CASE WHEN ${refusedZero} THEN 0`
+      + ` WHEN t."billedUsd" > 0 THEN (CASE WHEN COALESCE(${rawKnown}, 0) < t."billedUsd"`
       + ` THEN COALESCE(${rawKnown}, 0) ELSE t."billedUsd" END)`
       + ` WHEN COALESCE(t."rawUsd", 0) > 0 THEN t."rawUsd" ELSE ${metaRaw} END`
-    const shogoFee = `CASE WHEN t."billedUsd" > 0 AND ${rawKnown} IS NOT NULL`
+    const shogoFee = `CASE WHEN ${refusedZero} THEN 0`
+      + ` WHEN t."billedUsd" > 0 AND ${rawKnown} IS NOT NULL`
       + ` THEN t."billedUsd" - (CASE WHEN ${rawKnown} < t."billedUsd" THEN ${rawKnown} ELSE t."billedUsd" END)`
       + ` ELSE 0 END`
     const unitemized = `CASE WHEN t."billedUsd" > 0 AND ${rawKnown} IS NULL THEN t."billedUsd" ELSE 0 END`
     // For "spend" we want the *actual cost incurred* — `billedUsd` is 0 for
     // events covered by included plan quota or running in local mode, so fall
     // back to `rawUsd` (the provider cost on the event, else inside
-    // `actionMetadata`), or the chart would show nothing spent.
-    const cost = `CASE WHEN t."billedUsd" > 0 THEN t."billedUsd"`
+    // `actionMetadata`), or the chart would show nothing spent. A refused
+    // hosting/storage row is the exception: it cost us nothing, so it is 0.
+    const cost = `CASE WHEN ${refusedZero} THEN 0`
+      + ` WHEN t."billedUsd" > 0 THEN t."billedUsd"`
       + ` WHEN t."rawUsd" IS NOT NULL AND t."rawUsd" > 0 THEN t."rawUsd"`
       + ` ELSE COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0) END`
 
@@ -3042,9 +3066,11 @@ export async function getQualityTimeseries(
       ]
       if (scope.workspaceId) conditions.push(`t."workspaceId" = ${d.bind(scope.workspaceId)}`)
       if (scope.projectId) conditions.push(`t."projectId" = ${d.bind(scope.projectId)}`)
-      // Same per-event cost rule as `eventCostUsd`: billed, else the recorded
-      // provider cost, else the cost inside `actionMetadata`.
-      const cost = `(CASE WHEN t."billedUsd" > 0 THEN t."billedUsd"
+      // Same per-event cost rule as the spend chart: billed, else the recorded
+      // provider cost, else the cost inside `actionMetadata` — except a refused
+      // hosting/storage row, which cost us nothing (SHO-670).
+      const cost = `(CASE WHEN ${refusedZeroCostSql('t')} THEN 0
+          WHEN t."billedUsd" > 0 THEN t."billedUsd"
           WHEN t."rawUsd" IS NOT NULL AND t."rawUsd" > 0 THEN t."rawUsd"
           ELSE COALESCE(${d.jsonNumber('t."actionMetadata"', 'rawUsd')}, ${d.jsonNumber('t."actionMetadata"', 'dollarCost')}, 0) END)`
       // An image hour is not a message cost, so `costPerMessage` keeps the
@@ -3843,13 +3869,16 @@ async function scanUsageGroupsInNode(
     // row that only carries the cost in `actionMetadata` (the
     // `ai_live_session_minutes` shape) must still contribute its money.
     const rawUsd = event.rawUsd ?? metaRaw
-    const costUsd = billedUsd > 0 ? billedUsd : rawUsd > 0 ? rawUsd : metaRaw
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    const costUsd = refusedZero ? 0 : billedUsd > 0 ? billedUsd : rawUsd > 0 ? rawUsd : metaRaw
     // Split per row, before summing: the clamp (`min(raw, billed)`) is not
     // distributive, so a group total must be the sum of its rows' splits.
     const split = splitUsageCost({
       billedUsd: event.billedUsd,
       rawUsd: event.rawUsd,
       actionMetadata: event.actionMetadata,
+      actionType: event.actionType,
+      source: event.source,
     })
     const inputTokens = num('inputTokens')
     const outputTokens = num('outputTokens')
@@ -3983,14 +4012,20 @@ async function scanUsageGroupsInSql(
   // The provider cost when one is recorded anywhere, NULL when it is not — the
   // difference between "free" and "we don't know" that `splitUsageCost` keeps.
   const rawKnown = `COALESCE("rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
+  // A refused hosting/storage charge cost us nothing: its `rawUsd` is our own
+  // list price (and, for published hosting, the whole cumulative backlog), so it
+  // is 0 in every money column here too (SHO-670).
+  const refusedZero = refusedZeroCostSql('')
   // Same split as `splitUsageCost`, per row, so the clamp is applied before the
   // SUM. `model + fee + unitemized` equals the `costUsd` CASE below.
   const modelCost = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN LEAST(COALESCE(${rawKnown}, 0), "billedUsd")
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
         END`
   const shogoFee = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 AND ${rawKnown} IS NOT NULL
             THEN "billedUsd" - LEAST(${rawKnown}, "billedUsd")
           ELSE 0
@@ -4026,6 +4061,7 @@ async function scanUsageGroupsInSql(
       COALESCE(SUM(${metaRaw}), 0)    AS "metaRawUsd",
       COALESCE(SUM(
         CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN "billedUsd"
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}

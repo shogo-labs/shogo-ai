@@ -27,6 +27,7 @@ import {
   deleteEnvironmentRow,
   getEnvironment,
   listEnvironments,
+  restoreEnvironmentsAfterWalletPaid,
   scaleSettingsOf,
   setEnvironmentScale,
   type PublishedEnvironmentRow,
@@ -35,6 +36,7 @@ import {
 } from './published-environments.service'
 import { computePublishedCost, roundUsd } from '../config/published-pricing'
 import { resolvePublishedRuntimeImage } from '../lib/published-image'
+import { clearPublishedPaused, setPublishedPaused } from '../lib/cloudflare-server-backed-kv'
 import { publishedImageDigestRef, publishedImageRepositoryOf } from '@shogo/shared-runtime/published-image-ref'
 
 /**
@@ -261,17 +263,20 @@ export async function getEnvironmentLogs(
 }
 
 /**
- * Out-of-funds clamp, applied end to end (SHO-308 §9).
+ * Out-of-funds clamp, applied end to end (SHO-308 §9, SHO-670).
  *
  * `clampEnvironmentsForExhaustedWallet` only rewrites the rows; Knative keeps
- * serving until the new scale is pushed, so this is the function the billing job
- * calls. Prod is never taken down — it is held at max-scale 1 — and staging is
- * dropped to zero. Returns the environments that were actually re-scaled.
+ * serving until the new scale is pushed, and the edge keeps serving the app
+ * until the paused marker is written. A refused site keeps no warm pod; once the
+ * unpaid stretch outlives the grace period, its subdomain — and every custom
+ * hostname, which the Worker resolves to that subdomain — serves the "paused,
+ * billing" page instead of the app. Returns the environments that were written.
  */
 export async function applyExhaustedWalletClamp(
   projectId: string,
+  opts: { refusedSince?: Date | null; now?: Date } = {},
 ): Promise<Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }>> {
-  const changed = await clampEnvironmentsForExhaustedWallet(projectId)
+  const changed = await clampEnvironmentsForExhaustedWallet(projectId, opts)
   if (changed.length === 0) return []
   const k8s = isKubernetes()
   const results: Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }> = []
@@ -291,7 +296,47 @@ export async function applyExhaustedWalletClamp(
         )
       }
     }
-    results.push({ ...change, applied })
+    if (change.paused) {
+      const marked = await setPublishedPaused(change.environment.subdomain)
+      if (!marked) {
+        console.warn(
+          `[published-ops] ${projectId}/${change.environment.name} is paused but the edge marker could not be written`,
+        )
+      }
+    }
+    results.push({ environment: change.environment, settings: change.settings, applied })
+  }
+  return results
+}
+
+/**
+ * The wallet paid (SHO-670): restore the pre-refusal scale, push it, and take
+ * the site off the paused page so it serves its app again with no action from
+ * the owner.
+ */
+export async function applyWalletRestore(
+  projectId: string,
+): Promise<Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }>> {
+  const restored = await restoreEnvironmentsAfterWalletPaid(projectId)
+  if (restored.length === 0) return []
+  const k8s = isKubernetes()
+  const results: Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }> = []
+  for (const change of restored) {
+    let applied = false
+    if (k8s) {
+      try {
+        const mgr = await manager()
+        await mgr.setPublishedScale(projectId, change.settings, change.environment.name as PublishedEnvironmentName)
+        applied = true
+      } catch (err: any) {
+        console.warn(
+          `[published-ops] restore ${projectId}/${change.environment.name} could not reach Knative:`,
+          err?.message ?? err,
+        )
+      }
+    }
+    await clearPublishedPaused(change.environment.subdomain)
+    results.push({ environment: change.environment, settings: change.settings, applied })
   }
   return results
 }
