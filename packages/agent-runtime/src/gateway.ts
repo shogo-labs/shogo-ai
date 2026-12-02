@@ -68,7 +68,11 @@ import {
 } from './stable-compaction'
 import { MIDTURN_KEEP_RECENT_MESSAGES, MidTurnAutocompactor } from './midturn-autocompact'
 import { advertisedTools, createPromptOverheadReader, toolSchemaChars } from './prompt-overhead'
-import { scrubInvalidImages } from './image-size-guard'
+import {
+  MAX_REQUEST_MEDIA_BASE64_BYTES,
+  scrubInvalidImages,
+  type MediaBudgetTrimInfo,
+} from './image-size-guard'
 import {
   CACHE_BOUNDARY,
   fingerprintMessages,
@@ -1195,6 +1199,15 @@ export class AgentGateway {
    * screenshot.
    */
   private sessionImageMaxDimensions = new Map<string, number>()
+  /**
+   * Per-session count of oldest media blocks the whole-request budget has
+   * replaced (SHO-663). A trim goes down to half the budget and this remembers
+   * the cut, so later calls replace at least the same blocks: without it the
+   * cut would move one block forward for every new screenshot and break the
+   * cached prompt prefix on every call. Cleared with the history, like
+   * `sessionImageMaxDimensions`.
+   */
+  private sessionMediaBudgetCutoff = new Map<string, number>()
 
   /**
    * The workspace agent's own capability toggles (`Workspace.settings`), held
@@ -1611,6 +1624,7 @@ export class AgentGateway {
     if (!result) return null
     // Compaction rewrote the prefix — the same reset the autocompact paths do.
     this.contentReplacementStates.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     return { messagesBefore: result.messagesBefore, messagesAfter: result.messagesAfter }
   }
 
@@ -2688,6 +2702,7 @@ export class AgentGateway {
     this.sessionChatContexts.delete(sessionId)
     this.contentReplacementStates.delete(sessionId)
     this.sessionImageMaxDimensions.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     this.turnCounters.delete(sessionId)
     this.turnPrefixes.delete(sessionId)
     this.turnReachable.delete(sessionId)
@@ -3572,6 +3587,20 @@ export class AgentGateway {
     return this.getOrCreateCommandRegistry(sessionId).kill(runId)
   }
 
+  /**
+   * Remember the request media budget cut a scrub made for a session, and say
+   * so once per trim (SHO-663). A trim is easy to mistake for a dropped
+   * screenshot later, so it gets a log line where the drop is visible.
+   */
+  private recordMediaBudgetTrim(sessionId: string, info: MediaBudgetTrimInfo): void {
+    const previous = this.sessionMediaBudgetCutoff.get(sessionId) ?? 0
+    if (info.replacedBlocks > previous) this.sessionMediaBudgetCutoff.set(sessionId, info.replacedBlocks)
+    console.warn(
+      `${this.logPrefix} Media budget trim for session ${sessionId}: ${info.totalBefore} -> ` +
+        `${info.totalAfter} base64 bytes of media, replaced ${info.replacedBlocks} oldest block(s)`,
+    )
+  }
+
   /** Wipe a session's history and everything tied to it, including its background tasks. */
   clearSessionHistory(sessionId: string): void {
     this.sessionManager.clearHistory(sessionId)
@@ -3579,6 +3608,7 @@ export class AgentGateway {
     // so fresh decisions are taken against the new (empty) history.
     this.contentReplacementStates.delete(sessionId)
     this.sessionImageMaxDimensions.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     this.turnCounters.delete(sessionId)
     this.turnPrefixes.delete(sessionId)
     this.shellCwd.delete(sessionId)
@@ -4376,6 +4406,7 @@ export class AgentGateway {
         // Autocompact rewrites the prefix — drop stable-compaction state so
         // the new transformContext decisions are taken against the new history.
         this.contentReplacementStates.delete(sessionId)
+        this.sessionMediaBudgetCutoff.delete(sessionId)
         history = this.sessionManager.buildHistory(sessionId)
         history = applyToolResultBudget(history, contextBudgetChars)
         history = microcompact(history).messages
@@ -5253,9 +5284,17 @@ export class AgentGateway {
         },
         extraHeaders,
         // Stage 1 of the image-400 repair ladder: drop only the blocks that
-        // provably cannot decode, instead of every image in history.
+        // provably cannot decode, instead of every image in history. The same
+        // scrub enforces the whole-request media budget, so a transcript that
+        // is simply too big is repaired here too (SHO-663).
         scrubInvalidImages: (msgs, opts) =>
-          scrubInvalidImages(msgs, { ...opts, allowVideo: allowVideoInput }),
+          scrubInvalidImages(msgs, {
+            ...opts,
+            allowVideo: allowVideoInput,
+            maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+            minReplacedMediaBlocks: this.sessionMediaBudgetCutoff.get(sessionId),
+            onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
+          }),
         // Anthropic names a per-image pixel cap on a long image-heavy request
         // ("… many-image requests: 3000 pixels"). Keep it for the session so
         // later screenshots are replaced before they go out.
@@ -5313,6 +5352,9 @@ export class AgentGateway {
           // stale entries is correctness-safe (inert) but wastes memory and
           // can mis-freeze an id that survived into the summary.
           this.contentReplacementStates.delete(sessionId)
+          // Same for the media budget cut: compaction is what removes media, so
+          // a cut counted against the old history would now over-trim it.
+          this.sessionMediaBudgetCutoff.delete(sessionId)
           let h = this.sessionManager.buildHistory(sessionId)
           h = applyToolResultBudget(h, contextBudgetChars)
           h = microcompact(h).messages
@@ -5347,13 +5389,17 @@ export class AgentGateway {
           }
           // Final guard: self-heal any image block in history that no provider
           // can accept — corrupt/truncated bytes, an unsupported format, an
-          // oversized payload, or (once this session has been told the cap)
-          // dimensions over it — before it reaches the wire. Deterministic, so it
+          // oversized payload, (once this session has been told the cap)
+          // dimensions over it, or media whose total puts the request over the
+          // provider's ceiling — before it reaches the wire. Deterministic, so it
           // does not disturb the stable-compaction byte-identical prefix
           // invariant.
           const wire = scrubInvalidImages(result.messages, {
             maxDimension: this.sessionImageMaxDimensions.get(sessionId),
             allowVideo: allowVideoInput,
+            maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+            minReplacedMediaBlocks: this.sessionMediaBudgetCutoff.get(sessionId),
+            onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
           })
           const compacted = await midTurnCompactor.transform(wire)
           const event = compacted.event
@@ -5362,6 +5408,7 @@ export class AgentGateway {
             // fresh ones are taken against the new history (same rule as the
             // turn-boundary and reactive paths).
             this.contentReplacementStates.delete(sessionId)
+            this.sessionMediaBudgetCutoff.delete(sessionId)
             runningContextEstimate = event.tokensAfter
             recordCompaction({
               sessionId,
@@ -8458,6 +8505,7 @@ export class AgentGateway {
     // The prefix was rewritten — drop stable-compaction decisions, exactly as
     // every other compaction path does.
     this.contentReplacementStates.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     // Keep the durable copy: the API stores the summary on the ChatSession so
     // losing sessions.db cannot lose it (SHO-137 round 3, R4). Best-effort.
     if (result.summary) {
