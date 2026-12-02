@@ -5893,6 +5893,52 @@ export class MetalWarmPool {
     return n
   }
 
+  /**
+   * Write `projectId`'s source backup now, from every running runtime on this
+   * host that holds it, and say whether each write landed.
+   *
+   * A published microVM boots from `{projectId}/project-src.tar.gz`, which is
+   * otherwise only written at suspend (or by the periodic pass), so a publish
+   * made while the editing runtime was up served the code of its last suspend.
+   * The publish calls this before it boots the published VM.
+   */
+  async backupSourceNow(projectId: string): Promise<{
+    saved: string[]
+    failed: Array<{ runtimeKey: string; reason: string }>
+  }> {
+    const saved: string[] = []
+    const failed: Array<{ runtimeKey: string; reason: string }> = []
+    for (const runtimeKey of await this.memberHolders(projectId)) {
+      if (publishedSourceId(runtimeKey)) continue
+      if (this.suspendFlight.has(runtimeKey) || this.recycleFlight.has(runtimeKey)) {
+        failed.push({ runtimeKey, reason: 'the runtime is suspending and writing its backup now; publish again in a moment' })
+        continue
+      }
+      const a = this.assigned.get(runtimeKey)
+      if (!a) continue
+      try {
+        if (runtimeKey.startsWith('ws:')) {
+          const memberFailures = (await this.saveWorkspaceMembersToStore(a)).filter((f) => f.projectId === projectId)
+          if (memberFailures.length) {
+            failed.push({ runtimeKey, reason: memberFailures.map((f) => f.reason).join('; ') })
+            continue
+          }
+        } else {
+          const out = await this.saveBackupToStore(a)
+          if (out !== 'written' && out !== 'empty') {
+            failed.push({ runtimeKey, reason: `source ${out}` })
+            continue
+          }
+        }
+        a.lastPeriodicSourceBackupAt = Date.now()
+        saved.push(runtimeKey)
+      } catch (err: any) {
+        failed.push({ runtimeKey, reason: err?.message ?? String(err) })
+      }
+    }
+    return { saved, failed }
+  }
+
   /** Exponential backoff for a failing guest, capped at 30 minutes. */
   private dataExportBackoffMs(failures: number): number {
     const base = this.cfg.projectDataExportIntervalMs
