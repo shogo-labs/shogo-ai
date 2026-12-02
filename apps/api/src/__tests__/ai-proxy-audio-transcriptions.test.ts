@@ -238,7 +238,7 @@ describe('AI Proxy Audio Transcription Endpoint', () => {
     expect(capturedForm!.get('language')).toBe('fr')
   })
 
-  test('maps a non-2xx upstream response to a 500 with the error body surfaced', async () => {
+  test('maps a non-2xx upstream response to a 500 without surfacing the provider body', async () => {
     process.env.OPENAI_API_KEY = 'sk-test'
     global.fetch = (async () => new Response('bad request from openai', { status: 400 })) as any
 
@@ -252,6 +252,8 @@ describe('AI Proxy Audio Transcription Endpoint', () => {
     expect(res.status).toBe(500)
     const data = (await res.json()) as any
     expect(data.error.code).toBe('transcription_error')
-    expect(data.error.message).toContain('bad request from openai')
+    expect(data.error.message).toBe('Transcription provider error (400)')
+    // The provider's raw body is logged, never forwarded to the client (SHO-664).
+    expect(data.error.message).not.toContain('bad request from openai')
   })
 })
