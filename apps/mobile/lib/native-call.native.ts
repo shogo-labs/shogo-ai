@@ -67,6 +67,13 @@ let callKitAllowedForStorefront = Platform.OS !== 'ios'
 let callKitSetup = false
 let voipStarted = false
 
+/**
+ * Android rings through callkeep's phone account, which only works once the person
+ * has tapped Allow. Until then `displayIncomingCall` is ignored without an error,
+ * so a ring has to become an ordinary notification instead (`canRingOnSystemCallScreen`).
+ */
+let androidPhoneAccountEnabled = false
+
 /** How long an unanswered call stays on the system screen. Clients and the server use the same window. */
 const NATIVE_RING_MS = 45_000
 
@@ -132,12 +139,35 @@ export function setNativeCallHandlers(next: NativeCallHandlers | null): void {
   for (const { action, ring } of queued) dispatch(action, ring)
 }
 
+/**
+ * Reads Android's Shogo phone account again and caches it. callkeep ignores
+ * `displayIncomingCall` while the account is disabled, which would swallow the
+ * ring instead of failing loudly, so the caller needs this answer first.
+ * iOS always rings through CallKit; other platforms have no system screen.
+ */
+export async function canRingOnSystemCallScreen(): Promise<boolean> {
+  if (Platform.OS !== 'android') return true
+  if (!callKeep) {
+    androidPhoneAccountEnabled = false
+    return false
+  }
+  try {
+    androidPhoneAccountEnabled = await callKeep.checkPhoneAccountEnabled()
+  } catch (err) {
+    console.warn('[Huddles] Could not read the Android phone account:', errorMessage(err))
+    androidPhoneAccountEnabled = false
+  }
+  return androidPhoneAccountEnabled
+}
+
 /** Shows the call on the system screen right away. Returns false if this build has no system call screen. */
 export function showNativeIncomingCall(
   ring: NativeCallRing,
   options: { callUUID?: string; alreadyReportedByPushKit?: boolean } = {},
 ): boolean {
   if (!callKeep || !callKitAllowedForStorefront) return false
+  // The call screen would never appear without an enabled phone account, and nothing would ring.
+  if (Platform.OS === 'android' && !androidPhoneAccountEnabled) return false
   if (callsByHuddle.has(ring.huddleId)) return true
   const stableUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ring.huddleId)
     ? ring.huddleId.toLowerCase()
@@ -263,6 +293,7 @@ function setupCallKit(): void {
         },
       },
     })
+    .then(() => (Platform.OS === 'android' ? canRingOnSystemCallScreen() : undefined))
     .catch((err: unknown) => console.warn('[Huddles] CallKeep setup failed:', errorMessage(err)))
   if (Platform.OS === 'android') callKeep.setAvailable(true)
   if (Platform.OS === 'ios') {
@@ -432,6 +463,13 @@ if (Platform.OS === 'ios') {
   })
 } else {
   setupCallKit()
+  // The person may have enabled the phone account in Settings and come back: a ring then
+  // goes back to the system call screen instead of an ordinary notification.
+  AppState.addEventListener('change', (state) => {
+    if (state === 'active') {
+      void canRingOnSystemCallScreen()
+    }
+  })
 }
 
 subscribePushToken((token) => {
