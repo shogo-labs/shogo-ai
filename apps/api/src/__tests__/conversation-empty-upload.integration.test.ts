@@ -21,15 +21,22 @@ const { dir } = setupChannelsTestDb()
 // Spying on the insert point proves the route refuses the upload *before* it
 // touches object storage, not merely that it also skipped the row.
 const putCalls: { key: string; size: number }[] = []
+/** Objects removed after a write that produced nothing (SHO-627). */
+const deleteCalls: string[] = []
 const realFiles = await import('../lib/conversation-files')
 // Captured before the mock is installed: inside the factory the module's own
 // binding is the mock, so calling `realFiles.putConversationFile` would recurse.
 const realPutConversationFile = realFiles.putConversationFile
+const realDeleteConversationFile = realFiles.deleteConversationFile
 mock.module('../lib/conversation-files', () => ({
   ...realFiles,
   putConversationFile: async (key: string, bytes: Uint8Array, mimeType: string) => {
     putCalls.push({ key, size: bytes.byteLength })
     return realPutConversationFile(key, bytes, mimeType)
+  },
+  deleteConversationFile: async (key: string) => {
+    deleteCalls.push(key)
+    return realDeleteConversationFile(key)
   },
 }))
 
@@ -85,6 +92,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   putCalls.length = 0
+  deleteCalls.length = 0
 })
 
 afterAll(async () => {
@@ -134,6 +142,28 @@ describe('agent attachments', () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: 'empty_file' })
     expect(putCalls).toEqual([])
+  })
+
+  test('a stream that writes nothing is refused and leaves no 0-byte object (SHO-627)', async () => {
+    await expect(
+      storeAgentAttachment({
+        workspaceId: seed.workspaceId,
+        conversationId: channelId,
+        agentRef: 'workspace',
+        // The declared size says there are bytes; the stream ends before
+        // writing one. The writer still renames its temp file into place, so
+        // the refusal has to clean up what it left.
+        file: {
+          name: 'truncated-clip.mp4',
+          type: 'video/mp4',
+          size: 4,
+          stream: () => new Blob([]).stream(),
+        },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'empty_file' })
+
+    expect(deleteCalls).toHaveLength(1)
+    expect(await rowsNamed('truncated-clip.mp4')).toHaveLength(0)
   })
 })
 

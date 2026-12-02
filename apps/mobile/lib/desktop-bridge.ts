@@ -83,11 +83,20 @@ export interface DesktopBridge {
   >
   /**
    * Show a file that lives on this machine in Finder (Explorer on Windows),
-   * or open it with the OS's default app. Main re-checks that the path is
-   * inside a workspace or a folder-linked project before touching `shell`.
+   * or open it with the OS's default app. Main resolves the path itself and
+   * refuses anything that is not a real regular file; a file the OS would run
+   * is revealed in its folder instead of launched (SHO-651).
    */
   revealPath?: (path: string) => Promise<{ ok: boolean; error?: string }>
   openPath?: (path: string) => Promise<{ ok: boolean; error?: string }>
+  /**
+   * Save a file the API serves to this machine. Main hands the URL to the
+   * session's download manager, so the bytes go straight to disk with the
+   * session's cookies and Electron's own Save flow — an `<a download>` is
+   * ignored across origins, and following the link would re-open the viewer
+   * (SHO-626).
+   */
+  downloadUrl?: (url: string) => Promise<{ ok: boolean; error?: string }>
   permissions?: {
     getStatus: () => Promise<PermissionStatus>
     request: (kind: PermissionKind) => Promise<PermissionRequestResult>

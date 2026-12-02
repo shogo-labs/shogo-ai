@@ -48,6 +48,11 @@ export interface CacheEntry {
   /** Workspace drive backing path (see data-drive.ts). */
   workspaceDrive?: string
   /**
+   * Read-only stack-cache drive the VM booted with (SHO-650). Host-wide, shared
+   * by every VM; carried so a resume across an agent restart reattaches it.
+   */
+  stackCache?: string
+  /**
    * ETag of the durable source backup this snapshot's workspace descends from,
    * persisted so a local resume across a node-agent restart keeps the lineage
    * that gates the write-side anti-clobber guard (see pool.saveBackupToStore).
@@ -74,6 +79,12 @@ export interface CacheEntry {
   workspaceOrigin?: 'template' | 'backup' | 'snapshot'
   /** Taken on a staged rootfs and promoted at activation: the durable copy is still to be pushed. */
   durablePending?: boolean
+  /**
+   * Why the VM was suspended: the reaper's idle window (`idle`) or an on-demand
+   * eviction to make room for another assign on this host (`evicted`). Read back
+   * on resume so wake latency can be split by cause. Absent on older entries.
+   */
+  suspendReason?: 'idle' | 'evicted'
   v: 1
 }
 

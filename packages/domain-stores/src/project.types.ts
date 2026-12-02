@@ -33,6 +33,8 @@ export interface ProjectType {
   createdAt: Date
   updatedAt: Date
   folderId?: string
+  movedToWorkspaceId?: string
+  movedAt?: Date
   publishedSubdomain?: string
   publishedAt?: Date
   publishStatus: PublishStatus
@@ -60,6 +62,9 @@ export interface ProjectType {
   preferredInstanceId?: string
   preferredInstancePolicy: string
   cloudSyncMode: CloudSyncMode
+  workspaceDiskGiB?: number
+  vmMemoryMiB?: number
+  vmVcpus?: number
   myPermissions?: string[]
 }
 
@@ -73,6 +78,8 @@ export interface ProjectCreateInput {
   schemas?: string[]
   createdBy?: string
   folderId?: string
+  movedToWorkspaceId?: string
+  movedAt?: Date
   publishedSubdomain?: string
   publishedAt?: Date
   publishStatus?: PublishStatus
@@ -100,6 +107,9 @@ export interface ProjectCreateInput {
   preferredInstanceId?: string
   preferredInstancePolicy?: string
   cloudSyncMode?: CloudSyncMode
+  workspaceDiskGiB?: number
+  vmMemoryMiB?: number
+  vmVcpus?: number
 }
 
 export interface ProjectUpdateInput {
@@ -112,6 +122,8 @@ export interface ProjectUpdateInput {
   schemas?: string[]
   createdBy?: string
   folderId?: string
+  movedToWorkspaceId?: string
+  movedAt?: Date
   publishedSubdomain?: string
   publishedAt?: Date
   publishStatus?: PublishStatus
@@ -139,4 +151,7 @@ export interface ProjectUpdateInput {
   preferredInstanceId?: string
   preferredInstancePolicy?: string
   cloudSyncMode?: CloudSyncMode
+  workspaceDiskGiB?: number
+  vmMemoryMiB?: number
+  vmVcpus?: number
 }

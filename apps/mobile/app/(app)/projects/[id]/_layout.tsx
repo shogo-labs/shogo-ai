@@ -26,7 +26,6 @@ import {
   View,
   Text,
   Pressable,
-  ActivityIndicator,
   ScrollView,
   Platform,
   BackHandler,
@@ -39,9 +38,11 @@ import {
   SafeAreaView,
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
-import { useLocalSearchParams, useRouter, Stack } from "expo-router";
+import { useRouter, Stack } from "expo-router";
+import { useProjectRouteParams } from "../../../../lib/use-project-route-params";
 import { observer } from "mobx-react-lite";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { removeStorageItem, setStorageItem } from '@/lib/storage'
 import { LinearGradient } from "expo-linear-gradient";
 import {
   useSDKDomain,
@@ -59,10 +60,7 @@ import { useDomainHttp } from "../../../../contexts/domain";
 import { authClient } from "../../../../lib/auth-client";
 import { API_URL, api, type RemoteHostStatus } from "../../../../lib/api";
 import { openWebAppSession } from "../../../../lib/openWebAppSession";
-import {
-  useWorkspaceBudgetToast,
-  WorkspaceCapacityCard,
-} from "../../../../components/project/WorkspaceBudgetNotice";
+import { useWorkspaceBudgetToast } from "../../../../components/project/WorkspaceBudgetNotice";
 import {
   chatSessionEvents,
   chatActivityEvents,
@@ -70,6 +68,13 @@ import {
 import { deliverPendingDesktopIslandNewChat } from "../../../../lib/desktop-island";
 import { onChatInsertRequested } from "../../../../lib/chat-insert-bus";
 import { workspaceProjectFilter } from "../../../../lib/project-load";
+import {
+  cachedProjectKey,
+  firstPaintProject,
+  peekCachedProject,
+  readCachedProject,
+  writeCachedProject,
+} from "../../../../lib/projects-cache";
 import { lifecycleNotificationKind } from "../../../../lib/notifications/lifecycle-click";
 import { canvasDisabledRedirect } from "../../../../lib/project-preview-tab";
 import { resolveActiveWorkspaceId } from "../../../../lib/workspace-store";
@@ -78,7 +83,10 @@ import {
   usePlatformConfig,
 } from "../../../../lib/platform-config";
 import { resolveChatScope } from "../../../../lib/chat-scope";
-import { useProjectChatTabs } from "../../../../lib/project-chat-tabs";
+import {
+  inactiveChatTabStyle,
+  useProjectChatTabs,
+} from "../../../../lib/project-chat-tabs";
 import {
   hasChatUrlOneShotParams,
   isChatSessionOfProject,
@@ -93,9 +101,6 @@ import {
   useNativePhoneWindow,
 } from "../../../../lib/native-phone-layout";
 import {
-  resolveApiReady,
-  resolveRunning,
-  shouldStopPreviewPoll,
   shouldShowCanvas,
   isPreviewFailed,
   previewStatusPollBase,
@@ -109,14 +114,20 @@ import {
   previewRecoveryAttempts,
   recordPreviewRecovery,
   PREVIEW_ACTIVE_PING_MS,
+  PHASE_LABELS,
   type PreviewActivePing,
 } from "../../../../lib/preview-gate";
+import {
+  usePreviewGateTimers,
+  usePreviewPhase,
+} from "../../../../lib/use-preview-phase";
 import {
   decideAutoOpenPreview,
   previewAutoOpenTracker,
   previewTabUserPickKey,
 } from "../../../../lib/preview-auto-open";
 import { ChatPanel } from "../../../../components/chat/ChatPanel";
+import { ChatPanelResizeHandle } from "../../../../components/layout/ChatPanelResizeHandle";
 import { TaskThreadPaneHost } from "../../../../components/chat/task/TaskThreadPaneHost";
 import { PlanStreamProvider } from "../../../../components/chat/PlanStreamContext";
 import {
@@ -125,6 +136,7 @@ import {
 } from "../../../../components/voice-mode/ChatBridgeContext";
 import { EzModeChatPanel } from "../../../../components/voice-mode/EzModeChatPanel";
 import { DEFAULT_MODEL } from "../../../../components/chat/ChatInput";
+import { resolvePickerModel } from "../../../../lib/chat-composer-memory";
 import {
   loadModelPreference,
   saveModelPreference,
@@ -145,10 +157,14 @@ import { CanvasWebView } from "../../../../components/canvas/CanvasWebView";
 import { ComposePortPreview } from "../../../../components/project/ComposePortPreview";
 import { ExternalPreviewWebView } from "../../../../components/canvas/ExternalPreviewWebView";
 import { ProjectTopBar } from "../../../../components/project/ProjectTopBar";
-import { ProjectSurfaceHeader } from "../../../../components/project/ProjectSurfaceHeader";
+import { ProjectLoadingSurface } from "../../../../components/project/ProjectLoadingSurface";
+import {
+  RuntimeStartingPane,
+  isRuntimeBooting,
+} from "../../../../components/project/RuntimeStartingPane";
 import { SessionBreadcrumb } from "../../../../components/team-chat/SessionBreadcrumb";
 import { useTeamChatNav } from "../../../../components/team-chat/TeamChatSidebarProvider";
-import { useOpenAgentDm } from "../../../../lib/use-open-agent-dm";
+import { useOpenAgentChat } from "../../../../lib/use-open-agent-chat";
 import { PanelErrorBoundary } from "../../../../components/project/panels/PanelErrorBoundary";
 import {
   ChannelsPanel,
@@ -175,6 +191,7 @@ import { DeploymentSection } from "../../../../components/project/DeploymentSect
 import { DiskSettings } from "../../../../components/settings/DiskSettings";
 import { MachineSettings } from "../../../../components/settings/MachineSettings";
 import { ProjectAgentLookSection } from "../../../../components/settings/ProjectAgentLookSection";
+import { WorkspaceMovedBanner } from "../../../../components/settings/WorkspaceMovedBanner";
 import { CheckpointGraphNative } from "../../../../components/project/panels/ide/graph/CheckpointGraphNative";
 import {
   TrustPrompt,
@@ -242,6 +259,7 @@ import {
   markRuntimeReadyAndFlush,
   setOpenAttemptId,
 } from "../../../../lib/cold-start-timing";
+import { Spinner } from '@/components/ui/spinner'
 
 csMark("project:layout:module-load");
 
@@ -271,7 +289,7 @@ const CANVAS_ERROR_LOG_TAIL = 30;
 
 export default observer(function ProjectLayout() {
   csMark("project:layout:render");
-  const params = useLocalSearchParams<{
+  const { params, preserved: preservedParams, rejectParam } = useProjectRouteParams<{
     id: string;
     chatSessionId?: string;
     fromConversation?: string;
@@ -341,11 +359,7 @@ export default observer(function ProjectLayout() {
     csMark("project:open-attempt", { projectId, openAttemptId });
     return () => clearOpenAttemptId(openAttemptId);
   }, [openAttemptId, projectId]);
-  const isIdeChatEmbed =
-    params.embed === "ide" ||
-    (Platform.OS === "web" &&
-      typeof window !== "undefined" &&
-      new URLSearchParams(window.location.search).get("embed") === "ide");
+  const isIdeChatEmbed = params.embed === "ide";
   const { width, height, isPhone: nativePhone } = useNativePhoneWindow();
   const isWide = width >= WIDE_BREAKPOINT;
   const insets = useSafeAreaInsets();
@@ -475,6 +489,10 @@ export default observer(function ProjectLayout() {
     chatScope: capturedChatScope,
     initialPropsSessionId,
     oneShotPresent: hasChatUrlOneShotParams(params),
+    // Keys a cold load restored (SHO-174). This hook is the only writer of the
+    // query, so it carries them: a second writer would be undone by this one on
+    // its next write, and `router.setParams` drops keys it does not pass.
+    preserved: preservedParams,
     enabled: Platform.OS === "web" && !isIdeChatEmbed,
     setParams: (next) => router.setParams(next as any),
   });
@@ -505,12 +523,30 @@ export default observer(function ProjectLayout() {
   // Project state
   const [project, setProject] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
+  /**
+   * The row this device already holds for the project (SHO-581): the one the
+   * list just filled the collection with, or the copy kept from the last time
+   * the project was opened. It paints the header and the surface while
+   * `GET /api/projects/:id` is in flight, and never replaces the network
+   * answer — `firstPaintProject` prefers the loaded row.
+   */
+  const projectRowCacheKey = cachedProjectKey(user?.id, API_URL, projectId);
+  const [cachedProjectRow, setCachedProjectRow] = useState<any>(() =>
+    peekCachedProject<any>(projectRowCacheKey)
+  );
+  /**
+   * A load that ran out of retries. The screen keeps drawing its surface and
+   * offers a retry here instead of bouncing home (SHO-581).
+   */
+  const [projectLoadError, setProjectLoadError] = useState<string | null>(null);
+  /** Bumped by the retry button, which re-runs the load effect. */
+  const [loadRetryNonce, setLoadRetryNonce] = useState(0);
 
   // "Message agent": the project is an agent in the workspace's team chat, so
   // from here you can jump to a DM with it (the same thread as the DMs tab).
   const teamChat = useTeamChatNav();
-  const { openAgentDm: openProjectAgentDm } =
-    useOpenAgentDm(project?.workspaceId ?? teamChat.workspaceId);
+  const { openAgentChat: openProjectAgentChat } =
+    useOpenAgentChat(project?.workspaceId ?? teamChat.workspaceId);
 
   const { features } = usePlatformConfig();
   const billingData = useBillingData(
@@ -1259,16 +1295,39 @@ export default observer(function ProjectLayout() {
   // model-stamped message yet. Updated only on explicit user picks / cold load,
   // NOT when we apply a per-chat model on switch (so the fallback is preserved).
   const globalModelPrefRef = useRef<string | null>(null);
+  // The active chat's own model, as last reported by its ChatPanel (`null` when
+  // the chat has no pick of its own). It outranks the persisted preference: the
+  // read below re-runs when the catalog or the runtime URL arrives, and a late
+  // read must not replace the model the open chat already claimed (SHO-497).
+  const activeChatModelRef = useRef<string | null>(null);
   // Dedups the runtime PATCH when applying a chat's model on switch.
   const sessionModelSyncedRef = useRef<string | null>(null);
+  // A claim only lives as long as a chat is open: with no chat on screen the
+  // picker follows the preference again (a switch keeps its claim, so the
+  // picker does not flash between chats).
+  useEffect(() => {
+    if (!chatSessionId) activeChatModelRef.current = null;
+  }, [chatSessionId]);
   useEffect(() => {
     let cancelled = false;
     loadModelPreference(projectId).then((stored) => {
       if (cancelled) return;
       const next = stored ?? DEFAULT_MODEL;
       globalModelPrefRef.current = next;
-      setSelectedModel(next);
       setModelPrefLoaded(true);
+      // The chat's own model wins. Re-applying the preference here is what put
+      // a reloaded chat back on the last model picked anywhere, even though the
+      // chat's own pick was in the device cache and the panel had already
+      // reported it (SHO-497).
+      const resolved = resolvePickerModel({
+        chatModel: activeChatModelRef.current,
+        preference: next,
+        defaultModel: DEFAULT_MODEL,
+      });
+      setSelectedModel(resolved.model);
+      // A chat's model is synced by its own report; do not point the runtime at
+      // the preference behind its back.
+      if (resolved.fromChat) return;
       if (!agentUrl) return;
       const syncKey = `${projectId}:${next}`;
       if (modelPrefSyncedRef.current === syncKey) return;
@@ -1343,7 +1402,15 @@ export default observer(function ProjectLayout() {
   // back to the last-used global choice.
   const handleResolveSessionModel = useCallback(
     (modelId: string | null) => {
-      const next = modelId ?? globalModelPrefRef.current ?? DEFAULT_MODEL;
+      // The claim, recorded before any early return: this is the chat's own
+      // answer (including "this chat has none"), and a preference read that
+      // lands later must not overwrite it.
+      activeChatModelRef.current = modelId;
+      const { model: next } = resolvePickerModel({
+        chatModel: modelId,
+        preference: globalModelPrefRef.current,
+        defaultModel: DEFAULT_MODEL,
+      });
       if (selectedModelRef.current === next) return;
       setSelectedModel(next);
       if (!agentUrl) return;
@@ -1386,6 +1453,9 @@ export default observer(function ProjectLayout() {
   );
 
   const splitRowRef = useRef<View>(null);
+  // Measured width of that row — the task-thread pane sizes itself against it,
+  // so its remembered width survives a window change (SHO-569).
+  const [splitRowWidth, setSplitRowWidth] = useState(0);
 
   // Connection state for the canvas. The canvas iframe owns its own data
   // (SSE / HMR / API calls happen inside the workspace SPA); the parent
@@ -1448,6 +1518,7 @@ export default observer(function ProjectLayout() {
     const loadProject = async (attempt = 1): Promise<void> => {
       if (cancelled) return;
       setIsLoading(true);
+      setProjectLoadError(null);
       csMark("project:load:start", { attempt });
 
       try {
@@ -1484,15 +1555,18 @@ export default observer(function ProjectLayout() {
         if (proj) {
           setProject(proj);
           setIsLoading(false);
+          writeCachedProject(projectRowCacheKey, proj);
         } else if (attempt < MAX_RETRIES) {
           await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * attempt));
           return loadProject(attempt + 1);
         } else {
+          // The row never answered. Keep the surface and offer a retry here
+          // rather than dropping the person back on the list (SHO-581).
           console.warn(
-            "[ProjectLayout] Project not found after retries, redirecting home:",
+            "[ProjectLayout] Project not found after retries:",
             projectId
           );
-          router.replace("/(app)");
+          setProjectLoadError("The project didn't load. Check your connection and try again.");
         }
       } catch (err: any) {
         if (cancelled) return;
@@ -1512,7 +1586,11 @@ export default observer(function ProjectLayout() {
           return loadProject(attempt + 1);
         }
         console.error("[ProjectLayout] Failed to load project:", err);
-        router.replace("/(app)");
+        setProjectLoadError(
+          err?.message?.includes("Network request failed")
+            ? "We couldn't reach the server. Check your connection and try again."
+            : "We couldn't load this project. Try again in a moment."
+        );
       }
     };
 
@@ -1520,12 +1598,35 @@ export default observer(function ProjectLayout() {
     return () => {
       cancelled = true;
     };
-  }, [projectId, domainsReady, store, user?.id]);
+  }, [projectId, domainsReady, store, user?.id, loadRetryNonce, projectRowCacheKey]);
+
+  // Paint from the row already on the device while the network answers
+  // (SHO-581). `peek` is the same-session mirror; `read` is what an earlier run
+  // of the app left behind (a relaunch offline). The network answer is written
+  // back by the load effect above.
+  useEffect(() => {
+    setCachedProjectRow(peekCachedProject<any>(projectRowCacheKey));
+    if (!projectRowCacheKey) return;
+    let cancelled = false;
+    void readCachedProject<any>(projectRowCacheKey).then((row) => {
+      if (!cancelled && row) setCachedProjectRow(row);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectRowCacheKey]);
+
+  /** Retry re-runs the load effect; the surface keeps drawing while it does. */
+  const retryProjectLoad = useCallback(() => {
+    setProjectLoadError(null);
+    setIsLoading(true);
+    setLoadRetryNonce((nonce) => nonce + 1);
+  }, []);
 
   // Persist last chat session to AsyncStorage
   useEffect(() => {
     if (projectId && chatSessionId) {
-      AsyncStorage.setItem(
+      setStorageItem(
         `shogo:lastChatSession:${projectId}`,
         chatSessionId
       ).catch((e) =>
@@ -1845,6 +1946,13 @@ export default observer(function ProjectLayout() {
   // (root cause of the "chat is always fullscreen" bug).
   const [attentionTab, setAttentionTab] = useState<string | null>(null);
   const effectiveTab = attentionTab ?? previewTab;
+  // `router.setParams` drops every key it is not handed, so a write that only
+  // carries its own param erases what the arrival URL restored (SHO-174): the
+  // `navTab` write below is what used to leave a reloaded `?tab=settings` URL
+  // holding `?navTab=settings` and nothing else. Read through a ref so the
+  // effect keeps its two dependencies.
+  const preservedParamsRef = useRef(preservedParams);
+  preservedParamsRef.current = preservedParams;
   // Mirror the visible pane into a dedicated (non-consumed) route param so
   // MobileBottomNav can highlight the right tab even when the pane changed
   // via in-page controls rather than a bottom-nav tap. Deliberately a
@@ -1853,7 +1961,10 @@ export default observer(function ProjectLayout() {
   // logic — nothing else reads `navTab`.
   useEffect(() => {
     if (!projectId) return;
-    router.setParams({ navTab: effectiveTab } as any);
+    router.setParams({
+      ...preservedParamsRef.current,
+      navTab: effectiveTab,
+    } as any);
   }, [projectId, effectiveTab]);
   // Set when the user (or Agent Type switch) explicitly asks for canvas this
   // session. Stops the canvas-disabled effect and a stale `?tab=chat-fullscreen`
@@ -1903,7 +2014,7 @@ export default observer(function ProjectLayout() {
   useEffect(() => {
     if (!projectId) return;
     if (showChatSessionsHydratedRef.current !== projectId) return;
-    AsyncStorage.setItem(
+    setStorageItem(
       `shogo:showChatHistory:${projectId}`,
       showChatSessions ? "1" : "0"
     ).catch(() => {});
@@ -1933,9 +2044,16 @@ export default observer(function ProjectLayout() {
 
   const persistChatPanelWidth = useCallback((w: number) => {
     setChatPanelWidth(w);
-    AsyncStorage.setItem(CHAT_PANEL_WIDTH_STORAGE_KEY, String(w)).catch(
+    setStorageItem(CHAT_PANEL_WIDTH_STORAGE_KEY, String(w)).catch(
       () => {}
     );
+  }, []);
+
+  // Double-clicking the splitter drops the saved width, so the panel goes back
+  // to the default now and on every later load.
+  const resetChatPanelWidth = useCallback(() => {
+    setChatPanelWidth(DEFAULT_CHAT_PANEL_WIDTH);
+    removeStorageItem(CHAT_PANEL_WIDTH_STORAGE_KEY).catch(() => {});
   }, []);
 
   const PERSISTABLE_PREVIEW_TABS = useMemo(
@@ -2028,7 +2146,7 @@ export default observer(function ProjectLayout() {
     // A landing-tab deep link is an explicit choice of surface; it also means
     // the folder-project Preview auto-open must never override it.
     previewTabUserPickedRef.current.add(projectId);
-    AsyncStorage.setItem(previewTabUserPickKey(projectId), requested).catch(
+    setStorageItem(previewTabUserPickKey(projectId), requested).catch(
       () => {}
     );
     const nativePhoneChat = nativePhone;
@@ -2148,7 +2266,7 @@ export default observer(function ProjectLayout() {
 
   useEffect(() => {
     if (projectId && previewTab && PERSISTABLE_PREVIEW_TABS.has(previewTab)) {
-      AsyncStorage.setItem(
+      setStorageItem(
         `${PREVIEW_TAB_STORAGE_PREFIX}${projectId}`,
         previewTab
       ).catch(() => {});
@@ -2211,6 +2329,10 @@ export default observer(function ProjectLayout() {
     },
     []
   );
+  // "Clear all notifications" from the menu-bar dropdown drops every project
+  // tab's dot with one event, the same one the sidebar and the island listen to.
+  useEffect(() => chatSessionEvents.subscribeClearCompletions(() => setCompletedTabIds(new Set())), [])
+
   // Clear the "new activity" dot once the user opens that tab.
   useEffect(() => {
     if (!chatSessionId) return;
@@ -2342,7 +2464,7 @@ export default observer(function ProjectLayout() {
       // for this project — this session and every later one (SHO-200).
       if (projectId) {
         previewTabUserPickedRef.current.add(projectId);
-        AsyncStorage.setItem(previewTabUserPickKey(projectId), tabId).catch(
+        setStorageItem(previewTabUserPickKey(projectId), tabId).catch(
           () => {}
         );
       }
@@ -2774,6 +2896,10 @@ export default observer(function ProjectLayout() {
     validatedDeepLinkIdsRef.current.add(key);
 
     const fallBackToProjectChat = () => {
+      // Stop the dead id speaking: it reached the router as well as the
+      // arrival URL, so without retracting both it is re-applied on the next
+      // render and the screen stays pinned to a chat that cannot open.
+      rejectParam("chatSessionId", incoming);
       // Let the pinned/default promotion own selection again.
       pinnedSessionAppliedRef.current = false;
       setOpenChatTabIds((prev) =>
@@ -2804,6 +2930,7 @@ export default observer(function ProjectLayout() {
     store,
     setOpenChatTabIds,
     capturedChatScope,
+    rejectParam,
   ]);
 
   const handleCreateNewSession = useCallback(async () => {
@@ -3568,17 +3695,36 @@ export default observer(function ProjectLayout() {
     [projectId]
   );
 
-  // Loading state. We also gate on `runtimeReady` so the panels never
-  // render with stale URLs — see `useAgentUrl` for the polling contract.
+  // Loading state. Only the project row gates the whole page now (SHO-605):
+  // the chat reads its history straight from the API and its turns go through
+  // the API's agent-proxy, which waits for a cold runtime itself — so the
+  // runtime gate belongs to the panels that take `agentUrl` (canvas, preview,
+  // IDE, files, …). Those are replaced by `RuntimeStartingPane` in the right
+  // panel area while the runtime boots; the chat and the header draw now.
+  // See `useAgentUrl` for the polling contract.
+  //
   // Keep this as data for the final render branch instead of returning here:
   // direct new-window loads start in this state, and returning before later
   // hooks causes React hook-order error #310 when the project finishes loading.
-  const projectRouteLoading =
-    isLoading || !project || (!remoteProjectAgentBaseUrl && !runtimeReady);
-  const stillBootingRuntime =
-    !isLoading && !!project && !remoteProjectAgentBaseUrl && !runtimeReady;
-  const showStalledRecovery =
-    stillBootingRuntime && (runtimeStalled || !!runtimeError);
+  const projectRouteLoading = isLoading || !project;
+  const runtimeBooting =
+    !isLoading &&
+    !!project &&
+    isRuntimeBooting({
+      remoteAgentBaseUrl: remoteProjectAgentBaseUrl,
+      runtimeReady,
+    });
+  /**
+   * The row the loading surface draws from (SHO-581): the network answer once it
+   * is in, otherwise the collection the projects list just filled, otherwise
+   * the copy kept on the device from the last time this project was opened.
+   */
+  const firstPaintRow = firstPaintProject<any>(
+    cachedProjectRow ??
+      projects?.all?.find((candidate: any) => candidate.id === projectId) ??
+      null,
+    project
+  );
 
   /**
    * No tabs are open and we've finished hydrating from storage. This is the
@@ -3641,14 +3787,7 @@ export default observer(function ProjectLayout() {
             className="flex-1"
             style={
               !isActive
-                ? {
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    opacity: 0,
-                  }
+                ? inactiveChatTabStyle(Platform.OS)
                 : nativePhone
                 ? {
                     flex: 1,
@@ -3660,6 +3799,7 @@ export default observer(function ProjectLayout() {
                 : undefined
             }
             pointerEvents={isActive ? "auto" : "none"}
+            aria-hidden={!isActive}
           >
             <PanelErrorBoundary panelName="Chat">
               <ChatPanel
@@ -3679,6 +3819,11 @@ export default observer(function ProjectLayout() {
                 })}
                 isActive={isActive}
                 localAgentUrl={remoteProjectAgentBaseUrl ?? undefined}
+                // A cold runtime: the chat's history is API-only, but its turns
+                // and probes go through the agent-proxy and would sit for the
+                // whole boot, so sends queue in the panel until it is ready
+                // (SHO-605).
+                runtimeStarting={runtimeBooting}
                 initialMessage={
                   isInitialSession
                     ? capturedInitialMessage
@@ -3858,7 +4003,7 @@ export default observer(function ProjectLayout() {
     chatSessionsOpen: enableNativePhoneChatPicker && narrowChatPickerOpen,
     onMessageAgent:
       teamChat.enabled && projectId && !isIdeChatEmbed
-        ? () => void openProjectAgentDm(projectId)
+        ? () => void openProjectAgentChat(projectId, { wide: true })
         : undefined,
     onNewChat: isChatFullscreen ? handleCreateNewSession : undefined,
     onRenameChat: isChatFullscreen ? handleRenameChatSession : undefined,
@@ -3916,87 +4061,20 @@ export default observer(function ProjectLayout() {
     return (
       <>
         <Stack.Screen options={HIDDEN_HEADER_OPTIONS} />
-        {/* A phone enters the project on this page, so keep the way back and
-            the name on screen while it loads instead of a bare spinner. */}
-        {Platform.OS !== "web" ? (
-          <View className="bg-background" style={{ paddingTop: insets.top }}>
-            <ProjectSurfaceHeader projectId={projectId} />
-          </View>
-        ) : null}
-        <View className="flex-1 bg-background items-center justify-center px-6">
-          {!showStalledRecovery && (
-            <>
-              <ActivityIndicator size="large" />
-              <Text className="text-muted-foreground mt-3 text-sm">
-                {stillBootingRuntime
-                  ? "Starting your project…"
-                  : "Loading project..."}
-              </Text>
-            </>
-          )}
-          {showStalledRecovery && runtimeCapacity && (
-            <WorkspaceCapacityCard
-              capacity={runtimeCapacity}
-              onRetry={() => retryAgentUrl()}
-              onBack={() =>
-                router.canGoBack() ? router.back() : router.replace("/(app)")
-              }
-            />
-          )}
-          {showStalledRecovery && !runtimeCapacity && (
-            <View className="w-full max-w-sm gap-3 items-center">
-              <ActivityIndicator size="small" />
-              <Text className="text-foreground text-base font-semibold text-center">
-                This is taking longer than expected
-              </Text>
-              <Text className="text-muted-foreground text-sm text-center">
-                {runtimeError
-                  ? `We couldn't reach your project's runtime${
-                      runtimeLastStatus ? ` (${runtimeLastStatus})` : ""
-                    }. Check your connection or try again.`
-                  : "Your project runtime is still warming up. You can keep waiting, retry, or open it on the web."}
-              </Text>
-              <View className="flex-row flex-wrap gap-2 mt-2 justify-center">
-                <Pressable
-                  onPress={() => retryAgentUrl()}
-                  className="px-4 py-2 rounded-md border border-border active:bg-muted"
-                  accessibilityLabel="Retry connecting to your project"
-                >
-                  <Text className="text-foreground text-sm font-medium">
-                    Try again
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() =>
-                    router.canGoBack()
-                      ? router.back()
-                      : router.replace("/(app)")
-                  }
-                  className="px-4 py-2 rounded-md border border-border active:bg-muted"
-                  accessibilityLabel="Go back to projects list"
-                >
-                  <Text className="text-foreground text-sm font-medium">
-                    Go back
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    void openWebAppSession(`/projects/${projectId}`).catch(
-                      (err) =>
-                        console.warn("[ProjectLayout] open-on-web failed:", err)
-                    );
-                  }}
-                  className="px-4 py-2 rounded-md bg-primary active:bg-primary/80"
-                  accessibilityLabel="Open this project on the web"
-                >
-                  <Text className="text-primary-foreground text-sm font-medium">
-                    Open on web
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          )}
-        </View>
+        {/* A phone enters the project on this page, so the way back, the name,
+            the tab strip and the chat panel are all drawn while the row is
+            still in flight (SHO-581). The runtime is no longer part of this
+            wait: it gates the right panel only, through
+            `RuntimeStartingPane` (SHO-605). */}
+        <ProjectLoadingSurface
+          projectId={projectId}
+          title={firstPaintRow?.name}
+          loadError={projectLoadError}
+          onRetryLoad={retryProjectLoad}
+          onBack={() =>
+            router.canGoBack() ? router.back() : router.replace("/(app)")
+          }
+        />
       </>
     );
   }
@@ -4167,7 +4245,7 @@ export default observer(function ProjectLayout() {
                 <PanelErrorBoundary panelName="Shogo IDE Chat">
                   {workspaceChatLoading ? (
                     <View className="flex-1 items-center justify-center bg-background">
-                      <ActivityIndicator size="large" />
+                      <Spinner size="large" />
                       <Text className="mt-3 text-sm text-muted-foreground">
                         Loading project chat…
                       </Text>
@@ -4210,6 +4288,12 @@ export default observer(function ProjectLayout() {
           }
         >
           <View className="flex-1 bg-background">
+            {project?.movedToWorkspaceId ? (
+              <WorkspaceMovedBanner
+                movedToWorkspaceId={project.movedToWorkspaceId}
+                scope="project"
+              />
+            ) : null}
             {isWide ? (
               <View>
                 <SessionBreadcrumb params={params} />
@@ -4268,6 +4352,13 @@ export default observer(function ProjectLayout() {
                 if (typeof nextHeight === "number" && nextHeight > 0) {
                   setChatViewportHeight((current) => {
                     const rounded = Math.round(nextHeight);
+                    return current === rounded ? current : rounded;
+                  });
+                }
+                const nextWidth = event.nativeEvent?.layout?.width;
+                if (typeof nextWidth === "number" && nextWidth > 0) {
+                  setSplitRowWidth((current) => {
+                    const rounded = Math.round(nextWidth);
                     return current === rounded ? current : rounded;
                   });
                 }
@@ -4365,7 +4456,7 @@ export default observer(function ProjectLayout() {
                           testID="workspace-chat-loading"
                           className="absolute inset-0 bg-background items-center justify-center"
                         >
-                          <ActivityIndicator size="large" />
+                          <Spinner size="large" />
                           <Text className="text-sm text-muted-foreground mt-3 text-center">
                             Starting workspace…
                           </Text>
@@ -4492,7 +4583,7 @@ export default observer(function ProjectLayout() {
                             maxWidth={maxChatPanelWidth}
                             onResize={setChatPanelWidth}
                             onResizeEnd={persistChatPanelWidth}
-                            defaultWidth={DEFAULT_CHAT_PANEL_WIDTH}
+                            onReset={resetChatPanelWidth}
                             leftOffset={showChatSessions ? 280 : 0}
                             rightOffset={12}
                           />
@@ -4504,7 +4595,7 @@ export default observer(function ProjectLayout() {
 
               {/* The thread a pressed background task runs in: a pane beside the
                   canvas (wide) or a sheet (phone). The chat column stays put. */}
-              <TaskThreadPaneHost />
+              <TaskThreadPaneHost containerWidth={splitRowWidth || undefined} />
 
               {/* Right panel area (canvas / files / capabilities / channels / monitor) */}
               <View
@@ -4516,6 +4607,32 @@ export default observer(function ProjectLayout() {
                 )}
                 style={nativePhoneCanvasFrame ? nativePhoneFill : undefined}
               >
+                {runtimeBooting ? (
+                  // Every panel under the drawer takes `agentUrl`, so none of
+                  // them may mount against a runtime that is still booting.
+                  // The chat beside this column does not need it and is drawn
+                  // (SHO-605).
+                  <RuntimeStartingPane
+                    capacity={runtimeCapacity}
+                    stalled={runtimeStalled}
+                    error={runtimeError}
+                    lastStatus={runtimeLastStatus}
+                    onRetry={() => retryAgentUrl()}
+                    onBack={() =>
+                      router.canGoBack() ? router.back() : router.replace("/(app)")
+                    }
+                    onOpenWeb={() => {
+                      void openWebAppSession(`/projects/${projectId}`).catch(
+                        (err) => {
+                          console.warn(
+                            "[ProjectLayout] open-on-web failed:",
+                            err
+                          );
+                        }
+                      );
+                    }}
+                  />
+                ) : (
                 <DrawerHost
                   projectId={projectId ?? null}
                   agentUrl={agentUrl ?? null}
@@ -4570,6 +4687,7 @@ export default observer(function ProjectLayout() {
                       <IDEPanel
                         visible={effectiveTab === "ide"}
                         projectId={projectId!}
+                        workspaceId={project.workspaceId}
                         projectName={project.name}
                         agentUrl={agentUrl}
                         isExternalProject={isExternalProject}
@@ -4859,6 +4977,7 @@ export default observer(function ProjectLayout() {
                                 render: () => (
                                   <PanelErrorBoundary panelName="Disk">
                                     <DiskSettings
+                                      scope="project"
                                       projectId={projectId!}
                                       http={http}
                                     />
@@ -4994,6 +5113,7 @@ export default observer(function ProjectLayout() {
                     </PanelErrorBoundary>
                   </View>
                 </DrawerHost>
+                )}
               </View>
 
               {nativePhonePlansOverlay && (
@@ -5186,145 +5306,6 @@ function EzModeAwareChatPanels({ children }: { children: React.ReactNode }) {
 }
 
 // ---------------------------------------------------------------------------
-// ChatPanelResizeHandle — web-only drag handle between chat column and canvas
-// ---------------------------------------------------------------------------
-
-function ChatPanelResizeHandle({
-  splitRowRef,
-  chatPanelWidth,
-  minWidth,
-  maxWidth,
-  onResize,
-  onResizeEnd,
-  defaultWidth,
-  leftOffset = 0,
-  rightOffset = 0,
-  hitWidth = 20,
-}: {
-  splitRowRef: React.RefObject<View | null>;
-  chatPanelWidth: number;
-  minWidth: number;
-  maxWidth: number;
-  onResize: (w: number) => void;
-  onResizeEnd: (w: number) => void;
-  defaultWidth: number;
-  /** Pixels of fixed-width content (e.g. the chat history sidebar) sitting to the left of the resizable chat panel. */
-  leftOffset?: number;
-  /** Pixels from the chat panel's right edge where the *visible* bar is drawn.
-   *  The grabbable hit zone always extends all the way to the right edge so
-   *  the (thin) scrollbar area is also a valid drag target. */
-  rightOffset?: number;
-  /** Total width of the (transparent) grab zone, measured from the chat
-   *  panel's right edge. Should be larger than `rightOffset` so the bar
-   *  itself is comfortably inside the hit area. */
-  hitWidth?: number;
-}) {
-  const [dragging, setDragging] = useState(false);
-  const [hovered, setHovered] = useState(false);
-  const latestWidthRef = useRef(chatPanelWidth);
-
-  const handlePointerDown = useCallback(
-    (e: React.PointerEvent) => {
-      e.preventDefault();
-      setDragging(true);
-
-      const container = splitRowRef.current as unknown as HTMLElement | null;
-      if (!container) return;
-      const containerRect = container.getBoundingClientRect();
-
-      // Distance from the cursor at pointerdown to the chat panel's right
-      // edge. We hold this constant during the drag so that grabbing the
-      // handle off-center doesn't snap the panel to the cursor position
-      // (the handle is now inset from the right edge by `rightOffset`, so
-      // the cursor is meaningfully to the left of the actual edge).
-      const currentRightEdgeX =
-        containerRect.left + leftOffset + chatPanelWidth;
-      const grabDx = currentRightEdgeX - e.clientX;
-
-      // Transparent fixed overlay over the whole viewport. Without this,
-      // any iframe under the cursor (canvas / preview) swallows the
-      // pointermove events and the resize freezes the moment the cursor
-      // crosses into the iframe. The overlay's high z-index keeps it on
-      // top of every iframe; pointer-events stays default ("auto") so
-      // pointermove fires on `document` as expected.
-      const overlay = document.createElement("div");
-      overlay.style.cssText =
-        "position:fixed;inset:0;z-index:2147483647;cursor:col-resize;background:transparent;";
-      document.body.appendChild(overlay);
-
-      const onPointerMove = (ev: PointerEvent) => {
-        const newWidth = Math.max(
-          minWidth,
-          Math.min(
-            maxWidth,
-            ev.clientX + grabDx - containerRect.left - leftOffset
-          )
-        );
-        latestWidthRef.current = newWidth;
-        onResize(newWidth);
-      };
-
-      const onPointerUp = () => {
-        document.removeEventListener("pointermove", onPointerMove);
-        document.removeEventListener("pointerup", onPointerUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        overlay.remove();
-        setDragging(false);
-        onResizeEnd(latestWidthRef.current);
-      };
-
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      document.addEventListener("pointermove", onPointerMove);
-      document.addEventListener("pointerup", onPointerUp);
-    },
-    [
-      splitRowRef,
-      minWidth,
-      maxWidth,
-      onResize,
-      onResizeEnd,
-      leftOffset,
-      chatPanelWidth,
-    ]
-  );
-
-  const handleDoubleClick = useCallback(() => {
-    onResizeEnd(defaultWidth);
-  }, [defaultWidth, onResizeEnd]);
-
-  const active = dragging || hovered;
-
-  return (
-    <View
-      // @ts-expect-error web-only event handlers
-      onPointerDown={handlePointerDown}
-      onDoubleClick={handleDoubleClick}
-      onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => setHovered(false)}
-      style={{
-        position: "absolute",
-        top: 0,
-        bottom: 0,
-        right: 0,
-        width: hitWidth,
-        cursor: "col-resize" as any,
-        zIndex: 21,
-      }}
-    >
-      <View
-        className={cn(
-          "absolute top-0 bottom-0 transition-all duration-150",
-          active ? "bg-primary/40" : "bg-transparent"
-        )}
-        style={{ right: rightOffset, width: active ? 3 : 1 }}
-      />
-    </View>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Canvas Panel — renders the v2 canvas iframe (Vite-built workspace SPA)
 // ---------------------------------------------------------------------------
 
@@ -5504,31 +5485,13 @@ function CanvasPanel({
   // Native skips the `running` poll and loads the tokenized document instead.
   const baseReady = nativeBaseReady || (!!agentUrl && !!readyCanvasBaseUrl);
 
-  // Two independent fallbacks, deliberately kept separate:
-  //
-  //  - baseTimedOut: the agent runtime / dev server never became reachable
-  //    (a genuine failure) → surface the "Connection timed out" error + Retry.
-  //
-  //  - apiWaitElapsed: the dev server IS up but the API sidecar hasn't reported
-  //    healthy within a bounded window → show the app anyway rather than block.
-  //    This is intentionally NON-RESETTING. On a fresh project the sidecar only
-  //    goes healthy after a cold `bun install` + build + spawn, and during that
-  //    time the dev-server root can flip 404<->200 as `dist/` is rebuilt. The
-  //    previous single timer keyed on `baseReady`, so every flip restarted the
-  //    clock and the gate could hang on "Starting API server…" forever. We
-  //    start this timer once (on first base-ready) and never restart it.
-  const BASE_TIMEOUT_MS = 60_000;
-  const API_WAIT_TIMEOUT_MS = 20_000;
-  const [baseTimedOut, setBaseTimedOut] = useState(false);
-  useEffect(() => {
-    if (baseReady) {
-      setBaseTimedOut(false);
-      return;
-    }
-    setBaseTimedOut(false);
-    const timer = setTimeout(() => setBaseTimedOut(true), BASE_TIMEOUT_MS);
-    return () => clearTimeout(timer);
-  }, [baseReady]);
+  // Two independent fallbacks, deliberately kept separate — see
+  // `usePreviewGateTimers` for why the API-wait clock never restarts.
+  const { baseTimedOut, setBaseTimedOut, apiWaitElapsed } = usePreviewGateTimers({
+    baseReady,
+    apiLatched,
+    apiGateKey,
+  });
 
   // -------------------------------------------------------------------------
   // "Is this preview still alive?" (SHO-226)
@@ -5616,30 +5579,6 @@ function CanvasPanel({
     };
   }, [canvasVisible, projectId, canvasBaseUrl, agentUrl, onRecover]);
 
-  const [apiWaitElapsed, setApiWaitElapsed] = useState(false);
-  const apiWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (apiLatched) return;
-    if (!baseReady) return;
-    // Start exactly once; do NOT restart on baseReady / phase oscillation.
-    if (apiWaitTimerRef.current) return;
-    apiWaitTimerRef.current = setTimeout(() => {
-      // Remember the fallback too, so remounting the panel doesn't make the
-      // user sit through the same wait again for this preview.
-      latchApiGate(apiGateKey);
-      setApiWaitElapsed(true);
-    }, API_WAIT_TIMEOUT_MS);
-  }, [baseReady, apiLatched, apiGateKey]);
-  useEffect(
-    () => () => {
-      if (apiWaitTimerRef.current) {
-        clearTimeout(apiWaitTimerRef.current);
-        apiWaitTimerRef.current = null;
-      }
-    },
-    []
-  );
-
   // Load the canvas once the dev server is reachable AND the sidecar is healthy
   // (latched). `apiWaitElapsed` is the bounded safety net so a slow cold start
   // or a sidecar that never reports healthy (crash loop, template without
@@ -5708,7 +5647,7 @@ function CanvasPanel({
           </>
         ) : (
           <>
-            <ActivityIndicator size="large" className="mb-4" />
+            <Spinner size="large" className="mb-4" />
             <Text
               className={cn(
                 "text-foreground font-medium mb-1",
@@ -5769,149 +5708,6 @@ function CanvasPanel({
 // App Preview Panel — iframe (web) for APP project live preview
 // ---------------------------------------------------------------------------
 
-const PHASE_LABELS: Record<string, string> = {
-  idle: "Preparing environment...",
-  installing: "Installing dependencies...",
-  "generating-prisma": "Setting up database...",
-  "pushing-db": "Initializing database...",
-  building: "Building app...",
-  "starting-api": "Starting API server...",
-  ready: "Ready",
-  failed: "Preview build failed",
-};
-
-/**
- * Polls `${agentUrl}/preview/status` so callers can show the user *what*
- * the runtime is doing (installing deps, building, starting API, …)
- * rather than a generic spinner. Returns:
- *   phase          – PreviewManager phase string ('idle', 'installing', …)
- *   running        – true once the preview is serveable (note: a prebuilt
- *                    `dist/` flips this true *before* the API sidecar binds)
- *   apiReady       – true once the project's API sidecar is healthy, or the
- *                    project has no sidecar. The correct gate for loading the
- *                    app UI so its `/api/*` calls don't fire into a 503.
- *   apiServerPhase – sidecar phase ('idle' | 'starting' | 'healthy' | …) for
- *                    accurate labels while waiting.
- *
- * Polling stops once `running === true && apiReady === true` and resumes if
- * the status base changes (e.g. the user navigates to a different project).
- * We keep polling while `running` but `!apiReady` precisely because the
- * prebuilt-dist path reports `running` early — the API sidecar comes up
- * afterwards, and `apiReady` is what flips when it's actually responding.
- *
- * Reused by both the AppPreviewPanel and CanvasPanel so their "waiting"
- * states stay consistent and the previously misleading "Send a message
- * in the Chat tab to wake the agent" hint can be replaced with real,
- * accurate phase labels.
- */
-function usePreviewPhase(
-  agentUrl: string | null,
-  canvasBaseUrl?: string | null
-): {
-  phase: string;
-  running: boolean;
-  apiReady: boolean;
-  apiServerPhase: string;
-  /**
-   * Consecutive `/preview/status` poll failures (0 as soon as one succeeds).
-   * The canvas treats two in a row as "the runtime behind this preview is
-   * gone" and re-resolves (SHO-226).
-   */
-  statusErrors: number;
-} {
-  const [phase, setPhase] = useState<string>("idle");
-  const [running, setRunning] = useState<boolean>(false);
-  // Starts `false` (gate closed) and is reset to `false` on each navigation.
-  // Backwards-compat for older runtimes whose `/preview/status` predates the
-  // `apiReady` field is handled by `resolveApiReady` (absent → ready) so the
-  // gate degrades to the old `running`-only behaviour instead of hanging.
-  const [apiReady, setApiReady] = useState<boolean>(false);
-  const [apiServerPhase, setApiServerPhase] = useState<string>("idle");
-  const [statusErrors, setStatusErrors] = useState<number>(0);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const inFlightRef = useRef(false);
-  const kickedStartRef = useRef(false);
-  const statusBase = previewStatusPollBase(agentUrl, canvasBaseUrl);
-  const pollTimeoutMs = Platform.OS === "web" ? 5_000 : 20_000;
-
-  useEffect(() => {
-    // Reset on status-base change so consumers see a fresh "idle" phase on
-    // navigation instead of a stale `running=true` from the previous
-    // project.
-    setPhase("idle");
-    setRunning(false);
-    setApiReady(false);
-    setApiServerPhase("idle");
-    setStatusErrors(0);
-    kickedStartRef.current = false;
-
-    if (!statusBase) return;
-
-    let cancelled = false;
-    const poll = async () => {
-      if (inFlightRef.current) return;
-      inFlightRef.current = true;
-      try {
-        const resp = await agentFetch(`${statusBase}/preview/status`, {
-          signal: AbortSignal.timeout(pollTimeoutMs),
-        });
-        if (cancelled) return;
-        if (resp.ok) {
-          const data = await resp.json();
-          setStatusErrors(0);
-          if (data.phase) setPhase(data.phase);
-          if (data.apiServerPhase) setApiServerPhase(data.apiServerPhase);
-          setApiReady(resolveApiReady(data));
-          // `resolveRunning` folds in `hydrateRebuildPending`: a cold-miss
-          // assign's `data.running` reflects the warm-pool TEMPLATE until the
-          // post-hydrate rebuild finishes, and this is a one-way latch (never
-          // resets to false), so treating that as "running" would mount the
-          // canvas iframe against the template and never revisit it once the
-          // real content comes up. See preview-gate.ts for the full story.
-          if (resolveRunning(data)) setRunning(true);
-          if (!data.running && !kickedStartRef.current) {
-            kickedStartRef.current = true;
-            void agentFetch(`${statusBase}/preview/start`, {
-              method: "POST",
-            }).catch(() => {});
-          }
-          // Stop only once the preview is running AND the API is ready — the
-          // prebuilt-dist path reports `running` before the sidecar binds, so
-          // `running` alone would stop the poll too early.
-          if (shouldStopPreviewPoll(data)) {
-            if (pollRef.current) {
-              clearInterval(pollRef.current);
-              pollRef.current = null;
-            }
-          }
-        } else {
-          console.warn("[preview/status]", resp.status, statusBase);
-          setStatusErrors((n) => n + 1);
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn("[preview/status] poll failed", message);
-        if (!cancelled) setStatusErrors((n) => n + 1);
-      } finally {
-        inFlightRef.current = false;
-      }
-    };
-
-    poll();
-    pollRef.current = setInterval(poll, 3000);
-
-    return () => {
-      cancelled = true;
-      if (pollRef.current) {
-        clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
-    };
-  }, [statusBase, pollTimeoutMs]);
-
-  return { phase, running, apiReady, apiServerPhase, statusErrors };
-}
-
 function AppPreviewPanel({
   previewUrl,
   agentUrl,
@@ -5939,7 +5735,7 @@ function AppPreviewPanel({
   if (!previewUrl) {
     return (
       <View className="flex-1 items-center justify-center px-6">
-        <ActivityIndicator size="large" className="mb-4" />
+        <Spinner size="large" className="mb-4" />
         <Text className="text-muted-foreground text-center">
           Connecting to preview server...
         </Text>
@@ -5962,7 +5758,7 @@ function AppPreviewPanel({
 
         {!previewReady && (
           <View className="absolute inset-0 z-[5] items-center justify-center bg-background/90">
-            <ActivityIndicator size="large" className="mb-4" />
+            <Spinner size="large" className="mb-4" />
             <Text className="text-foreground font-medium text-base mb-1">
               {PHASE_LABELS[phase] || "Preparing preview..."}
             </Text>

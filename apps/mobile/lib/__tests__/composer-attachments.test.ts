@@ -336,4 +336,50 @@ describe("composer drop zone: chat references", () => {
     });
     expect(hook.result.current.dragKind).toBe("files");
   });
+
+  test("a null cap skips the size check — a local-mode workspace (SHO-627)", () => {
+    const { result } = renderHook(() =>
+      useComposerAttachments({ enableDomEvents: false, maxFileSizeBytes: null }),
+    );
+    const originalReader = globalThis.FileReader;
+    class ImmediateFileReader {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      readAsDataURL() {
+        this.result = "data:video/mp4;base64,Zm9v";
+        this.onload?.();
+      }
+    }
+    globalThis.FileReader = ImmediateFileReader as unknown as typeof FileReader;
+
+    act(() => {
+      result.current.processFiles([
+        {
+          name: "feature-film.mp4",
+          type: "video/mp4",
+          size: 3 * 1024 * 1024 * 1024,
+        } as File,
+      ]);
+    });
+
+    expect(result.current.fileError).toBeNull();
+    expect(result.current.pendingFiles).toHaveLength(1);
+    expect(result.current.pendingFiles[0]!.name).toBe("feature-film.mp4");
+    globalThis.FileReader = originalReader;
+  });
+
+  test("the file-count limit still applies with no size cap", () => {
+    const { result } = renderHook(() =>
+      useComposerAttachments({ enableDomEvents: false, maxFileSizeBytes: null }),
+    );
+
+    act(() => {
+      result.current.applyPickedFiles(
+        Array.from({ length: MAX_FILES + 1 }, (_, index) => picked(index)),
+      );
+    });
+
+    expect(result.current.pendingFiles).toHaveLength(MAX_FILES);
+    expect(result.current.fileError).toContain(`Maximum ${MAX_FILES} files allowed`);
+  });
 });

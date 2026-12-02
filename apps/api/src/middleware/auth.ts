@@ -9,7 +9,8 @@
  * Four auth modes, resolved in this order:
  *   1. `Authorization: Bearer shogo_sk_*` → `via: 'apiKey'`
  *   2. `x-runtime-token` (+ projectId)    → `via: 'runtimeToken'`
- *   3. `x-tunnel-auth-user-id`             → `via: 'tunnel'`
+ *   3. `x-tunnel-auth-user-id` + `x-shogo-tunnel-secret` → `via: 'tunnel'`
+ *      (local mode only — see step 3, SHO-654)
  *   4. Better Auth session cookie          → `via: 'session'`
  *
  * Runtime-token callers: see ../lib/runtime-token.md for operator-facing
@@ -36,6 +37,19 @@ import { verifyWorkspaceRuntimeToken } from "../lib/workspace-runtime-token"
 import type { Permission } from "@shogo/authz"
 import { authorize, decide, denialResponse, getAccess } from "../lib/authz"
 import { projectRoutePermission } from "../lib/authz/project-routes"
+import { getSignupTrustHold, signupTrustHoldPayload } from "../lib/signup-trust"
+import { isPublicChannelIngressPath } from "./api-auth-gate"
+import {
+  TUNNEL_SECRET_HEADER,
+  tunnelAuthSecretMatches,
+} from "../lib/tunnel-auth-secret"
+
+/**
+ * Local (desktop / self-host) mode, read per request so a test or a restarted
+ * process can toggle it. The one thing that separates the two modes here is
+ * whether a tunnel-stamped identity may be believed at all (SHO-654).
+ */
+const isLocalMode = () => process.env.SHOGO_LOCAL_MODE === 'true'
 
 /**
  * Auth context set by middleware
@@ -79,9 +93,18 @@ export interface AuthContext {
    */
   via?: 'apiKey' | 'session' | 'tunnel' | 'runtimeToken'
   /**
+   * `api_keys.kind` for a `via: 'apiKey'` request (`'device'` for a key minted
+   * by the desktop cloud login, `'user'` for one created by hand). A device key
+   * stands for the machine that holds it, which is what lets it read a
+   * workspace that machine hosts (SHO-590 §C).
+   */
+  apiKeyKind?: string
+  /**
    * True when the request was authenticated via tunnel headers
-   * (x-tunnel-auth-user-id). The cloud proxy already verified workspace
-   * membership, so local DB membership checks can be skipped.
+   * (x-tunnel-auth-user-id) **and** proved it came from this process's tunnel
+   * (`x-shogo-tunnel-secret`, local mode only — SHO-654). The cloud proxy
+   * already verified workspace membership, so local DB membership checks can be
+   * skipped. Never set in cloud mode.
    */
   tunnelAuthenticated?: boolean
 }
@@ -269,11 +292,17 @@ export async function authMiddleware(c: Context, next: Next) {
       const result = await resolveApiKey(key, deviceAppVersion ? { deviceAppVersion } : undefined)
       c.set("apiKeyResolution", { key, result })
       if (result) {
+        // Refuse banned users on the API-key path with the hold payload.
+        const hold = await getSignupTrustHold(result.userId)
+        if (hold === 'account_banned') {
+          return c.json(signupTrustHoldPayload('account_banned'), 403)
+        }
         c.set("auth", {
           userId: result.userId,
           workspaceId: result.workspaceId,
           isAuthenticated: true,
           via: 'apiKey',
+          apiKeyKind: result.kind,
         })
         await next()
         return
@@ -301,11 +330,17 @@ export async function authMiddleware(c: Context, next: Next) {
   //    requested project matches `authCtx.projectId`. The token embedding
   //    the scope does NOT replace that check — it only supplies the scope
   //    to this middleware without relying on path introspection.
-  const runtimeToken =
-    c.req.header("x-runtime-token") ??
-    (authHeader?.startsWith("Bearer ") && !authHeader.startsWith("Bearer shogo_sk_")
-      ? authHeader.slice(7)
-      : undefined)
+  // Public channel ingress paths (Teams, WhatsApp) carry their own auth headers
+  // (Bot Framework JWT, HMAC-SHA256). Do not attempt to parse them as runtime
+  // tokens — that would only produce spurious "runtime-token verify failed"
+  // warnings for every inbound activity.
+  const skipRuntimeToken = isPublicChannelIngressPath(c.req.path)
+  const runtimeToken = skipRuntimeToken
+    ? undefined
+    : c.req.header("x-runtime-token") ??
+      (authHeader?.startsWith("Bearer ") && !authHeader.startsWith("Bearer shogo_sk_")
+        ? authHeader.slice(7)
+        : undefined)
   if (runtimeToken) {
     // Legacy-fallback projectId: only used when the token itself is
     // pre-v1 bare-hex and thus doesn't carry its own scope. v1 tokens
@@ -351,26 +386,44 @@ export async function authMiddleware(c: Context, next: Next) {
   // 3. Try tunnel-forwarded auth (from cloud proxy via instance tunnel).
   //    The cloud transparent proxy authenticates the user via session cookie,
   //    then injects x-tunnel-auth-user-id into the tunnel request. The
-  //    desktop's tunnel handler (instance-tunnel.ts) forwards this header
-  //    when it sends the request to localhost. We trust it because:
-  //    - The tunnel handler runs in-process (loopback to our own API port)
-  //    - The cloud proxy already verified the session
-  //    - External requests can't reach this header without going through the tunnel
+  //    desktop's tunnel handler (lib/instance-tunnel.ts) forwards these headers
+  //    when it sends the request to its own API port.
+  //
+  //    These headers are an assertion of identity, so they are only believed
+  //    when the request also proves it came over that tunnel hop (SHO-654):
+  //    - Cloud never believes them. A cloud request carrying them is a client
+  //      naming a user id; it is refused here and falls through to the session
+  //      cookie. A federated desktop call authenticates with its device key at
+  //      step 1, and a hosted workspace's runtime with its runtime token at 2.
+  //    - The desktop requires the per-process tunnel secret the handler stamps
+  //      (`TUNNEL_SECRET_HEADER`), compared timing-safe. Without it — a LAN
+  //      device, another local process, a page in the desktop's own browser —
+  //      the headers are ignored and the request falls through to the session.
   const tunnelUserId = c.req.header("x-tunnel-auth-user-id")
-  if (tunnelUserId) {
-    // One user (SHO-285): pairing rewrote the desktop's local user to the
-    // cloud account's id, so the stamped id *is* the desktop's user.
-    const userId = tunnelUserId
-    c.set("auth", {
-      userId,
-      email: c.req.header("x-tunnel-auth-email") || undefined,
-      name: c.req.header("x-tunnel-auth-name") || undefined,
-      isAuthenticated: true,
-      tunnelAuthenticated: true,
-      via: 'tunnel',
-    })
-    await next()
-    return
+  if (tunnelUserId || c.req.header("x-tunnel-auth-email") || c.req.header("x-tunnel-auth-name")) {
+    if (isLocalMode() && tunnelAuthSecretMatches(c.req.header(TUNNEL_SECRET_HEADER))) {
+      if (tunnelUserId) {
+        // One user (SHO-285): pairing rewrote the desktop's local user to the
+        // cloud account's id, so the stamped id *is* the desktop's user.
+        c.set("auth", {
+          userId: tunnelUserId,
+          email: c.req.header("x-tunnel-auth-email") || undefined,
+          name: c.req.header("x-tunnel-auth-name") || undefined,
+          isAuthenticated: true,
+          tunnelAuthenticated: true,
+          via: 'tunnel',
+        })
+        await next()
+        return
+      }
+    } else {
+      console.warn(
+        "[authMiddleware] ignoring client-supplied x-tunnel-auth-* headers",
+        isLocalMode()
+          ? { path: c.req.path, reason: "missing or wrong x-shogo-tunnel-secret" }
+          : { path: c.req.path, reason: "cloud mode never trusts tunnel auth" },
+      )
+    }
   }
 
   // 4. Try Better Auth session (cookies)
@@ -380,6 +433,11 @@ export async function authMiddleware(c: Context, next: Next) {
     })
 
     if (session?.user) {
+      // Refuse banned users on the session path.
+      const hold = await getSignupTrustHold(session.user.id)
+      if (hold === 'account_banned') {
+        return c.json(signupTrustHoldPayload('account_banned'), 403)
+      }
       c.set("auth", {
         userId: session.user.id,
         email: session.user.email,
@@ -464,6 +522,17 @@ export const PUBLIC_PATTERNS: RegExp[] = [
   // tenant data. Matching the exact path keeps the rest of `/api/social/*`
   // (accounts, posts, inbox) behind `requireAuth`.
   /^\/api\/social\/connect\/return$/,
+  // The cookie banner's two endpoints (SHO-635). A visitor has to be able to
+  // learn whether their country requires consent, and to give it, before they
+  // have an account — so both are public and both are exact paths, which keeps
+  // the rest of `/api/analytics/*` closed.
+  /^\/api\/analytics\/region$/,
+  /^\/api\/analytics\/ad-consent$/,
+  // Office viewers are static pages with an opaque origin and no network:
+  // they render the bytes the app posts into them, so there is no tenant data
+  // to gate (SHO-426, SHO-467). Exact-path matching keeps `/api/viewers/*` closed.
+  /^\/api\/viewers\/slides$/,
+  /^\/api\/viewers\/document$/,
 ]
 
 /** True when `path` is public for `requireAuth` (prefix or pattern list). */

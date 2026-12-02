@@ -8,9 +8,10 @@
  * against the exact artifacts the Phase 1 spike already validated.
  */
 
-import { readFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { basename, dirname, join } from 'path'
+import { DEFAULT_MIN_FAILURES, DEFAULT_ROLLBACK_RATE, DEFAULT_WATCH_MS } from './rootfs-rollback'
 
 const env = (k: string, d: string) => process.env[k] ?? d
 
@@ -18,6 +19,38 @@ export type ApiWatchdogMode = 'off' | 'observe' | 'enforce'
 
 function parseWatchdogMode(v: string): ApiWatchdogMode {
   return v === 'off' || v === 'enforce' ? v : 'observe'
+}
+
+/**
+ * Stable host id the control plane keys this host's fleet entry on.
+ *
+ * There is deliberately NO fallback — not to `os.hostname`, not to a constant.
+ * Cloud-init writes `METAL_HOST_ID` (see `envLine('METAL_HOST_ID', …)` in
+ * apps/api/src/lib/metal-cloud-init.ts), so an unset value means the box was
+ * provisioned by hand or from a stale template. A fallback is worse than a
+ * refusal: two agents landing on the same fallback id register over each other,
+ * `registerHost` keeps whichever heartbeat arrived last, and the fleet shows one
+ * host where there are two — the live one's load/disk/capacity overwritten by
+ * the other's on every 30s heartbeat. Returns '' when unset; `assertHostId`
+ * is what turns that into a boot failure.
+ */
+export function readHostId(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.METAL_HOST_ID ?? '').trim()
+}
+
+/**
+ * Require a host id before the agent does anything host-visible. Called from the
+ * server entrypoint so a misprovisioned box exits at boot, by name, instead of
+ * registering under a guess and merging itself into another host's series.
+ */
+export function assertHostId(cfg: Pick<MetalConfig, 'hostId'> = config): void {
+  if (cfg.hostId) return
+  throw new Error(
+    'METAL_HOST_ID is not set: this host cannot identify itself to the control plane. ' +
+      'Cloud-init writes METAL_HOST_ID into the agent env file; a host without it is ' +
+      'misprovisioned. Set METAL_HOST_ID in the agent env (e.g. /etc/metal-agent.env) and ' +
+      'restart — there is no hostname fallback, by design.',
+  )
 }
 
 /** Where host-install.sh drops firecracker + kernel + rootfs. */
@@ -90,12 +123,63 @@ const dockerClass: VmClassConfig = {
   dataDriveMiB: parseInt(env('METAL_DOCKER_DATA_DRIVE_MIB', '20480'), 10),
 }
 
+/**
+ * The shared read-only stack-cache drive: bun's tarball cache for the heavy tech
+ * stacks (expo-app, expo-three) that used to be baked into the runtime image.
+ * Built beside the rootfs image and attached read-only to every VM on the host,
+ * so one host page cache serves every project's `bun install` instead of every
+ * VM carrying ~1.5 GB of trees in its own rootfs (SHO-650).
+ */
+export const STACK_CACHE_FILE = 'stack-cache.ext4'
+
+/** `imagePath`'s generation suffix, mirrored onto the cache that pairs with it. */
+export function rootfsGenerationSuffix(imagePath: string): string {
+  return /\.(staged|prev|failed)$/.exec(imagePath)?.[0] ?? ''
+}
+
+/**
+ * The stack-cache file that belongs with `imagePath`.
+ *
+ * The cache is anchored on the LIVE file (`liveStackCache`) and only inherits
+ * the image's generation suffix, because the docker class's golden image can sit
+ * in another directory while both classes share one cache drive. An image X that
+ * is staged/previous/failed therefore resolves to cache X — never to the live
+ * one, which belongs to a different rootfs generation.
+ */
+export function stackCacheGeneration(liveStackCache: string, imagePath: string): string {
+  const suffix = rootfsGenerationSuffix(imagePath)
+  return suffix ? join(dirname(liveStackCache), `${basename(liveStackCache)}${suffix}`) : liveStackCache
+}
+
+/**
+ * This host's stack cache: `METAL_STACK_CACHE`, else the file beside the standard
+ * golden image, and only when it is actually there. Null (no drive) is the
+ * normal state of a host that has not built one yet — every install is then cold,
+ * which is what every host did before SHO-650.
+ */
+function resolveStackCache(): string | null {
+  const explicit = process.env.METAL_STACK_CACHE
+  if (explicit) return explicit
+  const p = join(dirname(env('METAL_ROOTFS', `${WORK}/img/rootfs.ext4`)), STACK_CACHE_FILE)
+  return existsSync(p) ? p : null
+}
+
 export const config = {
   work: WORK,
   fcBin: env('METAL_FC_BIN', `${WORK}/bin/firecracker`),
   kernel: env('METAL_KERNEL', `${WORK}/img/vmlinux`),
   /** Read-only golden rootfs. Each VM gets a writable per-VM copy. */
   baseRootfs: env('METAL_ROOTFS', `${WORK}/img/rootfs.ext4`),
+  /**
+   * Shared read-only stack-cache drive (see `STACK_CACHE_FILE`), attached to
+   * every VM of every class. Holds the bun tarball cache for expo-app /
+   * expo-three, which used to be prewarmed into the runtime image and cost every
+   * VM ~1.5 GB of rootfs (SHO-650). `METAL_STACK_CACHE` overrides the path;
+   * otherwise it is the sibling of the standard golden image, and only when that
+   * file exists. Absent → null → no drive: guests install cold, exactly as they
+   * did before this existed.
+   */
+  stackCache: resolveStackCache(),
   /**
    * Size (MiB) of the per-VM workspace drive (see data-drive.ts), attached to
    * every VM regardless of class. The guest's fc-init mounts it by label and
@@ -168,7 +252,7 @@ export const config = {
   controlPlaneUrl: env('METAL_CONTROL_PLANE_URL', ''),
   registerToken: env('METAL_REGISTER_TOKEN', ''),
   /** Stable host identity + the mesh IP the control plane should dial. */
-  hostId: env('METAL_HOST_ID', process.env.HOSTNAME || 'metal-host'),
+  hostId: readHostId(),
   meshIp: env('METAL_MESH_IP', env('METAL_LISTEN_HOST', '0.0.0.0')),
   region: env('METAL_REGION', 'us'),
   /** Re-announce interval (also serves as a liveness heartbeat). */
@@ -214,6 +298,16 @@ export const config = {
    * auto-suspend (VMs stay resident until explicitly /suspend'd).
    */
   idleSuspendMs: parseInt(env('METAL_IDLE_SUSPEND_MS', '0'), 10),
+  /**
+   * Busy-idle ceiling. A guest that keeps reporting `busy` (or a leaked
+   * `activeStreams`) is never idle-suspended, so it never rotates onto a fixed
+   * image and holds host RAM forever. Past this long with no *user* activity —
+   * no app request, no agent turn — the reaper suspends it anyway. 0 disables
+   * the ceiling. Only guests that report per-class activity are eligible: for an
+   * older guest the only signal is the catch-all, which our own export sweeps
+   * move, so idle cannot be told from used.
+   */
+  busyIdleCeilingMs: parseInt(env('METAL_BUSY_IDLE_CEILING_MS', String(6 * 60 * 60_000)), 10),
   /** How often the reaper scans assigned VMs for idleness. */
   reapIntervalMs: parseInt(env('METAL_REAP_INTERVAL_MS', '15000'), 10),
   /**
@@ -223,6 +317,15 @@ export const config = {
    * 0 = no cap.
    */
   reapMaxPerPass: parseInt(env('METAL_REAP_MAX_PER_PASS', '20'), 10),
+  /**
+   * Most quarantine writes (`conflict/`) one project may make per UTC day, all
+   * kinds together. Over the cap nothing is written and the caller is told the
+   * bytes are not saved, so a VM cannot be destroyed on the strength of a copy
+   * that does not exist. One VM retrying a recycle that could never succeed
+   * wrote 10,391 identical 525 MB copies in six days (SHO-584); 24 is a few
+   * hours of genuine incidents, not a loop. 0 disables quarantine entirely.
+   */
+  quarantineDailyCap: parseInt(env('METAL_QUARANTINE_DAILY_CAP', '24'), 10),
   /**
    * Rootfs rollout. A VM still on a superseded image is rotated onto the new
    * one once it has been idle this long, whatever the idle-suspend window
@@ -235,6 +338,38 @@ export const config = {
   maxVmsPerHost: parseInt(env('METAL_MAX_VMS_PER_HOST', '80'), 10),
   /** Above this % of `maxVmsPerHost` assigned, use the aggressive idle window regardless of region. */
   idleHostGuardPct: parseInt(env('METAL_IDLE_HOST_GUARD_PCT', '80'), 10),
+
+  // --- "ready to suspend" bucket (SHO-444) ----------------------------------
+  //
+  // An idle VM stays resident (instant resume) but counts as free capacity, and
+  // is suspended early only when an assign/resume on this host needs the room.
+  // These knobs define "needs the room". Defaults are deliberately inert: prod
+  // behaviour changes only through the active-load accounting until someone
+  // tunes them.
+
+  /**
+   * Resident-VM count cap for the eviction trigger. 0 = no count cap, which is
+   * the default on purpose: production hosts already hold ~200 resident VMs
+   * each, so a cap anywhere near `METAL_MAX_VMS_PER_HOST` (80) would mass-evict
+   * on the first assign. Set it on a host whose real limit is a slot count.
+   */
+  maxResidentVmsPerHost: parseInt(env('METAL_MAX_RESIDENT_VMS_PER_HOST', '0'), 10),
+  /**
+   * Host RAM kept free when deciding a host is full: an assign that would leave
+   * less than this available evicts first. Defaults to 10% of MemTotal, because
+   * the kernel, the page cache and the next VM's own boot all need headroom —
+   * filling MemAvailable to zero is how a host starts OOM-killing firecracker
+   * processes. 0 disables the memory trigger (the count cap still applies).
+   */
+  evictMemReserveMiB: parseInt(env('METAL_EVICT_MEM_RESERVE_MIB', '0'), 10),
+  /** Most VMs one assign/resume may evict to make room. */
+  evictMaxPerAssign: parseInt(env('METAL_EVICT_MAX_PER_ASSIGN', '3'), 10),
+  /**
+   * The reaper keeps this many VMs' worth of room free, so most assigns never
+   * pay for an on-demand eviction (a backup + snapshot on the incoming open's
+   * path). 0 disables the proactive pass.
+   */
+  evictHeadroomSlots: parseInt(env('METAL_EVICT_HEADROOM_SLOTS', '2'), 10),
   /**
    * Back up source of a VM resident this long with user activity since its last
    * backup (pool.exportAllSource). Matters once the relaxed idle window keeps
@@ -358,13 +493,55 @@ export const config = {
   /**
    * Cap on how long to wait for inflation to settle before snapshotting. The
    * driver reclaims GiBs over several seconds; the stats-guided poll breaks
-   * early on convergence/plateau so this is an upper bound, mostly hit only by
-   * the no-stats blind-inflate path (older snapshots). Suspend is a background
-   * op, so this latency isn't user-facing.
+   * early on convergence/plateau, so this is an upper bound — reached only when
+   * the guest really is still handing pages over at the deadline. Suspend is a
+   * background op, so this latency isn't user-facing. Reclaim reads no stats for
+   * nothing: a guest without balloon statistics is skipped, never blind-inflated
+   * (there is no way to ask it for the RAM back safely later).
    */
   balloonMaxWaitMs: parseInt(env('METAL_SNAP_BALLOON_MAX_WAIT_MS', '10000'), 10),
   /** Poll interval while waiting for the balloon `actual` size to converge. */
   balloonPollMs: parseInt(env('METAL_SNAP_BALLOON_POLL_MS', '250'), 10),
+
+  /**
+   * Idle-VM reclaim. Prod VMs are 4 GiB guests on hosts where RAM, not CPU, is
+   * what limits density, and a VM that is loaded but idle keeps its whole
+   * footprint (96% of VM-hours are idle; the balloon was only ever inflated
+   * right before a snapshot). With this on, the reaper inflates the balloon on
+   * a VM that nobody is using — leaving `idleReclaimFloorMiB` of headroom — so
+   * the idle tail costs a fraction of its RAM. Activity deflates it again.
+   *
+   * Off by default: the fleet only turns it on after the staging A/B/C numbers
+   * in docs/runbooks/metal-idle-memory.md. Requires balloon stats, which VMs
+   * booted before stats existed do not have — those are skipped, never
+   * blind-inflated.
+   */
+  idleReclaim: env('METAL_IDLE_RECLAIM', '0') !== '0',
+  /**
+   * How long an assigned VM must be idle before its RAM is reclaimed. Must stay
+   * shorter than the idle-suspend window, or reclaim would only ever run on a
+   * VM that is about to be snapshotted anyway. Also the hysteresis: a VM that
+   * was just deflated (by a request) is not reclaimed again until another full
+   * window passes, so a polled-every-few-seconds VM cannot flap.
+   */
+  idleReclaimMs: parseInt(env('METAL_IDLE_RECLAIM_MS', '300000'), 10),
+  /** Guest headroom (MiB) left un-reclaimed while the VM is only idle. */
+  idleReclaimFloorMiB: parseInt(
+    env('METAL_IDLE_RECLAIM_FLOOR_MB', env('METAL_SNAP_BALLOON_FLOOR_MB', '256')),
+    10,
+  ),
+
+  /**
+   * Free page reporting on the balloon. With it on, the guest reports freed
+   * pages as it frees them and Firecracker drops them from the host, so an
+   * ACTIVE VM gets smaller too — reclaim only helps the idle tail. Pre-boot
+   * only (FC's BalloonUpdate takes `amount_mib` alone). Needs
+   * CONFIG_PAGE_REPORTING in the guest kernel; the FC CI 6.1.102 kernel we run
+   * has it (`docs/runbooks/metal-idle-memory.md`). Off by default: it changes
+   * what a snapshot's mem image contains, so it is turned on per host after the
+   * staging snap/restore check.
+   */
+  balloonFreePageReporting: env('METAL_BALLOON_FREE_PAGE_REPORTING', '0') !== '0',
 
   /**
    * Durable snapshot store. Local NVMe always holds the hot snapshot for
@@ -432,6 +609,37 @@ export const config = {
   s3GetConcurrency: parseInt(env('METAL_S3_GET_CONCURRENCY', '8'), 10),
 
   /**
+   * Ceiling on ONE guest export body (SHO-593).
+   *
+   * Exports are spooled to disk rather than buffered, so this is not a memory
+   * bound — it is the runaway guard. The number is the writable-state store's
+   * own 4 GiB limit, so a writable-state or home export is never rejected for a
+   * size the store would have taken; source exports use `exportSourceMaxBytes`,
+   * because they go to workspace storage instead and are legitimately larger.
+   * A body past either ceiling is cut off mid-transfer and counted in
+   * `metal_export_too_large_total`; what was written is discarded and the
+   * durable backup is left as it was.
+   */
+  exportMaxBytes: parseInt(env('METAL_EXPORT_MAX_MIB', '4096'), 10) * 1024 * 1024,
+  /**
+   * Runaway ceiling for a workspace SOURCE export — a different number from
+   * `exportMaxBytes` on purpose.
+   *
+   * 4 GiB is the writable-state store's own limit, which is why `exportMaxBytes`
+   * is that: a larger writable-state archive would be refused by the store
+   * anyway. A source archive never goes there — it lands in workspace storage,
+   * which has no such limit — and the largest real workspace source export on
+   * staging measures 4.33 GiB. Sharing the 4 GiB number therefore refused the
+   * biggest workspace's backup on every single suspend, which is worse than the
+   * memory bug it replaced.
+   *
+   * Still a ceiling (16 GiB) because the spool writes to disk, and an unbounded
+   * stream from a broken guest would fill it. Past this the transfer is cut off
+   * and counted in `metal_export_too_large_total`.
+   */
+  exportSourceMaxBytes: parseInt(env('METAL_SOURCE_EXPORT_MAX_MIB', '16384'), 10) * 1024 * 1024,
+
+  /**
    * The same trick applied to cold-boot hydrate, with the host fetching on the
    * guest's behalf (see `hydrate-proxy`).
    *
@@ -442,12 +650,19 @@ export const config = {
    * 1.5-10.6 MB/s — against a ~100 s budget before the edge gives up.
    *
    * `maxConcurrent` bounds the host's exposure: each transfer holds at most
-   * `partBytes * s3GetConcurrency` (8 MB * 8 = 64 MB), so twelve of them is
-   * ~768 MB. Past that, hydrates take the presigned URL as they do today rather
-   * than wait for a slot. Set to 0 to turn the proxy off entirely.
+   * `partBytes * s3GetConcurrency` in flight, and `hydrateProxyMaxInFlightBytes`
+   * is the ceiling on the product across every transfer — `maxConcurrent` is
+   * clamped down to fit it, so raising the shared `s3GetConcurrency` cannot
+   * quietly raise the hydrate ceiling with it. Exposure does NOT grow with
+   * archive size: a part is only fetched as a slot frees, so a GiB-scale archive
+   * costs the same memory as a 100 MB one. Past the limit, hydrates take the
+   * presigned URL as they do today rather than queue. Set to 0 to turn the proxy
+   * off entirely.
    */
   hydrateProxyPartBytes: parseInt(env('METAL_HYDRATE_PROXY_PART_MB', '8'), 10) * 1024 * 1024,
   hydrateProxyMaxConcurrent: parseInt(env('METAL_HYDRATE_PROXY_MAX', '12'), 10),
+  /** Hard ceiling, in bytes, on hydrate bytes in flight across all transfers. */
+  hydrateProxyMaxInFlightBytes: parseInt(env('METAL_HYDRATE_PROXY_MAX_MIB', '256'), 10) * 1024 * 1024,
 
   /**
    * Slim durable snapshots. The naive push is ~10 GB/project (full rootfs +
@@ -490,6 +705,46 @@ export const config = {
   diskHighPct: parseInt(env('METAL_DISK_HIGH_PCT', '85'), 10),
   /** Evict down to this used %. Must be < diskHighPct. */
   diskLowPct: parseInt(env('METAL_DISK_LOW_PCT', '70'), 10),
+  /**
+   * Reclaim at this used%, BEFORE the alert line, so a slow-filling volume does
+   * not live just under a page: `MetalHostDiskPressure` fires at 85%, and a host
+   * flat at 84.27% reclaimed nothing at all (staging dal-1, 2026-11-28). A
+   * headroom reclaim is a trim — it evicts LRU snapshots only until used% is
+   * back under this value, not down to `diskLowPct`.
+   *
+   * 0 disables it (behaviour before this existed). Ignored unless it sits
+   * between `diskLowPct` and `diskHighPct`, so a typo can never page a host by
+   * evicting everything every 30s.
+   */
+  gcHeadroomPct: parseInt(env('METAL_GC_HEADROOM_PCT', '80'), 10),
+  /**
+   * Most bytes one headroom sweep may reclaim (default 5 GiB, 0 = no limit).
+   *
+   * The headroom target is often unreachable from the cache: dal-1's NVMe volume
+   * is large enough that 4 points of used% is terabytes, while its whole snapshot
+   * cache is a few hundred GB. Without a budget, "evict until used < headroom"
+   * would empty the warm pool on the first sweep and on every sweep after it.
+   * Below the alert line the GC trims, oldest first, and stops; the watermark
+   * path above the line stays unbounded because that is where it must be.
+   */
+  gcHeadroomBudgetBytes: parseInt(env('METAL_GC_HEADROOM_BUDGET_BYTES', String(5 * 1024 ** 3)), 10),
+  /**
+   * Allow the GC to evict a suspended snapshot on a host with NO durable
+   * snapshot store (`METAL_SNAP_STORE=none`), which is every host that has not
+   * been given a store.
+   *
+   * Without a store the local snapshot is the only *snapshot*, so evicting it
+   * costs one cold boot from the project's durable git/S3 backups — which is
+   * what already happens when the disk fills, only at a moment we choose and
+   * before the alert. It is safe because `suspend()` refuses to stop a VM
+   * whose current HEAD is not in the durable repo (SHO-442): a snapshot exists
+   * only for a project whose source was pushed durably first. A snapshot whose
+   * *final* backup did not complete is excluded, since then it may hold the
+   * only copy of the last few seconds of work.
+   *
+   * Off by default: an operator opts a class of host into it deliberately.
+   */
+  gcEvictWithoutStore: env('METAL_GC_EVICT_WITHOUT_STORE', '') === '1',
   /**
    * Optional absolute cap on the local snapshot cache (bytes). 0 = disabled
    * (watermarks only). When set, the sweep also evicts to keep cache bytes
@@ -584,6 +839,38 @@ export const config = {
   rootDiskGcPct: parseInt(env('METAL_ROOT_DISK_GC_PCT', '70'), 10),
   /** How often the unattended image sweep runs (it still waits for the disk % above). */
   imageGcIntervalMs: parseInt(env('METAL_IMAGE_GC_INTERVAL_MS', String(60 * 60_000)), 10),
+
+  // --- Rootfs watch window (auto-rollback after an activation) --------------
+
+  /**
+   * How long a freshly activated rootfs is on probation. The pool reports every
+   * cold boot it starts from the live image and `maybeRollbackRootfs` puts the
+   * previous generation back when the window fills with failures — a bad image
+   * is live for at most this long instead of until someone notices (staging,
+   * 2026-11-23: an hour of failed boots). Must outlast a normal release's boot
+   * churn (re-warm, users returning) so ordinary load is not mistaken for a
+   * broken image, and stay short enough that the bad image cannot serve a burst.
+   */
+  rootfsWatchMs: parseInt(env('METAL_ROOTFS_WATCH_MS', String(DEFAULT_WATCH_MS)), 10),
+  /** Cold-boot failures in the window before a rollback is considered at all. */
+  rootfsRollbackMinFailures: parseInt(env('METAL_ROOTFS_ROLLBACK_MIN_FAILURES', String(DEFAULT_MIN_FAILURES)), 10),
+  /**
+   * …and the failure RATE they must exceed (`failures / (failures + successes)`).
+   * Both are required: a floor alone rolls back a healthy host having a bad
+   * minute, a rate alone rolls back on two failures out of three boots.
+   */
+  rootfsRollbackRate: parseFloat(env('METAL_ROOTFS_ROLLBACK_RATE', String(DEFAULT_ROLLBACK_RATE))),
+
+  /**
+   * How long a boot probe holds its VM up after it first answers /health
+   * (METAL_ROOTFS_PROBE_HOLD_MS, default 30 s). An image that answers once and
+   * then dies is a bad image, and stopping the probe at the first 200 OK scored
+   * one of those healthy (SHO-563: the probe passed, then every live boot on the
+   * activated image died). Long enough to catch a start-up crash that happens
+   * after the server binds, short enough that a probe of a big image stays
+   * inside an operator's patience and the activation's own timeout.
+   */
+  rootfsProbeHoldMs: parseInt(env('METAL_ROOTFS_PROBE_HOLD_MS', '30000'), 10),
 
   // --- Phase 1 (Tier 2 docker project class): VM classes --------------------
   dockerClass,

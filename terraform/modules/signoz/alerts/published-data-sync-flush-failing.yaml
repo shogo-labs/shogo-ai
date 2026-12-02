@@ -1,0 +1,118 @@
+# SigNoz alert: a published app cannot persist its writable state
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts` — and note that `--apply` is
+# only safe once `scripts/signoz-apply-alerts.ts` lists rules from
+# `/api/v3/rules` (PR #2305). Until that lands the listing comes back empty and
+# applying this file would CREATE a duplicate of any rule it means to update.
+#
+# Why: a server-backed published app keeps its end-user data (the SQLite DB plus
+# upload dirs) in `{subdomain}/data.tar.gz`, written by the pod's
+# `PublishedDataSync`. On 2026-12-01 one app — `august-29th-celebration-portal`
+# — had not persisted for over two days: every flush failed with
+# `ERR_TLS_CERT_ALTNAME_INVALID` (OCI's S3-compat endpoint only presents a cert
+# for its `*.compat.objectstorage.<region>.oraclecloud.com` name, so
+# virtual-hosted addressing can never match) on a 30 s timer, exactly 120/hour,
+# while the four sibling apps on the same bucket flushed fine. Nothing paged:
+# `flush()` caught everything, warned, returned false, and its only caller is a
+# `setInterval` that discards the result. Twenty-seven alert definitions, none
+# of them covering this class.
+#
+# `flush() failed` now carries a running count and the transport
+# (`[PublishedDataSync] flush() failed (consecutive=17): … archive=…,
+# pathStyle=…, endpoint=…`), and `restore()` distinguishes a hard read failure
+# from a missing archive (`restore() failed (hard) code=…`). This rule watches
+# the flush side; the restore side is the one that decides whether a redeploy is
+# safe (a pod that cannot READ the archive loses every write since publish the
+# moment it is recycled — pull the data first, see the runbook).
+#
+# WHY THE BODY AND NOT `severity_text`: SigNoz comes back with an empty
+# `severity_text` for these records (same trap documented in
+# publish-failure-rate.yaml), so the message text is the only filter that works.
+#
+# WHY NO groupBy: one broken app must not be averaged away by four healthy ones
+# — that is exactly how this stayed invisible (2 360 failures/24 h against 2 503
+# successes/24 h, a healthy-looking total).
+#
+# THRESHOLD: more than 10 failures in 10 minutes. A stale pod fails every 30 s
+# (about 17 per 10 minutes); a healthy one fails zero. The rule is a WARNING:
+# the data is not lost yet (the pod still holds it), but a redeploy without
+# pulling the pod's state first is what turns it into loss.
+#
+# Runbook: docs/runbooks/published-images.md ("Writable state is not being
+# saved")
+
+alert: PublishedDataSyncFlushFailing
+alertType: LOGS_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: logs
+          aggregations:
+            - expression: count()
+          filter:
+            expression: "body LIKE '%[PublishedDataSync] flush() failed%'"
+          legend: "published-data flush failures"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: warning
+        op: above
+        matchType: in_total
+        target: 10
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 10m
+    frequency: 1m
+labels:
+  severity: warning
+  team: platform
+  incident_class: publish
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 4h
+    alertStates: [firing]
+annotations:
+  summary: "A published app has not saved its writable state for 10+ minutes"
+  description: |-
+    A server-backed published app is failing to upload its writable state
+    (`{subdomain}/data.tar.gz`). End-user writes are still on the pod, but they
+    are NOT durable, and the pod's own copy is the only one.
+
+    Read the failure line first — it now carries everything needed:
+
+      [PublishedDataSync] flush() failed (consecutive=N): <err>
+        (archive=<subdomain>/data.tar.gz, pathStyle=<true|false>, endpoint=<host>)
+
+    1. `pathStyle=false` against an `*.compat.objectstorage.*` endpoint is the
+       known cert case (`ERR_TLS_CERT_ALTNAME_INVALID`): virtual-hosted
+       addressing cannot match OCI's certificate. The code default is already
+       path-style (`S3_FORCE_PATH_STYLE !== 'false'`), so this means the pod runs
+       a runtime image from before that default — it is a REDEPLOY, not a code
+       bug. Do not go hunting for certificates.
+    2. Credentials / bucket policy / endpoint outage: the same line's `code`
+       (`AccessDenied`, `NoSuchBucket`, `ECONNREFUSED`, `ETIMEDOUT`).
+
+    BEFORE ANY REDEPLOY, check `restore()` for the same prefix:
+
+      grep 'PublishedDataSync' <pod logs> | grep -E 'Restored writable state|restore\(\) failed'
+
+    `restore() failed (hard)` on the same key means the new pod cannot read the
+    archive either — recycling the old pod would destroy every write since
+    publish, because the old pod is the only copy. Pull its writable paths off
+    the pod first (`prisma/dev.db` + upload dirs), redeploy, confirm flush AND
+    restore succeed, then retire the pulled copy.
+
+    Runbook: docs/runbooks/published-images.md

@@ -5,7 +5,6 @@ import Markdown, { Renderer } from "react-native-marked";
 import type { MarkedStyles } from "react-native-marked";
 import { useColorScheme } from "nativewind";
 import {
-  Linking,
   ScrollView,
   Text,
   useWindowDimensions,
@@ -28,8 +27,9 @@ import {
   type MentionTarget,
 } from "./file-links";
 import { MarkdownMediaNative } from "./MarkdownMediaNative";
-import { useShareFileOpener, type ShareFileTarget } from "./share-file-context";
+import { useChatShareFileOpener, type ShareFileTarget } from "./share-file-context";
 import { parseInAppFileHref } from "../../lib/share-file-links";
+import { openExternalLink } from "../../lib/open-external-link";
 import { withHardBreaks } from "../../lib/markdown-breaks";
 import { normalizeRichTextPaste } from "../../lib/rich-text-paste";
 import { usePhoneLayout } from "../../lib/native-phone-layout";
@@ -476,7 +476,7 @@ class NativePhoneMarkdownRenderer extends Renderer {
           accessibilityRole="link"
           key={this.getKey()}
           onPress={() => {
-            if (!handle(href)) void Linking.openURL(href).catch(() => {});
+            if (!handle(href)) void openExternalLink(href);
           }}
           style={styles}
         >
@@ -591,7 +591,11 @@ export const MarkdownText = memo(function MarkdownText({
   onMentionPress,
   onShareFilePress,
 }: MarkdownTextProps) {
-  const contextOpener = useShareFileOpener();
+  const contextOpener = useChatShareFileOpener();
+  // A chat in a workspace hosted on a paired desktop leaves `file://` links: the
+  // opener carries the runtime that owns them, so the viewer can read a file
+  // that is not on this device (SHO-625, SHO-630). A caller that brings its own
+  // opener still wins.
   const shareFileOpener = onShareFilePress ?? contextOpener ?? undefined;
   const { colorScheme } = useColorScheme();
   const { width } = useWindowDimensions();

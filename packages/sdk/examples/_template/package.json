@@ -10,7 +10,7 @@
     "dev:client": "vite",
     "build": "vite build",
     "start": "bun run server.tsx",
-    "generate": "bun x shogo generate",
+    "generate": "bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs generate",
     "db:generate": "bun x --bun prisma generate",
     "db:push": "bun x --bun prisma db push",
     "db:reset": "bun x --bun prisma db push --force-reset --accept-data-loss",

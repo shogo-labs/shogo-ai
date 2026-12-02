@@ -94,6 +94,79 @@ describe('createAutoResumingFetch', () => {
     expect(text).toContain('text-delta')
   })
 
+  describe('a stream relayed through a machine tunnel (no response headers)', () => {
+    const tunnelResponse = (body: ReadableStream<Uint8Array>) =>
+      new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+
+    test('learns the turn from data-turn-start and resumes from the last seq', async () => {
+      const urls: string[] = []
+      const baseFetch: any = async (url: string) => {
+        urls.push(url)
+        if (urls.length === 1) {
+          return tunnelResponse(
+            streamFrom([
+              sseFrame({ type: 'data-turn-start', data: { turnId: TURN_ID, chatSessionId: SESSION_ID, startedAt: 1 } }),
+              sseFrame({ type: 'text-delta', delta: 'before the cut ' }),
+              sseFrame({ type: 'data-turn-seq', data: { seq: 7 } }),
+            ]),
+          )
+        }
+        return tunnelResponse(
+          streamFrom([
+            sseFrame({ type: 'text-delta', delta: 'after the cut' }),
+            sseFrame({ type: 'data-turn-complete', data: { turnId: TURN_ID } }),
+          ]),
+        )
+      }
+      const fetcher = createAutoResumingFetch(baseFetch, { logger: SILENT_LOGGER, initialBackoffMs: 1, maxBackoffMs: 1 })
+      const r = await fetcher(POST_URL, { method: 'POST' })
+      const text = await readAll(r.body!)
+      expect(urls[1]).toBe(`${POST_URL}/${SESSION_ID}/stream?fromSeq=7`)
+      expect(text).toContain('before the cut')
+      expect(text).toContain('after the cut')
+      expect(text).toContain('data-turn-complete')
+    })
+
+    test('a resumed body that starts another turn is not appended', async () => {
+      let calls = 0
+      const baseFetch: any = async () => {
+        calls++
+        if (calls === 1) {
+          return tunnelResponse(
+            streamFrom([
+              sseFrame({ type: 'data-turn-start', data: { turnId: TURN_ID, chatSessionId: SESSION_ID, startedAt: 1 } }),
+              sseFrame({ type: 'data-turn-seq', data: { seq: 2 } }),
+            ]),
+          )
+        }
+        return tunnelResponse(
+          streamFrom([
+            sseFrame({ type: 'data-turn-start', data: { turnId: 'turn_NEXT', chatSessionId: SESSION_ID, startedAt: 2 } }),
+            sseFrame({ type: 'text-delta', delta: 'wrong turn' }),
+          ]),
+        )
+      }
+      const fetcher = createAutoResumingFetch(baseFetch, { logger: SILENT_LOGGER, initialBackoffMs: 1, maxBackoffMs: 1 })
+      const r = await fetcher(POST_URL, { method: 'POST' })
+      const text = await readAll(r.body!)
+      expect(calls).toBe(2)
+      expect(text).not.toContain('wrong turn')
+      expect(text).not.toContain('turn_NEXT')
+    })
+
+    test('a header-less stream that never names a turn is not resumed', async () => {
+      let calls = 0
+      const baseFetch: any = async () => {
+        calls++
+        return tunnelResponse(streamFrom([sseFrame({ type: 'text-delta', delta: 'hi' })]))
+      }
+      const fetcher = createAutoResumingFetch(baseFetch, { logger: SILENT_LOGGER, initialBackoffMs: 1, maxBackoffMs: 1 })
+      const r = await fetcher(POST_URL, { method: 'POST', headers: { 'X-Chat-Session-Id': SESSION_ID } })
+      expect(await readAll(r.body!)).toContain('hi')
+      expect(calls).toBe(1)
+    })
+  })
+
   test('forwards a normal turn (start + complete) without reconnecting', async () => {
     const body = streamFrom([
       sseFrame({ type: 'data-turn-start', data: { turnId: TURN_ID, chatSessionId: SESSION_ID, startedAt: 1 } }),
@@ -535,5 +608,59 @@ describe('createAutoResumingFetch', () => {
     // successful body open, we expect 1 + 2 = 3 calls before bailing.
     expect(calls).toBeGreaterThanOrEqual(2)
     expect(calls).toBeLessThanOrEqual(4)
+  })
+})
+
+describe('a failed chat request always carries a reason', () => {
+  // The AI SDK turns a non-2xx chat response into
+  // `new Error(await response.text())`. An empty body therefore becomes an
+  // Error with an empty message — Sentry "Error: No error message"
+  // (SHOGO-ANDROID-5: 447 events / 108 users), a blank banner in the panel, and
+  // no way to tell a 401 from a 502. The wrapper substitutes a readable body.
+  test('an empty 401 body becomes a readable error naming the status', async () => {
+    const baseFetch: any = async () =>
+      new Response(null, { status: 401, statusText: 'Unauthorized' })
+    const fetcher = createAutoResumingFetch(baseFetch, { logger: SILENT_LOGGER })
+
+    const response = await fetcher(POST_URL, { method: 'POST' })
+
+    expect(response.status).toBe(401)
+    const text = await response.text()
+    expect(text).toContain('HTTP 401')
+    const parsed = JSON.parse(text)
+    expect(parsed.error.code).toBe('chat_stream_http_401')
+    expect(parsed.error.message).toContain('HTTP 401')
+  })
+
+  test('a proxy 502 with no body is readable too', async () => {
+    const baseFetch: any = async () => new Response('', { status: 502 })
+    const fetcher = createAutoResumingFetch(baseFetch, { logger: SILENT_LOGGER })
+
+    const response = await fetcher(POST_URL, { method: 'POST' })
+
+    expect(JSON.parse(await response.text()).error.code).toBe('chat_stream_http_502')
+  })
+
+  test("the server's own error body is left alone", async () => {
+    const body = JSON.stringify({ error: { code: 'usage_limit_reached', message: 'Usage limit reached.' } })
+    const baseFetch: any = async () =>
+      new Response(body, { status: 402, headers: { 'content-type': 'application/json' } })
+    const fetcher = createAutoResumingFetch(baseFetch, { logger: SILENT_LOGGER })
+
+    const response = await fetcher(POST_URL, { method: 'POST' })
+
+    expect(response.status).toBe(402)
+    expect(await response.text()).toBe(body)
+  })
+
+  test('a successful response is untouched', async () => {
+    const baseFetch: any = async () => makePostResponse(streamFrom([]))
+    const fetcher = createAutoResumingFetch(baseFetch, {
+      logger: SILENT_LOGGER,
+      maxResumeAttempts: 0,
+    })
+    const response = await fetcher(POST_URL, { method: 'POST' })
+    expect(response.status).toBe(200)
+    await readAll(response.body!)
   })
 })

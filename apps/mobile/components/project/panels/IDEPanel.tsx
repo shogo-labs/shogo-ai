@@ -17,6 +17,8 @@ type IdePrimarySideBarPosition = 'left' | 'right'
 interface IDEPanelProps {
   visible: boolean
   projectId: string
+  /** The project's workspace — a cloud workspace keeps the cloud drop cap (SHO-627). */
+  workspaceId?: string | null
   projectName?: string | null
   agentUrl?: string | null
   isExternalProject?: boolean
@@ -43,6 +45,7 @@ interface IDEPanelProps {
 export function IDEPanel({
   visible,
   projectId,
+  workspaceId,
   projectName,
   agentUrl,
   isExternalProject,
@@ -148,6 +151,7 @@ export function IDEPanel({
           agentService={agentService}
           agentLabel={projectName || `project/${projectId}`}
           projectId={projectId}
+          workspaceId={workspaceId}
           paneVisible={visible}
           agentUrl={agentUrl ?? undefined}
           fetchImpl={agentFetch}

@@ -8,7 +8,7 @@
  * one-line catalog entry in the system prompt and no schema in the request. Two
  * places need that number and they must agree, or the compactor fires on
  * phantom tokens (SHO-381: ~330k of deferred schemas made every turn in a
- * tool-heavy workspace look like it was over the 235k cap, so it compacted
+ * tool-heavy workspace look like it was over the then-235k cap, so it compacted
  * every turn and could never get its estimate under ~370k):
  *
  *   - the prompt breakdown the dock shows, and

@@ -108,7 +108,7 @@ export function generateServer(config: ServerGeneratorConfig = {}): string {
     lines.push("  c.res.headers.set('Access-Control-Allow-Origin', '*')")
     lines.push("  c.res.headers.set('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')")
     lines.push("  c.res.headers.set('Access-Control-Allow-Headers', 'Content-Type,Authorization')")
-    lines.push("  if (c.req.method === 'OPTIONS') return c.text('', 204)")
+    lines.push("  if (c.req.method === 'OPTIONS') return new Response(null, { status: 204 })")
     lines.push('  await next()')
     lines.push('})')
     lines.push('')
@@ -150,6 +150,35 @@ export function generateServer(config: ServerGeneratorConfig = {}): string {
     lines.push('')
   }
 
+  // Runtime introspection. The agent runtime's API proxy uses these to know
+  // whether this server is really up and which routes it really registered
+  // (custom routes included) instead of guessing from generated files.
+  // `/__shogo/*` sits outside the API base path so app routes cannot collide.
+  // Registered BEFORE the static catch-all so it can't swallow them; each
+  // handler reads `app.routes` at request time, so anything mounted later is
+  // still listed.
+  lines.push('// Runtime introspection (the agent runtime proxies these; never public)')
+  lines.push('const startedAt = new Date().toISOString()')
+  lines.push("app.get('/__shogo/health', (c) => c.json({ ok: true, startedAt, pid: process.pid }))")
+  lines.push("app.get('/__shogo/routes', (c) => {")
+  lines.push('  const seen = new Set<string>()')
+  lines.push('  const routes: { method: string; path: string }[] = []')
+  lines.push('  for (const route of app.routes) {')
+  lines.push('    const method = String(route.method).toUpperCase()')
+  lines.push("    if (method === 'ALL' || method === 'USE') continue")
+  lines.push("    if (route.path.startsWith('/__shogo')) continue")
+  // Only the API surface: `/health` and the SPA catch-all are real routes but
+  // not API routes, and the runtime reports this list as `/api/<path>`.
+  lines.push(`    if (!route.path.startsWith('${apiBasePath}'.replace(/\\/$/, '') + '/')) continue`)
+  lines.push('    const key = `${method} ${route.path}`')
+  lines.push('    if (seen.has(key)) continue')
+  lines.push('    seen.add(key)')
+  lines.push('    routes.push({ method, path: route.path })')
+  lines.push('  }')
+  lines.push('  return c.json({ routes })')
+  lines.push('})')
+  lines.push('')
+
   if (!skipStatic) {
     lines.push('// Serve static files in production')
     lines.push(`app.use('/*', serveStatic({ root: '${staticDir}' }))`)
@@ -175,6 +204,43 @@ export function generateServer(config: ServerGeneratorConfig = {}): string {
 }
 
 /**
+ * The Postgres URL test, in one place: `databaseUrlGuard` compiles it, and the
+ * generated client modules embed it as a literal so an image that boots with a
+ * mismatched client and URL stops before serving a single request.
+ */
+const POSTGRES_URL_SOURCE = '^postgres(ql)?:\\/\\/'
+const POSTGRES_URL_RE = new RegExp(POSTGRES_URL_SOURCE, 'i')
+
+/**
+ * Lines every generated client module carries: refuse to start when
+ * `DATABASE_URL` and the driver disagree (SHO-551 AC 3).
+ *
+ * A published Postgres pod that boots with the SQLite client (or the reverse)
+ * otherwise answers 500 on every query, and the revision still reports ready.
+ * Exiting with one named line makes it a failed revision instead. An unset
+ * `DATABASE_URL` is left alone — local dev and CI boot without one.
+ */
+function databaseBootGuardLines(kind: 'postgres' | 'sqlite'): string[] {
+  const urlCheck = kind === 'postgres' ? `!POSTGRES_URL.test(databaseUrl)` : `POSTGRES_URL.test(databaseUrl)`
+  const expected = kind === 'postgres' ? 'a Postgres URL (PrismaPg client)' : 'the SQLite client'
+  return [
+    `// Database URL / driver boot guard: a mismatch is a failed revision, not a 500 on every query.`,
+    `const POSTGRES_URL = /${POSTGRES_URL_SOURCE}/i`,
+    `const databaseUrl = (process.env.DATABASE_URL ?? '').trim()`,
+    `if (databaseUrl && ${urlCheck}) {`,
+    `  console.error(`,
+    `    '[db] Refusing to start: DATABASE_URL is "' +`,
+    `      databaseUrl.replace(/:[^:@/]*@/, ':***@') +`,
+    `      '" but this client expects ${expected}. ' +`,
+    `      (${kind === 'postgres' ? `'Point DATABASE_URL at Postgres, or publish with the SQLite client.'` : `'Re-publish so the Postgres db client is generated for this environment.'`}),`,
+    `  )`,
+    `  process.exit(1)`,
+    `}`,
+    '',
+  ]
+}
+
+/**
  * Generate Prisma database module (PostgreSQL with adapter)
  */
 export function generateDbModule(): string {
@@ -190,6 +256,7 @@ export function generateDbModule(): string {
     "import { PrismaPg } from '@prisma/adapter-pg'",
     "import { PrismaClient } from '../generated/prisma/client'",
     '',
+    ...databaseBootGuardLines('postgres'),
     'const globalForPrisma = globalThis as unknown as {',
     '  prisma: PrismaClient | undefined',
     '}',
@@ -212,6 +279,30 @@ export function generateDbModule(): string {
 }
 
 /**
+ * Guard that refuses to generate a SQLite db module when the app's DATABASE_URL
+ * is already a Postgres connection string (SHO-551 B).
+ *
+ * A published Postgres pod boots with `DATABASE_URL=postgres://...`. Silently
+ * replacing its db.tsx with a libsql adapter would make every query fail on a
+ * driver mismatch. The guard is called before any rewrite that would down-convert
+ * a Postgres app to SQLite; if the URL is Postgres the caller skips the rewrite.
+ *
+ * The same test is embedded in the generated client modules by
+ * {@link databaseBootGuardLines}, so a mismatch already in the image fails the
+ * boot rather than every request.
+ */
+export function databaseUrlGuard(databaseUrl: string | null | undefined): {
+  isPostgres: boolean
+  isSqlite: boolean
+} {
+  const url = (databaseUrl ?? '').trim()
+  return {
+    isPostgres: POSTGRES_URL_RE.test(url),
+    isSqlite: !url || /^file:|\.db($|\?)|^sqlite/i.test(url),
+  }
+}
+
+/**
  * Generate Prisma database module for SQLite using prisma-adapter-bun-sqlite (Prisma 7)
  */
 export function generateSqliteDbModule(): string {
@@ -227,6 +318,7 @@ export function generateSqliteDbModule(): string {
     "import { PrismaBunSqlite } from 'prisma-adapter-bun-sqlite'",
     "import { PrismaClient } from './generated/prisma/client'",
     '',
+    ...databaseBootGuardLines('sqlite'),
     'const globalForPrisma = globalThis as unknown as {',
     '  prisma: PrismaClient | undefined',
     '}',

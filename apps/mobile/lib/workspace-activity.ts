@@ -20,7 +20,7 @@
  */
 
 import type { HttpClient } from '@shogo-ai/sdk'
-import { api, type ActiveChatTurn, type AgentTask } from './api'
+import { api, type ActiveChatTurn, type AgentTask, type RecentAgentChat } from './api'
 
 /** How long one answer is reused. Matches the activity hooks' 5 s cadence. */
 export const ACTIVITY_TTL_MS = 5_000
@@ -58,7 +58,16 @@ export class WorkspaceActivityCache {
     const now = Date.now()
     const entry = this.entries.get(key)
 
-    if (entry?.inFlight) return entry.inFlight as Promise<T>
+    if (entry?.inFlight) {
+      if (!opts.fresh) return entry.inFlight as Promise<T>
+      // A caller that asked *now* cannot be answered by a request that started
+      // before it asked — that is the answer to an older question. Queue behind
+      // it and ask again rather than joining (SHO-602: two turn edges a moment
+      // apart must not read the first edge's answer).
+      return (entry.inFlight as Promise<unknown>)
+        .catch(() => undefined)
+        .then(() => this.read(key, load, { ...opts, ttlMs }))
+    }
 
     // Hidden window: never fetch. Answer from the last known value, or with
     // nothing — no screen is showing it, and the app is about to be throttled
@@ -110,6 +119,29 @@ export class WorkspaceActivityCache {
       `active-chats:${workspaceId}`,
       () => api.listWorkspaceActiveChats(http, workspaceId),
       opts,
+    )
+  }
+
+  /**
+   * The person's recent agent chats (`GET .../agent-chats/recent`). Shared so
+   * the menu-bar publisher and any screen asking for the same slice join one
+   * request per poll window instead of each running their own.
+   */
+  recentAgentChats(
+    http: HttpClient,
+    workspaceId: string | undefined,
+    opts: { limit?: number; perAgent?: boolean; includePinned?: boolean; fresh?: boolean } = {},
+  ): Promise<RecentAgentChat[]> {
+    const limit = opts.limit ?? 5
+    const perAgent = opts.perAgent ?? false
+    const includePinned = opts.includePinned ?? false
+    return this.read(
+      `recent-agent-chats:${workspaceId ?? 'none'}:${limit}:${perAgent ? 1 : 0}:${includePinned ? 1 : 0}`,
+      () =>
+        workspaceId
+          ? api.listRecentAgentChats(http, workspaceId, { limit, perAgent, includePinned })
+          : Promise.resolve([]),
+      { fresh: opts.fresh },
     )
   }
 

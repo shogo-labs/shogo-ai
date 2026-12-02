@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Team chat home: browse and join channels, start DMs and agent DMs.
+ * Team chat home: browse and join channels, start DMs.
  */
 import { useMemo, useState } from 'react'
-import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from 'react-native'
+import { Pressable, ScrollView, Text, TextInput, View } from 'react-native'
 import { useRouter } from 'expo-router'
-import { Bot, Hash, Lock, MessageSquarePlus, Plus, Radio, Search } from 'lucide-react-native'
+import { Hash, Lock, MessageSquarePlus, Plus, Radio, Search } from 'lucide-react-native'
 import { useWorkspaceInView } from '../../../hooks/useWorkspaceInView'
 import { useWorkspaceExperience } from '../../../hooks/useWorkspaceExperience'
 import { teamChatApi, type ConversationSummary } from '../../../lib/team-chat-api'
@@ -15,6 +15,7 @@ import { NewConversationModal, type NewConversationMode } from '../../../compone
 import { conversationHref } from '../../../components/team-chat/ConversationRows'
 import { TabScreenHeader } from '../../../components/layout/TabScreenHeader'
 import { usePhoneLayout } from '../../../lib/native-phone-layout'
+import { Spinner } from '@/components/ui/spinner'
 
 const api = teamChatApi()
 
@@ -75,7 +76,6 @@ export default function TeamChatHome() {
       <View className="mt-5 flex-row flex-wrap gap-2">
         <ActionButton icon={Plus} label="Create channel" onPress={() => startCreate('channel')} primary />
         <ActionButton icon={MessageSquarePlus} label="New message" onPress={() => startCreate('message')} />
-        <ActionButton icon={Bot} label="Message an agent" onPress={() => startCreate('agent')} />
       </View>
 
       <View className="mt-6 flex-row items-center rounded-md border border-border px-3">
@@ -90,7 +90,7 @@ export default function TeamChatHome() {
       </View>
 
       {loading && !list.length ? (
-        <ActivityIndicator className="mt-8" />
+        <Spinner className="mt-8" />
       ) : error && !list.length ? (
         <Text className="mt-8 text-center text-sm text-muted-foreground">{error}</Text>
       ) : (
@@ -112,7 +112,7 @@ export default function TeamChatHome() {
                   <Text className="text-xs text-muted-foreground">Joined</Text>
                 ) : (
                   <Pressable onPress={() => void join(c)} disabled={joining === c.id} className="rounded-md bg-primary px-3 py-1">
-                    {joining === c.id ? <ActivityIndicator size="small" /> : <Text className="text-xs font-medium text-primary-foreground">Join</Text>}
+                    {joining === c.id ? <Spinner size="small" /> : <Text className="text-xs font-medium text-primary-foreground">Join</Text>}
                   </Pressable>
                 )}
               </Pressable>

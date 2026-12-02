@@ -38,6 +38,7 @@ import type { ToolContext } from './gateway-tools'
 import { BACKGROUND_TASK_HINT, textResult } from './gateway-tools'
 import { trackRemoteTask } from './remote-tasks'
 import { capabilityState, effectiveCapabilityValue, lockedCapabilityKeys, resolveCapabilitiesForScope, resolveRuntimeCapabilities } from './capability-status-prompt'
+import { CAPABILITY_ABILITIES } from './access-gate'
 import { isMetalRuntime } from './remote-tools'
 import {
   AUTO_MODEL_ID,
@@ -843,20 +844,54 @@ function writeLocalCapabilityCache(
   writeFileSync(configPath, JSON.stringify(fileConfig, null, 2), 'utf-8')
 }
 
+/**
+ * What the acting person may use, for `scope: "member"`. `null` per key means
+ * the toggle is not gated by an ability (a workspace setting), and `null` for
+ * the whole map means the runtime could not ask, so nothing is claimed.
+ */
+function memberCapabilityStatus(ctx: ToolContext) {
+  const abilities = ctx.abilities ?? null
+  const capabilities: Record<string, boolean | null> = {}
+  for (const key of CAPABILITY_KEYS) {
+    const ability = CAPABILITY_ABILITIES[key]
+    capabilities[key] = !ability || !abilities ? null : abilities.has(ability)
+  }
+  return {
+    ok: true,
+    scope: 'member' as const,
+    known: abilities !== null,
+    abilities: abilities ? [...abilities].sort() : null,
+    capabilities,
+  }
+}
+
 export function createCapabilitiesConfigureTool(ctx: ToolContext): AgentTool {
   return {
     name: 'capabilities_configure',
     label: 'Configure Capabilities',
     description:
-      'Read or change capability toggles (web search, shell, browser, channels, and the rest). In a workspace chat these are the workspace agent\'s own toggles (stored on the workspace); in a project chat they are that project\'s. Call with no changes to read what is enabled, disabled, or locked. Defaults to the surface this turn runs in; pass `scope: "project"` from a workspace chat to change a project\'s toggles. Changes apply from your next turn. Locked capabilities cannot be changed.',
+      'Read or change capability toggles (web search, shell, browser, channels, and the rest). In a workspace chat these are the workspace agent\'s own toggles (stored on the workspace); in a project chat they are that project\'s. Call with no changes to read what is enabled, disabled, or locked. Defaults to the surface this turn runs in; pass `scope: "project"` from a workspace chat to change a project\'s toggles. Pass `scope: "member"` to read which capabilities the person you are acting for may use — that is how you explain a denial. Changes apply from your next turn. Locked capabilities cannot be changed.',
     parameters: Type.Object({
       changes: capabilityChangesSchema(),
-      scope: Type.Optional(Type.Union([Type.Literal('workspace'), Type.Literal('project')], {
+      scope: Type.Optional(Type.Union([
+        Type.Literal('workspace'),
+        Type.Literal('project'),
+        Type.Literal('member'),
+      ], {
         description: 'Which toggles to read or change. Defaults to this turn\'s surface.',
       })),
     }),
     execute: async (_id, params) => {
       const { changes: raw, scope: requestedScope } = params as { changes?: unknown; scope?: unknown }
+      if (requestedScope === 'member') {
+        if (raw !== undefined) {
+          return textResult({
+            error: 'scope "member" is read-only: a person\'s abilities are set by a workspace admin',
+            code: 'read_only',
+          })
+        }
+        return textResult(memberCapabilityStatus(ctx))
+      }
       const scope = capabilityScopeFor(ctx, requestedScope)
       const scopedConfig = capabilityConfigFor(ctx, scope)
 
@@ -933,7 +968,7 @@ export function createProjectCallTool(ctx: ToolContext): AgentTool {
     description: [
       'Send a message to another project\'s agent and (by default) wait for its reply. This is how one module of a multi-project system invokes the next: intake calls analyst, planner calls implementer, and so on.',
       'Always pass the same `runId` for every hop of one piece of work; a new one is minted and returned when omitted. The callee runs in its own session `run:<runId>` and every cost metric it emits is stamped with that runId, so the run can be traced across projects.',
-      'Use `wait: false` for long jobs: the call runs in the background as a task with no time limit (it can take hours) and its reply arrives like any other task result.',
+      'Use `wait: false` for long jobs: the call runs in the background as a task with no time limit (it can take hours) and its reply arrives like any other task result. `wake: "alone"` delivers this task\'s [Task update] in its own turn instead of with other pending updates.',
     ].join(' '),
     parameters: Type.Object({
       project: Type.String({ description: 'Target project id, exact name, or manifest key.' }),
@@ -941,9 +976,10 @@ export function createProjectCallTool(ctx: ToolContext): AgentTool {
       runId: Type.Optional(Type.String({ description: 'Pipeline correlation id shared across hops. Minted when omitted.' })),
       wait: Type.Optional(Type.Boolean({ description: 'Wait for the reply (default true).' })),
       timeoutMs: Type.Optional(Type.Number({ description: 'How long a `wait: true` call waits for the reply, in ms (default 300000, max 1200000). It does not limit the callee, and `wait: false` calls ignore it.' })),
+      wake: Type.Optional(Type.Literal('alone', { description: "Deliver this task's [Task update] in its own turn instead of with the other updates that are waiting." })),
     }),
     execute: async (toolCallId, params) => {
-      const p = params as { project: string; message: string; runId?: string; wait?: boolean; timeoutMs?: number }
+      const p = params as { project: string; message: string; runId?: string; wait?: boolean; timeoutMs?: number; wake?: 'alone' }
       const target = await resolveProjectRef(ctx, p.project)
       if ('error' in target) return textResult(target)
       if (target.id === ctx.projectId) {
@@ -993,6 +1029,7 @@ export function createProjectCallTool(ctx: ToolContext): AgentTool {
           source: 'project_call',
           targetRef: `${target.id}:${runId}`,
           title: `${target.name}: ${p.message.replace(/\s+/g, ' ').slice(0, 80)}`,
+          wakeAlone: p.wake === 'alone',
           // The callee's own session: pressing the row opens that agent's chat.
           link: {
             kind: 'project_session',

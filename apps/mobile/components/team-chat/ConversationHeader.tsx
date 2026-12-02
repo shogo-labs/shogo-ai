@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, Alert, Animated, Easing, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions, type LayoutChangeEvent } from 'react-native'
+import { Alert, Animated, Easing, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions, type LayoutChangeEvent } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useRouter } from 'expo-router'
-import { Archive, Bell, BellOff, Bot, Check, ChevronLeft, ChevronRight, FileText, FolderOpen, Hash, Lock, LogOut, MoreHorizontal, Paperclip, Pencil, PanelRight, Pin, Radio, Sparkles, Star, Trash2, UserCircle, UserPlus, Users, X } from 'lucide-react-native'
+import { Archive, Bell, BellOff, Check, ChevronLeft, ChevronRight, FileText, Filter, Hash, Lock, LogOut, MoreHorizontal, Pencil, Pin, Radio, Sparkles, Star, Trash2, UserPlus, Users, X } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { LiquidGlassBackdrop } from '../ui/LiquidGlassBackdrop'
 import { CHROME_SIZE, GlassButton, GlassChip } from './FloatingChrome'
+import { PhoneTitlePill } from '../layout/PhoneScreenHeader'
 import { MarkdownText } from '../chat/MarkdownText'
 import { WebTooltip } from '../chat/WebTooltip'
 import {
   conversationTitle,
-  isAgentDm,
   teamChatApi,
   type CatchUpResult,
   type ChatMessage,
@@ -22,15 +22,19 @@ import {
   type Participant,
 } from '../../lib/team-chat-api'
 import { mentionNames, renderMentionsMarkdown } from '../../lib/team-chat-state'
+import { memberFromKey } from '../../lib/member-messages'
 import { useUserStatus } from '../../hooks/useChatPrefs'
 import { usePresence } from '../../hooks/usePresence'
 import { resolveAvatarUrl } from '../../lib/chat-attachment-url'
 import { PresenceDot, presenceLabel } from './PresenceDot'
 import { AgentAvatar } from './AgentAvatar'
 import { confirmsAddToChannel } from './AddToChannelConfirm'
+import { useInviteDialog } from '../workspace/invite-dialog-context'
+import { usePermissions } from '../../hooks/usePermissions'
 import { UserAvatar } from './UserAvatar'
 import { HuddleButton } from './Huddle'
 import { ChannelTabList, type ChannelTabItem } from './ChannelTabs'
+import { Spinner } from '@/components/ui/spinner'
 
 const api = teamChatApi()
 
@@ -41,7 +45,7 @@ const HEADER_FIXED = 24 + 8 + 120 + 8 + 28 + 8
 /** Narrower than this, the desktop header shows only the title, the huddle button and "More". */
 const HEADER_COMPACT = 260
 /** Actions that stay inline first, in this order. Anything else goes under "More" when space runs out. */
-const INLINE_PRIORITY = ['catchup', 'notify', 'star', 'pins', 'files', 'members']
+const INLINE_PRIORITY = ['catchup', 'notify', 'star', 'pins', 'members']
 
 /**
  * Splits the desktop header actions into the ones that fit inline and the rest,
@@ -76,11 +80,14 @@ export interface ConversationHeaderProps {
   /** Phone: the channel's tabs, listed in the details panel instead of a strip under the header. */
   tabsMenu?: { items: ChannelTabItem[]; onAddBoard?: () => void }
   onBack?: () => void
-  /** Show the agent's project beside the conversation. Only passed on wide screens. */
-  onOpenProjectPane?: (projectId: string, name: string) => void
-  onOpenFiles?: () => void
   /** Open the channel doc. Passed for channels that support one. */
   onOpenDoc?: () => void
+  /** Filter the channel timeline to one member's messages. When `memberFilter` is set,
+   * the action reads "Clear member filter" and calls `onClearMemberFilter` instead. */
+  onFilterByMember?: (from: string) => void
+  onClearMemberFilter?: () => void
+  /** The active member filter key, if any (`user:<id>` / `agent:<id>`). */
+  memberFilter?: string | null
   onLayout?: (event: LayoutChangeEvent) => void
 }
 
@@ -94,7 +101,7 @@ function confirm(title: string, message: string): Promise<boolean> {
   )
 }
 
-export function ConversationHeader({ conversation, mentionables, me, onChanged, onLeft, onDeleted, floating, onBack, onOpenProjectPane, onOpenFiles, onOpenDoc, onLayout, tabsMenu }: ConversationHeaderProps) {
+export function ConversationHeader({ conversation, mentionables, me, onChanged, onLeft, onDeleted, floating, onBack, onOpenDoc, onFilterByMember, onClearMemberFilter, memberFilter, onLayout, tabsMenu }: ConversationHeaderProps) {
   const insets = useSafeAreaInsets()
   const { width: windowWidth, height: windowHeight } = useWindowDimensions()
   const router = useRouter()
@@ -162,7 +169,7 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
   const peerId = dmPeer?.type === 'user' && dmPeer.self !== true ? dmPeer.id : null
   const peerStatus = useUserStatus(conversation.workspaceId, peerId)
   const peerPresence = usePresence(conversation.workspaceId, peerId)
-  const Icon = conversation.kind === 'activity' ? Radio : conversation.kind === 'private' ? Lock : isChannel ? Hash : isAgentDm({ kind: conversation.kind, participants }) ? Bot : Users
+  const Icon = conversation.kind === 'activity' ? Radio : conversation.kind === 'private' ? Lock : isChannel ? Hash : Users
 
   const run = async (fn: () => Promise<unknown>) => {
     try {
@@ -186,32 +193,7 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
     }
   }
 
-  const agentDm = isAgentDm({ kind: conversation.kind, participants })
-  const agentPeer = agentDm ? participants.find((p) => p.type === 'agent') : undefined
-  const agentProjectId = agentPeer?.type === 'agent' ? agentPeer.projectId : null
-  const agentName = agentPeer?.type === 'agent' ? agentPeer.name ?? 'Agent' : 'Agent'
-  const openProject = () => router.push({ pathname: '/(app)/projects/[id]', params: { id: agentProjectId! } } as any)
-
   const actions: HeaderAction[] = []
-  if (agentPeer) {
-    actions.push({
-      key: 'agent-profile',
-      label: 'View profile',
-      icon: (s) => <UserCircle size={s} className="text-muted-foreground" />,
-      onPress: () => router.push({ pathname: '/(app)/agents/[key]', params: { key: agentProjectId ?? 'ws' } } as any),
-    })
-  }
-  if (agentProjectId) {
-    actions.push({ key: 'open-project', label: 'Open project', icon: (s) => <FolderOpen size={s} className="text-muted-foreground" />, onPress: openProject })
-    if (onOpenProjectPane) {
-      actions.push({
-        key: 'project-pane',
-        label: 'Show in side panel',
-        icon: (s) => <PanelRight size={s} className="text-muted-foreground" />,
-        onPress: () => onOpenProjectPane(agentProjectId, agentName),
-      })
-    }
-  }
   if (onOpenDoc && floating && !tabsMenu) {
     actions.push({
       key: 'doc',
@@ -248,13 +230,25 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
       onPress: () => void api.pins(conversation.id).then(setPins).catch((err) => setError(err?.message ?? 'Could not load pins')),
     })
   }
-  if (onOpenFiles && conversation.kind !== 'activity') {
-    actions.push({ key: 'files', label: 'Files', icon: (s) => <Paperclip size={s} className="text-muted-foreground" />, onPress: onOpenFiles })
+  // "Filter by member" opens the pane on you when you are in the channel, so
+  // the switcher is already showing a list; otherwise on the first member.
+  const defaultMemberFrom = (() => {
+    const mine = conversation.members.find((m) => m.type === 'user' && m.userId === me)
+    const first = mine ?? conversation.members[0]
+    return first ? memberFromKey(first) : null
+  })()
+  if (onFilterByMember && defaultMemberFrom && conversation.kind !== 'activity') {
+    actions.push({
+      key: 'member-messages',
+      label: memberFilter ? 'Clear member filter' : 'Filter by member',
+      icon: (s) => <Filter size={s} className="text-muted-foreground" />,
+      onPress: memberFilter ? onClearMemberFilter ?? (() => {}) : () => onFilterByMember(defaultMemberFrom),
+    })
   }
   actions.push({
     key: 'catchup',
     label: 'Catch me up',
-    icon: (s) => (catchingUp ? <ActivityIndicator size="small" /> : <Sparkles size={s} className="text-muted-foreground" />),
+    icon: (s) => (catchingUp ? <Spinner size="small" /> : <Sparkles size={s} className="text-muted-foreground" />),
     onPress: doCatchUp,
   })
   if (conversation.kind !== 'dm' && conversation.kind !== 'activity') {
@@ -298,14 +292,12 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
     })
   }
 
-  const leading = peerId ? (
+  const titleAvatar = peerId ? (
     <View className="w-4 items-center">
       <PresenceDot userId={peerId} workspaceId={conversation.workspaceId} size={9} />
     </View>
   ) : selfPeer ? (
     <UserAvatar name={selfPeer.name} image={selfPeer.image} size={20} />
-  ) : agentPeer?.type === 'agent' ? (
-    <AgentAvatar name={agentName} projectId={agentProjectId} workspaceId={conversation.workspaceId} size={20} />
   ) : (
     <Icon size={16} className="text-muted-foreground" />
   )
@@ -419,6 +411,7 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
           mentionables={mentionables}
           onClose={() => setMembersOpen(false)}
           onChanged={onChanged}
+          onFilterByMember={onFilterByMember}
         />
       )}
     </>
@@ -466,41 +459,21 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
               <ChevronLeft size={22} className="text-foreground" />
             </GlassButton>
           </Animated.View>
-          <Pressable
+          <PhoneTitlePill
+            title={title}
+            subtitle={subtitle}
+            titleIcon={titleAvatar}
+            titleLabel={`${title} details`}
+            titleOpacity={panelMounted ? 0 : 1}
             onPress={() => setDetailsOpen(true)}
-            accessibilityRole="button"
-            accessibilityLabel={`${title} details`}
-            className="min-w-0 flex-shrink justify-center overflow-hidden rounded-full bg-transparent px-4 shadow-sm"
-            style={{ height: CHROME_SIZE }}
             onLayout={(e) => setPillBox({ x: e.nativeEvent.layout.x, width: e.nativeEvent.layout.width })}
-          >
-            <LiquidGlassBackdrop style={{ borderRadius: CHROME_SIZE / 2 }} />
-            {/* The open panel draws its own copy of the title, so this one steps aside. */}
-            <View style={{ opacity: panelMounted ? 0 : 1 }}>
-              <View className="flex-row items-center gap-1.5">
-                {leading}
-                <Text className="flex-shrink text-[15px] font-semibold text-foreground" numberOfLines={1}>
-                  {title}
-                </Text>
-              </View>
-              {subtitle ? (
-                <Text className="text-[11px] text-muted-foreground" numberOfLines={1}>
-                  {subtitle}
-                </Text>
-              ) : null}
-            </View>
-          </Pressable>
+          />
           <View className="flex-1" pointerEvents="none" />
           <Animated.View
             className="flex-row items-center gap-2"
             style={{ opacity: chromeOpacity }}
             pointerEvents={panelMounted ? 'none' : 'box-none'}
           >
-            {agentProjectId ? (
-              <GlassButton label="Open project" onPress={openProject}>
-                <FolderOpen size={18} className="text-foreground" />
-              </GlassButton>
-            ) : null}
             <HuddleButton conversation={conversation} me={me} label={title} floating />
             <GlassButton label={catchUpAction.label} onPress={catchUpAction.onPress}>
               {catchUpAction.icon(18)}
@@ -552,7 +525,7 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
                     style={{ paddingLeft: panel.interpolate({ inputRange: [0, 1], outputRange: [16, 56] }) }}
                   >
                     <View className="flex-row items-center gap-1.5">
-                      {leading}
+                      {titleAvatar}
                       <Text className="flex-shrink text-[15px] font-semibold text-foreground" numberOfLines={1}>{title}</Text>
                       {conversation.archivedAt ? (
                         <View className="rounded bg-muted px-1.5 py-0.5">
@@ -639,7 +612,7 @@ export function ConversationHeader({ conversation, mentionables, me, onChanged, 
   return (
     <View className="border-b border-border px-4 py-2.5" onLayout={(e) => setHeaderHeight(Math.round(e.nativeEvent.layout.height))}>
       <View className="flex-row items-center gap-2 overflow-hidden" onLayout={(e) => setActionRowWidth(Math.round(e.nativeEvent.layout.width))}>
-        {leading}
+        {titleAvatar}
         <Text className="min-w-0 flex-shrink text-base font-semibold text-foreground" numberOfLines={1}>
           {title}
         </Text>
@@ -1035,19 +1008,26 @@ function MembersModal({
   mentionables,
   onClose,
   onChanged,
+  onFilterByMember,
 }: {
   conversation: ConversationDetail
   mentionables: Mentionables | null
   onClose: () => void
   onChanged: () => void
+  onFilterByMember?: (from: string) => void
 }) {
   const [filter, setFilter] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const inviteDialog = useInviteDialog()
+  const { canInvite } = usePermissions({ workspaceId: conversation.workspaceId })
   const memberUserIds = new Set(conversation.members.flatMap((m) => (m.type === 'user' ? [m.userId] : [])))
   const memberAgents = new Set(conversation.members.flatMap((m) => (m.type === 'agent' ? [m.projectId ?? 'ws'] : [])))
   const q = filter.trim().toLowerCase()
   const people = (mentionables?.people ?? []).filter((p) => !memberUserIds.has(p.id) && (!q || p.name.toLowerCase().includes(q) || p.email.toLowerCase().includes(q)))
   const agents = (mentionables?.agents ?? []).filter((a) => !memberAgents.has(a.projectId ?? 'ws') && (!q || a.name.toLowerCase().includes(q)))
+  // Someone who is not in the workspace yet: offer to invite them (SHO-454).
+  const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(q)
+  const offerInvite = canInvite && !!q && (looksLikeEmail || (!people.length && !agents.length))
 
   const act = async (fn: () => Promise<unknown>) => {
     try {
@@ -1083,6 +1063,20 @@ function MembersModal({
                   {m.name ?? 'Agent'}
                   {m.type === 'agent' ? <Text className="text-xs text-muted-foreground">{`  replies on ${m.agentTrigger}`}</Text> : null}
                 </Text>
+                {onFilterByMember ? (
+                  <Pressable
+                    onPress={() => {
+                      onClose()
+                      onFilterByMember(memberFromKey(m))
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Filter by ${m.name ?? 'Agent'}`}
+                    testID={`member-messages-open-${memberFromKey(m)}`}
+                    className="rounded-md px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text className="text-xs text-primary">Filter</Text>
+                  </Pressable>
+                ) : null}
                 {conversation.canManage && (
                   <Pressable onPress={() => act(() => api.removeMember(conversation.id, m.id))} accessibilityLabel={`Remove ${m.name ?? 'agent'}`}>
                     <Text className="text-xs text-destructive">Remove</Text>
@@ -1129,6 +1123,24 @@ function MembersModal({
                     <Text className="text-xs text-primary">Add</Text>
                   </Pressable>
                 ))}
+                {offerInvite && (
+                  <Pressable
+                    testID="members-modal-invite"
+                    onPress={() => {
+                      onClose()
+                      inviteDialog.openInviteDialog(conversation.workspaceId, {
+                        emails: looksLikeEmail ? [q] : undefined,
+                      })
+                    }}
+                    className="flex-row items-center gap-2 rounded-md px-1 py-1.5 active:bg-muted hover:bg-muted"
+                  >
+                    <UserPlus size={14} className="text-primary" />
+                    <Text className="flex-1 text-sm text-foreground" numberOfLines={1}>
+                      {looksLikeEmail ? `Invite ${q}` : 'Invite someone new'}
+                    </Text>
+                    <Text className="text-xs text-primary">Invite</Text>
+                  </Pressable>
+                )}
               </>
             )}
           </ScrollView>

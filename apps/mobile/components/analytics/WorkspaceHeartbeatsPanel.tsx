@@ -16,7 +16,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ActivityIndicator, Pressable, ScrollView, View } from 'react-native'
+import { Pressable, ScrollView, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import {
   Activity,
@@ -47,7 +47,8 @@ import { compactNumber } from '../../lib/engagement-utils'
 import { nativeActivePill } from '../../lib/native-active-shadow'
 import { Text } from '../settings/account-sheet-chrome'
 import { LoadErrorNotice } from './LoadErrorNotice'
-import { StatCard, CostSplitLines, formatDollarCost, getModelDisplayName } from './SharedAnalytics'
+import { StatCard, formatDollarCost, getModelDisplayName, splitTotalUsd } from './SharedAnalytics'
+import { Spinner } from '@/components/ui/spinner'
 
 export type HeartbeatPeriod = '24h' | '7d' | '30d'
 
@@ -72,9 +73,9 @@ export interface HeartbeatAgentRow {
   ticks: number
   billedUsd: number
   rawUsd: number
-  /** Provider price (the "Model cost" line). */
+  /** Provider price across the row. */
   modelCostUsd?: number
-  /** What we add on top of the provider price (the "Shogo fee" line). */
+  /** What we add on top of the provider price. */
   shogoFeeUsd?: number
   /** Billed with no recorded provider cost (pre-2026-04-24). */
   unitemizedUsd?: number
@@ -159,6 +160,18 @@ export function formatShareOfSpend(heartbeatUsd: number, workspaceUsd: number): 
   if (pct > 0 && pct < 1) return '<1%'
   return `${Math.round(pct)}%`
 }
+
+/**
+ * The one spend figure a heartbeat row, the totals row and the card show.
+ * Desktop usage is recorded billed 0 with the cost in `rawUsd`, so `billedUsd`
+ * alone would read $0.00 on a local workspace.
+ */
+const spendTotal = (entry: {
+  billedUsd?: number
+  modelCostUsd?: number
+  shogoFeeUsd?: number
+  unitemizedUsd?: number
+}): number => splitTotalUsd(entry)
 
 const ownerLabel = (owner: HeartbeatAgentRow['owner']): string =>
   owner ? (owner.name || owner.email || 'Former member') : 'Workspace'
@@ -399,7 +412,7 @@ export function WorkspaceHeartbeatsPanel({ workspaceId }: { workspaceId?: string
 
       <View className="flex-row items-center justify-between gap-2 flex-wrap">
         <PeriodPills value={period} onChange={setPeriod} />
-        {state.loading && state.data ? <ActivityIndicator size="small" /> : null}
+        {state.loading && state.data ? <Spinner size="small" /> : null}
       </View>
 
       {state.error && !state.data ? (
@@ -422,13 +435,12 @@ export function WorkspaceHeartbeatsPanel({ workspaceId }: { workspaceId?: string
         />
         <StatCard
           label="Heartbeat spend"
-          value={totals ? formatDollarCost(totals.billedUsd) : undefined}
+          value={totals ? formatDollarCost(spendTotal(totals)) : undefined}
           icon={Coins}
-          footer={totals ? <CostSplitLines entry={totals} className="mt-0.5" /> : undefined}
         />
         <StatCard
           label="Share of spend"
-          value={totals ? formatShareOfSpend(totals.billedUsd, totals.workspaceBilledUsd) : undefined}
+          value={totals ? formatShareOfSpend(spendTotal(totals), totals.workspaceBilledUsd) : undefined}
           icon={Gauge}
           subtitle={totals ? `${formatDollarCost(totals.workspaceBilledUsd)} total` : undefined}
         />
@@ -440,7 +452,7 @@ export function WorkspaceHeartbeatsPanel({ workspaceId }: { workspaceId?: string
         {!state.data ? (
           <View className="py-10 items-center justify-center gap-2">
             {state.loading ? (
-              <ActivityIndicator />
+              <Spinner />
             ) : (
               <Text className="text-sm text-muted-foreground">
                 {state.error ?? 'Heartbeat spend is unavailable right now'}
@@ -565,8 +577,7 @@ export function WorkspaceHeartbeatsPanel({ workspaceId }: { workspaceId?: string
                       <Text className="text-xs text-foreground">{compactNumber(row.ticks)}</Text>
                     </Cell>
                     <Cell width={84} align="right">
-                      <Text className="text-xs font-medium text-foreground">{formatDollarCost(row.billedUsd)}</Text>
-                      <CostSplitLines entry={row} className="items-end" />
+                      <Text className="text-xs font-medium text-foreground">{formatDollarCost(spendTotal(row))}</Text>
                     </Cell>
                     <Cell width={86} align="right">
                       <Text className="text-xs text-foreground">
@@ -608,12 +619,11 @@ export function WorkspaceHeartbeatsPanel({ workspaceId }: { workspaceId?: string
                     <Text className="text-xs font-semibold text-foreground">{compactNumber(totals.ticks)}</Text>
                   </Cell>
                   <Cell width={84} align="right">
-                    <Text className="text-xs font-semibold text-foreground">{formatDollarCost(totals.billedUsd)}</Text>
-                    <CostSplitLines entry={totals} className="items-end" />
+                    <Text className="text-xs font-semibold text-foreground">{formatDollarCost(spendTotal(totals))}</Text>
                   </Cell>
                   <Cell width={86} align="right">
                     <Text className="text-xs text-muted-foreground">
-                      {formatShareOfSpend(totals.billedUsd, totals.workspaceBilledUsd)} of spend
+                      {formatShareOfSpend(spendTotal(totals), totals.workspaceBilledUsd)} of spend
                     </Text>
                   </Cell>
                   <Cell width={88}><Text className="text-xs text-muted-foreground"> </Text></Cell>

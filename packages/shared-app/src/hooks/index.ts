@@ -3,9 +3,21 @@
 export {
   useBillingData,
   type BillingDataState,
+  type TrialIneligibleReason,
   type UsageWindowView,
   type UsageWindows,
 } from './useBillingData'
+export {
+  useBillingSummary,
+  billingApiBase,
+  billingSummaryPath,
+  type BillingSummary,
+  type BillingSummaryNextInvoice,
+  type BillingSummaryPastDue,
+  type BillingSummaryPaymentMethod,
+  type BillingSummaryState,
+  type UseBillingSummaryOptions,
+} from './useBillingSummary'
 export {
   deriveUsageWindows,
   FIVE_HOUR_MS,

@@ -15,6 +15,8 @@
  */
 
 import { prisma } from '../lib/prisma'
+import { agentRefOf, sessionAgentRef } from '../lib/session-agent-ref'
+import { checkCourseLessonMove, lessonIdFromFields, recordLessonDone } from './lesson-checks.service'
 import { publishConversationEvent } from '../lib/conversation-bus'
 import { getFrontendUrl } from '../lib/cloud-urls'
 import {
@@ -203,6 +205,50 @@ async function publishBoard(board: { id: string; workspaceId: string; conversati
   publishConversationEvent(board.workspaceId, { type: 'board.changed', boardId: board.id, conversationId: board.conversationId ?? undefined, ...event }, audience)
 }
 
+/**
+ * Announce card rows a machine sync just applied (SHO-494).
+ *
+ * A card is written on the computer and mirrored to the cloud by the sync, which
+ * used to publish nothing: a cloud board stayed on its old columns until the
+ * next reload. Every card write here already announces itself through
+ * `publishBoard`, so a synced one has to send the same `board.changed` shape —
+ * the audience, the board and the item are read from the committed rows, not
+ * from the wire.
+ *
+ * Ids are deduplicated (one sync page can carry the same row once, but the row
+ * may also arrive as both a create and a move) and a card that no longer exists
+ * is skipped by the join.
+ */
+export async function announceSyncedItems(entries: Array<{ id: string; action: 'item.created' | 'item.updated' | 'item.moved' }>): Promise<number> {
+  const actions = new Map<string, 'item.created' | 'item.updated' | 'item.moved'>()
+  for (const entry of entries) actions.set(entry.id, entry.action)
+  if (!actions.size) return 0
+
+  const items = (await db.workItem.findMany({
+    where: { id: { in: [...actions.keys()] } },
+    select: { id: true, boardId: true },
+  })) as Array<{ id: string; boardId: string }>
+  if (!items.length) return 0
+
+  const boards = new Map(
+    (
+      (await db.board.findMany({
+        where: { id: { in: [...new Set(items.map((item) => item.boardId))] } },
+        select: { id: true, workspaceId: true, conversationId: true },
+      })) as Array<{ id: string; workspaceId: string; conversationId: string | null }>
+    ).map((board) => [board.id, board]),
+  )
+
+  let published = 0
+  for (const item of items) {
+    const board = boards.get(item.boardId)
+    if (!board) continue
+    await publishBoard(board, { action: actions.get(item.id) ?? 'item.updated', itemId: item.id })
+    published++
+  }
+  return published
+}
+
 /** Whether a reader can see a board: its channel's read rule, or workspace membership for channel-less boards. */
 async function canViewBoard(board: any, viewer: BoardViewer): Promise<boolean> {
   if (viewer.kind === 'user') {
@@ -248,6 +294,14 @@ export async function assertUserCanWork(board: any, userId: string): Promise<voi
 /** Board structure: channel managers, workspace admins, or the person who made the board. */
 export async function assertUserCanAdmin(board: any, userId: string): Promise<void> {
   await assertUserCanWork(board, userId)
+  // Changing a board's structure is an ability, not just a role (SHO-417).
+  // Through `checkAbility` so it runs in `shadow` first like every other
+  // ability, rather than blocking an Editor on rollout (AC10).
+  const { checkAbility } = await import('../lib/authz')
+  const denial = await checkAbility(board.workspaceId, userId, 'boards:manage', { boardId: board.id })
+  if (denial) {
+    throw forbidden('Ask a workspace admin for boards:manage to change a board’s structure')
+  }
   if (board.createdById === userId) return
   const role = await getWorkspaceRole(board.workspaceId, userId)
   if (role === 'owner' || role === 'admin') return
@@ -365,7 +419,13 @@ async function actorLabel(workspaceId: string, actor: BoardActor): Promise<strin
   return 'Shogo'
 }
 
-export async function recordEvent(item: { id: string; workspaceId: string }, type: string, actor: BoardActor, data?: Record<string, unknown>) {
+export async function recordEvent(
+  item: { id: string; workspaceId: string },
+  type: string,
+  actor: BoardActor,
+  data?: Record<string, unknown>,
+  opts: { emit?: boolean } = {},
+) {
   await db.workItemEvent.create({
     data: {
       workItemId: item.id,
@@ -377,6 +437,7 @@ export async function recordEvent(item: { id: string; workspaceId: string }, typ
       eventData: data ?? undefined,
     },
   })
+  if (opts.emit === false) return
   const line = cardEventLine(type, data)
   if (line) {
     const { emitTaskEvent } = await import('./background-tasks.service')
@@ -386,6 +447,7 @@ export async function recordEvent(item: { id: string; workspaceId: string }, typ
     // every watch, its own included.
     const fromAgent = (type === 'agent_stopped' || type === 'agent_failed') && actor.agentRef ? actor.agentRef : null
     await emitTaskEvent('work_item', item.id, {
+      kind: type,
       line,
       card: cardEventState(data),
       ...(fromAgent ? { fromAgentRef: fromAgent } : {}),
@@ -422,7 +484,9 @@ function cardEventLine(type: string, data?: Record<string, any>): string | null 
     case 'updated':
       return `updated ${(data?.changed ?? []).join(', ')}`.trim()
     case 'commented':
-      return `comment: ${String(data?.text ?? '').slice(0, 500)}`
+      // One event is one line: `until` patterns read this timeline, so a
+      // multi-line comment could otherwise quote a milestone of its own (SHO-369).
+      return `comment: ${String(data?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 500)}`
     case 'agent_stopped':
       return `agent stopped with the card still in ${data?.column ?? 'its column'}${data?.reason ? ` (${data.reason})` : ''}`
     case 'agent_failed':
@@ -1297,6 +1361,23 @@ export async function moveWorkItem(item: any, input: MoveInput, actor: BoardActo
   if (toBoard.requiresHumanReview && actor.agentRef && toColumn.category === 'done' && fromColumn.category !== 'review') {
     throw new ConversationError(403, 'review_required', `${toBoard.name} needs a person to review cards before they are done. Move it to a review column instead.`)
   }
+  // A course lesson is done when the workspace shows its output, not when
+  // someone says so (SHO-428). The Coach's prompt says "try the move"; this is
+  // where the move refuses. It applies to agents and people alike, and
+  // *Skipped* (dismissed) stays open so a lesson the person does not need can
+  // be put down without pretending it was done.
+  if (toColumn.id !== fromColumn.id && toColumn.category === 'done') {
+    const gate = await checkCourseLessonMove({
+      workspaceId: item.workspaceId,
+      board: toBoard,
+      columnCategory: toColumn.category,
+      itemFields: item.fields,
+      itemKey: item.key,
+    })
+    if (gate && !gate.ok) {
+      throw new ConversationError(409, 'lesson_check_failed', gate.message)
+    }
+  }
   const sameColumn = toColumn.id === fromColumn.id
   const now = new Date()
   const position = await positionFor(toColumn.id, input, item.id)
@@ -1333,8 +1414,25 @@ export async function moveWorkItem(item: any, input: MoveInput, actor: BoardActo
     await workActivity('work.regressed', updated, toBoard, actor, `regressed:${now.getTime()}`)
   } else if (toColumn.category === 'done') {
     await workActivity('work.done', updated, toBoard, actor, `done:${now.getTime()}`)
+    // The gate above proved the lesson's output exists; record it so the
+    // Coach knows which lesson is current and the Capstone can complete the
+    // enrollment. `recordLessonDone` is a no-op for any other board.
+    const lessonId = lessonIdFromFields(updated.fields)
+    if (lessonId) {
+      await recordLessonDone({ workspaceId: item.workspaceId, lessonId, at: now }).catch((err: any) =>
+        console.error('[boards] failed to record lesson completion:', err?.message ?? err),
+      )
+    }
   }
   await linkActorSession(item, actor)
+
+  // A card that just closed leaves the agent's `.tmp` checkout behind
+  // (SHO-607). The project runtimes that touched it remove their own worktree
+  // when they are running; their boot sweep covers the rest.
+  if (!sameColumn && isClosed(toColumn.category)) {
+    const { pruneTmpForClosedCard } = await import('./work-item-tmp-prune.service')
+    void pruneTmpForClosedCard(updated).catch(() => {})
+  }
 
   if (toBoard.conversationId && toBoard.conversationId !== fromBoard.conversationId) {
     await postEscalationLink(updated, fromBoard, toBoard, actor)
@@ -2128,7 +2226,7 @@ export async function noteCardRunEnded(run: CardRun): Promise<void> {
         assigneeAgentRef: item.assigneeAgentRef ?? null,
         columnAgentRef: item.column.agentRef ?? null,
         ...(run.agentStatus === 'stopped' ? { reason: 'stopped by a person' } : {}),
-      })
+      }, { emit: await firstStopSinceMove(item.id) })
     }
   }
   if (holder && !(await handledRun(item.id, run.messageId))) {
@@ -2136,6 +2234,26 @@ export async function noteCardRunEnded(run: CardRun): Promise<void> {
     if (check.stranded) await rehandOrEscalate(item, run, check, row)
   }
   await settleCardWatchers(item, run)
+}
+
+/**
+ * Is this the first `agent_stopped` since the card last moved? A lane that runs
+ * on one card fifty times records fifty stops, and to whoever watches the card
+ * they are one piece of news: only the first wakes it (SHO-369). Every stop is
+ * still on the timeline; a real move followed by a stop is news again.
+ */
+async function firstStopSinceMove(itemId: string): Promise<boolean> {
+  const events: Array<{ type: string }> = await db.workItemEvent.findMany({
+    where: { workItemId: itemId },
+    orderBy: { createdAt: 'desc' },
+    take: 200,
+    select: { type: true },
+  })
+  for (const event of events) {
+    if (event.type === 'agent_stopped') return false
+    if (event.type === 'moved') return true
+  }
+  return true
 }
 
 export interface CardRun {
@@ -2630,8 +2748,7 @@ export function escalationChoice(answer: string): 'retry' | 'take' | 'dismiss' |
 
 /** Agent key (`agentKey`) of the agent a chat session belongs to. */
 function sessionAgentKey(session: { contextType?: string; contextId?: string | null } | null): string | null {
-  if (!session) return null
-  return session.contextType === 'project' && session.contextId ? `p:${session.contextId}` : 'ws'
+  return sessionAgentRef(session)
 }
 
 /** Live watches on a card (running, or finished and not yet delivered), by the agent watching. */
@@ -2671,7 +2788,7 @@ export async function watchesThreadCard(threadRootId: string | null, target: { p
 }
 
 function agentKeyOf(target: { projectId: string | null }): string {
-  return target.projectId ? `p:${target.projectId}` : 'ws'
+  return agentRefOf(target)
 }
 
 /**

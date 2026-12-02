@@ -42,9 +42,14 @@ export const MIRROR_MODELS: readonly string[] = [
   'ProjectFolder',
   'ProjectAttachment',
   'ProjectCheckpoint',
+  'ProjectBucketObject',
   'AgentConfig',
   'ProjectAgent',
   'WorkspaceAgentProfile',
+  // Workspace RBAC (SHO-417): who may use which models and abilities. The
+  // desktop enforces the same policy, so the rows travel both ways. The audit
+  // trail does not — it is a per-machine record of what happened here.
+  'AccessPolicy',
 
   // ── Chat ──
   'ChatSession',
@@ -65,6 +70,15 @@ export const MIRROR_MODELS: readonly string[] = [
   // only fire what its own database holds (SHO-285).
   'EventSubscription',
   'AgentTask',
+
+  // ── Cost analytics (SHO-590) ──
+  // The desktop writes one row per finished agent run, which is what the Cost
+  // Optimizer and the Heartbeats cost column read. It is analytics, not money:
+  // no billing path touches it, and the wallet is metered by the cloud's own
+  // per-call ledger. Without the mirror a hosted workspace's Cost Optimizer is
+  // empty on both surfaces (SHO-590 §B). `UsageEvent` stays `never` — that one
+  // IS the billing ledger, and a second copy would double-count the money.
+  'AgentCostMetric',
 
   // ── Team chat ──
   'Conversation',
@@ -130,6 +144,10 @@ const NEVER_CREDENTIALS = [
   'Account', // OAuth provider link
   'Verification', // one-time codes
   'ApiKey', // could sign in as the workspace
+  // SHO-384: the sealed workspace-root .env* blob. Decrypted only by the cloud
+  // API's key, for one cloud pod's runtime key — a desktop's own disk is its
+  // source of truth, so copying the row would hand it ciphertext it cannot read.
+  'WorkspaceRootSecret',
   'UserIdentityLink', // maps a cloud identity to a local one
   'UserIntegrationConnection', // OAuth tokens
   'UserIntegrationGrant',
@@ -144,6 +162,7 @@ const NEVER_CREDENTIALS = [
   'SlackProjectRoutingRule',
   'ChatInstallation',
   'ChatIdentityLink',
+  'WhatsAppNumberBinding', // Meta business token; cloud owns the platform webhook
   'Invitation',
   'InviteLink',
   'WorkspaceGrant',
@@ -153,6 +172,7 @@ const NEVER_CREDENTIALS = [
   'PushSubscription',
   'MobilePushSubscription',
   'Notification', // the desktop's own inbox
+  'DeviceActiveDay',
   'DeviceVersionEvent',
   'SignupAttribution',
 ] as const
@@ -161,12 +181,20 @@ const NEVER_BILLING = [
   'BillingAccount',
   'Subscription',
   'UsageWallet',
+  // Shogo credit (SHO-572): the balance is server money, granted and spent on
+  // the workspace's home region; a desktop's copy would be a second ledger.
+  'ShogoCreditGrant',
+  // Learn rewards (SHO-573): minted by the LinkedIn callback, which also grants
+  // the credit. A desktop must never push a payout row.
+  'LearnReward',
   'UsageEvent',
   'InstanceSubscription',
   'StorageUsage',
+  // Money/metering, never synced: each region measures and bills only the
+  // workspaces it homes, so a peer's copy would just overwrite the day's peak.
+  'StorageUsageDaily',
   'VoiceCallMeter',
   'LiveSessionMeter',
-  'AgentCostMetric',
   'BudgetAlert',
   'ProxyTurn', // token accounting for billing
   'Affiliate',
@@ -184,16 +212,39 @@ const NEVER_BILLING = [
   'MarketplaceReview',
   'MarketplaceTransaction',
   'TrialRedemption', // card-backed trial, keyed by Stripe ids
+  // SHO-428: the $99 Solo Founder purchase — the checkout session, the
+  // subscription it became, `status` (active / rejected_prepaid / refunded)
+  // and the refund. Same shape as TrialRedemption: created by the Stripe
+  // webhook on the cloud and never something a desktop may claim. The pack it
+  // installs (channels, boards, agents) syncs as ordinary content; `progress`
+  // is written where the row lives, so the Course board and its gate work on a
+  // desktop but lesson progress is read from the cloud panel.
+  'CourseEnrollment',
+  // learn.shogo.ai progress and badges: per person (no workspace), written only
+  // by the cloud /api/learn routes, so a desktop reads them from the cloud.
+  'LearnLessonCompletion',
+  'LearnBadge',
   // SHO-308: the metered minutes behind `published_hosting` — the input to
   // consumeUsage, so the cloud's own accounting, never a synced row.
   'PublishedUsageMinute',
   // SHO-323: the monthly Updates charge, same shape (consumeUsage's input).
   'NativeUsageMonth',
   'NativeBuild', // per-build EAS state and the charge attached to it
+  // SHO-424: compute metering. `VmUsageHour` counts a metal VM's seconds per
+  // workspace/project/cause and is the input to consumeUsage, so like the two
+  // groups above it is the cloud's own accounting. `VmMeterCursor` is the
+  // read-modify-write guard in front of it — the (agentMs, appMs, idleMs) triple
+  // is compared and swapped so two pods of the ingesting region cannot charge
+  // the same seconds twice; a synced copy would hand that guard to a second
+  // writer. Both are produced by metal heartbeats against a host a desktop does
+  // not run, so its copies of these tables correctly stay empty.
+  'VmUsageHour',
+  'VmMeterCursor',
 ] as const
 
 const NEVER_CLOUD_PLATFORM = [
   'Instance', // the cloud's machine registry
+  'AbuseFlag', // the cloud's trust-and-safety ban record
   'SignupRiskAssessment', // the cloud's signup anti-abuse record
   'RemoteAction', // the cloud's audit trail
   'EventDelivery',
@@ -213,6 +264,10 @@ const NEVER_CLOUD_PLATFORM = [
   'NativeAppCredential',
   'NativeSigningCredential',
   'ProjectAuthConfig', // published-site auth, cloud-served
+  // SHO-417: the RBAC audit trail is a per-machine record of denials and
+  // policy changes. Syncing it would merge two machines' histories into one
+  // and make "who was denied here" unanswerable.
+  'AccessAuditEvent',
   'ProjectAuthSignIn',
   'PlatformSetting',
   'ModelProvider',
@@ -275,12 +330,34 @@ const NEVER_LIVE_CALL = [
   'HuddleWake', // which transcript line already woke the agent, for the call in progress
 ] as const
 
+// Shogo Mail: mail is received (provider webhook / IMAP poll) and sent by the
+// instance that holds the domain at its provider, and an IMAP account's password
+// must never travel. The mailbox's conversation and its messages still mirror.
+const NEVER_MAIL = [
+  'MailDomain',
+  'Mailbox',
+  'MailThread',
+  'MailMessage',
+  'MailSender',
+  'MailRule',
+  'MailSuppression',
+  'MailAccount',
+] as const
+
+// Lifecycle email is sent by the cloud to a person: the ledger is what keeps a
+// nudge or an abandoned-checkout mail from going out twice, so it is the cloud's
+// own delivery record, keyed on a user id and carrying no workspace content. A
+// desktop sends none of this mail and has nothing to replay from the rows.
+const NEVER_LIFECYCLE_EMAIL = ['LifecycleEmailSend'] as const
+
 const NEVER_REASONS: Array<[readonly string[], string]> = [
   [NEVER_CREDENTIALS, 'credentials, sign-in or identity linkage'],
   [NEVER_BILLING, 'billing, metering or marketplace money'],
   [NEVER_CLOUD_PLATFORM, 'cloud platform data (registry, events, social, evals)'],
   [NEVER_MACHINE_LOCAL, 'machine-local run state or derived index'],
   [NEVER_LIVE_CALL, 'live call signalling state'],
+  [NEVER_MAIL, 'mail is served by the instance that holds the domain at its provider'],
+  [NEVER_LIFECYCLE_EMAIL, 'the cloud\'s lifecycle-email delivery ledger'],
 ]
 
 /** `Model → why it never leaves the machine`. */
@@ -329,6 +406,9 @@ export const UNIQUE_SAFE: ReadonlySet<string> = new Set([
   // The account whose Personal this is (SHO-285 Update 2): one user id, the same
   // on both sides, so two devices cannot collide on it.
   'Workspace.personalOwnerId',
+  // A subagent run id (`a-<label>-<hex>`), minted per run by the machine that
+  // ran it, so two desktops cannot collide (SHO-590).
+  'AgentCostMetric.agentRunId',
 ])
 
 /** Values the cloud must rewrite on the way in, because they are globally unique. */

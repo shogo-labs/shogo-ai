@@ -13,9 +13,8 @@
  * `--ide-*` variables from, so hosts stop wrapping by hand.
  */
 
-import { Suspense, lazy, useState, type ReactNode } from "react"
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -32,6 +31,21 @@ import { FilePreview } from "../project/panels/ide/FilePreview"
 import { DEFAULT_SETTINGS, type EditorSettings } from "../project/panels/ide/types"
 import { languageFor } from "../project/panels/ide/workspace/language"
 import type { FileViewKind } from "./file-view-kind"
+import { API_URL } from "../../lib/api-url"
+import {
+  MAX_SLIDES_BYTES_NATIVE,
+  SLIDES_RENDER_TIMEOUT_MS,
+  fetchSlidesBytes,
+  parseSlidesViewerMessage,
+  parseDocumentViewerMessage,
+  slidesChunkMessages,
+  slidesPreviewErrorText,
+  slidesViewerUrl,
+  documentViewerUrl,
+  unsupportedPresentationMessage,
+  unsupportedDocumentMessage,
+} from "../project/panels/ide/slides-viewer-protocol"
+import { Spinner } from '@/components/ui/spinner'
 
 type MonacoNs = typeof import("monaco-editor")
 
@@ -73,6 +87,12 @@ export interface FileContentViewProps {
   download?: ReactNode
   /** Copy for the binary fallback, when the host says it differently. */
   binaryMessage?: string
+  /** A renderer failed; the host may show extracted text instead. */
+  onPreviewError?: (message: string) => void
+  /** A deck's bytes the host already read (native: a workspace file). */
+  slidesBytes?: ArrayBuffer
+  /** A Word document's bytes the host already read (native: a workspace file). */
+  documentBytes?: ArrayBuffer
   testID?: string
 }
 
@@ -101,36 +121,65 @@ export function FileContentView({
   nativeImage,
   download,
   binaryMessage = "No preview for this file type.",
+  onPreviewError,
+  slidesBytes,
+  documentBytes,
   testID,
 }: FileContentViewProps) {
   if (kind === "binary") {
+    // A `.key` / `.ppt` / `.odp` holds slides we cannot render; a `.doc` /
+    // `.odt` / `.rtf` holds text we cannot render. Say what it is and what to
+    // do, rather than "no preview for this file type" (SHO-426, SHO-467).
+    const msg =
+      unsupportedPresentationMessage(name) ??
+      unsupportedDocumentMessage(name) ??
+      binaryMessage
     return (
-      <BinaryFallback message={binaryMessage} download={download} url={url} name={name} testID={testID} />
+      <BinaryFallback
+        message={msg}
+        download={download}
+        url={url}
+        name={name}
+        testID={testID}
+      />
     )
   }
 
   if (kind === "markdown") {
+    const body = (
+      <MarkdownBody
+        value={text}
+        name={name}
+        pathKey={pathKey ?? viewerPathKey(path ?? name)}
+        language={language ?? "markdown"}
+        readOnly={readOnly}
+        themeMode={themeMode}
+        settings={settings}
+        editorTheme={editorTheme}
+        mdMode={mdMode}
+        onMdModeChange={onMdModeChange}
+        onChange={onChange}
+        onCursor={onCursor}
+        onEditorMount={onEditorMount}
+      />
+    )
+    // A phone renders RN primitives all the way down: a `<div>` has no native
+    // view config either, and the `.shogo-ide` palette it opens only exists in
+    // the DOM (SHOGO-ANDROID-1A / SHOGO-IOS-V).
+    if (Platform.OS !== "web") {
+      return (
+        <View className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden" testID={testID}>
+          {body}
+        </View>
+      )
+    }
     return (
       <div
         className="shogo-ide flex h-full min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden"
         data-theme={themeMode}
         data-testid={testID}
       >
-        <MarkdownBody
-          value={text}
-          name={name}
-          pathKey={pathKey ?? viewerPathKey(path ?? name)}
-          language={language ?? "markdown"}
-          readOnly={readOnly}
-          themeMode={themeMode}
-          settings={settings}
-          editorTheme={editorTheme}
-          mdMode={mdMode}
-          onMdModeChange={onMdModeChange}
-          onChange={onChange}
-          onCursor={onCursor}
-          onEditorMount={onEditorMount}
-        />
+        {body}
       </div>
     )
   }
@@ -162,6 +211,32 @@ export function FileContentView({
     if (kind === "image" && nativeImage) return <>{nativeImage}</>
     if (kind === "pdf" && url) return <NativePdf url={url} name={name} testID={testID} />
     if (kind === "video" && url) return <NativeVideo url={url} download={download} testID={testID} />
+    if (kind === "slides" && (url || slidesBytes)) {
+      return (
+        <NativeOffice
+          kind="slides"
+          url={url}
+          bytes={slidesBytes}
+          name={name}
+          themeMode={themeMode}
+          download={download}
+          testID={testID}
+        />
+      )
+    }
+    if (kind === "document" && (url || documentBytes)) {
+      return (
+        <NativeOffice
+          kind="document"
+          url={url}
+          bytes={documentBytes}
+          name={name}
+          themeMode={themeMode}
+          download={download}
+          testID={testID}
+        />
+      )
+    }
     return (
       <BinaryFallback message={binaryMessage} download={download} url={url} name={name} testID={testID} />
     )
@@ -179,7 +254,7 @@ export function FileContentView({
       data-theme={themeMode}
       data-testid={testID}
     >
-      <FilePreview kind={kind} url={url} name={name} path={path ?? name} />
+      <FilePreview kind={kind} url={url} name={name} path={path ?? name} onError={onPreviewError} />
     </div>
   )
 }
@@ -220,19 +295,28 @@ function MarkdownBody({
     onMdModeChange?.(next)
   }
   const sourceLabel = readOnly ? "Source" : "Edit"
+  // The web tabs sit inside `.shogo-ide`, so they read the IDE palette. A phone
+  // has no `--ide-*` variables and uses the app's own theme tokens.
+  const webTabClass = (active: boolean) =>
+    `rounded px-2 py-0.5 text-[12px] ${
+      active ? "bg-[color:var(--ide-active)] text-[color:var(--ide-text)]" : "text-[color:var(--ide-muted)]"
+    }`
+  const nativeTabClass = (active: boolean) => `rounded px-2 py-0.5 ${active ? "bg-muted" : ""}`
+  const nativeTabTextClass = (active: boolean) =>
+    `text-[12px] ${active ? "text-foreground" : "text-muted-foreground"}`
 
-  const tabs = (
+  // The web tabs are real DOM buttons; a phone gets Pressable + Text. A raw
+  // `<button>` inside a `<View>` has no native view config, so rendering a
+  // Markdown file crashed the app with "View config getter callback for
+  // component `button`" (SHOGO-ANDROID-1A / SHOGO-IOS-V).
+  const webTabs = (
     <>
       <button
         type="button"
         data-testid="ide-md-mode-preview"
         aria-pressed={mode === "preview"}
         onClick={() => select("preview")}
-        className={`rounded px-2 py-0.5 text-[12px] ${
-          mode === "preview"
-            ? "bg-[color:var(--ide-active)] text-[color:var(--ide-text)]"
-            : "text-[color:var(--ide-muted)]"
-        }`}
+        className={webTabClass(mode === "preview")}
       >
         Preview
       </button>
@@ -241,21 +325,40 @@ function MarkdownBody({
         data-testid={readOnly ? "file-view-md-mode-source" : "ide-md-mode-edit"}
         aria-pressed={mode === "edit"}
         onClick={() => select("edit")}
-        className={`rounded px-2 py-0.5 text-[12px] ${
-          mode === "edit"
-            ? "bg-[color:var(--ide-active)] text-[color:var(--ide-text)]"
-            : "text-[color:var(--ide-muted)]"
-        }`}
+        className={webTabClass(mode === "edit")}
       >
         {sourceLabel}
       </button>
     </>
   )
 
+  const nativeTabs = (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: mode === "preview" }}
+        onPress={() => select("preview")}
+        testID="ide-md-mode-preview"
+        className={nativeTabClass(mode === "preview")}
+      >
+        <Text className={nativeTabTextClass(mode === "preview")}>Preview</Text>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: mode === "edit" }}
+        onPress={() => select("edit")}
+        testID={readOnly ? "file-view-md-mode-source" : "ide-md-mode-edit"}
+        className={nativeTabClass(mode === "edit")}
+      >
+        <Text className={nativeTabTextClass(mode === "edit")}>{sourceLabel}</Text>
+      </Pressable>
+    </>
+  )
+
   if (Platform.OS !== "web") {
     return (
       <View className="min-h-0 flex-1">
-        <View className="flex-row items-center gap-1 border-b border-border px-2 py-1">{tabs}</View>
+        <View className="flex-row items-center gap-1 border-b border-border px-2 py-1">{nativeTabs}</View>
         <ScrollView className="min-h-0 flex-1" contentContainerStyle={{ padding: 12 }}>
           {mode === "edit" ? (
             <Text selectable className="font-mono text-xs leading-5 text-foreground">
@@ -272,7 +375,7 @@ function MarkdownBody({
   return (
     <>
       <div className="flex items-center gap-1 border-b border-[color:var(--ide-border)] px-2 py-1">
-        {tabs}
+        {webTabs}
       </div>
       {mode === "edit" ? (
         <div className="min-h-0 flex-1">
@@ -407,7 +510,7 @@ function NativeVideo({
       }}
     >
       {size.width > 0 && size.height > 0 ? (
-        <Suspense fallback={<ActivityIndicator className="mt-6" />}>
+        <Suspense fallback={<Spinner className="mt-6" />}>
           <NativeVideoView
             url={url}
             width={size.width}
@@ -416,7 +519,7 @@ function NativeVideo({
           />
         </Suspense>
       ) : (
-        <ActivityIndicator className="mt-6" />
+        <Spinner className="mt-6" />
       )}
     </View>
   )
@@ -473,7 +576,7 @@ function DownloadControl({ url, name }: { url: string; name: string }) {
       testID="file-view-download"
       className="flex-row items-center gap-2 rounded-md bg-primary px-3 py-2 active:opacity-90"
     >
-      {busy ? <ActivityIndicator size="small" color="#fff" /> : <Download size={14} color="#fff" />}
+      {busy ? <Spinner className="text-primary-foreground" tone="onPrimary" size="small" /> : <Download size={14} />}
       <Text className="text-sm font-semibold text-primary-foreground">Download</Text>
     </Pressable>
   )
@@ -489,5 +592,145 @@ function NativePdf({ url, name, testID }: { url: string; name: string; testID?: 
       testID={testID ?? "file-view-pdf"}
       accessibilityLabel={name}
     />
+  )
+}
+
+/**
+ * An office document on a phone: the same viewer page the web app frames, in a
+ * WebView (SHO-426 slides, SHO-467 documents). iOS QuickLook / system viewers
+ * are deliberately not used — one renderer keeps iOS and Android identical, and
+ * the page keeps its opaque origin from the CSP header.
+ *
+ * The WebView cannot be handed an ArrayBuffer, so the bytes go over the bridge
+ * as base64 chunks once the page says it is listening.
+ */
+function NativeOffice({
+  kind,
+  url,
+  bytes: given,
+  name,
+  themeMode,
+  download,
+  testID,
+}: {
+  kind: "slides" | "document"
+  url?: string | null
+  bytes?: ArrayBuffer
+  name: string
+  themeMode: "dark" | "light"
+  download?: ReactNode
+  testID?: string
+}) {
+  const WebView = require("react-native-webview").default
+  const frameRef = useRef<{ injectJavaScript: (script: string) => void } | null>(null)
+  const bytesRef = useRef<ArrayBuffer | null>(null)
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading")
+  const [message, setMessage] = useState<string | null>(null)
+
+  const viewerUri = kind === "slides" ? slidesViewerUrl(API_URL) : documentViewerUrl(API_URL)
+  const receiveFunc = kind === "slides" ? "__shogoSlidesReceive" : "__shogoDocReceive"
+  const parseMessage = kind === "slides" ? parseSlidesViewerMessage : parseDocumentViewerMessage
+  const testIdBase = kind === "slides" ? "file-view-slides" : "file-view-document"
+
+  useEffect(() => {
+    let cancelled = false
+    setState("loading")
+    setMessage(null)
+    if (given) {
+      bytesRef.current = given
+      return () => {
+        cancelled = true
+      }
+    }
+    bytesRef.current = null
+    if (!url) {
+      setState("error")
+      setMessage(`Could not open ${name}`)
+      return () => {
+        cancelled = true
+      }
+    }
+    fetchSlidesBytes(url, { maxBytes: MAX_SLIDES_BYTES_NATIVE })
+      .then((bytes) => {
+        if (!cancelled) bytesRef.current = bytes
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setState("error")
+        setMessage(slidesPreviewErrorText(error, name))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [url, given, name])
+
+  // A document that never reports back must not leave a dead frame.
+  useEffect(() => {
+    if (state !== "loading") return
+    const timer = setTimeout(() => {
+      setState((current) => (current === "loading" ? "error" : current))
+      setMessage((current) => current ?? `Could not render ${name}.`)
+    }, SLIDES_RENDER_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [state, name])
+
+  const sendFile = useCallback(() => {
+    const bytes = bytesRef.current
+    const frame = frameRef.current
+    if (!bytes || !frame) return
+    for (const chunk of slidesChunkMessages(name, themeMode, new Uint8Array(bytes))) {
+      frame.injectJavaScript(`window.${receiveFunc}(${JSON.stringify(JSON.stringify(chunk))});true;`)
+    }
+  }, [name, themeMode, receiveFunc])
+
+  if (state === "error") {
+    return (
+      <View
+        className="flex-1 items-center justify-center gap-2 px-6 py-8"
+        testID={testID ?? testIdBase}
+      >
+        <Text className="text-center text-sm text-foreground">{message ?? `Could not render ${name}.`}</Text>
+        {download ? (
+          <Text className="text-center text-[11px] text-muted-foreground">
+            Use Download to save it and open it in its own app.
+          </Text>
+        ) : null}
+        {download}
+      </View>
+    )
+  }
+
+  return (
+    <View className="flex-1 bg-background" testID={testID ?? testIdBase}>
+      <WebView
+        ref={(instance: unknown) => {
+          frameRef.current = (instance as { injectJavaScript: (script: string) => void } | null) ?? null
+        }}
+        source={{ uri: viewerUri }}
+        style={{ flex: 1 }}
+        javaScriptEnabled
+        accessibilityLabel={name}
+        testID={`${testIdBase}-webview`}
+        onMessage={(event: { nativeEvent?: { data?: unknown } }) => {
+          const parsed = parseMessage(event?.nativeEvent?.data)
+          if (!parsed) return
+          if (parsed.type === "ready") {
+            sendFile()
+            return
+          }
+          if (parsed.type === "rendered") {
+            setState("ready")
+            return
+          }
+          setState("error")
+          setMessage(parsed.message)
+        }}
+      />
+      {state === "loading" ? (
+        <View className="absolute inset-0 items-center justify-center" pointerEvents="none">
+          <Spinner />
+        </View>
+      ) : null}
+    </View>
   )
 }

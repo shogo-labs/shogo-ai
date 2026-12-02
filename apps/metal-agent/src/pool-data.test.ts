@@ -26,11 +26,17 @@ import { join } from 'path'
 import { config } from './config'
 import { MetalWarmPool, type AssignedVm } from './pool'
 import { M, metrics } from './metrics'
+import type { ArchiveBody } from './archive-body'
 import type { DataLineage, DataWriteOutcome } from './project-data-archive'
 import type { FirecrackerVMManager } from './firecracker-vm-manager'
 import type { SnapshotStore } from './snapshot-store'
 
 const HANDLE = { id: 'vm-1', agentUrl: 'http://10.0.0.9:8080', guestIp: '10.0.0.9' } as any
+
+/** The bytes a seam handed back — a spooled file, or memory for a legacy caller. */
+async function bytesOf(body: ArchiveBody): Promise<Uint8Array> {
+  return body instanceof Uint8Array ? body : new Uint8Array(await body.arrayBuffer())
+}
 
 interface RecordedUpload {
   projectId: string
@@ -45,10 +51,12 @@ class TestPool extends MetalWarmPool {
 
   protected override async uploadDataGuarded(
     projectId: string,
-    bytes: Uint8Array,
+    bytes: ArchiveBody,
     opts: { lineage: DataLineage; preserveOnRefusal?: boolean },
   ): Promise<DataWriteOutcome> {
-    this.uploads.push({ projectId, bytes, opts })
+    // Read the spool while it is still on disk: the upload caller unlinks it as
+    // soon as this returns.
+    this.uploads.push({ projectId, bytes: await bytesOf(bytes), opts })
     if (this.uploadDelayMs) await Bun.sleep(this.uploadDelayMs)
     return this.outcome
   }
@@ -133,7 +141,9 @@ describe('pool writable-state durability', () => {
       expect(calls[0].url).toBe('http://10.0.0.9:8080/pool/export-data')
       expect(calls[0].init.method).toBe('POST')
       expect(calls[0].init.headers.Authorization).toBe('Bearer secret-token')
-      expect(out).toEqual({ bytes: new Uint8Array([1, 2, 3]), tag: 'tag-1' })
+      const exported = out as { body: ArchiveBody; tag: string | null }
+      expect(await bytesOf(exported.body)).toEqual(new Uint8Array([1, 2, 3]))
+      expect(exported.tag).toBe('tag-1')
     })
 
     test('echoes a known tag back so the guest can answer 304', async () => {
@@ -475,6 +485,82 @@ describe('pool writable-state durability', () => {
 
       expect(a.dataExportFailures).toBe(0)
       expect(a.dataExportRetryAfter).toBeUndefined()
+    })
+  })
+
+  /**
+   * A database the guest cannot snapshot (SHO-541).
+   *
+   * Samsara's EU VM answered `database disk image is malformed` on every export
+   * for four days and nobody saw it: the host treated it like any other 500,
+   * retried, and moved on. Named, it is a state the VM carries, the fleet
+   * graphs count, and rotation can reason about.
+   */
+  describe('a guest that cannot snapshot its database', () => {
+    const NAMED = {
+      error: 'Could not snapshot the project database: database disk image is malformed',
+      code: 'sqlite_snapshot_failed',
+    }
+
+    function guestAnswersSnapshotFailure(): void {
+      globalThis.fetch = mock(
+        async () => Response.json(NAMED, { status: 500 }),
+      ) as any
+    }
+
+    test('is recorded on the VM and reported once, with the project id and the message', async () => {
+      const pool = makePool(dir)
+      guestAnswersSnapshotFailure()
+      const a = pool.add('samsara')
+
+      const before = metrics.snapshot().counters[M.dataSnapshotFailed] ?? 0
+      await pool.exportAllProjectData()
+      expect(a.dataSnapshotFailure).toMatchObject({
+        code: 'sqlite_snapshot_failed',
+        attempts: 1,
+      })
+      expect(a.dataSnapshotFailure!.message).toContain('database disk image is malformed')
+      expect((metrics.snapshot().counters[M.dataSnapshotFailed] ?? 0) - before).toBe(1)
+
+      // Retries accumulate on the same streak: same `since`, more attempts, and
+      // no second alert.
+      const since = a.dataSnapshotFailure!.since
+      a.dataExportRetryAfter = Date.now() - 1
+      await pool.exportAllProjectData()
+      expect(a.dataSnapshotFailure).toMatchObject({ attempts: 2, since })
+      expect((metrics.snapshot().counters[M.dataSnapshotFailed] ?? 0) - before).toBe(1)
+
+      // And it is on the status the control plane and the UI read.
+      expect(pool.getProjectStatus('samsara').dataSnapshot).toMatchObject({
+        code: 'sqlite_snapshot_failed',
+        attempts: 2,
+      })
+    })
+
+    test('a snapshot that succeeds again clears it', async () => {
+      const pool = makePool(dir)
+      guestAnswersSnapshotFailure()
+      const a = pool.add('recovering')
+      await pool.exportAllProjectData()
+      expect(a.dataSnapshotFailure).toBeDefined()
+
+      guestReturns(new Uint8Array([1]), '"fresh"')
+      a.dataExportRetryAfter = Date.now() - 1
+      await pool.exportAllProjectData()
+
+      expect(a.dataSnapshotFailure).toBeUndefined()
+      expect(pool.getProjectStatus('recovering').dataSnapshot).toBeUndefined()
+    })
+
+    test('a plain 500 is NOT mistaken for a snapshot failure', async () => {
+      // The named code is the only thing that makes this a permanent database
+      // condition; an unlabelled 500 stays an ordinary transient failure.
+      const pool = makePool(dir)
+      globalThis.fetch = mock(async () => new Response('boom', { status: 500 })) as any
+      const a = pool.add('noisy')
+      await pool.exportAllProjectData()
+      expect(a.dataSnapshotFailure).toBeUndefined()
+      expect(a.dataExportFailures).toBe(1)
     })
   })
 })

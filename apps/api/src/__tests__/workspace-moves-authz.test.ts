@@ -435,6 +435,93 @@ describe('SEC-18: a move is confined to the authorised workspace', () => {
   })
 })
 
+// ── SHO-631: a destination workspace is only one the caller administers ────
+
+describe('SEC-631: a move may only land in a workspace the caller owns or administers', () => {
+  const onlyMember = { workspace: 'ws-member-631' }
+
+  beforeAll(async () => {
+    await prisma.workspace.create({
+      data: { id: onlyMember.workspace, name: 'I am only a member here', slug: 'member-631', kind: 'team' } as any,
+    })
+    await prisma.member.create({
+      data: { userId: mine.user, workspaceId: onlyMember.workspace, role: 'member' } as any,
+    })
+  })
+
+  test('the picker lists the workspaces the caller administers, and nothing else', async () => {
+    // The picker is answered by the instance that holds the workspaces, from its
+    // own membership list — never delegated onwards (a receiving instance that
+    // delegated answered `[]`, see the QA gate spec).
+    const res = await call('/targets', {})
+    expect(res.status).toBe(200)
+    const ids = (res.json.workspaces as Array<{ workspaceId: string }>).map((workspace) => workspace.workspaceId)
+    expect(ids).toContain(mine.workspace)
+    expect(ids).not.toContain(victim.workspace)
+    // A workspace they are only a member of would 403 at plan time: not offered.
+    expect(ids).not.toContain(onlyMember.workspace)
+
+    // ... and the same answer whatever direction the caller says it is moving in.
+    const other = await call('/targets', { direction: 'cloud_to_desktop' })
+    expect((other.json.workspaces as Array<{ workspaceId: string }>).map((row) => row.workspaceId)).toEqual(ids)
+  })
+
+  test('describe refuses someone else’s workspace, and a member’s own by role', async () => {
+    // Refused by the route's own `workspace:move` check on the *destination*
+    // before `assertTargetAccess` is reached, so the code is the authz layer's
+    // denial — either way it is a 403 that names nothing about the workspace.
+    for (const workspaceId of [victim.workspace, onlyMember.workspace]) {
+      const res = await call('/targets/describe', { workspaceId })
+      expect({ workspaceId, status: res.status }).toEqual({ workspaceId, status: 403 })
+      expect(typeof res.json.error.code).toBe('string')
+      expect(res.json.workspaceId).toBeUndefined()
+      expect(res.json.name).toBeUndefined()
+      expect(res.json.usedBytes).toBeUndefined()
+    }
+
+    const own = await call('/targets/describe', { workspaceId: mine.workspace })
+    expect(own.status).toBe(200)
+    expect(own.json.workspaceId).toBe(mine.workspace)
+    expect(own.json.name).toBe(mine.workspace)
+    expect(Array.isArray(own.json.projectNames)).toBe(true)
+  })
+
+  test('planning into a workspace they do not administer is refused before anything is read', async () => {
+    // Authorising `workspace:move` on the source passes (they own it); the
+    // destination check is what has to stop it.
+    const selection = { mode: 'selected' as const, conversationIds: [] as string[], projectIds: [mine.project] }
+    for (const targetWorkspaceId of [victim.workspace, onlyMember.workspace]) {
+      const res = await call('/plan', {
+        workspaceId: mine.workspace,
+        direction: 'desktop_to_cloud',
+        targetWorkspaceId,
+        selection,
+      })
+      expect({ targetWorkspaceId, status: res.status }).toEqual({ targetWorkspaceId, status: 403 })
+      expect(res.json.error.code).toBe('workspace_move_target_forbidden')
+    }
+  })
+
+  test('/receive/init attaches to an authorised target and writes no membership of its own', async () => {
+    const before = await prisma.member.count({ where: { workspaceId: mine.workspace } })
+    const attached = await call('/receive/init', {
+      sourceWorkspaceId: victim.workspace,
+      targetWorkspaceId: mine.workspace,
+    })
+    expect(attached.status).toBe(201)
+    expect(attached.json.workspaceId).toBe(mine.workspace)
+    // No second Member row, and no new workspace either.
+    expect(await prisma.member.count({ where: { workspaceId: mine.workspace } })).toBe(before)
+
+    const refused = await call('/receive/init', {
+      sourceWorkspaceId: mine.workspace,
+      targetWorkspaceId: victim.workspace,
+    })
+    expect(refused.status).toBe(403)
+    expect(await prisma.member.count({ where: { workspaceId: victim.workspace, userId: mine.user } })).toBe(0)
+  })
+})
+
 afterAll(async () => {
   server.stop(true)
   await prisma.$disconnect()

@@ -26,6 +26,31 @@ export {
 } from './workspace-root-sync'
 
 export {
+  WORKSPACE_ROOT_SECRETS_VERSION,
+  WORKSPACE_ROOT_SECRETS_MAX_BYTES,
+  WORKSPACE_ROOT_SECRETS_MAX_PAYLOAD_BYTES,
+  WORKSPACE_ROOT_SECRETS_MAX_FILES,
+  WORKSPACE_ROOT_SECRETS_MAX_SLOTS,
+  WORKSPACE_ROOT_SECRET_MAX_FILE_BYTES,
+  WORKSPACE_SECRET_SLOT_ROOT,
+  applyWorkspaceSecretSlot,
+  collectWorkspaceSecretSlot,
+  emptyWorkspaceRootSecrets,
+  flushWorkspaceRootSecrets,
+  isWorkspaceSecretFile,
+  isWorkspaceSecretSlot,
+  restoreWorkspaceRootSecrets,
+  staleWorkspaceSecretNames,
+  validateWorkspaceRootSecrets,
+  workspaceRuntimeKey,
+  workspaceSecretsTag,
+  type WorkspaceRootSecrets,
+  type WorkspaceRootSecretsTransport,
+  type WorkspaceSecretFile,
+  type WorkspaceSecretSlot,
+} from './workspace-root-secrets'
+
+export {
   ZERNIO_SOCIAL_TOOLKITS,
   isZernioSocialToolkit,
   normalizeToolkitName,
@@ -158,6 +183,23 @@ export {
   ensureLfsRepoSetup,
   autoTrackLargeFiles,
   lfsPushAll,
+  lfsPushIncremental,
+  lfsObjectsInRange,
+  lfsRemoteHasObjects,
+  pushLfsObjectIds,
+  classifyLfsFailure,
+  parseLfsPointer,
+  hasLocalLfsObject,
+  localLfsObjectPath,
+  LfsPushError,
+  LfsPushRunner,
+  LFS_PUSH_CHUNK,
+  type LfsFailureReason,
+  type LfsMissingObject,
+  type LfsObjectRef,
+  type LfsPushJob,
+  type LfsPushProgress,
+  type LfsPushResult,
   lfsPull,
   lfsRemoteConfigFromEnv,
   migrateOffloadedAssetsToLfs,
@@ -165,12 +207,48 @@ export {
   DEFAULT_LFS_BUDGET_GB,
   lfsBudgetBytes,
   lfsOverBudget,
-  pruneLfsBudget,
+  lfsPushedTips,
+  evictLfsOverBudget,
+  type LfsEvictionResult,
+  lfsStats,
+  resetLfsStats,
+  type LfsStats,
+  withLfsLock,
+  listLocalLfsObjects,
+  lfsStoreBytes,
+  lfsObjectsDir,
+  headLfsObjectIds,
+  readManagedAttributePaths,
   type LfsRemoteConfig,
+  lfsTrackedPaths,
+  lfsPointerText,
+  findLfsPointerFiles,
+  materializeLfsPointersFromStore,
+  lfsObjectStoreFromEnv,
+  openLfsObjectStream,
+  etagMatches,
+  type LfsObjectStore,
+  type LfsPointerFile,
+  type LfsMaterializeResult,
+  type LfsObjectReadResult,
 } from './lfs'
 
 export {
+  S3_MULTIPART_THRESHOLD_BYTES,
+  S3_MULTIPART_PART_BYTES,
+  objectExists,
+  putFileToObjectStore,
+  headObject,
+  stampObjectMetadata,
+  isObjectNotFound,
+  type S3ObjectStore,
+} from './s3-object'
+
+export {
   isShogoRuntimeState,
+  isShogoStatePath,
+  isShogoRuntimeSubtree,
+  SHOGO_RUNTIME_SUBTREES,
   toPosixPath,
   directorySizeBytes,
   resolveGitDir,
@@ -179,7 +257,9 @@ export {
   isRepairInProgress,
   acquireRepairLock,
   buildShogoExcludeBlock,
+  buildShogoGitHubExcludeBlock,
   ensureShogoExcludes,
+  ensureShogoGitHubExcludes,
   untrackShogoStatePaths,
   prepareCheckpointRepo,
   stripShogoLfsRules,
@@ -187,6 +267,9 @@ export {
   SHOGO_EXCLUDE_HEADER,
   SHOGO_EXCLUDE_FOOTER,
   SHOGO_EXCLUDE_LINES,
+  SHOGO_GITHUB_EXCLUDE_HEADER,
+  SHOGO_GITHUB_EXCLUDE_FOOTER,
+  SHOGO_GITHUB_EXCLUDE_LINES,
   type UntrackResult,
 } from './shogo-state-paths'
 
@@ -253,6 +336,20 @@ export {
 } from './self-assign'
 
 export {
+  assertStandaloneEnv,
+  isInKubernetes,
+  isStandalone,
+  isTruthyEnv,
+  logNoApiUrlOnce,
+  logStandaloneOnce,
+  parseAgentModelPin,
+  pinnedAgentModel,
+  resolveApiUrl,
+  StandaloneConfigError,
+  type AgentModelPin,
+} from './standalone'
+
+export {
   createRuntimeApp,
   type RuntimeAppConfig,
   type RuntimeState,
@@ -279,7 +376,6 @@ export {
   usesMetroBundler,
   stackSeedsItself,
   isDockerTechStack,
-  getMinimumInstanceSize,
   getDeclaredPorts,
   type StackTarget,
   type StackRegistryEntry,
@@ -337,6 +433,7 @@ export {
 
 export {
   isContentHashedFilename,
+  sharedStaticAssetCacheControl,
   staticAssetCacheControl,
   shouldServeSpaFallback,
 } from './static-asset-cache'
@@ -381,8 +478,10 @@ export {
   quoteLiteral,
   buildSeedSql,
   countSeedRows,
+  dropOrphanedSeedRows,
   PublishSchemaError,
   type PublishSchema,
+  type SeedOrphan,
   type SeedRelation,
   type SeedTableData,
 } from './published-schema'
@@ -399,8 +498,15 @@ export {
   publishedImageRepository,
   publishedImageRepositoryOf,
   publishedImageTag,
+  publishedImageCommitTag,
   publishedImageTagRef,
   publishedImageDigestRef,
   isDigestPinnedImageRef,
   digestOfImageRef,
 } from './published-image-ref'
+
+export {
+  WHATSAPP_GRAPH_VERSION,
+  WHATSAPP_API_BASE,
+  verifyMetaSignature,
+} from './whatsapp-graph'

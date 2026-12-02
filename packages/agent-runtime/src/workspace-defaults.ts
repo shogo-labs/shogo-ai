@@ -893,10 +893,12 @@ export function restoreMissingRuntimeTemplateFiles(dir: string): string[] {
  * this only handles the "missing entirely" case, which that function
  * deliberately skips via its `if (userSdkRange && ...)` guard).
  *
- * Resolves the template's version the same way `migrateLegacyShogoSdkPin`
- * does: strip a concrete `X.Y.Z` out of its range, or — in a dev checkout
- * where the template's own pin is the unmaterialized `workspace:*` sentinel —
- * fall back to the sibling monorepo `packages/sdk` package's version.
+ * A materialized template pins one concrete version, and that exact `X.Y.Z`
+ * is written (no caret — SHO-522: a range is re-resolved against npm on every
+ * install, which is how a broken release (2.6.1) reached apps whose image only
+ * pinned `^2.6.0`). The `workspace:*` sentinel means a dev checkout, whose only
+ * local version is the never-published `packages/sdk` placeholder, so the
+ * checkout's own line is declared as a range instead.
  */
 function ensureShogoSdkDependencyDeclared(dir: string, templatePath: string): void {
   const pkgPath = join(dir, 'package.json')
@@ -915,8 +917,17 @@ function ensureShogoSdkDependencyDeclared(dir: string, templatePath: string): vo
     if (typeof range === 'string') {
       const m = range.match(/(\d+\.\d+\.\d+)/)
       if (m) {
-        templateSdkRange = `^${m[1]}`
+        templateSdkRange = m[1]
       } else if (range.startsWith('workspace:')) {
+        // Source (unmaterialized) template — a dev checkout, where the only
+        // local version is `packages/sdk`'s development placeholder. That
+        // version was never published (the release stamps the tag's version
+        // into the tarball, so the v2.6.1 tree still says `1.7.0`), so pinning
+        // it bare fails the install with ETARGET; `latest` is no better, it
+        // jumps a major to a release this checkout was never tested against.
+        // Keep the checkout's own line as a range — it resolves to a published
+        // version in that line. Installed images never reach this branch, their
+        // template is already materialized exact.
         try {
           const repoSdkPkg = JSON.parse(
             readFileSync(join(templatePath, '..', '..', 'packages', 'sdk', 'package.json'), 'utf-8'),
@@ -983,9 +994,12 @@ export function seedRuntimeTemplate(dir: string): boolean {
 
 /**
  * A dev checkout's template pins `@shogo-ai/sdk` to `workspace:*`, which no
- * `bun install` outside the monorepo can resolve. Rewrite it to the sibling
- * `packages/sdk` version, as `migrateLegacyShogoSdkPin` does for existing
- * workspaces. Shipped templates are already materialized, so this no-ops.
+ * `bun install` outside the monorepo can resolve. A materialized template's own
+ * concrete pin is written exactly — never `^X.Y.Z` (SHO-522), the same rule as
+ * `scripts/materialize-runtime-template.ts` and
+ * `ensureShogoSdkDependencyDeclared`: the SDK a pod installs must be the one its
+ * image was released with. A shipped template is already materialized, so the
+ * sentinel only appears in a source checkout, whose own line is kept as a range.
  */
 function materializeWorkspaceSdkPin(dir: string, templatePath: string): void {
   const pkgPath = join(dir, 'package.json')
@@ -996,12 +1010,29 @@ function materializeWorkspaceSdkPin(dir: string, templatePath: string): void {
     pkgJson = JSON.parse(raw)
   } catch { return }
   if (!pkgJson.dependencies?.['@shogo-ai/sdk']?.startsWith('workspace:')) return
-  let version: string | undefined
+
+  // A concrete template pin is the version that template's own node_modules
+  // was built against, so write it exactly. The `workspace:*` sentinel means a
+  // dev checkout (a shipped template is always materialized), whose only local
+  // version is `packages/sdk`'s development placeholder: never published, so a
+  // bare pin of it fails `bun install` with ETARGET, and `latest` jumps a major
+  // to a release this checkout was never tested against. Keep the checkout's
+  // own line as a range, which resolves to a published version in that line.
+  let pin: string | undefined
   try {
-    version = JSON.parse(readFileSync(join(templatePath, '..', '..', 'packages', 'sdk', 'package.json'), 'utf-8')).version
-  } catch { return }
-  if (typeof version !== 'string') return
-  pkgJson.dependencies['@shogo-ai/sdk'] = `^${version}`
+    const range = JSON.parse(readFileSync(join(templatePath, 'package.json'), 'utf-8')).dependencies?.['@shogo-ai/sdk']
+    pin = typeof range === 'string' ? range.match(/(\d+\.\d+\.\d+)/)?.[1] : undefined
+  } catch { /* template missing — fall through to the checkout's own line */ }
+  if (!pin) {
+    try {
+      const repoSdkVersion = JSON.parse(
+        readFileSync(join(templatePath, '..', '..', 'packages', 'sdk', 'package.json'), 'utf-8'),
+      ).version
+      if (typeof repoSdkVersion !== 'string') return
+      pin = `^${repoSdkVersion}`
+    } catch { return }
+  }
+  pkgJson.dependencies['@shogo-ai/sdk'] = pin
   writeFileSync(pkgPath, JSON.stringify(pkgJson, null, 2) + (raw.endsWith('\n') ? '\n' : ''))
 }
 
@@ -1009,21 +1040,67 @@ function materializeWorkspaceSdkPin(dir: string, templatePath: string): void {
 // Tech Stack Seeding
 // ---------------------------------------------------------------------------
 
-function getTechStacksBasePath(): string {
-  const candidates = [
-    join(__dirname, '..', 'tech-stacks'),
-    join(__dirname, 'tech-stacks'),
-    join(__dirname, '..', '..', '..', 'tech-stacks'),
-    '/app/tech-stacks',
-  ]
+/**
+ * Where `tech-stacks/` lives on disk. Candidate order:
+ *
+ *  1. `join(__dirname, '..', 'tech-stacks')` — Cloud (`/app/tech-stacks` is
+ *     that layout's resolved path too) and the Desktop JS-bundle layout
+ *     (`resources/bundle/agent-runtime.js` → `resources/tech-stacks`).
+ *  2. `join(dirname(process.execPath), '..', 'tech-stacks')` — the Desktop
+ *     compiled-binary layout. Inside a `bun build --compile` executable
+ *     `__dirname` is the *build machine's* source path, so candidate 1
+ *     misses and every stack resolved to `null` (SHO-655: Astro/Remotion
+ *     projects fell back to Vite and Publish failed with "Vite is not
+ *     installed in the project"). `process.execPath` is the real binary
+ *     (`resources/bundle/agent-runtime`) and `resources/tech-stacks` is its
+ *     sibling — same shape as `resolveCanvasBridgePath()`.
+ *  3. Source-tree layouts (`packages/agent-runtime/tech-stacks`).
+ *
+ * Injectable only so tests can exercise the compiled-binary layout without
+ * being one.
+ */
+export function getTechStacksBasePath(
+  {
+    moduleDir = __dirname,
+    execPath = process.execPath,
+  }: { moduleDir?: string; execPath?: string } = {},
+): string {
+  // `path.join` normalises `/$bunfs/..` away into `/`, so a candidate built
+  // from a virtual `__dirname` stops looking virtual. Drop those candidates
+  // up front instead of classifying the joined result.
+  const moduleCandidates = isBunVirtualPath(moduleDir)
+    ? []
+    : [
+        join(moduleDir, '..', 'tech-stacks'),
+        join(moduleDir, 'tech-stacks'),
+        join(moduleDir, '..', '..', '..', 'tech-stacks'),
+      ]
+  const execCandidates: string[] = []
+  try {
+    if (execPath && !isBunVirtualPath(execPath)) {
+      execCandidates.push(
+        join(dirname(execPath), '..', 'tech-stacks'),
+        join(dirname(execPath), 'tech-stacks'),
+      )
+    }
+  } catch { /* execPath unavailable on an exotic host */ }
+  const candidates = [...moduleCandidates, '/app/tech-stacks', ...execCandidates]
   for (const p of candidates) {
     if (existsSync(p)) return p
   }
-  return join(__dirname, '..', 'tech-stacks')
+  // Nothing found: name a path the user can actually look at. Inside a
+  // `bun build --compile` executable `__dirname` is Bun's in-memory bundle
+  // root (`/$bunfs`), not a directory anyone can inspect, so reporting that
+  // would point a debugger at the wrong tree.
+  return execCandidates[0] ?? moduleCandidates[0] ?? '/app/tech-stacks'
 }
 
-export function getTechStackPath(stackId: string): string | null {
-  const base = getTechStacksBasePath()
+/** Paths inside Bun's compiled-binary virtual filesystem, not on real disk. */
+function isBunVirtualPath(p: string): boolean {
+  return /^\/(\$bunfs|_MEMFS)(\/|$)/.test(p) || /^[A-Za-z]:[\\/]~BUN([\\/]|$)/i.test(p)
+}
+
+export function getTechStackPath(stackId: string, base = getTechStacksBasePath()): string | null {
   const stackDir = join(base, stackId)
   if (existsSync(join(stackDir, 'stack.json'))) return stackDir
   return null
@@ -1071,13 +1148,6 @@ export interface TechStackMeta {
      * it, and callers must not assume it is honoured.
      */
     vmClass?: 'standard' | 'docker'
-    /**
-     * Smallest `InstanceSizeName` (see `apps/api/src/config/instance-sizes.ts`)
-     * this stack should run at. Unlike the mobile floor, this floor IS
-     * billed — a Docker-class project needs real CPU/RAM for
-     * `dockerd` + the compose stack, not just headroom.
-     */
-    minimumInstanceSize?: 'micro' | 'small' | 'medium' | 'large' | 'xlarge'
     /**
      * One-time setup command run after `seedTechStack()` places the
      * stack's files (e.g. `docker compose pull`). Analogous to Cursor's
@@ -1132,8 +1202,8 @@ export interface TechStackMeta {
   }>
 }
 
-export function loadTechStackMeta(stackId: string): TechStackMeta | null {
-  const stackPath = getTechStackPath(stackId)
+export function loadTechStackMeta(stackId: string, base = getTechStacksBasePath()): TechStackMeta | null {
+  const stackPath = getTechStackPath(stackId, base)
   if (!stackPath) return null
   try {
     return JSON.parse(readFileSync(join(stackPath, 'stack.json'), 'utf-8'))
@@ -1142,8 +1212,7 @@ export function loadTechStackMeta(stackId: string): TechStackMeta | null {
   }
 }
 
-export function listTechStacks(): TechStackMeta[] {
-  const base = getTechStacksBasePath()
+export function listTechStacks(base = getTechStacksBasePath()): TechStackMeta[] {
   if (!existsSync(base)) return []
   const stacks: TechStackMeta[] = []
   for (const entry of readdirSync(base)) {
@@ -1160,9 +1229,9 @@ export function listTechStacks(): TechStackMeta[] {
 /**
  * Verify every stack.json on disk has a matching entry in
  * `@shogo/shared-runtime`'s `TECH_STACK_REGISTRY` and that the `target`
- * field agrees. Run at agent-runtime boot — drift here means apps/api
- * (which only sees the registry) will size pods incorrectly for the
- * stack.
+ * field agrees. Run at agent-runtime boot via `warnOnTechStackDrift()` —
+ * drift here means apps/api (which only sees the registry) will size pods
+ * incorrectly for the stack.
  *
  * Returns the list of mismatches so the caller can decide whether to
  * warn or hard-fail. We default to warning, since a missing registry
@@ -1171,11 +1240,12 @@ export function listTechStacks(): TechStackMeta[] {
 export function validateTechStackRegistry(
   registry: Record<
     string,
-    { target: string; seedsOwnTemplate?: boolean; vmClass?: string; minimumInstanceSize?: string }
+    { target: string; seedsOwnTemplate?: boolean; vmClass?: string }
   >,
+  base = getTechStacksBasePath(),
 ): Array<{ stackId: string; reason: string }> {
   const mismatches: Array<{ stackId: string; reason: string }> = []
-  const onDisk = listTechStacks()
+  const onDisk = listTechStacks(base)
   const seenOnDisk = new Set<string>()
   for (const meta of onDisk) {
     seenOnDisk.add(meta.id)
@@ -1209,19 +1279,54 @@ export function validateTechStackRegistry(
         reason: `vmClass mismatch: stack.json="${diskVmClass}" registry="${regVmClass}"`,
       })
     }
-    const diskFloor = meta.runtime?.minimumInstanceSize
-    const regFloor = reg.minimumInstanceSize
-    if ((diskFloor ?? null) !== (regFloor ?? null)) {
-      mismatches.push({
-        stackId: meta.id,
-        reason: `minimumInstanceSize mismatch: stack.json=${diskFloor ?? 'unset'} registry=${regFloor ?? 'unset'}`,
-      })
-    }
   }
   for (const id of Object.keys(registry)) {
     if (!seenOnDisk.has(id)) {
       mismatches.push({ stackId: id, reason: 'registry entry has no stack.json on disk' })
     }
+  }
+  return mismatches
+}
+
+/**
+ * Boot-time drift report for the tech-stacks directory.
+ *
+ * `validateTechStackRegistry()` already reports drift, but nothing called it,
+ * so Desktop shipped several releases with no `tech-stacks/` at all while
+ * every stack quietly resolved to `null` (SHO-655). Called against an absent
+ * directory it emits one "registry entry has no stack.json on disk" line per
+ * id, which buries the one fact that matters — the tree never shipped. So an
+ * empty/missing directory gets its own loud line naming the resolved base
+ * path, and per-stack mismatches are reported in one line with each stack id
+ * and reason.
+ *
+ * Warns only, never throws: a packaging bug in one stack must not take the
+ * runtime down.
+ */
+export function warnOnTechStackDrift(
+  registry: Record<
+    string,
+    { target: string; seedsOwnTemplate?: boolean; vmClass?: string }
+  >,
+  log: { warn: (message: string) => void } = console,
+  base = getTechStacksBasePath(),
+): Array<{ stackId: string; reason: string }> {
+  const onDisk = listTechStacks(base)
+  if (onDisk.length === 0) {
+    log.warn(
+      `[agent-runtime] tech-stacks/ not found or empty at ${base} — ` +
+        `${Object.keys(registry).length} stack(s) in TECH_STACK_REGISTRY have no stack.json; ` +
+        `every project will resolve its dev server from the Vite default. ` +
+        `The runtime's tech-stacks directory was not shipped with this build.`,
+    )
+    return []
+  }
+  const mismatches = validateTechStackRegistry(registry, base)
+  if (mismatches.length > 0) {
+    log.warn(
+      `[agent-runtime] tech-stacks drift (${mismatches.length}): ` +
+        mismatches.map((m) => `${m.stackId} — ${m.reason}`).join('; '),
+    )
   }
   return mismatches
 }
@@ -1749,9 +1854,13 @@ function compareSemver(a: string, b: string): number {
  *
  *   - If the workspace pins a version of `@shogo-ai/sdk` strictly less
  *     than what the bundled runtime-template carries, rewrite the pin
- *     to `^${bundled-version}`. The new pin matches the SDK that the
+ *     to `${bundled-version}` — exact, no caret (SHO-522: a range is
+ *     re-resolved against npm on install and could pull a newer, broken
+ *     release). The new pin matches the SDK that the
  *     desktop app's own runtime-template/node_modules is built against,
- *     so we ship a known-working pair.
+ *     so we ship a known-working pair. A source checkout's template carries
+ *     the `workspace:*` sentinel instead, so it heals onto that checkout's own
+ *     line as a `^X.Y.Z` range — bare would be unpublished (ETARGET).
  *   - If the workspace's `scripts.generate` matches the legacy
  *     `bunx shogo …` / `bun x shogo …` shape, rewrite it to the
  *     path-based form
@@ -1785,6 +1894,9 @@ export function migrateLegacyShogoSdkPin(dir: string): { upgraded: boolean; befo
   // SDK version — its node_modules/ ships pre-installed in the desktop
   // app, so whatever it pins is guaranteed to resolve.
   let templateSdkVersion: string | null = null
+  // The pin to write when upgrading: exact `X.Y.Z` for a materialized template
+  // (SHO-522), `^X.Y.Z` for a source checkout's own line.
+  let templateSdkPin: string | null = null
   const templatePath = getRuntimeTemplatePath()
   if (templatePath) {
     try {
@@ -1796,19 +1908,24 @@ export function migrateLegacyShogoSdkPin(dir: string): { upgraded: boolean; befo
         const m = range.match(/(\d+\.\d+\.\d+)/)
         if (m) {
           templateSdkVersion = m[1]
+          templateSdkPin = m[1]
         } else if (range.startsWith('workspace:')) {
-          // Source (unmaterialized) template — `@shogo-ai/sdk` is the
-          // `workspace:*` sentinel, which carries no concrete version.
-          // This only happens in a dev checkout where getRuntimeTemplatePath
-          // resolves to the source tree (shipped templates are always
-          // materialized to a concrete `^X.Y.Z` first). Best-effort: read the
-          // sibling monorepo SDK version so dev workspaces still heal; if the
-          // package isn't co-located, fall through to a clean no-op.
+          // Source (unmaterialized) template — a dev checkout, where the only
+          // local version is `packages/sdk`'s development placeholder. That
+          // version was never published (the release stamps the tag's version
+          // into the tarball, so the v2.6.1 tree still says `1.7.0`), so it is
+          // written as the checkout's own line, as a range, exactly like the
+          // other dev-checkout writers: bare fails the install with ETARGET,
+          // and `latest` jumps a major. No co-located packages/sdk → clean
+          // no-op.
           try {
             const repoSdkPkg = JSON.parse(
               readFileSync(join(templatePath, '..', '..', 'packages', 'sdk', 'package.json'), 'utf-8'),
             )
-            if (typeof repoSdkPkg.version === 'string') templateSdkVersion = repoSdkPkg.version
+            if (typeof repoSdkPkg.version === 'string') {
+              templateSdkVersion = repoSdkPkg.version
+              templateSdkPin = `^${repoSdkPkg.version}`
+            }
           } catch { /* no co-located packages/sdk — leave null, migration no-ops */ }
         }
       }
@@ -1831,7 +1948,7 @@ export function migrateLegacyShogoSdkPin(dir: string): { upgraded: boolean; befo
     //     compareSemver result, but we log it explicitly so we know
     //     we're healing the bug, not just bumping for fun)
     if (userVer && compareSemver(userVer, templateSdkVersion) < 0) {
-      const newRange = `^${templateSdkVersion}`
+      const newRange = templateSdkPin ?? templateSdkVersion
       pkgJson.dependencies!['@shogo-ai/sdk'] = newRange
       beforePin = userSdkRange
       afterPin = newRange

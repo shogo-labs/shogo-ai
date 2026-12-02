@@ -9,7 +9,9 @@
 // authorizeProject (401 / 400 / 404 / apiKey / runtimeToken / tunnel /
 // session-membership).
 
-import { beforeEach, describe, expect, it, mock, beforeAll, afterAll } from 'bun:test'
+import { beforeEach, describe, expect, it, mock, beforeAll, afterAll, spyOn } from 'bun:test'
+import { tunnelHeaders } from '../../__tests__/helpers/tunnel-auth'
+import { TUNNEL_SECRET_HEADER } from '../../lib/tunnel-auth-secret'
 
 // ---------------------------------------------------------------------------
 // Mocks for every collaborator imported by auth.ts.
@@ -322,6 +324,7 @@ describe('authMiddleware — runtime-token path', () => {
 describe('authMiddleware — tunnel path', () => {
   const previous = process.env.SHOGO_LOCAL_MODE
   beforeEach(() => {
+    // Cloud mode is the default here: step 3 must not run at all (SHO-654).
     delete process.env.SHOGO_LOCAL_MODE
   })
   afterAll(() => {
@@ -329,43 +332,109 @@ describe('authMiddleware — tunnel path', () => {
     else process.env.SHOGO_LOCAL_MODE = previous
   })
 
-  it('sets auth from x-tunnel-auth-user-id with optional headers', async () => {
-    const c = makeContext({
-      headers: {
-        'x-tunnel-auth-user-id': 'tunnel-user',
-        'x-tunnel-auth-email': 'u@e.com',
-        'x-tunnel-auth-name': 'U',
-      },
-    })
+  // ---- cloud: never believes the header -------------------------------------
+
+  it('does not authenticate a cloud request that only carries x-tunnel-auth-user-id', async () => {
+    getSessionImpl = async () => null
+    const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'victim-user' } })
     await authMiddleware(c, next)
-    expect(c.get('auth')).toEqual({
-      userId: 'tunnel-user',
-      email: 'u@e.com',
-      name: 'U',
-      isAuthenticated: true,
-      tunnelAuthenticated: true,
-      via: 'tunnel',
-    })
+    expect(c.get('auth')).toEqual({ isAuthenticated: false })
   })
 
-  it('handles missing email/name headers gracefully', async () => {
-    const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'just-id' } })
+  it('does not authenticate a cloud request even when it also presents the secret', async () => {
+    getSessionImpl = async () => null
+    const c = makeContext({ headers: tunnelHeaders('victim-user') })
     await authMiddleware(c, next)
-    expect(c.get('auth').email).toBeUndefined()
-    expect(c.get('auth').name).toBeUndefined()
-    expect(c.get('auth').tunnelAuthenticated).toBe(true)
+    expect(c.get('auth').isAuthenticated).toBe(false)
+    expect(c.get('auth').tunnelAuthenticated).toBeUndefined()
   })
+
+  it('logs one line per client-supplied tunnel header in cloud mode', async () => {
+    getSessionImpl = async () => null
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'victim-user' } })
+      await authMiddleware(c, next)
+      const lines = warn.mock.calls.filter((args: any[]) =>
+        String(args[0]).includes('ignoring client-supplied x-tunnel-auth'),
+      )
+      expect(lines.length).toBe(1)
+      expect((lines[0][1] as any).reason).toContain('cloud mode')
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('still authenticates a cloud request from its session cookie', async () => {
+    getSessionImpl = async () => ({ user: { id: 'real-user', email: 'r@e.com', name: 'R' } })
+    const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'victim-user' } })
+    await authMiddleware(c, next)
+    expect(c.get('auth')).toMatchObject({ userId: 'real-user', via: 'session' })
+  })
+
+  // ---- desktop: only this process's tunnel ----------------------------------
 
   describe('on the desktop', () => {
     beforeEach(() => {
       process.env.SHOGO_LOCAL_MODE = 'true'
     })
 
+    it('sets auth from the tunnel headers when the secret matches', async () => {
+      const c = makeContext({
+        headers: tunnelHeaders('tunnel-user', {
+          'x-tunnel-auth-email': 'u@e.com',
+          'x-tunnel-auth-name': 'U',
+        }),
+      })
+      await authMiddleware(c, next)
+      expect(c.get('auth')).toEqual({
+        userId: 'tunnel-user',
+        email: 'u@e.com',
+        name: 'U',
+        isAuthenticated: true,
+        tunnelAuthenticated: true,
+        via: 'tunnel',
+      })
+    })
+
+    it('handles missing email/name headers gracefully', async () => {
+      const c = makeContext({ headers: tunnelHeaders('just-id') })
+      await authMiddleware(c, next)
+      expect(c.get('auth').email).toBeUndefined()
+      expect(c.get('auth').name).toBeUndefined()
+      expect(c.get('auth').tunnelAuthenticated).toBe(true)
+    })
+
+    it('refuses the bare header with no secret and falls through to the session', async () => {
+      getSessionImpl = async () => null
+      const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'spoofer' } })
+      await authMiddleware(c, next)
+      expect(c.get('auth')).toEqual({ isAuthenticated: false })
+      expect(c.get('auth').tunnelAuthenticated).toBeUndefined()
+    })
+
+    it('refuses a wrong secret', async () => {
+      getSessionImpl = async () => null
+      const c = makeContext({
+        headers: { 'x-tunnel-auth-user-id': 'spoofer', [TUNNEL_SECRET_HEADER]: 'not-the-secret' },
+      })
+      await authMiddleware(c, next)
+      expect(c.get('auth').isAuthenticated).toBe(false)
+    })
+
+    it('a bare header with a valid session cookie is just that session', async () => {
+      getSessionImpl = async () => ({ user: { id: 'desk-owner', email: 'o@e.com', name: 'O' } })
+      const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'spoofer' } })
+      await authMiddleware(c, next)
+      expect(c.get('auth')).toMatchObject({ userId: 'desk-owner', via: 'session' })
+      expect(c.get('auth').tunnelAuthenticated).toBeUndefined()
+    })
+
     // One user (SHO-285): pairing rewrote the desktop's local user row to the
     // cloud account's id, so the id the cloud stamps is the desktop's own user.
     // There is no translation and no local-user header any more.
     it('acts as the cloud account id the tunnel stamps, with no translation', async () => {
-      const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'cloud-owner-a' } })
+      const c = makeContext({ headers: tunnelHeaders('cloud-owner-a') })
       c.res = new Response('{}', { headers: { 'content-type': 'application/json' } })
       await authMiddleware(c, next)
       expect(c.get('auth').userId).toBe('cloud-owner-a')
@@ -375,7 +444,7 @@ describe('authMiddleware — tunnel path', () => {
 
     it('keeps an id the desktop has a user for', async () => {
       userFindUniqueImpl = async (args: any) => (args.where.id === 'local-user-b' ? { id: 'local-user-b' } : null)
-      const c = makeContext({ headers: { 'x-tunnel-auth-user-id': 'local-user-b' } })
+      const c = makeContext({ headers: tunnelHeaders('local-user-b') })
       await authMiddleware(c, next)
       expect(c.get('auth').userId).toBe('local-user-b')
     })

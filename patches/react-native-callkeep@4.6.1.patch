@@ -1,0 +1,36 @@
+diff --git a/android/src/main/java/io/wazo/callkeep/RNCallKeepModule.java b/android/src/main/java/io/wazo/callkeep/RNCallKeepModule.java
+index e28cda924eb0f1bc2949110ca48fdae2ca6fa566..33ec0c02fc75c4e3fe93f4c401f44b789e793108 100644
+--- a/android/src/main/java/io/wazo/callkeep/RNCallKeepModule.java
++++ b/android/src/main/java/io/wazo/callkeep/RNCallKeepModule.java
+@@ -1140,8 +1140,15 @@ public class RNCallKeepModule extends ReactContextBaseJavaModule implements Life
+                 return;
+             }
+ 
+-            context.startActivity(intent);
+-            return;
++            try {
++                context.startActivity(intent);
++                return;
++            } catch (RuntimeException e) {
++                // The telecom screen is not reachable on every ROM: Samsung on Android 17 has
++                // dropped it (ActivityNotFoundException), others do not export it (SecurityException).
++                // Fall back to the standard phone-account settings instead of crashing the app.
++                Log.w(TAG, "[RNCallKeepModule][openPhoneAccounts] EnableAccountPreferenceActivity unavailable, falling back", e);
++            }
+         }
+ 
+         openPhoneAccountSettings();
+@@ -1162,7 +1169,12 @@ public class RNCallKeepModule extends ReactContextBaseJavaModule implements Life
+             Log.w(TAG, "[RNCallKeepModule][openPhoneAccountSettings] no react context found.");
+             return;
+         }
+-        context.startActivity(intent);
++        try {
++            context.startActivity(intent);
++        } catch (RuntimeException e) {
++            // Same as above: a missing or unexported settings screen must not take the app down.
++            Log.w(TAG, "[RNCallKeepModule][openPhoneAccountSettings] no phone-account settings screen on this device", e);
++        }
+     }
+ 
+     public static Boolean isConnectionServiceAvailable() {

@@ -5,7 +5,9 @@ import {
   Boxes,
   Building2,
   CreditCard,
+  HardDrive,
   Laptop,
+  Mail,
   MessageSquare,
   Monitor,
   Paintbrush,
@@ -13,6 +15,7 @@ import {
   RefreshCw,
   Server,
   Shield,
+  ShieldCheck,
   User,
   Users,
   Zap,
@@ -23,10 +26,13 @@ export type SettingsTabId =
   | "workspace"
   | "people"
   | "chat"
+  | "email"
   | "models"
+  | "access"
   | "integrations"
   | "automations"
   | "data"
+  | "disk"
   | "remote-control"
   | "account"
   | "security"
@@ -62,10 +68,18 @@ export const SETTINGS_TABS: readonly SettingsTabDefinition[] = [
     cloudOnly: true,
   },
   { id: "chat", label: "Chat", Icon: MessageSquare, group: "settings" },
+  { id: "email", label: "Mail", Icon: Mail, group: "settings" },
   { id: "models", label: "Models", Icon: Boxes, group: "settings" },
+  {
+    id: "access",
+    label: "Access",
+    Icon: ShieldCheck,
+    group: "settings",
+  },
   { id: "integrations", label: "Integrations", Icon: Plug, group: "settings" },
   { id: "automations", label: "Automations", Icon: Zap, group: "settings" },
   { id: "data", label: "Backup & export", Icon: Server, group: "settings" },
+  { id: "disk", label: "Disk", Icon: HardDrive, group: "settings" },
   {
     id: "remote-control",
     label: "Remote Control",
@@ -144,7 +158,7 @@ export function visibleSettingsTabs({
   teamChat?: boolean;
 } = {}): SettingsTabDefinition[] {
   return SETTINGS_TABS.filter((tab) => {
-    if (tab.id === "chat") return teamChat;
+    if (tab.id === "chat" || tab.id === "email") return teamChat;
     if (tab.id === "compute") return showBilling && platform !== "ios";
     // Desktop-only tabs that also need the local API (computer use, local apps).
     if (tab.desktopOnly && tab.localOnly) return isDesktop && localMode;

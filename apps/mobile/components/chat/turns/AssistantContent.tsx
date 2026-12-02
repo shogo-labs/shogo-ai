@@ -8,7 +8,7 @@
  */
 
 import { memo, useState, useCallback, useMemo, useRef, useEffect } from "react"
-import { View, Text, Image, Pressable, Linking, Platform } from "react-native"
+import { View, Text, Image, Pressable, Platform } from "react-native"
 import { cn } from "@shogo/shared-ui/primitives"
 import { FileText } from "lucide-react-native"
 import type { UIMessage } from "@ai-sdk/react"
@@ -27,7 +27,7 @@ import { fitChatImage } from "./image-sizing"
 import { useNaturalImageSize } from "./image-natural-size"
 import { useMeasuredWidth } from "./use-measured-width"
 import { WorkedForGroup } from "./WorkedForGroup"
-import { ContextCompactionDivider } from "./ContextCompactionDivider"
+import { ContextCompactionDivider, ContextCompactingRow } from "./ContextCompactionDivider"
 import { PlanningStatusLine } from "./PlanningStatusLine"
 import { useDeferredBacklog } from "./use-deferred-backlog"
 import type { MessagePart, GroupedMessagePart } from "./types"
@@ -35,6 +35,7 @@ import {
   groupWorkParts,
   partitionTurn,
   extractTurnTiming,
+  isTodoTool,
   shouldShowPlanningStatus,
 } from "./turnShaping"
 import { buildFallbackWorkedLabel } from "./workSummary"
@@ -68,15 +69,18 @@ import {
 } from "../../../lib/file-change-store"
 import { logScreencast } from "../../../lib/screencast-debug"
 import { FileViewerModal } from "../FileViewerModal"
-import { useShareFileOpener } from "../share-file-context"
+import { useChatShareFileOpener } from "../share-file-context"
 import { parseInAppFileHref } from "../../../lib/share-file-links"
 import { ChatImageContextMenu, ImagePreviewModal } from "../ImagePreviewModal"
 import { downloadImage, isShogoDesktop } from "../chatImageActions"
-import { useAgentImageSource } from "../../../lib/agent-image-source"
+import { agentThumbnailUrl, useAgentImage } from "../../../lib/agent-image-source"
+import { useNearViewport } from "../../../lib/near-viewport"
 import {
   remoteProjectPathMap,
   resolveTurnFilePath,
 } from "../remote-project-paths"
+import { openExternalLink } from "../../../lib/open-external-link";
+import { decodeDataUrlText } from "../../../lib/data-url";
 
 /**
  * Throttle a streaming value so heavy downstream work (markdown parsing, part
@@ -275,8 +279,11 @@ function ImageThumbnail({
 }) {
   const [hasError, setHasError] = useState(false)
   const [showModal, setShowModal] = useState(false)
-  const imageSource = useAgentImageSource(url)
-  const naturalSize = useNaturalImageSize(imageSource?.uri ?? url)
+  // A workspace image paints its 640 px preview; the viewer below opens the
+  // original (SHO-620). Loading waits until the tile is near the screen.
+  const gate = useNearViewport()
+  const image = useAgentImage(agentThumbnailUrl(url), { visible: gate.visible })
+  const naturalSize = useNaturalImageSize(image.source?.uri ?? url)
   // The message column's width, not the window's: a side pane is narrower.
   const column = useMeasuredWidth()
   const box = fitChatImage({
@@ -310,19 +317,27 @@ function ImageThumbnail({
     void downloadImage(url, `image-attachment-${index + 1}`, mediaType)
   }, [index, mediaType, url])
 
-  if (hasError) {
+  if (hasError || image.failed) {
     return (
-      <View className="max-w-[200px] rounded-md border border-border bg-muted p-2">
+      <Pressable
+        onPress={() => {
+          setHasError(false)
+          image.retry()
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={`Retry image attachment ${index + 1}`}
+        className="max-w-[200px] rounded-md border border-border bg-muted p-2"
+      >
         <Text className="text-xs text-muted-foreground">
-          Failed to load image
+          Failed to load image — tap to retry
         </Text>
-      </View>
+      </Pressable>
     )
   }
 
   return (
     <>
-      <View onLayout={column.onLayout}>
+      <View ref={gate.ref as any} onLayout={column.onLayout}>
         <Pressable
           onPress={handlePress}
           {...(Platform.OS === "web"
@@ -337,13 +352,15 @@ function ImageThumbnail({
             Platform.OS === "web" && "cursor-zoom-in",
           )}
         >
-          {imageSource ? (
+          {image.source ? (
             <Image
-              source={imageSource}
+              source={image.source}
               className="rounded-md"
               resizeMode={box.cropped ? "cover" : "contain"}
               accessibilityLabel={`Image attachment ${index + 1}`}
-              onError={() => setHasError(true)}
+              onError={() => {
+                if (!image.onImageError()) setHasError(true)
+              }}
               onLoad={naturalSize.onLoad}
               style={{ width: box.width, height: box.height }}
             />
@@ -396,14 +413,23 @@ function FileThumbnail({
 
   // A stored attachment is a file the app already serves: open it in the app's
   // own viewer rather than a browser tab (SHO-80).
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const servedFile = useMemo(() => parseInAppFileHref(url), [url])
   const openFile = useCallback(() => {
     if (servedFile && openShareFile) openShareFile(servedFile)
-    else Linking.openURL(url)
+    else void openExternalLink(url)
   }, [openShareFile, servedFile, url])
 
   const handlePress = useCallback(async () => {
+    // A `data:` URL is the file itself, not an address: Android throws on it
+    // (`Could not open URL 'data:…'`, SHOGO-ANDROID-1D), so the bytes are
+    // decoded here and shown in the app's own viewer (SHO-436).
+    const inline = decodeDataUrlText(url)
+    if (inline) {
+      setFileContent(inline.text)
+      setShowModal(true)
+      return
+    }
     if (!isTextLike) {
       openFile()
       return
@@ -516,8 +542,8 @@ export const AssistantContent = memo(
     const throttledMessage = useThrottledWhileStreaming(message, isStreaming)
 
     const orderedParts = useMemo(
-      () => extractOrderedParts(throttledMessage, partReuseRef.current),
-      [throttledMessage],
+      () => extractOrderedParts(throttledMessage, partReuseRef.current, { streaming: isStreaming }),
+      [throttledMessage, isStreaming],
     )
 
     // Populate subagentStreamStore from agent_spawn tool results for the Agents panel
@@ -525,11 +551,7 @@ export const AssistantContent = memo(
       // A work log shown inside a channel is read-only history; it must not feed a project's panels.
       if (bare) return
       for (const part of orderedParts) {
-        if (
-          part.type === "tool" &&
-          (part.tool.toolName === "TodoWrite" ||
-            part.tool.toolName === "todo_write")
-        ) {
+        if (part.type === "tool" && isTodoTool(part.tool.toolName)) {
           const todos = parseTodosForStore(part.tool.args)
           if (todos.length > 0) {
             todoStateStore.registerWrite(part.tool.id, todos)
@@ -719,6 +741,10 @@ export const AssistantContent = memo(
         return <ContextCompactionDivider key={part.id} part={part} />
       }
 
+      if (part.type === "compaction-pending") {
+        return <ContextCompactingRow key={part.id} chunks={part.chunks} />
+      }
+
       if (part.type === "tool") {
         if (TEAM_TOOL_NAMES.has(part.tool.toolName)) {
           return <TeamCard key={part.id} tool={part.tool} />
@@ -751,10 +777,7 @@ export const AssistantContent = memo(
           return <AskUserAskedRow key={part.id} tool={part.tool} />
         }
 
-        if (
-          part.tool.toolName === "TodoWrite" ||
-          part.tool.toolName === "todo_write"
-        ) {
+        if (isTodoTool(part.tool.toolName)) {
           return <TodoRow key={part.id} tool={part.tool} />
         }
 

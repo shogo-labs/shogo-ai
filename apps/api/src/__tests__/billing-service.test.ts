@@ -9,6 +9,7 @@
 
 import { describe, test, expect, beforeEach, mock } from 'bun:test'
 import * as realStripePrices from '../config/stripe-prices'
+import * as realUsagePlans from '../config/usage-plans'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 
 delete process.env.SHOGO_LOCAL_MODE
@@ -23,6 +24,11 @@ let grantsByWs = new Map<string, any[]>()
 let membersByWs = new Map<string, any[]>()
 let usageEvents: any[] = []
 let billingAccountsByWs = new Map<string, any>()
+// Shogo credit (SHO-572): the balance lives in grants now, not on the wallet.
+let creditGrants: any[] = []
+// SHO-416: the signup trust gate reads these two.
+let assessmentsByUser = new Map<string, any>()
+let usersById = new Map<string, any>()
 
 // Hooks let individual tests inject behavior (errors, etc.)
 let walletUpdateHook: ((args: any) => any) | null = null
@@ -90,7 +96,18 @@ const subscriptionStore = {
     const subs = subsByWs.get(args.where.workspaceId) ?? []
     const statusIn: string[] | undefined = args.where.status?.in
     const filtered = statusIn ? subs.filter((s: any) => statusIn.includes(s.status)) : subs
-    return filtered[0] ?? null
+    const s = filtered[0] ?? null
+    if (!s) return null
+    // Mirror the migration's backfill: an active/past_due row that predates
+    // `firstPaidAt` has been charged, so it reads as paid. A trialing row stays
+    // null. Tests that need an untrusted active row set `firstPaidAt: null`.
+    const firstPaidAt =
+      s.firstPaidAt !== undefined
+        ? s.firstPaidAt
+        : s.status === 'active' || s.status === 'past_due'
+          ? (s.currentPeriodStart ?? s.createdAt ?? new Date())
+          : null
+    return { ...s, firstPaidAt }
   },
   findMany: async (args: any) => subsByWs.get(args.where.workspaceId) ?? [],
   update: async (args: any) => {
@@ -143,13 +160,15 @@ const mockPrisma: any = {
       const all = wsIds.flatMap((id: string) => membersByWs.get(id) ?? [])
       return all.filter((m: any) => (args.where.projectId === null ? m.projectId == null : true))
     },
-    // Per-seat rolling windows live on the Member row (SHO-312).
+    // Per-seat rolling windows live on the Member row (SHO-312). `role` is
+    // honoured so the SHO-416 owner lookup can be exercised.
     findFirst: async (args: any) => {
       const all = membersByWs.get(args.where.workspaceId) ?? []
       return (
         all.find(
           (m: any) =>
-            m.userId === args.where.userId &&
+            (args.where.userId === undefined || m.userId === args.where.userId) &&
+            (args.where.role === undefined || m.role === args.where.role) &&
             (args.where.projectId === null ? m.projectId == null : true),
         ) ?? null
       )
@@ -169,6 +188,15 @@ const mockPrisma: any = {
     findUnique: async () => null,
     findMany: async () => [],
   },
+  // SHO-416: the signup trust gate's two reads.
+  signupRiskAssessment: {
+    // SHO-459: banned-linked count resolves linked ids first.
+    findMany: async () => [],
+    findUnique: async (args: any) => assessmentsByUser.get(args.where.userId) ?? null,
+  },
+  user: {
+    findUnique: async (args: any) => usersById.get(args.where.id) ?? null,
+  },
   billingAccount: {
     findUnique: async (args: any) => billingAccountsByWs.get(args.where.workspaceId) ?? null,
     upsert: async (args: any) => {
@@ -184,20 +212,102 @@ const mockPrisma: any = {
       return created
     },
   },
+  shogoCreditGrant: {
+    findFirst: async (args: any) => {
+      const now = new Date(args.where.OR[1].expiresAt.gt)
+      const rows = creditGrants
+        .filter((g) =>
+          g.workspaceId === args.where.workspaceId &&
+          g.remainingUsd > 0 &&
+          g.revokedAt === null &&
+          (g.expiresAt === null || g.expiresAt.getTime() > now.getTime()),
+        )
+        .sort((a: any, b: any) => {
+          const at = a.expiresAt?.getTime() ?? Number.POSITIVE_INFINITY
+          const bt = b.expiresAt?.getTime() ?? Number.POSITIVE_INFINITY
+          return at - bt || a.createdAt.getTime() - b.createdAt.getTime()
+        })
+      return rows[0] ?? null
+    },
+    findMany: async (args: any) =>
+      creditGrants.filter((g) => {
+        if (args.where.workspaceId !== undefined && g.workspaceId !== args.where.workspaceId) return false
+        if (args.where.source !== undefined && g.source !== args.where.source) return false
+        if (args.where.revokedAt === null && g.revokedAt !== null) return false
+        if (args.where.remainingUsd?.gt !== undefined && !(g.remainingUsd > args.where.remainingUsd.gt)) return false
+        return true
+      }),
+    create: async (args: any) => {
+      if (creditGrants.some((g) => g.source === args.data.source && g.sourceRef === args.data.sourceRef)) {
+        throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
+      }
+      const row = {
+        id: `cg-${creditGrants.length + 1}`,
+        remainingUsd: args.data.amountUsd,
+        revokedAt: null,
+        expiresAt: null,
+        createdAt: new Date(),
+        ...args.data,
+      }
+      creditGrants.push(row)
+      return { ...row }
+    },
+    updateMany: async (args: any) => {
+      const ids: string[] = args.where.id?.in ?? (args.where.id ? [args.where.id] : [])
+      const rows = creditGrants.filter((g) => {
+        if (ids.length > 0 && !ids.includes(g.id)) return false
+        if (args.where.revokedAt === null && g.revokedAt !== null) return false
+        if (args.where.remainingUsd?.gt !== undefined && !(g.remainingUsd > args.where.remainingUsd.gt)) return false
+        if (args.where.remainingUsd?.gte !== undefined && !(g.remainingUsd >= args.where.remainingUsd.gte)) return false
+        return true
+      })
+      for (const g of rows) {
+        if (args.data.remainingUsd?.decrement !== undefined) g.remainingUsd -= args.data.remainingUsd.decrement
+        else if (typeof args.data.remainingUsd === 'number') g.remainingUsd = args.data.remainingUsd
+        if ('revokedAt' in args.data) g.revokedAt = args.data.revokedAt
+      }
+      return { count: rows.length }
+    },
+    count: async (args: any) =>
+      creditGrants.filter((g) => {
+        if (args.where.workspaceId !== undefined && g.workspaceId !== args.where.workspaceId) return false
+        if (args.where.source !== undefined && g.source !== args.where.source) return false
+        return true
+      }).length,
+    aggregate: async (args: any) => {
+      const rows = creditGrants.filter((g) => {
+        if (args.where.workspaceId !== undefined && g.workspaceId !== args.where.workspaceId) return false
+        if (args.where.source !== undefined && g.source !== args.where.source) return false
+        if (args.where.revokedAt === null && g.revokedAt !== null) return false
+        if (args.where.remainingUsd?.gt !== undefined && !(g.remainingUsd > args.where.remainingUsd.gt)) return false
+        // `liveGrantWhere` allows `expiresAt: null` OR a future expiry.
+        if (args.where.OR) {
+          const gt = new Date(args.where.OR[1].expiresAt.gt).getTime()
+          if (g.expiresAt !== null && g.expiresAt.getTime() <= gt) return false
+        }
+        return true
+      })
+      const sums: Record<string, number | null> = {}
+      for (const field of Object.keys(args._sum ?? {})) {
+        sums[field] = rows.length > 0 ? rows.reduce((t, g) => t + (g[field] ?? 0), 0) : null
+      }
+      return { _sum: sums }
+    },
+  },
   $transaction: async (fn: (tx: any) => any) => fn(mockPrisma),
 }
 
 mock.module('../lib/prisma', () => withPrismaExports({ prisma: mockPrisma }))
 
 mock.module('../config/usage-plans', () => ({
+  // Inherit the real module first: this mock exists to pin the numbers the
+  // billing tests assert on, not to enumerate every export. Spreading it means
+  // a new constant (like TRIAL_MAX_SEATS in SHO-422) is inherited instead of
+  // crashing every suite that loads this file.
+  ...realUsagePlans,
   FREE_DAILY_INCLUDED_USD: 1,
   MONTHLY_DAILY_CAP_USD: 30,
   FIVE_HOUR_MS: 5 * 60 * 60 * 1000,
-  // Mirrors config/usage-plans promoCreditAvailableUsd (mock replaces the whole module).
-  promoCreditAvailableUsd: (wallet: any, now: Date = new Date()) =>
-    wallet?.promoCreditExpiresAt && new Date(wallet.promoCreditExpiresAt).getTime() > now.getTime()
-      ? Math.max(0, wallet.promoCreditUsd ?? 0)
-      : 0,
   SEVEN_DAY_MS: 7 * 24 * 60 * 60 * 1000,
   PLAN_INCLUDED_USD: { free: 0, basic: 5, pro: 20, business: 40 },
   PLAN_RANK: { free: 0, basic: 1, pro: 2, business: 3, enterprise: 4 },
@@ -434,6 +544,7 @@ class FakeStripe {
 mock.module('stripe', () => ({ default: FakeStripe }))
 
 const billing = await import('../services/billing.service')
+const { _clearSignupTrustCacheForTests } = await import('../lib/signup-trust')
 
 beforeEach(() => {
   walletByWs.clear()
@@ -441,6 +552,10 @@ beforeEach(() => {
   grantsByWs.clear()
   membersByWs.clear()
   billingAccountsByWs.clear()
+  creditGrants = []
+  assessmentsByUser.clear()
+  usersById.clear()
+  _clearSignupTrustCacheForTests()
   usageEvents = []
   stripeCalls.length = 0
   walletUpdateHook = null
@@ -895,14 +1010,61 @@ describe('consumeUsage', () => {
     expect(stripeCalls.find((c) => c.method === 'invoiceItems.create')).toBeUndefined()
   })
 
+  // SHO-408: the debit that would cross the spend cap is refused, so the
+  // unbilled remainder used to carry forward forever. The refusal now kicks a
+  // partial invoice for it.
+  test('kicks a cap invoice when the debit is refused at the spend cap', async () => {
+    process.env.STRIPE_SECRET_KEY = 'sk_test'
+    seedWallet('ws-1', {
+      dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
+      overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 9.98,
+      fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
+      weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
+    })
+    subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
+
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 5,
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('overage_cap_reached')
+
+    // The kick is fire-and-forget; give its chain of awaits a few ticks.
+    for (let i = 0; i < 20 && !stripeCalls.some((c) => c.method === 'invoiceItems.create'); i++) {
+      await new Promise((r) => setTimeout(r, 0))
+    }
+    const item = stripeCalls.find((c) => c.method === 'invoiceItems.create')
+    expect(item?.args[0].amount).toBe(998)
+    expect(item?.args[0].metadata).toMatchObject({ reason: 'cap', partial: 'true' })
+    expect(walletByWs.get('ws-1').overageBilledUsd).toBe(9.98)
+  })
+
   test('fails when included exhausted, overage disabled', async () => {
-    seedWallet('ws-1', { dailyIncludedUsd: 0, monthlyIncludedUsd: 0 })
+    // Both windows are actually used up, so the debit is a call the gate would
+    // refuse now — the case rule B (SHO-599) leaves a refusal for. A call the
+    // gate would still admit is absorbed by the last of the room instead.
+    seedWallet('ws-1', {
+      dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
+      fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
+      weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
+    })
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
       actionType: 'chat', billedUsd: 1,
     })
     expect(res.success).toBe(false)
     expect(res.error).toBe('Usage limit reached')
+    // The refusal still leaves one row carrying the real cost (SHO-599), and
+    // charges nothing.
+    expect(usageEvents).toHaveLength(1)
+    expect(usageEvents[0]).toMatchObject({ source: 'refused', billedUsd: 0, rawUsd: 1 })
+    expect(usageEvents[0].actionMetadata).toMatchObject({
+      refused: true,
+      refusalReason: 'usage_limit_reached',
+      attemptedBilledUsd: 1,
+    })
+    expect(walletByWs.get('ws-1').weeklyUsedUsd).toBe(500)
   })
 
   test('fails when overage enabled but hard limit reached', async () => {
@@ -1170,7 +1332,7 @@ describe('consumeUsage — per-seat allowance (SHO-312)', () => {
   })
 })
 
-describe('consumeUsage promo credit', () => {
+describe('consumeUsage Shogo credit', () => {
   const FUTURE = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000)
   const PAST = new Date(Date.now() - 24 * 60 * 60 * 1000)
   const fullWindows = {
@@ -1178,106 +1340,143 @@ describe('consumeUsage promo credit', () => {
     weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
   }
 
-  test('spends promo credit after the windows are full and before overage', async () => {
+  function seedCredit(ws: string, amountUsd: number, expiresAt: Date | null = FUTURE) {
+    const row = {
+      id: `cg-${creditGrants.length + 1}`,
+      workspaceId: ws,
+      source: 'signup',
+      sourceRef: `signup:${ws}:${creditGrants.length}`,
+      amountUsd,
+      remainingUsd: amountUsd,
+      expiresAt,
+      revokedAt: null,
+      createdAt: new Date(),
+    }
+    creditGrants.push(row)
+    return row
+  }
+
+  test('spends Shogo credit after the windows are full and before overage', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', {
-      ...fullWindows,
-      overageEnabled: true, overageHardLimitUsd: 1000,
-      promoCreditUsd: 2, promoCreditGrantedUsd: 2, promoCreditStage: 2, promoCreditExpiresAt: FUTURE,
-    })
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    const grant = seedCredit('ws-1', 2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
-      actionType: 'chat', billedUsd: 0.5,
+      actionType: 'chat', billedUsd: 0.5, shogoCreditModel: 'hoshi-2.0',
     })
     expect(res.success).toBe(true)
     expect(res.source).toBe('promo')
     expect(res.overageChargedUsd).toBe(0)
-    expect(walletByWs.get('ws-1').promoCreditUsd).toBeCloseTo(1.5)
+    expect(grant.remainingUsd).toBeCloseTo(1.5)
     expect(walletByWs.get('ws-1').overageAccumulatedUsd).toBe(0)
     expect(usageEvents[0].source).toBe('promo')
+    expect(usageEvents[0].actionMetadata).toMatchObject({ shogoCreditGrantIds: [grant.id] })
   })
 
-  test('splits a charge: the promo remainder pays first, overage meters the rest', async () => {
+  test('splits a charge: the credit remainder pays first, overage meters the rest', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', {
-      ...fullWindows,
-      overageEnabled: true, overageHardLimitUsd: 1000,
-      promoCreditUsd: 0.2, promoCreditGrantedUsd: 2, promoCreditStage: 2, promoCreditExpiresAt: FUTURE,
-    })
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    const grant = seedCredit('ws-1', 0.2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
-      actionType: 'chat', billedUsd: 0.5,
+      actionType: 'chat', billedUsd: 0.5, shogoCreditModel: 'hoshi-2.0',
     })
     expect(res.success).toBe(true)
     expect(res.source).toBe('overage')
     expect(res.overageChargedUsd).toBeCloseTo(0.3)
-    expect(walletByWs.get('ws-1').promoCreditUsd).toBeCloseTo(0)
+    expect(grant.remainingUsd).toBeCloseTo(0)
     expect(walletByWs.get('ws-1').overageAccumulatedUsd).toBeCloseTo(0.3)
   })
 
-  test('free tier: the last of the promo balance absorbs a larger call (no free repeat calls)', async () => {
-    seedWallet('ws-1', {
-      ...fullWindows,
-      overageEnabled: false,
-      promoCreditUsd: 0.2, promoCreditGrantedUsd: 10, promoCreditStage: 2, promoCreditExpiresAt: FUTURE,
-    })
+  test('free tier: the last of the credit absorbs a larger call (no free repeat calls)', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 0.2)
     const first = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
-      actionType: 'chat', billedUsd: 0.5,
+      actionType: 'chat', billedUsd: 0.5, shogoCreditModel: 'hoshi-2.0',
     })
     expect(first.success).toBe(true)
     expect(first.source).toBe('promo')
-    expect(walletByWs.get('ws-1').promoCreditUsd).toBeCloseTo(0)
+    expect(grant.remainingUsd).toBeCloseTo(0)
     expect(usageEvents[0].billedUsd).toBe(0.5)
     expect(usageEvents[0].balanceAfter).toBeCloseTo(0)
 
-    expect((await billing.checkUsageBalance('ws-1')).ok).toBe(false)
+    expect((await billing.checkUsageBalance('ws-1', 0.001, undefined, { shogoCredit: 'turn' })).ok).toBe(false)
   })
 
-  test('overage payment pending: promo remainder absorbs the call instead of refusing it', async () => {
+  test('overage payment pending: the credit remainder absorbs the call instead of refusing it', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
     seedWallet('ws-1', {
       ...fullWindows,
       overageEnabled: true, overageHardLimitUsd: 1000, overageOutstandingInvoiceId: 'in_1',
-      promoCreditUsd: 0.2, promoCreditGrantedUsd: 2, promoCreditStage: 2, promoCreditExpiresAt: FUTURE,
     })
+    const grant = seedCredit('ws-1', 0.2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
-      actionType: 'chat', billedUsd: 0.5,
+      actionType: 'chat', billedUsd: 0.5, shogoCreditModel: 'hoshi-2.0',
     })
     expect(res.success).toBe(true)
     expect(res.source).toBe('promo')
-    expect(walletByWs.get('ws-1').promoCreditUsd).toBeCloseTo(0)
+    expect(grant.remainingUsd).toBeCloseTo(0)
     expect(walletByWs.get('ws-1').overageAccumulatedUsd).toBe(0)
   })
 
-  test('ignores expired promo credit (no spend, hard limit applies)', async () => {
-    seedWallet('ws-1', {
-      ...fullWindows,
-      promoCreditUsd: 2, promoCreditGrantedUsd: 2, promoCreditStage: 2, promoCreditExpiresAt: PAST,
-    })
+  test('ignores expired credit (no spend, hard limit applies)', async () => {
+    seedWallet('ws-1', { ...fullWindows })
+    const grant = seedCredit('ws-1', 2, PAST)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
-      actionType: 'chat', billedUsd: 0.5,
+      actionType: 'chat', billedUsd: 0.5, shogoCreditModel: 'hoshi-2.0',
     })
     expect(res.success).toBe(false)
     expect(res.error).toBe('Usage limit reached')
-    expect(walletByWs.get('ws-1').promoCreditUsd).toBe(2)
+    expect(grant.remainingUsd).toBe(2)
   })
 
   test('is spendable on the free tier (no paid entitlement needed)', async () => {
-    seedWallet('ws-1', {
-      ...fullWindows,
-      overageEnabled: false,
-      promoCreditUsd: 2, promoCreditGrantedUsd: 2, promoCreditStage: 2, promoCreditExpiresAt: FUTURE,
-    })
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
-      actionType: 'chat', billedUsd: 1,
+      actionType: 'chat', billedUsd: 1, shogoCreditModel: 'hoshi-2.0',
     })
     expect(res.success).toBe(true)
     expect(res.source).toBe('promo')
-    expect(walletByWs.get('ws-1').promoCreditUsd).toBeCloseTo(1)
+    expect(grant.remainingUsd).toBeCloseTo(1)
+  })
+
+  // The credit is Hoshi-only: the same call on any other model must be refused
+  // with that reason, and the balance must be untouched.
+  test('is not spent on a non-Hoshi model, and the refusal says why', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 2)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 1, shogoCreditModel: 'claude-opus-4-7',
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('shogo_credit_hoshi_only')
+    expect(grant.remainingUsd).toBe(2)
+  })
+
+  test('balance preflight admits only the opted-in call, with or without a known model', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    seedCredit('ws-1', 2)
+    // No opt-in: credit is never a default (voice, media, jobs pass nothing).
+    expect((await billing.checkUsageBalance('ws-1', 0.001)).ok).toBe(false)
+    // A chat turn does not know its model yet, so it is admitted on any balance.
+    expect((await billing.checkUsageBalance('ws-1', 0.001, undefined, { shogoCredit: 'turn' })).ok).toBe(true)
+    // A known model call is admitted only when it is Hoshi.
+    expect(
+      (await billing.checkUsageBalance('ws-1', 0.001, undefined, { shogoCredit: 'hoshi', shogoCreditModel: 'hoshi-2.0' })).ok,
+    ).toBe(true)
+    const blocked = await billing.checkUsageBalance('ws-1', 0.001, undefined, {
+      shogoCredit: 'hoshi',
+      shogoCreditModel: 'claude-opus-4-7',
+    })
+    expect(blocked.ok).toBe(false)
+    expect(blocked.reason).toBe('shogo_credit_hoshi_only')
+    expect(blocked.shogoCreditUsd).toBeCloseTo(2)
   })
 })
 
@@ -1291,7 +1490,12 @@ describe('consumeCredits (legacy shim)', () => {
   })
 
   test('propagates failure shape', async () => {
-    seedWallet('ws-1', { dailyIncludedUsd: 0, monthlyIncludedUsd: 0 })
+    seedWallet('ws-1', {
+      dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
+      // Windows used up: the gate would refuse this call, so the debit does too.
+      fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
+      weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
+    })
     const res = await billing.consumeCredits('ws-1', null, 'm-1', 'chat', 10)
     expect(res.success).toBe(false)
     expect(res.error).toBeDefined()
@@ -1383,6 +1587,120 @@ describe('chargeOverageBlocks', () => {
     expect(await billing.chargeOverageBlocks('ws-1')).toBe(0)
     expect(walletByWs.get('ws-1').overageBilledUsd).toBe(0)
   })
+
+  // ── SHO-408: cap / final partial invoices ──────────────────────────────
+
+  test('cap = block: invoices the unbilled amount just under the cap', async () => {
+    seedWallet('ws-1', {
+      overageAccumulatedUsd: 24.9996, overageBilledUsd: 0, overageHardLimitUsd: 25,
+    })
+    subsByWs.set('ws-1', [activeSub])
+    stripeInvoicesPayImpl = () => { throw new Error('card_declined') }
+
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'cap' })).toBe(1)
+
+    const item = stripeCalls.find((c) => c.method === 'invoiceItems.create')!
+    expect(item.args[0].amount).toBe(2499)
+    expect(item.args[0].description).toBe('Usage overage ($24.99)')
+    expect(item.args[0].metadata).toMatchObject({ kind: 'overage_block', reason: 'cap', partial: 'true' })
+
+    const w = walletByWs.get('ws-1')
+    expect(w.overageBilledUsd).toBe(24.99)
+    expect(w.overageOutstandingUsd).toBe(24.99)
+    expect(w.overageOutstandingInvoiceId).toBe('in_1')
+
+    // Settling it clears the pause but does NOT advance the trust ladder.
+    expect(await billing.markOverageInvoicePaid('ws-1', 'in_1')).toBe(true)
+    expect(walletByWs.get('ws-1').overageOutstandingInvoiceId).toBeNull()
+    expect(walletByWs.get('ws-1').overagePaidBlocks).toBe(0)
+  })
+
+  test('cap < block: invoices the unbilled amount, and a second kick does not double-invoice', async () => {
+    seedWallet('ws-1', {
+      overageAccumulatedUsd: 9.98, overageBilledUsd: 0, overageHardLimitUsd: 10,
+    })
+    subsByWs.set('ws-1', [activeSub])
+    stripeInvoicesPayImpl = () => { throw new Error('card_declined') }
+
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'cap' })).toBe(1)
+    expect(stripeCalls.find((c) => c.method === 'invoiceItems.create')!.args[0].amount).toBe(998)
+
+    stripeCalls.length = 0
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'cap' })).toBe(0)
+    expect(stripeCalls.find((c) => c.method === 'invoices.create')).toBeUndefined()
+  })
+
+  test('cap > block: the full block still invoices as a block, then the tail at the cap', async () => {
+    seedWallet('ws-1', {
+      overageAccumulatedUsd: 39.99, overageBilledUsd: 0, overageHardLimitUsd: 40,
+    })
+    subsByWs.set('ws-1', [activeSub])
+
+    // The $25 block goes out through the normal path, unchanged.
+    expect(await billing.chargeOverageBlocks('ws-1')).toBe(1)
+    const blockItem = stripeCalls.find((c) => c.method === 'invoiceItems.create')!
+    expect(blockItem.args[0].amount).toBe(2500)
+    expect(blockItem.args[0].metadata).toMatchObject({ reason: 'block', partial: 'false' })
+    expect(walletByWs.get('ws-1').overagePaidBlocks).toBe(1)
+
+    // Then the $14.99 tail invoices at the cap.
+    stripeCalls.length = 0
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'cap' })).toBe(1)
+    expect(stripeCalls.find((c) => c.method === 'invoiceItems.create')!.args[0].amount).toBe(1499)
+  })
+
+  test('final: invoices the remainder against a canceled subscription', async () => {
+    seedWallet('ws-1', { overageAccumulatedUsd: 5, overageBilledUsd: 0 })
+    subsByWs.set('ws-1', [{ ...activeSub, status: 'canceled', firstPaidAt: new Date('2026-10-01') }])
+
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'final' })).toBe(1)
+    const item = stripeCalls.find((c) => c.method === 'invoiceItems.create')!
+    expect(item.args[0].amount).toBe(500)
+    expect(item.args[0].metadata).toMatchObject({ reason: 'final', partial: 'true' })
+    expect(walletByWs.get('ws-1').overageBilledUsd).toBe(5)
+  })
+
+  // SHO-409's rule holds on the way out too: a subscription that never paid a
+  // real invoice must not get its remainder charged at cancellation, or the
+  // final invoice becomes the first thing the card sees — the Nov 2026 fraud.
+  test('final: a canceled subscription that never paid is not charged', async () => {
+    seedWallet('ws-1', { overageAccumulatedUsd: 5, overageBilledUsd: 0 })
+    subsByWs.set('ws-1', [{ ...activeSub, status: 'canceled', firstPaidAt: null }])
+
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'final' })).toBe(0)
+    expect(stripeCalls.find((c) => c.method === 'invoiceItems.create')).toBeUndefined()
+    expect(walletByWs.get('ws-1').overageBilledUsd).toBe(0)
+  })
+
+  test('final: a canceled subscription is not billed by the block path', async () => {
+    seedWallet('ws-1', { overageAccumulatedUsd: 60, overageBilledUsd: 0 })
+    subsByWs.set('ws-1', [{ ...activeSub, status: 'canceled' }])
+    expect(await billing.chargeOverageBlocks('ws-1')).toBe(0)
+    expect(stripeCalls.find((c) => c.method === 'invoices.create')).toBeUndefined()
+  })
+
+  test('remainder under the Stripe minimum is not invoiced and keeps carrying forward', async () => {
+    seedWallet('ws-1', {
+      overageAccumulatedUsd: 0.49, overageBilledUsd: 0, overageHardLimitUsd: 0.49,
+    })
+    subsByWs.set('ws-1', [activeSub])
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'cap' })).toBe(0)
+    expect(stripeCalls.find((c) => c.method === 'invoices.create')).toBeUndefined()
+    expect(walletByWs.get('ws-1').overageBilledUsd).toBe(0)
+  })
+
+  test('a paid cap invoice leaves ~$0 to carry into the next period', async () => {
+    seedWallet('ws-1', {
+      overageAccumulatedUsd: 24.9996, overageBilledUsd: 0, overageHardLimitUsd: 25,
+    })
+    subsByWs.set('ws-1', [activeSub])
+    expect(await billing.chargeOverageBlocks('ws-1', { reason: 'cap' })).toBe(1)
+
+    await billing.allocateMonthlyIncluded('ws-1', 'pro', 1)
+    const w = walletByWs.get('ws-1')
+    expect(w.overageBilledUsd).toBe(0)
+    expect(w.overageAccumulatedUsd).toBeCloseTo(0.0096, 4)
+  })
 })
 
 describe('markOverageInvoicePaid / releaseOverageInvoice', () => {
@@ -1408,6 +1726,21 @@ describe('markOverageInvoicePaid / releaseOverageInvoice', () => {
     const w = walletByWs.get('ws-1')
     expect(w.overageOutstandingInvoiceId).toBeNull()
     expect(w.overagePaidBlocks).toBe(2)
+  })
+
+  test('a partial (cap / final) invoice settles without advancing the trust ladder', async () => {
+    seedWallet('ws-1', { overageOutstandingInvoiceId: 'in_p', overageOutstandingUsd: 0.5, overagePaidBlocks: 0 })
+    expect(await billing.markOverageInvoicePaid('ws-1', 'in_p')).toBe(true)
+    const w = walletByWs.get('ws-1')
+    expect(w.overageOutstandingInvoiceId).toBeNull()
+    expect(w.overageOutstandingUsd).toBe(0)
+    expect(w.overagePaidBlocks).toBe(0)
+  })
+
+  test('a cap invoice that happens to equal a full block still counts', async () => {
+    seedWallet('ws-1', { overageOutstandingInvoiceId: 'in_f', overageOutstandingUsd: 25, overagePaidBlocks: 0 })
+    expect(await billing.markOverageInvoicePaid('ws-1', 'in_f')).toBe(true)
+    expect(walletByWs.get('ws-1').overagePaidBlocks).toBe(1)
   })
 })
 
@@ -1679,5 +2012,113 @@ describe('setUsageBasedPricing', () => {
     expect(w.overageEnabled).toBe(false)
     expect(w.overageHardLimitUsd).toBeNull()
     expect(w.monthlyIncludedUsd).toBe(20)
+  })
+})
+
+// ────────────────────────────────────────────────────────────────────
+// SHO-416 — a held signup gets no free allowance
+// ────────────────────────────────────────────────────────────────────
+
+describe('SHO-416 signup trust hold', () => {
+  const HIGH = { band: 'high', reviewDecision: null, signals: { provider: 'credential' } }
+
+  /** A free-plan wallet with plenty of room — the farm's shape. */
+  function seedFreeWithRoom(ws: string) {
+    seedWallet(ws, { dailyIncludedUsd: 1, monthlyIncludedUsd: 0 })
+  }
+
+  test('checkUsageBalance refuses a held caller even with the whole window free', async () => {
+    seedFreeWithRoom('ws-held')
+    assessmentsByUser.set('user-held', HIGH)
+    usersById.set('user-held', { emailVerified: false })
+
+    const res = await billing.checkUsageBalance('ws-held', 0.001, 'user-held')
+    expect(res).toEqual({ ok: false, reason: 'email_verification_required' })
+  })
+
+  test('checkUsageBalance refuses a clean caller on a wallet whose owner is held', async () => {
+    seedFreeWithRoom('ws-owned')
+    membersByWs.set('ws-owned', [
+      { id: 'mem-owner', userId: 'user-owner', workspaceId: 'ws-owned', projectId: null, role: 'owner' },
+    ])
+    assessmentsByUser.set('user-owner', HIGH)
+    usersById.set('user-owner', { emailVerified: false })
+
+    const res = await billing.checkUsageBalance('ws-owned', 0.001, 'user-clean')
+    expect(res).toEqual({ ok: false, reason: 'email_verification_required' })
+  })
+
+  test('consumeUsage refuses a held caller but keeps the spend on record', async () => {
+    seedFreeWithRoom('ws-held')
+    assessmentsByUser.set('user-held', HIGH)
+    usersById.set('user-held', { emailVerified: false })
+
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-held', projectId: null, memberId: 'user-held',
+      actionType: 'chat', billedUsd: 0.01,
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('email_verification_required')
+    expect(res.error).toContain('Verify your email')
+    // A refusal charges nothing but must not make real provider spend vanish
+    // (SHO-599): one row, real cost, zero billed, counters untouched.
+    expect(usageEvents).toHaveLength(1)
+    expect(usageEvents[0]).toMatchObject({ source: 'refused', billedUsd: 0, rawUsd: 0.01 })
+    expect(usageEvents[0].actionMetadata).toMatchObject({
+      refused: true,
+      refusalReason: 'email_verification_required',
+      attemptedBilledUsd: 0.01,
+    })
+    expect(walletByWs.get('ws-held').weeklyUsedUsd ?? 0).toBe(0)
+  })
+
+  test('a verified-but-still-clustered account is refused with account_review_required', async () => {
+    seedFreeWithRoom('ws-held')
+    assessmentsByUser.set('user-held', HIGH)
+    usersById.set('user-held', { emailVerified: true })
+
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-held', projectId: null, memberId: 'user-held',
+      actionType: 'chat', billedUsd: 0.01,
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('account_review_required')
+  })
+
+  test('a paid tier is never held', async () => {
+    seedWallet('ws-paid')
+    subsByWs.set('ws-paid', [
+      { id: 's-paid', workspaceId: 'ws-paid', status: 'active', planId: 'pro', seats: 1, stripeCustomerId: 'cus_1' },
+    ])
+    assessmentsByUser.set('user-held', HIGH)
+    usersById.set('user-held', { emailVerified: false })
+
+    expect((await billing.checkUsageBalance('ws-paid', 0.001, 'user-held')).ok).toBe(true)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-paid', projectId: null, memberId: 'user-held',
+      actionType: 'chat', billedUsd: 0.01,
+    })
+    expect(res.success).toBe(true)
+  })
+
+  test('a low-band account keeps its free allowance', async () => {
+    seedFreeWithRoom('ws-low')
+    assessmentsByUser.set('user-low', { band: 'low', reviewDecision: null, signals: { provider: 'credential' } })
+    usersById.set('user-low', { emailVerified: false })
+
+    expect((await billing.checkUsageBalance('ws-low', 0.001, 'user-low')).ok).toBe(true)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-low', projectId: null, memberId: 'user-low',
+      actionType: 'chat', billedUsd: 0.01,
+    })
+    expect(res.success).toBe(true)
+  })
+
+  test('an admin approval releases the hold', async () => {
+    seedFreeWithRoom('ws-held')
+    assessmentsByUser.set('user-held', { ...HIGH, reviewDecision: 'approved' })
+    usersById.set('user-held', { emailVerified: false })
+
+    expect((await billing.checkUsageBalance('ws-held', 0.001, 'user-held')).ok).toBe(true)
   })
 })

@@ -6,7 +6,7 @@
  * workspace agent proxy, and reuses the IDE previews and chat markdown.
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react"
-import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View } from "react-native"
+import { Platform, Pressable, ScrollView, Text, View } from "react-native"
 import * as Clipboard from "expo-clipboard"
 import { AgentClient } from "@shogo-ai/sdk/agent"
 import { Copy, Check, X, Link2 } from "lucide-react-native"
@@ -22,6 +22,7 @@ import { DownloadChip } from "../chat/turns/DownloadChip"
 import { FileContentView, viewerPathKey } from "../files/FileContentView"
 import { fileViewKind, type FileViewKind } from "../files/file-view-kind"
 import { isPreviewLanguage } from "../project/panels/ide/FilePreview"
+import { Spinner } from '@/components/ui/spinner'
 
 /** Text past this many characters is cut off, with a note and a download. */
 const MAX_TEXT_CHARS = 500_000
@@ -53,6 +54,8 @@ type ViewState =
   | { status: "loading" }
   | { status: "text"; kind: "text" | "markdown"; text: string; truncated: boolean }
   | { status: "preview"; kind: FileViewKind; url: string }
+  /** A deck the phone reads itself, handed to its WebView as bytes. */
+  | { status: "preview-bytes"; kind: FileViewKind; bytes: ArrayBuffer }
   | { status: "native-image" }
   | { status: "unavailable" }
   | { status: "missing" }
@@ -172,6 +175,14 @@ export function WorkspaceFileViewer({
           setReadSource(hit)
           objectUrl = URL.createObjectURL(blob)
           setState({ status: "preview", kind, url: objectUrl })
+        })
+        .catch(fail)
+    } else if (Platform.OS !== "web" && (kind === "slides" || kind === "document")) {
+      readFirst(sources, (client, readPath) => client.readFileBytes(readPath))
+        .then(({ value: bytes, source: hit }) => {
+          if (cancelled) return
+          setReadSource(hit)
+          setState({ status: "preview-bytes", kind, bytes: bytes.buffer as ArrayBuffer })
         })
         .catch(fail)
     } else if (Platform.OS !== "web" && kind === "image") {
@@ -299,7 +310,7 @@ function Body({
     case "loading":
       return (
         <View className="flex-1 items-center justify-center gap-2" testID="workspace-file-loading">
-          <ActivityIndicator />
+          <Spinner />
           <Text className="text-xs text-muted-foreground">Loading {name}…</Text>
         </View>
       )
@@ -343,6 +354,20 @@ function Body({
         <FileContentView
           kind={state.kind}
           url={state.url}
+          name={name}
+          path={path}
+          readOnly
+          themeMode={isDark ? "dark" : "light"}
+          pathKey={viewerPathKey(path)}
+          testID="workspace-file-preview"
+        />
+      )
+    case "preview-bytes":
+      return (
+        <FileContentView
+          kind={state.kind}
+          slidesBytes={state.kind === "slides" ? state.bytes : undefined}
+          documentBytes={state.kind === "document" ? state.bytes : undefined}
           name={name}
           path={path}
           readOnly

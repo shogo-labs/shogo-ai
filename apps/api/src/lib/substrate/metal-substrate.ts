@@ -12,7 +12,7 @@
  * maps controller results onto the substrate contract.
  */
 
-import type { ProjectSubstrate, PublishOpts, PublishResult, Resources, RuntimeStatus, RuntimeSummary, WakeOpts } from './types'
+import type { ProjectSubstrate, PublishOpts, PublishResult, ResizeOutcome, Resources, RuntimeStatus, RuntimeSummary, WakeOpts } from './types'
 import { SubstrateUnsupportedError as OpUnsupportedError } from './types'
 import { getMetalWarmPoolController, workspaceRuntimeKey, type StopResult } from '../metal-warm-pool-controller'
 
@@ -31,10 +31,13 @@ export interface MetalBackend {
   getProjectStatus(projectId: string): Promise<{ exists: boolean; ready: boolean; replicas: number; url?: string }>
   stopProject(projectId: string): Promise<StopResult>
   destroyProject(projectId: string): Promise<void>
-  resizeProject(projectId: string, resources: { cpu?: string; memory?: string; disk?: string; minScale?: number }): Promise<void>
+  resizeProject(projectId: string, resources: { cpu?: string; memory?: string; disk?: string; minScale?: number }): Promise<ResizeOutcome[]>
+  resizeWorkspaceRuntime(workspaceId: string, resources: { disk?: string }): Promise<ResizeOutcome[]>
   listProjects(): Promise<RuntimeSummary[]>
   // --- published site (published:{id} microVM) ---
   getMetalPublishedUrl(projectId: string, subdomain: string, opts?: { alwaysOn?: boolean }): Promise<{ url: string; hostId?: string; region?: string }>
+  /** The published microVM's own status, for the readiness wait (SHO-536 §C). */
+  getPublishedStatus(projectId: string): Promise<{ exists: boolean; ready: boolean; message?: string }>
   destroyPublished(projectId: string, subdomain?: string): Promise<void>
   setPublishedAlwaysOn(projectId: string, subdomain: string, on: boolean): Promise<void>
 }
@@ -102,16 +105,23 @@ export class MetalSubstrate implements ProjectSubstrate {
     return this.backend.listProjects()
   }
 
-  async resize(projectId: string, resources: Resources): Promise<void> {
+  async resize(projectId: string, resources: Resources): Promise<ResizeOutcome[]> {
     // Firecracker can't hot-change vCPU/RAM: the controller pushes the always-on
     // flag live to the owning host and the new size lands on the next cold
     // boot/resume (the assign env, derived from the tier, is re-read then).
-    await this.backend.resizeProject(projectRuntimeKey(projectId), {
+    return this.backend.resizeProject(projectRuntimeKey(projectId), {
       cpu: resources.cpu,
       memory: resources.memory,
       disk: resources.disk,
       minScale: resources.minScale,
     })
+  }
+
+  async resizeWorkspaceRuntime(
+    workspaceId: string,
+    resources: { disk?: string },
+  ): Promise<ResizeOutcome[]> {
+    return this.backend.resizeWorkspaceRuntime(workspaceId, resources)
   }
 
   // --- publishing surface --------------------------------------------------
@@ -144,7 +154,35 @@ export class MetalSubstrate implements ProjectSubstrate {
     // edge to proxy `/api/*` to the API published endpoint (backend='metal').
     const { url } = await this.backend.getMetalPublishedUrl(projectId, subdomain, { alwaysOn })
     await kv.setServerBackedFlag(subdomain, 'metal')
-    return { serverBacked: true, substrate: this.kind, url }
+    return {
+      serverBacked: true,
+      substrate: this.kind,
+      url,
+      // The host is the only thing that knows whether the microVM came up;
+      // resolving a placement is not the same as it serving (SHO-536 §C).
+      awaitReady: (timeoutMs: number) => this.waitForPublishedVmReady(projectId, timeoutMs),
+    }
+  }
+
+  /** Poll the published microVM's status until the host reports it serving. */
+  private async waitForPublishedVmReady(
+    projectId: string,
+    timeoutMs: number,
+  ): Promise<{ ready: true } | { ready: false; reason: string }> {
+    const deadline = Date.now() + timeoutMs
+    let last = 'the host has not reported the published microVM yet'
+    for (;;) {
+      const status = await this.backend.getPublishedStatus(projectId).catch(() => null)
+      if (status?.ready) return { ready: true }
+      if (status?.message) last = status.message
+      if (Date.now() + 2000 > deadline) {
+        return {
+          ready: false,
+          reason: `the published microVM was not ready within ${Math.round(timeoutMs / 1000)}s — ${last}`,
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
   }
 
   async unpublish(projectId: string, subdomain: string): Promise<void> {

@@ -10,23 +10,28 @@
 import { Hono } from 'hono'
 import type { Permission } from '@shogo/authz'
 import { AudioTranscodeError, getTranscodedAudio } from '../lib/audio-transcode'
+import { forwardToShogoCloud } from '../lib/cloud-request-forward'
+import { isShogoCloudAuthed } from '../lib/cloud-forwarding'
 import { prisma } from '../lib/prisma'
-import { loadAccess as loadAuthzAccess } from '../lib/authz'
+import { enforceAbility, loadAccess as loadAuthzAccess } from '../lib/authz'
 import { canReceive, subscribeWorkspaceEvents } from '../lib/conversation-bus'
 import {
   MAX_CONVERSATION_FILE_BYTES,
   buildConversationFileKey,
   conversationFileUrl,
+  deleteConversationFile,
   loadConversationFileBytes,
   parseAttachmentDurationMs,
   parseAttachmentPeaks,
   parseByteRange,
   putConversationFile,
+  putConversationFileStream,
   readConversationFile,
   readConversationFileStream,
   verifyAttachmentToken,
   wantsInlineBytes,
 } from '../lib/conversation-files'
+import { formatUploadLimit, uploadLimitBytes } from '../lib/upload-limits'
 import {
   ConversationError,
   addAgentMember,
@@ -40,6 +45,7 @@ import {
   editMessage,
   getConversationForUser,
   getMessage,
+  getMessages,
   getWorkspaceRole,
   joinConversation,
   leaveConversation,
@@ -48,12 +54,12 @@ import {
   listMessages,
   loadAccess,
   markRead,
-  openAgentConversation,
   openDirectConversation,
   postMessage,
   removeMember,
   requirePost,
   normalizeLinkPreviewOptOuts,
+  parseFromParam,
   serializeConversation,
   setAttachmentUrlBuilder,
   setReaction,
@@ -184,6 +190,26 @@ function isoDateParam(value: string | undefined): Date | undefined {
   if (!value) return undefined
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? undefined : date
+}
+
+/**
+ * Read a channel attachment this computer does not hold (SHO-494).
+ *
+ * A workspace hosted on a paired computer is written by both sides: an
+ * attachment a cloud client uploads is stored in the cloud's object store and
+ * only its row syncs here, so the local disk answers ENOENT and the agent that
+ * runs on this computer — whose API is this one — would get a 404 for a file
+ * the message names. Fetch it from the cloud instead, forwarding the caller's
+ * own request (its capability token is the credential, and the cloud re-checks
+ * it). This is the reverse of what a `share_file` link does, and only for a
+ * desktop signed in to the cloud.
+ */
+function forwardMissingConversationFile(c: any): Promise<Response> | null {
+  if (!isShogoCloudAuthed()) return null
+  return forwardToShogoCloud(c, {
+    pathname: `/conversation-files/${encodeURIComponent(c.req.param('attachmentId'))}`,
+    search: new URL(c.req.url).search,
+  })
 }
 
 export function conversationRoutes(config: ConversationRoutesConfig): Hono {
@@ -397,6 +423,11 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
     const auth = await requireWorkspace(c)
     if (auth instanceof Response) return auth
     const body = await readJson(c)
+    // A private channel is the ability; a public one is not (SHO-417).
+    if (body.kind === 'private') {
+      const denied = await enforceAbility(c, auth.workspaceId, auth.userId, 'channels.private:create')
+      if (denied) return denied
+    }
     try {
       const conversation = await createChannel({
         workspaceId: auth.workspaceId,
@@ -422,11 +453,81 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
       const agent = body.agent && typeof body.agent === 'object'
         ? { projectId: typeof body.agent.projectId === 'string' ? body.agent.projectId : null }
         : null
-      if (agent) await assertAgentInWorkspace(auth.workspaceId, agent, auth.userId)
-      const conversation = agent
-        ? await openAgentConversation(auth.workspaceId, auth.userId, agent)
-        : await openDirectConversation(auth.workspaceId, auth.userId, Array.isArray(body.userIds) ? body.userIds : [])
+      if (agent) {
+        // An agent DM is a project chat with that agent now (SHO-412). Older
+        // clients get the chat to open instead of a DM.
+        //
+        // A shipped client cannot be taught to follow `chatSessionId`, so the
+        // only thing it will show is `error.message` — make it an instruction
+        // the person can act on rather than a description of our data model,
+        // and carry the store links for a client that can render them
+        // (SHO-433: v2.5.x clients hit this on every message to an agent).
+        await assertAgentInWorkspace(auth.workspaceId, agent, auth.userId)
+        const { openAgentChatSession } = await import('../services/agent-chat.service')
+        const chat = await openAgentChatSession(auth.workspaceId, auth.userId, agent.projectId)
+        return c.json(
+          {
+            error: {
+              code: 'moved_to_project_chat',
+              message: 'Update Shogo to keep messaging your agents — this version can no longer start an agent chat.',
+            },
+            chatSessionId: chat.id,
+            projectId: agent.projectId,
+            upgrade: {
+              required: true,
+              playStoreUrl: 'https://play.google.com/store/apps/details?id=ai.shogo.mobile',
+            },
+          },
+          410,
+        )
+      }
+      const conversation = await openDirectConversation(auth.workspaceId, auth.userId, Array.isArray(body.userIds) ? body.userIds : [])
       return c.json({ conversation: await getConversationForUser(conversation.id, auth.userId) })
+    } catch (err) {
+      return errorResponse(c, err)
+    }
+  })
+
+  /**
+   * The person's chat with an agent: a project chat for a project agent, a
+   * workspace chat for the workspace agent. Finds or creates it (SHO-412).
+   */
+  router.post('/workspaces/:workspaceId/agent-chat', async (c) => {
+    const auth = await requireWorkspace(c)
+    if (auth instanceof Response) return auth
+    const body = await readJson(c)
+    const projectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null
+    try {
+      await assertAgentInWorkspace(auth.workspaceId, { projectId }, auth.userId)
+      const { openAgentChatSession } = await import('../services/agent-chat.service')
+      const chat = await openAgentChatSession(auth.workspaceId, auth.userId, projectId)
+      return c.json({ chatSessionId: chat.id, projectId })
+    } catch (err) {
+      return errorResponse(c, err)
+    }
+  })
+
+  /**
+   * The person's most recently active agent chats (workspace + project).
+   * Returns up to `limit` (default 5, max 100) chats ordered by lastActiveAt.
+   * Pass `perAgent=1` to keep at most one chat per agent, `includePinned=1` to
+   * lead with pinned chats (so one is returned even when it is older than the
+   * limit).
+   */
+  router.get('/workspaces/:workspaceId/agent-chats/recent', async (c) => {
+    const auth = await requireWorkspace(c)
+    if (auth instanceof Response) return auth
+    const rawLimit = c.req.query('limit')
+    const perAgent = c.req.query('perAgent') === '1'
+    const includePinned = c.req.query('includePinned') === '1'
+    const limit = rawLimit !== undefined ? parseInt(rawLimit, 10) : 5
+    if (Number.isNaN(limit) || limit < 1 || limit > 100) {
+      return c.json({ error: { code: 'invalid_request', message: 'limit must be 1–100' } }, 400)
+    }
+    try {
+      const { listRecentAgentChats } = await import('../services/agent-chat.service')
+      const chats = await listRecentAgentChats(auth.workspaceId, auth.userId, { limit, perAgent, includePinned })
+      return c.json({ chats })
     } catch (err) {
       return errorResponse(c, err)
     }
@@ -727,6 +828,7 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
         limit: numberParam(c.req.query('limit')),
         threadRootId: c.req.query('threadRootId') || undefined,
         changedSince: isoDateParam(c.req.query('changedSince')),
+        from: parseFromParam(c.req.query('from')),
       }))
     } catch (err) {
       return errorResponse(c, err)
@@ -793,6 +895,66 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
     }
   })
 
+  /**
+   * The one place an attachment row is written. The multipart POST below and
+   * the streamed PUT both end here, so the empty-file refusal, the metadata
+   * parsing and the text preview cannot drift apart.
+   */
+  async function createAttachmentRow(input: {
+    conversationId: string
+    userId: string
+    key: string
+    name: string
+    mimeType: string
+    size: number
+    width: number | null
+    height: number | null
+    durationMs: number | null
+    peaks: string | null
+    /** Bytes still in memory from the multipart part; the streamed path has none. */
+    bytes?: Uint8Array | null
+  }) {
+    const row = await db.conversationAttachment.create({
+      data: {
+        conversationId: input.conversationId,
+        uploaderUserId: input.userId,
+        storageKey: input.key,
+        name: input.name.slice(0, 255),
+        mimeType: input.mimeType,
+        size: input.size,
+        width: input.width,
+        height: input.height,
+        durationMs: input.durationMs,
+        peaks: input.peaks,
+      },
+    })
+    if (canExtract(input.mimeType, input.name, input.size)) {
+      if (input.bytes) {
+        void extractAndStoreAttachmentText(row.id, input.bytes, input.mimeType, input.name).catch(() => {})
+      } else if (input.size <= MAX_CONVERSATION_FILE_BYTES) {
+        // The streamed path has no copy in memory; read it back for the
+        // preview, but only for a size that could have had one anyway.
+        void loadConversationFileBytes(input.key)
+          .then((bytes) => extractAndStoreAttachmentText(row.id, bytes, input.mimeType, input.name))
+          .catch(() => {})
+      }
+    }
+    return row
+  }
+
+  function attachmentResponse(row: any) {
+    return {
+      attachment: {
+        id: row.id, name: row.name, mimeType: row.mimeType, size: row.size,
+        width: row.width, height: row.height, url: conversationFileUrl(row),
+        durationMs: row.durationMs, peaks: row.peaks,
+        // Extraction has not run yet, so this is null on a fresh upload; the
+        // message (or a later `message.updated`) carries the real preview.
+        preview: publicPreview(row.previewData),
+      },
+    }
+  }
+
   router.post('/conversations/:conversationId/attachments', async (c) => {
     const userId = await requireUser(c)
     if (userId instanceof Response) return userId
@@ -803,8 +965,9 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
       if (!file || typeof file === 'string') {
         return c.json({ error: { code: 'invalid_file', message: 'Attach a file in the "file" field' } }, 400)
       }
-      if (file.size > MAX_CONVERSATION_FILE_BYTES) {
-        return c.json({ error: { code: 'too_large', message: 'Files are limited to 50 MB' } }, 413)
+      const limit = uploadLimitBytes('conversation-file')
+      if (limit !== null && file.size > limit) {
+        return c.json({ error: { code: 'too_large', message: `Files are limited to ${formatUploadLimit(limit)}` } }, 413)
       }
       const name = (file as File).name || 'file'
       const mimeType = file.type || 'application/octet-stream'
@@ -824,35 +987,73 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
       const key = buildConversationFileKey(access.conversation.workspaceId, access.conversation.id, name)
       const bytes = new Uint8Array(await file.arrayBuffer())
       await putConversationFile(key, bytes, mimeType)
-      const width = numberParam(String(form?.get('width') ?? ''))
-      const height = numberParam(String(form?.get('height') ?? ''))
-      const row = await db.conversationAttachment.create({
-        data: {
-          conversationId: access.conversation.id,
-          uploaderUserId: userId,
-          storageKey: key,
-          name: name.slice(0, 255),
-          mimeType,
-          size: file.size,
-          width: width ?? null,
-          height: height ?? null,
-          durationMs: parseAttachmentDurationMs(form?.get('durationMs')),
-          peaks: parseAttachmentPeaks(form?.get('peaks')),
-        },
+      const row = await createAttachmentRow({
+        conversationId: access.conversation.id,
+        userId,
+        key,
+        name,
+        mimeType,
+        size: file.size,
+        width: numberParam(String(form?.get('width') ?? '')) ?? null,
+        height: numberParam(String(form?.get('height') ?? '')) ?? null,
+        durationMs: parseAttachmentDurationMs(form?.get('durationMs')),
+        peaks: parseAttachmentPeaks(form?.get('peaks')),
+        bytes,
       })
-      if (canExtract(mimeType, name, file.size)) {
-        void extractAndStoreAttachmentText(row.id, bytes, mimeType, name).catch(() => {})
+      return c.json(attachmentResponse(row), 201)
+    } catch (err) {
+      return errorResponse(c, err)
+    }
+  })
+
+  /**
+   * Streamed attachment write (SHO-627).
+   *
+   * Local mode has no upload ceiling, so the multipart POST above cannot carry
+   * the file: `formData()` reads the whole part before this process sees a
+   * `File`. Here the raw body is piped to storage instead, with the metadata
+   * the form would have carried in the query string. Cloud keeps the multipart
+   * route — its plan cap bounds the body — so the client only takes this path
+   * when `clientUploadLimit()` says there is no ceiling.
+   */
+  router.put('/conversations/:conversationId/attachments', async (c) => {
+    const userId = await requireUser(c)
+    if (userId instanceof Response) return userId
+    try {
+      const access = await requirePost(c.req.param('conversationId'), userId, { threadReply: true })
+      const name = (c.req.query('name') || '').trim() || 'file'
+      const mimeType = (c.req.query('type') || c.req.header('content-type') || 'application/octet-stream')
+        .split(';')[0]!.trim() || 'application/octet-stream'
+      const limit = uploadLimitBytes('conversation-file')
+      const declared = Number(c.req.header('content-length') || 0)
+      if (limit !== null && Number.isFinite(declared) && declared > limit) {
+        return c.json({ error: { code: 'too_large', message: `Files are limited to ${formatUploadLimit(limit)}` } }, 413)
       }
-      return c.json({
-        attachment: {
-          id: row.id, name: row.name, mimeType: row.mimeType, size: row.size,
-          width: row.width, height: row.height, url: conversationFileUrl(row),
-          durationMs: row.durationMs, peaks: row.peaks,
-          // Extraction has not run yet, so this is null on a fresh upload; the
-          // message (or a later `message.updated`) carries the real preview.
-          preview: publicPreview(row.previewData),
-        },
-      }, 201)
+      const key = buildConversationFileKey(access.conversation.workspaceId, access.conversation.id, name)
+      const size = await putConversationFileStream(key, c.req.raw.body, mimeType)
+      if (size === 0) {
+        await deleteConversationFile(key)
+        console.warn('[ConversationFiles] refused empty upload', {
+          conversationId: access.conversation.id,
+          name,
+          mimeType,
+          ua: c.req.header('user-agent') ?? null,
+        })
+        return c.json({ error: { code: 'empty_file', message: `"${name}" is empty (0 bytes), so nothing was uploaded. Attach it again.` } }, 400)
+      }
+      const row = await createAttachmentRow({
+        conversationId: access.conversation.id,
+        userId,
+        key,
+        name,
+        mimeType,
+        size,
+        width: numberParam(c.req.query('width')) ?? null,
+        height: numberParam(c.req.query('height')) ?? null,
+        durationMs: parseAttachmentDurationMs(c.req.query('durationMs')),
+        peaks: parseAttachmentPeaks(c.req.query('peaks')),
+      })
+      return c.json(attachmentResponse(row), 201)
     } catch (err) {
       return errorResponse(c, err)
     }
@@ -877,6 +1078,18 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
   })
 
   // ─── Message-level ───────────────────────────────────────────────────────
+
+  // Quote cards ask for every message a page links to in one request.
+  router.get('/conversation-messages', async (c) => {
+    const userId = await requireUser(c)
+    if (userId instanceof Response) return userId
+    try {
+      const ids = (c.req.query('ids') ?? '').split(',').map((id) => id.trim()).filter(Boolean)
+      return c.json(await getMessages(ids, userId))
+    } catch (err) {
+      return errorResponse(c, err)
+    }
+  })
 
   router.get('/conversation-messages/:messageId', async (c) => {
     const userId = await requireUser(c)
@@ -1174,7 +1387,17 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
         'Cache-Control': 'private, max-age=300',
         'Accept-Ranges': 'bytes',
       }
-      const file = await readConversationFile(row.storageKey, download ? { downloadName: row.name } : undefined)
+      const file = await readConversationFile(row.storageKey, download ? { downloadName: row.name } : undefined).catch(
+        async (err) => {
+          // Not on this disk: an attachment uploaded from the cloud for a
+          // workspace this computer hosts (SHO-494). Read it from the cloud with
+          // the caller's own request, token and all.
+          const forwarded = forwardMissingConversationFile(c)
+          if (!forwarded) throw err
+          return { kind: 'forwarded' as const, response: await forwarded }
+        },
+      )
+      if (file.kind === 'forwarded') return file.response
       if (file.kind === 'redirect') {
         // An <img>, <video>, iframe or link click follows the redirect to object
         // storage happily, and a native client does too. A script fetch does
@@ -1227,6 +1450,13 @@ export interface AgentChannelAuthContext {
    * post in a channel are attributed alike.
    */
   userId?: string | null
+  /**
+   * The same person, when the authorizer is the one that verified them
+   * (SHO-493). Kept apart from `userId`, which session callers also set, so
+   * `agent_runs_list` / `agent_run_stop` can accept a Personal ticket for a
+   * call in another workspace without accepting "any signed-in caller".
+   */
+  crossWorkspaceRequesterId?: string | null
 }
 
 export interface AgentChannelRoutesConfig {
@@ -1262,21 +1492,15 @@ export function textContains(q: string) {
 }
 
 /**
- * The conversation an agent names: a channel name (with or without `#`), a
- * conversation id, or `@person` (an email or user id) for its DM with them.
- * Null when it doesn't exist or the agent can't see it.
+ * The conversation an agent names: a channel name (with or without `#`), or a
+ * conversation id. Null when it doesn't exist or the agent can't see it.
+ *
+ * `@person` no longer resolves: an agent's message to a person is that
+ * person's chat with the agent, not a DM conversation (SHO-412). Agents reach
+ * people through `team_chat_dm`.
  */
 export async function resolveAgentConversation(workspaceId: string, channel: string, projectId: string | null) {
-  if (channel.startsWith('@')) {
-    const who = channel.slice(1).trim()
-    if (!who) return null
-    const member = await db.member.findFirst({
-      where: { workspaceId, projectId: null, OR: [{ userId: who }, { user: { email: who.toLowerCase() } }] },
-      select: { userId: true },
-    })
-    if (!member) return null
-    return db.conversation.findFirst({ where: { workspaceId, dmKey: `a:${member.userId}:${projectId ?? 'ws'}` } })
-  }
+  if (channel.startsWith('@')) return null
   channel = channel.replace(/^#/, '')
   const byId = await db.conversation.findUnique({ where: { id: channel } }).catch(() => null)
   const conversation = byId && byId.workspaceId === workspaceId
@@ -1671,6 +1895,10 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
   router.post(`${base}/:channel/messages`, async (c) => {
     const auth = await config.authorize(c)
     if (auth instanceof Response) return auth
+    // Posting as an agent needs the ability (SHO-417). A call with no person
+    // behind it (a service account) stays unscoped, like every other check.
+    const denied = await enforceAbility(c, auth.workspaceId, auth.userId, 'agent.channels:send')
+    if (denied) return denied
     const body = await readJson(c)
     const projectId = await agentIdentity(auth, body.projectId)
     const limited = await rateLimited(c, `agent:${auth.workspaceId}:${projectId ?? 'ws'}`, CHAT_RATE_LIMITS.agentPost)
@@ -1850,23 +2078,40 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
     if (!member) return c.json({ error: { code: 'not_found', message: 'No workspace member matches that user' } }, 404)
     try {
       const onBehalfOfUserId = typeof body.onBehalfOfUserId === 'string' ? body.onBehalfOfUserId.trim() : ''
-      let conversation
-      let onBehalfOf: { userId: string; name: string } | undefined
-      if (onBehalfOfUserId && onBehalfOfUserId !== member.userId) {
-        const requester = await db.member.findFirst({
-          where: { workspaceId: auth.workspaceId, projectId: null, userId: onBehalfOfUserId },
-          select: { userId: true, user: { select: { name: true, email: true } } },
+      if (!onBehalfOfUserId || onBehalfOfUserId === member.userId) {
+        // An agent writing to a person lands in that person's chat with the
+        // agent — a project chat (a workspace chat for the workspace agent) —
+        // and pushes a notification (SHO-412).
+        const { deliverAgentDirectMessage } = await import('../services/agent-chat.service')
+        const delivered = await deliverAgentDirectMessage({
+          workspaceId: auth.workspaceId,
+          userId: member.userId,
+          projectId,
+          text: String(body.text ?? ''),
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
         })
-        if (!requester) {
-          return c.json({ error: { code: 'not_found', message: 'The requester is not a member of this workspace' } }, 404)
-        }
-        conversation = await openDirectConversation(auth.workspaceId, requester.userId, [member.userId])
-        onBehalfOf = {
-          userId: requester.userId,
-          name: requester.user.name || requester.user.email,
-        }
-      } else {
-        conversation = await openAgentConversation(auth.workspaceId, member.userId, { projectId })
+        return c.json({
+          message: {
+            id: delivered.messageId,
+            conversationId: delivered.chatSessionId,
+            url: projectId
+              ? `${getFrontendUrl()}/project-chat/${encodeURIComponent(projectId)}?chatSessionId=${encodeURIComponent(delivered.chatSessionId)}`
+              : `${getFrontendUrl()}/agent?chatSessionId=${encodeURIComponent(delivered.chatSessionId)}`,
+          },
+        }, 201)
+      }
+
+      const requester = await db.member.findFirst({
+        where: { workspaceId: auth.workspaceId, projectId: null, userId: onBehalfOfUserId },
+        select: { userId: true, user: { select: { name: true, email: true } } },
+      })
+      if (!requester) {
+        return c.json({ error: { code: 'not_found', message: 'The requester is not a member of this workspace' } }, 404)
+      }
+      const conversation = await openDirectConversation(auth.workspaceId, requester.userId, [member.userId])
+      const onBehalfOf = {
+        userId: requester.userId,
+        name: requester.user.name || requester.user.email,
       }
       const result = await postAgentMessage({
         conversationId: conversation.id,
@@ -1874,7 +2119,7 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
         text: String(body.text ?? ''),
         agent: { projectId, name: await agentDisplayName(auth.workspaceId, projectId) },
         agentChain: await postChain(auth.workspaceId, projectId, body, null),
-        ...(onBehalfOf ? { blocks: { onBehalfOf } } : {}),
+        blocks: { onBehalfOf },
       })
       void afterMessagePosted(result, { actorUserId: null, origin: 'agent' })
       return c.json({
@@ -1900,6 +2145,11 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
     if (projectCaller) {
       return c.json({ error: { code: 'workspace_agent_only', message: 'Only the workspace agent can see and stop other agents' } }, 403)
     }
+    // A cross-workspace call's ticket is signed for the caller's Personal
+    // workspace, so it cannot verify against this one (SHO-493). The
+    // authorizer already verified it there and put the person in the
+    // allowance; the per-conversation `loadAccess` limits below still apply.
+    if (auth.crossWorkspaceRequesterId) return auth.crossWorkspaceRequesterId
     const ticket = await verifyRequesterTicketInWorkspace(c.req.header(REQUESTER_TICKET_HEADER), auth.workspaceId).catch(() => null)
     if (!ticket) {
       return c.json({ error: { code: 'requester_required', message: 'A signed requester is required to see or stop agents' } }, 403)

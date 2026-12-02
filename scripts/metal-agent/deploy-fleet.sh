@@ -135,6 +135,25 @@ if [[ "$REBUILD_ROOTFS" == "true" ]]; then
       WORK=\${WORK:-/opt/fc-spike}
       RUNTIME_IMAGE='$RUNTIME_IMAGE' DOCKER_CONFIG=/root/.docker-ocir OUT=\$WORK/img/runtime.ext4 \
         bash /root/build-runtime-rootfs.sh"
+
+  # --- 3b. Rebuild the paired stack cache (SHO-650) --------------------------
+  # The expo-app / expo-three bun caches no longer live in the image; each host
+  # builds its own read-only ext4 beside the rootfs image from the release's
+  # `-stackcache-multiarch-` tag. Best-effort on purpose: a host without a warm
+  # expo cache still serves every project, just cold on the expo stacks, so this
+  # must never fail the deploy.
+  STACK_CACHE_IMAGE="${STACK_CACHE_IMAGE:-$(printf '%s' "$RUNTIME_IMAGE" | sed 's/multiarch/stackcache-multiarch/')}"
+  if [[ "$STACK_CACHE_IMAGE" == "$RUNTIME_IMAGE" ]]; then
+    log "runtime image tag carries no multiarch segment; skipping the stack cache"
+  else
+    log "rebuilding stack-cache.ext4 from $STACK_CACHE_IMAGE..."
+    ssh_ "set -e
+        WORK=\$(grep -E '^METAL_WORK=' /etc/metal-agent.env | cut -d= -f2)
+        WORK=\${WORK:-/opt/fc-spike}
+        STACK_CACHE=1 STACK_CACHE_IMAGE='$STACK_CACHE_IMAGE' DOCKER_CONFIG=/root/.docker-ocir OUT=\$WORK/img/runtime.ext4 \
+          bash /root/build-runtime-rootfs.sh \
+          || echo '[deploy-fleet] WARNING: stack-cache build failed; expo installs will be cold on this host'" || true
+  fi
 fi
 
 # --- 4. Ensure the unit restarts GRACEFULLY (KillMode=process drop-in) -------
@@ -147,7 +166,11 @@ ssh_ "set -e
     cat > /etc/systemd/system/metal-agent.service.d/10-rolling.conf <<'DROPIN'
 [Service]
 KillMode=process
-TimeoutStopSec=30
+# Must outlast the agent's own drain: 180 s for an in-flight /assign or /resume
+# cold-open plus 30 s headroom. A shorter value SIGKILLs the agent mid-hydrate
+# and leaves the half-open VM SHO-584 was about (see server.ts
+# DRAIN_OPEN_TIMEOUT_MS and host-bootstrap.sh).
+TimeoutStopSec=210
 DROPIN"
 
 # Snapshot the live (assigned) microVMs BEFORE the restart so we can prove they

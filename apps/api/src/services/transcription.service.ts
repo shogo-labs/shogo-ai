@@ -8,6 +8,7 @@ import { readFile } from 'fs/promises'
 import * as fsp from 'fs/promises'
 import * as os from 'os'
 import { join, resolve } from 'path'
+import { getNativeProviderApiKeySync } from './provider-credentials.service'
 
 export interface TranscriptSegment {
   start: number
@@ -599,7 +600,10 @@ export async function transcribeCloud(
   language?: string,
   auth?: CloudTranscriptionAuth,
 ): Promise<TranscriptionResult> {
-  const apiKey = process.env.OPENAI_API_KEY
+  // The proxy token is preferred (it bills the workspace); the direct key is
+  // the fallback and comes from the resolver, so an admin rotation reaches it
+  // without a restart (SHO-664).
+  const apiKey = getNativeProviderApiKeySync('openai')
   const proxyUrl = auth?.proxyUrl ?? process.env.AI_PROXY_URL
   const proxyToken = auth?.proxyToken ?? process.env.AI_PROXY_TOKEN
 

@@ -149,12 +149,23 @@ beforeEach(() => {
 })
 
 // ─── Imports AFTER mocks ─────────────────────────────────────────────────
+// `POST /ai/proxy/tokens` authorizes through the RBAC engine; allow here, the
+// refusal paths are covered in ai-proxy.expanded.test.ts.
+const realAuthz = await import('../lib/authz')
+mock.module('../lib/authz', () => ({ ...realAuthz, authorize: async () => ({ ok: true, access: {} }) }))
+
 const { Hono } = await import('hono')
 const { aiProxyRoutes } = await import('../routes/ai-proxy')
 const { generateProxyToken } = await import('../lib/ai-proxy-token')
 
 function buildApp() {
   const app = new Hono()
+  // Stands in for authMiddleware: `x-test-user` is the signed-in session.
+  app.use('*', async (c, next) => {
+    const userId = c.req.header('x-test-user')
+    if (userId) c.set('auth' as any, { userId, isAuthenticated: true, via: 'session' })
+    await next()
+  })
   app.route('/api', aiProxyRoutes())
   return app
 }
@@ -657,9 +668,16 @@ describe('AI proxy model listing and token generation', () => {
   test('POST /ai/proxy/tokens validates input, project scope, and returns an expiring token', async () => {
     const app = buildApp()
 
-    const invalid = await app.fetch(new Request('http://x/api/ai/proxy/tokens', {
+    const unauth = await app.fetch(new Request('http://x/api/ai/proxy/tokens', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1', userId: 'user-1' }),
+    }))
+    expect(unauth.status).toBe(401)
+
+    const invalid = await app.fetch(new Request('http://x/api/ai/proxy/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-1' },
       body: JSON.stringify({ projectId: 'proj-1' }),
     }))
     expect(invalid.status).toBe(400)
@@ -667,7 +685,7 @@ describe('AI proxy model listing and token generation', () => {
     projectFindFirstResult = null
     const missing = await app.fetch(new Request('http://x/api/ai/proxy/tokens', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-1' },
       body: JSON.stringify({ projectId: 'missing', workspaceId: 'ws-1' }),
     }))
     expect(missing.status).toBe(404)
@@ -675,7 +693,7 @@ describe('AI proxy model listing and token generation', () => {
     projectFindFirstResult = { id: 'proj-1', name: 'Test' }
     const ok = await app.fetch(new Request('http://x/api/ai/proxy/tokens', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-1' },
       body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1', userId: 'user-1', expiryHours: 2 }),
     }))
     expect(ok.status).toBe(200)

@@ -4,7 +4,8 @@
 import { Hono } from 'hono'
 import { prisma } from '../lib/prisma'
 import { normalizeAdminScopes } from '../lib/admin-scopes'
-import { parseBuddyLook, type BuddyLook } from '../../../../packages/shared-app/src/buddy-look'
+import { parseStoredSignupIntent } from '../lib/signup-intent'
+import { buddyLookWire, normalizeBuddyLook, parseBuddyLook, type BuddyLookWire } from '../../../../packages/shared-app/src/buddy-look'
 import {
   AVATAR_CONTENT_KEY_PATTERN,
   AVATAR_MAX_BYTES,
@@ -38,11 +39,10 @@ function userIdFrom(c: any): string | null {
 const ONBOARDING_INTENTS = ['personal', 'team'] as const
 type OnboardingIntent = (typeof ONBOARDING_INTENTS)[number]
 
-function storedBuddyLook(raw: string | null | undefined): BuddyLook | null {
+function storedBuddyLook(raw: string | null | undefined): BuddyLookWire | null {
   if (!raw) return null
   try {
-    const parsed = parseBuddyLook(JSON.parse(raw))
-    return parsed.ok ? parsed.look : null
+    return buddyLookWire(normalizeBuddyLook(JSON.parse(raw)))
   } catch {
     return null
   }
@@ -146,7 +146,7 @@ export function userProfileRoutes(): Hono {
       where: { id: userId },
       data: { buddyLook: JSON.stringify(parsed.look) },
     })
-    return c.json({ ok: true, data: parsed.look })
+    return c.json({ ok: true, data: buddyLookWire(parsed.look.preset) })
   })
 
   router.post('/me/announcements/seen', async (c) => {
@@ -186,6 +186,32 @@ export function userProfileRoutes(): Hono {
     return c.json({ ok: true, version })
   })
 
+  /**
+   * What the marketing site asked us to build for this account (SHO-614),
+   * stored at sign-up from the `__shogo_intent` cookie. This is the
+   * cross-device half: the app's localStorage copy only exists in the browser
+   * that opened the link.
+   *
+   * Always answers `{ intent: null }` when there is none — a 404 would make
+   * every onboarding mount log an error.
+   */
+  router.get('/onboarding/intent', async (c) => {
+    const userId = userIdFrom(c)
+    if (!userId) {
+      return c.json({ error: { code: 'unauthorized', message: 'Not authenticated' } }, 401)
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { signupIntent: true },
+    })
+    if (!user) {
+      return c.json({ error: { code: 'not_found', message: 'User not found' } }, 404)
+    }
+
+    return c.json({ ok: true, data: { intent: parseStoredSignupIntent(user.signupIntent) } })
+  })
+
   router.post('/onboarding/complete', async (c) => {
     const userId = userIdFrom(c)
     if (!userId) {
@@ -193,9 +219,9 @@ export function userProfileRoutes(): Hono {
     }
 
     // Body is optional: the local wizard posts without one.
-    let body: { intent?: unknown } = {}
+    let body: { intent?: unknown; keepPlanOffer?: unknown } = {}
     try {
-      body = await c.req.json<{ intent?: unknown }>()
+      body = await c.req.json<{ intent?: unknown; keepPlanOffer?: unknown }>()
     } catch {}
     const intent = body?.intent
     if (intent !== undefined && !ONBOARDING_INTENTS.includes(intent as OnboardingIntent)) {
@@ -204,13 +230,51 @@ export function userProfileRoutes(): Hono {
       }, 400)
     }
 
+    // Build-first onboarding (SHO-662): the prompt is sent, but the plan the
+    // visitor tapped on the pricing page is still owed to them when the first
+    // build finishes. `keepPlanOffer` clears the prompt/template and keeps
+    // exactly `{ plan, trial }` for the offer card. Everyone else gets the
+    // whole intent cleared.
+    let signupIntent: string | null = null
+    if (body?.keepPlanOffer === true) {
+      const current = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { signupIntent: true },
+      })
+      const carried = parseStoredSignupIntent(current?.signupIntent)
+      if (carried?.plan) {
+        signupIntent = JSON.stringify({
+          plan: carried.plan,
+          ...(carried.trial === true ? { trial: true } : {}),
+        })
+      }
+    }
+
     await prisma.user.update({
       where: { id: userId },
       data: {
         onboardingCompleted: true,
+        // The sign-up intent drives the FIRST onboarding only (SHO-614); once
+        // it is done the prompt has been sent (or deliberately skipped).
+        signupIntent,
         ...(intent ? { onboardingIntent: intent as OnboardingIntent } : {}),
       },
     })
+    return c.json({ ok: true })
+  })
+
+  /**
+   * Forget the kept plan offer (SHO-662), once the trial offer card was acted
+   * on or dismissed. The browser copy is cleared by the client; this is what
+   * makes the dismissal hold on the account's other devices.
+   */
+  router.delete('/onboarding/intent', async (c) => {
+    const userId = userIdFrom(c)
+    if (!userId) {
+      return c.json({ error: { code: 'unauthorized', message: 'Not authenticated' } }, 401)
+    }
+
+    await prisma.user.update({ where: { id: userId }, data: { signupIntent: null } })
     return c.json({ ok: true })
   })
 

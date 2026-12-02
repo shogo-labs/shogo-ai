@@ -43,7 +43,6 @@ async function signUpAndOnboard(page: Page, user: TestUser): Promise<void> {
   await page.waitForLoadState("networkidle")
 
   await page.getByText("Sign Up").click()
-  await page.getByPlaceholder("Enter your name").fill(user.name)
   await page.getByPlaceholder("you@example.com").fill(user.email)
   await page.getByPlaceholder("Create a password").fill(user.password)
   await page

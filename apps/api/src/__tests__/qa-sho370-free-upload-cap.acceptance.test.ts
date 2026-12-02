@@ -27,6 +27,13 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 const MB = 1024 * 1024
 
+/**
+ * The cap is mode-dependent (SHO-627): local mode has none, and the cloud
+ * numbers below are what this file is about. Pin the cloud branch so the
+ * suite means the same thing in a local-mode shell.
+ */
+delete process.env.SHOGO_LOCAL_MODE
+
 const store = {
   userId: 'user-1' as string | null,
   hasAccess: true,

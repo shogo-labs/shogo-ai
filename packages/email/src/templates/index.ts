@@ -13,6 +13,7 @@ export { wrapInLayout, EMAIL_CONSTANTS, DARK_STYLE_OVERRIDES } from './_layout.j
 export { welcomeTemplate } from './auth/welcome.js'
 export { passwordResetTemplate } from './auth/password-reset.js'
 export { emailVerificationTemplate } from './auth/email-verification.js'
+export { emailOtpTemplate } from './auth/email-otp.js'
 
 // Invitations
 export { workspaceInviteTemplate } from './invitation/workspace-invite.js'
@@ -26,6 +27,7 @@ export { paymentFailedTemplate } from './billing/payment-failed.js'
 export { paymentActionRequiredTemplate } from './billing/payment-action-required.js'
 export { usageOverageChargedTemplate } from './billing/usage-overage-charged.js'
 export { usageApproachingLimitTemplate } from './billing/usage-approaching-limit.js'
+export { trialUnavailableTemplate } from './billing/trial-unavailable.js'
 
 // Workspace
 export { memberJoinedTemplate } from './workspace/member-joined.js'
@@ -48,6 +50,11 @@ export {
 // Lifecycle — Activation
 export { buildReadyTemplate } from './lifecycle/build-ready.js'
 export { creditsResetTemplate } from './lifecycle/credits-reset.js'
+export { abandonedCheckoutTemplate } from './lifecycle/abandoned-checkout.js'
+export {
+  firstBuildNudgeTemplate,
+  firstBuildNudgeExamplesTemplate,
+} from './lifecycle/first-build-nudge.js'
 
 // Lifecycle — Conversion
 export {
@@ -64,6 +71,7 @@ import { EmailTemplateRegistry } from '../templates.js'
 import { welcomeTemplate } from './auth/welcome.js'
 import { passwordResetTemplate } from './auth/password-reset.js'
 import { emailVerificationTemplate } from './auth/email-verification.js'
+import { emailOtpTemplate } from './auth/email-otp.js'
 import { workspaceInviteTemplate } from './invitation/workspace-invite.js'
 import { projectInviteTemplate } from './invitation/project-invite.js'
 import { inviteAcceptedTemplate } from './invitation/invite-accepted.js'
@@ -73,6 +81,7 @@ import { paymentFailedTemplate } from './billing/payment-failed.js'
 import { paymentActionRequiredTemplate } from './billing/payment-action-required.js'
 import { usageOverageChargedTemplate } from './billing/usage-overage-charged.js'
 import { usageApproachingLimitTemplate } from './billing/usage-approaching-limit.js'
+import { trialUnavailableTemplate } from './billing/trial-unavailable.js'
 import { memberJoinedTemplate } from './workspace/member-joined.js'
 import { channelDigestTemplate } from './workspace/channel-digest.js'
 import { memberRemovedTemplate } from './workspace/member-removed.js'
@@ -89,6 +98,11 @@ import {
 } from './lifecycle/drip.js'
 import { buildReadyTemplate } from './lifecycle/build-ready.js'
 import { creditsResetTemplate } from './lifecycle/credits-reset.js'
+import { abandonedCheckoutTemplate } from './lifecycle/abandoned-checkout.js'
+import {
+  firstBuildNudgeTemplate,
+  firstBuildNudgeExamplesTemplate,
+} from './lifecycle/first-build-nudge.js'
 import {
   conversionUsageLimitTemplate,
   conversionPowerUserTemplate,
@@ -99,6 +113,7 @@ export const allTemplates: EmailTemplate[] = [
   welcomeTemplate,
   passwordResetTemplate,
   emailVerificationTemplate,
+  emailOtpTemplate,
   workspaceInviteTemplate,
   projectInviteTemplate,
   inviteAcceptedTemplate,
@@ -108,6 +123,7 @@ export const allTemplates: EmailTemplate[] = [
   paymentActionRequiredTemplate,
   usageOverageChargedTemplate,
   usageApproachingLimitTemplate,
+  trialUnavailableTemplate,
   memberJoinedTemplate,
   memberRemovedTemplate,
   channelDigestTemplate,
@@ -124,6 +140,9 @@ export const allTemplates: EmailTemplate[] = [
   // Lifecycle — Activation
   buildReadyTemplate,
   creditsResetTemplate,
+  abandonedCheckoutTemplate,
+  firstBuildNudgeTemplate,
+  firstBuildNudgeExamplesTemplate,
   // Lifecycle — Conversion
   conversionUsageLimitTemplate,
   conversionPowerUserTemplate,

@@ -9,6 +9,12 @@ const REQUIRED_LOCAL_ROUTES = [
   'GET /api/me/activity',
   'GET /api/me/getting-started',
   'POST /api/onboarding/complete',
+  // SHO-614: onboarding on a second device reads the prompt from the account
+  // (localStorage only exists in the browser that opened the marketing link).
+  'GET /api/onboarding/intent',
+  // SHO-662: the kept plan offer is cleared on both surfaces once the trial
+  // offer card is acted on or dismissed.
+  'DELETE /api/onboarding/intent',
   'GET /api/preview/:projectId/wake',
   'GET /api/preview/:projectId/open',
   'ALL /api/projects/:projectId/agent-proxy/*',
@@ -47,6 +53,11 @@ const REQUIRED_LOCAL_ROUTES = [
   'PATCH /api/workspaces/:workspaceId/schedules/:scheduleId',
   'DELETE /api/workspaces/:workspaceId/schedules/:scheduleId',
   'GET /api/types-proxy',
+  // The slides viewer (SHO-426): every file host frames it to render a deck, so
+  // desktop must mount the same page cloud does.
+  'GET /api/viewers/slides',
+  // The document viewer (SHO-467): same pattern for Word files.
+  'GET /api/viewers/document',
   // Settings-era Usage and the Analytics screen (Usage | Cost Optimizer) read
   // these on desktop; they 404'd when only server.ts (cloud) mounted them.
   'GET /api/workspaces/:workspaceId/analytics/usage-summary',
@@ -73,6 +84,7 @@ const REQUIRED_LOCAL_ROUTES = [
   'POST /api/workspaces/:workspaceId/social/accounts/sync',
   'POST /api/workspaces/:workspaceId/social/connect',
   'POST /api/workspaces/:workspaceId/social/connect/complete',
+  'PATCH /api/workspaces/:workspaceId/social/accounts/:accountId',
   'DELETE /api/workspaces/:workspaceId/social/accounts/:accountId',
   'GET /api/workspaces/:workspaceId/social/posts',
   'POST /api/workspaces/:workspaceId/social/posts',
