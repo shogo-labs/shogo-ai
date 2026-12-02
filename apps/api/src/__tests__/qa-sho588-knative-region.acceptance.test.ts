@@ -226,7 +226,9 @@ describe('SHO-588 acceptance: nothing that worked before changes behaviour', () 
     const worker = await loadWorker()
     installEdgeFetch()
     await worker.fetch(new Request('https://staging-app.staging.shogo.one/api/health'), {
-      SERVER_BACKED: { get: async () => 'knative:staging' },
+      // The pause gate reads `paused:<subdomain>` from this same namespace
+      // (SHO-670), so the fake has to answer null for keys it does not hold.
+      SERVER_BACKED: { get: async (k: string) => (k.startsWith('paused:') ? null : 'knative:staging') },
       KOURIER_ORIGIN: 'http://kourier-staging.shogo.one',
       // Deliberately no KOURIER_ORIGINS / CUSTOM_DOMAINS_KOURIER_ORIGINS.
     })

@@ -196,3 +196,34 @@ export function usageActionLabel(actionType: string): string {
 export function isTokenCategory(category: UsageCategory): boolean {
   return category === 'chat'
 }
+
+/**
+ * Categories nothing upstream bills us for: hosting and storage are Shogo's own
+ * capacity, priced by us from a list rate.
+ */
+const UNCHARGED_UPSTREAM_CATEGORIES: UsageCategory[] = ['hosting', 'storage']
+
+/**
+ * The billed types a **refused** row costs us nothing for (SHO-670).
+ *
+ * `recordUnbilledUsageEvent` writes a `source: 'refused'` row on every refused
+ * debit and keeps the amount we tried to charge in `rawUsd`. For an AI call that
+ * is the provider's cost, so the spend chart counts it (SHO-599). For hosting and
+ * storage no provider charged us at all — `rawUsd` is our own list price, and for
+ * published hosting it is the whole cumulative backlog, rewritten every hour
+ * before SHO-670. Those rows contribute 0 to cost, model cost and fee.
+ */
+export const REFUSED_ZERO_COST_ACTION_TYPES: BilledUsageActionType[] = Object.entries(
+  BILLED_USAGE_ACTION_TYPES,
+)
+  .filter(([, category]) => UNCHARGED_UPSTREAM_CATEGORIES.includes(category as UsageCategory))
+  .map(([actionType]) => actionType as BilledUsageActionType)
+
+/** True when a row is a refused charge for capacity we were not billed for. */
+export function isRefusedZeroCostUsage(
+  actionType: string | null | undefined,
+  source: string | null | undefined,
+): boolean {
+  if (source !== 'refused' || !actionType) return false
+  return REFUSED_ZERO_COST_ACTION_TYPES.includes(actionType as BilledUsageActionType)
+}
