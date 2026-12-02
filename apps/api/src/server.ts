@@ -8846,6 +8846,11 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Why the trial is unavailable (`already_used`, `existing_subscription`,
+      // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
+      // ineligible account can say so instead of doing nothing (SHO-662). Never
+      // carries the internal risk `detail`.
+      trialIneligibleReason: trialCheck.eligible ? null : trialCheck.reason ?? null,
       trialEndsAt: sub?.status === 'trialing' ? (sub as any).currentPeriodEnd ?? null : null,
       // Plan-gated limits the client reads instead of computing (SHO-370).
       // Free = 100 MB per chat attachment; Basic+ = 500 MB.

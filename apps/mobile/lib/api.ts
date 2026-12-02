@@ -3550,8 +3550,20 @@ export const api = {
     return res.data
   },
 
-  async completeOnboarding(http: HttpClient, body?: { intent?: OnboardingIntent }) {
+  async completeOnboarding(
+    http: HttpClient,
+    body?: { intent?: OnboardingIntent; keepPlanOffer?: boolean },
+  ) {
     const res = await http.post<{ ok: boolean }>('/api/onboarding/complete', body)
+    return res.data
+  }
+
+  /**
+   * Forget the kept plan offer (SHO-662) once the trial offer card was acted on
+   * or dismissed, so it does not come back on another device.
+   */
+  async clearOnboardingIntent(http: HttpClient) {
+    const res = await http.delete<{ ok: boolean }>('/api/onboarding/intent')
     return res.data
   },
 

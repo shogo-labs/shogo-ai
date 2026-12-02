@@ -37,6 +37,7 @@ import { EVENTS, trackEvent } from '../../../lib/analytics'
 import { isFirstSession } from '../../../lib/account-age'
 import { safeGetItem, safeRemoveItem } from '../../../lib/safe-storage'
 import { clearSignupIntent, getSignupIntent, type SignupIntent } from '../../../lib/signup-intent'
+import { saveTrialOffer } from '../../../lib/trial-offer'
 import { setActiveWorkspaceId } from '../../../lib/workspace-store'
 import { OnboardingStepper, type StepDef } from '../OnboardingStepper'
 import { NameInput } from '../steps/NameInput'
@@ -350,12 +351,37 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
     const carried = carriedPrompt
       ? { carried_prompt: true, auto_ran: autoRan.current, edited: promptEdited.current }
       : { carried_prompt: false }
+    // A pricing link that also carried an idea (or the visitor typed one):
+    // build first, and keep the plan/trial for the offer card at the end
+    // (SHO-662). Russell's call, 2026-12-02: build-first onboarding stays, the
+    // trial comes when the first build finishes.
+    const keepsPlanOffer = destination === 'team' && !!prompt && !!carriedPlan && !!ownTeamWorkspace
     try {
-      await api.completeOnboarding(http, intent ? { intent } : undefined)
+      // The offer is tied to the session the first build runs in, so that
+      // session has to exist before onboarding is recorded (SHO-662).
+      if (keepsPlanOffer && !createdSessionId.current && ownTeamWorkspace) {
+        const session = await api.createWorkspaceSession(http, ownTeamWorkspace.id, {
+          inferredName: prompt.slice(0, 60),
+        })
+        createdSessionId.current = session.id
+      }
+      await api.completeOnboarding(http, {
+        ...(intent ? { intent } : {}),
+        ...(keepsPlanOffer ? { keepPlanOffer: true } : {}),
+      })
       safeRemoveItem('pending_template_id')
-      // Both copies, not just this browser's: the server clears the account's
-      // copy in `completeOnboarding` above.
-      clearSignupIntent()
+      // Both copies, not just this browser's: the server clears (or narrows to
+      // `{ plan, trial }`) the account's copy in `completeOnboarding` above.
+      if (keepsPlanOffer && carriedPlan && createdSessionId.current) {
+        clearSignupIntent({ keep: ['plan', 'trial'] })
+        saveTrialOffer({
+          plan: carriedPlan,
+          trial: carriedTrial,
+          chatSessionId: createdSessionId.current,
+        })
+      } else {
+        clearSignupIntent()
+      }
 
       if (destination === 'team' && prompt && ownTeamWorkspace) {
         if (!createdSessionId.current) {

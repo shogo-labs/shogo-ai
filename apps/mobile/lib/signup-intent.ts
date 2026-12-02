@@ -244,10 +244,26 @@ export function getSignupIntent(now: number = Date.now()): SignupIntent | null {
 }
 
 /** Forget it once the first build has started, or once onboarding is done. */
-export function clearSignupIntent(): void {
+export function clearSignupIntent(options?: { keep?: readonly SignupIntentKey[] }): void {
   if (!isWeb()) return
-  safeRemoveItem(SIGNUP_INTENT_STORAGE_KEY)
-  clearIntentCookie()
+  const keep = options?.keep ?? []
+  const stored = readStoredIntent().map
+  const kept: SignupIntentMap = {}
+  for (const key of keep) {
+    const value = stored[key]
+    if (value) kept[key] = value
+  }
+  if (Object.keys(kept).length === 0) {
+    safeRemoveItem(SIGNUP_INTENT_STORAGE_KEY)
+    clearIntentCookie()
+    return
+  }
+  // Build-first onboarding (SHO-662) keeps `plan` / `trial` so the trial can be
+  // offered when the first build finishes; the prompt has been sent, so it goes.
+  writeStoredIntent(kept)
+  const typed = normalizeSignupIntent(kept)
+  if (typed) writeIntentCookie(typed)
+  else clearIntentCookie()
 }
 
 /**
