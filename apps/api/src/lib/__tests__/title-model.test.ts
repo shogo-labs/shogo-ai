@@ -53,6 +53,8 @@ const {
   setTitleGenerationModelId,
   getTitleGenerationModelId,
   generateTitleCompletion,
+  capTitlePrompt,
+  MAX_TITLE_PROMPT_CHARS,
 } = await import('../title-model')
 
 const SYSTEM = 'system prompt'
@@ -162,5 +164,27 @@ describe('generateTitleCompletion', () => {
     await expect(
       generateTitleCompletion({ system: SYSTEM, prompt: PROMPT }),
     ).rejects.toThrow()
+  })
+})
+
+describe('title prompt cap', () => {
+  test('a short prompt is sent unchanged', async () => {
+    await generateTitleCompletion({ system: SYSTEM, prompt: PROMPT })
+    expect(generateOptions[0].prompt).toBe(PROMPT)
+  })
+
+  test('an over-long prompt is cut to the cap, keeping its head and tail', async () => {
+    const huge = 'H' + 'x'.repeat(MAX_TITLE_PROMPT_CHARS * 8) + 'T'
+    await generateTitleCompletion({ system: SYSTEM, prompt: huge })
+    const sent: string = generateOptions[0].prompt
+    expect(sent.length).toBe(MAX_TITLE_PROMPT_CHARS)
+    expect(sent.startsWith('H')).toBe(true)
+    expect(sent.endsWith('T')).toBe(true)
+    expect(sent).toContain('[truncated]')
+  })
+
+  test('capTitlePrompt honours an explicit limit', () => {
+    expect(capTitlePrompt('abc', 10)).toBe('abc')
+    expect(capTitlePrompt('a'.repeat(200), 100).length).toBe(100)
   })
 })
