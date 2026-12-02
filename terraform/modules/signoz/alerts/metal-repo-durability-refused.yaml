@@ -1,0 +1,116 @@
+# SigNoz alert: a metal runtime's stop was refused because its work is not durable
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts` (POST /api/v2/rules).
+#
+# Why: `repoDurable()` gates every stop path (suspend, retire, recycle) so a VM
+# whose HEAD has not reached the durable repo keeps running (SHO-442). A refusal
+# means real work exists only inside a guest — but until now it was visible only
+# as a journal line and one counter nobody read. A refusal that repeats is worse
+# than a refusal that happens once: it pins the VM, holds its RAM, and blocks the
+# host's capacity reclaim for as long as the cause lasts.
+#
+# The 2026-12-01 measurement is the case for this rule. `[pool] REFUSED to
+# suspend published:<uuid>` sat at a flat 606/hour for two days, with two
+# adjacent hours intersecting completely (A=606, B=606, new=0): a predicate that
+# could never be satisfied for that class (`repoDurable` compared a guest HEAD
+# against an export `saveRepoInner` never makes for published ids), re-evaluated
+# against the same ~600 idle VMs every sweep. Nothing paged. The fix makes the
+# class trivially durable; this rule is what would have caught it in the first
+# hour, and what catches the next unsatisfiable predicate.
+#
+# `metal_repo_durability_refused_total` is a counter, folded into the heartbeat
+# as `metal.host.counter{counter="metal_repo_durability_refused_total"}` and also
+# served on the agent's Prometheus `/metrics`. Refusals also log the whole
+# triple (`untrusted=…, head=…, exported=…`) — see `refuseUndurable` — which is
+# what tells the two refusal sites apart.
+#
+# THRESHOLD: more than 50 refused stops for one host in 15 minutes. A genuine
+# non-durable HEAD refuses once per sweep, so a single stuck VM stays under it;
+# 50 is a class of VMs or a predicate that cannot be satisfied. A healthy fleet
+# never refuses at all. Old agents omit `counters`, so alertOnAbsent stays off:
+# absent means "not reporting", not "nothing is refused".
+#
+# Runbook: docs/runbooks/metal-fleet.md ("Durability refusals")
+
+alert: MetalRepoDurabilityRefused
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    unit: ""
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.host.counter
+              spaceAggregation: sum
+              timeAggregation: increase
+          filter:
+            expression: "counter LIKE 'metal_repo_durability_refused_total%'"
+          groupBy:
+            - name: host_id
+              fieldContext: attribute
+              fieldDataType: string
+          legend: "{{host_id}} refused stops"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: critical
+        op: above
+        matchType: in_total
+        target: 50
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 15m
+    frequency: 1m
+labels:
+  severity: critical
+  team: platform
+  incident_class: metal
+notificationSettings:
+  groupBy: [host_id]
+  renotify:
+    enabled: true
+    interval: 24h
+    alertStates: [firing]
+annotations:
+  summary: "50+ metal stops refused for non-durable work in 15 min ({{host_id}})"
+  description: |-
+    More than 50 stop attempts on this host were refused because a VM's current
+    HEAD is not in the durable repo. Each refusal keeps that VM running, so the
+    host is holding RAM it cannot reclaim and the same VMs are re-refused on
+    every sweep.
+
+    Two shapes, and the count tells them apart:
+
+    1. **One VM, or a handful** — a real non-durable HEAD. `metal_repo_unsaved_seconds`
+       is climbing for the same host, and the fix is whatever is stopping the
+       export (see MetalRepoUnsaved for the triage).
+    2. **A flat rate that never changes, with `exported=none` in the journal** —
+       a STOP PATH THAT CANNOT SUCCEED for that class of VM. Read one full
+       `[pool] REFUSED to <action> <id> … (untrusted=…, head=…, exported=…)`
+       line and compare it against `repoDurable()`: if the class structurally
+       never exports (published ids before 2026-12-01), the predicate is the
+       bug, not the fleet. 606 refused/hour over two days was exactly this.
+
+    Triage:
+    1. Read the host's journal for `[pool] REFUSED to` and group by the action
+       (`suspend` / `suspend (stale rootfs, a final backup failed)` / `retire`)
+       and by the id prefix (`published:` / `ws:` / a project uuid).
+    2. `metal_repo_export_unchanged_total` and `metal_repo_quarantine_total` on
+       the same host say whether exports are running at all — a refusal loop
+       with zero exports is shape 2 above.
+    3. Capacity: `metal.host.assigned` and `metal.host.gauge{counter="idle_tail"}`
+       — a refusal loop is resident VMs with zero user traffic.
+
+    Runbook: docs/runbooks/metal-fleet.md
