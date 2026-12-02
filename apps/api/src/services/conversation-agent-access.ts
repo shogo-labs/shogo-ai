@@ -17,9 +17,7 @@
  *   into a DM.
  */
 
-import { prisma } from '../lib/prisma'
-
-const db = prisma as any
+import { prisma, type Prisma } from '../lib/prisma'
 
 /** `a:` marks a DM between one person and one agent; `u:` a person's own scratchpad. */
 const AGENT_DM_PREFIX = 'a:'
@@ -40,10 +38,29 @@ export function isPeopleDm(conversation: { kind: string; dmKey?: string | null }
 }
 
 /** Prisma filter for a people DM, at the conversation level. */
-function peopleDmWhere() {
+function peopleDmWhere(): Prisma.ConversationWhereInput {
   return {
     kind: { in: ['dm', 'group_dm'] },
     OR: [{ dmKey: null }, { dmKey: { not: { startsWith: AGENT_DM_PREFIX } } }],
+  }
+}
+
+/**
+ * `authorAgentRef` is a JSON column (`{ projectId?, projectAgentId?, name }`);
+ * SQLite keeps it as a string, so both shapes are accepted.
+ */
+function agentRefProjectId(ref: unknown): string | null {
+  const value = typeof ref === 'string' ? safeJson(ref) : ref
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const projectId = (value as { projectId?: unknown }).projectId
+  return typeof projectId === 'string' ? projectId : null
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
   }
 }
 
@@ -60,7 +77,7 @@ function pairKey(conversationId: string, userId: string) {
 export async function agentPeopleDmIds(workspaceId: string, projectId: string | null): Promise<string[]> {
   const dm = peopleDmWhere()
   const [tagged, posted] = await Promise.all([
-    db.conversationMention.findMany({
+    prisma.conversationMention.findMany({
       where: {
         targetType: 'agent',
         projectId,
@@ -68,7 +85,7 @@ export async function agentPeopleDmIds(workspaceId: string, projectId: string | 
       },
       select: { message: { select: { conversationId: true, authorUserId: true } } },
     }),
-    db.conversationMessage.findMany({
+    prisma.conversationMessage.findMany({
       where: { workspaceId, conversation: dm, authorType: 'agent' },
       select: { conversationId: true, authorAgentRef: true },
     }),
@@ -76,25 +93,26 @@ export async function agentPeopleDmIds(workspaceId: string, projectId: string | 
 
   const granted = new Set<string>()
   for (const row of posted) {
-    if ((row.authorAgentRef?.projectId ?? null) === projectId) granted.add(row.conversationId)
+    if (agentRefProjectId(row.authorAgentRef) === projectId) granted.add(row.conversationId)
   }
-  const taggedIds = [...new Set(tagged.map((t: any) => t.message.conversationId))]
+  const taggedIds = [...new Set(tagged.map((t) => t.message.conversationId))]
   if (taggedIds.length) {
     // Only a tag written by somebody actually in the DM counts.
-    const members = await db.conversationMember.findMany({
+    const members = await prisma.conversationMember.findMany({
       where: { conversationId: { in: taggedIds }, memberType: 'user', userId: { not: null } },
       select: { conversationId: true, userId: true },
     })
-    const inDm = new Set(members.map((m: any) => pairKey(m.conversationId, m.userId)))
+    const inDm = new Set(members.flatMap((m) => (m.userId ? [pairKey(m.conversationId, m.userId)] : [])))
     for (const t of tagged) {
-      if (inDm.has(pairKey(t.message.conversationId, t.message.authorUserId))) granted.add(t.message.conversationId)
+      const { conversationId, authorUserId } = t.message
+      if (authorUserId && inDm.has(pairKey(conversationId, authorUserId))) granted.add(conversationId)
     }
   }
   return [...granted]
 }
 
 async function grantedInPeopleDm(conversationId: string, projectId: string | null): Promise<boolean> {
-  const tagged = await db.conversationMention.findFirst({
+  const tagged = await prisma.conversationMention.findFirst({
     where: {
       targetType: 'agent',
       projectId,
@@ -103,17 +121,17 @@ async function grantedInPeopleDm(conversationId: string, projectId: string | nul
     select: { message: { select: { authorUserId: true } } },
   })
   if (tagged?.message?.authorUserId) {
-    const author = await db.conversationMember.findFirst({
+    const author = await prisma.conversationMember.findFirst({
       where: { conversationId, memberType: 'user', userId: tagged.message.authorUserId },
       select: { id: true },
     })
     if (author) return true
   }
-  const own = await db.conversationMessage.findMany({
+  const own = await prisma.conversationMessage.findMany({
     where: { conversationId, authorType: 'agent' },
     select: { authorAgentRef: true },
   })
-  return own.some((m: any) => (m.authorAgentRef?.projectId ?? null) === projectId)
+  return own.some((m) => agentRefProjectId(m.authorAgentRef) === projectId)
 }
 
 /** Whether an agent may read and post in a conversation. `projectId` null is the workspace agent. */
@@ -122,12 +140,12 @@ export async function agentCanSeeConversation(
   projectId: string | null,
 ): Promise<boolean> {
   const ref: AgentConversationRef | null = typeof conversation === 'string'
-    ? await db.conversation.findUnique({ where: { id: conversation }, select: { id: true, kind: true, dmKey: true } })
+    ? await prisma.conversation.findUnique({ where: { id: conversation }, select: { id: true, kind: true, dmKey: true } })
     : conversation
   if (!ref) return false
   if (ref.kind === 'public' || ref.kind === 'activity') return true
   if (isPeopleDm(ref)) return grantedInPeopleDm(ref.id, projectId)
-  return !!(await db.conversationMember.findFirst({
+  return !!(await prisma.conversationMember.findFirst({
     where: { conversationId: ref.id, memberType: 'agent', projectId },
     select: { id: true },
   }))
