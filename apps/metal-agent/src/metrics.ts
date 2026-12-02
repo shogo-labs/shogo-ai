@@ -49,6 +49,11 @@ class Metrics {
 export const M = {
   gcRuns: 'metal_gc_runs_total',
   gcEvicted: 'metal_gc_evicted_total',
+  // Evictions by the trigger that fired (watermark|headroom|cap|force). A host
+  // sitting 0.7 pts under the page reclaims nothing and, until this existed, said
+  // nothing either — the trigger label is what tells "never triggered" apart from
+  // "triggered and had nothing evictable".
+  gcEvictedByTrigger: 'metal_gc_evicted_by_trigger_total',
   gcBytesReclaimed: 'metal_gc_bytes_reclaimed_total',
   gcOrphansRemoved: 'metal_gc_orphans_removed_total',
   gcDurableRemoved: 'metal_gc_durable_removed_total',
@@ -347,6 +352,11 @@ export const M = {
   // A suspend/retire/recycle was refused because the current HEAD is not in the
   // durable repo. The VM keeps running and the next sweep retries.
   repoDurabilityRefused: 'metal_repo_durability_refused_total',
+  // A published VM's writable-state archive could not be written at suspend
+  // time, leaving the snapshot as the only copy. Until this counter existed the
+  // export was `.catch()`-and-log, i.e. no signal at all — the same class the
+  // shared runtime's `PublishedDataSync` fixes on the k8s substrate.
+  publishedDataExportFailing: 'metal_published_data_export_failing_total',
   // Pointers whose bytes are on neither side, reported by the guest's export.
   repoLfsMissing: 'metal_repo_lfs_missing_total',
   repoExportUnchanged: 'metal_repo_export_unchanged_total',

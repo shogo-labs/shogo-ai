@@ -3,7 +3,8 @@
 /**
  * Non-session principals: API keys (capped by their owner's current access,
  * bound to one workspace), runtime tokens (own project only, no admin
- * actions), tunnel callers (unchanged), and super admins (bypass, logged).
+ * actions), tunnel callers (local mode only, SHO-654), and super admins
+ * (bypass, logged).
  */
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
@@ -103,10 +104,39 @@ describe('runtime token', () => {
 })
 
 describe('tunnel and super admin', () => {
-  test('tunnel callers are unchanged (cloud proxy already authorized them)', async () => {
-    const tunnel = { tunnelUser: 'cloud-user' }
-    expect((await call(app, tunnel, 'GET', `/api/projects/${w.projects.restricted2}`)).status).toBe(200)
-    expect((await call(app, tunnel, 'POST', `/api/projects/${w.projects.restricted2}/chat`, {})).status).toBe(200)
+  /**
+   * SHO-654: `x-tunnel-auth-*` is only an identity on the desktop, where the
+   * tunnel that forwarded it also stamps the per-process secret. The cloud never
+   * believes it — a paired desktop authenticates with its device key instead —
+   * so the same caller is refused here and authorized only in local mode.
+   *
+   * Each test pins the mode itself: `setupChannelsTestDb` leaves local mode on
+   * for SQLite and off for Postgres, so inheriting it would make the same
+   * assertion pass on one leg and fail on the other.
+   */
+  test('a tunnel caller is not an identity in cloud mode', async () => {
+    const saved = process.env.SHOGO_LOCAL_MODE
+    delete process.env.SHOGO_LOCAL_MODE
+    try {
+      const tunnel = { tunnelUser: 'cloud-user' }
+      expect((await call(app, tunnel, 'GET', `/api/projects/${w.projects.restricted2}`)).status).toBe(401)
+      expect((await call(app, tunnel, 'POST', `/api/projects/${w.projects.restricted2}/chat`, {})).status).toBe(401)
+    } finally {
+      if (saved !== undefined) process.env.SHOGO_LOCAL_MODE = saved
+    }
+  })
+
+  test('the same tunnel caller skips membership locally, where the cloud proxy already authorized', async () => {
+    const saved = process.env.SHOGO_LOCAL_MODE
+    process.env.SHOGO_LOCAL_MODE = 'true'
+    try {
+      const tunnel = { tunnelUser: 'cloud-user' }
+      expect((await call(app, tunnel, 'GET', `/api/projects/${w.projects.restricted2}`)).status).toBe(200)
+      expect((await call(app, tunnel, 'POST', `/api/projects/${w.projects.restricted2}/chat`, {})).status).toBe(200)
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_LOCAL_MODE
+      else process.env.SHOGO_LOCAL_MODE = saved
+    }
   })
 
   test('super admin bypasses checks and is logged', async () => {

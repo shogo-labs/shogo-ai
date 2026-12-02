@@ -74,6 +74,14 @@ mock.module("../../../../lib/native-phone-layout", () => ({
 }))
 mock.module("../../../../lib/agent-image-source", () => ({
   useAgentImageSource: (url: string) => ({ uri: url }),
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
+  getAgentImageSource: (url: string) => ({ uri: url }),
 }))
 /** Every checklist snapshot the turn handed the dock's Tasks panel store. */
 const registeredTodos: Array<[string, unknown[]]> = []

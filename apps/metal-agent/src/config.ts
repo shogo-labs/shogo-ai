@@ -8,9 +8,9 @@
  * against the exact artifacts the Phase 1 spike already validated.
  */
 
-import { readFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { basename, dirname, join } from 'path'
 import { DEFAULT_MIN_FAILURES, DEFAULT_ROLLBACK_RATE, DEFAULT_WATCH_MS } from './rootfs-rollback'
 
 const env = (k: string, d: string) => process.env[k] ?? d
@@ -19,6 +19,38 @@ export type ApiWatchdogMode = 'off' | 'observe' | 'enforce'
 
 function parseWatchdogMode(v: string): ApiWatchdogMode {
   return v === 'off' || v === 'enforce' ? v : 'observe'
+}
+
+/**
+ * Stable host id the control plane keys this host's fleet entry on.
+ *
+ * There is deliberately NO fallback — not to `os.hostname`, not to a constant.
+ * Cloud-init writes `METAL_HOST_ID` (see `envLine('METAL_HOST_ID', …)` in
+ * apps/api/src/lib/metal-cloud-init.ts), so an unset value means the box was
+ * provisioned by hand or from a stale template. A fallback is worse than a
+ * refusal: two agents landing on the same fallback id register over each other,
+ * `registerHost` keeps whichever heartbeat arrived last, and the fleet shows one
+ * host where there are two — the live one's load/disk/capacity overwritten by
+ * the other's on every 30s heartbeat. Returns '' when unset; `assertHostId`
+ * is what turns that into a boot failure.
+ */
+export function readHostId(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.METAL_HOST_ID ?? '').trim()
+}
+
+/**
+ * Require a host id before the agent does anything host-visible. Called from the
+ * server entrypoint so a misprovisioned box exits at boot, by name, instead of
+ * registering under a guess and merging itself into another host's series.
+ */
+export function assertHostId(cfg: Pick<MetalConfig, 'hostId'> = config): void {
+  if (cfg.hostId) return
+  throw new Error(
+    'METAL_HOST_ID is not set: this host cannot identify itself to the control plane. ' +
+      'Cloud-init writes METAL_HOST_ID into the agent env file; a host without it is ' +
+      'misprovisioned. Set METAL_HOST_ID in the agent env (e.g. /etc/metal-agent.env) and ' +
+      'restart — there is no hostname fallback, by design.',
+  )
 }
 
 /** Where host-install.sh drops firecracker + kernel + rootfs. */
@@ -91,12 +123,63 @@ const dockerClass: VmClassConfig = {
   dataDriveMiB: parseInt(env('METAL_DOCKER_DATA_DRIVE_MIB', '20480'), 10),
 }
 
+/**
+ * The shared read-only stack-cache drive: bun's tarball cache for the heavy tech
+ * stacks (expo-app, expo-three) that used to be baked into the runtime image.
+ * Built beside the rootfs image and attached read-only to every VM on the host,
+ * so one host page cache serves every project's `bun install` instead of every
+ * VM carrying ~1.5 GB of trees in its own rootfs (SHO-650).
+ */
+export const STACK_CACHE_FILE = 'stack-cache.ext4'
+
+/** `imagePath`'s generation suffix, mirrored onto the cache that pairs with it. */
+export function rootfsGenerationSuffix(imagePath: string): string {
+  return /\.(staged|prev|failed)$/.exec(imagePath)?.[0] ?? ''
+}
+
+/**
+ * The stack-cache file that belongs with `imagePath`.
+ *
+ * The cache is anchored on the LIVE file (`liveStackCache`) and only inherits
+ * the image's generation suffix, because the docker class's golden image can sit
+ * in another directory while both classes share one cache drive. An image X that
+ * is staged/previous/failed therefore resolves to cache X — never to the live
+ * one, which belongs to a different rootfs generation.
+ */
+export function stackCacheGeneration(liveStackCache: string, imagePath: string): string {
+  const suffix = rootfsGenerationSuffix(imagePath)
+  return suffix ? join(dirname(liveStackCache), `${basename(liveStackCache)}${suffix}`) : liveStackCache
+}
+
+/**
+ * This host's stack cache: `METAL_STACK_CACHE`, else the file beside the standard
+ * golden image, and only when it is actually there. Null (no drive) is the
+ * normal state of a host that has not built one yet — every install is then cold,
+ * which is what every host did before SHO-650.
+ */
+function resolveStackCache(): string | null {
+  const explicit = process.env.METAL_STACK_CACHE
+  if (explicit) return explicit
+  const p = join(dirname(env('METAL_ROOTFS', `${WORK}/img/rootfs.ext4`)), STACK_CACHE_FILE)
+  return existsSync(p) ? p : null
+}
+
 export const config = {
   work: WORK,
   fcBin: env('METAL_FC_BIN', `${WORK}/bin/firecracker`),
   kernel: env('METAL_KERNEL', `${WORK}/img/vmlinux`),
   /** Read-only golden rootfs. Each VM gets a writable per-VM copy. */
   baseRootfs: env('METAL_ROOTFS', `${WORK}/img/rootfs.ext4`),
+  /**
+   * Shared read-only stack-cache drive (see `STACK_CACHE_FILE`), attached to
+   * every VM of every class. Holds the bun tarball cache for expo-app /
+   * expo-three, which used to be prewarmed into the runtime image and cost every
+   * VM ~1.5 GB of rootfs (SHO-650). `METAL_STACK_CACHE` overrides the path;
+   * otherwise it is the sibling of the standard golden image, and only when that
+   * file exists. Absent → null → no drive: guests install cold, exactly as they
+   * did before this existed.
+   */
+  stackCache: resolveStackCache(),
   /**
    * Size (MiB) of the per-VM workspace drive (see data-drive.ts), attached to
    * every VM regardless of class. The guest's fc-init mounts it by label and
@@ -169,7 +252,7 @@ export const config = {
   controlPlaneUrl: env('METAL_CONTROL_PLANE_URL', ''),
   registerToken: env('METAL_REGISTER_TOKEN', ''),
   /** Stable host identity + the mesh IP the control plane should dial. */
-  hostId: env('METAL_HOST_ID', process.env.HOSTNAME || 'metal-host'),
+  hostId: readHostId(),
   meshIp: env('METAL_MESH_IP', env('METAL_LISTEN_HOST', '0.0.0.0')),
   region: env('METAL_REGION', 'us'),
   /** Re-announce interval (also serves as a liveness heartbeat). */
@@ -622,6 +705,46 @@ export const config = {
   diskHighPct: parseInt(env('METAL_DISK_HIGH_PCT', '85'), 10),
   /** Evict down to this used %. Must be < diskHighPct. */
   diskLowPct: parseInt(env('METAL_DISK_LOW_PCT', '70'), 10),
+  /**
+   * Reclaim at this used%, BEFORE the alert line, so a slow-filling volume does
+   * not live just under a page: `MetalHostDiskPressure` fires at 85%, and a host
+   * flat at 84.27% reclaimed nothing at all (staging dal-1, 2026-11-28). A
+   * headroom reclaim is a trim — it evicts LRU snapshots only until used% is
+   * back under this value, not down to `diskLowPct`.
+   *
+   * 0 disables it (behaviour before this existed). Ignored unless it sits
+   * between `diskLowPct` and `diskHighPct`, so a typo can never page a host by
+   * evicting everything every 30s.
+   */
+  gcHeadroomPct: parseInt(env('METAL_GC_HEADROOM_PCT', '80'), 10),
+  /**
+   * Most bytes one headroom sweep may reclaim (default 5 GiB, 0 = no limit).
+   *
+   * The headroom target is often unreachable from the cache: dal-1's NVMe volume
+   * is large enough that 4 points of used% is terabytes, while its whole snapshot
+   * cache is a few hundred GB. Without a budget, "evict until used < headroom"
+   * would empty the warm pool on the first sweep and on every sweep after it.
+   * Below the alert line the GC trims, oldest first, and stops; the watermark
+   * path above the line stays unbounded because that is where it must be.
+   */
+  gcHeadroomBudgetBytes: parseInt(env('METAL_GC_HEADROOM_BUDGET_BYTES', String(5 * 1024 ** 3)), 10),
+  /**
+   * Allow the GC to evict a suspended snapshot on a host with NO durable
+   * snapshot store (`METAL_SNAP_STORE=none`), which is every host that has not
+   * been given a store.
+   *
+   * Without a store the local snapshot is the only *snapshot*, so evicting it
+   * costs one cold boot from the project's durable git/S3 backups — which is
+   * what already happens when the disk fills, only at a moment we choose and
+   * before the alert. It is safe because `suspend()` refuses to stop a VM
+   * whose current HEAD is not in the durable repo (SHO-442): a snapshot exists
+   * only for a project whose source was pushed durably first. A snapshot whose
+   * *final* backup did not complete is excluded, since then it may hold the
+   * only copy of the last few seconds of work.
+   *
+   * Off by default: an operator opts a class of host into it deliberately.
+   */
+  gcEvictWithoutStore: env('METAL_GC_EVICT_WITHOUT_STORE', '') === '1',
   /**
    * Optional absolute cap on the local snapshot cache (bytes). 0 = disabled
    * (watermarks only). When set, the sweep also evicts to keep cache bytes

@@ -59,7 +59,7 @@ mock.module('../lib/proxy-billing-session', () => ({
 // The metering seat is the person the request acts for (SHO-417), stamped on
 // the token payload — not an in-memory "last person who chatted here" guess.
 
-const { recordUsage } = await import('../routes/ai-proxy')
+const { recordUsage, resolveInternalUsage } = await import('../routes/ai-proxy')
 
 const PROXY_JWT_PAYLOAD = {
   projectId: 'proj-1',
@@ -109,5 +109,40 @@ describe('recordUsage — normal (billable) path is unaffected', () => {
     await recordUsage(PROXY_JWT_PAYLOAD, 'claude-haiku-4-5', 1000, 200, 0, 0, null)
     expect(consumeUsageCalls.length).toBe(1)
     expect(consumeUsageCalls[0].actionType).toBe('ai_proxy_completion')
+  })
+})
+
+describe("resolveInternalUsage — only the API server's own token may skip billing", () => {
+  const tagged = (tag = 'title_generation') => ({
+    req: { header: (name: string) => (name.toLowerCase() === 'x-shogo-usage-tag' ? tag : undefined) },
+  })
+  const SYSTEM_PAYLOAD = { ...PROXY_JWT_PAYLOAD, projectId: 'system', workspaceId: 'system', userId: undefined }
+
+  test('the server token (system/system proxy JWT) with an allow-listed tag is internal', () => {
+    expect(resolveInternalUsage(tagged(), SYSTEM_PAYLOAD)).toEqual({ actionType: 'title_generation' })
+    expect(resolveInternalUsage(tagged('learn_coach'), SYSTEM_PAYLOAD)).toEqual({ actionType: 'learn_coach' })
+  })
+
+  test('a pod / minted project proxy JWT carrying the header is billed, not internal', () => {
+    expect(resolveInternalUsage(tagged(), PROXY_JWT_PAYLOAD)).toBeNull()
+    expect(resolveInternalUsage(tagged(), { ...PROXY_JWT_PAYLOAD, userId: undefined })).toBeNull()
+  })
+
+  test('a workspace runtime token (workspace sentinel) carrying the header is billed', () => {
+    expect(resolveInternalUsage(tagged(), { ...PROXY_JWT_PAYLOAD, projectId: 'workspace' })).toBeNull()
+  })
+
+  test('only one of the two sentinels is not enough', () => {
+    expect(resolveInternalUsage(tagged(), { ...PROXY_JWT_PAYLOAD, projectId: 'system' })).toBeNull()
+    expect(resolveInternalUsage(tagged(), { ...PROXY_JWT_PAYLOAD, workspaceId: 'system' })).toBeNull()
+  })
+
+  test('api-key and runtime auth kinds never qualify, even with system ids', () => {
+    expect(resolveInternalUsage(tagged(), { ...SYSTEM_PAYLOAD, authKind: 'api-key' as any })).toBeNull()
+    expect(resolveInternalUsage(tagged(), { ...SYSTEM_PAYLOAD, authKind: 'runtime' as any })).toBeNull()
+  })
+
+  test('an unknown tag on the server token is ignored', () => {
+    expect(resolveInternalUsage(tagged('free_please'), SYSTEM_PAYLOAD)).toBeNull()
   })
 })

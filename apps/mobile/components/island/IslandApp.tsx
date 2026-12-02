@@ -29,7 +29,7 @@ import { IslandUsageChip, IslandUsagePanel, useIslandUsage } from "./IslandUsage
 import { PermissionCard, QuestionCard } from "./PendingCard"
 import { ProjectSwitcher, useWorkspaceProjects } from "./ProjectSwitcher"
 import { SessionList, SessionRow } from "./SessionList"
-import { planAddToProject, saveAttachmentsPrompt, type IslandDropAction } from "./island-drop"
+import { planAddToProject, isTextFile, projectPathForDrop, saveAttachmentsPrompt, type IslandDropAction } from "./island-drop"
 import { inboxSessions, orderIslandSessions, sortIslandProjects, type IslandProjectItem } from "./island-inbox"
 import { initialIslandView, isWorkspaceAgentChat, parentView, viewForOpen, type IslandView } from "./island-view"
 import {
@@ -170,7 +170,7 @@ export const IslandApp = observer(function IslandApp({
   useEffect(() => {
     lastMode.current = layout.mode
   }, [layout.mode])
-  const buddyLook = useMemo(() => normalizeBuddyLook(snapshot.buddyLook), [snapshot.buddyLook])
+  const buddyPreset = useMemo(() => normalizeBuddyLook(snapshot.buddyPreset), [snapshot.buddyPreset])
   const buddyState = peek ? "finished" : buddyStateForSnapshot(snapshot)
   const accent = useIslandAccent()
   const openEntrance: IslandBuddyEntrance =
@@ -565,7 +565,14 @@ export const IslandApp = observer(function IslandApp({
         })
         return { ok: true } as IslandResult
       }
-      const read = await bridge.readFiles(files)
+      // Add to project. Only a text file has to be read, because only text is
+      // written straight into the project; everything else is attached, so a
+      // big drop is uploaded from here and never becomes a data URL in the main
+      // process (SHO-627).
+      const texts = files.filter((file) => isTextFile(file))
+      const read = texts.length
+        ? await bridge.readFiles(texts)
+        : ({ ok: true as const, attachments: [] })
       if (!read.ok) return read
       const plan = planAddToProject(read.attachments)
       try {
@@ -576,10 +583,12 @@ export const IslandApp = observer(function IslandApp({
           error: err instanceof Error ? err.message : String(err),
         } as IslandResult
       }
-      if (plan.attach.length > 0) {
+      const written = new Set(plan.writes.map((write) => write.path))
+      const attached = files.filter((file) => !written.has(projectPathForDrop(file.name) ?? ""))
+      if (attached.length > 0) {
         return startNewChat(projectId, projectName, {
-          text: saveAttachmentsPrompt(plan.attach),
-          attachments: plan.attach,
+          text: saveAttachmentsPrompt(attached),
+          files: attached,
         })
       }
       return { ok: true } as IslandResult
@@ -605,7 +614,7 @@ export const IslandApp = observer(function IslandApp({
         <IslandIdle
           layout={layout}
           reducedMotion={reducedMotion}
-          look={buddyLook}
+          look={buddyPreset}
           buddyState={buddyState}
           entrance={arrivedFrom === "hidden" ? "logo" : "fold"}
           onExpand={() => requestMode("expanded")}
@@ -623,7 +632,7 @@ export const IslandApp = observer(function IslandApp({
           layout={layout}
           peek={peek}
           reducedMotion={reducedMotion}
-          look={buddyLook}
+          look={buddyPreset}
           buddyState={buddyState}
           entrance={openEntrance}
           questionsWaiting={questionsWaiting}
@@ -654,7 +663,7 @@ export const IslandApp = observer(function IslandApp({
           height={layout.notched ? layout.topInset : 40}
           state={buddyState}
           color={accent}
-          look={buddyLook}
+          look={buddyPreset}
           entrance={openEntrance}
           followPointer
           reducedMotion={reducedMotion}

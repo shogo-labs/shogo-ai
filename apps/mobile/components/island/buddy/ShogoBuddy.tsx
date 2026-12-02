@@ -1,320 +1,224 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
+import { Animated, Easing, Platform, Text, View, type StyleProp, type ViewStyle } from "react-native"
+import { Image } from "expo-image"
 import {
-  forwardRef,
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  type KeyboardEvent,
-} from "react"
-import { Platform } from "react-native"
-import {
-  AMBIENT_FRAME_MS,
-  BUDDY_ASPECT,
-  BUDDY_FINISHES,
-  BuddyEngine,
-  type BuddyEmote,
-  type BuddyFinish,
-  type BuddyState,
-  type LogoStyle,
-} from "./engine"
-import { BUDDY_WEBVIEW_HTML } from "./buddy-webview.generated"
-import { DEFAULT_BUDDY_LOOK, type BuddyLook } from "./look"
+  BUDDY_ANIM_MS,
+  buddyPlayback,
+  type BuddyAnim,
+  type BuddyOverlay,
+  type BuddyPresetId,
+} from "@shogo/shared-app/buddy-assets"
+import { BUDDY_LOOPS, BUDDY_STILLS } from "../../../lib/buddy-assets"
+import { presetIdForLook, type BuddyLook } from "./look"
+import type { BuddyEmote, BuddyState } from "./buddy-state"
 
 export interface ShogoBuddyHandle {
-  engine: BuddyEngine
-  poke(): void
+  /** Plays a one-shot emote loop, then hands back to the state's loop. */
   emote(emote: BuddyEmote): void
-  appear(): void
+  poke(): void
   hop(): void
+  appear(): void
   jiggle(strength?: number): void
-  fromLogo(): void
-  toLogo(): void
 }
 
 export interface ShogoBuddyProps {
-  /** Body width in CSS pixels; the canvas is taller to fit antenna and particles. */
+  /** Body width in points; the render is square, so this is also the height. */
   size: number
   state: BuddyState
-  color: string
-  /** Accessories, colour and finish; anything left out uses the default. A
-   * look colour wins over `color`, which is the fallback (the app accent). */
-  look?: Partial<BuddyLook>
-  /** Overrides the look's finish with exact strengths (the motion lab). */
-  finish?: BuddyFinish
-  /** How the Shogo mark's rays turn into the character and back. */
-  logoStyle?: LogoStyle
-  mini?: boolean
-  /** Follow the pointer anywhere in the window. */
-  followPointer?: boolean
-  /** Hover reactions and click-to-poke. */
-  interactive?: boolean
-  reducedMotion?: boolean
-  /** Draw one frame whenever the props change instead of animating. */
+  /** The rendered preset. Wins over `look` when both are given. */
+  preset?: BuddyPresetId
+  /** A saved look (current wire shape or the old accessory shape); mapped to a preset. */
+  look?: Partial<BuddyLook> | BuddyPresetId | null
+  /** Kept for call sites that used to tint the drawn body; the renders are fixed. */
+  color?: string
+  /** Draw the resting pose instead of playing the loop. */
   still?: boolean
-  /** Announced for an interactive buddy; a non-interactive one is decorative. */
+  reducedMotion?: boolean
+  /** Click-to-poke, with a button role on web. */
+  interactive?: boolean
+  /** Accepted for call sites that no longer have eyes to follow the pointer. */
+  followPointer?: boolean
+  mini?: boolean
   accessibilityLabel?: string
   onDizzy?: () => void
+  style?: StyleProp<ViewStyle>
 }
 
-/** Canvas-drawn on web and desktop; native mobile uses the bundled WebView renderer. */
+function overlayFor(overlay: BuddyOverlay | null): string | null {
+  switch (overlay) {
+    case "ellipsis":
+      return "…"
+    case "exclamation":
+      return "!"
+    case "question":
+      return "?"
+    case "hearts":
+      return "♥"
+    case "confetti":
+      return "✦"
+    case "zzz":
+      return "z z"
+    default:
+      return null
+  }
+}
+
+/**
+ * The Shogo buddy: one rendered loop from the 3D set, with the small mark the
+ * state adds drawn on top. Swapping state swaps the source, and because every
+ * loop shares one crop and floor line the character never shifts.
+ */
 export const ShogoBuddy = forwardRef<ShogoBuddyHandle, ShogoBuddyProps>(function ShogoBuddy(
   {
     size,
     state,
-    color,
+    preset,
     look,
-    finish: finishOverride,
-    logoStyle = "vortex",
-    mini = false,
-    followPointer = true,
-    interactive = false,
-    reducedMotion = false,
     still = false,
+    reducedMotion = false,
+    interactive = false,
     accessibilityLabel = "Shogo",
-    onDizzy,
+    style,
   },
   ref,
 ) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const nativeWebViewRef = useRef<any>(null)
-  const nativeReadyRef = useRef(false)
-  const engineRef = useRef<BuddyEngine | null>(null)
-  if (!engineRef.current) engineRef.current = new BuddyEngine()
-  const engine = engineRef.current
-  const height = Math.round(size * BUDDY_ASPECT)
-  const nativeSizeStyle = useMemo(
-    () => ({
-      width: size,
-      height,
-      flex: 0,
-      flexGrow: 0,
-      flexShrink: 0,
-      flexBasis: "auto" as const,
-      backgroundColor: "transparent",
-    }),
-    [size, height],
+  const resolved = useMemo<BuddyPresetId>(() => {
+    if (preset) return preset
+    if (typeof look === "string") return presetIdForLook({ preset: look })
+    return look ? presetIdForLook(look) : "classic"
+  }, [preset, look])
+
+  const [emote, setEmote] = useState<BuddyEmote | null>(null)
+  const emoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const shake = useRef(new Animated.Value(0)).current
+  const hop = useRef(new Animated.Value(0)).current
+  const fade = useRef(new Animated.Value(1)).current
+
+  const playback = buddyPlayback(state, emote)
+  const anim: BuddyAnim = still || reducedMotion ? "idle" : playback.anim
+  const overlay = still || reducedMotion ? null : playback.overlay
+  const source = still || reducedMotion ? BUDDY_STILLS[resolved] : BUDDY_LOOPS[resolved][anim]
+
+  const run = useCallback(
+    (value: Animated.Value, to: number, duration: number) => {
+      if (reducedMotion) return
+      value.setValue(0)
+      Animated.sequence([
+        Animated.timing(value, { toValue: to, duration, easing: Easing.out(Easing.quad), useNativeDriver: Platform.OS !== "web" }),
+        Animated.timing(value, { toValue: 0, duration, easing: Easing.in(Easing.quad), useNativeDriver: Platform.OS !== "web" }),
+      ]).start()
+    },
+    [reducedMotion],
   )
 
-  const topper = look?.topper ?? DEFAULT_BUDDY_LOOK.topper
-  const face = look?.face ?? DEFAULT_BUDDY_LOOK.face
-  const tail = look?.tail ?? DEFAULT_BUDDY_LOOK.tail
-  const eyewear = look?.eyewear ?? DEFAULT_BUDDY_LOOK.eyewear
-  const neck = look?.neck ?? DEFAULT_BUDDY_LOOK.neck
-  const bolts = look?.bolts ?? DEFAULT_BUDDY_LOOK.bolts
-  const blush = look?.blush ?? DEFAULT_BUDDY_LOOK.blush
-  const bodyColor = look?.color ?? color
-  const finish = finishOverride ?? BUDDY_FINISHES[look?.finish ?? DEFAULT_BUDDY_LOOK.finish]
-  const nativePropsJson = useMemo(
-    () =>
-      JSON.stringify({
-        size,
-        state,
-        color: bodyColor,
-        look: { topper, face, tail, eyewear, neck, bolts, blush },
-        finish,
-        mini,
-        reducedMotion,
-        still,
-      }),
-    [size, state, bodyColor, topper, face, tail, eyewear, neck, bolts, blush, finish, mini, reducedMotion, still],
-  )
-  const injectNative = useCallback((script: string) => {
-    nativeWebViewRef.current?.injectJavaScript(`${script};true;`)
-  }, [])
-  const sendNativeProps = useCallback(() => {
-    if (Platform.OS !== "web" && nativeReadyRef.current) {
-      injectNative(`window.__shogoBuddySetProps && window.__shogoBuddySetProps(${nativePropsJson})`)
-    }
-  }, [injectNative, nativePropsJson])
-  const sendNativeCommand = useCallback(
-    (command: Record<string, unknown>) => {
-      if (Platform.OS !== "web" && nativeReadyRef.current) {
-        injectNative(`window.__shogoBuddyCommand && window.__shogoBuddyCommand(${JSON.stringify(command)})`)
-      }
-    },
-    [injectNative],
-  )
-  const onNativeMessage = useCallback(
-    (event: { nativeEvent?: { data?: string } }) => {
-      try {
-        const message = JSON.parse(event.nativeEvent?.data ?? "")
-        if (message?.type !== "ready") return
-        nativeReadyRef.current = true
-        sendNativeProps()
-      } catch {
-        // Ignore messages that are not JSON bridge messages.
-      }
-    },
-    [sendNativeProps],
-  )
   useImperativeHandle(
     ref,
     () => ({
-      engine,
-      poke: () => (Platform.OS === "web" ? engine.poke() : sendNativeCommand({ type: "poke" })),
-      emote: (emote) =>
-        Platform.OS === "web" ? engine.emote(emote) : sendNativeCommand({ type: "emote", emote }),
-      appear: () => (Platform.OS === "web" ? engine.appear() : sendNativeCommand({ type: "appear" })),
-      hop: () => (Platform.OS === "web" ? engine.hop() : sendNativeCommand({ type: "hop" })),
-      jiggle: (strength = 0.08) =>
-        Platform.OS === "web" ? engine.jiggle(strength) : sendNativeCommand({ type: "jiggle", strength }),
-      fromLogo: () => (Platform.OS === "web" ? engine.fromLogo() : sendNativeCommand({ type: "from-logo" })),
-      toLogo: () => (Platform.OS === "web" ? engine.toLogo() : sendNativeCommand({ type: "to-logo" })),
+      emote(next) {
+        if (emoteTimer.current) clearTimeout(emoteTimer.current)
+        setEmote(next)
+        const duration = BUDDY_ANIM_MS[buddyPlayback(state, next).anim]
+        emoteTimer.current = setTimeout(() => setEmote(null), duration)
+      },
+      poke() {
+        run(hop, -0.06, 140)
+      },
+      hop() {
+        run(hop, -0.06, 140)
+      },
+      appear() {
+        if (reducedMotion) return
+        fade.setValue(0)
+        Animated.timing(fade, { toValue: 1, duration: 240, useNativeDriver: Platform.OS !== "web" }).start()
+      },
+      jiggle(strength = 0.08) {
+        run(shake, strength, 90)
+      },
     }),
-    [engine, sendNativeCommand],
+    [fade, hop, reducedMotion, run, shake, state],
   )
-  // Layout effects run before the parent's, so an entrance played from
-  // IslandBuddy's layout effect already sees these.
-  useLayoutEffect(() => {
-    engine.isMini = mini
-    engine.logoStyle = logoStyle
-    engine.reducedMotion = reducedMotion
-    engine.wake()
-  }, [engine, mini, logoStyle, reducedMotion])
-  useLayoutEffect(() => {
-    engine.look = { ...DEFAULT_BUDDY_LOOK, topper, face, tail, eyewear, neck, bolts, blush }
-  }, [engine, topper, face, tail, eyewear, neck, bolts, blush])
-  useLayoutEffect(() => {
-    engine.finish = finish
-  }, [engine, finish])
-  useEffect(() => {
-    sendNativeProps()
-  }, [sendNativeProps])
-  useEffect(() => engine.setBodyColor(bodyColor), [engine, bodyColor])
-  useEffect(() => engine.setState(state), [engine, state])
-  useEffect(() => {
-    engine.onDizzy = onDizzy ?? null
-  }, [engine, onDizzy])
-  useEffect(() => () => engine.dispose(), [engine])
 
-  useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas || Platform.OS !== "web") return
-    const dpr = Math.min(2, window.devicePixelRatio || 1)
-    canvas.width = Math.round(size * dpr)
-    canvas.height = Math.round(height * dpr)
-    const ctx = canvas.getContext("2d")
-    if (!ctx) return
+  useEffect(
+    () => () => {
+      if (emoteTimer.current) clearTimeout(emoteTimer.current)
+    },
+    [],
+  )
 
-    let raf = 0
-    let ambient: ReturnType<typeof setTimeout> | undefined
-    let sleep: ReturnType<typeof setTimeout> | undefined
-    let last = performance.now()
-    // An idle character only blinks and fidgets, so it is drawn at a low rate
-    // instead of 60 frames a second (SHO-600).
-    const schedule = () => {
-      if (engine.idleAmbient) {
-        ambient = setTimeout(() => {
-          ambient = undefined
-          raf = requestAnimationFrame(frame)
-        }, AMBIENT_FRAME_MS)
-      } else {
-        raf = requestAnimationFrame(frame)
-      }
-    }
-    const frame = (now: number) => {
-      raf = 0
-      const dt = Math.min(0.05, (now - last) / 1000)
-      last = now
-      engine.update(reducedMotion ? 0 : dt)
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      ctx.clearRect(0, 0, size, height)
-      engine.draw(ctx, size, height)
-      if (still || engine.resting) {
-        const wait = still ? null : engine.msUntilWake()
-        if (wait != null) sleep = setTimeout(start, wait)
-        return
-      }
-      schedule()
-    }
-    const start = () => {
-      if (raf || ambient || document.visibilityState === "hidden") return
-      clearTimeout(sleep)
-      sleep = undefined
-      last = performance.now()
-      raf = requestAnimationFrame(frame)
-    }
-    const stop = () => {
-      cancelAnimationFrame(raf)
-      clearTimeout(ambient)
-      clearTimeout(sleep)
-      ambient = undefined
-      sleep = undefined
-      raf = 0
-    }
-    const onVisibility = () => (document.visibilityState === "hidden" ? stop() : start())
-    engine.onWake = start
-    start()
-    document.addEventListener("visibilitychange", onVisibility)
+  // Error shakes and dizzy wobbles are the only loops that need motion on top.
+  useEffect(() => {
+    if (reducedMotion || still) return
+    const moving = overlay === "shake" || overlay === "wobble"
+    if (!moving) return
+    const value = overlay === "shake" ? shake : hop
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(value, { toValue: 1, duration: 120, useNativeDriver: Platform.OS !== "web" }),
+        Animated.timing(value, { toValue: -1, duration: 120, useNativeDriver: Platform.OS !== "web" }),
+        Animated.timing(value, { toValue: 0, duration: 120, useNativeDriver: Platform.OS !== "web" }),
+      ]),
+    )
+    animation.start()
     return () => {
-      stop()
-      engine.onWake = null
-      document.removeEventListener("visibilitychange", onVisibility)
+      animation.stop()
+      value.setValue(0)
     }
-  }, [engine, size, height, reducedMotion, still])
+  }, [hop, overlay, reducedMotion, shake, still])
 
-  useEffect(() => {
-    if (!followPointer || still || Platform.OS !== "web") return
-    const onMove = (event: MouseEvent) => {
-      const rect = canvasRef.current?.getBoundingClientRect()
-      if (!rect) return
-      const cx = rect.left + rect.width / 2
-      const cy = rect.bottom - size * 0.5
-      engine.lookX = Math.tanh((event.clientX - cx) / 260)
-      engine.lookY = -Math.tanh((event.clientY - cy) / 200)
-      if (interactive) {
-        const r = size * 0.36
-        engine.hover((event.clientX - cx) ** 2 + (event.clientY - cy) ** 2 <= r * r)
-      }
-    }
-    window.addEventListener("mousemove", onMove)
-    return () => window.removeEventListener("mousemove", onMove)
-  }, [engine, followPointer, interactive, still, size])
+  const mark = overlayFor(overlay)
+  const transform = [
+    { translateY: hop.interpolate({ inputRange: [-1, 0, 1], outputRange: [-size * 0.05, 0, size * 0.05] }) },
+    { translateX: shake.interpolate({ inputRange: [-1, 0, 1], outputRange: [-size * 0.03, 0, size * 0.03] }) },
+    { rotate: shake.interpolate({ inputRange: [-1, 0, 1], outputRange: ["-4deg", "0deg", "4deg"] }) },
+  ]
 
-  if (Platform.OS !== "web") {
-    const WebView = require("react-native-webview").default
-    return (
-      <WebView
-        ref={nativeWebViewRef}
-        source={{ html: BUDDY_WEBVIEW_HTML }}
-        // react-native-webview gives both its container and the view `flex: 1`
-        // and `overflow: hidden`. In a parent shorter than the canvas (the 48pt
-        // header slot) that squeezes the view to the parent's height and clips
-        // the bottom of the character, so pin the size.
-        style={nativeSizeStyle}
-        containerStyle={nativeSizeStyle}
-        originWhitelist={["*"]}
-        javaScriptEnabled
-        scrollEnabled={false}
-        bounces={false}
-        showsHorizontalScrollIndicator={false}
-        showsVerticalScrollIndicator={false}
-        onMessage={onNativeMessage}
+  const content = (
+    <Animated.View style={[{ width: size, height: size, opacity: fade, transform }, style]}>
+      <Image
+        source={source}
+        style={{ width: size, height: size }}
+        contentFit="contain"
+        autoplay={!still && !reducedMotion}
+        recyclingKey={`${resolved}:${anim}`}
+        accessible={false}
+        accessibilityIgnoresInvertColors
       />
+      {mark ? (
+        <Text
+          pointerEvents="none"
+          className="font-bold text-primary"
+          style={{
+            position: "absolute",
+            top: size * 0.02,
+            right: size * 0.06,
+            fontSize: Math.max(10, size * 0.16),
+          }}
+        >
+          {mark}
+        </Text>
+      ) : null}
+    </Animated.View>
+  )
+
+  if (!interactive) {
+    return (
+      <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+        {content}
+      </View>
     )
   }
   return (
-    <canvas
-      ref={canvasRef}
-      {...(interactive
-        ? {
-            role: "button",
-            tabIndex: 0,
-            "aria-label": `${accessibilityLabel}. Press to poke.`,
-            onClick: () => engine.poke(),
-            onKeyDown: (event: KeyboardEvent<HTMLCanvasElement>) => {
-              if (event.key !== "Enter" && event.key !== " ") return
-              event.preventDefault()
-              engine.poke()
-            },
-          }
-        : { "aria-hidden": true })}
-      style={{ width: size, height, display: "block", cursor: interactive ? "pointer" : undefined }}
-    />
+    <View
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={`${accessibilityLabel}. Press to poke.`}
+      onTouchEnd={() => run(hop, -0.06, 140)}
+      style={{ width: size, height: size }}
+    >
+      {content}
+    </View>
   )
 })

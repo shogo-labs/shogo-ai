@@ -27,6 +27,7 @@ import {
   createMove,
   endpointsFor,
   kickMove,
+  moveTargetsFor,
   planMove,
   setMoveStatus,
   switchBackMove,
@@ -34,8 +35,10 @@ import {
 } from '../services/workspace-move'
 import { buildHandover } from '../services/workspace-move/handover'
 import {
+  describeTargetWorkspace,
   flushTargetProject,
   initTargetWorkspace,
+  listMoveTargets,
   receiveFile,
   relinkTargetProject,
   setEnabledAtTarget,
@@ -136,7 +139,72 @@ export function workspaceMoveRoutes(): Hono {
     const desktop = desktops.length
       ? { linked: true, name: desktops[0]!.name, lastSeenAt: desktops[0]!.lastSeenAt?.toISOString() ?? null }
       : { linked: false, name: null, lastSeenAt: null }
-    return c.json({ conversations, projects, desktop })
+    // The workspaces this move could land in (SHO-631). Asked of the side that
+    // holds them: the cloud for a desktop → cloud move, this instance otherwise.
+    const direction =
+      c.req.query('direction') === 'cloud_to_desktop'
+        ? ('cloud_to_desktop' as const)
+        : ('desktop_to_cloud' as const)
+    const targets = await moveTargetsFor({
+      requesterId: String(auth.principal.userId ?? ''),
+      direction,
+    }).catch((err) => {
+      // A picker without destinations still lets the user create a new
+      // workspace; failing the whole screen for it would not.
+      console.error('[workspace-move] could not list destination workspaces:', err)
+      return []
+    })
+    return c.json({ conversations, projects, desktop, targets })
+  })
+
+  /**
+   * The destination picker's own list, for an agent driving the API.
+   *
+   * Answered from **this** instance's database, always. The request arrives from
+   * the driver (a desktop, or an agent posting directly), and the desktop asks
+   * its own cloud for this list — so a receiving instance that delegated again
+   * answered with nothing. On Shogo Cloud there is no `SHOGO_API_KEY` in the
+   * API process, so `cloudMoveClient()` is null and the picker was empty for a
+   * user who owns workspaces; on an instance that does have a key it asked its
+   * own `SHOGO_CLOUD_URL` and returned someone else's list (SHO-631 QA).
+   *
+   * `workspace:move` is authorised on the *source*; this is the caller's own
+   * membership list, so a stranger's workspace is not in it.
+   */
+  app.post('/targets', async (c) => {
+    const principal = principalOf(c)
+    const userId = String(principal?.userId ?? '')
+    if (!userId) return errorResponse(c, 401, 'unauthorized', 'Authentication required')
+    try {
+      return c.json({ workspaces: await listMoveTargets(prisma, userId) })
+    } catch (err) {
+      return failure(c, err)
+    }
+  })
+
+  /**
+   * What a move would land in: the target's real usage, allowance and the
+   * project names already taken (SHO-631).
+   *
+   * Authorised as `workspace:move` on that workspace, which only its owners and
+   * admins hold — the same rule that makes the picker hide everyone else's.
+   */
+  app.post('/targets/describe', async (c) => {
+    const body = await c.req.json().catch(() => ({}))
+    const workspaceId = String(body.workspaceId ?? '')
+    const pinned = await pinMoveToHomeRegion(c, workspaceId, body)
+    if (pinned) return pinned
+    const auth = await authorize(c, workspaceId)
+    if (!auth.ok) return auth.response
+    try {
+      const snapshot = await describeTargetWorkspace(prisma, {
+        workspaceId,
+        userId: String(auth.principal.userId ?? ''),
+      })
+      return c.json(snapshot)
+    } catch (err) {
+      return failure(c, err)
+    }
   })
 
   app.post('/plan', async (c) => {
@@ -155,6 +223,8 @@ export function workspaceMoveRoutes(): Hono {
         selection: body.selection,
         targetKind: body.targetKind === 'desktop' ? 'desktop' : 'cloud',
         targetName: typeof body.targetName === 'string' ? body.targetName : undefined,
+        targetWorkspaceId:
+          typeof body.targetWorkspaceId === 'string' && body.targetWorkspaceId ? body.targetWorkspaceId : undefined,
       })
       return c.json({ plan })
     } catch (err) {
@@ -178,6 +248,8 @@ export function workspaceMoveRoutes(): Hono {
         selection: body.selection,
         targetName: typeof body.targetName === 'string' ? body.targetName : undefined,
         targetKind: body.targetKind === 'desktop' ? 'desktop' : 'cloud',
+        targetWorkspaceId:
+          typeof body.targetWorkspaceId === 'string' && body.targetWorkspaceId ? body.targetWorkspaceId : undefined,
       })
       return c.json({ move: publicMove(move), plan }, 201)
     } catch (err) {
@@ -296,6 +368,7 @@ export function workspaceMoveRoutes(): Hono {
         requesterId: String(auth.principal.userId ?? ''),
         isOwner: auth.access.workspaceRole === 'owner',
         selection,
+        existingTarget: body.existingTarget === true,
       })
       const rows: Record<string, unknown[]> = {}
       for (const [model, list] of result.rows) if (shouldMoveModel(model)) rows[model] = list
@@ -328,6 +401,11 @@ export function workspaceMoveRoutes(): Hono {
           selection,
           moveId,
           targetWorkspaceId,
+          existingTarget: body.existingTarget === true,
+          projectNames:
+            body.projectNames && typeof body.projectNames === 'object'
+              ? (body.projectNames as Record<string, string>)
+              : undefined,
         },
         { model: body.fromModel ?? undefined, cursor: Number(body.cursor ?? 0) || 0 },
       )
@@ -392,7 +470,12 @@ export function workspaceMoveRoutes(): Hono {
     const workspaceId = String(body.workspaceId ?? '')
     const auth = await authorize(c, workspaceId)
     if (!auth.ok) return auth.response
-    await markSourceMoved(prisma, workspaceId, body.targetWorkspaceId ? String(body.targetWorkspaceId) : null)
+    await markSourceMoved(
+      prisma,
+      workspaceId,
+      body.targetWorkspaceId ? String(body.targetWorkspaceId) : null,
+      Array.isArray(body.projectIds) && body.projectIds.length ? body.projectIds.map(String) : null,
+    )
     return c.json({ ok: true })
   })
 
@@ -419,6 +502,8 @@ export function workspaceMoveRoutes(): Hono {
         name: String(body.name ?? 'Moved workspace'),
         sourceWorkspaceId,
         ownerUserId,
+        targetWorkspaceId:
+          typeof body.targetWorkspaceId === 'string' && body.targetWorkspaceId ? body.targetWorkspaceId : undefined,
       })
       return c.json(created, 201)
     } catch (err) {

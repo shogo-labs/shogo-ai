@@ -115,7 +115,7 @@ import {
 import { MemorySearchEngine } from '@shogo-ai/sdk/memory'
 import { IndexEngine, createDefaultConfig } from './index-engine'
 import { HistoryIndex, type HistoryKind } from './history-index'
-import { MCP_CATALOG, isPreinstalledMcpId, isMcpServerAllowed, getPreinstalledPackages, builtinCapabilityRefusal } from './mcp-catalog'
+import { MCP_CATALOG, isPreinstalledMcpId, isMcpServerAllowed, builtinCapabilityRefusal } from './mcp-catalog'
 import {
   initComposioSession,
   isComposioEnabled,
@@ -4554,7 +4554,7 @@ async function maybeCustomRoutesSync(
             hint:
               `Add \`import customRoutes from '${drift.customRoutesPath}'\` to server.tsx and ` +
               `\`app.route('${drift.apiBasePath}', customRoutes)\` before the static catch-all, ` +
-              'or run `bun x shogo generate` to regenerate server.tsx from shogo.config.json.',
+              'or run `bun run generate` to regenerate server.tsx from shogo.config.json.',
           },
         }
       }

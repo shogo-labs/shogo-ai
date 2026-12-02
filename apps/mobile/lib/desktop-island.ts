@@ -5,13 +5,16 @@
 // apps/desktop/src/island-protocol.ts, which re-validates everything sent
 // from here.
 
-import { sameLook, type BuddyLook } from "@shogo/shared-app/buddy-look"
+import type { BuddyPresetId } from "@shogo/shared-app/buddy-look"
 import { chatActivityEvents, chatSessionEvents } from "./chat-session-events"
 
 export interface IslandFileAttachment {
+  /** Inline `data:` URL, or the workspace URL of an already-uploaded file. */
   dataUrl: string
   name: string
   type: string
+  /** Present when the island already streamed the bytes to the runtime. */
+  savedPath?: string
 }
 
 export type IslandPermissionDecision =
@@ -91,12 +94,12 @@ export interface DesktopIslandSnapshot {
   /** `${projectId}:${sessionId}` of the chat visible in this window. */
   focusedSessionKey?: string
   notice?: string
-  /** The signed-in user's Shogo buddy accessories. */
-  buddyLook?: DesktopIslandBuddyLook
+  /** The signed-in user's Shogo buddy preset. */
+  buddyPreset?: DesktopIslandBuddyPreset
   updatedAt: number
 }
 
-export type DesktopIslandBuddyLook = BuddyLook
+export type DesktopIslandBuddyPreset = BuddyPresetId
 
 /**
  * Snapshot `projectId` for sessions that belong to the workspace agent rather
@@ -210,7 +213,7 @@ const permissionSeenAt = new Map<string, number>()
 
 let navigator: ((navigation: DesktopIslandNavigation) => void) | null = null
 let notice: { text: string; expiresAt: number } | null = null
-let buddyLook: DesktopIslandBuddyLook | null = null
+let buddyPreset: DesktopIslandBuddyPreset | null = null
 let actionListenerInstalled = false
 let publishTimer: ReturnType<typeof setTimeout> | null = null
 let lastSnapshot: DesktopIslandSnapshot = {
@@ -328,16 +331,16 @@ function publishSnapshot(): void {
     recentProjects: [...recentProjects.values()],
     ...(focused ? { focusedSessionKey: `${focused.projectId}:${focused.sessionId}` } : {}),
     ...(notice ? { notice: notice.text } : {}),
-    ...(buddyLook ? { buddyLook } : {}),
+    ...(buddyPreset ? { buddyPreset } : {}),
     updatedAt: Date.now(),
   }
   getBridge()?.islandUpdate?.(lastSnapshot)
 }
 
-/** Shows this look on the island; the main process keeps the newest window's. */
-export function setIslandBuddyLook(look: DesktopIslandBuddyLook): void {
-  if (buddyLook && sameLook(buddyLook, look)) return
-  buddyLook = { ...look }
+/** Shows this preset on the island; the main process keeps the newest window's. */
+export function setIslandBuddyPreset(preset: DesktopIslandBuddyPreset): void {
+  if (buddyPreset === preset) return
+  buddyPreset = preset
   if (getBridge()?.islandUpdate) schedulePublish()
 }
 

@@ -25,17 +25,24 @@ describe('shogo-runtime-env entrypoint', () => {
     expect(exitCode).toBe(0)
     expect(html).not.toContain(MARKER)
     expect(html).toContain(
-      '<head><script>window.__SHOGO_ENV__={"appEnv":"production_web","apiUrl":"","appVersion":"1.14.2"};</script><title>',
+      '<head><script>window.__SHOGO_ENV__={"appEnv":"production_web","apiUrl":"","appVersion":"1.14.2","fbPixelId":""};</script><title>',
     )
     expect(html).not.toContain('googletagmanager')
     expect(html).not.toContain('fbq(')
   })
 
-  test('adds GA4 and Facebook Pixel tags only when their IDs are set', () => {
+  test('adds GA4 and the Facebook Pixel id only when their IDs are set', () => {
     const { html } = render({ SHOGO_APP_ENV: 'production_web', GA4_MEASUREMENT_ID: 'G-ABC123', FB_PIXEL_ID: '1234567890' })
     expect(html).toContain('googletagmanager.com/gtag/js?id=G-ABC123')
-    expect(html).toContain("gtag('config','G-ABC123')")
-    expect(html).toContain("fbq('init','1234567890')")
+    // One GA4 session across the marketing site and the studio (SHO-635).
+    expect(html).toContain("gtag('config','G-ABC123',{linker:{domains:['shogo.ai','studio.shogo.ai']}})")
+    // The pixel is only given an id here: the app starts it after the visitor's
+    // country and consent are known, so nothing may init or send from the shell.
+    expect(html).toContain("window.__shogoFbPixelId='1234567890'")
+    expect(html).toContain('"fbPixelId":"1234567890"')
+    expect(html).not.toContain("fbq('init'")
+    expect(html).not.toContain('fbevents.js')
+    expect(html).not.toContain('connect.facebook.net')
   })
 
   test('rejects values that could break out of the script tag', () => {

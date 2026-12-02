@@ -65,6 +65,30 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # Wait for this tag's Publish SDK run before building a tag's runtime chain
+  # (SHO-647): the workspace-deps build installs `@shogo-ai/*@<tag version>`, and
+  # on v2.7.0 that started while publish-sdk.yml was still uploading — the
+  # tarball 404'd, `bun install` failed. Skipped on main pushes, so the
+  # non-release graph is unchanged.
+  # ---------------------------------------------------------------------------
+  wait-for-sdk-publish:
+    name: Wait for Publish SDK
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Wait for the tag's Publish SDK run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/wait-for-sdk-publish.sh "${{ github.ref_name }}" "${{ github.sha }}"
+
+  # ---------------------------------------------------------------------------
   # Build the runtime chain natively, once per arch, and push the runtime image
   # BY DIGEST (no shared tag yet — the merge job assembles the manifest list).
   # base + workspace-deps are pushed under arch-suffixed intermediate tags so
@@ -72,6 +96,15 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: Build ${{ matrix.arch }}
+    needs: [wait-for-sdk-publish]
+    # `skipped` is every main push and every manual dispatch: only a tag waits.
+    # This opts out of the implicit success() gate so a skipped need is fine,
+    # but still honours cancellation: `concurrency: cancel-in-progress` above
+    # supersedes older runs and a cancelled run must not start the big arm
+    # builds (SHO-647 QA note).
+    if: |
+      !cancelled() &&
+      (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped')
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     strategy:
       fail-fast: false
@@ -226,6 +259,13 @@ jobs:
   merge:
     name: Merge multi-arch manifest
     needs: [build]
+    # Explicit status function (SHO-658): without it GitHub applies the implicit
+    # `success()` to this job, which sees the skipped `wait-for-sdk-publish`
+    # ancestor and skips the job — and everything hanging off it — on every main
+    # push and every dispatch from a branch, while the run still reports success.
+    # `!cancelled()`, never `always()`: `concurrency: cancel-in-progress` must
+    # still stop a superseded run (SHO-647 QA note). Do not delete as noise.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     runs-on: ubuntu-latest
     outputs:
@@ -296,20 +336,28 @@ jobs:
   # One-time setting this workflow cannot make: the GHCR package must be
   # PUBLIC. After the first publish, set it in the package settings
   # (Packages → shogo-runtime → Change visibility → Public). Until then
-  # `docker pull` needs credentials.
+  # `docker pull` needs credentials — so every tag runs
+  # `.github/scripts/check-ghcr-anonymous-pull.sh` and fails loudly when the
+  # setting has regressed. See docs/runbooks/deploy-prod.md, "Standalone
+  # runtime image (GHCR)".
   # ---------------------------------------------------------------------------
   publish:
     name: Publish public multi-arch image (GHCR)
     needs: [build, merge]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Explicit status function (SHO-658) — see `merge`. Without it a skipped
+    # ancestor skips this job instead of its own tag condition deciding.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     # Same environment as `merge`: the OCIR credentials it reads are
     # environment-scoped secrets.
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write # append the digests to the release notes
+      contents: write # write this job's section of the release notes
       packages: write # push to ghcr.io
     steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Download digests
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -368,33 +416,47 @@ jobs:
           docker buildx imagetools inspect "${TARGET}:${TAG}" | grep -q 'linux/amd64'
           docker buildx imagetools inspect "${TARGET}:${TAG}" | grep -q 'linux/arm64'
 
-      - name: Append the image + digests to the release notes
-        uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2.6.1
-        with:
-          # No `name:` — whichever workflow creates the release first wins the
-          # title, everyone else appends. `append_body` keeps the desktop and
-          # binary notes intact.
-          append_body: true
-          body: |
-
-            ### Standalone agent runtime image
-
-            Public multi-arch image (linux/amd64 + linux/arm64), AGPL-3.0-or-later:
-
-            ```
-            docker pull ghcr.io/shogo-labs/shogo-runtime:${{ github.ref_name }}
-            ```
-
-            Pin by digest for a reproducible deploy:
-
-            | Platform | Digest |
-            | --- | --- |
-            | linux/amd64 | `${{ steps.public.outputs.amd64 }}` |
-            | linux/arm64 | `${{ steps.public.outputs.arm64 }}` |
-
-            Contract: [docs/STANDALONE_RUNTIME.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/STANDALONE_RUNTIME.md)
+      - name: Write the runtime image section of the release notes
+        # This job owns one block of the body, not the body. The desktop
+        # release rewrites the top of the same release later in the day; the
+        # helper keeps marked sections through that rewrite, whichever job
+        # finishes last (SHO-608 — v2.6.7/v2.6.8 lost this table).
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          AMD64: ${{ steps.public.outputs.amd64 }}
+          ARM64: ${{ steps.public.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          {
+            echo
+            echo '### Standalone agent runtime image'
+            echo
+            echo 'Public multi-arch image (linux/amd64 + linux/arm64), AGPL-3.0-or-later:'
+            echo
+            echo '```'
+            echo "docker pull ghcr.io/shogo-labs/shogo-runtime:${TAG}"
+            echo '```'
+            echo
+            echo 'Pin by digest for a reproducible deploy:'
+            echo
+            echo '| Platform | Digest |'
+            echo '| --- | --- |'
+            echo "| linux/amd64 | \`${AMD64}\` |"
+            echo "| linux/arm64 | \`${ARM64}\` |"
+            echo
+            echo "Contract: [docs/STANDALONE_RUNTIME.md](https://github.com/${GH_REPO}/blob/${TAG}/docs/STANDALONE_RUNTIME.md)"
+          } > runtime-image.md
+          .github/scripts/release-notes-section.sh upsert "$TAG" runtime-image runtime-image.md
+
+      - name: Verify anonymous pull
+        # Deliberately AFTER the notes step: the digest table must land even
+        # when the package visibility has regressed, and this must still fail
+        # the tag (a partner who cannot pull cannot run the image). No docker
+        # login here — this asks the registry exactly what `docker pull` with
+        # no credentials asks.
+        run: .github/scripts/check-ghcr-anonymous-pull.sh ghcr.io/shogo-labs/shogo-runtime "${GITHUB_REF_NAME}"
 
   # ---------------------------------------------------------------------------
   # Release gate: boot the image we just published the way a hardened
@@ -405,7 +467,7 @@ jobs:
   smoke:
     name: Smoke-test the published image (read-only root)
     needs: [publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.publish.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     # The workflow default is `contents: read` only, so a GITHUB_TOKEN login here
     # cannot pull the package `publish` just pushed: the smoke test failed every
@@ -441,6 +503,7 @@ jobs:
   docker-class:
     name: Publish docker-class runtime image
     needs: [merge]
+    if: ${{ !cancelled() && needs.merge.result == 'success' }}
     environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
     runs-on: ubuntu-latest
     steps:
@@ -482,6 +545,63 @@ jobs:
             .
 
   # ---------------------------------------------------------------------------
+  # The shared read-only stack cache (SHO-650).
+  #
+  # The expo-app / expo-three bun caches used to be prewarmed into the runtime
+  # base image, so every VM paid ~1.5 GB of rootfs for a cache only mobile and 3D
+  # projects read. They are built here instead, FROM the base image this run just
+  # pushed (same bun version, same cache format), and every metal host builds its
+  # own read-only ext4 from this tag (build-runtime-rootfs.sh STACK_CACHE=1).
+  #
+  # Only metal consumes it: Knative/standalone containers have no stack-cache
+  # drive and install expo cold once per container, which is the accepted trade.
+  # Modelled on docker-class below — same base image, same tag shape.
+  # ---------------------------------------------------------------------------
+  stack-cache:
+    name: Publish stack-cache image
+    needs: [merge]
+    if: ${{ !cancelled() && needs.merge.result == 'success' }}
+    environment: ${{ (inputs.environment || 'staging') == 'production' && 'production-us' || 'staging' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Login to OCIR
+        run: |
+          echo "${{ secrets.OCI_AUTH_TOKEN }}" | docker login \
+            ${{ vars.OCI_REGION }}.ocir.io \
+            -u "${{ vars.OCI_TENANCY_NAMESPACE }}/${{ secrets.OCI_USERNAME }}" \
+            --password-stdin
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Build and push stack-cache image
+        env:
+          REGISTRY: ${{ vars.OCI_REGION }}.ocir.io/${{ vars.OCI_TENANCY_NAMESPACE }}
+          PREFIX: ${{ inputs.environment || 'staging' }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          BASE_IMAGE: ${{ needs.merge.outputs.image }}
+        run: |
+          set -euo pipefail
+          REPO="${REGISTRY}/shogo/shogo-runtime"
+          TAGS=(-t "${REPO}:${PREFIX}-stackcache-multiarch-${SHA}" -t "${REPO}:${PREFIX}-stackcache-multiarch-latest")
+          # See the merge job: a release-tag build is the only one guaranteed
+          # to pin its own SDK (SHO-522).
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAGS+=(-t "${REPO}:release-stackcache-multiarch-${SHA}")
+          fi
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+            -f packages/agent-runtime/Dockerfile.stack-cache \
+            "${TAGS[@]}" \
+            --push \
+            .
+
+  # ---------------------------------------------------------------------------
   # Converge the metal fleet on the image we just published.
   #
   # The guest (in-VM) code lives in THIS runtime image, baked into each host's
@@ -516,7 +636,7 @@ jobs:
     # for v2.6.0). This is by design — do not add a paths: filter here.
     # A boolean input arrives as a real boolean, but compare against the string
     # too: a mistyped `-f converge_fleet=false` must not be read as "true".
-    if: ${{ (inputs.environment || 'staging') == 'production' && inputs.converge_fleet != false && inputs.converge_fleet != 'false' }}
+    if: ${{ !cancelled() && needs.merge.result == 'success' && (inputs.environment || 'staging') == 'production' && inputs.converge_fleet != false && inputs.converge_fleet != 'false' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

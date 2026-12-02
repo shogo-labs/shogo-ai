@@ -144,6 +144,7 @@ import {
   resolveWorkspaceTechStackId,
   applyEnvTechStackMarker,
   refreshTechStackMarker,
+  warnOnTechStackDrift,
 } from './workspace-defaults'
 import {
   applyTechStackChange,
@@ -205,7 +206,7 @@ import {
 import { executeRemoteImport } from './project-transfer'
 import { clearGitHubCliEnvCache } from './github-cli-credentials'
 import { HistoryIndex } from './history-index'
-import { WORKTREE_BRANCH_PREFIX } from '@shogo/shared-runtime'
+import { WORKTREE_BRANCH_PREFIX, TECH_STACK_REGISTRY } from '@shogo/shared-runtime'
 import { initTrustResolver, refreshTrust } from './trust-resolver'
 import {
   isWorkspaceRuntimeMode,
@@ -266,6 +267,7 @@ import {
   resolveReferenceAttachment,
 } from './upload-attachments'
 import { chatAttachmentRoutes } from './chat-attachment-routes'
+import { maxRequestBodyBytes } from './request-body-limit'
 import { buildIdeContext, buildReferencedContext } from './reference-context'
 import { maybeRunInteractive } from './interactive/entry'
 import { evaluateServerBacked } from './published-detect'
@@ -3040,6 +3042,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // ---------------------------------------------------------------------------
 
 import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
   serveDistResponse,
@@ -3395,8 +3398,7 @@ app.get('/preview/status', (c) => {
 
 app.post('/preview/restart', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 app.post('/preview/start', async (c) => {
@@ -4401,8 +4403,7 @@ app.post('/pool/rehydrate', async (c) => {
 // and 404. Keep it a thin alias so existing callers just work.
 app.post('/preview/rebuild', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 // Watcher pause/resume — used by `shogo push` to run prisma generate + db
@@ -5421,7 +5422,7 @@ app.post('/agent/workspace/reindex', async (c) => {
 })
 
 // Tool catalog and search — powers the "Tools" tab in the web UI
-import { MCP_CATALOG, MCP_CATEGORIES, isMcpServerAllowed, getPreinstalledPackages } from './mcp-catalog'
+import { MCP_CATALOG, MCP_CATEGORIES, isMcpServerAllowed } from './mcp-catalog'
 import { isComposioEnabled, findComposioToolkit, initComposioSession, registerToolkitProxyTools } from './composio'
 import { parseAccountContext } from './account-context'
 
@@ -5651,21 +5652,22 @@ app.post('/agent/mcp-servers/toggle', async (c) => {
     env?: Record<string, string>
   }
 
-  const entry = MCP_CATALOG.find((e) => e.id === serverId)
-  if (!entry || !isMcpServerAllowed(serverId)) {
-    const allowed = getPreinstalledPackages().map(e => e.id).join(', ')
-    return c.json({ error: `MCP server "${serverId}" is not available. Only preinstalled servers are supported: ${allowed}` }, 400)
-  }
-
   const configPath = join(WORKSPACE_DIR, 'config.json')
   let config: Record<string, any> = {}
   if (existsSync(configPath)) {
     config = JSON.parse(readFileSync(configPath, 'utf-8'))
   }
-
   config.mcpServers = config.mcpServers || {}
 
   if (enabled) {
+    const entry = MCP_CATALOG.find((e) => e.id === serverId)
+    if (!entry) {
+      return c.json({ error: `MCP server "${serverId}" is not in the catalog. Available servers: ${MCP_CATALOG.map(e => e.id).join(', ')}.` }, 400)
+    }
+    if (!isMcpServerAllowed(serverId)) {
+      return c.json({ error: `MCP server "${serverId}" needs local (desktop) mode and cannot run in this environment.` }, 400)
+    }
+
     const args = [entry.package, ...entry.defaultArgs]
     const mergedEnv: Record<string, string> = { ...env }
 
@@ -5685,7 +5687,10 @@ app.post('/agent/mcp-servers/toggle', async (c) => {
       ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
     }
   } else {
-    delete config.mcpServers[entry.id]
+    // Disabling works for any id, including one the catalog has since dropped
+    // (the old `fetch` server, SHO-653) — removing it from config.json is the
+    // whole point.
+    delete config.mcpServers[serverId]
   }
 
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
@@ -5891,9 +5896,11 @@ app.post('/agent/tools/install', async (c) => {
   }
 
   const catalogEntry = MCP_CATALOG.find((e) => e.id === id)
-  if (!catalogEntry || !isMcpServerAllowed(id)) {
-    const allowed = getPreinstalledPackages().map(e => e.id).join(', ')
-    return c.json({ error: `MCP server "${id}" is not available. Only preinstalled servers are supported: ${allowed}` }, 400)
+  if (!catalogEntry) {
+    return c.json({ error: `MCP server "${id}" is not in the catalog. Available servers: ${MCP_CATALOG.map(e => e.id).join(', ')}.` }, 400)
+  }
+  if (!isMcpServerAllowed(id)) {
+    return c.json({ error: `MCP server "${id}" needs local (desktop) mode and cannot run in this environment.` }, 400)
   }
 
   try {
@@ -6324,7 +6331,7 @@ app.get('/agent/ports/listening', async (c) => {
     stoppedByUserProjects.delete(projectId)
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
-    return c.json(await pm.restart())
+    return c.json(await restartPreview(pm, c))
   })
 
   app.post('/p/:projectId/preview/stop', (c) => {
@@ -8419,6 +8426,14 @@ void installRuntimeJobGuard().then((armed) => {
 // Start Server
 // =============================================================================
 
+// The registry (what apps/api sizes pods from) and the on-disk stack.json
+// files (what this runtime reads to pick a dev server) must agree. Nothing
+// called this check until SHO-655, which is how Desktop shipped several
+// releases with no `tech-stacks/` at all: every stack silently resolved to
+// the Vite default and Astro/Remotion projects could not preview or publish.
+// Warn only — a packaging bug must not stop the runtime from booting.
+warnOnTechStackDrift(TECH_STACK_REGISTRY)
+
 if (state.isPoolMode && !state.poolAssigned && process.env.SHOGO_POOL_SKIP_PRESEED === '1') {
   // Host warm pool (desktop): the API seeds the project workspace and installs
   // its dependencies before /pool/assign hands the directory over, so the
@@ -8663,5 +8678,9 @@ export default {
   // is therefore the looser of the two limits and exists to refuse something
   // absurd; a project that genuinely cannot fit fails at extraction with a
   // legible ENOSPC instead.
-  maxRequestBodySize: 4 * 1024 * 1024 * 1024,
+  //
+  // Local mode has no upload ceiling at all (SHO-627): the bytes land on the
+  // user's own disk, and the chat-attachment route streams them straight to a
+  // file, so nothing here needs the 4 GB stop. See `request-body-limit.ts`.
+  maxRequestBodySize: maxRequestBodyBytes(),
 }

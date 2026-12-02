@@ -27,7 +27,8 @@ import { cn } from "@shogo/shared-ui/primitives"
 import { useAgentImageSource } from "../../lib/agent-image-source"
 import { resolveChatAttachmentUrl } from "../../lib/chat-attachment-url"
 import { extractInlineMediaLinks, type InlineMediaTarget } from "./inline-file-previews"
-import { useShareFileOpener, type OpenShareFile } from "./share-file-context"
+import { useChatShareFileOpener, type OpenShareFile } from "./share-file-context"
+import { useSharedFileUrl } from "./use-shared-file-url"
 import { Spinner } from '@/components/ui/spinner'
 
 /** More than this many, the rest stay chips and the message stays readable. */
@@ -53,7 +54,10 @@ function Unavailable({ name }: { name: string }) {
 function ImageCard({ target, onOpen }: { target: InlineMediaTarget; onOpen: OpenShareFile }) {
   const [failed, setFailed] = useState(false)
   const [size, setSize] = useState<{ width: number; height: number } | null>(null)
-  const source = useAgentImageSource(resolveChatAttachmentUrl(target.href))
+  // A `file://` share is on the machine that minted it: this resolves to that
+  // workspace's runtime, not this app's `/api/local-files` (SHO-630).
+  const route = useSharedFileUrl(target)
+  const source = useAgentImageSource(route?.url ?? resolveChatAttachmentUrl(target.href))
   const window = useWindowDimensions()
   const uri = source?.uri ?? null
   const frameWidth = Math.min(MAX_WIDTH, Math.max(160, window.width - 96))
@@ -114,7 +118,8 @@ function ImageCard({ target, onOpen }: { target: InlineMediaTarget; onOpen: Open
 function VideoCard({ target, onOpen }: { target: InlineMediaTarget; onOpen: OpenShareFile }) {
   const window = useWindowDimensions()
   const width = Math.min(MAX_WIDTH, Math.max(200, window.width - 96))
-  const uri = resolveChatAttachmentUrl(target.href)
+  const route = useSharedFileUrl(target)
+  const uri = route?.url ?? resolveChatAttachmentUrl(target.href)
 
   return (
     <Pressable
@@ -153,7 +158,7 @@ function VideoCard({ target, onOpen }: { target: InlineMediaTarget; onOpen: Open
 
 /** One card, for a host that already knows the file (the `share_file` tool card). */
 export function ChatFilePreviewCard({ target }: { target: InlineMediaTarget }) {
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   if (!openShareFile) return null
   return target.mediaKind === "video" ? (
     <VideoCard target={target} onOpen={openShareFile} />
@@ -173,7 +178,7 @@ export interface ChatFilePreviewsProps {
 }
 
 export function ChatFilePreviews({ text, isStreaming, max = MAX_CARDS, className }: ChatFilePreviewsProps) {
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const targets = useMemo(
     () => extractInlineMediaLinks(text, { isStreaming }).slice(0, max),
     [text, isStreaming, max],

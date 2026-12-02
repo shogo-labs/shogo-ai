@@ -16,7 +16,16 @@ let spawnPlan: {
 } = {}
 const spawnCalls: any[] = []
 
+// Spread the real modules so a transitive import (lib/prisma pulls in
+// transcription.service) can still resolve every export it links against; the
+// factories below only fake the calls this test drives. A partial factory fails
+// at link time on Linux — `Export named 'readFileSync' not found in module
+// 'node:fs'`.
+const realFs = await import('fs')
+const realChildProcess = await import('child_process')
+
 mock.module('fs', () => ({
+  ...realFs,
   existsSync: (path: string) => existingPaths.has(path),
   openSync: mock(() => 1),
   closeSync: mock(() => undefined),
@@ -27,6 +36,7 @@ mock.module('fs', () => ({
 }))
 
 mock.module('child_process', () => ({
+  ...realChildProcess,
   execSync: mock((cmd: string) => {
     execCalls.push(cmd)
     if (cmd.startsWith('which ') || cmd.startsWith('where ')) {

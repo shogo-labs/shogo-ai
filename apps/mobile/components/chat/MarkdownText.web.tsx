@@ -31,7 +31,7 @@ import {
 } from "./file-links"
 import { MarkdownMedia } from "./MarkdownMedia.web"
 import { FileTypeIcon } from "./FileTypeIcon.web"
-import { useShareFileOpener } from "./share-file-context"
+import { useChatShareFileOpener } from "./share-file-context"
 import { LOCAL_FILE_HREF_PREFIX, parseInAppFileHref } from "../../lib/share-file-links"
 import { withHardBreaks } from "../../lib/markdown-breaks"
 import type { MarkdownVariant } from "./MarkdownText"
@@ -129,7 +129,7 @@ function FileAwareLink({
   onLinkPress?: (href: string) => boolean
   node?: unknown
 }) {
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const fileExists = useContext(FileExistsContext)
   // A link to a file the app serves is a chip, never an <a href> that leaves
   // the app: clicking it opens the file in the side pane (or the modal).

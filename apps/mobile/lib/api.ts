@@ -8,8 +8,10 @@ import { authClient } from './auth-client'
 import { errorMessage } from './error-message'
 import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
 import { routeUrl } from './workspace-route'
+import type { BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import { usageLogCsvUrl } from './usage-log-csv'
 import { billingApiBase } from '@shogo/shared-app/hooks'
+import type { SignupIntent } from '@shogo/shared-app/signup-intent'
 
 export { API_URL } from './api-url'
 
@@ -1065,7 +1067,7 @@ export const api = {
   },
 
   async verifyCheckout(http: HttpClient, sessionId: string) {
-    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string }>('/api/billing/verify-checkout', { sessionId })
+    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean }>('/api/billing/verify-checkout', { sessionId })
     return res.data
   },
 
@@ -1350,13 +1352,28 @@ export const api = {
   // ─── Desktop <-> cloud workspace move (SHO-246) ───────────────────
 
   /** Channels and projects the move picker offers. No file walk, so it is cheap. */
-  async getWorkspaceMoveOptions(http: HttpClient, workspaceId: string) {
+  async getWorkspaceMoveOptions(
+    http: HttpClient,
+    workspaceId: string,
+    direction: 'desktop_to_cloud' | 'cloud_to_desktop' = 'desktop_to_cloud',
+  ) {
     const res = await http.get<{
       conversations: Array<{ id: string; name: string; kind: string }>
       projects: Array<{ id: string; name: string }>
       /** The caller's own linked desktop (Settings → My Machines), if any. */
       desktop: { linked: boolean; name: string | null; lastSeenAt: string | null }
-    }>(`/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}`)
+      /** Workspaces this move could land in — the ones the caller owns/admins (SHO-631). */
+      targets: Array<{
+        workspaceId: string
+        name: string
+        region: string | null
+        usedBytes: number
+        limitBytes: number | null
+        kind: string
+      }>
+    }>(
+      `/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}&direction=${direction}`,
+    )
     return res.data
   },
 
@@ -1369,6 +1386,8 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      /** Land in a workspace the caller already has instead of a new one (SHO-631). */
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ plan: any }>('/api/workspace-moves/plan', input)
@@ -1383,6 +1402,7 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ move: any; plan: any }>('/api/workspace-moves', input)
@@ -3440,22 +3460,9 @@ export const api = {
     return res.data
   },
 
-  /** Saves the Shogo buddy look; the server rejects unknown accessories. */
-  async setBuddyLook(
-    http: HttpClient,
-    look: {
-      topper: string
-      face: string
-      tail: string
-      eyewear: string
-      neck: string
-      bolts: boolean
-      blush: boolean
-      color: string | null
-      finish: string
-    },
-  ) {
-    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: look })
+  /** Saves the Shogo buddy preset; the server rejects an unknown id. */
+  async setBuddyLook(http: HttpClient, preset: BuddyPresetId) {
+    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: { preset } })
     return res.data
   },
 
@@ -3543,9 +3550,33 @@ export const api = {
     return res.data
   },
 
-  async completeOnboarding(http: HttpClient, body?: { intent?: OnboardingIntent }) {
+  async completeOnboarding(
+    http: HttpClient,
+    body?: { intent?: OnboardingIntent; keepPlanOffer?: boolean },
+  ) {
     const res = await http.post<{ ok: boolean }>('/api/onboarding/complete', body)
     return res.data
+  },
+
+  /**
+   * Forget the kept plan offer (SHO-662) once the trial offer card was acted on
+   * or dismissed, so it does not come back on another device.
+   */
+  async clearOnboardingIntent(http: HttpClient) {
+    const res = await http.delete<{ ok: boolean }>('/api/onboarding/intent')
+    return res.data
+  },
+
+  /**
+   * The sign-up intent the server stored at sign-up (SHO-614). The app's own
+   * copy lives in localStorage; this covers verifying the email on a device
+   * that never opened the marketing link.
+   */
+  async getOnboardingIntent(http: HttpClient): Promise<SignupIntent | null> {
+    const res = await http.get<{ ok: boolean; data?: { intent?: SignupIntent | null } }>(
+      '/api/onboarding/intent',
+    )
+    return res.data?.data?.intent ?? null
   },
 
   async getGettingStarted(http: HttpClient): Promise<GettingStartedProgress | null> {

@@ -5,6 +5,18 @@ import { expect, type Locator, type Page } from "@playwright/test"
 export const LOCAL_API_BASE = process.env.E2E_API_URL || process.env.STAGING_API_URL || "http://localhost:8002"
 
 /**
+ * The per-process secret the desktop tunnel stamps on its local API requests
+ * (SHO-654) — the stack is booted with it by `playwright.config.ts`'s
+ * `localEnv`. A spec that authenticates as the tunnel has to send it; the bare
+ * `x-tunnel-auth-user-id` is exactly what the local API no longer believes.
+ * The shipped desktop never sets this variable and generates its own.
+ */
+export const TUNNEL_AUTH_SECRET = process.env.E2E_TUNNEL_AUTH_SECRET || "e2e-local-tunnel-secret"
+
+/** What the tunnel adds to every request it makes to the local API. */
+export const TUNNEL_SECRET_HEADERS = { "x-shogo-tunnel-secret": TUNNEL_AUTH_SECRET }
+
+/**
  * Write a workspace selection into a document's two stores.
  *
  * `localStorage` is only the default a brand-new tab starts from; a tab keeps

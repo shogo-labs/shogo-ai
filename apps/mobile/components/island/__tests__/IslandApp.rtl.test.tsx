@@ -206,6 +206,8 @@ mock.module(island("SessionList"), () => ({
 mock.module(island("island-drop"), () => ({
   planAddToProject: () => ({ writes: [], attach: [] }),
   saveAttachmentsPrompt: () => "",
+  isTextFile: () => false,
+  projectPathForDrop: (name: string) => name,
 }))
 mock.module(island("useWorkspaceAgentSession"), () => ({
   useWorkspaceAgentName: () => "Shogo",

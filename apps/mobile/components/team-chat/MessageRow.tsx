@@ -10,7 +10,7 @@ import { Image, Modal, Platform, Pressable, Text, TextInput, View } from 'react-
 import { createPortal } from 'react-dom'
 import { useRouter } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
-import { AlarmClock, AlertCircle, Bookmark, Check, CircleDot, ClipboardCopy, CornerDownRight, FileText, Headphones, KanbanSquare, Link2, Loader2, MessageSquare, MoreHorizontal, NotebookPen, Pencil, Pin, SmilePlus, Trash2, UserPlus } from 'lucide-react-native'
+import { AlarmClock, AlertCircle, Bookmark, Check, CircleDot, ClipboardCopy, CornerDownRight, FileText, Headphones, KanbanSquare, Link2, Loader2, MessageSquare, MoreHorizontal, NotebookPen, Pencil, Pin, SmilePlus, Trash2, UserMinus, UserPlus } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { ChatMarkdown } from '../chat/ChatMarkdown'
 import type { MentionTarget } from '../chat/file-links'
@@ -1173,12 +1173,18 @@ function MessageRowImpl(props: MessageRowProps) {
   }
 
   if (message.authorType === 'system' && message.blocks?.type === 'membership') {
+    // The same line records both directions: an add, or somebody taken off the
+    // list (removed, or gone by their own leave). The icon is the only thing
+    // that has to tell them apart.
+    const gone = Array.isArray(message.blocks.removedUserIds) || Array.isArray(message.blocks.leftUserIds)
     return (
       <View
         accessibilityLabel={`Channel update: ${message.text}`}
         className="flex-row items-center gap-2 px-4 py-1.5"
       >
-        <UserPlus size={13} className="text-muted-foreground" />
+        {gone
+          ? <UserMinus size={13} className="text-muted-foreground" />
+          : <UserPlus size={13} className="text-muted-foreground" />}
         <Text className="min-w-0 flex-1 text-xs text-muted-foreground">{message.text}</Text>
         <TimeTooltip iso={message.createdAt}>
           {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{rowTimeLabel(message.createdAt)}</Text>}

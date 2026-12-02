@@ -180,6 +180,7 @@ export const WORKSPACE_EXPORT_MANIFEST: Record<string, ModelManifestEntry> = {
   IntegrationCredentialAudit: { decision: 'exclude', reason: 'Reusable credentials, OAuth tokens, device keys or end-user sign-in PII of a published app. None can be re-issued by us, so a downloaded file must not carry them.' },
   IntegrationPoint: { decision: 'exclude', reason: 'In-flight runtime state, append-only telemetry or embeddings. Task outputs still travel as files under .shogo/tasks/.' },
   LayoutTemplate: { decision: 'exclude', reason: 'Instance catalog or global configuration, identical on every restore.' },
+  LifecycleEmailSend: { decision: 'exclude', reason: 'The cloud\'s lifecycle-email delivery ledger, keyed on a person (no workspaceId). It exists so one lifecycle email is never sent twice; a restore has nothing to replay from it.' },
   LicenseKey: { decision: 'exclude', reason: 'Reusable credentials, OAuth tokens, device keys or end-user sign-in PII of a published app. None can be re-issued by us, so a downloaded file must not carry them.' },
   LiveSessionMeter: { decision: 'exclude', reason: 'Money and metering, not content. Also carries payment-processor ids; StorageUsage is recomputable.' },
   LocalConfig: { decision: 'exclude', reason: 'Desktop-only machine-local configuration (paths, ports); never leaves the machine.' },
@@ -222,6 +223,10 @@ export const WORKSPACE_EXPORT_MANIFEST: Record<string, ModelManifestEntry> = {
   Session: { decision: 'exclude', reason: 'Global rows (auth, marketplace catalog, affiliate programme) that belong to the instance or the person, not this workspace. Member carries the names and emails the export needs.' },
   SignupAttribution: { decision: 'exclude', reason: 'Global rows (auth, marketplace catalog, affiliate programme) that belong to the instance or the person, not this workspace. Member carries the names and emails the export needs.' },
   SignupRiskAssessment: { decision: 'exclude', reason: 'Global anti-abuse state keyed by user: signals, score, band and the review decision. It is the platform\'s fraud record of a person, not workspace content.' },
+  // SHO-572
+  ShogoCreditGrant: { decision: 'exclude', reason: 'The workspace\'s credit ledger: what the platform granted, to whom, and what is left. Restoring it would mint spendable money, and the balance is re-read from the account, not the archive.' },
+  // SHO-573
+  LearnReward: { decision: 'exclude', reason: 'The record of which course earned credit and the LinkedIn post that proved it. Restoring a payout row from an archive would re-mint the credit, and the balance is re-read from the account, not the archive.' },
   SlackChannelSettings: { decision: 'exclude', reason: 'Reusable credentials, OAuth tokens, device keys or end-user sign-in PII of a published app. None can be re-issued by us, so a downloaded file must not carry them.' },
   SlackProjectRoutingRule: { decision: 'exclude', reason: 'Reusable credentials, OAuth tokens, device keys or end-user sign-in PII of a published app. None can be re-issued by us, so a downloaded file must not carry them.' },
   SlackUserLink: { decision: 'exclude', reason: 'Reusable credentials, OAuth tokens, device keys or end-user sign-in PII of a published app. None can be re-issued by us, so a downloaded file must not carry them.' },

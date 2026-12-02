@@ -63,7 +63,7 @@ mock.module('../../../hooks/useTeamChat', () => ({
   invalidateConversationList: () => {},
 }))
 mock.module('../../island/buddy/ShogoBuddy', () => ({
-  ShogoBuddy: ({ look }: any) => createElement('div', { 'data-rn-shim': 'buddy', 'data-topper': look.topper }),
+  ShogoBuddy: ({ preset, look }: any) => createElement('div', { 'data-rn-shim': 'buddy', 'data-preset': preset ?? look }),
 }))
 // The customizer sheet is covered with the buddy tests; here it just reports its target.
 mock.module('../../personal/BuddyLookSheet', () => ({

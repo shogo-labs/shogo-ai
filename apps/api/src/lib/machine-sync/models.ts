@@ -181,6 +181,12 @@ const NEVER_BILLING = [
   'BillingAccount',
   'Subscription',
   'UsageWallet',
+  // Shogo credit (SHO-572): the balance is server money, granted and spent on
+  // the workspace's home region; a desktop's copy would be a second ledger.
+  'ShogoCreditGrant',
+  // Learn rewards (SHO-573): minted by the LinkedIn callback, which also grants
+  // the credit. A desktop must never push a payout row.
+  'LearnReward',
   'UsageEvent',
   'InstanceSubscription',
   'StorageUsage',
@@ -338,6 +344,12 @@ const NEVER_MAIL = [
   'MailAccount',
 ] as const
 
+// Lifecycle email is sent by the cloud to a person: the ledger is what keeps a
+// nudge or an abandoned-checkout mail from going out twice, so it is the cloud's
+// own delivery record, keyed on a user id and carrying no workspace content. A
+// desktop sends none of this mail and has nothing to replay from the rows.
+const NEVER_LIFECYCLE_EMAIL = ['LifecycleEmailSend'] as const
+
 const NEVER_REASONS: Array<[readonly string[], string]> = [
   [NEVER_CREDENTIALS, 'credentials, sign-in or identity linkage'],
   [NEVER_BILLING, 'billing, metering or marketplace money'],
@@ -345,6 +357,7 @@ const NEVER_REASONS: Array<[readonly string[], string]> = [
   [NEVER_MACHINE_LOCAL, 'machine-local run state or derived index'],
   [NEVER_LIVE_CALL, 'live call signalling state'],
   [NEVER_MAIL, 'mail is served by the instance that holds the domain at its provider'],
+  [NEVER_LIFECYCLE_EMAIL, 'the cloud\'s lifecycle-email delivery ledger'],
 ]
 
 /** `Model → why it never leaves the machine`. */

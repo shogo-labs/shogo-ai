@@ -69,7 +69,7 @@ mock.module('expo-web-browser', () => ({ openBrowserAsync: async () => ({}) }))
 mock.module('expo-linking', () => ({ createURL: () => '', openURL: async () => true }))
 mock.module('expo-router', () => ({
   useRouter: () => ({ push: () => {}, back: () => {}, replace: () => {} }),
-  useLocalSearchParams: () => ({}),
+  useLocalSearchParams: () => params,
 }))
 mock.module('mobx-react-lite', () => ({ observer: (c: any) => c }))
 mock.module('react-native-safe-area-context', () => ({
@@ -88,7 +88,7 @@ mock.module('../../../lib/api', () => ({
     getRegionalPricing: async () => null,
     getSoloFounderState: async () => ({ eligible: false }),
     createSoloFounderCheckout: async () => ({}),
-    createCheckoutSession: async () => ({}),
+    createCheckoutSession: (...args: any[]) => createCheckoutSession(...args),
     createPortalSession: async () => ({}),
     endTrial: async () => ({}),
     setUsageBasedPricing: async () => ({}),
@@ -119,6 +119,7 @@ mock.module('../../../lib/native-active-shadow', () => ({ nativeActivePill: () =
 mock.module('../../../lib/tracking', () => ({
   trackInitiateCheckout: () => {},
   trackPurchase: () => {},
+  trackTrialStart: () => {},
   trackBillingView: () => {},
   trackPlanClick: () => {},
   trackPlanChange: () => {},
@@ -165,22 +166,16 @@ mock.module('../../../components/ui/button', () => ({
 
 // ── The two data hooks under test ───────────────────────────────────────────
 let summaryState: { summary: any; isLoading: boolean; error: string | null; refetch: () => void }
+/** Search params the screen reads (`?trial=` / `?checkout=` are SHO-662's). */
+let params: Record<string, string>
+/** What `useBillingData` answers; mutable so a test can flip trial eligibility. */
+let billingState: Record<string, any>
+/** Checkout calls the page made — AC6 asserts a Back/reload creates none. */
+const createCheckoutSession = mock(async (..._args: unknown[]) => ({}) as any)
 
 mock.module('@shogo/shared-app/hooks', () => ({
   useBillingSummary: () => summaryState,
-  useBillingData: () => ({
-    subscription: null,
-    effectiveBalance: null,
-    isLoading: false,
-    refetchSubscription: () => {},
-    refetchUsageWallet: () => {},
-    planSource: 'free',
-    usageWindows: null,
-    promoCredit: null,
-    trialEligible: false,
-    trialEndsAt: null,
-    trialMaxSeats: 1,
-  }),
+  useBillingData: () => billingState,
 }))
 
 const BillingPage = (await import('../billing')).default
@@ -191,6 +186,22 @@ beforeEach(() => {
     isLoading: false,
     error: null,
     refetch: () => {},
+  }
+  params = {}
+  createCheckoutSession.mockClear()
+  billingState = {
+    subscription: null,
+    effectiveBalance: null,
+    isLoading: false,
+    refetchSubscription: () => {},
+    refetchUsageWallet: () => {},
+    planSource: 'free',
+    usageWindows: null,
+    shogoCredit: null,
+    trialEligible: false,
+    trialIneligibleReason: null,
+    trialEndsAt: null,
+    trialMaxSeats: 1,
   }
 })
 
@@ -250,3 +261,65 @@ describe('billing page — summary error', () => {
     expect(screen.getByText("You're on Business Plan")).toBeTruthy()
   })
 })
+
+/**
+ * SHO-662: an eligible account must see ONE primary action per plan card — the
+ * $0 trial — with the paid checkout demoted to an "or pay now" link. Before
+ * this, Business rendered a primary-styled "Upgrade to Business" next to the
+ * trial, and 25 of 39 prod sessions since Nov 30 were full price.
+ */
+describe('billing page — trial is the one primary action when eligible', () => {
+  test('each plan card offers the trial as its only button, paid as a link', () => {
+    billingState.trialEligible = true
+
+    render(createElement(BillingPage))
+
+    expect(screen.getAllByText('Start 7-day free trial')).toHaveLength(2)
+    expect(screen.getAllByText('or pay now')).toHaveLength(2)
+    // The paid path is a link, not a second primary button.
+    expect(screen.queryByText('Get Basic')).toBeNull()
+    expect(screen.queryByText('Upgrade to Business')).toBeNull()
+  })
+
+  test('not eligible: the cards are unchanged', () => {
+    billingState.trialEligible = false
+
+    render(createElement(BillingPage))
+
+    expect(screen.queryByText('Start 7-day free trial')).toBeNull()
+    expect(screen.queryByText('or pay now')).toBeNull()
+    expect(screen.getByText('Get Basic')).toBeTruthy()
+    expect(screen.getByText('Upgrade to Business')).toBeTruthy()
+  })
+
+  test('?trial=business on an ineligible account explains itself and opens no checkout', () => {
+    params = { trial: 'business' }
+    billingState.trialEligible = false
+    billingState.trialIneligibleReason = 'already_used'
+
+    render(createElement(BillingPage))
+
+    const notice = screen.getByTestId('trial-ineligible-notice')
+    expect(notice.textContent).toContain('already used its free trial')
+    expect(createCheckoutSession).not.toHaveBeenCalled()
+  })
+
+  test('?trial=business on an eligible account starts the trial checkout', () => {
+    params = { trial: 'business' }
+    billingState.trialEligible = true
+    window.history.replaceState({}, '', '/billing?trial=business')
+
+    render(createElement(BillingPage))
+
+    expect(screen.queryByTestId('trial-ineligible-notice')).toBeNull()
+    expect(createCheckoutSession).toHaveBeenCalledTimes(1)
+    const [, body] = createCheckoutSession.mock.calls[0] as [string, any]
+    expect(body.planId).toBe('business')
+    expect(body.trial).toBe(true)
+    // AC6: the params are stripped before Stripe opens, so a Back reload lands
+    // on a plain billing page and cannot start a second Checkout.
+    expect(window.location.pathname).toBe('/billing')
+    expect(window.location.search).toBe('')
+  })
+})
+

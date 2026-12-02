@@ -144,8 +144,9 @@ export interface MidTurnAutocompactOptions {
    */
   idleCompactAfterMs?: number
   /**
-   * Floor for the idle rule. Below it the kept tail is the whole context, so a
-   * summary would fold nothing and only lose detail.
+   * Floor for the idle rule (SHO-641): an idle conversation under 150k tokens
+   * is never summarized, and the gateway passes its max against the kept tail
+   * budget, so below it a summary would fold nothing and only lose detail.
    */
   idleCompactFloorTokens?: number
   /** Injectable clock (tests). */

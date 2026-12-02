@@ -19,16 +19,19 @@ import {
   MAX_CONVERSATION_FILE_BYTES,
   buildConversationFileKey,
   conversationFileUrl,
+  deleteConversationFile,
   loadConversationFileBytes,
   parseAttachmentDurationMs,
   parseAttachmentPeaks,
   parseByteRange,
   putConversationFile,
+  putConversationFileStream,
   readConversationFile,
   readConversationFileStream,
   verifyAttachmentToken,
   wantsInlineBytes,
 } from '../lib/conversation-files'
+import { formatUploadLimit, uploadLimitBytes } from '../lib/upload-limits'
 import {
   ConversationError,
   addAgentMember,
@@ -892,6 +895,66 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
     }
   })
 
+  /**
+   * The one place an attachment row is written. The multipart POST below and
+   * the streamed PUT both end here, so the empty-file refusal, the metadata
+   * parsing and the text preview cannot drift apart.
+   */
+  async function createAttachmentRow(input: {
+    conversationId: string
+    userId: string
+    key: string
+    name: string
+    mimeType: string
+    size: number
+    width: number | null
+    height: number | null
+    durationMs: number | null
+    peaks: string | null
+    /** Bytes still in memory from the multipart part; the streamed path has none. */
+    bytes?: Uint8Array | null
+  }) {
+    const row = await db.conversationAttachment.create({
+      data: {
+        conversationId: input.conversationId,
+        uploaderUserId: input.userId,
+        storageKey: input.key,
+        name: input.name.slice(0, 255),
+        mimeType: input.mimeType,
+        size: input.size,
+        width: input.width,
+        height: input.height,
+        durationMs: input.durationMs,
+        peaks: input.peaks,
+      },
+    })
+    if (canExtract(input.mimeType, input.name, input.size)) {
+      if (input.bytes) {
+        void extractAndStoreAttachmentText(row.id, input.bytes, input.mimeType, input.name).catch(() => {})
+      } else if (input.size <= MAX_CONVERSATION_FILE_BYTES) {
+        // The streamed path has no copy in memory; read it back for the
+        // preview, but only for a size that could have had one anyway.
+        void loadConversationFileBytes(input.key)
+          .then((bytes) => extractAndStoreAttachmentText(row.id, bytes, input.mimeType, input.name))
+          .catch(() => {})
+      }
+    }
+    return row
+  }
+
+  function attachmentResponse(row: any) {
+    return {
+      attachment: {
+        id: row.id, name: row.name, mimeType: row.mimeType, size: row.size,
+        width: row.width, height: row.height, url: conversationFileUrl(row),
+        durationMs: row.durationMs, peaks: row.peaks,
+        // Extraction has not run yet, so this is null on a fresh upload; the
+        // message (or a later `message.updated`) carries the real preview.
+        preview: publicPreview(row.previewData),
+      },
+    }
+  }
+
   router.post('/conversations/:conversationId/attachments', async (c) => {
     const userId = await requireUser(c)
     if (userId instanceof Response) return userId
@@ -902,8 +965,9 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
       if (!file || typeof file === 'string') {
         return c.json({ error: { code: 'invalid_file', message: 'Attach a file in the "file" field' } }, 400)
       }
-      if (file.size > MAX_CONVERSATION_FILE_BYTES) {
-        return c.json({ error: { code: 'too_large', message: 'Files are limited to 50 MB' } }, 413)
+      const limit = uploadLimitBytes('conversation-file')
+      if (limit !== null && file.size > limit) {
+        return c.json({ error: { code: 'too_large', message: `Files are limited to ${formatUploadLimit(limit)}` } }, 413)
       }
       const name = (file as File).name || 'file'
       const mimeType = file.type || 'application/octet-stream'
@@ -923,35 +987,73 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
       const key = buildConversationFileKey(access.conversation.workspaceId, access.conversation.id, name)
       const bytes = new Uint8Array(await file.arrayBuffer())
       await putConversationFile(key, bytes, mimeType)
-      const width = numberParam(String(form?.get('width') ?? ''))
-      const height = numberParam(String(form?.get('height') ?? ''))
-      const row = await db.conversationAttachment.create({
-        data: {
-          conversationId: access.conversation.id,
-          uploaderUserId: userId,
-          storageKey: key,
-          name: name.slice(0, 255),
-          mimeType,
-          size: file.size,
-          width: width ?? null,
-          height: height ?? null,
-          durationMs: parseAttachmentDurationMs(form?.get('durationMs')),
-          peaks: parseAttachmentPeaks(form?.get('peaks')),
-        },
+      const row = await createAttachmentRow({
+        conversationId: access.conversation.id,
+        userId,
+        key,
+        name,
+        mimeType,
+        size: file.size,
+        width: numberParam(String(form?.get('width') ?? '')) ?? null,
+        height: numberParam(String(form?.get('height') ?? '')) ?? null,
+        durationMs: parseAttachmentDurationMs(form?.get('durationMs')),
+        peaks: parseAttachmentPeaks(form?.get('peaks')),
+        bytes,
       })
-      if (canExtract(mimeType, name, file.size)) {
-        void extractAndStoreAttachmentText(row.id, bytes, mimeType, name).catch(() => {})
+      return c.json(attachmentResponse(row), 201)
+    } catch (err) {
+      return errorResponse(c, err)
+    }
+  })
+
+  /**
+   * Streamed attachment write (SHO-627).
+   *
+   * Local mode has no upload ceiling, so the multipart POST above cannot carry
+   * the file: `formData()` reads the whole part before this process sees a
+   * `File`. Here the raw body is piped to storage instead, with the metadata
+   * the form would have carried in the query string. Cloud keeps the multipart
+   * route — its plan cap bounds the body — so the client only takes this path
+   * when `clientUploadLimit()` says there is no ceiling.
+   */
+  router.put('/conversations/:conversationId/attachments', async (c) => {
+    const userId = await requireUser(c)
+    if (userId instanceof Response) return userId
+    try {
+      const access = await requirePost(c.req.param('conversationId'), userId, { threadReply: true })
+      const name = (c.req.query('name') || '').trim() || 'file'
+      const mimeType = (c.req.query('type') || c.req.header('content-type') || 'application/octet-stream')
+        .split(';')[0]!.trim() || 'application/octet-stream'
+      const limit = uploadLimitBytes('conversation-file')
+      const declared = Number(c.req.header('content-length') || 0)
+      if (limit !== null && Number.isFinite(declared) && declared > limit) {
+        return c.json({ error: { code: 'too_large', message: `Files are limited to ${formatUploadLimit(limit)}` } }, 413)
       }
-      return c.json({
-        attachment: {
-          id: row.id, name: row.name, mimeType: row.mimeType, size: row.size,
-          width: row.width, height: row.height, url: conversationFileUrl(row),
-          durationMs: row.durationMs, peaks: row.peaks,
-          // Extraction has not run yet, so this is null on a fresh upload; the
-          // message (or a later `message.updated`) carries the real preview.
-          preview: publicPreview(row.previewData),
-        },
-      }, 201)
+      const key = buildConversationFileKey(access.conversation.workspaceId, access.conversation.id, name)
+      const size = await putConversationFileStream(key, c.req.raw.body, mimeType)
+      if (size === 0) {
+        await deleteConversationFile(key)
+        console.warn('[ConversationFiles] refused empty upload', {
+          conversationId: access.conversation.id,
+          name,
+          mimeType,
+          ua: c.req.header('user-agent') ?? null,
+        })
+        return c.json({ error: { code: 'empty_file', message: `"${name}" is empty (0 bytes), so nothing was uploaded. Attach it again.` } }, 400)
+      }
+      const row = await createAttachmentRow({
+        conversationId: access.conversation.id,
+        userId,
+        key,
+        name,
+        mimeType,
+        size,
+        width: numberParam(c.req.query('width')) ?? null,
+        height: numberParam(c.req.query('height')) ?? null,
+        durationMs: parseAttachmentDurationMs(c.req.query('durationMs')),
+        peaks: parseAttachmentPeaks(c.req.query('peaks')),
+      })
+      return c.json(attachmentResponse(row), 201)
     } catch (err) {
       return errorResponse(c, err)
     }

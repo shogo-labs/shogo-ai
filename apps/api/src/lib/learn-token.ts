@@ -21,6 +21,12 @@
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import {
+  LEARN_LINKEDIN_MEMBER_PURPOSE,
+  LEARN_REWARD_STATE_PURPOSE,
+  LEARN_REWARD_STATE_TTL_SECONDS,
+  validLearnRewardText,
+} from '../config/learn-rewards'
 
 export const LEARN_COOKIE_NAME = 'shogo_learn'
 
@@ -96,6 +102,15 @@ export function learnOrigins(): string[] {
     .filter(Boolean)
   if (fromEnv.length) return fromEnv
   return process.env.NODE_ENV === 'production' ? [] : ['http://localhost:4321', 'http://localhost:8788']
+}
+
+/**
+ * The public learn origin the API links into: badge share pages, badge
+ * previews, and where a finished reward claim sends the browser. Falls back to
+ * production when `LEARN_ORIGINS` is unset (it can be empty there).
+ */
+export function learnSiteOrigin(): string {
+  return learnOrigins()[0] ?? 'https://learn.shogo.ai'
 }
 
 /**
@@ -288,4 +303,79 @@ export function verifyLearnBadgeShare(id: string | null | undefined): LearnBadge
   }
   if (typeof raw?.h !== 'string' || typeof raw?.b !== 'string' || typeof raw?.n !== 'string' || typeof raw?.t !== 'number') return null
   return { subject: raw.h, badgeId: raw.b, name: raw.n, earnedAt: raw.t }
+}
+
+const REWARD_STATE_VERSION = 'r1'
+
+export interface LearnRewardState {
+  userId: string
+  courseId: string
+  /** The post the learner wrote on the course page, already trimmed and length-checked. */
+  text: string
+  /** One per `/reward/start`, so a replayed link is distinguishable in logs. */
+  nonce: string
+  /** Expiry, unix seconds. */
+  exp: number
+}
+
+function signWithPurpose(purpose: string, body: string): string {
+  return createHmac('sha256', learnSecret(purpose)).update(body).digest('base64url')
+}
+
+/**
+ * The signed `state` of one LinkedIn claim (SHO-573).
+ *
+ * It carries the learner and the course so the callback cannot be re-pointed,
+ * and it is signed under its own purpose: a learn token, certificate or badge
+ * share can never verify as one of these.
+ */
+export function mintLearnRewardState(
+  params: { userId: string; courseId: string; text: string; nonce: string },
+  now: number = Date.now(),
+): string {
+  const exp = Math.floor(now / 1000) + LEARN_REWARD_STATE_TTL_SECONDS
+  const payload = b64url(JSON.stringify({ u: params.userId, c: params.courseId, t: params.text, n: params.nonce, e: exp }))
+  const body = `${REWARD_STATE_VERSION}.${payload}`
+  return `${body}.${signWithPurpose(LEARN_REWARD_STATE_PURPOSE, body)}`
+}
+
+/** The payload of a well-signed, unexpired reward state, or null. */
+export function verifyLearnRewardState(state: string | null | undefined, now: number = Date.now()): LearnRewardState | null {
+  if (!state || typeof state !== 'string' || state.length > 4096) return null
+  const parts = state.split('.')
+  if (parts.length !== 3 || parts[0] !== REWARD_STATE_VERSION) return null
+  const body = `${parts[0]}.${parts[1]}`
+  const expected = Buffer.from(signWithPurpose(LEARN_REWARD_STATE_PURPOSE, body))
+  const given = Buffer.from(parts[2])
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null
+  let raw: any
+  try {
+    raw = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+  } catch {
+    return null
+  }
+  if (
+    typeof raw?.u !== 'string' ||
+    typeof raw?.c !== 'string' ||
+    typeof raw?.t !== 'string' ||
+    typeof raw?.n !== 'string' ||
+    typeof raw?.e !== 'number'
+  ) {
+    return null
+  }
+  if (raw.e * 1000 <= now) return null
+  const text = validLearnRewardText(raw.t)
+  if (!text.ok) return null
+  return { userId: raw.u, courseId: raw.c, text: text.text, nonce: raw.n, exp: raw.e }
+}
+
+/**
+ * A keyed handle for a LinkedIn member (`userinfo.sub`).
+ *
+ * The raw `sub` is never stored: the same LinkedIn account must be recognisable
+ * across Shogo accounts (one reward per member per course), so this is stable
+ * per secret. Its own purpose keeps it from colliding with any other handle.
+ */
+export function learnLinkedinMemberHash(sub: string): string {
+  return createHmac('sha256', learnSecret(LEARN_LINKEDIN_MEMBER_PURPOSE)).update(sub).digest('hex')
 }

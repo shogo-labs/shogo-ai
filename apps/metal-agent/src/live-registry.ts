@@ -77,6 +77,8 @@ export interface LiveVmEntry {
   dataDrive?: string
   /** Workspace drive backing path (see data-drive.ts). */
   workspaceDrive?: string
+  /** Read-only stack-cache drive this VM booted with (SHO-650), if any. */
+  stackCache?: string
   assignedAt: number
   lastTouchedAt: number
   /** Snapshot files this VM was restored from (protected from orphan reclaim). */

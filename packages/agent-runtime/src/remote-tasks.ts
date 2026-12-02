@@ -145,7 +145,11 @@ function retryCreateInBackground(
     if (registry.get(id)?.status === 'cancelled') return
     void createBackgroundTask(createInput(sessionId, id, opts, opts.until)).then(
       (res) => {
-        if (!res.ok) retryCreateInBackground(registry, sessionId, id, opts, firstError, attempt + 1)
+        if (!res.ok) return retryCreateInBackground(registry, sessionId, id, opts, firstError, attempt + 1)
+        // A create that finally lands can be deduped to the row the chat already
+        // holds on the card too (SHO-636), and the entry has to name that id.
+        const serverId = res.data?.id
+        if (serverId && serverId !== id) registry.adoptId(id, serverId)
       },
       () => retryCreateInBackground(registry, sessionId, id, opts, firstError, attempt + 1),
     )
@@ -183,11 +187,16 @@ export async function trackRemoteTask(
     }
     return { task_id: existing.id, status: 'running', output_file: registry.displayPath(existing.outputFile) }
   }
-  const id = opts.id ?? newTaskId()
+  let id = opts.id ?? newTaskId()
 
   if (!opts.lazy) {
     const created = await createBackgroundTask(createInput(sessionId, id, opts, opts.until))
-    if (!created.ok) {
+    if (created.ok) {
+      // The API may answer with the watch this chat already holds on the card
+      // (SHO-636). That row's id is the task — `get`, `cancel` and `consume` all
+      // name it — so the entry the agent holds has to be that id.
+      id = created.data?.id ?? id
+    } else {
       // Keep the task visible locally and keep trying for the API row: without
       // one nothing can ever wake the session when the task finishes.
       retryCreateInBackground(registry, sessionId, id, opts, created.error ?? `HTTP ${created.status}`)
@@ -201,6 +210,20 @@ export async function trackRemoteTask(
     const res = await createBackgroundTask(createInput(sessionId, id, opts, until))
     if (!res.ok) throw new Error(res.error ?? 'could not start tracking the task')
     created = true
+    const serverId = res.data?.id
+    if (serverId && serverId !== id) {
+      // The API deduped this create to the watch the chat already holds on the
+      // card (SHO-636). The id we asked for is not a task it knows, so the entry
+      // and every later call follow the row it kept.
+      registry.adoptId(id, serverId)
+      const starters = lazyStarters.get(registry)
+      const start = starters?.get(id)
+      if (starters && start) {
+        starters.delete(id)
+        starters.set(serverId, start)
+      }
+      id = serverId
+    }
   }
   if (opts.lazy) {
     let starters = lazyStarters.get(registry)
@@ -211,10 +234,15 @@ export async function trackRemoteTask(
     ? {
         async get(taskId, getOpts) {
           await ensure(getOpts?.until)
-          return api.get(taskId, getOpts)
+          // After a deduped create the entry lives under the API's id, and the
+          // handle the agent was given resolves to it: ask the API for that one.
+          return api.get(registry.get(taskId)?.id ?? taskId, getOpts)
         },
-        cancel: async (taskId) => { if (created) await api.cancel(taskId) },
-        consume: async (ids) => { if (created) await api.consume(ids) },
+        cancel: async (taskId) => { if (created) await api.cancel(registry.get(taskId)?.id ?? taskId) },
+        consume: async (ids) => {
+          if (!created) return
+          await api.consume(ids.map((taskId) => registry.get(taskId)?.id ?? taskId))
+        },
       }
     : api
 

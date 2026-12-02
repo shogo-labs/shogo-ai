@@ -20,7 +20,10 @@
  * `/Workspace` match `/workspace`).
  */
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import * as nodePath from 'node:path'
+
+/** The path functions a containment check needs, from one platform's module. */
+export type PathApi = Pick<typeof nodePath, 'resolve' | 'relative' | 'isAbsolute' | 'sep'>
 
 /** True on filesystems that treat `Foo` and `foo` as the same path. */
 export const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin'
@@ -35,21 +38,28 @@ export function normalizeForCompare(p: string): string {
  *
  * Both arguments are `resolve()`d first, so relative inputs are interpreted
  * against the process cwd — pass absolute paths if that is not what you want.
+ *
+ * `api` is the path module to resolve with: the platform's by default, and
+ * `path.win32` in a test that exercises Windows drive paths from another OS.
  */
-export function isWithinRoot(root: string, candidate: string): boolean {
-  const normalizedRoot = normalizeForCompare(resolve(root))
-  const normalizedCandidate = normalizeForCompare(resolve(candidate))
+export function isWithinRoot(
+  root: string,
+  candidate: string,
+  api: PathApi = nodePath,
+): boolean {
+  const normalizedRoot = normalizeForCompare(api.resolve(root))
+  const normalizedCandidate = normalizeForCompare(api.resolve(candidate))
 
   if (normalizedRoot === normalizedCandidate) return true
 
-  const rel = relative(normalizedRoot, normalizedCandidate)
+  const rel = api.relative(normalizedRoot, normalizedCandidate)
 
   // Empty  -> same directory (already handled, but relative() can normalise to '').
   // '..' or '..<sep>...' -> candidate is outside root.
   // Absolute -> different Windows drive / UNC share, so also outside.
   if (rel === '') return true
-  if (rel === '..' || rel.startsWith('..' + sep)) return false
-  return !isAbsolute(rel)
+  if (rel === '..' || rel.startsWith('..' + api.sep)) return false
+  return !api.isAbsolute(rel)
 }
 
 /** True when `candidate` is inside (or equal to) at least one of `roots`. */
@@ -71,14 +81,14 @@ export function isWithinAnyRoot(roots: readonly string[], candidate: string): bo
  * rejects every relative path in that layout (SHO-125).
  */
 export function canonicalPathSync(p: string, realpath: (target: string) => string = realpathSync): string {
-  const absolute = resolve(p)
+  const absolute = nodePath.resolve(p)
   try {
     return realpath(absolute)
   } catch {
     let cur = absolute
     let tail = ''
-    while (cur !== dirname(cur) && !existsSync(cur)) {
-      const next = dirname(cur)
+    while (cur !== nodePath.dirname(cur) && !existsSync(cur)) {
+      const next = nodePath.dirname(cur)
       tail = cur.slice(next.length) + tail
       cur = next
     }
@@ -112,7 +122,7 @@ export function dedupeRoots(roots: readonly string[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const root of roots) {
-    const key = normalizeForCompare(resolve(root))
+    const key = normalizeForCompare(nodePath.resolve(root))
     if (seen.has(key)) continue
     seen.add(key)
     out.push(root)

@@ -26,6 +26,7 @@ import {
   toolCallCount,
   responseContains,
   toolCallsJson,
+  ranGenerate,
   lastSchemaPreservesModel,
   readWorkspaceFile,
   readAllSrcCodeFromDisk,
@@ -449,12 +450,12 @@ const PHASE_2: AgentEval = {
     },
     {
       id: 'ran-prisma',
-      description: 'Ran prisma or shogo generate / db push',
+      description: 'Ran generate (bun run generate / shogo generate / server_sync), prisma generate or db push',
       points: 4,
       phase: 'execution',
       validate: (r) => {
         const json = toolCallsJson(r)
-        return json.includes('prisma') || json.includes('shogo generate') || json.includes('db push')
+        return ranGenerate(r) || json.includes('prisma') || json.includes('db push')
       },
     },
   ],

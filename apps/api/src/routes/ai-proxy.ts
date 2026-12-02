@@ -49,8 +49,15 @@ import {
 } from '../services/access-policy.service'
 import { REQUESTER_TICKET_HEADER, verifyRequesterTicketInWorkspace } from '../lib/requester-ticket'
 import { getRbacMode } from '../lib/authz/mode'
+import { authorize, denialResponse } from '../lib/authz'
+import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from '../lib/internal-proxy-config'
 import { isModelAccessibleForWorkspace } from '../lib/model-access'
 import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
+import {
+  describeProviderError,
+  isRetryableProviderError,
+  parseProviderErrorBody,
+} from '../lib/provider-error'
 import {
   resolveVisibleModelsForWorkspace,
   isModelProviderConfigured,
@@ -672,6 +679,22 @@ export const OPENAI_TERMINAL_EVENT_RE =
   /(?:^|\n)data:\s*\[DONE\]|(?:^|\n)data:\s*\{\s*"error"|(?:^|\n)data:[^\n]*"finish_reason"\s*:\s*"(?!null)[a-zA-Z_]+"/
 
 /**
+ * Terminal markers on OpenAI's **Responses** API (`/v1/responses`), which ends
+ * with a named event rather than `[DONE]`:
+ *
+ *     event: response.completed
+ *     data: {"type":"response.completed","response":{…whole response…}}
+ *
+ * `response.incomplete` (a `max_output_tokens` stop) and `response.failed` are
+ * the other two ways it closes a body. Without this dialect every finished
+ * GPT-5.x turn looked truncated and got a retryable error frame appended
+ * (SHO-644). The `data:` line carries the entire response, which is why the
+ * scan has to see each chunk rather than an 8 KB tail.
+ */
+export const OPENAI_RESPONSES_TERMINAL_EVENT_RE =
+  /(?:^|\n)event:\s*response\.(?:completed|incomplete|failed)|(?:^|\n)data:[^\n]*"type"\s*:\s*"response\.(?:completed|incomplete|failed)"/
+
+/**
  * The ways Google's *native* `generateContent` SSE ends a body on its own
  * terms. There are three, and the OpenAI markers match none of them — which
  * made a completed native video turn look truncated and get retried:
@@ -689,7 +712,7 @@ export const GOOGLE_NATIVE_TERMINAL_EVENT_RE =
   /(?:^|\n)data:\s*\{\s*"error"|(?:^|\n)data:[^\n]*"finishReason"\s*:\s*"(?!FINISH_REASON_UNSPECIFIED)[A-Z_]+"|(?:^|\n)data:[^\n]*"blockReason"\s*:\s*"[A-Z_]+"/
 
 /** How an upstream SSE body announces the end of its stream. */
-export type SseTerminalDialect = 'anthropic' | 'openai' | 'google-native'
+export type SseTerminalDialect = 'anthropic' | 'openai' | 'openai-responses' | 'google-native'
 
 export function scanForTerminalEvent(
   buffer: string,
@@ -699,6 +722,11 @@ export function scanForTerminalEvent(
     return GOOGLE_NATIVE_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
   }
   if (dialect === 'openai') return OPENAI_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  if (dialect === 'openai-responses') {
+    // The Responses API names its own end events; TERMINAL_EVENT_RE keeps a
+    // mid-stream `{"type":"error"}` counting as an end, as it does elsewhere.
+    return OPENAI_RESPONSES_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  }
   return TERMINAL_EVENT_RE.test(buffer)
 }
 
@@ -904,6 +932,14 @@ function sseErrorFrame(dialect: 'anthropic' | 'openai', payload: StreamErrorPayl
 }
 
 /**
+ * Characters carried over from the previous chunk when scanning for a terminal
+ * event. It only has to cover the longest marker (an `event:` / `data:` prefix
+ * plus a response event name), so a marker split across a chunk boundary is
+ * still seen; keep it small so the scan stays linear in the stream's length.
+ */
+const TERMINAL_SCAN_CARRY_CHARS = 512
+
+/**
  * Wrap an upstream SSE body so that (a) mid-stream disconnects surface as
  * explicit `event: error` frames, and (b) an idle upstream does not cause
  * intermediate proxies to drop the TCP connection.
@@ -936,6 +972,7 @@ export function wrapSseForErrorVisibility(
   const dialect = options.dialect ?? 'anthropic'
   const terminal = options.terminal ?? dialect
   let tailBuffer = ''
+  let scanCarry = ''
   let sawTerminalEvent = false
   let chunkCount = 0
   let totalBytes = 0
@@ -1029,10 +1066,16 @@ export function wrapSseForErrorVisibility(
             totalBytes += value.byteLength
             lastChunkAt = Date.now()
             const text = decoder.decode(value, { stream: true })
-            tailBuffer = (tailBuffer + text).slice(-8192)
-            if (!sawTerminalEvent && scanForTerminalEvent(tailBuffer, terminal)) {
-              sawTerminalEvent = true
+            // Scan the new chunk plus a short carry-over from the previous one,
+            // *before* any trimming: a terminal marker at the start of a single
+            // 100 KB+ line (a Responses API `response.completed` carries the
+            // whole response) would otherwise be sliced away unseen (SHO-644).
+            if (!sawTerminalEvent) {
+              const scanned = scanCarry + text
+              if (scanForTerminalEvent(scanned, terminal)) sawTerminalEvent = true
+              else scanCarry = scanned.slice(-TERMINAL_SCAN_CARRY_CHARS)
             }
+            tailBuffer = (tailBuffer + text).slice(-8192)
             controller.enqueue(value)
           }
         }
@@ -4354,6 +4397,9 @@ const INTERNAL_USAGE_TAG_HEADER = 'x-shogo-usage-tag'
 /** Allowlisted internal usage tags the server may request via the header. */
 const INTERNAL_USAGE_TAGS = new Set<string>(['title_generation', 'analytics_digest', 'learn_coach'])
 
+/** Longest lifetime `POST /ai/proxy/tokens` will mint. */
+const MAX_MINTED_TOKEN_HOURS = 24
+
 /**
  * Sentinel `projectId` values that never correspond to a real `Project` row:
  * - `'api-key'` — workspace-scoped Shogo API key auth (no single project).
@@ -4386,13 +4432,17 @@ export function runtimeTouchKeys(payload: ProxyTokenPayload | null): string[] {
 /**
  * Resolve the internal (non-billable) usage tag for a request, if any.
  *
- * Security: only the server's own proxy-JWT (`authKind === 'proxy-jwt'`) is
- * trusted to mark a completion non-billable. Workspace API keys (`api-key`) and
- * per-project pod runtime tokens (`runtime`) MUST NOT be able to dodge billing
- * by setting this header, so they're rejected here.
+ * Security: only the API server's own proxy JWT — `authKind === 'proxy-jwt'`
+ * minted for the `system` project and workspace by `lib/internal-proxy-config`
+ * — may mark a completion non-billable. Every other proxy JWT (the one each
+ * pod gets as `AI_PROXY_TOKEN`, workspace runtime and meeting tokens, tokens
+ * from `POST /ai/proxy/tokens`) is held by code a user controls, as are
+ * workspace API keys (`api-key`) and pod runtime tokens (`runtime`), so the
+ * header is ignored for all of them and the call is billed.
  */
-function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): { actionType: string } | null {
+export function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): { actionType: string } | null {
   if (tokenPayload.authKind !== 'proxy-jwt') return null
+  if (tokenPayload.projectId !== SYSTEM_PROJECT_ID || tokenPayload.workspaceId !== SYSTEM_WORKSPACE_ID) return null
   const tag = c.req.header(INTERNAL_USAGE_TAG_HEADER)
   if (tag && INTERNAL_USAGE_TAGS.has(tag)) return { actionType: tag }
   return null
@@ -4624,6 +4674,7 @@ export async function recordUsage(
   internalUsage?: { actionType: string } | null,
   reasoningTokens: number = 0,
   options?: StreamRecordOptions,
+  requestedModel?: string | null,
 ) {
   // For API-key auth the projectId is a sentinel ('api-key'), the API
   // server's own internal proxy token uses 'system', and a project-less
@@ -4687,7 +4738,7 @@ export async function recordUsage(
   // cloud billing session of its own, and per-call debiting must not start
   // folding into one just because its attribution names a real project
   // (SHO-590).
-  if (billingProjectId && await accumulateUsage(billingProjectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, chatSessionId, reasoningTokens)) {
+  if (billingProjectId && await accumulateUsage(billingProjectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, chatSessionId, reasoningTokens, requestedModel)) {
     const totalTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens
     // Per-request cache breakdown — same gate as the agent-runtime cache-debug
     // logs so a single env flag turns the whole picture on. This is the
@@ -4729,6 +4780,11 @@ export async function recordUsage(
       actionType: 'ai_proxy_completion',
       rawUsd,
       billedUsd,
+      // Direct proxy usage is token-only, so the whole charge is model spend:
+      // Shogo credit may pay for it when the call ran on Hoshi (SHO-572).
+      // `requestedModel` is the name the caller asked for, before the alias was
+      // resolved — that is what the credit gate reads.
+      shogoCreditModel: requestedModel ?? model,
       actionMetadata: { model, billingModel: recordedModel, rawUsd, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, totalTokens, ...(options ?? {}), ...(chatSessionId ? { chatSessionId } : {}), ...(pricingUnknown ? { pricingUnknown } : {}) },
     })
 
@@ -6502,6 +6558,10 @@ export function aiProxyRoutes() {
     // anything reads `request.model` — including the cloud-forwarding branch
     // below, which must send the cloud a concrete id rather than `auto`.
     const request: ChatCompletionRequest = await c.req.json()
+    // The name the caller asked for, before `auto`/`basic`/`advanced` is
+    // resolved. Shogo credit is gated on THIS name (SHO-572): read after the
+    // rewrite, a call the user made on Hoshi would look like its backing model.
+    const requestedModelForCredit: string | null = request?.model ?? null
     if (request?.model) {
       request.model = (await resolveRequestModel(request.model, tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))).resolvedModel
     }
@@ -6533,9 +6593,16 @@ export function aiProxyRoutes() {
     if (!isLocalDev && !internalUsage && !(await isTurnInFlight(c, tokenPayload))) {
       const accessDenied = await enforceSpendAndRate(c, tokenPayload)
       if (accessDenied) return accessDenied
-      const balanceCheck = await billingService.checkUsageBalance(tokenPayload.workspaceId, 0.001, resolveUsageMemberId(tokenPayload))
+      const balanceCheck = await billingService.checkUsageBalance(
+        tokenPayload.workspaceId,
+        0.001,
+        resolveUsageMemberId(tokenPayload),
+        { shogoCredit: 'hoshi', shogoCreditModel: requestedModelForCredit ?? request.model },
+      )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
           userId: tokenPayload.userId,
           source: 'ai-proxy',
@@ -6753,12 +6820,12 @@ export function aiProxyRoutes() {
       if (request.stream) {
         if (modelConfig.provider === 'anthropic') {
           const upstream = await proxyAnthropicStream(request, apiKey, modelConfig, (inTok, outTok, cachedTok, cacheWriteTok, options) => {
-            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, 0, options)
+            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, 0, options, requestedModelForCredit ?? request.model)
           }, c.req.raw.signal)
           return capture?.wrapStream(upstream, 'openai-chat') || upstream
         } else {
           const upstream = await proxyOpenAIStream(request, apiKey, modelConfig, isByokOpenRouter ? undefined : (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok, options) => {
-            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, reasoningTok, options)
+            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, reasoningTok, options, requestedModelForCredit ?? request.model)
           }, c.req.raw.signal)
           return capture?.wrapStream(upstream, 'openai-chat') || upstream
         }
@@ -6784,6 +6851,8 @@ export function aiProxyRoutes() {
             chatSessionId,
             internalUsage,
             completionUsage.reasoningTokens,
+            undefined,
+            requestedModelForCredit ?? request.model,
           )
         }
 
@@ -6839,6 +6908,9 @@ export function aiProxyRoutes() {
     // Read the body and resolve the requested model (incl. `auto`) before the
     // cloud-forwarding branch below (see chat/completions).
     const body = await c.req.json()
+    // The name the caller asked for, before it is resolved (SHO-572): Shogo
+    // credit reads this, never the id that replaced it.
+    const requestedModelForCredit: string | null = body?.model ?? null
     if (body?.model) {
       body.model = (await resolveRequestModel(body.model, tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))).resolvedModel
     }
@@ -6866,9 +6938,16 @@ export function aiProxyRoutes() {
     if (!isLocalDev && !internalUsage && !(await isTurnInFlight(c, tokenPayload))) {
       const accessDenied = await enforceSpendAndRate(c, tokenPayload)
       if (accessDenied) return accessDenied
-      const balanceCheck = await billingService.checkUsageBalance(tokenPayload.workspaceId, 0.001, resolveUsageMemberId(tokenPayload))
+      const balanceCheck = await billingService.checkUsageBalance(
+        tokenPayload.workspaceId,
+        0.001,
+        resolveUsageMemberId(tokenPayload),
+        { shogoCredit: 'hoshi', shogoCreditModel: requestedModelForCredit ?? body?.model },
+      )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
           userId: tokenPayload.userId,
           source: 'ai-proxy',
@@ -6989,6 +7068,8 @@ export function aiProxyRoutes() {
             usage.output_tokens_details?.reasoning_tokens ||
               usage.completion_tokens_details?.reasoning_tokens ||
               0,
+            undefined,
+            requestedModelForCredit ?? requestedModel,
           )
         }
         capture?.recordResponse({
@@ -7025,6 +7106,7 @@ export function aiProxyRoutes() {
           internalUsage,
           usage.reasoningTokens,
           streamRecordOptions(outcome, usageEstimated),
+          requestedModelForCredit ?? requestedModel,
         )
       }, { estimatedInputTokens: estimateTokensFromChars(JSON.stringify(forwardBody).length) })
 
@@ -7077,6 +7159,11 @@ export function aiProxyRoutes() {
         {
           providerLabel: 'openai-responses',
           dialect: 'openai',
+          // The wire shape of the frames we write is OpenAI's, but the upstream
+          // ends on `response.completed` / `response.incomplete` / `response.failed`
+          // — not `[DONE]` — so the truncation guard needs the Responses dialect
+          // or every finished GPT-5.x turn is flagged truncated (SHO-644).
+          terminal: 'openai-responses',
           signal: c.req.raw.signal,
           headers: {
             'X-Proxy-Provider': modelConfig.provider,
@@ -7176,17 +7263,38 @@ export function aiProxyRoutes() {
   // =========================================================================
   // POST /ai/proxy/tokens - Generate a proxy token for a project
   // =========================================================================
+  // `/api/ai/` is a public prefix (the proxy authenticates its own tokens), so
+  // this route checks the session itself: a token bills the project's
+  // workspace, so minting one needs a signed-in person who can edit the
+  // project, the token carries that person, and it lives at most a day.
   router.post('/ai/proxy/tokens', async (c) => {
     try {
-      const body = await c.req.json()
-      const { projectId, workspaceId, userId, expiryHours } = body
+      const authUserId = (c.get('auth') as { userId?: string } | undefined)?.userId
+      if (!authUserId) {
+        return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+      }
 
-      if (!projectId || !workspaceId) {
+      const body = await c.req.json().catch(() => ({}))
+      const { projectId, workspaceId, expiryHours } = body ?? {}
+
+      if (!projectId || !workspaceId || typeof projectId !== 'string' || typeof workspaceId !== 'string') {
         return c.json(
           { error: { code: 'invalid_request', message: 'projectId and workspaceId are required' } },
           400
         )
       }
+      if (
+        expiryHours !== undefined &&
+        (typeof expiryHours !== 'number' || !Number.isFinite(expiryHours) || expiryHours <= 0 || expiryHours > MAX_MINTED_TOKEN_HOURS)
+      ) {
+        return c.json(
+          { error: { code: 'invalid_request', message: `expiryHours must be a number between 0 and ${MAX_MINTED_TOKEN_HOURS}` } },
+          400
+        )
+      }
+
+      const decision = await authorize(c, 'project:update', { projectId })
+      if (!decision.ok) return denialResponse(c, decision)
 
       // Validate project exists and belongs to workspace
       const project = await prisma.project.findFirst({
@@ -7206,7 +7314,7 @@ export function aiProxyRoutes() {
         ? expiryHours * 60 * 60 * 1000
         : undefined // Default: 24 hours
 
-      const token = await generateProxyToken(projectId, workspaceId, userId, expiryMs)
+      const token = await generateProxyToken(projectId, workspaceId, authUserId, expiryMs)
 
       return c.json({
         token,
@@ -7338,14 +7446,30 @@ export function aiProxyRoutes() {
     // chat/completions for the credit-ledger FK rationale).
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
+    // Read the body before the preflight: the model the user asked for lives in
+    // it, and that is what decides whether Shogo credit (Hoshi-only) can pay
+    // for this call. Hono caches the body, so the handler's own read below is
+    // the same bytes.
+    const body = await c.req.text()
+    let parsed: any = {}
+    try { parsed = JSON.parse(body) } catch { /* cloud reports malformed bodies */ }
+    const requestModel = parsed.model || 'advanced'
+
     // Pre-check usage balance (skip in local dev and for internal usage). An
     // already-admitted chat turn still in flight is never re-gated mid-message.
     if (!isLocalDev && !internalUsage && !(await isTurnInFlight(c, tokenPayload))) {
       const accessDenied = await enforceSpendAndRate(c, tokenPayload)
       if (accessDenied) return accessDenied
-      const balanceCheck = await billingService.checkUsageBalance(tokenPayload.workspaceId, 0.001, resolveUsageMemberId(tokenPayload))
+      const balanceCheck = await billingService.checkUsageBalance(
+        tokenPayload.workspaceId,
+        0.001,
+        resolveUsageMemberId(tokenPayload),
+        { shogoCredit: 'hoshi', shogoCreditModel: requestModel },
+      )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
           userId: tokenPayload.userId,
           source: 'ai-proxy',
@@ -7359,10 +7483,6 @@ export function aiProxyRoutes() {
 
     let capture: Awaited<ReturnType<typeof beginCapture>> = null
     try {
-      const body = await c.req.text()
-      let parsed: any = {}
-      try { parsed = JSON.parse(body) } catch { /* ok */ }
-      const requestModel = parsed.model || 'advanced'
       const isStream = !!parsed.stream
       const chatSessionId = c.req.header('x-chat-session-id') || null
 
@@ -7471,7 +7591,7 @@ export function aiProxyRoutes() {
 
       // ── Cloud routing: OpenAI models (convert Anthropic → OpenAI format) ──
       if (resolvedModelConfig && resolvedModelConfig.provider === 'openai') {
-        const openaiApiKey = process.env.OPENAI_API_KEY
+        const openaiApiKey = getNativeProviderApiKeySync('openai')
         if (!openaiApiKey) {
           capture?.recordResponse({
             status: 503,
@@ -7537,6 +7657,7 @@ export function aiProxyRoutes() {
               internalUsage,
               usage.reasoningTokens,
               streamRecordOptions(outcome, usageEstimated),
+              requestModel,
             )
           }, { estimatedInputTokens: estimateTokensFromChars(JSON.stringify(openaiBody).length) })
           const anthropicStream = withStreamEnd(
@@ -7561,7 +7682,10 @@ export function aiProxyRoutes() {
           const openaiResult = await response.json() as any
           const oaiPrompt = splitOpenAIPromptUsage(openaiResult.usage)
           const oaiCompletion = splitOpenAICompletionUsage(openaiResult.usage)
-          recordUsage(tokenPayload, resolvedModel, oaiPrompt.inputTokens, oaiCompletion.outputTokens, oaiPrompt.cachedInputTokens, oaiPrompt.cacheWriteTokens, chatSessionId, internalUsage, oaiCompletion.reasoningTokens)
+          // `resolvedModel` is what ran; `requestModel` is what the user asked
+          // for, and only that can look like Hoshi behind a public alias —
+          // Shogo credit reads the asked-for name (SHO-572).
+          recordUsage(tokenPayload, resolvedModel, oaiPrompt.inputTokens, oaiCompletion.outputTokens, oaiPrompt.cachedInputTokens, oaiPrompt.cacheWriteTokens, chatSessionId, internalUsage, oaiCompletion.reasoningTokens, undefined, requestModel)
           const anthropicResult = convertOpenAIResponseToAnthropic(openaiResult, resolvedModel)
           capture?.recordResponse({
             status: 200,
@@ -7654,7 +7778,7 @@ export function aiProxyRoutes() {
         const cacheWriteTok = responseBody.usage?.cache_creation_input_tokens || 0
         const cachedTok = responseBody.usage?.cache_read_input_tokens || 0
         const outTok = responseBody.usage?.output_tokens || 0
-        recordUsage(tokenPayload, resolvedModel, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage)
+        recordUsage(tokenPayload, resolvedModel, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, 0, undefined, requestModel)
         capture?.recordResponse({
           status: 200,
           body: responseBody,
@@ -7694,6 +7818,7 @@ export function aiProxyRoutes() {
           internalUsage,
           usage.reasoningTokens,
           streamRecordOptions(outcome, usageEstimated),
+          requestModel,
         )
       }, { estimatedInputTokens: estimateTokensFromChars(forwardBody.length) })
 
@@ -9948,7 +10073,7 @@ export function aiProxyRoutes() {
         )
       }
 
-      const openaiKey = process.env.OPENAI_API_KEY
+      const openaiKey = getNativeProviderApiKeySync('openai')
       if (!openaiKey) {
         return c.json(
           { error: { message: 'OpenAI is not configured on this server (required for audio transcription).', type: 'server_error', code: 'provider_not_configured' } },
@@ -9992,8 +10117,36 @@ export function aiProxyRoutes() {
       })
 
       if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`OpenAI transcription error (${response.status}): ${errorText}`)
+        // The provider's own type/code is the difference between "try again in
+        // a minute" and "this key is dead": a 429 billing_not_active used to
+        // reach clients as a 429 (retry me) with OpenAI's raw body attached
+        // (SHO-664).
+        const info = parseProviderErrorBody(await response.text().catch(() => ''))
+        console.error(`[AI Proxy] Transcription error: openai ${describeProviderError(response.status, info)}`)
+        capture?.finish({ errorType: 'transcription_error' })
+        if (!isRetryableProviderError(response.status, info)) {
+          return c.json(
+            {
+              error: {
+                message: 'Audio transcription is temporarily unavailable on this server.',
+                type: 'server_error',
+                code: 'provider_unavailable',
+              },
+            },
+            503
+          )
+        }
+        const status = response.status === 429 ? 429 : response.status >= 500 ? 502 : 500
+        return c.json(
+          {
+            error: {
+              message: `Transcription provider error (${response.status})`,
+              type: 'server_error',
+              code: 'transcription_error',
+            },
+          },
+          status
+        )
       }
 
       const result = await response.json() as {

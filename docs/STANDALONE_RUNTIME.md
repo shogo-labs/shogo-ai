@@ -31,13 +31,26 @@ ghcr.io/shogo-labs/shogo-runtime:sha-<commit>
 ```
 
 Both tags are manifest lists covering `linux/amd64` and `linux/arm64`, so
-`docker pull` resolves to the host's architecture. The package is public: no
-credentials are needed to pull it. The per-arch digests are appended to the
-GitHub Release notes for the tag, so you can pin by digest:
+`docker pull` resolves to the host's architecture. The image is public: every
+release tag **checks** that it pulls anonymously, with no credentials at all,
+and a failing check turns that tag's runtime publish red. The per-arch digests
+are published in that tag's GitHub Release notes, so you can pin by digest:
 
 ```yaml
 image: ghcr.io/shogo-labs/shogo-runtime@sha256:<digest>
 ```
+
+Verify a tag yourself, dropping any stored login first:
+
+```bash
+docker logout ghcr.io && docker pull ghcr.io/shogo-labs/shogo-runtime:vX.Y.Z
+```
+
+If that returns `401 Unauthorized` or `403 Forbidden`, the package's visibility
+has regressed (it is an org setting no workflow can change) — report it to
+security@shogo.ai rather than working around it with a login. The digest table
+is in the release notes for every tag; if it is missing, say so in the same
+report.
 
 **Size.** About 6.7 GB compressed, ~14 GB on disk. The image carries Chromium,
 ffmpeg, ripgrep, the AWS CLI, the GitHub CLI, pyright and the MCP packages, plus
@@ -144,7 +157,7 @@ the table does not list, or the table lists one the code no longer reads.
 
 <!-- BEGIN GENERATED ENV TABLE -->
 
-The runtime reads 183 environment variables. This table is generated from the source by
+The runtime reads 184 environment variables. This table is generated from the source by
 `scripts/gen-runtime-env-doc.ts`; a test fails when the code and the table disagree.
 
 | Variable | Standalone | Default | Purpose |
@@ -156,6 +169,7 @@ The runtime reads 183 environment variables. This table is generated from the so
 | `AGENT_BASIC_THINKING_LEVEL` | off unless set | — | Reasoning effort for `basic` agent mode. |
 | `AGENT_DIR` | optional | `/app/workspace` | — |
 | `AGENT_EMBEDDING_MODEL` | off unless set | — | Embedding model your endpoint serves. Unset means the index and memory use FTS only. |
+| `AGENT_IDLE_COMPACT_FLOOR_TOKENS` | optional | — | Smallest context the idle rule will summarize, in tokens. Defaults to `150000`: an idle conversation under it is never summarized. |
 | `AGENT_IDLE_COMPACT_MINUTES` | optional | — | — |
 | `AGENT_INLOOP_CONTEXT_BUDGET_TOKENS` | optional | — | — |
 | `AGENT_MAX_AUTO_CONTINUATIONS` | optional | `3` | — |
@@ -632,6 +646,54 @@ is needed.
 
 No template change is needed, and agent-written `fetch('/api/…')` keeps working.
 Unset means no change at all.
+
+### Readiness: `/preview/status`
+
+`GET /preview/status` is the readiness probe. Wait for `phase: "ready"` **and**
+`apiReady: true`, then treat `errors` as a *diagnostic*, not a fatal flag.
+
+`errors.generate` describes the last `shogo generate` attempt and is cleared as
+the preview recovers: it is dropped once the API sidecar reports `healthy` (that
+sidecar is running generated code which works) and whenever a start finds
+`server.tsx` + `src/generated/` already on disk. A pod that ships a pre-built
+bundle therefore never carries a stale generate error into its `ready` state.
+`errors.install` and `errors.setup` are independent signals — a failed install
+or a terminally failed cold-boot setup stays set until the next attempt that
+changes it.
+
+```jsonc
+{ "phase": "ready", "apiServerPhase": "healthy", "apiReady": true, "errors": {} }
+```
+
+### Restarting, and forcing code generation
+
+```
+POST /preview/restart      # stop + start; reuses outputs already on disk
+POST /preview/restart?regenerate=1
+POST /preview/rebuild?regenerate=1
+```
+
+A plain restart never regenerates: if `server.tsx` and `src/generated/` exist it
+goes straight to spawning the sidecar. Pass `regenerate=1` (or a JSON body
+`{"regenerate": true}`) to run the full cycle — `shogo generate` → `prisma db
+push` → sidecar restart — and recover a workspace whose generated code is
+missing, stale or came from a bundled image. The response is the restart result
+merged with `{ ok, phase, error? }` from the generate step:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $RUNTIME_AUTH_SECRET" \
+  localhost:8080/preview/restart?regenerate=1
+# {"mode":"already-started","port":8080,"timings":{},"ok":true,"phase":"healthy"}
+```
+
+`/preview/rebuild` is an alias for `/preview/restart`. In a workspace runtime the
+per-project form is `POST /p/:projectId/preview/restart?regenerate=1`.
+
+`POST /agent/api-server/sync` does the same generate → db push → respawn cycle
+through the agent gateway (same `RUNTIME_AUTH_SECRET`, `?project=<id>` in a
+workspace runtime) and answers with the sidecar's `phase`, `buildError` and
+`routes`. Use `/preview/restart?regenerate=1` when you only have the preview
+surface; `/agent/api-server/sync` when you want the routes back.
 
 ## Starter template
 

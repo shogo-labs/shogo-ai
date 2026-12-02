@@ -6,7 +6,7 @@
  * `/api/conversation-messages/:id`).
  */
 import type { LearnProfileSummary } from './learn-badge-art'
-import type { BuddyLook } from '@shogo/shared-app/buddy-look'
+import type { BuddyLookWire, BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import type { HttpClient } from '@shogo-ai/sdk'
 import { getSDKHttpClient } from '@shogo/shared-app/domain'
 import { Platform } from 'react-native'
@@ -15,6 +15,7 @@ import { authClient } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
 import type { UploadPart } from './upload-part'
+import { clientUploadLimit } from './upload-limits'
 import { routeUrl } from './workspace-route'
 
 export type ConversationKind = 'public' | 'private' | 'dm' | 'group_dm' | 'activity'
@@ -293,7 +294,7 @@ export type PresenceStatus = 'active' | 'away' | 'offline'
 export interface Mentionables {
   people: Array<{ id: string; name: string; email: string; image: string | null; role: string }>
   /** `boards` is false for agents with the Boards capability off; they can't be given cards. */
-  agents: Array<{ key: string; projectId: string | null; name: string; description: string | null; image: string | null; buddyLook?: BuddyLook | null; boards?: boolean }>
+  agents: Array<{ key: string; projectId: string | null; name: string; description: string | null; image: string | null; buddyLook?: BuddyLookWire | null; boards?: boolean }>
   statuses?: Record<string, UserStatus>
   groups?: UserGroup[]
 }
@@ -318,7 +319,7 @@ export interface AgentCard {
   name: string
   iconUrl: string | null
   /** The look saved on the agent; null means the one generated from its id. */
-  buddyLook?: BuddyLook | null
+  buddyLook?: BuddyLookWire | null
   /** The viewer may change the agent's look. */
   canEdit?: boolean
   role: string | null
@@ -1151,10 +1152,10 @@ export function teamChatApi() {
     async userCard(workspaceId: string, userId: string): Promise<UserCard> {
       return (await http.get<{ card: UserCard }>(`${ws(workspaceId)}/user-card?userId=${encodeURIComponent(userId)}`)).data.card
     },
-    /** Save an agent's buddy look; `null` goes back to the look generated from its id. */
-    async setAgentBuddyLook(workspaceId: string, projectId: string | null, look: BuddyLook | null): Promise<BuddyLook | null> {
+    /** Save an agent's buddy preset; `null` goes back to the preset generated from its id. */
+    async setAgentBuddyLook(workspaceId: string, projectId: string | null, preset: BuddyPresetId | null): Promise<BuddyLookWire | null> {
       const key = projectId ?? 'ws'
-      const res = await http.request<{ buddyLook: BuddyLook | null }>(`${ws(workspaceId)}/agents/${encodeURIComponent(key)}/buddy`, { method: 'PUT', body: { look } })
+      const res = await http.request<{ buddyLook: BuddyLookWire | null }>(`${ws(workspaceId)}/agents/${encodeURIComponent(key)}/buddy`, { method: 'PUT', body: { look: preset === null ? null : { preset } } })
       return res.data.buddyLook
     },
     async mentionables(workspaceId: string): Promise<Mentionables> {
@@ -1477,7 +1478,34 @@ export function teamChatApi() {
       file: UploadPart | File,
       /** Voice-note metadata: the server can't decode audio, so it comes from the recorder. */
       audio?: { durationMs?: number | null; peaks?: string | null },
+      /** The conversation's workspace, so a cloud workspace keeps the cloud cap. */
+      opts?: { workspaceId?: string | null },
     ): Promise<MessageAttachment> {
+      // Local mode has no upload ceiling (SHO-627), and a multipart part is
+      // buffered by the request parser — so a large file goes up as the raw
+      // request body, which the route pipes straight to disk. A cloud
+      // workspace keeps the multipart path and its cloud cap.
+      const localStream =
+        clientUploadLimit('team-chat', opts?.workspaceId) === undefined && file instanceof File
+      if (localStream) {
+        const params = new URLSearchParams({
+          name: (file as File).name || 'file',
+          type: (file as File).type || 'application/octet-stream',
+        })
+        if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
+        if (audio?.peaks) params.set('peaks', audio.peaks)
+        const res = await fetch(`${API_URL}${conv(id)}/attachments?${params.toString()}`, {
+          method: 'PUT',
+          body: file as File,
+          credentials: Platform.OS === 'web' ? 'include' : 'omit',
+          headers: nativeCookieHeader(),
+        })
+        if (!res.ok) {
+          const body = await res.json().catch(() => null)
+          throw new Error(body?.error?.message ?? `Upload failed (${res.status})`)
+        }
+        return (await res.json()).attachment
+      }
       const form = new FormData()
       form.append('file', file as any)
       if (audio?.durationMs) form.append('durationMs', String(Math.round(audio.durationMs)))

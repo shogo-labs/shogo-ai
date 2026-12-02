@@ -68,12 +68,23 @@ mock.module('../lib/prisma', () => withPrismaExports({
   },
 }))
 
+// `POST /ai/proxy/tokens` authorizes through the RBAC engine; allow here, the
+// refusal paths are covered in ai-proxy.expanded.test.ts.
+const realAuthz = await import('../lib/authz')
+mock.module('../lib/authz', () => ({ ...realAuthz, authorize: async () => ({ ok: true, access: {} }) }))
+
 describe('AI Proxy Route Handlers', () => {
   let app: Hono
   let validToken: string
 
   beforeAll(async () => {
     app = new Hono()
+    // Stands in for authMiddleware: `x-test-user` is the signed-in session.
+    app.use('*', async (c, next) => {
+      const userId = c.req.header('x-test-user')
+      if (userId) c.set('auth' as any, { userId, isAuthenticated: true, via: 'session' })
+      await next()
+    })
     const proxyRouter = aiProxyRoutes()
     app.route('/api', proxyRouter)
 
@@ -287,11 +298,10 @@ describe('AI Proxy Route Handlers', () => {
   test('POST /api/ai/proxy/tokens generates token for valid project', async () => {
     const req = new Request('http://localhost/api/ai/proxy/tokens', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'test-user' },
       body: JSON.stringify({
         projectId: 'test-project',
         workspaceId: 'test-workspace',
-        userId: 'test-user',
       }),
     })
     const res = await app.fetch(req)
@@ -306,11 +316,21 @@ describe('AI Proxy Route Handlers', () => {
   test('POST /api/ai/proxy/tokens rejects missing fields', async () => {
     const req = new Request('http://localhost/api/ai/proxy/tokens', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'test-user' },
       body: JSON.stringify({ projectId: 'test-project' }),
     })
     const res = await app.fetch(req)
     expect(res.status).toBe(400)
+  })
+
+  test('POST /api/ai/proxy/tokens refuses a caller with no session (401)', async () => {
+    const req = new Request('http://localhost/api/ai/proxy/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: 'test-project', workspaceId: 'test-workspace', userId: 'test-user' }),
+    })
+    const res = await app.fetch(req)
+    expect(res.status).toBe(401)
   })
 })
 

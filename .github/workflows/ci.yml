@@ -390,6 +390,13 @@ jobs:
       - name: Storage-health deploy gate (SHO-514)
         run: bash .github/scripts/test/verify_storage_health_test.sh
 
+      - name: API revision GC restarts the activator (WO-5)
+        # The revision GC runs only inside a real region deploy, where a bad
+        # edit costs a whole release — and the leak it fixes (per-revision
+        # activator reporters outliving their Revision) was 99.8% of the
+        # plane's ERROR volume for weeks. Cover it on every PR.
+        run: bash .github/scripts/test/gc_api_revisions_test.sh
+
       # Unit tests run with the other packages (apps/shogo-ide in TEST_PACKAGES).
       - name: Shogo Code extension (typecheck, phase checks)
         run: |
@@ -1151,6 +1158,21 @@ jobs:
       - name: Test remaining packages and e2e
         if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
         run: bun run test -- --packages "${{ matrix.packages }}" --include-e2e
+
+      - name: MCP catalog servers answer initialize + tools/list
+        # SHO-653: the catalog advertised `fetch` → `mcp-fetch-node`, whose bin is
+        # an HTTP demo server that never speaks MCP, so every `connect` died with
+        # `MCP error -32000: Connection closed` while the entry claimed
+        # cloudCompatible + preinstalled. This starts every credential-free,
+        # cloud-compatible catalog server through the real manager (install into a
+        # workspace `.mcp-packages` cache → initialize → tools/list) and fails if
+        # any answers nothing. It needs the npm registry, so it lives here rather
+        # than in the unit shards, and skips itself when the registry is
+        # unreachable (a blip must not redden an unrelated PR; a broken package
+        # must).
+        if: (matrix.include_e2e) && needs.prelude.outputs.verified != 'true'
+        working-directory: packages/agent-runtime
+        run: MCP_CATALOG_LIVE=1 bun --no-env-file test src/__tests__/integration/mcp-catalog-servers.test.ts
 
       - name: Worker commit-attribution tests
         # `packages/shogo-worker` is in no matrix leg above: its suite carries
