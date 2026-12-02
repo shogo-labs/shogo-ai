@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import type { StyleProp, ViewStyle } from "react-native";
+import type { ReasoningEffort } from "@shogo/model-catalog";
 
 export interface ComposerModelPickerPropsOptions {
   currentModelId: string;
+  selectedReasoningEffort?: ReasoningEffort;
   effectiveIsPro: boolean;
   disabled: boolean;
   nativeSheet: boolean;
@@ -26,6 +28,7 @@ export interface ComposerModelPickerPropsOptions {
  */
 export function composerModelPickerProps({
   currentModelId,
+  selectedReasoningEffort,
   effectiveIsPro,
   disabled,
   nativeSheet,
@@ -42,6 +45,7 @@ export function composerModelPickerProps({
 }: ComposerModelPickerPropsOptions) {
   return {
     currentModelId,
+    selectedReasoningEffort,
     effectiveIsPro,
     disabled,
     nativeSheet,

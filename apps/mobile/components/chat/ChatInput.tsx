@@ -2963,6 +2963,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                       >
                         <ModelPickerMenu
                           currentModelId={currentModelId}
+                          selectedReasoningEffort={selectedReasoningEffort}
                           effectiveIsPro={effectiveIsPro}
                           presentation="sheet"
                           onSelect={(modelId) => {
@@ -3072,6 +3073,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                             <ComposerModelPicker
                               {...composerModelPickerProps({
                                 currentModelId,
+                                selectedReasoningEffort,
                                 effectiveIsPro,
                                 disabled,
                                 nativeSheet: false,
@@ -3231,6 +3233,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                 <ComposerModelPicker
                   {...composerModelPickerProps({
                     currentModelId,
+                    selectedReasoningEffort,
                     effectiveIsPro,
                     disabled,
                     nativeSheet: isPhoneChrome,
@@ -3326,6 +3329,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
                   <ComposerModelPicker
                     {...composerModelPickerProps({
                       currentModelId,
+                      selectedReasoningEffort,
                       effectiveIsPro,
                       disabled,
                       nativeSheet: isPhoneChrome,

@@ -135,7 +135,7 @@ describe("draft round-trip", () => {
 })
 
 describe("clearing", () => {
-  test('persists a reasoning choice with the model and clears it when the model changes', async () => {
+  test('remembers each model\'s effort when switching between models', async () => {
     const { store, storage } = memoryStorage()
     const memory = new ComposerMemory(storage, { debounceMs: 0 })
     memory.setModel(KEY, 'gpt-6-astra')
@@ -146,7 +146,51 @@ describe("clearing", () => {
     memory.setModel(KEY, 'claude-sonnet-5')
     await Bun.sleep(5)
     expect(memory.peek(KEY)?.reasoningEffort).toBeUndefined()
-    expect(JSON.parse(store.get(KEY)!).reasoningEffort).toBeUndefined()
+    memory.setReasoningEffort(KEY, 'claude-sonnet-5', 'medium')
+    memory.setModel(KEY, 'gpt-6-astra')
+    expect(memory.peek(KEY)?.reasoningEffort).toBe('xhigh')
+    memory.setModel(KEY, 'claude-sonnet-5')
+    expect(memory.peek(KEY)?.reasoningEffort).toBe('medium')
+    await Bun.sleep(5)
+    expect(JSON.parse(store.get(KEY)!).reasoningEffortsByModel).toEqual({
+      'gpt-6-astra': 'xhigh',
+      'claude-sonnet-5': 'medium',
+    })
+  })
+
+  test('migrates a legacy current-model effort into the per-model record', () => {
+    expect(sanitizeRecord({
+      model: 'gpt-6-luna',
+      reasoningEffort: 'low',
+      updatedAt: 1,
+    })).toMatchObject({
+      reasoningEffort: 'low',
+      reasoningEffortsByModel: { 'gpt-6-luna': 'low' },
+    })
+    expect(sanitizeRecord({
+      model: 'gpt-6-luna',
+      reasoningEffort: 'low',
+      reasoningEffortsByModel: { 'gpt-6-luna': 'high' },
+      updatedAt: 1,
+    })?.reasoningEffort).toBe('high')
+  })
+
+  test('resetting one model to Default keeps other model overrides', async () => {
+    const { store, storage } = memoryStorage()
+    const memory = new ComposerMemory(storage, { debounceMs: 0 })
+    memory.setModel(KEY, 'gpt-6-astra')
+    memory.setReasoningEffort(KEY, 'gpt-6-astra', 'xhigh')
+    memory.setModel(KEY, 'claude-sonnet-5')
+    memory.setReasoningEffort(KEY, 'claude-sonnet-5', 'medium')
+
+    memory.setReasoningEffort(KEY, 'claude-sonnet-5', null)
+    expect(memory.peek(KEY)?.reasoningEffort).toBeUndefined()
+    memory.setModel(KEY, 'gpt-6-astra')
+    expect(memory.peek(KEY)?.reasoningEffort).toBe('xhigh')
+
+    await Bun.sleep(5)
+    const saved = JSON.parse(store.get(KEY)!)
+    expect(saved.reasoningEffortsByModel).toEqual({ 'gpt-6-astra': 'xhigh' })
   })
 
   test('persists the effort for a new chat before its model has been saved', async () => {

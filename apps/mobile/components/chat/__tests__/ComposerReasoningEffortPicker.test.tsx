@@ -27,12 +27,21 @@ function PressableShim({
   onPress,
   testID,
   accessibilityLabel,
+  accessibilityState,
   disabled,
   className,
 }: any) {
   return createElement(
     "button",
-    { type: "button", onClick: onPress, "data-testid": testID, "aria-label": accessibilityLabel, disabled, className },
+    {
+      type: "button",
+      onClick: onPress,
+      "data-testid": testID,
+      "aria-label": accessibilityLabel,
+      "aria-pressed": accessibilityState?.selected,
+      disabled,
+      className,
+    },
     children,
   )
 }
@@ -68,9 +77,26 @@ describe("ComposerReasoningEffortPicker", () => {
     expect(screen.getByTestId("reasoning-effort-picker-trigger").textContent).toContain("High")
     fireEvent.click(screen.getByTestId("reasoning-effort-picker-trigger"))
     expect(screen.getByTestId("reasoning-effort-picker-default").textContent).toContain("Default")
-    expect(screen.getByTestId("reasoning-effort-picker-xhigh").textContent).toContain("Xhigh")
+    expect(screen.getByTestId("reasoning-effort-picker-xhigh").textContent).toContain("Max")
     fireEvent.click(screen.getByTestId("reasoning-effort-picker-low"))
     expect(onSelect).toHaveBeenCalledWith("gpt-6-sol", "low")
+  })
+
+  test("marks Default selected when the model has no explicit override", () => {
+    const onSelect = mock(() => {})
+    render(
+      createElement(ComposerReasoningEffortPicker, {
+        modelId: "gpt-6-sol",
+        onSelect,
+      }),
+    )
+
+    expect(screen.getByTestId("reasoning-effort-picker-trigger").textContent).toContain("Default")
+    fireEvent.click(screen.getByTestId("reasoning-effort-picker-trigger"))
+    const defaultOption = screen.getByTestId("reasoning-effort-picker-default")
+    expect(defaultOption.getAttribute("aria-pressed")).toBe("true")
+    fireEvent.click(defaultOption)
+    expect(onSelect).toHaveBeenCalledWith("gpt-6-sol", null)
   })
 
   test("is hidden for Auto and models without selectable efforts", () => {

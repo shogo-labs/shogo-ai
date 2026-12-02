@@ -43,7 +43,9 @@ export interface ComposerDraft {
 export interface ComposerRecord {
   /** The model the person picked in this chat. */
   model?: string
-  /** Explicit effort variant for `model`; absent means the model default. */
+  /** Explicit effort variants keyed by model id; absent means that model's default. */
+  reasoningEffortsByModel?: Record<string, ReasoningEffort>
+  /** Current model's effort, mirrored for compatibility with older records. */
   reasoningEffort?: ReasoningEffort
   /** Wall-clock ms of that pick, so a newer model-stamped message can win. */
   modelAt?: number
@@ -102,9 +104,19 @@ export function sanitizeRecord(raw: unknown): ComposerRecord | null {
   if (!raw || typeof raw !== "object") return null
   const r = raw as Record<string, unknown>
   const model = typeof r.model === "string" && r.model.trim() ? r.model : undefined
-  const reasoningEffort = model && isReasoningEffort(r.reasoningEffort)
-    ? r.reasoningEffort
-    : undefined
+  const reasoningEffortsByModel: Record<string, ReasoningEffort> = {}
+  const rawEfforts = r.reasoningEffortsByModel
+  if (rawEfforts && typeof rawEfforts === "object" && !Array.isArray(rawEfforts)) {
+    for (const [modelId, effort] of Object.entries(rawEfforts)) {
+      if (modelId.trim() && isReasoningEffort(effort)) reasoningEffortsByModel[modelId] = effort
+    }
+  }
+  // Older records stored only the active model's choice. Migrate it into the
+  // per-model map when the record is next written.
+  if (model && !reasoningEffortsByModel[model] && isReasoningEffort(r.reasoningEffort)) {
+    reasoningEffortsByModel[model] = r.reasoningEffort
+  }
+  const reasoningEffort = model ? reasoningEffortsByModel[model] : undefined
   const modelAt = typeof r.modelAt === "number" ? r.modelAt : undefined
   const updatedAt = typeof r.updatedAt === "number" ? r.updatedAt : 0
 
@@ -123,6 +135,7 @@ export function sanitizeRecord(raw: unknown): ComposerRecord | null {
   if (!model && !draft) return null
   return {
     ...(model ? { model } : {}),
+    ...(Object.keys(reasoningEffortsByModel).length ? { reasoningEffortsByModel } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(model && modelAt != null ? { modelAt } : {}),
     ...(draft ? { draft } : {}),
@@ -227,9 +240,17 @@ export class ComposerMemory {
   setModel(key: string, modelId: string): void {
     const at = this.now()
     const current = this.peek(key)
+    const reasoningEffortsByModel = { ...(current?.reasoningEffortsByModel ?? {}) }
+    if (current?.model && isReasoningEffort(current.reasoningEffort)) {
+      reasoningEffortsByModel[current.model] = current.reasoningEffort
+    }
+    const reasoningEffort = reasoningEffortsByModel[modelId]
     const record: ComposerRecord = {
       ...(current ?? {}),
-      ...(current?.model && current.model !== modelId ? { reasoningEffort: undefined } : {}),
+      ...(Object.keys(reasoningEffortsByModel).length
+        ? { reasoningEffortsByModel }
+        : { reasoningEffortsByModel: undefined }),
+      reasoningEffort,
       model: modelId,
       modelAt: at,
       updatedAt: at,
@@ -239,7 +260,7 @@ export class ComposerMemory {
     void this.write(key, record)
   }
 
-  /** Saves or clears an explicit per-chat model effort variant immediately. */
+  /** Saves or clears an explicit per-model effort variant in this chat. */
   setReasoningEffort(
     key: string,
     modelId: string,
@@ -248,13 +269,23 @@ export class ComposerMemory {
     if (!modelId) return
     const current = this.peek(key)
     const at = this.now()
+    const reasoningEffortsByModel = { ...(current?.reasoningEffortsByModel ?? {}) }
+    if (current?.model && isReasoningEffort(current.reasoningEffort)) {
+      reasoningEffortsByModel[current.model] = current.reasoningEffort
+    }
+    if (effort && isReasoningEffort(effort)) reasoningEffortsByModel[modelId] = effort
+    else delete reasoningEffortsByModel[modelId]
+    const reasoningEffort = reasoningEffortsByModel[modelId]
     const { reasoningEffort: _previousEffort, ...withoutEffort } = current ?? {}
     const record: ComposerRecord = {
       ...withoutEffort,
+      ...(Object.keys(reasoningEffortsByModel).length
+        ? { reasoningEffortsByModel }
+        : { reasoningEffortsByModel: undefined }),
       model: modelId,
       modelAt:
         current?.model === modelId ? (current.modelAt ?? at) : at,
-      ...(effort && isReasoningEffort(effort) ? { reasoningEffort: effort } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       updatedAt: at,
     }
     this.cache.set(key, record)

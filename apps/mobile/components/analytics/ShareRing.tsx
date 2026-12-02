@@ -50,7 +50,7 @@ export function ShareRing({
       <View style={{ width: size, height: size }} className="items-center justify-center">
         <Svg width={size} height={size}>
           {/* Start the first segment at 12 o'clock. */}
-          <G rotation={-90} origin={`${size / 2}, ${size / 2}`}>
+          <G transform={`rotate(-90 ${size / 2} ${size / 2})`}>
             <Circle
               cx={size / 2}
               cy={size / 2}

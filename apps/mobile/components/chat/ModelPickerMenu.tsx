@@ -79,16 +79,20 @@ export function getNativeModelMenuWidth(windowWidth: number): number {
   return Math.max(240, Math.min(WEB_MENU_WIDTH, Math.floor(windowWidth - NATIVE_PHONE_SECTION_INSET)))
 }
 
-function ModelInfoPanel({ model }: { model: PickerModel }) {
+function ModelInfoPanel({ model, selectedReasoningEffort }: {
+  model: PickerModel
+  selectedReasoningEffort?: ReasoningEffort
+}) {
   const context = formatContextWindow(model.contextWindow)
+  const effort = selectedReasoningEffort ?? model.reasoningEffort
   return (
     <View className="p-4 gap-3">
       <Text className="text-sm font-semibold text-foreground">{model.displayName}</Text>
       {model.description ? <Text className="text-xs text-muted-foreground leading-5">{model.description}</Text> : null}
       {context ? <Text className="text-xs text-muted-foreground">{context}</Text> : null}
-      {model.reasoningEffort ? (
+      {effort ? (
         <Text className="text-xs italic text-muted-foreground">
-          Reasoning: {EFFORT_WORD[model.reasoningEffort]} effort
+          Reasoning: {EFFORT_WORD[effort]} effort
         </Text>
       ) : null}
     </View>
@@ -97,6 +101,7 @@ function ModelInfoPanel({ model }: { model: PickerModel }) {
 
 interface ModelPickerMenuProps {
   currentModelId: string
+  selectedReasoningEffort?: ReasoningEffort
   /** When false, non-economy tiers render locked. */
   effectiveIsPro: boolean
   /** Called with the chosen model id (or AUTO_MODEL_ID). */
@@ -111,6 +116,7 @@ interface ModelPickerMenuProps {
 
 export function ModelPickerMenu({
   currentModelId,
+  selectedReasoningEffort,
   effectiveIsPro,
   onSelect,
   onDismiss,
@@ -198,7 +204,9 @@ export function ModelPickerMenu({
   const renderRow = (model: PickerModel) => {
     const isSelected = currentModelId === model.id
     const isLocked = !effectiveIsPro && model.tier !== "economy"
-    const effort = model.reasoningEffort
+    const effort = isSelected
+      ? selectedReasoningEffort ?? model.reasoningEffort
+      : model.reasoningEffort
     const isExpanded = expandedId === model.id
     const contextLabel = !isWeb && isExpanded ? formatContextWindow(model.contextWindow) : null
     return (
@@ -379,7 +387,12 @@ export function ModelPickerMenu({
             width: INFO_PANEL_WIDTH,
           }}
         >
-          <ModelInfoPanel model={activeInfoModel} />
+          <ModelInfoPanel
+            model={activeInfoModel}
+            selectedReasoningEffort={
+              activeInfoModel.id === currentModelId ? selectedReasoningEffort : undefined
+            }
+          />
         </View>
       ) : null}
     </View>
@@ -448,6 +461,7 @@ function ModelPickerTrigger({
 
 export function ComposerModelPicker({
   currentModelId,
+  selectedReasoningEffort,
   effectiveIsPro,
   disabled,
   nativeSheet,
@@ -468,6 +482,7 @@ export function ComposerModelPicker({
   hideCostLabels = false,
 }: {
   currentModelId: string
+  selectedReasoningEffort?: ReasoningEffort
   effectiveIsPro: boolean
   disabled?: boolean
   nativeSheet: boolean
@@ -502,6 +517,7 @@ export function ComposerModelPicker({
   const menu = (
     <ModelPickerMenu
       currentModelId={currentModelId}
+      selectedReasoningEffort={selectedReasoningEffort}
       effectiveIsPro={effectiveIsPro}
       presentation={nativeSheet ? "sheet" : "menu"}
       hideCostLabels={hideCostLabels}

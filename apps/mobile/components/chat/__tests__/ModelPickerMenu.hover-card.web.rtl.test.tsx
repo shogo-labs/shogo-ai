@@ -89,6 +89,7 @@ const MODELS = Array.from({ length: 12 }, (_, index) => ({
   displayName: `Model ${index}`,
   shortDisplayName: `M${index}`,
   tier: "standard" as const,
+  ...(index < 2 ? { reasoningEffort: "low" as const } : {}),
   description: `Description for model ${index}`,
   contextWindow: 200_000,
   ...(index < 2 ? { reasoningEfforts: ["low", "high"] as const } : {}),
@@ -263,6 +264,15 @@ describe("ModelPickerMenu web hover card (SHO-480)", () => {
     renderMenu()
     hover(0)
     expect(screen.getByTestId("model-info-card")).toBeTruthy()
+    expect(screen.queryByTestId("reasoning-effort-model-0-low")).toBeNull()
+  })
+
+  test("shows the selected model's override in its row and detail card", () => {
+    renderMenu({ selectedReasoningEffort: "high" })
+    expect(screen.getByTestId("model-option-model-0").textContent).toContain("High")
+    expect(screen.getByTestId("model-option-model-1").textContent).toContain("Fast")
+    hover(0)
+    expect(screen.getByTestId("model-info-card").textContent).toContain("Reasoning: high effort")
     expect(screen.queryByTestId("reasoning-effort-model-0-low")).toBeNull()
   })
 
