@@ -58,6 +58,27 @@ export type StalledChatStatus = 'submitted' | 'streaming'
 export const DEFAULT_SUBMITTED_STALL_MS = 120_000
 export const DEFAULT_STREAMING_STALL_MS = 180_000
 
+/**
+ * Longest silence a stream that has already started may show before it is
+ * provably dead.
+ *
+ * Once the runtime has written `data-turn-start` it also writes a
+ * `data-turn-seq` frame at least every `SEQ_KEEPALIVE_MS` —
+ * `packages/agent-runtime/src/buffered-turn.ts`, currently 5 s; the seq does
+ * not move during a long tool call, the keepalive resends it — so a live
+ * socket cannot be silent through three of them. Waiting the pre-turn-start
+ * `DEFAULT_STREAMING_STALL_MS` here is what left a body that died in the
+ * background on screen for minutes (SHO-674; SHOGO-IOS-18 / ANDROID-22: the
+ * turn was `active`, yet the client waited one more full 180 s window before
+ * reattaching).
+ *
+ * The longer thresholds stay for the phases they were written for: `submitted`
+ * before turn-start is a cold pod / large prompt build / provider TTFB, and
+ * `streaming` without a turn-start frame (a reattach that only replays deltas)
+ * has no keepalive contract to measure against.
+ */
+export const DEFAULT_TURN_STREAM_STALL_MS = 15_000
+
 export interface StallWatchdogState {
   /** Current AI-SDK status, as returned by `useChat()`. */
   status: 'ready' | 'submitted' | 'streaming' | 'error'
@@ -88,6 +109,17 @@ export interface StallWatchdogState {
    * {@link resolveProgressAfterVisibilityChange}.
    */
   documentHidden?: boolean
+  /**
+   * True once `data-turn-start` has arrived for the turn being watched. From
+   * that frame on the runtime owes a `data-turn-seq` keepalive at least every
+   * `SEQ_KEEPALIVE_MS`, so the silence bar drops to
+   * {@link DEFAULT_TURN_STREAM_STALL_MS}: a started stream that is quiet is
+   * dead, while the pre-turn-start window is legitimately quiet (cold pod,
+   * prompt build) and keeps its long thresholds.
+   */
+  turnStarted?: boolean
+  /** Override for the started-stream threshold (ms). Defaults to {@link DEFAULT_TURN_STREAM_STALL_MS}. */
+  turnStreamThresholdMs?: number
 }
 
 /**
@@ -111,8 +143,9 @@ export function isChatStalled(state: StallWatchdogState): boolean {
   const elapsed = now - lastProgressAt
   if (elapsed < 0) return false // clock skew / future timestamp — never stall
 
-  const threshold =
-    status === 'submitted'
+  const threshold = state.turnStarted
+    ? state.turnStreamThresholdMs ?? DEFAULT_TURN_STREAM_STALL_MS
+    : status === 'submitted'
       ? state.submittedThresholdMs ?? DEFAULT_SUBMITTED_STALL_MS
       : state.streamingThresholdMs ?? DEFAULT_STREAMING_STALL_MS
 
