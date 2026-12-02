@@ -249,6 +249,78 @@ describe('whole-request media budget (SHO-663)', () => {
     expect(keptSecond[keptSecond.length - 1]).toBe(extraBlock)
   })
 
+  test('the newest media block survives even when it alone is over the low-water mark', () => {
+    // QA round 1, defect 1b: two 15 MiB clips (the per-video cap) with a 24 MiB
+    // budget. Replacing the older one leaves 15 MiB — over the 12 MiB low-water
+    // mark — so the loop used to replace the newest as well and the model got
+    // neither. Keeping the newest alone is a legal 15 MiB request.
+    const clip = (fill: number) => Buffer.alloc((15 * 1024 * 1024 * 3) / 4, fill).toString('base64')
+    const older = clip(0)
+    const newer = clip(1)
+    expect(older.length).toBe(15 * 1024 * 1024)
+
+    const clips: Message[] = [
+      ...screenshotRound(older, 'video/mp4', 'clip-old'),
+      ...screenshotRound(newer, 'video/mp4', 'clip-new'),
+    ]
+
+    const out = scrubInvalidImages(clips, {
+      maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+      allowVideo: true,
+    })
+
+    const kept = mediaBlocks(out)
+    expect(kept.length).toBe(1)
+    expect(kept[0].data).toBe(newer)
+    expect(totalMedia(out)).toBe(15 * 1024 * 1024)
+    expect(totalMedia(out)).toBeLessThanOrEqual(MAX_REQUEST_MEDIA_BASE64_BYTES)
+    expect(textOf(out)).toContain('[Video omitted — tool:browser]')
+  })
+
+  test('a remembered cut larger than the media left never replaces the newest block', () => {
+    // QA round 1, defect 1a in its worst form: a cut of 5 recorded against a
+    // history that has since lost media. Clamping is the floor — the current
+    // turn always keeps at least this turn's own media.
+    const three = transcripts(3)
+    const newest = mediaBlocks(three)[2]
+
+    const out = scrubInvalidImages(three, {
+      maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+      minReplacedMediaBlocks: 5,
+      mediaBlocksAtCut: 3,
+    })
+
+    const kept = mediaBlocks(out)
+    expect(kept.length).toBe(1)
+    expect(kept[0]).toBe(newest)
+  })
+
+  test('a cut recorded against a longer history is ignored once media was dropped', () => {
+    // A checkpoint / microcompact / snip empties tool results and their images.
+    // The remembered cut then describes a prefix this request no longer has:
+    // applying it would trim media it never counted, even when the request now
+    // fits comfortably.
+    const three = transcripts(3)
+
+    const stale = scrubInvalidImages(three, {
+      maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+      minReplacedMediaBlocks: 2,
+      mediaBlocksAtCut: 7,
+    })
+    expect(stale).toBe(three)
+    expect(mediaBlocks(stale).length).toBe(3)
+
+    // The same cut against the history it was counted on still holds, so the
+    // cache-stability rule survives the invalidation.
+    const fresh = scrubInvalidImages(three, {
+      maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+      minReplacedMediaBlocks: 2,
+      mediaBlocksAtCut: 3,
+    })
+    expect(mediaBlocks(fresh).length).toBe(1)
+    expect(mediaBlocks(fresh)[0]).toBe(mediaBlocks(three)[2])
+  })
+
   test('the budget leaves headroom under the 30 MB provider ceiling', () => {
     expect(MAX_REQUEST_MEDIA_BASE64_BYTES).toBeGreaterThan(20 * 1024 * 1024)
     expect(MAX_REQUEST_MEDIA_BASE64_BYTES).toBeLessThan(30 * 1024 * 1024)

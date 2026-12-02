@@ -245,7 +245,7 @@ describe('SHO-663 acceptance: a >30 MB image history no longer poisons the sessi
       .join('\n')
     expect(assistantText).toContain('Recovered: the oldest screenshots were dropped')
     expect(assistantText).not.toContain('did not produce a final answer')
-  })
+  }, { timeout: 30_000 })
 
   test('the next turn sends the same replaced prefix, plus this turn\'s screenshot', async () => {
     const sessionId = 'cutoff-holds'
@@ -268,7 +268,57 @@ describe('SHO-663 acceptance: a >30 MB image history no longer poisons the sessi
     for (let i = 0; i < firstKept.length; i++) expect(secondKept[i]).toBe(firstKept[i])
     expect(secondKept[secondKept.length - 1].data).toBe(SMALL_PNG)
     expect(totalMedia(requests[1])).toBeLessThanOrEqual(MAX_REQUEST_MEDIA_BASE64_BYTES)
-  })
+  }, { timeout: 30_000 })
+
+  test('an in-loop checkpoint that drops media never takes this turn\'s screenshot with it', async () => {
+    // QA round 1, defect 1a — the samsara-shaped session. Turn 1 trims 7
+    // screenshots and remembers a cut of 5. The next turn runs with a small
+    // in-loop context budget, so the checkpoint empties the older tool results
+    // (and their images) before the scrub runs. The remembered cut now points
+    // past the media that is left: applied as-is it would replace every
+    // remaining image, this turn's screenshot included, and the model would go
+    // blind for the rest of the session.
+    const sessionId = 'checkpoint-drops-media'
+    const g = startGateway()
+    await g.start()
+    g.getSessionManager().addMessages(sessionId, ...history())
+
+    await g.processChatMessageStream('What changed?', { write: () => {} } as any, { chatSessionId: sessionId } as any)
+    expect(requests.length).toBe(1)
+    expect(mediaBlocks(requests[0]).length).toBeLessThan(SCREENSHOTS)
+
+    // 7 images estimate ~1.6k tokens each; a 5k budget clears the oldest
+    // results outside the protected window on the next call.
+    const previous = process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS
+    const logs: string[] = []
+    const log = spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(' '))
+    })
+    try {
+      process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS = '5000'
+      g.getSessionManager().addMessages(sessionId, ...screenshotRound(SMALL_PNG, 'image/png', 'later'))
+      await g.processChatMessageStream('And now?', { write: () => {} } as any, { chatSessionId: sessionId } as any)
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS
+      else process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS = previous
+      log.mockRestore()
+    }
+
+    // The precondition, or the rest proves nothing: the checkpoint really did
+    // clear media-bearing results this call.
+    expect(logs.some((line) => line.includes('In-loop checkpoint: cleared'))).toBe(true)
+
+    expect(requests.length).toBe(2)
+    const sent = requests[1]
+    const kept = mediaBlocks(sent)
+    expect(kept.length).toBeGreaterThan(0)
+    // This turn's screenshot is the newest media and it survived.
+    expect(kept[kept.length - 1].data).toBe(SMALL_PNG)
+    // The request is under budget on its own, so nothing was replaced by the
+    // stale cut either: no budget notes at all.
+    expect(textIn(sent)).not.toContain('total media limit')
+    expect(totalMedia(sent)).toBeLessThanOrEqual(MAX_REQUEST_MEDIA_BASE64_BYTES)
+  }, { timeout: 30_000 })
 
   test('a provider stricter than the budget: the samsara 413 starts the ladder and the retry completes', async () => {
     const seen: Message[][] = []

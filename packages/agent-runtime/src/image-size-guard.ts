@@ -626,8 +626,9 @@ export interface ImageGuardOptions {
    * may carry (see `MAX_REQUEST_MEDIA_BASE64_BYTES`). When the transcript sums
    * above it, the **oldest** blocks are replaced with
    * `buildMediaBudgetPlaceholder` until what remains fits under half the
-   * budget. Unset means no total budget, so the output is byte-for-byte what it
-   * was before.
+   * budget. The newest media block is always kept — it is what the model is
+   * working from, and this turn's screenshot is usually it. Unset means no
+   * total budget, so the output is byte-for-byte what it was before.
    */
   maxTotalBytes?: number
   /**
@@ -635,8 +636,17 @@ export interface ImageGuardOptions {
    * request now fits. The runtime remembers the cut it made last time: without
    * it, a session sitting near the budget would move the cut one block forward
    * for every new screenshot and break the cached prompt prefix on every call.
+   * Never counts the newest block, and is ignored when `mediaBlocksAtCut` says
+   * the history it was measured against has since shrunk.
    */
   minReplacedMediaBlocks?: number
+  /**
+   * How many media blocks the transcript carried when the runtime recorded
+   * `minReplacedMediaBlocks`. Fewer now means a checkpoint, microcompact or
+   * snip dropped media in between, so that cut describes a prefix this request
+   * no longer has and is ignored instead of over-trimming what is left.
+   */
+  mediaBlocksAtCut?: number
   /**
    * Called once per scrub that actually replaced blocks, with the numbers the
    * runtime logs and remembers as `minReplacedMediaBlocks`. A throwing listener
@@ -653,6 +663,8 @@ export interface MediaBudgetTrimInfo {
   totalAfter: number
   /** Number of oldest media blocks replaced by placeholders. */
   replacedBlocks: number
+  /** Media blocks the request carried when this trim ran (images and video). */
+  mediaBlocks: number
 }
 
 /**
@@ -832,9 +844,10 @@ function collectMediaBlocks(messages: ReadonlyArray<Message>): MediaBlockRef[] {
  * Keep a request's total inline media under `maxTotalBytes`, oldest first.
  *
  * Every block here already passed the per-block rules above, so what is being
- * dropped is good media that only the *sum* is too big for. The newest blocks
- * survive: they are the ones the model is actually working from, and this
- * turn's screenshots are the newest of all.
+ * dropped is good media that only the *sum* is too big for. The newest block
+ * always survives: it is the one the model is actually working from, and this
+ * turn's screenshot is the newest of all — a request that replaced it would
+ * leave the model blind on the turn it just asked to see something.
  *
  * A trim goes down to half the budget rather than exactly to it. Trimming to
  * the limit would move the cut one block forward for every new screenshot
@@ -842,7 +855,10 @@ function collectMediaBlocks(messages: ReadonlyArray<Message>): MediaBlockRef[] {
  * every call; the low-water mark buys that much new media before the cut has to
  * move again. `minReplacedMediaBlocks` (what the runtime cut last time) holds
  * the cut in place in between, so the output is deterministic for a given
- * (history, cutoff).
+ * (history, cutoff) — but only while that history still has the media the cut
+ * was counted against: a checkpoint or compaction that dropped media drops the
+ * remembered cut with it (`mediaBlocksAtCut`), instead of applying it to a
+ * shorter prefix and replacing everything.
  *
  * Returns the same array reference when nothing was replaced.
  */
@@ -855,14 +871,18 @@ function enforceRequestMediaBudget(
   if (blocks.length === 0) return messages
 
   const totalBefore = blocks.reduce((sum, block) => sum + block.base64Length, 0)
-  let replaced = Math.min(opts.minReplacedMediaBlocks ?? 0, blocks.length)
+  // The newest block is never replaced, whatever the remembered cut says.
+  const maxReplaced = blocks.length - 1
+  const cutIsStale = opts.mediaBlocksAtCut !== undefined && blocks.length < opts.mediaBlocksAtCut
+  const remembered = cutIsStale ? 0 : opts.minReplacedMediaBlocks ?? 0
+  let replaced = Math.min(remembered, maxReplaced)
   let remaining = totalBefore - blocks
     .slice(0, replaced)
     .reduce((sum, block) => sum + block.base64Length, 0)
 
   if (remaining > maxTotalBytes) {
     const lowWater = Math.floor(maxTotalBytes / 2)
-    while (remaining > lowWater && replaced < blocks.length) {
+    while (remaining > lowWater && replaced < maxReplaced) {
       remaining -= blocks[replaced].base64Length
       replaced++
     }
@@ -902,6 +922,7 @@ function enforceRequestMediaBudget(
       totalBefore,
       totalAfter: remaining,
       replacedBlocks: replaced,
+      mediaBlocks: blocks.length,
     })
   } catch { /* a listener must never break the request */ }
 

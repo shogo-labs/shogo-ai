@@ -1200,14 +1200,17 @@ export class AgentGateway {
    */
   private sessionImageMaxDimensions = new Map<string, number>()
   /**
-   * Per-session count of oldest media blocks the whole-request budget has
-   * replaced (SHO-663). A trim goes down to half the budget and this remembers
-   * the cut, so later calls replace at least the same blocks: without it the
-   * cut would move one block forward for every new screenshot and break the
-   * cached prompt prefix on every call. Cleared with the history, like
-   * `sessionImageMaxDimensions`.
+   * Per-session cut the whole-request media budget last made (SHO-663): how many
+   * oldest media blocks it replaced, and how many the transcript carried at the
+   * time. A trim goes down to half the budget and this remembers the cut, so
+   * later calls replace at least the same blocks: without it the cut would move
+   * one block forward for every new screenshot and break the cached prompt
+   * prefix on every call. The count is what makes the cut safe to apply — a
+   * checkpoint, microcompact or snip that drops media makes the remembered cut
+   * describe a prefix the request no longer has, and it is ignored. Cleared with
+   * the history, like `sessionImageMaxDimensions`.
    */
-  private sessionMediaBudgetCutoff = new Map<string, number>()
+  private sessionMediaBudgetCutoff = new Map<string, { replacedBlocks: number; mediaBlocks: number }>()
 
   /**
    * The workspace agent's own capability toggles (`Workspace.settings`), held
@@ -3593,12 +3596,30 @@ export class AgentGateway {
    * screenshot later, so it gets a log line where the drop is visible.
    */
   private recordMediaBudgetTrim(sessionId: string, info: MediaBudgetTrimInfo): void {
-    const previous = this.sessionMediaBudgetCutoff.get(sessionId) ?? 0
-    if (info.replacedBlocks > previous) this.sessionMediaBudgetCutoff.set(sessionId, info.replacedBlocks)
+    // Always the latest cut: it was computed against this request, so it is the
+    // one that describes the prefix later calls will send.
+    this.sessionMediaBudgetCutoff.set(sessionId, {
+      replacedBlocks: info.replacedBlocks,
+      mediaBlocks: info.mediaBlocks,
+    })
     console.warn(
       `${this.logPrefix} Media budget trim for session ${sessionId}: ${info.totalBefore} -> ` +
-        `${info.totalAfter} base64 bytes of media, replaced ${info.replacedBlocks} oldest block(s)`,
+        `${info.totalAfter} base64 bytes of media, replaced ${info.replacedBlocks} of ` +
+        `${info.mediaBlocks} block(s)`,
     )
+  }
+
+  /**
+   * The remembered media-budget cut for a session, as scrub options (SHO-663).
+   * Empty when there is none, so a first trim is taken from scratch.
+   */
+  private mediaBudgetCutOptions(sessionId: string): {
+    minReplacedMediaBlocks?: number
+    mediaBlocksAtCut?: number
+  } {
+    const cut = this.sessionMediaBudgetCutoff.get(sessionId)
+    if (!cut) return {}
+    return { minReplacedMediaBlocks: cut.replacedBlocks, mediaBlocksAtCut: cut.mediaBlocks }
   }
 
   /** Wipe a session's history and everything tied to it, including its background tasks. */
@@ -5292,7 +5313,7 @@ export class AgentGateway {
             ...opts,
             allowVideo: allowVideoInput,
             maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
-            minReplacedMediaBlocks: this.sessionMediaBudgetCutoff.get(sessionId),
+            ...this.mediaBudgetCutOptions(sessionId),
             onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
           }),
         // Anthropic names a per-image pixel cap on a long image-heavy request
@@ -5386,6 +5407,11 @@ export class AgentGateway {
               `${this.logPrefix} In-loop checkpoint: cleared ${result.stats.checkpointCleared} older tool results ` +
               `(budget ${inLoopBudgetTokens} tokens) for session ${sessionId}`,
             )
+            // The checkpoint empties tool results (and their images): the
+            // remembered media-budget cut was counted against a longer history,
+            // so it would now replace media it never counted — including this
+            // turn's screenshot. Take a fresh cut against what is left.
+            this.sessionMediaBudgetCutoff.delete(sessionId)
           }
           // Final guard: self-heal any image block in history that no provider
           // can accept — corrupt/truncated bytes, an unsupported format, an
@@ -5398,7 +5424,7 @@ export class AgentGateway {
             maxDimension: this.sessionImageMaxDimensions.get(sessionId),
             allowVideo: allowVideoInput,
             maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
-            minReplacedMediaBlocks: this.sessionMediaBudgetCutoff.get(sessionId),
+            ...this.mediaBudgetCutOptions(sessionId),
             onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
           })
           const compacted = await midTurnCompactor.transform(wire)
