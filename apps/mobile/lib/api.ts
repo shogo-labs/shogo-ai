@@ -3556,7 +3556,7 @@ export const api = {
   ) {
     const res = await http.post<{ ok: boolean }>('/api/onboarding/complete', body)
     return res.data
-  }
+  },
 
   /**
    * Forget the kept plan offer (SHO-662) once the trial offer card was acted on

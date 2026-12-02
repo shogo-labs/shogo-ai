@@ -11442,35 +11442,37 @@ const ChatPanelContent = observer(function ChatPanelContent({
                     </Pressable>
                   )}
                   {rejoinView.messages.length > 0 || rejoinView.showRejoinRow ? (
-                    <MessageEditProvider
-                      {...messageEditValue}
-                      onInlineEditingChange={
-                        Platform.OS === "web"
-                          ? undefined
-                          : setNativeInlineEditing
-                      }
-                    >
-                      <TurnFooterProvider {...turnFooterValue}>
-                        <TurnList
-                          messages={rejoinView.messages as UIMessage[]}
-                          isStreaming={isStreaming || rejoining}
-                          rejoining={rejoinView.showRejoinRow}
-                          phase={phase}
-                          subagentToolCalls={accumulatedSubagentTools}
-                          scrollSignal={transcriptScrollSignalRef.current}
-                          onContentShift={handleTurnWindowContentShift}
-                          resetKey={currentSessionId}
+                    <>
+                      <MessageEditProvider
+                        {...messageEditValue}
+                        onInlineEditingChange={
+                          Platform.OS === "web"
+                            ? undefined
+                            : setNativeInlineEditing
+                        }
+                      >
+                        <TurnFooterProvider {...turnFooterValue}>
+                          <TurnList
+                            messages={rejoinView.messages as UIMessage[]}
+                            isStreaming={isStreaming || rejoining}
+                            rejoining={rejoinView.showRejoinRow}
+                            phase={phase}
+                            subagentToolCalls={accumulatedSubagentTools}
+                            scrollSignal={transcriptScrollSignalRef.current}
+                            onContentShift={handleTurnWindowContentShift}
+                            resetKey={currentSessionId}
+                          />
+                        </TurnFooterProvider>
+                      </MessageEditProvider>
+                      {showTrialOffer && trialOffer ? (
+                        <TrialOfferCard
+                          plan={trialOffer.plan}
+                          trial={trialOfferOffersTrial(trialOffer, trialEligible)}
+                          onStart={handleTrialOfferStart}
+                          onDismiss={handleTrialOfferDismiss}
                         />
-                      </TurnFooterProvider>
-                    </MessageEditProvider>
-                    {showTrialOffer && trialOffer ? (
-                      <TrialOfferCard
-                        plan={trialOffer.plan}
-                        trial={trialOfferOffersTrial(trialOffer, trialEligible)}
-                        onStart={handleTrialOfferStart}
-                        onDismiss={handleTrialOfferDismiss}
-                      />
-                    ) : null}
+                      ) : null}
+                    </>
                   ) : transcriptLoaderVisible({
                     hasSession: !!currentSessionId,
                     isComplete: isInitialLoadComplete,
