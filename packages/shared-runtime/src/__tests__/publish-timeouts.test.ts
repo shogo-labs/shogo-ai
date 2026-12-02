@@ -8,6 +8,8 @@ import {
   DEFAULT_PUBLISH_IMAGE_BUILD_TIMEOUT_MS,
   DEFAULT_PUBLISH_READINESS_TIMEOUT_MS,
   DEFAULT_PUBLISH_UPLOAD_TIMEOUT_MS,
+  DEFAULT_PUBLISH_UPLOAD_CONCURRENCY,
+  PUBLISH_UPLOAD_CONCURRENCY_MAX,
   PUBLISH_REQUEST_SLACK_MS,
   DEFAULT_PUBLISH_ARTIFACT_MAX_BYTES,
   DEFAULT_PUBLISH_ARTIFACT_UPLOAD_TIMEOUT_MS,
@@ -18,6 +20,7 @@ import {
   publishReadinessTimeoutMs,
   publishRequestTimeoutMs,
   publishStepTimeouts,
+  publishUploadConcurrency,
 } from '../publish-timeouts'
 
 describe('publish timeouts', () => {
@@ -107,5 +110,17 @@ describe('publish artifact limits', () => {
     expect(publishArtifactUploadTimeoutMs({})).toBe(DEFAULT_PUBLISH_ARTIFACT_UPLOAD_TIMEOUT_MS)
     expect(publishArtifactUploadTimeoutMs({})).toBeGreaterThan(DEFAULT_PUBLISH_BUILD_TIMEOUT_MS)
     expect(publishArtifactUploadTimeoutMs({ PUBLISH_ARTIFACT_UPLOAD_TIMEOUT_MS: '60000' })).toBe(60_000)
+  })
+
+  test('upload concurrency defaults high enough to overlap round-trips, and stays under the socket cap', () => {
+    // SHO-659: one PUT at a time could not finish a 1,400-file build inside the
+    // upload budget; the default has to be genuinely parallel.
+    expect(publishUploadConcurrency({})).toBe(DEFAULT_PUBLISH_UPLOAD_CONCURRENCY)
+    expect(DEFAULT_PUBLISH_UPLOAD_CONCURRENCY).toBeGreaterThan(1)
+    expect(publishUploadConcurrency({ PUBLISH_UPLOAD_CONCURRENCY: '32' })).toBe(32)
+    expect(publishUploadConcurrency({ PUBLISH_UPLOAD_CONCURRENCY: '1000' })).toBe(PUBLISH_UPLOAD_CONCURRENCY_MAX)
+    // Nonsense is ignored, not treated as zero (which would never upload).
+    expect(publishUploadConcurrency({ PUBLISH_UPLOAD_CONCURRENCY: 'lots' })).toBe(DEFAULT_PUBLISH_UPLOAD_CONCURRENCY)
+    expect(publishUploadConcurrency({ PUBLISH_UPLOAD_CONCURRENCY: '0' })).toBe(DEFAULT_PUBLISH_UPLOAD_CONCURRENCY)
   })
 })

@@ -8180,6 +8180,9 @@ app.delete('/api/admin/pods/:projectId', async (c) => {
   return router.fetch(newReq)
 })
 
+/** How much of the first message the title model sees; a title needs the opening, not a pasted file. */
+const MAX_TITLE_SOURCE_CHARS = 2_000
+
 /**
  * Generate a project name from a user prompt using a small language model.
  * This endpoint provides a fast, lightweight way to generate meaningful project names
@@ -8249,7 +8252,7 @@ Examples:
 - "fix the login bug on the dashboard" → {"title": "Login Bug Fix", "description": "Fix authentication issue on the dashboard."}
 - "help me understand how kubernetes works" → {"title": "Kubernetes Intro", "description": "Learning how Kubernetes orchestration works."}
 - "build a dashboard for monitoring servers" → {"title": "Server Monitor", "description": "Monitor server health and performance metrics."}`,
-      prompt: "Here is the first message from a conversation: " + prompt.trim() + ". Generate a short title and description for this message.",
+      prompt: "Here is the first message from a conversation: " + prompt.trim().slice(0, MAX_TITLE_SOURCE_CHARS) + ". Generate a short title and description for this message.",
     })
 
     const parsedTitle = parseTitleResponse(result.text, prompt)
@@ -8846,6 +8849,11 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Why the trial is unavailable (`already_used`, `existing_subscription`,
+      // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
+      // ineligible account can say so instead of doing nothing (SHO-662). Never
+      // carries the internal risk `detail`.
+      trialIneligibleReason: trialCheck.eligible ? null : trialCheck.reason ?? null,
       trialEndsAt: sub?.status === 'trialing' ? (sub as any).currentPeriodEnd ?? null : null,
       // Plan-gated limits the client reads instead of computing (SHO-370).
       // Free = 100 MB per chat attachment; Basic+ = 500 MB.

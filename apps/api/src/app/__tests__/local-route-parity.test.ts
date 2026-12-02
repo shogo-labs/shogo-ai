@@ -12,6 +12,9 @@ const REQUIRED_LOCAL_ROUTES = [
   // SHO-614: onboarding on a second device reads the prompt from the account
   // (localStorage only exists in the browser that opened the marketing link).
   'GET /api/onboarding/intent',
+  // SHO-662: the kept plan offer is cleared on both surfaces once the trial
+  // offer card is acted on or dismissed.
+  'DELETE /api/onboarding/intent',
   'GET /api/preview/:projectId/wake',
   'GET /api/preview/:projectId/open',
   'ALL /api/projects/:projectId/agent-proxy/*',

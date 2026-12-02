@@ -219,9 +219,9 @@ export function userProfileRoutes(): Hono {
     }
 
     // Body is optional: the local wizard posts without one.
-    let body: { intent?: unknown } = {}
+    let body: { intent?: unknown; keepPlanOffer?: unknown } = {}
     try {
-      body = await c.req.json<{ intent?: unknown }>()
+      body = await c.req.json<{ intent?: unknown; keepPlanOffer?: unknown }>()
     } catch {}
     const intent = body?.intent
     if (intent !== undefined && !ONBOARDING_INTENTS.includes(intent as OnboardingIntent)) {
@@ -230,16 +230,51 @@ export function userProfileRoutes(): Hono {
       }, 400)
     }
 
+    // Build-first onboarding (SHO-662): the prompt is sent, but the plan the
+    // visitor tapped on the pricing page is still owed to them when the first
+    // build finishes. `keepPlanOffer` clears the prompt/template and keeps
+    // exactly `{ plan, trial }` for the offer card. Everyone else gets the
+    // whole intent cleared.
+    let signupIntent: string | null = null
+    if (body?.keepPlanOffer === true) {
+      const current = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { signupIntent: true },
+      })
+      const carried = parseStoredSignupIntent(current?.signupIntent)
+      if (carried?.plan) {
+        signupIntent = JSON.stringify({
+          plan: carried.plan,
+          ...(carried.trial === true ? { trial: true } : {}),
+        })
+      }
+    }
+
     await prisma.user.update({
       where: { id: userId },
       data: {
         onboardingCompleted: true,
         // The sign-up intent drives the FIRST onboarding only (SHO-614); once
         // it is done the prompt has been sent (or deliberately skipped).
-        signupIntent: null,
+        signupIntent,
         ...(intent ? { onboardingIntent: intent as OnboardingIntent } : {}),
       },
     })
+    return c.json({ ok: true })
+  })
+
+  /**
+   * Forget the kept plan offer (SHO-662), once the trial offer card was acted
+   * on or dismissed. The browser copy is cleared by the client; this is what
+   * makes the dismissal hold on the account's other devices.
+   */
+  router.delete('/onboarding/intent', async (c) => {
+    const userId = userIdFrom(c)
+    if (!userId) {
+      return c.json({ error: { code: 'unauthorized', message: 'Not authenticated' } }, 401)
+    }
+
+    await prisma.user.update({ where: { id: userId }, data: { signupIntent: null } })
     return c.json({ ok: true })
   })
 

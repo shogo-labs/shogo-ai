@@ -40,6 +40,17 @@ export interface EffectiveBalance {
 
 export type PlanSource = "subscription" | "grant" | "free"
 
+/**
+ * Why the 7-day trial cannot be started on this workspace (SHO-662). The
+ * server collapses every risk rule into `risk_review`; the internal `detail`
+ * never leaves the API.
+ */
+export type TrialIneligibleReason =
+  | "plan_not_eligible"
+  | "already_used"
+  | "existing_subscription"
+  | "risk_review"
+
 /** An invoiced-but-unpaid on-demand usage block (overage is paused until it's paid). */
 export interface OveragePaymentPending {
   amountUsd: number
@@ -137,6 +148,11 @@ export interface BillingDataState {
   promoCredit: PromoCreditView | undefined
   /** The workspace can start the 7-day free trial (card required). */
   trialEligible: boolean
+  /**
+   * Why the trial is unavailable — `already_used`, `existing_subscription`,
+   * `risk_review` or `plan_not_eligible` (SHO-662). Null while eligible.
+   */
+  trialIneligibleReason: TrialIneligibleReason | null
   /** When the current trial ends (ISO), only while `status === 'trialing'`. */
   trialEndsAt: string | null
   /**
@@ -203,6 +219,9 @@ export function useBillingData(
   // resolves; callers fall back to the paid cap so a slow fetch never blocks.
   const [chatAttachmentBytes, setChatAttachmentBytes] = useState<number | undefined>(undefined)
   const [trial, setTrial] = useState<{ eligible: boolean; endsAt: string | null }>({ eligible: false, endsAt: null })
+  // Why the trial is refused, when it is (SHO-662). `undefined` until the plan
+  // resolves; null when eligible.
+  const [trialIneligibleReason, setTrialIneligibleReason] = useState<TrialIneligibleReason | null>(null)
   // Most seats a trial may hold (SHO-422). `undefined` until the plan resolves.
   const [trialMaxSeats, setTrialMaxSeats] = useState<number | undefined>(undefined)
   // `null` = not yet loaded. Kept separate from `effectivePlan` so callers
@@ -245,6 +264,7 @@ export function useBillingData(
           promoCredit?: PromoCreditView
           limits?: { chatAttachmentBytes?: number; trialMaxSeats?: number }
           trialEligible?: boolean
+          trialIneligibleReason?: TrialIneligibleReason | null
           trialEndsAt?: string | null
           paidTier?: boolean
           overagePaymentPending?: boolean
@@ -273,6 +293,7 @@ export function useBillingData(
               setTrialMaxSeats(data.limits.trialMaxSeats)
             }
             setTrial({ eligible: !!data.trialEligible, endsAt: data.trialEndsAt ?? null })
+            setTrialIneligibleReason(data.trialEligible ? null : data.trialIneligibleReason ?? null)
             if (typeof data.paidTier === "boolean") setPaidTier(data.paidTier)
             setOveragePayment(
               data.overagePaymentPending
@@ -524,6 +545,7 @@ export function useBillingData(
     promoCredit: shogoCredit,
     chatAttachmentBytes: chatAttachmentBytes ?? DEFAULT_CHAT_ATTACHMENT_BYTES,
     trialEligible: trial.eligible,
+    trialIneligibleReason,
     trialEndsAt: trial.endsAt,
     trialMaxSeats,
   }

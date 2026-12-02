@@ -6,32 +6,48 @@
 # Why: the background channel indexer embeds chat messages and attachment chunks
 # so semantic search and "ask the workspace" work. It ticks once a minute per
 # deployment (INDEXER_INTERVAL_MS = 60_000 in apps/api/src/jobs/run-channel-workers.ts)
-# and every tick can fail silently: the only signal the code emits is
-# `console.error('[Channels] Search indexer tick failed:', error)` from the shared
-# `every()` wrapper (:60). There is NO success log and no metric, so the failure
-# line is the only positive signal available — this rule keys off it.
+# and every tick can fail silently. There are exactly two signals, both one line
+# per tick, and this rule keys off both:
+#
+#   - `[Channels] Search indexer tick failed: <error>` from the shared `every()`
+#     wrapper — a retryable failure (a plain 429, a 5xx, a timeout).
+#   - `[Channels] Search indexer paused: <provider> rejected the key (<status>
+#     <code>); next try <ISO>` from runChannelIndexer (SHO-664) — a
+#     non-retryable one (401/403, or a 429 billing_not_active /
+#     insufficient_quota). The indexer then stops calling the provider and logs
+#     this line once a minute until the key changes. Matching only the first
+#     line would let a pause look like silence, which is the exact failure this
+#     rule exists to catch.
+#
+# There is NO success log and no metric, so these lines are the only positive
+# signal available.
 #
 # The 2026-11-28 incident this was written for: postEmbeddings
-# (apps/api/src/services/conversation-semantic.ts) calls
-# api.openai.com/v1/embeddings directly with the raw OPENAI_API_KEY, whose account
-# ran out of quota, and every tick answered 429 for WEEKS — ~1/min/region, 165
-# rows/hour across production-us / production-eu / staging — with semantic search
-# and transcription quietly dead and nothing paging. This rule would have paged
-# on the first 10 minutes.
+# (apps/api/src/services/conversation-semantic.ts) called
+# api.openai.com/v1/embeddings directly, and every tick answered 429
+# `billing_not_active` for WEEKS — ~1/min/region, 165 rows/hour across
+# production-us / production-eu / staging — with semantic search and
+# transcription quietly dead and nothing paging. This rule fired on it and then
+# ran another 4 days, because its runbook named a fix (a new GitHub secret + a
+# rollout) that the real fix replaced. The indexer's own error text is now the
+# status plus the provider's code, so the line itself says `429
+# billing_not_active` instead of `429`.
 #
-# FILTER: the wrapper's message, matched on body. Keep it to the indexer label so
-# the digest and scheduler ticks (the same `every()` helper) cannot mask it; widen
-# deliberately if those ever need their own rule.
+# FILTER: both indexer messages, matched on body, OR'd. Keep it to the indexer
+# label so the digest and scheduler ticks (the same `every()` helper) cannot
+# mask it; widen deliberately if those ever need their own rule.
 #
-# THRESHOLD: more than 5 failures in a 10-minute rolling window, grouped by
-# cluster. A healthy indexer logs zero of these, so the baseline is 0 and any fire
-# is real; a broken one contributes 10 per cluster per window, so 5 tolerates a
-# few skipped ticks (lock contention, deploy restart) without missing a stall that
-# lasts more than a couple of minutes.
+# THRESHOLD: more than 5 lines in a 10-minute rolling window, grouped by
+# cluster. A healthy indexer logs zero of these, so the baseline is 0 and any
+# fire is real. Failing AND paused ticks both contribute one line a minute, so
+# 10 per cluster per window when stalled — 5 tolerates a few skipped ticks
+# (lock contention, deploy restart) without missing a stall lasting more than a
+# couple of minutes.
 #
-# Deployed live 2026-11-28T13:01Z from the DevOps project; verified firing against
-# the real 429 outage (id 01a2223e-e9e9-7409-8026-20d1c7a26397). Landing this file
-# keeps IaC and SigNoz in sync.
+# Deployed live 2026-11-28T13:01Z from the DevOps project; verified firing
+# against the real 429 outage (id 01a2223e-e9e9-7409-8026-20d1c7a26397). The
+# pause-line filter and the runbook below are SHO-664 and need a re-apply of
+# this file to take effect.
 
 alert: ChannelsIndexerStalled
 alertType: LOGS_BASED_ALERT
@@ -50,7 +66,7 @@ condition:
           aggregations:
             - expression: count()
           filter:
-            expression: "body LIKE '%Search indexer tick failed%'"
+            expression: "body LIKE '%Search indexer tick failed%' OR body LIKE '%Search indexer paused%'"
           groupBy:
             - name: k8s.cluster.name
               fieldContext: resource
@@ -84,30 +100,50 @@ notificationSettings:
 annotations:
   summary: "Channel search indexer is failing every tick — semantic search is not indexing"
   description: |
-    The `[Channels] Search indexer` tick has failed more than 5 times in the last
-    10 minutes on at least one cluster. It runs once a minute, so this means the
-    indexer is not making progress: new chat messages and attachment chunks are not
-    being embedded, and semantic search / "ask the workspace" silently serve stale
-    results.
+    The `[Channels] Search indexer` has failed or paused more than 5 times in
+    the last 10 minutes on at least one cluster. It runs once a minute, so this
+    means the indexer is not making progress: new chat messages and attachment
+    chunks are not being embedded, and semantic search / "ask the workspace"
+    silently serve stale results. Every minute of it is ~1,600 backfilled
+    messages of debt (below).
 
-    The usual cause is the embedding provider, not the indexer. The error text in
-    the log line says which:
+    Read the log line first: it names the provider's own status and error code.
 
-    - `Embedding request failed (429)` — the OpenAI account behind the API's raw
-      `OPENAI_API_KEY` is out of quota. Nothing in the cluster can fix this; the
-      key must be re-minted from a funded org and rolled out:
-      update the GitHub repo secret `OPENAI_API_KEY` (deploy.yml writes it into
-      the `api-secrets` k8s secret in all three clusters) and deploy, or patch
-      `api-secrets` per cluster and `kubectl rollout restart deploy/api`.
-      Transcription (`transcription.service.ts`) and the live meeting stream
-      (`meeting-live-stream.ts`) read the same key and are down with it.
-    - `Your account is not active` — same thing, billing state rather than quota.
+    - `Search indexer paused: openai rejected the key (429 billing_not_active)`
+      or `(429 insufficient_quota)` — the OpenAI account behind the key is not
+      paying. Retrying cannot fix it and the indexer is now backing off (5 min,
+      doubling, capped at 60 min), so fixing the key is the whole fix.
+      **Fix it in admin → Model catalog → Provider keys** — replace the OpenAI
+      key there and it reaches the API, the indexer and transcription within the
+      30 s credential cache, with no deploy and no restart. The indexer notices
+      the change by itself and resumes on the next tick.
+      The GitHub secret `OPENAI_API_KEY` → `api-secrets` → `kubectl rollout
+      restart deploy/api` route only applies to a cluster with no admin-stored
+      key (env-only setups); prefer the admin UI.
+    - `Search indexer paused: openai rejected the key (401)` / `(403)` — the key
+      is wrong or revoked, not out of money. Same fix: replace it in admin →
+      Model catalog → Provider keys.
+    - `Search indexer tick failed: EmbeddingProviderError: Embedding request
+      failed (429 rate_limit_exceeded)` — a plain rate limit: retryable, the
+      indexer keeps trying every minute, and it usually clears itself. If it
+      persists, the workspace has outgrown the embedding quota.
+    - `Search indexer tick failed: … (5xx)` — the provider is down; it clears
+      itself.
     - anything else — read the stack trace: it is thrown from `postEmbeddings`
       or from a DB write in `indexPendingMessages` / `embedPendingChunks`.
 
-    Recovery is automatic and needs no intervention: the next successful tick
-    drains the backlog at up to INDEXER_MAX_BATCHES (5) batches per minute per
-    deployment. Confirm with
-    `count(body LIKE '%Search indexer tick failed%')` returning to 0.
+    Recovery after a key fix needs no intervention. The every-minute pass only
+    reads the last 30 min, but the hourly full pass embeds
+    INDEXER_FULL_PASS_MAX_BATCHES (25) × INDEX_BATCH (64) = 1,600 messages per
+    hour per region, newest first, inside a 90-day window; attachment chunks
+    drain at 5 × 64 per minute with no window. A backlog of ~56k clears in
+    ≤36 h, with the newest messages coming back first. Confirm with
+    `count(body LIKE '%Search indexer tick failed%' OR body LIKE '%Search
+    indexer paused%')` returning to 0.
+
+    Transcription (`/api/ai/v1/audio/transcriptions`) and the live meeting
+    stream read the same key. During a dead key transcription returns 503
+    `provider_unavailable` (not a 429 — there is nothing for the client to
+    retry) and live meetings report no streaming backend.
 
     Runbook: docs/runbooks/deploy-prod.md

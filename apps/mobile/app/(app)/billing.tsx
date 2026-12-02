@@ -48,7 +48,7 @@ import { trackInitiateCheckout, trackPurchase, trackTrialStart, trackBillingView
 import { resolveActiveWorkspaceId, setActiveWorkspaceId } from '../../lib/workspace-store'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import { usePlatformConfig } from '../../lib/platform-config'
-import { useBillingData, useBillingSummary } from '@shogo/shared-app/hooks'
+import { useBillingData, useBillingSummary, type TrialIneligibleReason } from '@shogo/shared-app/hooks'
 import {
   PLAN_PRICING,
   BASIC_FEATURES,
@@ -113,6 +113,30 @@ function relativeUsageCopy(planId: string): string {
   // Round to one decimal, dropping a trailing ".0" (e.g. 2.5×, 5×).
   const multiple = Number((limits.weeklyUsd / BASIC_WEEKLY_USD).toFixed(1))
   return `${multiple}× the usage of Basic — higher 5-hour & weekly windows`
+}
+
+/**
+ * Why `?trial=<plan>` could not start a trial, in the person's words (SHO-662).
+ * Deliberately neutral for `risk_review`: the API's `detail` says which risk
+ * rule fired and stays server-side.
+ */
+function trialIneligibleCopy(
+  plan: 'basic' | 'business',
+  reason: TrialIneligibleReason | null | undefined,
+): string {
+  const planName = getPlanDisplayName(plan)
+  switch (reason) {
+    case 'already_used':
+      return 'This account has already used its free trial. You can still continue on a paid plan below.'
+    case 'existing_subscription':
+      return 'This workspace already has a paid plan, so there is no free trial to start.'
+    case 'risk_review':
+      return `The 7-day free trial isn't available for this account. You can continue with ${planName} below, or contact support.`
+    case 'plan_not_eligible':
+      return `The 7-day free trial isn't available on ${planName}.`
+    default:
+      return `The 7-day free trial isn't available for this account right now. You can continue with ${planName} below.`
+  }
 }
 
 // ─── Main Page ─────────────────────────────────────────────
@@ -184,6 +208,7 @@ export default observer(function BillingPage() {
     usageWindows,
     shogoCredit,
     trialEligible,
+    trialIneligibleReason,
     trialEndsAt,
     trialMaxSeats,
   } = useBillingData(currentWorkspace?.id)
@@ -530,6 +555,16 @@ export default observer(function BillingPage() {
     ? fillErrorCodeMessage('trial_seat_limit', { maxSeats: trialMaxSeats })
     : null
 
+  // `?trial=` on an account that cannot have one used to do nothing at all
+  // (SHO-662). Say why instead, in the card's own wording: the server's
+  // `detail` (which risk rule) never leaves the API.
+  const trialPlanParam =
+    trialParam === 'basic' || trialParam === 'business' ? trialParam : null
+  const trialIneligibleNotice =
+    trialPlanParam && !isBillingLoading && !trialEligible && !hasStripeSubscription
+      ? trialIneligibleCopy(trialPlanParam, trialIneligibleReason)
+      : null
+
   // What the card is charged if the trial ends now: the plan's price for the
   // seats already on the subscription, at the subscription's OWN interval —
   // not the page's monthly/annual toggle, which the user can flip without
@@ -747,6 +782,26 @@ export default observer(function BillingPage() {
   // tapped. `?checkout=basic|business` is the same shortcut without a trial —
   // the normal paid checkout — so the pricing link's plan still starts itself.
   const autoCheckoutStartedRef = useRef(false)
+
+  /**
+   * Drop `trial` / `checkout` from the address bar before leaving for Stripe
+   * (SHO-662). On web Checkout is a full-page redirect, so pressing Back
+   * re-loads this route: with the params still on it, the remount started a
+   * second Checkout and the person could not get back to billing. Native keeps
+   * the params harmlessly (the in-app browser returns to the mounted page).
+   */
+  const stripCheckoutParams = useCallback(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return
+    try {
+      const url = new URL(window.location.href)
+      url.searchParams.delete('trial')
+      url.searchParams.delete('checkout')
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+    } catch (err) {
+      console.warn('[Billing] could not strip checkout params:', err)
+    }
+  }, [])
+
   useEffect(() => {
     const trialPlan = trialParam === 'basic' || trialParam === 'business' ? trialParam : null
     const checkoutPlan = checkoutParam === 'basic' || checkoutParam === 'business' ? checkoutParam : null
@@ -763,6 +818,7 @@ export default observer(function BillingPage() {
     if (trialPlan && trialSeatsExceedCap(seats, trialMaxSeats)) return
     if (autoCheckoutStartedRef.current) return
     autoCheckoutStartedRef.current = true
+    stripCheckoutParams()
     void handleCheckout(plan, seats, trialPlan ? { trial: true } : undefined)
   }, [
     trialParam,
@@ -774,6 +830,7 @@ export default observer(function BillingPage() {
     trialMaxSeats,
     businessSeats,
     handleCheckout,
+    stripCheckoutParams,
   ])
 
   const handleManageSubscription = useCallback(async () => {
@@ -1199,6 +1256,19 @@ export default observer(function BillingPage() {
             </View>
           </View>
 
+      {/* `?trial=` on an account that cannot start one: say why (SHO-662). */}
+      {trialIneligibleNotice ? (
+        <View
+          className="mb-4 flex-row items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3"
+          testID="trial-ineligible-notice"
+        >
+          <Info size={16} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <Text className="flex-1 text-xs text-amber-800 dark:text-amber-200">
+            {trialIneligibleNotice}
+          </Text>
+        </View>
+      ) : null}
+
       {/* Plan Cards — keep iPad portrait single-column; use columns only on wider layouts. */}
       <View className="gap-4 lg:flex-row lg:flex-wrap lg:items-stretch xl:flex-nowrap" testID="plan-cards-row">
         {/* Basic Plan */}
@@ -1230,21 +1300,38 @@ export default observer(function BillingPage() {
 
               <View className="hidden lg:block lg:min-h-[76px]" />
 
-              {trialEligible && !hasStripeSubscription && (
-                <StartTrialButton
-                  onPress={() => handleCheckout('basic', 1, { trial: true })}
+              {trialEligible && !hasStripeSubscription ? (
+                <>
+                  <StartTrialButton
+                    onPress={() => handleCheckout('basic', 1, { trial: true })}
+                    disabled={isCheckoutLoading}
+                  />
+                  {/* One primary action per card (SHO-662): paying full price
+                      next to a $0 trial is what made 25 of 39 sessions paid. */}
+                  <Pressable
+                    onPress={() => handleCheckout('basic', 1)}
+                    disabled={isCheckoutLoading}
+                    accessibilityRole="button"
+                    accessibilityLabel="Pay for Basic now, without the trial"
+                    testID="plan-basic-pay-now"
+                    className="w-full items-center justify-center py-1 active:opacity-60"
+                  >
+                    <Text className="text-xs font-medium text-primary underline">
+                      or pay now
+                    </Text>
+                  </Pressable>
+                </>
+              ) : (
+                <Pressable
+                  onPress={() => handleCheckout('basic', 1)}
                   disabled={isCheckoutLoading}
-                />
+                  className="w-full items-center justify-center py-3 rounded-md border border-border bg-background active:bg-muted"
+                >
+                  <Text className="text-sm font-medium text-foreground">
+                    {subscription?.planId === 'basic' ? 'Current Plan' : 'Get Basic'}
+                  </Text>
+                </Pressable>
               )}
-              <Pressable
-                onPress={() => handleCheckout('basic', 1)}
-                disabled={isCheckoutLoading}
-                className="w-full items-center justify-center py-3 rounded-md border border-border bg-background active:bg-muted"
-              >
-                <Text className="text-sm font-medium text-foreground">
-                  {subscription?.planId === 'basic' ? 'Current Plan' : 'Get Basic'}
-                </Text>
-              </Pressable>
 
               <View className="lg:flex-1 gap-2">
                 <Text className="text-sm font-medium text-foreground">
@@ -1302,22 +1389,37 @@ export default observer(function BillingPage() {
                 </View>
               )}
 
-              {trialEligible && !hasStripeSubscription && (
-                <StartTrialButton
-                  onPress={() => handleCheckout('business', businessSeats, { trial: true })}
-                  disabled={isCheckoutLoading || trialSeatLimitReached}
-                  hint={trialSeatLimitHint}
-                />
+              {trialEligible && !hasStripeSubscription ? (
+                <>
+                  <StartTrialButton
+                    onPress={() => handleCheckout('business', businessSeats, { trial: true })}
+                    disabled={isCheckoutLoading || trialSeatLimitReached}
+                    hint={trialSeatLimitHint}
+                  />
+                  <Pressable
+                    onPress={() => handleCheckout('business', businessSeats)}
+                    disabled={isCheckoutLoading}
+                    accessibilityRole="button"
+                    accessibilityLabel="Pay for Business now, without the trial"
+                    testID="plan-business-pay-now"
+                    className="w-full items-center justify-center py-1 active:opacity-60"
+                  >
+                    <Text className="text-xs font-medium text-primary underline">
+                      or pay now
+                    </Text>
+                  </Pressable>
+                </>
+              ) : (
+                <Pressable
+                  onPress={() => handleCheckout('business', businessSeats)}
+                  disabled={isCheckoutLoading}
+                  className="w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80"
+                >
+                  <Text className="text-sm font-medium text-primary-foreground">
+                    {subscription?.planId?.startsWith('business') ? 'Change Plan' : 'Upgrade to Business'}
+                  </Text>
+                </Pressable>
               )}
-              <Pressable
-                onPress={() => handleCheckout('business', businessSeats)}
-                disabled={isCheckoutLoading}
-                className="w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80"
-              >
-                <Text className="text-sm font-medium text-primary-foreground">
-                  {subscription?.planId?.startsWith('business') ? 'Change Plan' : 'Upgrade to Business'}
-                </Text>
-              </Pressable>
 
               <View className="lg:flex-1 gap-2">
                 <Text className="text-sm font-medium text-foreground">
