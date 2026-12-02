@@ -191,6 +191,28 @@ describe('clearSignupIntent', () => {
     expect(intentCookie()).toBeNull()
     expect(readSignupIntent()).toEqual({})
   })
+
+  /**
+   * SHO-662: build-first onboarding sends the prompt but keeps the plan/trial,
+   * so the trial can be offered when the first build finishes. The kept keys
+   * survive in both copies; the prompt (already sent) does not.
+   */
+  test('keep narrows both copies to the named keys', () => {
+    goTo('/?prompt=A+booking+page&plan=business&trial=1&utm_source=ig')
+    captureSignupIntent()
+    clearSignupIntent({ keep: ['plan', 'trial'] })
+    expect(readSignupIntent()).toEqual({ plan: 'business', trial: '1' })
+    expect(getSignupIntent()).toEqual({ plan: 'business', trial: true })
+    expect(JSON.parse(intentCookie() ?? '{}')).toEqual({ plan: 'business', trial: true })
+  })
+
+  test('keep with nothing left to keep clears both copies', () => {
+    goTo('/?prompt=A+booking+page')
+    captureSignupIntent()
+    clearSignupIntent({ keep: ['plan', 'trial'] })
+    expect(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)).toBeNull()
+    expect(intentCookie()).toBeNull()
+  })
 })
 
 describe('withSignupIntent', () => {

@@ -30,6 +30,11 @@ export interface NativeCallHandlers {
 
 export function setNativeCallHandlers(_handlers: NativeCallHandlers | null): void {}
 
+/** Never here: a ring has to be an ordinary notification, since there is no system call screen. */
+export async function canRingOnSystemCallScreen(): Promise<boolean> {
+  return false
+}
+
 /** Shows the incoming call. Returns false when there is no system call screen here. */
 export function showNativeIncomingCall(_ring: NativeCallRing): boolean {
   return false

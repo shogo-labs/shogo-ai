@@ -4549,6 +4549,16 @@ export class MetalWarmPool {
    * restores the durable copy, not `conflict/`.
    */
   repoDurable(a: AssignedVm): boolean {
+    // A published runtime has no repo to make durable and never produces one:
+    // `saveRepoInner` returns before exporting for `published:` ids (its source
+    // is the project's read-only copy, hydrated from `{id}/project-src.tar.gz`),
+    // so `repoExportedHeadSha` can never catch up with the HEAD the guest still
+    // reports and the comparison below is unsatisfiable for the class. Every
+    // published VM was therefore re-refused on every sweep — 606/h flat, the
+    // same set, forever (SHO-651 follow-up). Its durable state is the
+    // published-data archive that `suspend()` exports, which is also the
+    // judgement `storeRepoBytes` already makes for this class.
+    if (publishedSourceId(a.projectId)) return true
     // Nothing to lose: the guest reports no commits at all, so its files are
     // the source backup's already. This holds whatever the lineage says — an
     // untrusted VM that never made a commit is not a risk to stop.
@@ -6143,7 +6153,27 @@ export class MetalWarmPool {
       // DIFFERENT metal machine (snapshot miss) still cold-hydrates real source.
       // Best-effort — the snapshot below is the primary cross-host resume path.
       let finalBackupFailed = false
-      if (!untouchedPrewarm) {
+      if (!untouchedPrewarm && publishedSourceId(a.projectId)) {
+        // A published runtime's ONLY durable write is its writable state. Its
+        // source is the read-only project copy it hydrated from, so every export
+        // inside the branch below is a no-op for this class: the repo (`:4333`),
+        // the source backup and the writable-state backup all return before
+        // touching the guest, and home state is ineligible (`homeStateEligible`).
+        // The published-data export was the last thing in that branch, so the
+        // repo gate it sat behind — one this class can never satisfy — skipped
+        // the single write that mattered. Run it here instead, before the
+        // stale-rootfs gate, and let a failure count: on a superseded rootfs the
+        // archive is the only copy of those writes.
+        await this.exportPublishedData(a).catch((err) => {
+          finalBackupFailed = true
+          metrics.inc(M.publishedDataExportFailing)
+          console.error(
+            `[pool] published-data export for ${a.publishedSubdomain ?? a.projectId} failed on suspend ` +
+              `(the archive is the only copy if this snapshot cannot be pushed):`,
+            err?.message ?? err,
+          )
+        })
+      } else if (!untouchedPrewarm) {
         // The repo goes FIRST because it is the only step that can make a
         // non-durable HEAD durable. If it cannot, this suspend is going to be
         // REFUSED (SHO-442), and every step after it — data, home, source, the

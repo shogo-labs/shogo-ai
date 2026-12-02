@@ -11,12 +11,23 @@
  * `MAX_SCAN` vectors.
  *
  * Embeddings come from the local LLM server when `LOCAL_LLM_BASE_URL` and
- * `LOCAL_EMBEDDING_MODEL` are set, otherwise OpenAI when `OPENAI_API_KEY`
- * is set. Without either, semantic search is unavailable and "ask" falls
- * back to keyword search for its sources.
+ * `LOCAL_EMBEDDING_MODEL` are set, otherwise OpenAI when a key is configured.
+ * The OpenAI key is resolved through `getNativeProviderApiKeySync('openai')`
+ * on every batch, so a key rotated in admin → Model catalog → Provider keys
+ * applies on the next tick instead of needing a redeploy (SHO-664). Without
+ * either provider, semantic search is unavailable and "ask" falls back to
+ * keyword search for its sources.
  */
 
+import { createHash } from 'node:crypto'
 import { prisma } from '../lib/prisma'
+import {
+  describeProviderError,
+  isRetryableProviderError,
+  parseProviderErrorBody,
+  type ProviderErrorInfo,
+} from '../lib/provider-error'
+import { getNativeProviderApiKeySync } from './provider-credentials.service'
 import { homeRegionWorkspaceWhere } from '../lib/region'
 import { notHostedWorkspaceWhere } from '../lib/hosted-workspace'
 import { MESSAGE_INCLUDE, serializeMessage, ConversationError } from './conversation.service'
@@ -67,6 +78,7 @@ export function _resetEmbeddingFailuresForTests(): void {
 }
 
 async function postEmbeddings(
+  provider: string,
   url: string,
   headers: Record<string, string>,
   body: { model: string; dimensions?: number },
@@ -78,13 +90,52 @@ async function postEmbeddings(
     body: JSON.stringify({ ...body, input }),
     signal: AbortSignal.timeout(30_000),
   })
-  if (!res.ok) throw new Error(`Embedding request failed (${res.status})`)
+  if (!res.ok) {
+    const info = parseProviderErrorBody(await res.text().catch(() => ''))
+    throw new EmbeddingProviderError({ status: res.status, provider, info })
+  }
   const json: any = await res.json()
   const data: any[] = Array.isArray(json?.data) ? json.data : []
   return data
     .slice()
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
     .map((d) => (Array.isArray(d.embedding) ? d.embedding.map(Number) : []))
+}
+
+/**
+ * A provider rejected an embedding request. Carries the provider's own
+ * `type`/`code` (e.g. `429 billing_not_active`) instead of just the status, so
+ * the indexer can tell a dead key from a rate limit and say which in the log,
+ * and the message is safe to log — it never contains the key (SHO-664).
+ */
+export class EmbeddingProviderError extends Error {
+  /** `429 billing_not_active`, for the log line and the pause reason. */
+  readonly label: string
+  readonly status: number
+  readonly type: string | null
+  readonly code: string | null
+  readonly provider: string
+  /** 401/403 and a quota/billing 429 are false: retrying cannot succeed. */
+  readonly retryable: boolean
+
+  constructor(opts: { status: number; provider: string; info: ProviderErrorInfo }) {
+    const label = describeProviderError(opts.status, opts.info)
+    super(`Embedding request failed (${label})${opts.info.message ? `: ${opts.info.message}` : ''}`)
+    this.name = 'EmbeddingProviderError'
+    this.label = label
+    this.status = opts.status
+    this.type = opts.info.type
+    this.code = opts.info.code
+    this.provider = opts.provider
+    this.retryable = isRetryableProviderError(opts.status, opts.info)
+  }
+}
+
+const OPENAI_EMBEDDINGS_URL = 'https://api.openai.com/v1/embeddings'
+
+/** Resolved per call, so an admin key rotation applies on the next batch (SHO-664). */
+function openaiEmbeddingKey(): string | null {
+  return getNativeProviderApiKeySync('openai')
 }
 
 export function embeddingProvider(): EmbeddingProvider | null {
@@ -94,17 +145,35 @@ export function embeddingProvider(): EmbeddingProvider | null {
   if (localBase && localModel) {
     const url = `${localBase.replace(/\/$/, '')}/v1/embeddings`
     const dims = process.env.LOCAL_EMBEDDING_DIMENSIONS ? parseInt(process.env.LOCAL_EMBEDDING_DIMENSIONS, 10) : undefined
-    return { model: localModel, embed: (texts) => postEmbeddings(url, {}, { model: localModel, dimensions: dims }, texts) }
+    return { model: localModel, embed: (texts) => postEmbeddings('local', url, {}, { model: localModel, dimensions: dims }, texts) }
   }
-  const key = process.env.OPENAI_API_KEY
-  if (key) {
-    const model = process.env.CHANNELS_EMBEDDING_MODEL || 'text-embedding-3-small'
-    return {
-      model,
-      embed: (texts) => postEmbeddings('https://api.openai.com/v1/embeddings', { authorization: `Bearer ${key}` }, { model }, texts),
-    }
+  if (!openaiEmbeddingKey()) return null
+  const model = process.env.CHANNELS_EMBEDDING_MODEL || 'text-embedding-3-small'
+  return {
+    model,
+    // Read inside embed() rather than captured above: the indexer holds one
+    // provider across up to 25 batches, and a rotation must land mid-pass.
+    embed: (texts) => {
+      const key = openaiEmbeddingKey()
+      if (!key) throw new Error('OpenAI embeddings key is not configured')
+      return postEmbeddings('openai', OPENAI_EMBEDDINGS_URL, { authorization: `Bearer ${key}` }, { model }, texts)
+    },
   }
-  return null
+}
+
+/**
+ * A short, non-reversible fingerprint of whatever the embedding provider would
+ * use. The indexer's backoff is keyed to it: when an admin rotates the key the
+ * fingerprint changes and indexing resumes on the next tick, without anyone
+ * waiting out the pause (SHO-664). Never derived from, and never carrying, the
+ * key itself outside this hash.
+ */
+export function embeddingKeyFingerprint(): string | null {
+  const localBase = process.env.LOCAL_LLM_BASE_URL
+  const localModel = process.env.LOCAL_EMBEDDING_MODEL
+  const secret = localBase && localModel ? `${localBase}|${localModel}` : openaiEmbeddingKey()
+  if (!secret) return null
+  return createHash('sha256').update(secret).digest('hex').slice(0, 12)
 }
 
 /** The text a message is embedded and cited by: body, then attachment names and file text. */
