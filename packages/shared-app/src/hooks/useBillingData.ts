@@ -40,6 +40,17 @@ export interface EffectiveBalance {
 
 export type PlanSource = "subscription" | "grant" | "free"
 
+/**
+ * Why the 7-day trial cannot be started on this workspace (SHO-662). The
+ * server collapses every risk rule into `risk_review`; the internal `detail`
+ * never leaves the API.
+ */
+export type TrialIneligibleReason =
+  | "plan_not_eligible"
+  | "already_used"
+  | "existing_subscription"
+  | "risk_review"
+
 /** An invoiced-but-unpaid on-demand usage block (overage is paused until it's paid). */
 export interface OveragePaymentPending {
   amountUsd: number
@@ -65,8 +76,9 @@ export interface UsageWindows {
 }
 
 /**
- * Signup promo credit as reported by workspace-plan. Spendable on the models the
- * workspace's plan allows (economy tier on Free and Basic).
+ * Credit-balance fields. Named for the promo balance this used to be; the money
+ * is Shogo credit now (see `ShogoCreditView`) and this name only survives as the
+ * deprecated `promoCredit` alias's type.
  */
 export interface PromoCreditView {
   /** Spendable now. 0 once expired. */
@@ -79,6 +91,19 @@ export interface PromoCreditView {
   emailVerified: boolean
   /** Credit that unlocks on email verification (0 when verified or none held). */
   pendingVerificationUsd: number
+}
+
+/**
+ * Shogo credit: the workspace's bonus usage credit (SHO-572). It replaced the
+ * signup-only promo balance — the $10 signup credit and learn.shogo.ai rewards
+ * are the same money now — and it pays for **Hoshi models only**.
+ */
+export interface ShogoCreditView extends PromoCreditView {
+  /**
+   * True when the credit can only be spent on Hoshi models. Always true today;
+   * read it rather than hardcoding the rule in a component.
+   */
+  hoshiOnly?: boolean
 }
 
 export interface BillingDataState {
@@ -114,10 +139,20 @@ export interface BillingDataState {
   // Rolling 5-hour + weekly usage windows (time-gated "unlimited"). Undefined
   // until the workspace-plan endpoint resolves.
   usageWindows: UsageWindows | undefined
-  /** Signup promo credit. Undefined until workspace-plan resolves. */
+  /** Shogo credit. Undefined until workspace-plan resolves. */
+  shogoCredit: ShogoCreditView | undefined
+  /**
+   * @deprecated Alias of `shogoCredit`, kept for callers written before the
+   * rename. Read `shogoCredit`.
+   */
   promoCredit: PromoCreditView | undefined
   /** The workspace can start the 7-day free trial (card required). */
   trialEligible: boolean
+  /**
+   * Why the trial is unavailable — `already_used`, `existing_subscription`,
+   * `risk_review` or `plan_not_eligible` (SHO-662). Null while eligible.
+   */
+  trialIneligibleReason: TrialIneligibleReason | null
   /** When the current trial ends (ISO), only while `status === 'trialing'`. */
   trialEndsAt: string | null
   /**
@@ -179,11 +214,14 @@ export function useBillingData(
   // UI as the current plan.
   const [effectivePlan, setEffectivePlan] = useState<{ planId: string; source: PlanSource } | null>(null)
   const [usageWindows, setUsageWindows] = useState<UsageWindows | undefined>(undefined)
-  const [promoCredit, setPromoCredit] = useState<PromoCreditView | undefined>(undefined)
+  const [shogoCredit, setShogoCredit] = useState<ShogoCreditView | undefined>(undefined)
   // Plan-gated chat attachment cap (SHO-370). `undefined` until the plan
   // resolves; callers fall back to the paid cap so a slow fetch never blocks.
   const [chatAttachmentBytes, setChatAttachmentBytes] = useState<number | undefined>(undefined)
   const [trial, setTrial] = useState<{ eligible: boolean; endsAt: string | null }>({ eligible: false, endsAt: null })
+  // Why the trial is refused, when it is (SHO-662). `undefined` until the plan
+  // resolves; null when eligible.
+  const [trialIneligibleReason, setTrialIneligibleReason] = useState<TrialIneligibleReason | null>(null)
   // Most seats a trial may hold (SHO-422). `undefined` until the plan resolves.
   const [trialMaxSeats, setTrialMaxSeats] = useState<number | undefined>(undefined)
   // `null` = not yet loaded. Kept separate from `effectivePlan` so callers
@@ -221,9 +259,12 @@ export function useBillingData(
           planId?: string
           source?: PlanSource
           usageWindows?: UsageWindows
+          shogoCredit?: ShogoCreditView
+          /** Deprecated alias of `shogoCredit`. */
           promoCredit?: PromoCreditView
           limits?: { chatAttachmentBytes?: number; trialMaxSeats?: number }
           trialEligible?: boolean
+          trialIneligibleReason?: TrialIneligibleReason | null
           trialEndsAt?: string | null
           paidTier?: boolean
           overagePaymentPending?: boolean
@@ -241,7 +282,10 @@ export function useBillingData(
               source: (data.source as PlanSource) ?? (data.planId === "free" ? "free" : "subscription"),
             })
             if (data.usageWindows) setUsageWindows(data.usageWindows as UsageWindows)
-            if (data.promoCredit) setPromoCredit(data.promoCredit as PromoCreditView)
+            // `shogoCredit` is the current field; `promoCredit` is the
+            // one-release alias an older API still sends.
+            const credit = data.shogoCredit ?? data.promoCredit
+            if (credit) setShogoCredit(credit as ShogoCreditView)
             if (typeof data.limits?.chatAttachmentBytes === "number") {
               setChatAttachmentBytes(data.limits.chatAttachmentBytes)
             }
@@ -249,6 +293,7 @@ export function useBillingData(
               setTrialMaxSeats(data.limits.trialMaxSeats)
             }
             setTrial({ eligible: !!data.trialEligible, endsAt: data.trialEndsAt ?? null })
+            setTrialIneligibleReason(data.trialEligible ? null : data.trialIneligibleReason ?? null)
             if (typeof data.paidTier === "boolean") setPaidTier(data.paidTier)
             setOveragePayment(
               data.overagePaymentPending
@@ -496,9 +541,11 @@ export function useBillingData(
     effectivePlanId,
     planSource,
     usageWindows: liveUsageWindows,
-    promoCredit,
+    shogoCredit,
+    promoCredit: shogoCredit,
     chatAttachmentBytes: chatAttachmentBytes ?? DEFAULT_CHAT_ATTACHMENT_BYTES,
     trialEligible: trial.eligible,
+    trialIneligibleReason,
     trialEndsAt: trial.endsAt,
     trialMaxSeats,
   }

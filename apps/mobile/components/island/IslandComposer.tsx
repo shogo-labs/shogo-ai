@@ -20,7 +20,10 @@ export function fileRefsFromFileList(bridge: IslandBridge, files: FileList | Fil
   const out: IslandFileRef[] = []
   for (const file of Array.from(files ?? [])) {
     const path = bridge.getPathForFile(file)
-    if (path) out.push({ path, name: file.name, type: file.type })
+    // The `File` rides along so the island can stream these bytes to the
+    // runtime itself; a path alone would make the main process read the whole
+    // file into a data URL (SHO-627).
+    if (path) out.push({ path, name: file.name, type: file.type, size: file.size, file })
   }
   return out
 }
@@ -183,7 +186,7 @@ export const IslandComposer = forwardRef<
           accessibilityLabel="Attach files"
           className="flex-row items-center gap-1"
         >
-          <Paperclip size={12} color="#a1a1aa" />
+          <Paperclip className="text-muted-foreground" size={12} />
           <Text className="text-[10px] text-zinc-400">Attach</Text>
         </Pressable>
         <input

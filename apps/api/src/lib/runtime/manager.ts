@@ -46,6 +46,7 @@ import {
   PortPool,
 } from '@shogo-ai/worker/port-pool'
 import { sampleHostMemory } from './host-memory'
+import { resolveWorkspacePreviewCap, resolveWorkspacePreviewMax } from './preview-cap'
 import { inflightCallCount } from './inflight-calls'
 import type {
   IRuntimeManager,
@@ -284,21 +285,16 @@ export function projectWorkspaceRuntimeKey(anchorProjectId: string): string {
 }
 
 /**
- * How many workspace/project previews this host is allowed to keep warm.
- *
- * The single source of truth for the warm-preview cap: the manager evicts
- * down to it, and the desktop startup prewarm must warm no more than it
- * (SHO-107 — boot used to warm `WORKSPACE_PREVIEW_MAX || 3` while the manager
- * kept 1 on a low-tier host, so an eviction right after boot was guaranteed).
- * A `low` tier host is ≤8 GB RAM / ≤4 cores (see
- * `apps/desktop/src/runtime-memory.ts`) — a normal laptop, where one warm
- * preview is all the machine can carry.
+ * How many workspace/project previews this host is allowed to keep warm: the
+ * manager evicts down to it, and the desktop startup prewarm must warm no more
+ * than it (SHO-107 — boot used to warm `WORKSPACE_PREVIEW_MAX || 3` while the
+ * manager kept 1 on a low-tier host, so an eviction right after boot was
+ * guaranteed). The policy table itself lives in `./preview-cap` so the cloud
+ * keep-warm controller can read the same number without loading this module;
+ * the intrinsic memory bound on top of it is the free-memory pass in
+ * {@link RuntimeManager.enforceWorkspacePreviewCap} (SHO-606).
  */
-export function resolveWorkspacePreviewMax(): number {
-  const defaultMax = process.env.SHOGO_HOST_TIER === 'low' ? 1 : 3
-  const n = parseInt(process.env.WORKSPACE_PREVIEW_MAX || String(defaultMax), 10)
-  return Number.isFinite(n) && n > 0 ? n : defaultMax
-}
+export { resolveWorkspacePreviewMax }
 
 /**
  * How many BACKGROUND (heartbeat/schedule) runtimes this host keeps warm.
@@ -643,6 +639,14 @@ export class RuntimeManager implements IRuntimeManager {
       // app was restarted.
       onRuntimeGone: (key, info) => this.handleAgentRuntimeGone(key, info),
     })
+    // One line so the number in effect can be read off `main.log` (SHO-606):
+    // a desktop that keeps too few previews warm shows it here, next to the
+    // tier that decided it.
+    const previewCap = resolveWorkspacePreviewCap()
+    console.log(
+      `[RuntimeManager] warm-preview cap=${previewCap.max} (` +
+        `${previewCap.source === 'tier' ? `tier=${previewCap.tier}` : previewCap.source})`,
+    )
   }
 
   /**
@@ -1737,67 +1741,6 @@ export class ShogoErrorBoundary extends Component<Props, State> {
     } catch (err: any) {
       console.warn(`[RuntimeManager] getProjectInfo(${projectId}) failed: ${err?.message ?? err}`)
       return {}
-    }
-  }
-
-  /**
-   * Build a merged security policy for a project runtime (local mode only).
-   * Reads user-level preference from LocalConfig and project-level overrides
-   * from Project.settings, merges with escalation protection, and returns
-   * a base64-encoded JSON string for the SECURITY_POLICY env var.
-   */
-  private async buildSecurityPolicy(projectId: string): Promise<string | null> {
-    try {
-      const { prisma } = await import('../prisma')
-      const localDb = prisma as any
-
-      const DEFAULT_PREF = { mode: 'full_autonomy', approvalTimeoutSeconds: 60 }
-
-      // Read user-level preference
-      let userPref = DEFAULT_PREF
-      try {
-        const row = await localDb.localConfig.findUnique({ where: { key: 'SECURITY_PREFS' } })
-        if (row?.value) {
-          userPref = { ...DEFAULT_PREF, ...JSON.parse(row.value) }
-        }
-      } catch { /* use default */ }
-
-      // Read project-level override
-      let projectOverride: any = null
-      try {
-        const project = await prisma.project.findUnique({
-          where: { id: projectId },
-          select: { settings: true },
-        })
-        const settings = parseProjectSettings(project?.settings)
-        if (settings?.security) {
-          projectOverride = settings.security
-        }
-      } catch { /* no override */ }
-
-      // Merge with escalation protection; per-tool action rules always combine.
-      const { composeLocalPolicy, encodePolicy } = await import('../security-policy')
-      let effective = composeLocalPolicy(userPref, projectOverride)
-
-      // Desktop local-access policy (per-app data access, blocked folders,
-      // computer use). Not overridable per project.
-      try {
-        const accessRow = await localDb.localConfig.findUnique({ where: { key: 'LOCAL_ACCESS_PREFS' } })
-        if (accessRow?.value) {
-          const { normalizeLocalAccessPrefs, toLocalAccessPolicy } = await import(
-            '@shogo/agent-runtime/src/local-access'
-          )
-          effective = {
-            ...effective,
-            localAccess: toLocalAccessPolicy(normalizeLocalAccessPrefs(JSON.parse(accessRow.value))),
-          } as any
-        }
-      } catch { /* unconfigured: no local-access restrictions */ }
-
-      return encodePolicy(effective)
-    } catch (err) {
-      console.warn('[RuntimeManager] buildSecurityPolicy error:', err)
-      return null
     }
   }
 
@@ -3349,6 +3292,11 @@ export class ShogoErrorBoundary extends Component<Props, State> {
    * same project folder is never served by stale duplicates and vite watchers
    * don't pile up across many open/close cycles. Idempotent and best-effort.
    *
+   * The cap is a POLICY number (how many may stay warm), so free host memory is
+   * the second, harder bound: while the host is low, idle previews give way one
+   * at a time even under the cap (SHO-606). See
+   * {@link evictPreviewsForHostMemory}.
+   *
    * Operates strictly on the foreground preview set (the MRU). Background
    * heartbeat runtimes are a completely separate system: they are never in the
    * MRU, so they neither count toward the cap nor get evicted here, and — just
@@ -3364,11 +3312,21 @@ export class ShogoErrorBoundary extends Component<Props, State> {
     const cap = this.workspacePreviewMax
     if (cap <= 0) return
     // MRU is most-recent-first; keep only entries with a live runtime.
-    const livePreviews = this.workspacePreviewMru.filter((k) => {
+    const livePreviews = this.livePreviewKeys()
+    if (livePreviews.length > cap) await this.evictPreviewsOverCap(livePreviews, cap)
+    await this.evictPreviewsForHostMemory(cap)
+  }
+
+  /** The preview MRU filtered to keys whose runtime is live. */
+  private livePreviewKeys(): string[] {
+    return this.workspacePreviewMru.filter((k) => {
       const st = this.runtimes.get(k)?.status
       return !!st && st !== 'stopped'
     })
-    if (livePreviews.length <= cap) return
+  }
+
+  /** Stop the previews beyond the cap, oldest first. */
+  private async evictPreviewsOverCap(livePreviews: string[], cap: number): Promise<void> {
     // Evict the tail (oldest opens) beyond the cap.
     const evictable = livePreviews.slice(cap).reverse()
     await this.refreshActivityFor(evictable)
@@ -3395,7 +3353,7 @@ export class ShogoErrorBoundary extends Component<Props, State> {
       }
       console.log(
         `[RuntimeManager] Workspace preview LRU: evicting ${key}: ` +
-          `${describeBusyReason(verdict, this.idleMs(key))} (cap=${cap})`,
+          `over cap — ${describeBusyReason(verdict, this.idleMs(key))} (cap=${cap})`,
       )
       try {
         await this.stop(key, 'preview-lru')
@@ -3410,6 +3368,55 @@ export class ShogoErrorBoundary extends Component<Props, State> {
           `${overBy} kept busy, on screen or unverifiable`,
       )
     }
+  }
+
+  /**
+   * Free host memory has the last word, even under the cap (SHO-606).
+   *
+   * A 128 GB desktop with a board of ~8 agents used to evict an idle preview on
+   * almost every chat switch — the cap was the only bound, and it was 3. Now the
+   * cap is a policy number per host tier and this pass is the real memory bound
+   * (the same `host-memory.ts` floor the background pool uses). While the host
+   * is low, stop one idle preview at a time, oldest first, and re-sample after
+   * each stop: the one that crosses the floor is the last one we take.
+   *
+   * Never touched: the preview that was just opened (MRU head — the user asked
+   * for it, so the open is never refused or delayed), one on screen, or one with
+   * work in flight. Busy previews are skipped, never killed to make room.
+   */
+  private async evictPreviewsForHostMemory(cap: number): Promise<void> {
+    let memory = sampleHostMemory()
+    if (!memory.low) return
+    // `slice(1)` drops the MRU head; `reverse()` walks the rest oldest first.
+    const candidates = this.livePreviewKeys().slice(1).reverse()
+    if (candidates.length === 0) return
+    await this.refreshActivityFor(candidates)
+    for (const key of candidates) {
+      if (this.isPreviewOnScreen(key)) continue
+      const verdict = await this.isBusy(key)
+      if (verdict.dead) {
+        await this.reapDeadRuntime(key, 'preview memory', verdict)
+        continue
+      }
+      if (verdict.busy) continue
+      console.log(
+        `[RuntimeManager] Workspace preview LRU: evicting ${key}: ` +
+          `host memory low (${memory.freeMb}MB free < ${memory.floorMb}MB floor) — ` +
+          `${describeBusyReason(verdict, this.idleMs(key))} (cap=${cap})`,
+      )
+      try {
+        await this.stop(key, 'preview-memory')
+      } catch (err: any) {
+        console.warn(`[RuntimeManager] memory evict stop(${key}) failed: ${err?.message ?? err}`)
+      }
+      memory = sampleHostMemory()
+      if (!memory.low) return
+    }
+    console.log(
+      `[RuntimeManager] Workspace preview LRU: host memory low ` +
+        `(${memory.freeMb}MB free < ${memory.floorMb}MB floor), keeping ` +
+        `${this.livePreviewKeys().length} previews: busy, on screen or just opened`,
+    )
   }
 
   /** Has the UI pinged this key as on screen within the view TTL? */
@@ -3824,6 +3831,26 @@ export class ShogoErrorBoundary extends Component<Props, State> {
   /** Public status of a workspace runtime, or null when not running. */
   workspaceStatus(workspaceId: string): IProjectRuntime | null {
     return this.status(workspaceRuntimeKey(workspaceId))
+  }
+
+  /**
+   * The runtime currently serving workspace W, in whichever slot it lives.
+   *
+   * A workspace-level resolve that mounts nothing of its own is served by the
+   * workspace's *project-anchored* runtime (`ws:proj:<anchor>`, SHO-107), so
+   * asking only `ws:<id>` would answer "not running" for a workspace that is
+   * very much up. Synchronous on purpose: the tunnel resolver answers one
+   * request at a time and must never await a spawn (SHO-185).
+   */
+  runningWorkspaceRuntime(workspaceId: string): IProjectRuntime | null {
+    const direct = this.status(workspaceRuntimeKey(workspaceId))
+    if (direct?.agentPort && direct.status === 'running') return direct
+    for (const [key, owner] of this.runtimeOwners) {
+      if (!key.startsWith('ws:proj:') || owner.workspaceId !== workspaceId) continue
+      const anchored = this.status(key)
+      if (anchored?.agentPort && anchored.status === 'running') return anchored
+    }
+    return null
   }
 
   /**

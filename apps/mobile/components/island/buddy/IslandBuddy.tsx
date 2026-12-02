@@ -1,38 +1,33 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
-import { useEffect, useLayoutEffect, useRef } from "react"
-import { View } from "react-native"
-import { BUDDY_ASPECT, type BuddyState } from "./engine"
-import type { BuddyLook } from "./look"
+import { useEffect, useRef } from "react"
+import { Animated, Easing, Platform, View } from "react-native"
+import { BUDDY_ASPECT, type BuddyState } from "./buddy-state"
+import type { BuddyPresetId, BuddyLook } from "./look"
 import { ShogoBuddy, type ShogoBuddyHandle } from "./ShogoBuddy"
 
-/** How the buddy arrives when its island mode mounts.
- * - `logo`: rest as the Shogo mark.
- * - `fold`: the character folds back into the mark (the island just closed).
- * - `unfold`: the mark unfolds into the character (the island just opened).
- * - `appear`: the character pops in with no mark to come from.
- * - `character`: already the character, no entrance. */
+/** How the buddy arrives when its island mode mounts. The renders have no
+ * mark-to-character morph, so every entrance is the same short fade. */
 export type IslandBuddyEntrance = "logo" | "fold" | "unfold" | "appear" | "character"
 
-/** The body is about two thirds of the canvas width. */
+/** The character is about two thirds of the frame width; the rest is transparent. */
 const BODY_OF_CANVAS = 0.66
 
 /**
  * A Shogo buddy sized by its body diameter and centred in a box, for the
- * island's wings and header. The canvas is taller than the body (room for
- * the antenna and particles) and may spill out above the box.
+ * island's wings and header. The frame is square and transparent, so it may
+ * spill past the box without clipping the character.
  */
 export function IslandBuddy({
   body,
   width,
   height,
   state,
-  color,
+  preset,
   look,
+  color: _color,
   entrance,
-  peek = false,
-  followPointer = false,
   reducedMotion,
 }: {
   /** Body diameter in px. */
@@ -40,67 +35,41 @@ export function IslandBuddy({
   width: number
   height: number
   state: BuddyState
-  color: string
-  look: BuddyLook
-  /** Read once, when this buddy mounts. */
-  entrance: IslandBuddyEntrance
-  /** While true the resting mark ripples and turns toward the pointer. */
+  preset?: BuddyPresetId
+  look?: Partial<BuddyLook> | BuddyPresetId | null
+  /** Kept for call sites that used to tint the drawn body; the renders are fixed. */
+  color?: string
+  /** Kept for the island's idle rest; the renders have no pointer-following eyes. */
   peek?: boolean
   followPointer?: boolean
+  /** Read once, when this buddy mounts. */
+  entrance: IslandBuddyEntrance
   reducedMotion: boolean
 }) {
   const ref = useRef<ShogoBuddyHandle>(null)
   const size = Math.round(body / BODY_OF_CANVAS)
-  const canvasHeight = size * BUDDY_ASPECT
-  // The engine centres the body half a body-width above the canvas bottom.
-  const top = height / 2 - (canvasHeight - size * 0.5)
-
-  // Before the first paint, so the mark never flashes as the character.
-  useLayoutEffect(() => {
-    const buddy = ref.current
-    if (!buddy) return
-    switch (entrance) {
-      case "logo":
-        buddy.engine.showLogo(true)
-        break
-      case "fold":
-        buddy.engine.showLogo(false)
-        buddy.toLogo()
-        break
-      case "unfold":
-        buddy.engine.showLogo(true)
-        buddy.fromLogo()
-        break
-      case "appear":
-        buddy.engine.showLogo(false)
-        if (!reducedMotion) buddy.appear()
-        break
-      case "character":
-        buddy.engine.showLogo(false)
-        break
-    }
-    // Entrance only plays on mount.
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const frameHeight = size * BUDDY_ASPECT
+  const top = height / 2 - frameHeight / 2
+  const fade = useRef(new Animated.Value(entrance === "character" || entrance === "logo" ? 1 : 0)).current
 
   useEffect(() => {
-    if (peek) ref.current?.engine.logoPeek()
-  }, [peek])
+    if (entrance === "character" || entrance === "logo" || reducedMotion) {
+      fade.setValue(1)
+      return
+    }
+    Animated.timing(fade, {
+      toValue: 1,
+      duration: 220,
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: Platform.OS !== "web",
+    }).start()
+  }, [entrance, fade, reducedMotion])
 
   return (
     <View pointerEvents="none" style={{ width, height }}>
-      <View style={{ position: "absolute", left: (width - size) / 2, top }}>
-        <ShogoBuddy
-          ref={ref}
-          size={size}
-          state={state}
-          color={color}
-          look={look}
-          logoStyle="mosaic"
-          mini
-          followPointer={followPointer}
-          reducedMotion={reducedMotion}
-        />
-      </View>
+      <Animated.View style={{ position: "absolute", left: (width - size) / 2, top, opacity: fade }}>
+        <ShogoBuddy ref={ref} size={size} state={state} preset={preset} look={look} reducedMotion={reducedMotion} />
+      </Animated.View>
     </View>
   )
 }

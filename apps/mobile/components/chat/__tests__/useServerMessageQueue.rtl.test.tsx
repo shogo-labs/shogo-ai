@@ -266,6 +266,44 @@ describe("useServerMessageQueue", () => {
     expect(turns).toEqual([])
   })
 
+  /**
+   * SHO-627: a queued attachment that is already on the runtime is a reference
+   * (`savedPath`). Without carrying it through the queue's `parts` column the
+   * row would come back as an inline file and the turn would upload the bytes
+   * again — or, for an island drop, have none to upload at all.
+   */
+  test("a queued attachment keeps its workspace reference through the parts column", async () => {
+    reset()
+    render(<Probe isStreaming />)
+
+    await act(async () => {
+      await queueApi!.enqueue({
+        content: "with a file",
+        body: { text: "with a file" },
+        files: [
+          {
+            dataUrl: "http://x.test/agent/workspace/download/files/a.bin",
+            name: "a.bin",
+            type: "application/octet-stream",
+            savedPath: "files/a.bin",
+          },
+        ],
+      })
+    })
+
+    const parts = JSON.parse(collection.all[0]!.parts!) as Array<Record<string, unknown>>
+    const filePart = parts.find((part) => part.type === "file")!
+    expect(filePart.savedPath).toBe("files/a.bin")
+    expect(filePart.url).toBe("http://x.test/agent/workspace/download/files/a.bin")
+
+    // And reading the row back rebuilds the same reference, not a bare data URL.
+    expect(queueApi!.queuedMessages[0]!.files?.[0]).toMatchObject({
+      name: "a.bin",
+      savedPath: "files/a.bin",
+      dataUrl: "http://x.test/agent/workspace/download/files/a.bin",
+    })
+  })
+
   test("deleting a row this window enqueued is not a turn starting", async () => {
     reset()
     render(<Probe isStreaming={false} />)

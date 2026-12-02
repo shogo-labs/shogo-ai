@@ -14,7 +14,8 @@
  */
 
 import { maskMarkdownCode, workspaceMediaPath } from '../lib/chat-attachments'
-import { MAX_CONVERSATION_FILE_BYTES, conversationFileUrl } from '../lib/conversation-files'
+import { conversationFileUrl } from '../lib/conversation-files'
+import { formatUploadLimit, uploadLimitBytes } from '../lib/upload-limits'
 import { storeAgentAttachment } from './agent-attachments'
 
 const MARKDOWN_MEDIA_RE = /!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)((?:\s+"[^"\n]*")?)\s*\)/g
@@ -40,6 +41,27 @@ export interface ReplyMediaResult {
   text: string
   uploaded: number
   errors: string[]
+}
+
+/**
+ * The response body, but it fails instead of writing past the reply budget.
+ *
+ * A transport that declares no `content-length` is the reason this exists: the
+ * old code buffered first and checked after, and the writer here renames a temp
+ * file into place whatever its size, so an unchecked stream would store a file
+ * the budget refused.
+ */
+function withoutOverflow(body: ReadableStream<Uint8Array>, limit: number): ReadableStream<Uint8Array> {
+  let seen = 0
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        seen += chunk.byteLength
+        if (seen > limit) throw new Error('over the 50 MB reply budget')
+        controller.enqueue(chunk)
+      },
+    }),
+  )
 }
 
 export async function publishReplyMedia(input: ReplyMediaInput): Promise<ReplyMediaResult> {
@@ -69,17 +91,19 @@ export async function publishReplyMedia(input: ReplyMediaInput): Promise<ReplyMe
         continue
       }
       const declared = Number(response.headers.get('content-length') || 0)
-      if (declared > MAX_CONVERSATION_FILE_BYTES) {
-        errors.push(`${path}: larger than 50 MB`)
+      const perFileLimit = uploadLimitBytes('agent-reply-media')
+      if (perFileLimit !== null && declared > perFileLimit) {
+        errors.push(`${path}: larger than ${formatUploadLimit(perFileLimit)}`)
         continue
       }
-      const data = new Uint8Array(await response.arrayBuffer())
-      if (!data.byteLength) {
-        errors.push(`${path}: empty file`)
-        continue
-      }
-      if (bytes + data.byteLength > MAX_REPLY_MEDIA_BYTES) {
+      const remaining = MAX_REPLY_MEDIA_BYTES - bytes
+      if (declared > remaining) {
         errors.push(`${path}: over the 50 MB reply budget`)
+        continue
+      }
+      const body = response.body
+      if (!body) {
+        errors.push(`${path}: empty file`)
         continue
       }
       const name = path.split('/').filter(Boolean).pop() || 'file'
@@ -88,9 +112,16 @@ export async function publishReplyMedia(input: ReplyMediaInput): Promise<ReplyMe
         conversationId: input.conversationId,
         agentRef: input.agentRef,
         messageId: input.messageId,
-        file: new File([data], name, { type: mediaType }),
+        // Streamed, not buffered: a reply's media has no ceiling in local mode,
+        // and the budget above is enforced by the writer as it goes.
+        file: {
+          name,
+          type: mediaType,
+          size: declared || undefined,
+          stream: () => withoutOverflow(body, remaining),
+        },
       })
-      bytes += data.byteLength
+      bytes += attachment.size
       // The fragment carries the file name: stored URLs have no extension, and
       // renderers read it to tell a video from an image.
       stored.set(path, `${conversationFileUrl(attachment)}#${encodeURIComponent(name)}`)

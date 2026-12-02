@@ -91,6 +91,15 @@ spec:
         autoscaling.knative.dev/min-scale: "2"
         autoscaling.knative.dev/max-scale: "10"
         autoscaling.knative.dev/target: "50"
+        # Keep the activator off the request path once a replica is Ready (SHO-506,
+        # same fix staging has carried since the 5-minute chat-stream cut): the
+        # activator imposes a hardcoded ~5-minute `defaultRequestTimeout` on
+        # in-flight requests that ignores the revision's `timeoutSeconds`, so every
+        # long-lived stream through this DomainMapping — a desktop tunnel, a chat
+        # turn, an SSE read — died at exactly 5:00 with `1006`/`UC`.
+        autoscaling.knative.dev/target-burst-capacity: "0"
+        autoscaling.knative.dev/scale-down-delay: "5m"
+        autoscaling.knative.dev/window: "60s"
     spec:
       serviceAccountName: api-service-account
       containers:
@@ -184,6 +193,12 @@ spec:
             # `shogo-published-data-${var.environment}`.
             - name: PUBLISH_DATA_BUCKET
               value: "shogo-published-data-production"
+            # Project bucket (SHO-491) — same production bucket the modern
+            # production-us overlay uses; this legacy all-in-one manifest points
+            # at the same cluster and the same publish buckets, so it must not
+            # be the one place the feature is silently off.
+            - name: S3_PROJECT_BUCKET
+              value: "shogo-project-buckets-production"
             - name: PUBLISH_DOMAIN
               value: "shogo.one"
             - name: BETTER_AUTH_URL
@@ -196,6 +211,29 @@ spec:
                 secretKeyRef:
                   name: cometly-config
                   key: COMETLY_API_KEY
+                  optional: true
+            # Meta Conversions API (SHO-611/SHO-635): server-side
+            # CompleteRegistration, StartTrial, Activated and Purchase, deduped
+            # against the pixel by `event_id`.
+            # Inert until the `meta-capi` secret exists — desktop, CI and a
+            # stack without it send nothing and log nothing.
+            - name: FB_PIXEL_ID
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: FB_PIXEL_ID
+                  optional: true
+            - name: META_CAPI_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: META_CAPI_ACCESS_TOKEN
+                  optional: true
+            - name: META_CAPI_TEST_EVENT_CODE
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: META_CAPI_TEST_EVENT_CODE
                   optional: true
             # User-browser-reachable frontend URL used to build links in
             # transactional emails (welcome, invites, billing, member-joined).
@@ -398,6 +436,24 @@ spec:
                   name: api-secrets
                   key: WHATSAPP_WEBHOOK_VERIFY_TOKEN
                   optional: true
+            # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Optional so
+            # the pod boots before the secrets exist; until all three are set the
+            # reward offer stays off. The redirect URI must be registered on the
+            # LinkedIn app's Auth tab.
+            - name: LINKEDIN_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_ID
+                  optional: true
+            - name: LINKEDIN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_SECRET
+                  optional: true
+            - name: LINKEDIN_REDIRECT_URI
+              value: "https://studio.shogo.ai/api/learn/linkedin/callback"
             - name: ZERNIO_API_KEY
               valueFrom:
                 secretKeyRef:

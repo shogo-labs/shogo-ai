@@ -67,6 +67,10 @@ mock.module('../../services/conversation-file-index', () => ({
 }))
 mock.module('../../services/conversation-semantic', () => ({
   embeddingProvider: () => ({ model: 'test', embed: async () => [] }),
+  // The worker keys its pause to the resolved key's fingerprint and checks the
+  // error type it throws (SHO-664); neither is under test here.
+  embeddingKeyFingerprint: () => 'test-fingerprint',
+  EmbeddingProviderError: class EmbeddingProviderError extends Error {},
   indexPendingMessages: async (_now?: Date, _batch?: number, windowMs?: number) => {
     state.indexCalls.push(windowMs ?? FULL_WINDOW_MS)
     return 0

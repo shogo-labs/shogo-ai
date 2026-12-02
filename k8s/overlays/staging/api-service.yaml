@@ -110,7 +110,9 @@ spec:
         # ─── Long-lived chat stream + WebSocket support ────────────────────
         # The desktop tunnel WebSocket bypasses Knative entirely via
         # api-tunnel-ingress.yaml (label-selector Service direct to the
-        # revision pod on :8012), so we don't need the activator pinned
+        # revision pod's app port, :8002 — not queue-proxy's :8012, so no
+        # response-start deadline cuts it and an idle tunnel is not counted
+        # as concurrency; SHO-565), so we don't need the activator pinned
         # on the data path for WS Upgrade survival.
         #
         # target-burst-capacity=0   Take the activator OUT of the request
@@ -283,6 +285,16 @@ spec:
             # `shogo-published-data-${var.environment}`.
             - name: PUBLISH_DATA_BUCKET
               value: "shogo-published-data-staging"
+            # Project object storage (SHO-491): the SDK bucket API
+            # (`shogo bucket`, /api/bucket/*) stores agent-produced media here
+            # instead of base64 in chat. MUST match
+            # `shogo-project-buckets-${var.environment}` in
+            # terraform/modules/object-storage. Public reads are served by the
+            # subdomain-router Worker at `cdn.<publish_domain>/<projectId>/<key>`
+            # (read-only PAR, `p/<projectId>/public/<key>` only) — the API's
+            # presigned GET is the path for private objects.
+            - name: S3_PROJECT_BUCKET
+              value: "shogo-project-buckets-staging"
             - name: PUBLISH_DOMAIN
               # MUST match `publish_domain` in terraform/environments/staging
               # ("staging.shogo.one"). This API uploads into the *staging*
@@ -388,6 +400,29 @@ spec:
                 secretKeyRef:
                   name: cometly-config
                   key: COMETLY_API_KEY
+                  optional: true
+            # Meta Conversions API (SHO-611/SHO-635): server-side
+            # CompleteRegistration, StartTrial, Activated and Purchase, deduped
+            # against the pixel by `event_id`.
+            # Inert until the `meta-capi` secret exists — desktop, CI and a
+            # stack without it send nothing and log nothing.
+            - name: FB_PIXEL_ID
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: FB_PIXEL_ID
+                  optional: true
+            - name: META_CAPI_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: META_CAPI_ACCESS_TOKEN
+                  optional: true
+            - name: META_CAPI_TEST_EVENT_CODE
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: META_CAPI_TEST_EVENT_CODE
                   optional: true
             - name: SHOGO_PUBLIC_API_URL
               value: "https://studio.staging.shogo.ai"
@@ -756,6 +791,24 @@ spec:
                   name: api-secrets
                   key: WHATSAPP_WEBHOOK_VERIFY_TOKEN
                   optional: true
+            # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Optional so
+            # the pod boots before the secrets exist; until all three are set the
+            # reward offer stays off. The redirect URI must be registered on the
+            # LinkedIn app's Auth tab.
+            - name: LINKEDIN_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_ID
+                  optional: true
+            - name: LINKEDIN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_SECRET
+                  optional: true
+            - name: LINKEDIN_REDIRECT_URI
+              value: "https://studio.staging.shogo.ai/api/learn/linkedin/callback"
             # OpenRouter key for the model-provider fallback. Every deploy job
             # writes it into api-secrets; without this reader the cloud never
             # saw it (SHO-453).

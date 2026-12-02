@@ -251,6 +251,12 @@ export const WorkspaceCollection = types
             limit: String(limit),
             offset: String(offset),
           })
+          // A caller may ask for a different order; when it does not, ask
+          // for newest-first rather than take whatever order the route
+          // happens to return (a local page with no ORDER BY comes back in
+          // primary-key order, which is how a reply that is on screen fell
+          // outside the page a turn-end paint compared against — SHO-328).
+          if (!params.has("orderBy")) params.set("orderBy", "createdAt:desc")
           const url = `${ENDPOINT}?${params.toString()}`
 
           const response = yield env.http.get<{
@@ -270,7 +276,14 @@ export const WorkspaceCollection = types
               }
             }
 
-            for (const item of response.data.items) {
+            // `all` is insertion order and this page may arrive in any
+            // order, so sort it newest-first before it lands in the map.
+            const pageItems = [...response.data.items].sort(
+              (a, b) =>
+                new Date(b?.createdAt ?? 0).getTime() -
+                new Date(a?.createdAt ?? 0).getTime(),
+            )
+            for (const item of pageItems) {
               const transformed = transformForMST(item)
               const id = transformed.id
               if (ownedByWrite(id, requestSeq)) continue
@@ -479,7 +492,7 @@ export const WorkspaceCollection = types
 // ============================================================================
 
 // Relation fields that expect IDs (safeReference)
-const relationFields = ["parent","children","projects","members","billingAccounts","invitations","inviteLinks","folders","subscriptions","courseEnrollments","instanceSubscription","usageWallets","usageEvents","liveSessionMeters","storageUsage","storageUsageDaily","starredProjects","integrationGrants","agentTasks","agentSchedules","workspaceEvents","eventSubscriptions","apiKeys","instances","meetings","meetingTemplates","voiceProjectConfigs","projectAgents","agentCostMetrics","budgetAlerts","modelExperiments","subagentModelOverrides","agentEvalResults","agentEvalSets","slackInstallation","grants","chatSessions","plans","modelVisibility","accessPolicies","accessAuditEvents","agentProfile","goals","proxyTurns","conversations","chatInstallations","mailDomains","mailboxes","mailSuppressions","boards","workItems","socialProfiles","socialAccounts","socialPosts","socialRelayedEvents","nativeApps","nativeAppCredentials","nativeReleases","socialConversations","socialMessages","socialComments","socialAutomations","socialAutomationRuns","rootSecrets","whatsappNumberBindings"]
+const relationFields = ["parent","children","projects","members","billingAccounts","invitations","inviteLinks","folders","subscriptions","courseEnrollments","instanceSubscription","usageWallets","usageEvents","shogoCreditGrants","liveSessionMeters","storageUsage","storageUsageDaily","starredProjects","integrationGrants","agentTasks","agentSchedules","workspaceEvents","eventSubscriptions","apiKeys","instances","meetings","meetingTemplates","voiceProjectConfigs","projectAgents","agentCostMetrics","budgetAlerts","modelExperiments","subagentModelOverrides","agentEvalResults","agentEvalSets","slackInstallation","grants","chatSessions","plans","modelVisibility","accessPolicies","accessAuditEvents","agentProfile","goals","proxyTurns","conversations","chatInstallations","mailDomains","mailboxes","mailSuppressions","boards","workItems","socialProfiles","socialAccounts","socialPosts","socialRelayedEvents","nativeApps","nativeAppCredentials","nativeReleases","socialConversations","socialMessages","socialComments","socialAutomations","socialAutomationRuns","rootSecrets","whatsappNumberBindings"]
 
 /**
  * Transform API response for MST compatibility:

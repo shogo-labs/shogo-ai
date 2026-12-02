@@ -106,13 +106,31 @@ async function runModel(
 }
 
 /**
+ * Longest prompt any title-model call sends. These calls are internal and
+ * unbilled, and their callers pass user text (a first message, a thread, an
+ * agent's reply), so without a cap one pasted file becomes a 240k-token call
+ * on Shogo's account.
+ */
+export const MAX_TITLE_PROMPT_CHARS = 32_000
+
+/** Keep the head and tail of an over-long prompt, with a marker between them. */
+export function capTitlePrompt(prompt: string, max: number = MAX_TITLE_PROMPT_CHARS): string {
+  if (prompt.length <= max) return prompt
+  const marker = '\n…[truncated]…\n'
+  const tail = Math.floor((max - marker.length) / 4)
+  const head = max - marker.length - tail
+  return prompt.slice(0, head) + marker + prompt.slice(prompt.length - tail)
+}
+
+/**
  * Generate a title completion using the admin-configured model, falling back
  * to the default model when the configured one fails or is unsupported.
  * Throws only when no model can produce a result (caller uses a heuristic).
  */
 export async function generateTitleCompletion(
-  opts: TitleCompletionOptions,
+  input: TitleCompletionOptions,
 ): Promise<TitleCompletionResult> {
+  const opts = { ...input, prompt: capTitlePrompt(input.prompt) }
   const configured = getTitleGenerationModelId()
   const candidates = [
     ...new Set([configured, DEFAULT_TITLE_MODEL_ID, ...(opts.fallbackModelIds ?? [])]),

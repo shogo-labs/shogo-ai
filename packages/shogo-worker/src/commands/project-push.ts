@@ -2,12 +2,19 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
  * `shogo project push <projectId>` — upload a local workspace directory
- * back to Shogo Cloud. The inverse of `shogo project pull`.
+ * back into the project's runtime. The inverse of `shogo project pull`.
  *
- * With `--delete-remote`, any file present in the cloud manifest but
- * missing locally is also removed from cloud. This makes `push` behave
- * like a one-shot "mirror local to cloud" rather than a strict additive
- * upload — safer to leave off by default.
+ * It writes through the project's own runtime (via the API's agent-proxy),
+ * which is the copy publish, the preview and the agent read — a push that
+ * only reached the old S3 mirror never changed what the pod built from
+ * (SHO-656). The push ends with a `git-flush`, so the files are committed and
+ * persisted to the pod's durable repo before the command reports success.
+ *
+ * With `--delete-remote`, any file present in the runtime's manifest but
+ * missing locally is also removed. This makes `push` behave like a one-shot
+ * "mirror local to the runtime" rather than a strict additive upload — safer
+ * to leave off by default. It refuses when the runtime's list is truncated,
+ * because a diff against a partial list would delete real files.
  */
 
 import { existsSync } from 'node:fs';

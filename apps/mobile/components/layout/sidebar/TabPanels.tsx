@@ -7,12 +7,13 @@
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { useRouter } from 'expo-router'
-import { BarChart3, Bookmark, ChevronRight, FileText, KanbanSquare, ListTodo, Settings, Share2, Store } from 'lucide-react-native'
+import { BarChart3, Bookmark, ChevronRight, FileText, Folder, KanbanSquare, ListTodo, Settings, Share2, Store } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { useWorkspaceExperience } from '../../../hooks/useWorkspaceExperience'
 import { useActiveWorkspace } from '../../../hooks/useActiveWorkspace'
 import { usePermissions } from '../../../hooks/usePermissions'
 import { useDomainHttp } from '../../../contexts/domain'
+import { useSavedCount } from '../../../hooks/useChatItems'
 // Leaf import: the `@shogo/shared-app` barrel also loads the domain SDK.
 import { TASKS_NAV_HIDDEN } from '../../../../../packages/shared-app/src/hooks/useWorkspaceExperience'
 import { moreItems, type MoreIcon } from '../../../lib/more-items'
@@ -24,6 +25,7 @@ import { WorkspaceChatsPanel } from './WorkspaceChatsPanel'
 
 const MORE_ICONS: Record<MoreIcon, React.ElementType> = {
   analytics: BarChart3,
+  projects: Folder,
   tasks: ListTodo,
   work: KanbanSquare,
   marketplace: Store,
@@ -44,7 +46,9 @@ export function HomePanel({ onNavPress }: HomePanelProps) {
   const router = useRouter()
   const chat = useTeamChatNav()
   const experience = useWorkspaceExperience()
+  const workspace = useActiveWorkspace()
   const { features } = usePlatformConfig()
+  const savedCount = useSavedCount(experience.kind === 'team' ? workspace?.id : null)
 
   return (
     <View testID="home-panel">
@@ -55,6 +59,8 @@ export function HomePanel({ onNavPress }: HomePanelProps) {
           <PanelLink
             icon={Bookmark}
             label="Later"
+            count={savedCount}
+            countNoun="saved"
             onPress={() => {
               router.push('/(app)/c/later' as any)
               onNavPress?.()
@@ -102,7 +108,7 @@ export function MorePanel({ onNavPress, variant = 'panel' }: { onNavPress?: () =
     }
   }, [http, workspace?.id])
 
-  const items = moreItems({ kind: experience.kind, marketplace: !!features.marketplace && experience.showMarketplace, workBoards: !!features.workBoards, social, analytics: can('workspace.analytics:read') })
+  const items = moreItems({ kind: experience.kind, marketplace: !!features.marketplace && experience.showMarketplace, workBoards: !!features.workBoards, social, analytics: can('workspace.analytics:read'), projects: variant === 'screen' })
   const screen = variant === 'screen'
   return (
     <View className={cn(screen ? 'px-2' : 'px-2 pt-1')} testID="more-panel">

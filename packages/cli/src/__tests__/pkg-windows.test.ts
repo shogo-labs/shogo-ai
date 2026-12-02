@@ -40,6 +40,7 @@ mock.module('node:child_process', () => ({
 
 mock.module('node:fs', () => ({
   existsSync: (p: string) => !!_existsMap[p],
+  readFileSync: (_p: string) => { throw new Error('readFileSync is not used on the Windows path') },
   readlinkSync: (_p: string) => _readlinkResult,
   lstatSync: (_p: string) => ({ isSymbolicLink: () => _lstatIsSymlink }),
 }))

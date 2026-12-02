@@ -6,10 +6,12 @@
  * Single unified runtime configuration. All projects use the same
  * runtime image with mode switching (canvas / app / none).
  *
- * The base image pre-warms Bun's tarball cache with the Expo + RN
- * dependency tree (see Dockerfile.base), so mobile projects no longer
- * need a separate image variant. Per-stack pod sizing is still
- * orthogonal — see `apps/api/src/config/instance-sizes.ts`.
+ * The base image pre-warms Bun's tarball cache with the react-app
+ * runtime-template tree (see Dockerfile.base), so every warm-pool pod's
+ * pre-seed reuses cached tarballs. The heavy expo-app / expo-three caches are
+ * NOT in the image: they live in a per-host read-only "stack cache" drive that
+ * fc-init merges into bun's cache (SHO-650, Dockerfile.stack-cache). Per-stack
+ * pod sizing is still orthogonal — see `apps/api/src/config/instance-sizes.ts`.
  */
 
 export interface RuntimeTypeConfig {

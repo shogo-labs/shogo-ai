@@ -41,7 +41,6 @@ import {
   type SpendGroupBy,
   type SpendMetric,
   StatCard,
-  CostSplitLines,
   UsageTableSection,
   ChatAnalyticsSection,
   UsageBreakdownSection,
@@ -51,7 +50,7 @@ import { DateRangePills } from "./DateRangePills";
 import { LoadErrorNotice, type LoadErrors } from "./LoadErrorNotice";
 import { UsageLeaderboard } from "./UsageLeaderboard";
 import { WorkspaceActivitySection } from "./WorkspaceActivitySection";
-import { openExternalLink } from "../../lib/open-external-link";
+import { openDownloadUrl } from "../../lib/open-external-link";
 
 const USAGE_ICON_MAP = {
   Coins: CoinsIcon,
@@ -70,11 +69,6 @@ interface SpendTimeseriesPayload {
     totalSpendUsd: number;
     totalIncludedUsd: number;
     totalOnDemandUsd: number;
-    /** The provider price and the Shogo fee the Spend card breaks the total into. */
-    modelCostUsd?: number;
-    shogoFeeUsd?: number;
-    unitemizedUsd?: number;
-    shogoFeePercent?: number;
     uniqueModels: number;
   };
   models: string[];
@@ -313,11 +307,7 @@ export function WorkspaceUsagePanel() {
   // workspace is open, both come from that machine (SHO-108/SHO-91).
   const csvUrl = useUsageLogCsvUrl(workspaceId, { period });
   const handleExportCsv = () => {
-    if (typeof window !== "undefined") {
-      window.open(csvUrl, "_blank", "noopener");
-    } else {
-      openExternalLink(csvUrl);
-    }
+    openDownloadUrl(csvUrl);
   };
 
   return (
@@ -405,11 +395,6 @@ export function WorkspaceUsagePanel() {
             label="Total spend"
             value={fmtUsd(totalSpend)}
             icon={Coins}
-            footer={
-              spend.data?.totals ? (
-                <CostSplitLines entry={spend.data.totals} className="mt-0.5" />
-              ) : undefined
-            }
           />
           <StatCard
             label="Included"

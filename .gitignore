@@ -155,8 +155,26 @@ apps/mobile/ios/
 *.png
 !apps/mobile/assets/*.png
 !apps/desktop/resources/icon.png
+# Menu-bar artwork (SHO-555): small, committed, and regenerated with
+# `node apps/desktop/scripts/make-tray-icons.mjs`. Without these the packaged
+# app has no tray icon at all.
+!apps/desktop/resources/tray/*.png
 # PWA install icons the web manifest points at (/manifest.json, SHO-405).
 !apps/mobile/public/icon-*.png
+# App Store / Play screenshots (SHO-645). The raw captures and the rendered,
+# store-sized PNGs are both committed: `out/` is the artefact the listing is built
+# from, and `captures/` is the input it comes from, so a re-shoot lands as a diff
+# a reviewer can check against the app.
+!apps/mobile/store-assets/assets/*.png
+!apps/mobile/store-assets/captures/
+!apps/mobile/store-assets/captures/**/*.png
+!apps/mobile/store-assets/out/
+!apps/mobile/store-assets/out/**/*.png
+# The review strips (`contact/<device>.png`), one per device: they sit beside
+# `out/` so the uploadable set stays exactly the slides, and they are committed
+# with it because a sheet showing an old build is how a stale slide ships.
+!apps/mobile/store-assets/contact/
+!apps/mobile/store-assets/contact/*.png
 tests/
 
 .dynamic-app-runtimes/
@@ -175,6 +193,7 @@ apps/desktop/resources/scripts/
 apps/desktop/resources/templates/
 apps/desktop/resources/runtime-template/
 apps/desktop/resources/canvas-runtime/
+apps/desktop/resources/tech-stacks/
 apps/desktop/resources/static/
 apps/desktop/resources/seed.db
 apps/desktop/resources/package.json
@@ -199,6 +218,9 @@ load-tests/results/
 load-tests/reports/
 load-tests/.env
 load-tests/venv/
+
+# Raw web captures for the store listing (SHO-645) are committed — see the
+# `!apps/mobile/store-assets/captures/` rules above.
 
 # Code signing certificates
 *.p12

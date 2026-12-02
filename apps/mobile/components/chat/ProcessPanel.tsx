@@ -11,10 +11,11 @@
  * no SSE frames arrive.
  */
 import { useState, useEffect, useRef } from "react"
-import { View, Text, Pressable, ActivityIndicator } from "react-native"
+import { View, Text, Pressable } from "react-native"
 import { cn } from "@shogo/shared-ui/primitives"
 import { ChevronDown, ChevronUp, Terminal, X, Clock } from "lucide-react-native"
 import type { TaskLink } from "../../lib/task-link"
+import { Spinner } from '@/components/ui/spinner'
 
 export interface RunningProcess {
   runId: string
@@ -80,9 +81,13 @@ export function ProcessPanel({
   const pendingKills = useRef<Set<string>>(new Set())
 
   useEffect(() => {
+    // Only while there is something to time: an empty panel renders nothing, so
+    // a timer here would be a React commit every second with nothing on screen
+    // (SHO-602).
+    if (processes.length === 0) return
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
-  }, [])
+  }, [processes.length])
 
   function handleKill(runId: string) {
     if (pendingKills.current.has(runId)) return
@@ -182,7 +187,7 @@ export function ProcessPanel({
                     )}
                   >
                     {isKilling ? (
-                      <ActivityIndicator size="small" color="#ef4444" />
+                      <Spinner tone="destructive" size="small" />
                     ) : (
                       <X size={10} className="text-red-400" />
                     )}

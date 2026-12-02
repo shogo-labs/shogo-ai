@@ -7,7 +7,7 @@
  * Since SHO-97 a deferred tool keeps a one-line catalog entry in the system
  * prompt and no schema in the request. The compactor's overhead still summed
  * every tool, so in a workspace with many integration tools it added ~330k
- * phantom tokens: every turn looked over the 235k cap, compacted, and could
+ * phantom tokens: every turn looked over the then-235k cap, compacted, and could
  * never get its estimate under the ~370k floor.
  */
 import { describe, test, expect } from 'bun:test'
@@ -22,7 +22,7 @@ import {
 } from '../prompt-overhead'
 import { estimateMessageTokens } from '../session-manager'
 
-const CAP = 235_000
+const CAP = 300_000
 const SYSTEM_PROMPT = 's'.repeat(40_000) // 10k tokens
 const DEFERRED_TOOLS = 300
 const ADVERTISED_TOOLS = 20
@@ -164,7 +164,7 @@ describe('SHO-381 prompt overhead counts only the advertised tools', () => {
 
   test('a mid-turn compaction lands at the tail budget plus the real overhead', async () => {
     const f = makeFixture()
-    const tailBudgetTokens = 94_000
+    const tailBudgetTokens = 120_000
     const overhead = createPromptOverheadReader({
       systemPrompt: SYSTEM_PROMPT,
       tools: f.tools,
@@ -185,9 +185,11 @@ describe('SHO-381 prompt overhead counts only the advertised tools', () => {
     const { compactor } = makeCompactor(52_000)
     const out = await compactor.transform(conversation(60_000))
     expect(out.event).toBeNull()
-    const over = await compactor.transform(conversation(200_000))
+    // 250k of messages is under the cap; only the 52k of numeric overhead
+    // pushes the estimate over it.
+    const over = await compactor.transform(conversation(250_000))
     expect(over.event).not.toBeNull()
-    expect(over.event!.tokensBefore).toBeGreaterThan(200_000 + 52_000)
+    expect(over.event!.tokensBefore).toBeGreaterThan(CAP)
   })
 
   test('a throwing overhead reader is logged, not swallowed into a zero overhead', async () => {

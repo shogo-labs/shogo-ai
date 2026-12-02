@@ -8,11 +8,12 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { resolveStaticBuildPlan, runStaticBuild, readStaticBuildConfig } from '../static-build'
 import { PreviewManager } from '../preview-manager'
+import { _resetUnixNodeCache } from '@shogo/shared-runtime'
 
 const dirs: string[] = []
 function project(files: Record<string, string>): string {
@@ -86,6 +87,48 @@ describe('runStaticBuild', () => {
     const empty = project({ 'shogo.preview.json': '{"build":"true"}' })
     const nothing = await runStaticBuild(empty, resolveStaticBuildPlan(empty, { stagingDir: 's' }) as any, { stagingDir: 's' })
     expect((nothing as any).error).toContain('dist/index.html')
+  })
+
+  // SHO-657: the Astro CLI used to run through whatever `node` the user has on
+  // PATH, so Russell's Mac (node 22.23.3) died with "Node.js v22.23.3 is not
+  // supported by Astro!". The plan must route through the bundled bun instead.
+  test('builds Astro through the bundled bun when the system node is too old', async () => {
+    const dir = project({
+      'package.json': JSON.stringify({ dependencies: { astro: '^7' } }),
+      'node_modules/astro/package.json': JSON.stringify({ name: 'astro', engines: { node: '>=22.23.4' } }),
+      'node_modules/astro/bin/astro.mjs': [
+        "const fs = require('fs')",
+        'const args = process.argv.slice(2)',
+        "const out = args[args.indexOf('--outDir') + 1] || 'dist'",
+        'fs.mkdirSync(out, { recursive: true })',
+        "fs.writeFileSync(out + '/index.html', '<p>astro|' + process.env.SHOGO_BASE_PATH + '</p>')",
+      ].join('\n'),
+      'fake-node/node': '#!/bin/sh\nif [ "$1" = "-v" ]; then echo v22.23.3; exit 0; fi\nexit 0\n',
+    })
+    chmodSync(join(dir, 'fake-node/node'), 0o755)
+    mkdirSync(join(dir, 'node_modules/.bin'), { recursive: true })
+    symlinkSync('../astro/bin/astro.mjs', join(dir, 'node_modules/.bin/astro'))
+
+    const prevPath = process.env.PATH
+    const prevBunPath = process.env.SHOGO_BUN_PATH
+    process.env.PATH = join(dir, 'fake-node')
+    process.env.SHOGO_BUN_PATH = process.execPath
+    _resetUnixNodeCache()
+    try {
+      const plan = resolveStaticBuildPlan(dir, { stagingDir: 'dist.staging', basePath: '/p/x/' }) as any
+      expect(plan.kind).toBe('astro')
+      expect(plan.cmd).toBe(process.execPath)
+      expect(plan.args[0]).toBe(join(dir, 'node_modules/astro/bin/astro.mjs'))
+
+      const result = await runStaticBuild(dir, plan, { stagingDir: 'dist.staging', basePath: '/p/x/' })
+      expect(result).toEqual({ ok: true })
+      expect(readFileSync(join(dir, 'dist.staging/index.html'), 'utf8')).toBe('<p>astro|/p/x/</p>')
+    } finally {
+      process.env.PATH = prevPath
+      if (prevBunPath === undefined) delete process.env.SHOGO_BUN_PATH
+      else process.env.SHOGO_BUN_PATH = prevBunPath
+      _resetUnixNodeCache()
+    }
   })
 })
 

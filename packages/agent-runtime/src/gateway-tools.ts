@@ -10,13 +10,15 @@
  * ToolContext, since Pi's execute() signature doesn't accept external context.
  */
 
-import { getModelTier, resolveModelId, calculateDollarCost, modelSupportsVideoInput } from '@shogo/model-catalog'
+import { getModelTier, resolveModelId, calculateDollarCost, modelSupportsVideoInput, getProviderForModel, getVideoTokensPerFrame, buildVideoMimeType } from '@shogo/model-catalog'
 import { existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, unlinkSync, statSync, copyFileSync, realpathSync } from 'fs'
 import { join, resolve, extname, dirname, relative, sep } from 'path'
 import { execSync } from '@shogo/shared-runtime/child-process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isProtectedFile, PROTECTED_FILE_REJECTION } from './protected-files'
-import { declareService, deriveServiceName, serviceTmpWarning, undeclareService } from './services-registry'
+import { applyServiceDeclaration, declareService, deriveServiceName, planServiceDeclaration, readDeclaredServices, serviceTmpWarning, undeclareService, type ServiceDeclarationPlan } from './services-registry'
+import { claimedWorkItemKey } from './work-item-claim'
+import { describeSpawnExhaustion, isSpawnExhaustion, liveGroupCount, liveGroupHolders, liveGroupIdsForService, processBudgetRefusal, releaseLiveGroup, trackLiveGroup } from './process-budget'
 import type { SessionTodo, SessionTodosSnapshot } from './plan-continuation'
 import { createProjectTools, resolveProjectRef } from './project-tools'
 import {
@@ -113,7 +115,7 @@ import {
 import { MemorySearchEngine } from '@shogo-ai/sdk/memory'
 import { IndexEngine, createDefaultConfig } from './index-engine'
 import { HistoryIndex, type HistoryKind } from './history-index'
-import { MCP_CATALOG, isPreinstalledMcpId, isMcpServerAllowed, getPreinstalledPackages, builtinCapabilityRefusal } from './mcp-catalog'
+import { MCP_CATALOG, isPreinstalledMcpId, isMcpServerAllowed, builtinCapabilityRefusal } from './mcp-catalog'
 import {
   initComposioSession,
   isComposioEnabled,
@@ -126,7 +128,7 @@ import {
 import { loadAllSkills, loadBundledSkills, searchSkills } from './skills'
 import { addQuickAction, validateQuickActions } from './quick-actions'
 import { withActionRules, withPermissionGate, assertWithinWorkspace as assertWithinWorkspaceSecure, scratchPathForWrite, type PermissionEngine } from './permission-engine'
-import { applyAbilityGate } from './access-gate'
+import { abilityDenialBody, applyAbilityGate } from './access-gate'
 import {
   crossWorkspaceEnabled,
   crossWorkspaceEnabledFor,
@@ -221,6 +223,7 @@ import {
   postPlanMirror,
   configureProject as apiConfigureProject,
   getProjectConfig as apiGetProjectConfig,
+  HOST_WAKE_TOLERANT_TIMEOUT_MS,
   type CheckpointCallResult,
 } from './internal-api'
 import { clearGitHubCliEnvCache, githubCliEnvForProject } from './github-cli-credentials'
@@ -233,6 +236,14 @@ import { scanAndFixFile as scanFileForHardcodedPorts, type PortFix, type PortWar
 import { scanFileForLayoutWarnings, type LayoutWarning } from './lint-layout'
 import { FileStateCache } from './file-state-cache'
 import { enforceImageSizeLimit, MAX_IMAGE_BASE64_BYTES, MAX_VIDEO_INLINE_BYTES } from './image-size-guard'
+import {
+  probeVideoFile,
+  planVideoRead,
+  retimeVideo,
+  resolveFfmpeg,
+  RetimeError,
+  VIDEO_FRAME_TOKEN_BUDGET,
+} from './video-retime'
 import { injectCommitTrailer } from './git-attribution'
 import type { TeamManager } from './team-manager'
 import type { TeammateLoopHandle } from './teammate-loop'
@@ -353,6 +364,20 @@ export interface ToolContext {
   }
   /** Background tasks of this session (shell, subagents, remote tasks) — backs `wait` / `task_list` / `task_cancel`. */
   commandRegistry?: import('./task-registry').TaskRegistry
+  /**
+   * Stop a declared service by its name (SHO-509). A service's name is the only
+   * handle a re-declaration has on the tree it replaces, and its card needs the
+   * same handle when it reaches a terminal column. `undeclare: false` stops the
+   * tree but leaves the declaration in place — a replacement must not lose the
+   * service if its own spawn fails.
+   */
+  cancelServiceByName?: (name: string, options?: { undeclare?: boolean }) => Promise<boolean>
+  /**
+   * Called when a card reaches Done/Dismissed: undeclare the services declared
+   * for it, so a finished card stops restarting a dev server on every boot
+   * (SHO-509). Returns the names it released.
+   */
+  onCardFinished?: (cardKey: string) => Promise<string[]>
   /**
    * Steering state for the current turn (sleep polls already made, repeated
    * `wait` timeouts). Built per turn by the gateway, so a new turn steers
@@ -643,11 +668,16 @@ const WORKSPACE_MEMBER_TIMEOUT_MS = 180_000
  */
 const PREVIEW_START_REQUEST_TIMEOUT_MS = 100_000
 
+/**
+ * Every workspace-API call can be forwarded to a desktop that hosts the
+ * workspace, and that may have to be woken first (SHO-506) — so the default
+ * outlasts `HOST_WAKE_TOLERANT_TIMEOUT_MS`'s wake window.
+ */
 async function workspaceMetaFetch(
   ctx: ToolContext,
   path: string,
   init: RequestInit = {},
-  timeoutMs = 30_000,
+  timeoutMs = HOST_WAKE_TOLERANT_TIMEOUT_MS,
 ): Promise<any> {
   const apiUrl = deriveApiUrl()
   const workspaceId = resolveWorkspaceId(ctx)
@@ -882,7 +912,8 @@ const REMOTE_DEVICE_PARAM_DESCRIPTION =
   '"Your devices"). Paths are resolved by that desktop\'s own runtime — relative to its workspace root; ' +
   'use an absolute path to reach anywhere else on that machine — and that desktop\'s permission system ' +
   'decides what is allowed. Omit to run here. An offline device answers `device_offline` with its ' +
-  'last-seen time.'
+  'last-seen time (do not retry); a desktop that is online but still opening its connection answers ' +
+  '`device_connecting` with `retryAfterSeconds` — wait that long and call once more.'
 
 type RemoteTarget = { local: true } | { local: false; id: string; name: string } | { error: string; code: string }
 
@@ -1709,6 +1740,53 @@ function buildSoftTimeoutResult(
 export const BACKGROUND_TASK_HINT =
   'Call wait({ task_ids: [task_id] }) to block on it, or end your turn and you will get a [Task update] when it finishes.'
 
+/** How long a `background: true` call waits for a spawn failure to report itself. */
+const SPAWN_FAILURE_GRACE_MS = 250
+
+/**
+ * Did the OS refuse to start this process at all?
+ *
+ * libuv fails a fork synchronously (`posix_spawn EAGAIN` when the process table
+ * is full), so `child.pid` is undefined and Node emits `error` on the next tick
+ * instead of `exit`. A background exec that returned on the spot would hand the
+ * agent a `task_id` with no process behind it — the silent hang that made this
+ * outage hard to see (SHO-509). Waits one tick (bounded), then reports.
+ */
+async function awaitSpawnFailure(handle: CommandHandle): Promise<string | undefined> {
+  if (handle.pid !== undefined) return undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const grace = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), SPAWN_FAILURE_GRACE_MS)
+    ;(timer as any)?.unref?.()
+  })
+  const outcome = await Promise.race([handle.done.then((result) => result.spawnError), grace])
+  if (timer) clearTimeout(timer)
+  // No pid and no reported error: the process is gone (or was never ours).
+  return outcome
+}
+
+/**
+ * The result of a command the OS refused to fork.
+ *
+ * `EAGAIN` at the fork limit is not a command failing — it is the machine
+ * saying no, and the agent cannot even run `ps` to find out why. The message
+ * comes from the in-process account of live groups, which is readable precisely
+ * because it needs no fork.
+ */
+function execSpawnFailureResult(raw: string): AgentToolResult<any> {
+  if (!isSpawnExhaustion(raw)) {
+    return textResult({ error: `The command could not start: ${raw}`, code: 'spawn_failed' })
+  }
+  const explained = describeSpawnExhaustion(raw)
+  console.error(`[process-pressure] ${explained}`)
+  return textResult({
+    error: explained,
+    code: 'process_exhausted',
+    live_groups: liveGroupCount(),
+    holders: liveGroupHolders().map((group) => ({ task_id: group.id, label: group.label, service: group.service ?? false })),
+  })
+}
+
 /**
  * Per-turn steering state. A tool instance is built per turn, but a test (or a
  * subagent) may build several from one context, so the state lives on the
@@ -1819,7 +1897,7 @@ function withPatternSelfMatchSteering(tool: AgentTool): AgentTool {
 function createExecTool(ctx: ToolContext): AgentTool {
   return withPatternSelfMatchSteering(withSleepPollSteering({
     name: 'exec',
-    description: `Run a shell command. The shell remembers your working directory across calls — do NOT prepend cd to commands, the cwd from your last exec call is preserved automatically. The result includes the current cwd. Quote file paths containing spaces. Use && to chain dependent commands, ; for independent ones. Never use interactive flags (-i). Prefer read_file over cat/head/tail${isSearchEnabled() ? ', and the \`search\` tool over grep/rg for finding code' : '; use rg (ripgrep) to find code'}. Tokens saved to .env are auto-loaded. Long-running commands become background tasks: set \`background: true\` to start one immediately (never detach it yourself with \`&\` or \`nohup\`; those are refused), and any command still running after \`timeout\` ms (default ${DEFAULT_EXEC_SOFT_TIMEOUT_MS}) is handed back as \`{ status: "running", task_id, output_file }\` while it keeps running. A background task is stopped after 6 h (env \`SHOGO_EXEC_BACKGROUND_MAX_MS\`); if the command is a long-running service rather than a job with an end, declare it with \`service: true\` — it is exempt from the cap and is restarted after a runtime restart or a VM recycle.`,
+    description: `Run a shell command. The shell remembers your working directory across calls — do NOT prepend cd to commands, the cwd from your last exec call is preserved automatically. The result includes the current cwd. Quote file paths containing spaces. Use && to chain dependent commands, ; for independent ones. Never use interactive flags (-i). Prefer read_file over cat/head/tail${isSearchEnabled() ? ', and the \`search\` tool over grep/rg for finding code' : '; use rg (ripgrep) to find code'}. Tokens saved to .env are auto-loaded. Long-running commands become background tasks: set \`background: true\` to start one immediately (never detach it yourself with \`&\` or \`nohup\`; those are refused), and any command still running after \`timeout\` ms (default ${DEFAULT_EXEC_SOFT_TIMEOUT_MS}) is handed back as \`{ status: "running", task_id, output_file }\` while it keeps running. A background task is stopped after 6 h (env \`SHOGO_EXEC_BACKGROUND_MAX_MS\`); if the command is a long-running service rather than a job with an end, declare it with \`service: true\` — it is exempt from the cap and is restarted after a runtime restart or a VM recycle. \`wake: "alone"\` delivers this task\'s [Task update] in its own turn instead of with other pending updates.`,
     label: 'Execute Command',
     parameters: Type.Object({
       command: Type.String({ description: 'Shell command to execute' }),
@@ -1846,14 +1924,20 @@ function createExecTool(ctx: ToolContext): AgentTool {
       name: Type.Optional(
         Type.String({ description: 'Service name (with `service: true`), used to match it across a restart. Defaults to the command.' }),
       ),
+      wake: Type.Optional(
+        Type.Literal('alone', {
+          description: "Deliver this task's [Task update] in its own turn instead of with the other updates that are waiting.",
+        }),
+      ),
     }),
     execute: async (_toolCallId, params, signal) => {
-      const { command, timeout = DEFAULT_EXEC_SOFT_TIMEOUT_MS, background = false, service = false, name } = params as {
+      const { command, timeout = DEFAULT_EXEC_SOFT_TIMEOUT_MS, background = false, service = false, name, wake } = params as {
         command: string
         timeout?: number
         background?: boolean
         service?: boolean
         name?: string
+        wake?: 'alone'
       }
 
       if (service && !background) {
@@ -1958,6 +2042,73 @@ function createExecTool(ctx: ToolContext): AgentTool {
       const cwdDirHost = execCwdDirFor(ctx.workspaceDir)
       const cwdFileHost = cwdDirHost ? join(cwdDirHost, cwdMarker) : join(ctx.workspaceDir, cwdMarker)
 
+      // A declared service is decided BEFORE anything spawns (SHO-509): a
+      // declaration that would add a fourth service, or duplicate one already
+      // on record, must not leave a process behind while the agent is told no.
+      // `replace` means the entry on record is this same service — same name,
+      // same command and cwd, or the same port — and its tree has to stop
+      // before the new one binds the port.
+      let servicePlan: ServiceDeclarationPlan | undefined
+      if (service) {
+        const serviceName = (name && name.trim()) || deriveServiceName(attributedCommand)
+        const workItemKey = claimedWorkItemKey(ctx.sessionId)
+        servicePlan = planServiceDeclaration(readDeclaredServices(ctx.workspaceDir), {
+          name: serviceName,
+          command,
+          cwd: currentCwd,
+          sessionId: ctx.sessionId ?? '',
+          declaredAt: Date.now(),
+          ...(workItemKey ? { workItemKey } : {}),
+        })
+        if (servicePlan.action === 'refuse') {
+          return textResult({
+            error: servicePlan.error,
+            code: 'service_cap',
+            services: readDeclaredServices(ctx.workspaceDir).map((s) => s.name),
+          })
+        }
+      }
+
+      // One runtime can only hold so many live process groups before the OS
+      // stops handing out slots altogether (SHO-509). A foreground command is
+      // never refused — the user is waiting on the answer and it holds its slot
+      // for one call — but a background one that would push past the budget is.
+      // This runs BEFORE the replace kill: refusing after the old tree is dead
+      // leaves the service stopped with nothing in its place. A replacement
+      // counts the slot it is about to free, so restarting a dev server at the
+      // cap is not a new process.
+      if (background) {
+        const freedGroupIds = servicePlan?.action === 'replace' && servicePlan.replaced
+          ? liveGroupIdsForService(servicePlan.replaced.name)
+          : []
+        const budgetRefusal = processBudgetRefusal(process.env, freedGroupIds)
+        if (budgetRefusal) {
+          console.warn(`[process-pressure] background exec refused: ${liveGroupCount()} live groups`)
+          return textResult({
+            error: budgetRefusal,
+            code: 'process_budget',
+            live_groups: liveGroupCount(),
+            holders: liveGroupHolders().map((group) => ({ task_id: group.id, label: group.label, service: group.service ?? false })),
+          })
+        }
+      }
+
+      // `replace`: the declaration on record is this same service. Its tree
+      // stops BEFORE the new one spawns — cancelling afterwards would find the
+      // entry we just registered and kill the replacement instead. The
+      // declaration stays until the spawn succeeds: an EAGAIN here must not
+      // lose the service for good.
+      if (servicePlan?.action === 'replace' && servicePlan.replaced) {
+        const previous = servicePlan.replaced
+        const stopped = ctx.cancelServiceByName
+          ? await ctx.cancelServiceByName(previous.name, { undeclare: false })
+          : false
+        if (!stopped) {
+          const stale = ctx.commandRegistry?.listAll().find((task) => task.service && task.name === previous.name)
+          if (stale) await ctx.commandRegistry!.cancel(stale.id)
+        }
+      }
+
       const isSandboxed = shouldSandbox({
         command: attributedCommand,
         workspaceDir: ctx.workspaceDir,
@@ -2036,32 +2187,50 @@ function createExecTool(ctx: ToolContext): AgentTool {
       // completes within the soft timeout (defensive against races where the
       // model decided to wait while we were already returning).
       const registry = ctx.commandRegistry ?? new CommandRegistry()
-      const serviceMeta = service
-        ? { name: (name && name.trim()) || deriveServiceName(attributedCommand) }
-        : undefined
+      const serviceMeta = servicePlan ? { name: servicePlan.service.name } : undefined
       const entry = registry.register(attributedCommand, handle, {
         cwd: currentCwd,
         service: !!serviceMeta,
         name: serviceMeta?.name,
+        wakeAlone: wake === 'alone',
       })
       // A shell task's thread is its own output file — the log the dock shows.
       entry.link = { kind: 'log', path: registry.displayPath(entry.outputFile) }
 
+      // Every group this runtime starts is counted against the live-process
+      // budget, so a refusal or an `EAGAIN` can name the holders without
+      // forking (SHO-509). Released when the process settles, however it ends.
+      trackLiveGroup({
+        id: entry.id,
+        label: attributedCommand,
+        ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+        startedAt: handle.startedAt,
+        ...(serviceMeta ? { service: true, serviceName: serviceMeta.name } : {}),
+      })
+      void handle.done.then(
+        () => releaseLiveGroup(entry.id),
+        () => releaseLiveGroup(entry.id),
+      )
+
       if (background) {
         registry.markBackgrounded(entry.id)
+        // A spawn the OS refused (`posix_spawn EAGAIN` at the fork limit) never
+        // creates a process and never emits 'exit'. Without this the agent gets
+        // a task_id for something that does not exist and waits on it forever —
+        // exactly the silent timeout that hid this outage (SHO-509).
+        const spawnFailure = await awaitSpawnFailure(handle)
+        if (spawnFailure) {
+          await registry.cancel(entry.id)
+          return execSpawnFailureResult(spawnFailure)
+        }
         if (serviceMeta && ctx.sessionId) {
           // The declaration is what brings it back after a restart or a VM
           // recycle; it lives in `.shogo/`, which is in the source backup.
-          declareService(ctx.workspaceDir, {
-            name: serviceMeta.name,
-            command,
-            cwd: currentCwd,
-            sessionId: ctx.sessionId,
-            declaredAt: Date.now(),
-          })
+          applyServiceDeclaration(ctx.workspaceDir, servicePlan!)
           const tmpWarning = serviceTmpWarning(command)
           const result = await buildSoftTimeoutResult(ctx, entry, null, {
             service: serviceMeta.name,
+            ...(servicePlan?.replaced ? { replaced: servicePlan.replaced.name } : {}),
             ...(tmpWarning ? { warning: tmpWarning } : {}),
           })
           return result
@@ -2083,9 +2252,15 @@ function createExecTool(ctx: ToolContext): AgentTool {
       stopped.dispose()
 
       if (winner === SOFT_TIMEOUT || winner === STOPPED) {
-        registry.markBackgrounded(entry.runId)
+        // A foreground command that overran its soft timeout is handed back as a
+        // background task: it keeps its slot only while its session is active.
+        registry.markHandedBack(entry.runId)
         return buildSoftTimeoutResult(ctx, entry, winner === STOPPED ? null : softTimeoutMs)
       }
+
+      // The shell never started: say why in the machine's own terms instead of
+      // reporting exit code 1 and a bare errno (SHO-509).
+      if (winner.spawnError) return execSpawnFailureResult(winner.spawnError)
 
       const completed = buildCompletedExecResult({ ctx, entry, finalResult: winner })
       return withOtherProjectFolderWarning(
@@ -3224,11 +3399,243 @@ function detectBinaryContent(buf: Buffer, absolutePath: string): { label: string
 const MAX_FULL_READ_LINES = 2000
 const MAX_FULL_READ_CHARS = 60_000
 
+interface ReadVideoOptions {
+  filePath: string
+  /** Absolute path on disk. */
+  resolved: string
+  videoMime: string
+  /** The turn's model id, for provider and per-frame token cost. */
+  modelId: string
+  requestedFps?: number
+  requestedStart?: number
+  requestedEnd?: number
+  /** `offset`/`limit` were passed on a video read (they mean nothing there). */
+  ignoredOffsetLimit: boolean
+  workspaceDir: string
+}
+
+function roundSeconds(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+function roundRate(value: number): number {
+  return Math.round(value * 1000) / 1000
+}
+
+/**
+ * Build a video read result: the clip as multimodal content plus one JSON
+ * block that says exactly what the model is about to see.
+ *
+ * The disclosure is the point (#2268): the old result said nothing about
+ * sampling, so a caller could not tell that a 33 s / 20 fps clip had been
+ * reduced to 33 frames, and a QA agent signed off a clip with a 10.7 s frozen
+ * tail. `effectiveFps` / `framesSent` are on every video read now.
+ */
+function videoReadResult(
+  filePath: string,
+  base64: string,
+  mimeType: string,
+  details: Record<string, unknown>,
+): AgentToolResult<Record<string, unknown>> {
+  return {
+    content: [
+      { type: 'image' as const, data: base64, mimeType },
+      { type: 'text' as const, text: JSON.stringify({ path: filePath, ...details }) },
+    ],
+    details: { path: filePath, ...details },
+  }
+}
+
+/**
+ * Hand a video file to the model, honouring how densely it asked to sample it.
+ *
+ * Three routes, one contract — every result says how many frames the model
+ * actually saw:
+ *
+ *  - **Google** (`provider: 'google'`) reads video through the proxy's native
+ *    `generateContent` path, which honours `videoMetadata.fps`. The request is
+ *    carried on the block's MIME type and no re-encode happens.
+ *  - **Every other video model** samples at 1 frame per second of duration and
+ *    has no setting for it, so the frames are extracted at the requested rate
+ *    and re-encoded one frame per second (`video-retime.ts`).
+ *  - **No `fps` asked for** — send the clip as it is, and say what that means.
+ */
+async function readVideoFile(
+  options: ReadVideoOptions,
+): Promise<AgentToolResult<Record<string, unknown>>> {
+  const { filePath, resolved, videoMime, modelId, ignoredOffsetLimit, workspaceDir } = options
+  const provider = getProviderForModel(modelId)
+  const tokensPerFrame = getVideoTokensPerFrame(modelId)
+  const probe = await probeVideoFile(resolved)
+  const askedForFrames =
+    options.requestedFps !== undefined || options.requestedStart !== undefined || options.requestedEnd !== undefined
+
+  const disclosure: Record<string, unknown> = {
+    durationSeconds: probe ? roundSeconds(probe.durationSeconds) : null,
+    sourceFps: probe?.sourceFps !== null && probe?.sourceFps !== undefined ? roundRate(probe.sourceFps) : null,
+    sourceFrames: probe?.sourceFrames ?? null,
+  }
+  if (options.requestedStart !== undefined) disclosure.start = options.requestedStart
+  if (options.requestedEnd !== undefined) disclosure.end = options.requestedEnd
+  if (ignoredOffsetLimit) disclosure.offsetNote = 'offset/limit are ignored for video files.'
+
+  const withSampleNote = (details: Record<string, unknown>): Record<string, unknown> => {
+    const framesSent = typeof details.framesSent === 'number' ? details.framesSent : null
+    const sourceFrames = typeof details.sourceFrames === 'number' ? details.sourceFrames : null
+    if (framesSent === null || sourceFrames === null || framesSent >= sourceFrames) return details
+    // A caller-set note explains this read precisely (retimed, missing ffmpeg);
+    // the generic sampling warning is only for a read that says nothing else.
+    if (typeof details.note === 'string') return details
+    // Describe the rate this read actually used. A `fps: 5` read on a Google
+    // model is a 5 fps sample, and telling that caller the model saw "1 frame
+    // per second" — then to pass `fps` — is the disclosure lying about the very
+    // thing it exists to make visible.
+    const rate = typeof details.effectiveFps === 'number' && details.effectiveFps > 0 ? details.effectiveFps : 1
+    const sample = rate === 1 ? 'a 1 frame per second sample' : `a ${roundRate(rate)} frame per second sample`
+    const advice = options.requestedFps !== undefined
+      ? 'Raise `fps` (up to 24) or narrow `start`/`end` to see more.'
+      : 'Pass `fps` (up to 24), with `start`/`end`, to see more.'
+    return {
+      ...details,
+      note:
+        `The model sees about ${framesSent} of ${sourceFrames} frames — ${sample}, ` +
+        `so a brief event can fall between frames. ${advice}`,
+    }
+  }
+
+  // ── No frame settings: send the clip as-is and disclose the default rate ──
+  if (!askedForFrames) {
+    const buffer = readFileSync(resolved)
+    const framesSent = probe ? Math.ceil(probe.durationSeconds) : null
+    return videoReadResult(
+      filePath,
+      buffer.toString('base64'),
+      videoMime,
+      withSampleNote({ ...disclosure, bytes: buffer.length, mimeType: videoMime, effectiveFps: 1, framesSent }),
+    )
+  }
+
+  // ── Google: the rate rides on the MIME type; nothing is re-encoded ──
+  if (provider === 'google') {
+    const plan = probe
+      ? planVideoRead({
+          durationSeconds: probe.durationSeconds,
+          requestedFps: options.requestedFps,
+          start: options.requestedStart,
+          end: options.requestedEnd,
+          tokensPerFrame,
+          budgetTokens: VIDEO_FRAME_TOKEN_BUDGET,
+        })
+      : null
+    const fps = plan?.fps ?? options.requestedFps
+    // `end` is only sent when the caller asked for one: the probe's duration is
+    // our reading of the container, and pinning it as `endOffset` would drop the
+    // tail of a clip whose last frame we measured a hair short — the exact
+    // silent truncation this card exists to stop.
+    const start = plan?.start ?? options.requestedStart
+    const end = options.requestedEnd
+    const span = plan ? plan.end - plan.start : start !== undefined && end !== undefined ? end - start : null
+    const framesSent = span !== null && fps !== undefined ? Math.max(1, Math.round(span * fps)) : null
+    const buffer = readFileSync(resolved)
+    return videoReadResult(
+      filePath,
+      buffer.toString('base64'),
+      buildVideoMimeType(videoMime, { fps, start, end }),
+      withSampleNote({
+        ...disclosure,
+        bytes: buffer.length,
+        mimeType: videoMime,
+        effectiveFps: fps ?? 1,
+        framesSent,
+        ...(plan?.fpsClamped ? { fpsClamped: true, requestedFps: plan.requestedFps } : {}),
+        ...(probe ? {} : { note: 'Could not read this clip\'s duration, so fps was sent unclamped and start/end went through as given.' }),
+      }),
+    )
+  }
+
+  // ── Non-Google: retime, because the provider samples at 1 fps ──
+  const { ffmpeg } = resolveFfmpeg()
+  if (!ffmpeg || !probe) {
+    const buffer = readFileSync(resolved)
+    const framesSent = probe ? Math.ceil(probe.durationSeconds) : null
+    return videoReadResult(
+      filePath,
+      buffer.toString('base64'),
+      videoMime,
+      withSampleNote({
+        ...disclosure,
+        bytes: buffer.length,
+        mimeType: videoMime,
+        effectiveFps: 1,
+        framesSent,
+        note: ffmpeg
+          ? 'Could not read this clip\'s duration or frame rate, so fps could not be applied; the model saw about 1 frame per second.'
+          : 'fps needs ffmpeg on this machine (not found); the model saw ~1 frame per second.',
+      }),
+    )
+  }
+
+  const plan = planVideoRead({
+    durationSeconds: probe.durationSeconds,
+    requestedFps: options.requestedFps,
+    start: options.requestedStart,
+    end: options.requestedEnd,
+    tokensPerFrame,
+    budgetTokens: VIDEO_FRAME_TOKEN_BUDGET,
+  })
+  const workRoot = resolve(workspaceDir, '.tmp')
+  mkdirSync(workRoot, { recursive: true })
+  try {
+    const retimed = await retimeVideo({
+      inputPath: resolved,
+      workDir: workRoot,
+      fps: plan.fps,
+      start: plan.start,
+      end: plan.end,
+      maxBytes: MAX_VIDEO_READ_BYTES,
+    })
+    return videoReadResult(
+      filePath,
+      retimed.buffer.toString('base64'),
+      'video/mp4',
+      withSampleNote({
+        ...disclosure,
+        bytes: retimed.buffer.length,
+        mimeType: 'video/mp4',
+        effectiveFps: retimed.fps,
+        framesSent: retimed.frames,
+        retimed: {
+          secondsPerFrame: 1,
+          sourceStart: plan.start,
+          frameInterval: roundRate(1 / retimed.fps),
+          scale: retimed.scale,
+        },
+        ...(plan.fpsClamped || retimed.fps !== plan.fps
+          ? { fpsClamped: true, requestedFps: options.requestedFps ?? plan.fps }
+          : {}),
+        note:
+          `The clip was re-encoded at ${retimed.fps} frame(s) per second, one second per frame, so the model sees all ${retimed.frames} frames. ` +
+          `"Frame n" means ${roundRate(plan.start)} s + n/${retimed.fps} s in the source.`,
+      }),
+    )
+  } catch (err: unknown) {
+    if (err instanceof RetimeError) {
+      return textResult({
+        error:
+          `Could not retime "${filePath}" for this model: ${err.message}. ` +
+          'The clip was not sent, because a silently shortened video is worse than none. ' +
+          'Try a shorter range with `start`/`end`, a lower `fps`, or a Gemini model, which honours `fps` natively.',
+      })
+    }
+    throw err
+  }
+}
+
 function createReadFileTool(ctx: ToolContext): AgentTool {
   return {
     name: 'read_file',
     description:
-      `Read a file from the agent workspace. Prefer this over \`exec\` with \`cat\`/\`head\`/\`tail\`. Supports partial reads via offset and limit to handle large files without consuming the full context window. \`offset\` is a 1-based line number (e.g. offset: 380) or a [start, end] tuple (e.g. offset: [380, 420]); \`limit\` is a line count (e.g. limit: 40). When using offset/limit, output includes line numbers in N|content format. For large files (500+ lines), prefer offset/limit, or ${isSearchEnabled() ? 'use the `search` tool' : 'run `rg -n` via `exec`'} to find the relevant section first. When called on an image file (.png, .jpg, .jpeg, .gif, .webp, .bmp, .avif, .heic, .ico), the image is returned as multimodal image content for vision-capable models to view or describe; offset/limit are ignored for images, and images larger than ${mb(MAX_IMAGE_READ_BYTES)} are rejected. When called on a video file (.mp4, .m4v, .webm, .mov) and the current model can watch video (e.g. GLM 5.3 Flash), the clip is returned as video content so you can describe what happens in it; other models get a text error instead, and videos larger than ${mb(MAX_VIDEO_READ_BYTES)} are rejected.`,
+      `Read a file from the agent workspace. Prefer this over \`exec\` with \`cat\`/\`head\`/\`tail\`. Supports partial reads via offset and limit to handle large files without consuming the full context window. \`offset\` is a 1-based line number (e.g. offset: 380) or a [start, end] tuple (e.g. offset: [380, 420]); \`limit\` is a line count (e.g. limit: 40). When using offset/limit, output includes line numbers in N|content format. For large files (500+ lines), prefer offset/limit, or ${isSearchEnabled() ? 'use the `search` tool' : 'run `rg -n` via `exec`'} to find the relevant section first. When called on an image file (.png, .jpg, .jpeg, .gif, .webp, .bmp, .avif, .heic, .ico), the image is returned as multimodal image content for vision-capable models to view or describe; offset/limit are ignored for images, and images larger than ${mb(MAX_IMAGE_READ_BYTES)} are rejected. When called on a video file (.mp4, .m4v, .webm, .mov) and the current model can watch video (e.g. Carbon, Argon or GLM 5.3 Flash), the clip is returned as video content so you can describe what happens in it; other models get a text error instead, and videos larger than ${mb(MAX_VIDEO_READ_BYTES)} are rejected. Video is sampled at about 1 frame per second of duration by default, so a brief event can fall between frames — pass \`fps\` (0 < fps <= 24) with \`start\`/\`end\` seconds to inspect motion, and every video result reports durationSeconds, sourceFps, effectiveFps and framesSent so you can see exactly what the model saw. A per-turn frame budget caps the total (fps is lowered, and the result says fpsClamped), and a very long clip at a high fps can be refused rather than silently shortened.`,
     label: 'Read File',
     parameters: Type.Object({
       path: Type.String({ description: 'File path relative to workspace' }),
@@ -3270,12 +3677,35 @@ function createReadFileTool(ctx: ToolContext): AgentTool {
           }),
         ]),
       ),
+      fps: Type.Optional(
+        Type.Union([
+          Type.Number({
+            description: 'Video only: frames per second to sample (0 < fps <= 24). Example: fps: 10',
+          }),
+          Type.String({ description: 'Stringified fps (coerced to a number), e.g. "10"' }),
+        ]),
+      ),
+      start: Type.Optional(
+        Type.Union([
+          Type.Number({ description: 'Video only: first second of the clip to send. Example: start: 20' }),
+          Type.String({ description: 'Stringified start second (coerced to a number), e.g. "20"' }),
+        ]),
+      ),
+      end: Type.Optional(
+        Type.Union([
+          Type.Number({ description: 'Video only: last second of the clip to send. Example: end: 33' }),
+          Type.String({ description: 'Stringified end second (coerced to a number), e.g. "33"' }),
+        ]),
+      ),
     }),
     execute: async (_toolCallId, params) => {
       const raw = params as {
         path: string
         offset?: number | number[] | string | Record<string, unknown>
         limit?: number | string
+        fps?: number | string
+        start?: number | string
+        end?: number | string
       }
       const filePath = raw.path
       // Normalize tolerant offset/limit shapes into numbers. Anything that
@@ -3417,7 +3847,7 @@ function createReadFileTool(ctx: ToolContext): AgentTool {
           return textResult({
             error:
               `This model cannot watch video, so "${filePath}" was not sent. ` +
-              "Switch to a video-native model (e.g. 'GLM 5.3 Flash') to read video files.",
+              "Switch to a video-native model (e.g. Carbon, Argon or GLM 5.3 Flash) to read video files.",
           })
         }
         try {
@@ -3430,21 +3860,17 @@ function createReadFileTool(ctx: ToolContext): AgentTool {
                 'Trim or downscale it first, e.g. `ffmpeg -i <input> -t 20 -vf scale=-2:480 -an <output>.mp4`.',
             })
           }
-          const buf = readFileSync(resolved)
-          const base64 = buf.toString('base64')
-          const details = {
-            path: filePath,
-            bytes: buf.length,
-            mimeType: videoMime,
-            ...(offset !== undefined || limit !== undefined ? { note: 'offset/limit are ignored for video files.' } : {}),
-          }
-          return {
-            content: [
-              { type: 'image' as const, data: base64, mimeType: videoMime },
-              { type: 'text' as const, text: JSON.stringify(details) },
-            ],
-            details,
-          }
+          return await readVideoFile({
+            filePath,
+            resolved,
+            videoMime,
+            modelId: ctx.effectiveModel ?? '',
+            requestedFps: coerceNum(raw.fps),
+            requestedStart: coerceNum(raw.start),
+            requestedEnd: coerceNum(raw.end),
+            ignoredOffsetLimit: offset !== undefined || limit !== undefined,
+            workspaceDir: ctx.workspaceDir,
+          })
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err)
           return textResult({
@@ -4128,7 +4554,7 @@ async function maybeCustomRoutesSync(
             hint:
               `Add \`import customRoutes from '${drift.customRoutesPath}'\` to server.tsx and ` +
               `\`app.route('${drift.apiBasePath}', customRoutes)\` before the static catch-all, ` +
-              'or run `bun x shogo generate` to regenerate server.tsx from shogo.config.json.',
+              'or run `bun run generate` to regenerate server.tsx from shogo.config.json.',
           },
         }
       }
@@ -5244,11 +5670,29 @@ function customDomainSuccess(action: string, data: { fallbackOrigin?: string; do
   }
 }
 
+/**
+ * The server's refusal of a `publish` call for the person it acts for (SHO-539).
+ *
+ * Publishing is a *project* permission (`project:publish`), so the per-turn
+ * workspace gate must not decide it — the internal route does, with the
+ * project role. When it refuses, answer in the shape `withAbilityGate` uses so
+ * a project viewer gets the same named permission instead of a raw 403.
+ */
+function publishAbilityDenial(res: { code?: string }) {
+  if (res.code !== 'ability_not_allowed') return null
+  return abilityDenialBody(
+    'project:publish',
+    'Ask a workspace admin for publish access to this project. Nothing was published.',
+  )
+}
+
 /** Map a domain-route error code onto something the agent can act on. */
 function customDomainFailure(
   action: string,
   res: { status?: number; code?: string; error?: string },
 ) {
+  const denial = publishAbilityDenial(res)
+  if (denial) return { ...denial, ok: false, action, status: res.status ?? null }
   const code = res.code ?? 'domain_action_failed'
   const messages: Record<string, string> = {
     not_published:
@@ -5522,6 +5966,12 @@ function createPublishTool(ctx: ToolContext): AgentTool {
             'Only after the user explicitly confirms: proceed even though the schema change destroys data (a dropped table/column, a narrowed type, or a new required column with no default). Publishing is refused with `destructive_schema_change` otherwise — show the user exactly which fields would lose data first.',
         }),
       ),
+      data: Type.Optional(
+        Type.Union([Type.Literal('empty')], {
+          description:
+            "Pass \"empty\" to start this environment's FIRST Postgres database with the app's schema and no rows — the way past `seed_too_large` (the builder database is too big to seed). Nothing is copied: the builder's dev.db is never read. Refused with `data_empty_not_allowed` when the environment already has a Postgres schema or is live on SQLite with data, so it can never wipe or abandon rows. Only use it when the user has agreed the live app should start with no data.",
+        }),
+      ),
       target: Type.Optional(
         Type.Union(
           [Type.Literal('web'), Type.Literal('ios'), Type.Literal('android'), Type.Literal('native')],
@@ -5624,6 +6074,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         project_id,
         environment,
         allow_data_loss,
+        data,
         ops_action,
         min_replicas,
         max_replicas,
@@ -5646,6 +6097,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         project_id?: string
         environment?: 'production' | 'staging'
         allow_data_loss?: boolean
+        data?: 'empty'
         ops_action?: 'status' | 'metrics' | 'logs' | 'scale' | 'rollback' | 'redeploy' | 'promote' | 'create_env' | 'delete_env' | 'list'
         min_replicas?: number
         max_replicas?: number
@@ -5715,7 +6167,7 @@ function createPublishTool(ctx: ToolContext): AgentTool {
           replica,
         })
         if (!ops.ok) {
-          return textResult({ error: ops.error, code: ops.code })
+          return textResult(publishAbilityDenial(ops) ?? { error: ops.error, code: ops.code })
         }
         return textResult(ops.data ?? {})
       }
@@ -5742,9 +6194,12 @@ function createPublishTool(ctx: ToolContext): AgentTool {
         siteDescription: site_description,
         environment: environment === 'staging' ? 'staging' : 'production',
         allowDataLoss: allow_data_loss === true,
+        data,
       })
 
       if (!res.ok) {
+        const denial = publishAbilityDenial(res)
+        if (denial) return textResult(denial)
         if (res.code === 'subdomain_taken') {
           return textResult({
             error: `The subdomain "${targetSubdomain}" is already in use. Ask the user to choose a different one, then publish again.`,
@@ -9080,7 +9535,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
   return {
     name: 'agent_spawn',
     description:
-      'Launch an instance of a registered or built-in agent type. Waits for its report, or with background: true runs it as a background task. Built-in types: explore, general-purpose, code-reviewer, integration, channel, media, browser, browser_qa. IMPORTANT: `integration` is for discovery / install / uninstall ONLY. Once a tool is installed, it is bound to YOU — call it directly by name (e.g. JIRA_LIST_BOARDS({})). Do NOT spawn the integration subagent to execute installed tools; it does not have them bound. Omit type to use fork mode (inherits your full context — ideal for context-heavy tasks).',
+      'Launch an instance of a registered or built-in agent type. Waits for its report, or with background: true runs it as a background task. Built-in types: explore, general-purpose, code-reviewer, integration, channel, media, browser, browser_qa. IMPORTANT: `integration` is for discovery / install / uninstall ONLY. Once a tool is installed, it is bound to YOU — call it directly by name (e.g. JIRA_LIST_BOARDS({})). Do NOT spawn the integration subagent to execute installed tools; it does not have them bound. Omit type to use fork mode (inherits your full context — ideal for context-heavy tasks). `wake: "alone"` delivers this task\'s [Task update] in its own turn instead of with other pending updates.',
     label: 'Spawn Agent',
     parameters: Type.Object({
       type: Type.Optional(
@@ -9114,6 +9569,11 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
           description: 'Instance ID to resume (sends follow-up to existing agent). type may be omitted; the instance keeps its own type.',
         }),
       ),
+      wake: Type.Optional(
+        Type.Literal('alone', {
+          description: "Deliver this task's [Task update] in its own turn instead of with the other updates that are waiting.",
+        }),
+      ),
     }),
     execute: async (toolCallId, params, signal) => {
       const {
@@ -9123,6 +9583,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
         readonly: readonlyMode,
         background,
         resume,
+        wake,
       } = params as {
         type?: string
         prompt: string
@@ -9131,6 +9592,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
         readonly?: boolean
         background?: boolean
         resume?: string
+        wake?: 'alone'
       }
       let type = (params as { type?: string }).type
 
@@ -9250,6 +9712,7 @@ function createAgentSpawnTool(ctx: ToolContext, allToolsGetter: () => AgentTool[
             source: 'subagent',
             title: `${type}: ${prompt.replace(/\s+/g, ' ').trim().slice(0, 80)}`,
             backgrounded: true,
+            wakeAlone: wake === 'alone',
             cancel: () => { if (instanceRef) am.cancel(instanceRef) },
             // While it streams, the dock opens the agent's live view; after that
             // it falls back to this task's log.

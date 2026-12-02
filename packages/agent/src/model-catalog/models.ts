@@ -28,7 +28,15 @@ export const OPENROUTER_MODEL_PREFIX = 'openrouter:' as const
 export type ImageProvider = 'openai' | 'google' | 'local' | 'higgsfield'
 export type VideoProvider = 'higgsfield' | 'google'
 export type ModelTier = 'economy' | 'standard' | 'premium'
-export type ModelFamily = 'opus' | 'sonnet' | 'haiku' | 'fable' | 'gpt' | 'gemini' | 'other'
+/**
+ * Every model family, as a runtime array so consumers that *validate* against
+ * it (the super-admin catalog API, the admin form's segmented control) share
+ * one list with the {@link ModelFamily} type instead of hand-copying it. A
+ * hand-copied copy silently loses a member — `gemini` went missing that way
+ * and every Gemini edit was rejected with a 400 (SHO-558).
+ */
+export const MODEL_FAMILIES = ['opus', 'sonnet', 'haiku', 'fable', 'gpt', 'gemini', 'other'] as const
+export type ModelFamily = (typeof MODEL_FAMILIES)[number]
 export type ModelGeneration = 'current' | 'legacy'
 export type ModelKind = 'chat' | 'live'
 export type BillingModel =
@@ -75,12 +83,27 @@ export interface ModelCapabilities {
    */
   supportsAudioInput?: boolean
   /**
-   * Whether this model accepts `video_url` content blocks natively over the
-   * OpenAI-compatible chat/completions wire format (OpenRouter's video-input
-   * shape). Absent/`undefined` means "no native video input" — callers must
-   * not send video bytes to it.
+   * Whether this model accepts video input natively. Absent/`undefined` means
+   * "no native video input" — callers must not send video bytes to it.
+   *
+   * Two wire shapes satisfy this flag: OpenRouter's `video_url` block, and
+   * Google's OpenAI-compatible endpoint, which decodes video from the same
+   * `image_url` + `data:video/*` block pi-ai already emits (probed 2026-11-21,
+   * SHO-495). The proxy picks the shape from the model's provider; callers
+   * only decide whether video may leave the process.
    */
   supportsVideoInput?: boolean
+  /**
+   * What one sampled video frame costs this model, in prompt tokens.
+   *
+   * Each provider converts the frames it receives into image tokens, and the
+   * rate differs enough to matter: Gemini 4 charges about 73 tokens per frame
+   * while OpenRouter-hosted video models charge about 300 (both measured in
+   * #2268). `read_file` divides its frame budget by this number, so an
+   * unknown rate makes the budget wrong rather than merely imprecise. Absent
+   * means `DEFAULT_VIDEO_TOKENS_PER_FRAME`.
+   */
+  videoTokensPerFrame?: number
 }
 
 /**
@@ -689,6 +712,7 @@ export const MODEL_CATALOG = {
     maxOutputTokens: 65_536,
     reasoningEffort: 'medium',
     description: "Google's strongest reasoner: deep maths, complex software engineering and long-horizon agentic tasks.",
+    capabilities: { supportsVideoInput: true, videoTokensPerFrame: 73 },
   },
   'gemini-4-argon': {
     id: 'gemini-4-argon',
@@ -704,6 +728,7 @@ export const MODEL_CATALOG = {
     maxOutputTokens: 65_536,
     reasoningEffort: 'high',
     description: "Google's flagship reasoner: complex software engineering, deep maths and multimodal analysis.",
+    capabilities: { supportsVideoInput: true, videoTokensPerFrame: 73 },
   },
   'gemini-4-neon': {
     id: 'gemini-4-neon',
@@ -719,6 +744,7 @@ export const MODEL_CATALOG = {
     maxOutputTokens: 65_536,
     reasoningEffort: 'medium',
     description: 'Fast frontier model: low-latency reasoning for time-sensitive agent turns.',
+    capabilities: { supportsVideoInput: true, videoTokensPerFrame: 73 },
   },
   'gemini-4-hydrogen': {
     id: 'gemini-4-hydrogen',
@@ -734,6 +760,7 @@ export const MODEL_CATALOG = {
     maxOutputTokens: 65_536,
     reasoningEffort: 'low',
     description: 'Everyday workhorse: fast, affordable, and capable enough for most agent sub-tasks.',
+    capabilities: { supportsVideoInput: true, videoTokensPerFrame: 73 },
   },
   'gemini-3.1-pro-preview': {
     id: 'gemini-3.1-pro-preview',
@@ -766,6 +793,7 @@ export const MODEL_CATALOG = {
     maxOutputTokens: 65_536,
     reasoningEffort: 'medium',
     description: 'The current Gemini Flash: fast and cheap enough for everyday agent turns, with a 1M-token window.',
+    capabilities: { supportsVideoInput: true },
   },
   'gemini-3.5-flash-lite': {
     id: 'gemini-3.5-flash-lite',

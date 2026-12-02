@@ -28,7 +28,7 @@ import { ChatMentionText, chatMentionSince } from "../ChatMentionChip"
 import { FileViewerModal } from "../FileViewerModal"
 import { ChatImageContextMenu, ImagePreviewModal } from "../ImagePreviewModal"
 import { VideoPreviewModal } from "../VideoPreviewModal"
-import { useShareFileOpener } from "../share-file-context"
+import { useChatShareFileOpener } from "../share-file-context"
 import { parseInAppFileHref } from "../../../lib/share-file-links"
 import { decodeDataUrlText } from "../../../lib/data-url"
 import { openExternalLink } from "../../../lib/open-external-link"
@@ -36,7 +36,8 @@ import { downloadImage, isShogoDesktop } from "../chatImageActions"
 import { usePhoneLayout, usePhoneLayoutOverride } from "../../../lib/native-phone-layout"
 import { useMobileWorkspaceChrome } from "../../layout/MobileWorkspaceChromeContext"
 import { resolveChatAttachmentUrl } from "../../../lib/chat-attachment-url"
-import { useAgentImageSource } from "../../../lib/agent-image-source"
+import { agentThumbnailUrl, useAgentImage } from "../../../lib/agent-image-source"
+import { useNearViewport } from "../../../lib/near-viewport"
 import { CHAT_IMAGE_MAX_WIDTH, fitChatImage } from "./image-sizing"
 import { stripAskUserAnswerMarker } from "./askUserAnswers"
 import { stripBuildBriefMarker } from "./buildBrief"
@@ -173,8 +174,11 @@ function ImageThumbnail({
   // original is still served from chat-attachment storage. Falling back keeps
   // the photo visible instead of leaving a broken box.
   const [previewFailed, setPreviewFailed] = useState(false)
-  const displayUrl = previewUrl && !previewFailed ? previewUrl : url
-  const imageSource = useAgentImageSource(displayUrl)
+  const displayUrl = previewUrl && !previewFailed ? previewUrl : agentThumbnailUrl(url)
+  // A workspace image asks the runtime for a 640 px preview of the original
+  // (SHO-620); an uploaded photo points at its own preview already.
+  const gate = useNearViewport()
+  const image = useAgentImage(displayUrl, { visible: gate.visible })
   // The box is decided from the stored size alone. A message sent before sizes
   // were stored gets a fixed box that never resizes: measuring it would change
   // the content height after the first layout, which is what made a resumed
@@ -222,25 +226,35 @@ function ImageThumbnail({
       setPreviewFailed(true)
       return
     }
+    // A dead cached blob is retried once before the tile gives up.
+    if (image.onImageError()) return
     setHasError(true)
-  }, [previewFailed, previewUrl])
+  }, [image.onImageError, previewFailed, previewUrl])
 
-  if (hasError) {
+  if (hasError || image.failed) {
     return (
-      <View
+      <Pressable
+        onPress={() => {
+          setHasError(false)
+          setPreviewFailed(false)
+          image.retry()
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={`Retry image attachment ${index + 1}`}
         className="rounded-lg border border-border bg-muted items-center justify-center"
         style={{ width: 72, height: 72 }}
       >
         <Text className="text-[10px] text-muted-foreground text-center">
-          Failed to load
+          Tap to retry
         </Text>
-      </View>
+      </Pressable>
     )
   }
 
   return (
     <>
       <Pressable
+        ref={gate.ref as any}
         onPress={handlePress}
         {...(Platform.OS === "web"
           ? ({ onContextMenu: handleContextMenu } as any)
@@ -263,9 +277,9 @@ function ImageThumbnail({
             aspectRatio: box.width / box.height,
           }}
         >
-          {imageSource ? (
+          {image.source ? (
             <Image
-              source={imageSource}
+              source={image.source}
               resizeMode={box.cropped ? "cover" : "contain"}
               accessibilityLabel={`Image attachment ${index + 1}`}
               onError={handleImageError}
@@ -325,7 +339,7 @@ function DocumentThumbnail({
 
   // A stored attachment is a file the app already serves: open it in the app's
   // own viewer rather than a browser tab (SHO-80).
-  const openShareFile = useShareFileOpener()
+  const openShareFile = useChatShareFileOpener()
   const servedFile = useMemo(() => parseInAppFileHref(url), [url])
   const openFile = useCallback(() => {
     if (servedFile && openShareFile) openShareFile(servedFile)
@@ -423,14 +437,10 @@ function DocumentThumbnail({
           <View
             className={cn(
               "h-7 w-7 items-center justify-center rounded-md flex-shrink-0",
-              onUserBubble ? "bg-[#3b82f6]/25" : "bg-primary/15",
+              onUserBubble ? "bg-white/20" : "bg-primary/15",
             )}
           >
-            <FileText
-              size={14}
-              className={onUserBubble ? "text-[#60a5fa]" : "text-primary"}
-              color={onUserBubble ? "#60a5fa" : undefined}
-            />
+            <FileText size={14} className={onUserBubble ? "text-white" : "text-primary"} />
           </View>
           <View className="flex-1 min-w-0">
             <Text

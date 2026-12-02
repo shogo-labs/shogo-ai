@@ -38,9 +38,10 @@ import { trustWorkspaceForTests, clearTrustForTests } from './helpers/test-trust
 
 const ROOT = join(tmpdir(), 'qa-sho259')
 const RESERVE = 16_384 + 15_000
-/** Cheap cap so an over-the-cap / idle pair stays fast (floor = 40% = 48k). */
+/** Cheap cap so an over-the-cap / idle pair stays fast. */
 const CAP = 120_000
-const FLOOR = CAP * 0.4
+/** The idle floor these cheap-cap cases pin (see SHO-641), in tokens. */
+const FLOOR = 48_000
 /** Marker that must survive untouched until something really summarizes. */
 const MARKER = 'SEEDED_HISTORY_MARKER'
 
@@ -117,11 +118,13 @@ async function harness(name: string, responses: string[], ws?: string): Promise<
 const prevAutocompact = process.env.AGENT_AUTOCOMPACT_TOKENS
 const prevIdle = process.env.AGENT_IDLE_COMPACT_MINUTES
 const prevInloop = process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS
+const prevFloor = process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS
 afterEach(() => {
   for (const [key, prev] of [
     ['AGENT_AUTOCOMPACT_TOKENS', prevAutocompact],
     ['AGENT_IDLE_COMPACT_MINUTES', prevIdle],
     ['AGENT_INLOOP_CONTEXT_BUDGET_TOKENS', prevInloop],
+    ['AGENT_IDLE_COMPACT_FLOOR_TOKENS', prevFloor],
   ] as const) {
     if (prev === undefined) delete process.env[key]
     else process.env[key] = prev
@@ -144,13 +147,13 @@ function captureLogs(): { lines: string[]; restore: () => void } {
 }
 
 // ---------------------------------------------------------------------------
-describe('SHO-259 AC1: cap 235k, in-loop budget 235k, per-model window untouched', () => {
-  test('a real 1M-window gateway resolves to 235k / 235k / 94k', async () => {
+describe('SHO-641 AC1: cap 300k, in-loop budget 300k, per-model window untouched', () => {
+  test('a real 1M-window gateway resolves to 300k / 300k / 120k', async () => {
     delete process.env.AGENT_AUTOCOMPACT_TOKENS
     delete process.env.AGENT_INLOOP_CONTEXT_BUDGET_TOKENS
-    expect(DEFAULT_AUTOCOMPACT_TOKENS).toBe(235_000)
-    expect(resolveAutoCompactTokens({ contextWindowTokens: 1_000_000 })).toBe(235_000)
-    expect(resolveInLoopContextBudgetTokens(235_000)).toBe(235_000)
+    expect(DEFAULT_AUTOCOMPACT_TOKENS).toBe(300_000)
+    expect(resolveAutoCompactTokens({ contextWindowTokens: 1_000_000 })).toBe(300_000)
+    expect(resolveInLoopContextBudgetTokens(300_000)).toBe(300_000)
     // A 200k-window model keeps its own (smaller) threshold: window − reserve.
     expect(resolveAutoCompactTokens({ contextWindowTokens: 200_000 })).toBe(200_000 - RESERVE)
 
@@ -158,10 +161,12 @@ describe('SHO-259 AC1: cap 235k, in-loop budget 235k, per-model window untouched
     try {
       await h.turn('hello')
       expect(h.sm.contextWindowTokens).toBe(1_000_000)
-      expect(h.sm.autocompactThreshold).toBe(235_000)
-      // The idle floor is 40% of the cap, which is what keeps a *small* context
-      // from being summarized for nothing (AC5).
-      expect(h.sm.compactionTailBudgetTokens).toBe(94_000)
+      expect(h.sm.autocompactThreshold).toBe(300_000)
+      // 40% of the cap is kept verbatim behind a summary; the idle floor
+      // (150k) is what keeps a *small* context from being summarized for
+      // nothing (AC5, SHO-641).
+      expect(h.sm.compactionTailBudgetTokens).toBe(120_000)
+      expect(h.sm.idleCompactFloorTokens).toBe(150_000)
     } finally {
       await h.stop()
     }
@@ -189,7 +194,16 @@ describe('SHO-259 AC2: nothing summarizes at the end of a turn', () => {
       // The next turn summarizes *before* its first request: the provider never
       // sees the seeded history.
       const before = h.requests.length
-      await h.turn('second')
+      const turn2Frames = await h.turn('second')
+      // SHO-556 AC7: the turn-boundary compaction is announced before its
+      // summarizer calls and resolved into the transcript row afterwards.
+      const preTurn = framesOf(turn2Frames, 'data-context-summarizing')
+      expect(preTurn.length).toBeGreaterThanOrEqual(1)
+      expect(preTurn[0].data.trigger).toBe('pre-turn')
+      expect(preTurn[0].data.chunks).toBeGreaterThanOrEqual(1)
+      // Its resolving row comes later in the same turn.
+      const firstDone = turn2Frames.findIndex((f) => f.type === 'data-context-summarized')
+      expect(firstDone).toBeGreaterThan(turn2Frames.indexOf(preTurn[0]))
       const firstOfTurn2 = h.requests[before]
       // The seeded messages are gone: the request now leads with a summary and
       // is a fraction of what turn 1 sent. (The marker text itself survives
@@ -213,6 +227,7 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
     const logs = captureLogs()
     const h = await harness('ac3', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 120_000) // ≈60k: above the 48k floor, well under the 120k cap
       await h.turn('first')
       const session = h.sm.get('sess-259')!
@@ -229,7 +244,16 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
       // Summarized before the first request, not after it.
       expect(h.requests[before]).toContain('Previous conversation summary')
       expect(h.requests[before].length).toBeLessThan(h.requests[before - 1].length * 0.6)
-      expect(framesOf(frames, 'data-context-summarized')).toHaveLength(0)
+      // The turn-boundary compaction reports itself so the UI can show
+      // "Summarizing…" and then resolve it into the divider (SHO-556). Before
+      // SHO-556 the pre-turn path emitted no frame at all, which is why this
+      // assertion used to be `toHaveLength(0)`.
+      const summarizing = framesOf(frames, 'data-context-summarizing')
+      expect(summarizing).toHaveLength(1)
+      expect(summarizing[0].data.trigger).toBe('idle')
+      const summarized = framesOf(frames, 'data-context-summarized')
+      expect(summarized).toHaveLength(1)
+      expect(frames.indexOf(summarizing[0])).toBeLessThan(frames.indexOf(summarized[0]))
     } finally {
       logs.restore()
       await h.stop()
@@ -240,6 +264,7 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
     process.env.AGENT_AUTOCOMPACT_TOKENS = String(CAP)
     const h = await harness('ac3-short', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 120_000)
       await h.turn('first')
       h.sm.get('sess-259')!.lastActivityAt = Date.now() - 9 * 60_000
@@ -255,6 +280,7 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
     const ws = makeWs('ac3-restart')
     const first = await harness('ac3-restart-1', ['ok'], ws)
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       first.seed(2, 120_000)
       await first.turn('first')
       expect(first.sm.get('sess-259')!.compactionCount).toBe(0)
@@ -291,6 +317,7 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
     process.env.AGENT_AUTOCOMPACT_TOKENS = String(CAP)
     const h = await harness('ac5', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 60_000) // ≈30k, under the 48k floor
       await h.turn('first')
       h.sm.get('sess-259')!.lastActivityAt = Date.now() - 60 * 60_000
@@ -307,6 +334,7 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
     expect(resolveIdleCompactAfterMs('0')).toBe(0)
     const h = await harness('ac6-off', ['ok', 'ok'])
     try {
+      process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS = String(FLOOR)
       h.seed(2, 120_000) // above the floor: only the switch can stop it
       await h.turn('first')
       h.sm.get('sess-259')!.lastActivityAt = Date.now() - 60 * 60_000
@@ -327,15 +355,18 @@ describe('SHO-259 AC3/AC5: the >10-minute rule between turns', () => {
 
 // ---------------------------------------------------------------------------
 describe('SHO-259 AC4: the >10-minute rule inside a turn', () => {
-  const CAP_TOKENS = 235_000
-  const FLOOR_TOKENS = 94_000
+  const CAP_TOKENS = 300_000
+  /** Production tail budget at this cap (40%). */
+  const TAIL_TOKENS = 120_000
+  /** `SessionManager.idleCompactFloorTokens` at this cap (SHO-641). */
+  const FLOOR_TOKENS = 150_000
 
   function makeCompactor(clock: { now: number }, idleAfterMs = 10 * 60_000) {
     const events: any[] = []
     const compactor = new MidTurnAutocompactor({
       autoCompactTokens: CAP_TOKENS,
       keepRecentMessages: MIDTURN_KEEP_RECENT_MESSAGES,
-      tailBudgetTokens: FLOOR_TOKENS,
+      tailBudgetTokens: TAIL_TOKENS,
       minKeepMessages: 1,
       promptOverheadTokens: 1_000,
       minDeltaTokens: 40_000,
@@ -356,10 +387,10 @@ describe('SHO-259 AC4: the >10-minute rule inside a turn', () => {
     }
   }
 
-  /** ≈120k tokens: above the floor, comfortably under the cap. */
+  /** ≈160k tokens: above the 150k idle floor, comfortably under the cap. */
   const bigHistory = (): Message[] => {
     const messages: Message[] = []
-    for (let i = 0; i < 6; i++) messages.push(user(`TURN_MARKER_${i} ${'z'.repeat(80_000)}`))
+    for (let i = 0; i < 8; i++) messages.push(user(`TURN_MARKER_${i} ${'z'.repeat(80_000)}`))
     return messages
   }
 

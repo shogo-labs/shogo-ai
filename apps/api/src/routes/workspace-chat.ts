@@ -27,6 +27,7 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
   resolveChatAttachmentCap,
 } from '../lib/chat-attachment-upload'
 import { captureWake, type WakeInfo } from '../lib/wake-capture'
@@ -45,6 +46,7 @@ import { resolveAgentRunModelFor } from '../services/agent-run-model.service'
 import { getWorkspaceKind, loadWorkspaceContext, type WorkspaceKind } from '../services/workspace.service'
 import { autoCheckpointWorkspaceProjects } from '../services/workspace-checkpoint.service'
 import { persistUserMessageForTurn } from '../services/chat-user-message'
+import { readClientIp } from '../services/signup-risk.service'
 import { TurnJournalWriter } from '../services/chat-turn-journal'
 import { createJournalledForwarder } from '../lib/journalled-forwarder'
 import {
@@ -329,24 +331,44 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     const headers = new Headers()
     const contentType = c.req.header('content-type')
     if (contentType) headers.set('content-type', contentType)
+    // Conditional reads and media playback: the IDE asks "is this still the
+    // version I have?" with `If-None-Match`, and AVPlayer asks for a byte range
+    // before it will play or seek. Neither reached the runtime, so a video was
+    // pulled in full (one 16 MiB-capped tunnel frame) and could never seek —
+    // the project sibling forwards these since SHO-526 (SHO-625).
+    const accept = c.req.header('accept')
+    if (accept) headers.set('accept', accept)
+    const ifNoneMatch = c.req.header('if-none-match')
+    if (ifNoneMatch) headers.set('if-none-match', ifNoneMatch)
+    const rangeHeader = c.req.header('range')
+    if (rangeHeader) headers.set('range', rangeHeader)
+    const ifRangeHeader = c.req.header('if-range')
+    if (ifRangeHeader) headers.set('if-range', ifRangeHeader)
     headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
 
     try {
       const method = c.req.method
-      // Attachment bytes are streamed, never buffered — see
-      // `chat-attachment-upload.ts` (SHO-213).
-      const streamUpload = isChatAttachmentUpload(method, path)
-      if (streamUpload) {
+      // A body that is a file — a chat attachment or an IDE file write — is
+      // streamed, never buffered; see `chat-attachment-upload.ts` (SHO-213,
+      // SHO-627).
+      const streamUpload = isFileUpload(method, path)
+      if (isChatAttachmentUpload(method, path)) {
         // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
-        // paid tiers get the 500 MB body ceiling. Refuse a declared over-cap
-        // upload before reading a byte, and hand the runtime the same cap so a
-        // chunked body with no `content-length` is still cut off on real bytes.
+        // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
+        // and then no `x-attachment-max-bytes` header goes to the runtime either.
+        // Refuse a declared over-cap upload before reading a byte, and hand the
+        // runtime the same cap so a chunked body with no `content-length` is
+        // still cut off on real bytes.
         const cap = await resolveChatAttachmentCap(workspaceId)
+        const capBytes = cap.capBytes
         const declared = c.req.header('content-length')
-        if (declared && Number(declared) > cap.capBytes) {
-          return c.json(chatAttachmentTooLargeBody(cap), 413)
+        if (capBytes !== null && declared && Number(declared) > capBytes) {
+          return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
         }
-        headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(cap.capBytes))
+        if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
+      }
+      if (streamUpload) {
+        const declared = c.req.header('content-length')
         if (declared) headers.set('content-length', declared)
       }
       const body = streamUpload
@@ -360,11 +382,17 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         body,
         ...(streamUpload ? { duplex: 'half' } : {}),
       } as RequestInit)
+      // Every upstream header the client needs, like the project sibling
+      // (`server.ts` agent-proxy): dropping `content-range`/`accept-ranges`
+      // turns a 206 into an unusable one and hides the file's size from the
+      // viewer's probe. Hop-by-hop framing and runtime cookies never cross.
       const responseHeaders = new Headers()
-      const respContentType = response.headers.get('content-type')
-      if (respContentType) responseHeaders.set('content-type', respContentType)
-      const respContentLength = response.headers.get('content-length')
-      if (respContentLength) responseHeaders.set('content-length', respContentLength)
+      response.headers.forEach((value, key) => {
+        const k = key.toLowerCase()
+        if (k === 'transfer-encoding' || k === 'connection') return
+        if (k === 'set-cookie') return
+        responseHeaders.set(key, value)
+      })
       return new Response(response.body, { status: response.status, headers: responseHeaders })
     } catch (err: any) {
       console.warn(`[WorkspaceAgentProxy] proxy error for ${workspaceId}${path}:`, err?.message || err)
@@ -713,10 +741,17 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     if ('res' in auth) return auth.res
     const workspaceId = c.req.param('workspaceId')
 
-    // Usage gate (workspace-level balance) — mirrors project-chat.
-    const balanceCheck = await billingService.checkUsageBalance(workspaceId, 0.001, auth.userId)
+    // Usage gate (workspace-level balance) — mirrors project-chat. A turn
+    // starts before its model is known, so it is admitted on any Shogo credit
+    // balance ('turn'); each model call inside the turn is gated Hoshi-only in
+    // ai-proxy, which is where credit is actually spent (SHO-572).
+    const balanceCheck = await billingService.checkUsageBalance(workspaceId, 0.001, auth.userId, {
+      shogoCredit: 'turn',
+    })
     if (!balanceCheck.ok) {
-      const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+      const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        shogoCreditUsd: balanceCheck.shogoCreditUsd,
+      })
       // Records firstCapHitAt + the hit_cap event: this route blocked the most
       // people and used to record nothing (SHO-258 §2).
       const { resetsAt, window } = await buildUsageLimitInfo(workspaceId, {
@@ -736,6 +771,13 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     } catch {
       /* not JSON, that's fine */
     }
+
+    // The model the person picked for this turn, read before any guard or
+    // run-model downgrade rewrites `agentMode` (SHO-497). It is what their own
+    // message row records, so the composer keeps showing the pick after the
+    // reply even when the run used something else.
+    const requestedAgentMode =
+      typeof parsedBody?.agentMode === 'string' ? parsedBody.agentMode.trim() || null : null
 
     // chat-session id is REQUIRED. Header takes precedence, then
     // `sessionId` / `chatSessionId` in the body. The runtime keys its
@@ -848,13 +890,17 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       stampModelProvider(parsedBody)
     }
 
-    // AC5 (SHO-417): the workspace agent's configured model may be above the
-    // person chatting with it. This run then uses their default model and the
-    // runtime states it in the reply's first line; the agent's saved config is
+    // AC5 (SHO-417): the model a run starts with may be above the person
+    // chatting with it. This run then uses their default model and the runtime
+    // states it in the reply's first line; the agent's saved config is
     // untouched. A personal companion is exempt — its model is a platform-wide
     // super-admin choice, not a per-person pick.
+    //
+    // The starting model is the person's pick for this turn (SHO-497); the
+    // agent's configured model is only the fallback for a body with no
+    // `agentMode`.
     if (auth.kind !== 'personal' && auth.userId) {
-      const runModel = await resolveAgentRunModelFor(null, workspaceId, auth.userId)
+      const runModel = await resolveAgentRunModelFor(null, workspaceId, auth.userId, parsedBody.agentMode)
       if (runModel) {
         parsedBody.agentMode = runModel.model
         if (runModel.downgrade) parsedBody.modelDowngrade = runModel.downgrade
@@ -945,7 +991,16 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     // The person's message must be durable before the turn starts (SHO-274), on
     // the same contract as project-chat: awaited after every gate (a rejected
     // send writes nothing) and before the first proxy attempt.
-    const persistedUserMessage = await persistUserMessageForTurn(sessionId, parsedBody as Record<string, unknown>)
+    const persistedUserMessage = await persistUserMessageForTurn(
+      sessionId,
+      parsedBody as Record<string, unknown>,
+      {
+        model: requestedAgentMode,
+        userId: auth.userId,
+        clientIp: readClientIp(c.req.raw.headers),
+        userAgent: c.req.header('user-agent') ?? null,
+      },
+    )
 
     // A hosted workspace whose desktop is offline queues the turn instead of
     // failing it; the desktop runs it when it is back (SHO-285).
@@ -1164,7 +1219,13 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
             // typing in a window, so no other window attaches to it (SHO-53:
             // a window nobody is looking at must not start the task watch).
             // The dispatcher marks its internal calls with `X-Queue-User-Id`.
-            activityTurnId = await markTurnStarted(sessionId, undefined, {
+            //
+            // The id is the upstream's when it sent one (SHO-486). A hosted
+            // workspace's turn runs on the desktop, and a second id invented
+            // here recorded a turn nothing was running: the activity panel
+            // showed it, and it matched no reply because the reply carries the
+            // desktop's id.
+            activityTurnId = await markTurnStarted(sessionId, upstream.headers.get('x-turn-id')?.trim() || undefined, {
               announce: !c.req.header("X-Queue-User-Id"),
             })
           } catch (error) {
@@ -1287,6 +1348,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
             billingProjectId ? { id: billingProjectId, workspaceId } : null,
             {
               chatSessionId: sessionId,
+              journalTurnId: turnId,
               userId: billingUserId && billingUserId !== 'system' ? billingUserId : undefined,
               workspaceId,
               projectName: 'Workspace project',
@@ -1739,6 +1801,10 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       const response = await fetchFromWorkspaceRuntime(workspaceId, attachedProjectIds, '/agent/stop', {
         method: 'POST',
         body: body || '{}',
+        // The runtime resolves a stop from the header or the body; the client
+        // sends `chatSessionId` in the body, while a caller that only sends the
+        // header would otherwise reach it with nothing to stop (SHO-494).
+        ...(sessionId ? { headers: { 'x-chat-session-id': sessionId } } : {}),
       }, runtimeExtra)
       const result = await response.json()
       if (sessionId) {
@@ -1760,7 +1826,9 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
           console.warn(`[WorkspaceChat] Failed to clear stopped chat ${sessionId}:`, error),
         )
       }
-      return c.json(result)
+      // A refused stop is the caller's to see: answering 200 around the
+      // runtime's 400 made a stop that stopped nothing look like it worked.
+      return c.json(result, response.ok ? 200 : (response.status as any))
     } catch (error: any) {
       console.error('[WorkspaceChat] Stop error:', error)
       return c.json({ success: false, error: error.message }, 500)

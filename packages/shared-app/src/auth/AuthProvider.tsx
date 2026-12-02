@@ -25,6 +25,12 @@ export interface AuthUser {
 
 export interface SignUpResult {
   requiresVerification: boolean
+  /**
+   * The new account's id, when the sign-up response carried it. The browser's
+   * `CompleteRegistration` and the server's Conversions API event both use
+   * `signup_<userId>` so Meta sees one conversion (SHO-611).
+   */
+  userId?: string | null
 }
 
 export interface AuthContextValue {
@@ -69,6 +75,15 @@ export interface AuthContextValue {
   updateUser: (fields: { name?: string; image?: string }) => Promise<void>
   refreshSession: () => Promise<void>
   sendVerificationEmail: (email: string, callbackURL?: string) => Promise<void>
+  /**
+   * Mail a 6-digit sign-in code to `email` (SHO-613). Creates nothing on its
+   * own: the account is made when the code is verified, so the same pair of
+   * calls serves sign-up and sign-in, and works inside an in-app browser where
+   * Google's OAuth is refused.
+   */
+  sendEmailCode: (email: string) => Promise<void>
+  /** Exchange a mailed code for a session (creating the account if the email is new). */
+  signInWithEmailCode: (email: string, code: string) => Promise<void>
   clearError: () => void
 }
 
@@ -133,8 +148,9 @@ export interface AuthProviderProps {
    * `false` (default — native): `@better-auth/expo` opens the OAuth browser
    * sheet and awaits it, so `signIn.social` resolves **after** the round trip —
    * but it also resolves that way when the sheet was merely dismissed, which is
-   * why a native miss is only reported once the sheet was open for
-   * `MIN_NATIVE_OAUTH_SHEET_MS`.
+   * why a native miss is only reported when the client says a hand-back
+   * arrived (`data.nativeHandback`), or — for a client that does not say — once
+   * the sheet was open for `MIN_NATIVE_OAUTH_SHEET_MS`.
    *
    * `true` (web): the client sets `window.location.href` to the provider URL.
    * The page navigates, but the promise still resolves first — so the session
@@ -142,6 +158,35 @@ export interface AuthProviderProps {
    * `session_missing` on a round trip that has not happened yet (SHO-430).
    */
   socialSignInNavigatesPage?: boolean
+  /**
+   * The user this device already knows it is signed in as, read **once** on the
+   * first frame. Mobile passes the session it keeps on the device; web and
+   * desktop pass nothing and behave exactly as before.
+   *
+   * With a cached user the provider renders the app immediately and asks the
+   * API in the background: a slow `get-session` no longer holds a full-screen
+   * spinner between launch and the first screen (SHO-580). Only a definite
+   * answer signs that user out — a clean "no session", a 401/403, or a
+   * successful sign-out. A dropped connection or a 5xx keeps the cached user,
+   * which is the same rule SHO-430 set for a failed session read.
+   */
+  cachedUser?: () => AuthUser | null
+  /**
+   * Called with the current user whenever it changes, so the host can keep the
+   * device copy in step with the provider (and drop it on sign-out).
+   */
+  onUserChanged?: (user: AuthUser | null) => void
+}
+
+/**
+ * A session read that positively says nobody is signed in. Anything else — no
+ * status, a 5xx, a dropped connection — is the API failing to answer, which is
+ * not the same thing and must not evict a cached user (SHO-430, SHO-580).
+ */
+function saysSignedOut(error: unknown): boolean {
+  if (!error) return true
+  const status = (error as { status?: unknown }).status
+  return status === 401 || status === 403
 }
 
 /** A URL the browser will navigate to, as opposed to one it would ignore. */
@@ -150,25 +195,45 @@ function isWebUrl(url: string): boolean {
 }
 
 /**
- * How long the native OAuth sheet has to stay up before a round trip that ends
- * without a session is believed.
+ * Fallback for a native client that does not say whether the sheet handed back:
+ * how long the sheet has to stay up before a round trip that ends without a
+ * session is believed.
  *
- * A dismissed sheet and a broken hand-back are the same thing from here:
- * `ASWebAuthenticationSession` resolves `{ type: 'cancel' }`, `@better-auth/expo`
- * returns from its `onSuccess` hook without touching the response
- * (`dist/client.js`, `if (result.type !== "success") return`), and
- * `signIn.social` resolves with the provider URL and no user either way. The
- * only remaining signal is how long the sheet was open.
+ * The real signal is the client's own verdict (`data.nativeHandback`, stamped by
+ * `withOAuthRedirectCapture` from the session token in the plugin's cookie jar).
+ * A jar that never changed means the sheet was dismissed and there was no round
+ * trip to find a session for, so nothing is reported however long the person
+ * looked at Google's screen — which is what Play's pre-launch robot did when it
+ * backed out after 2–24 s (SHO-527).
  *
- * Nobody crosses Google's account screen in two seconds, but the App Review
- * crawler that tapped on a strict 2 s rhythm did — those are the iOS
- * `session_missing` events that were really dismissals (SHO-430).
+ * Only when that field is missing (web, or an older binary over the air) does
+ * sheet time have to stand in for it: `ASWebAuthenticationSession` resolves
+ * `{ type: 'cancel' }` and `@better-auth/expo` returns from its `onSuccess` hook
+ * without touching the response, so the two cases arrive identically here. The
+ * App Review crawler that tapped on a strict 2 s rhythm is what this catches
+ * (SHO-430).
  */
 export const MIN_NATIVE_OAUTH_SHEET_MS = 2000
 
-export function AuthProvider({ authClient, children, onSignOut, onAuthError, socialSignInNavigatesPage = false }: AuthProviderProps) {
-  const [user, setUser] = useState<AuthUser | null>(null)
-  const [isLoading, setIsLoading] = useState(true)
+/** What the person is told when the sheet closed without finishing. */
+const SHEET_CLOSED_MESSAGE =
+  'Google sign-in was closed before it finished. Tap Continue with Google to try again.'
+
+export function AuthProvider({ authClient, children, onSignOut, onAuthError, socialSignInNavigatesPage = false, cachedUser, onUserChanged }: AuthProviderProps) {
+  // Read the device's copy once, before the first frame. A signed-in relaunch
+  // paints the app from it instead of holding a spinner for a `get-session`
+  // round trip, which on a slow network is the whole difference between the app
+  // feeling instant and feeling frozen (SHO-580). Nothing is read without a
+  // source, so web and desktop keep today's behaviour exactly.
+  const [initialUser] = useState<AuthUser | null>(() => {
+    try {
+      return cachedUser?.() ?? null
+    } catch {
+      return null
+    }
+  })
+  const [user, setUser] = useState<AuthUser | null>(initialUser)
+  const [isLoading, setIsLoading] = useState(initialUser === null)
   const [error, setError] = useState<string | null>(null)
   // One social sign-in at a time: a second tap opens a second browser sheet,
   // which dismisses (Android) or throws out of (iOS) the first, killing a round
@@ -179,6 +244,7 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
   // the sign-out case (user becomes null while the provider stays mounted).
   moduleAuthUser = user
   useEffect(() => () => { moduleAuthUser = null }, [])
+  useEffect(() => { onUserChanged?.(user) }, [user, onUserChanged])
 
   useEffect(() => {
     // A failed session read is not the same answer as "no session". The user
@@ -190,9 +256,25 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
     let cancelled = false
     const loadSession = async (attempt: number): Promise<void> => {
       try {
-        const { data } = await authClient.getSession()
+        const { data, error: readError } = await authClient.getSession()
         if (cancelled) return
-        if (data?.user) setUser(data.user as AuthUser)
+        if (data?.user) {
+          setUser(data.user as AuthUser)
+          setIsLoading(false)
+          return
+        }
+        // A cached user is only signed out by a definite answer. An
+        // unanswered read is retried once, then the cached user stays.
+        if (initialUser && !saysSignedOut(readError)) {
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 300))
+            if (!cancelled) await loadSession(1)
+            return
+          }
+          setIsLoading(false)
+          return
+        }
+        setUser(null)
         setIsLoading(false)
       } catch {
         if (cancelled) return
@@ -206,7 +288,7 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
     }
     void loadSession(0)
     return () => { cancelled = true }
-  }, [authClient])
+  }, [authClient, initialUser])
 
   const handleSignIn = useCallback(async (email: string, password: string) => {
     setIsLoading(true)
@@ -256,7 +338,7 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
       if (hasSession && data?.user) {
         setUser(data.user as AuthUser)
       }
-      return { requiresVerification: !hasSession }
+      return { requiresVerification: !hasSession, userId: data?.user?.id ?? null }
     } catch (e: any) {
       const msg = e.message || 'Sign up failed'
       setError(msg)
@@ -300,7 +382,13 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
       if (result?.error) {
         console.error('[Auth] Google sign-in error:', result.error)
         setError(result.error.message || 'Google sign-in failed')
-        onAuthError?.(result.error, { provider: 'google', stage: 'sign_in' })
+        // The provider's failure comes through as a plain object; wrapping it
+        // keeps the status and code, so `auth.status` is tagged and an expected
+        // refusal is not reported as a defect (SHO-527).
+        const failure = toAuthRequestError(result.error, 'Google sign-in failed')
+        if (shouldReportAuthError(failure)) {
+          onAuthError?.(failure, { provider: 'google', stage: 'sign_in' })
+        }
         return
       }
       if (result?.data?.user) {
@@ -329,14 +417,21 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
         return
       }
       if (!socialSignInNavigatesPage) {
-        // Native: the sheet has already opened and closed. Under two seconds it
-        // was dismissed — the crawler taps, or a person backing out — and there
-        // is no round trip to read a session for. Reporting that as
-        // `session_missing` is what put an App Review tap in Sentry, and saying
-        // nothing is what made the sheet look broken (SHO-430).
+        // Native: the sheet has already opened and closed. Whether the hand-back
+        // reached the app is the client's verdict, not sheet time: a jar that
+        // never changed is a dismissal — a robot's tap, or a person backing
+        // out — and there is no round trip to read a session for. Reporting
+        // that as `session_missing` is what put both in Sentry (SHO-430,
+        // SHO-527). Sheet time is only the fallback for a client that does not
+        // report it.
+        const handback = (result?.data as { nativeHandback?: unknown } | undefined)?.nativeHandback
+        if (handback === 'none') {
+          setError(SHEET_CLOSED_MESSAGE)
+          return
+        }
         const sheetMs = Date.now() - sheetStartedAt
-        if (sheetMs < MIN_NATIVE_OAUTH_SHEET_MS) {
-          setError('Google sign-in was closed before it finished. Tap Continue with Google to try again.')
+        if (handback !== 'received' && sheetMs < MIN_NATIVE_OAUTH_SHEET_MS) {
+          setError(SHEET_CLOSED_MESSAGE)
           return
         }
       }
@@ -349,7 +444,9 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
       }
       // The provider round trip reported success but no session reached the
       // device. Nothing throws here, so without this the failure is invisible —
-      // and without the message the person sees a tap that did nothing.
+      // and without the message the person sees a tap that did nothing. This is
+      // the real SHO-414-class defect: a hand-back landed (or the client could
+      // not say) and the session is still missing.
       setError('Google sign-in completed without a session. Tap Continue with Google to try again.')
       onAuthError?.(
         new Error('Google sign-in completed without a session'),
@@ -443,6 +540,42 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
     })
   }, [authClient])
 
+  const handleSendEmailCode = useCallback(async (email: string) => {
+    setError(null)
+    try {
+      // `sign-in` is the type that both sends the code and allows the account to
+      // be created on verification; better-auth's `email-verification` type
+      // silently declines to mail an address with no account.
+      const { error: err } = await authClient.emailOtp.sendVerificationOtp({ email, type: 'sign-in' })
+      if (err) throw toAuthRequestError(err, 'Could not send the code')
+    } catch (e: any) {
+      setError(e.message || 'Could not send the code')
+      if (shouldReportAuthError(e)) {
+        onAuthError?.(e, { provider: 'email', stage: 'sign_up' })
+      }
+      throw e
+    }
+  }, [authClient, onAuthError])
+
+  const handleSignInWithEmailCode = useCallback(async (email: string, code: string) => {
+    setIsLoading(true)
+    setError(null)
+    try {
+      const { data, error: err } = await authClient.signIn.emailOtp({ email, otp: code })
+      if (err) throw toAuthRequestError(err, 'That code did not work')
+      if (data?.user) setUser(data.user as AuthUser)
+    } catch (e: any) {
+      const msg = e.message || 'That code did not work'
+      setError(msg)
+      if (shouldReportAuthError(e)) {
+        onAuthError?.(e, { provider: 'email', stage: 'sign_in' })
+      }
+      throw e
+    } finally {
+      setIsLoading(false)
+    }
+  }, [authClient, onAuthError])
+
   return (
     <AuthContext.Provider value={{
       user, isLoading, isAuthenticated: !!user, error,
@@ -450,6 +583,8 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
       updateUser: handleUpdateUser,
       refreshSession: handleRefreshSession,
       sendVerificationEmail: handleSendVerificationEmail,
+      sendEmailCode: handleSendEmailCode,
+      signInWithEmailCode: handleSignInWithEmailCode,
       clearError: () => setError(null),
     }}>
       {children}

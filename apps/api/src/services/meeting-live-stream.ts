@@ -618,7 +618,9 @@ export function chooseStreamingBackend(): BackendChoice | null {
     if (key) return { name: 'openai', create: (offset) => new OpenAIRealtimeBackend(key, false, offset) }
     return null
   }
-  const key = process.env.OPENAI_API_KEY
+  // Cloud credits pay for the stream, but the key still comes from the same
+  // resolver an admin rotation writes to (SHO-664).
+  const key = getNativeProviderApiKeySync('openai')
   return key ? { name: 'openai', create: (offset) => new OpenAIRealtimeBackend(key, true, offset) } : null
 }
 

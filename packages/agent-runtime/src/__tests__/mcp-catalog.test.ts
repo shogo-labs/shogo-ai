@@ -10,6 +10,7 @@ import {
   isCatalogEntry,
   getPreinstalledEntry,
   getCatalogByCategory,
+  builtinCapabilityRefusal,
 } from '../mcp-catalog'
 
 describe('mcp-catalog', () => {
@@ -84,5 +85,27 @@ describe('mcp-catalog', () => {
     const list = getCatalogByCategory(sample.category)
     expect(list.every((e) => e.category === sample.category)).toBe(true)
     expect(list.length).toBeGreaterThan(0)
+  })
+
+  test('fetch is refused as a built-in capability, pointing at the web tool', () => {
+    // SHO-653: no npm fetch server speaks MCP (mcp-fetch-node is an HTTP demo
+    // server; the official one is Python-only), and `web` already returns a page
+    // as markdown. An old config that still names it gets this, not a -32000.
+    expect(isCatalogEntry('fetch')).toBe(false)
+    const refusal = builtinCapabilityRefusal('fetch')
+    expect(refusal).toContain('built in')
+    expect(refusal).toContain('web tool')
+    // Aliases an agent or a hand-edited config plausibly uses.
+    expect(builtinCapabilityRefusal('web_fetch')).toContain('built in')
+    expect(builtinCapabilityRefusal('web-fetch')).toContain('built in')
+    expect(builtinCapabilityRefusal('not-a-real-name')).toBeUndefined()
+  })
+
+  test('every catalog package is an npm specifier the runtimes can npx', () => {
+    for (const entry of MCP_CATALOG) {
+      expect(entry.package).toMatch(/^(@[^/]+\/)?[^@]+(@[^@]+)?$/)
+      expect(entry.providedTools.length).toBeGreaterThan(0)
+      expect(entry.category).toBeTruthy()
+    }
   })
 })

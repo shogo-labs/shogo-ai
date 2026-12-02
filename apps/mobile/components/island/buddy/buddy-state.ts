@@ -1,8 +1,27 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
+//
+// The states the buddy reacts to. The character itself is a rendered 3D preset
+// (see @shogo/shared-app/buddy-assets for which loop each state plays), so this
+// file only carries the vocabulary plus the island's idle-sleep rule.
 
 import type { IslandSession, IslandSnapshot } from "../types"
-import type { BuddyState } from "./engine"
+
+export type BuddyState =
+  | "idle"
+  | "working"
+  | "thinking"
+  | "approval"
+  | "question"
+  | "error"
+  | "finished"
+  | "sleeping"
+  | "dizzy"
+
+export type BuddyEmote = "love" | "surprised" | "happy" | "annoyed" | "wink" | "proud"
+
+/** The renders are square: the character fills a 256 px frame, transparent around it. */
+export const BUDDY_ASPECT = 1
 
 /** Idle for this long with the island open and the buddy dozes off. */
 export const BUDDY_SLEEP_AFTER_MS = 10 * 60_000

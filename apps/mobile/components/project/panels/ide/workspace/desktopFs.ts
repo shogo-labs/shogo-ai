@@ -220,6 +220,10 @@ export class DesktopFs implements WorkspaceService {
     return this.sdkFs.writeFileBytes(path, bytes)
   }
 
+  uploadFile(path: string, file: Blob): Promise<void> {
+    return this.sdkFs.uploadFile(path, file)
+  }
+
   mkdir(path: string): Promise<void> {
     return this.sdkFs.mkdir(path)
   }

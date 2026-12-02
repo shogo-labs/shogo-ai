@@ -38,7 +38,8 @@ import {
 import { containChild, type Containment } from './process-tree'
 import { sanitizeRuntimeLineForSignoz } from './signoz-safe-log'
 import { checkServerTsxDrift, healServerTsxDrift, captureServerCustomRegions, reapplyServerCustomRegions } from './server-tsx-drift'
-import { enforceSchemaHeader, headerIsDowngraded, enforcePrismaConfig, configIsDowngraded } from '@shogo-ai/sdk/generators'
+import { emitsServerEntry } from './shogo-app-project'
+import { enforceSchemaHeader, headerIsDowngraded, enforcePrismaConfig, configIsDowngraded, databaseUrlGuard } from '@shogo-ai/sdk/generators'
 import {
   commitBuildOutputAsync,
   cleanupStagingOutput,
@@ -86,6 +87,20 @@ export function publishedBootPlan(env: NodeJS.ProcessEnv = process.env): {
   hydrateSource: boolean
   installDeps: boolean
   watchFiles: boolean
+  /**
+   * Whether boot has to put real LFS bytes back on disk.
+   *
+   * False for an image-booted pod: its `dist/` (and the source tree) carry LFS
+   * pointer text, and the runtime streams each object from
+   * `<projectId>/lfs/objects` on request (`serveDistResponse` → `openLfsObjectStream`).
+   * Materializing would copy every media byte onto the pod's 2 Gi volume on
+   * every cold start and every replica — the cost that made a 1.76 GB project
+   * unservable (SHO-485 §1c).
+   *
+   * True on the legacy source-hydrate path, which runs a Vite build that needs
+   * the real bytes.
+   */
+  materializeLfs: boolean
 } {
   const fromImage = isPrebuiltPublishedImage(env)
   return {
@@ -93,6 +108,54 @@ export function publishedBootPlan(env: NodeJS.ProcessEnv = process.env): {
     hydrateSource: !fromImage,
     installDeps: !fromImage,
     watchFiles: !fromImage,
+    materializeLfs: !fromImage,
+  }
+}
+
+/**
+ * What a Metro/Expo boot has to do for itself.
+ *
+ * A published pod is not a preview. The publish flow already exported the web
+ * bundle on the editing runtime — with a warm cache, at publish time — and
+ * uploaded it to the bucket the `*.shogo.one` Worker serves every non-`/api/*`
+ * request from, so this pod only has to answer `/api/*`. Re-exporting here cost
+ * ~2 GB on a 1 GiB instance and the OOM kill landed *before* `server.tsx`
+ * started, which left readiness at 503 and every `/api/*` at 404 while the
+ * bundle being built was never served anyway (SHO-587).
+ *
+ * `SHOGO_PUBLISHED_WEB=artifact` is the signal that such an artifact exists. It
+ * is set by `buildPublishedProjectEnv` (metal) and
+ * `createPublishedServerService` (Knative), i.e. on every server-backed
+ * publish, and a publish with no files fails before the site goes live. A
+ * per-commit image counts too: its root-based `dist/` is baked in
+ * ({@link publishedBootPlan}'s `fromImage`).
+ *
+ * Without the signal — a VM booted by an API that predates it — the export
+ * still runs, but after the API, so a failed or OOM-killed export can no longer
+ * hold `/api/*` hostage. The editing preview keeps its own order: it serves the
+ * canvas out of `dist/`, so there the export has to come first.
+ */
+export function publishedMetroBootPlan(env: NodeJS.ProcessEnv = process.env): {
+  /** This process serves a published app (`SHOGO_PUBLISHED_MODE`). */
+  published: boolean
+  /** Boot has to run `expo export --platform web` itself. */
+  exportWeb: boolean
+  /** Boot has to install deps and run prisma — an image-booted pod skips both. */
+  installDeps: boolean
+  /** `server.tsx` comes up before any export, so an export failure cannot 404 the API. */
+  apiFirst: boolean
+} {
+  const published = (env.SHOGO_PUBLISHED_MODE || '').trim().toLowerCase() === 'true'
+  if (!published) {
+    return { published: false, exportWeb: true, installDeps: true, apiFirst: false }
+  }
+  const bootPlan = publishedBootPlan(env)
+  const webArtifact = (env.SHOGO_PUBLISHED_WEB || '').trim().toLowerCase() === 'artifact'
+  return {
+    published: true,
+    exportWeb: !webArtifact && !bootPlan.fromImage,
+    installDeps: bootPlan.installDeps,
+    apiFirst: true,
   }
 }
 
@@ -650,6 +713,12 @@ export interface PreviewManagerConfig {
    * for single-project runtimes, which fall back to the per-cwd sqlite file.
    */
   projectId?: string
+  /**
+   * How long one `shogo generate` run gets before its entire process tree is
+   * killed. Defaults to {@link GENERATE_TIMEOUT_MS} (120 s). Exists so tests can
+   * drive the timeout without waiting two minutes.
+   */
+  generateTimeoutMs?: number
 }
 
 // API sidecar port (Hono `server.tsx`) — NOT the app URL. The app is served
@@ -789,6 +858,21 @@ const ENSURE_API_SERVER_TIMEOUT_MS = 45_000
 const ENSURE_POLL_INTERVAL_MS = 100
 
 /**
+ * How long one `shogo generate` run gets before its whole process tree is
+ * killed. A cold generate is ~1-30 s; anything past two minutes is wedged.
+ * Per-manager override: {@link PreviewManagerConfig.generateTimeoutMs}.
+ */
+const GENERATE_TIMEOUT_MS = 120_000
+
+/**
+ * How long `runShogoGenerate` waits after the timeout kill for the child's
+ * `close` before settling anyway. The group is already dead by then; a
+ * grandchild that escaped the group can keep the stdio pipes open forever, and
+ * that must not hold the caller (and `maybeRecoverApiServer`) hostage.
+ */
+const GENERATE_KILL_SETTLE_MS = 5_000
+
+/**
  * Paths the SDK-generated `server.tsx` serves for runtime introspection (see
  * `generateServer` in packages/sdk). Outside the API base path so user routes
  * can't collide, and never exposed publicly — only the runtime proxies it.
@@ -834,6 +918,17 @@ const BUILT_IN_MS_PATTERN = /built in \d/
 const CRASH_BACKOFF_BASE_MS = 1000
 const CRASH_BACKOFF_MAX_MS = 30_000
 const MAX_CRASH_RESTARTS = 5
+/**
+ * Gap between on-demand recovery attempts. A crash-looping sidecar behind a
+ * busy proxy would otherwise spawn once per request, which is how "preview
+ * recovery" leaked process trees (SHO-509). The first attempt after a crash is
+ * immediate; each further attempt while the API stays `crashed` waits longer
+ * (30s, 60s, 2m, … capped at 10 min), so a permanently broken `server.tsx`
+ * costs a handful of spawns an hour instead of one every five seconds. A
+ * healthy start clears the count.
+ */
+const RECOVERY_BACKOFF_BASE_MS = 30_000
+const RECOVERY_BACKOFF_MAX_MS = 10 * 60_000
 
 // `custom-routes.ts` is the agent-editable surface for non-CRUD routes
 // — see `templates/runtime-template/custom-routes.ts`. Saves trigger a
@@ -1050,7 +1145,114 @@ export interface ApiServerHost {
 
 type PublishBuildResult = {
   ok: boolean
+  /**
+   * Machine-readable failure reason, carried through `/agent/publish-build` to
+   * `publishStatus`'s error code so a client can tell an out-of-memory build
+   * from a broken one and say something useful.
+   */
+  code?: PublishBuildCode
   error?: string
+}
+
+export type PublishBuildCode = 'build_oom' | 'build_failed'
+
+/**
+ * What one `expo export --platform web` run did.
+ *
+ * `void` used to be the answer, which is why a cold export that died on a small
+ * instance reached the user as "did not produce index.html": the exit signal and
+ * everything Metro wrote to stderr were dropped. The publish path turns this
+ * into a `build_oom` / `build_failed` code plus a message with the real cause;
+ * the preview path ignores it exactly as before.
+ */
+export type ExpoExportResult = {
+  /** The export exited 0 and its `index.html` is on disk. */
+  ok: boolean
+  exitCode: number | null
+  signal: string | null
+  /** Last lines of the run's stderr (its stdout when it wrote no stderr). */
+  stderrTail: string
+  /**
+   * The run really ran out of memory — the kernel's counter moved, or V8 said it
+   * exhausted its heap. A kill signal alone is not enough (see
+   * {@link expoExportRanOutOfMemory}).
+   */
+  oom: boolean
+}
+
+/** How many trailing output lines an export keeps for its failure message. */
+const EXPO_OUTPUT_TAIL_LINES = 40
+
+/** Lines node/V8 print when a build exhausts its own heap. */
+const OOM_OUTPUT_PATTERN = /heap out of memory|reached heap limit|out of memory/i
+
+/**
+ * How many times this cgroup OOM-killed a process, or `null` when the kernel
+ * does not report it (cgroup v1, macOS, Windows).
+ *
+ * A build killed by the OOM killer dies on SIGKILL with nothing on stderr, so
+ * the counter moving is the only positive evidence of *why* it died — the exit
+ * status alone is indistinguishable from an operator kill. Read before and
+ * after a build and compare.
+ */
+function readCgroupOomKillCount(): number | null {
+  if (process.platform !== 'linux') return null
+  try {
+    const text = readFileSync('/sys/fs/cgroup/memory.events', 'utf8')
+    for (const line of text.split('\n')) {
+      const [name, value] = line.trim().split(/\s+/)
+      if (name === 'oom_kill') {
+        const count = Number(value)
+        return Number.isFinite(count) ? count : null
+      }
+    }
+  } catch {
+    /* no cgroup v2 memory accounting on this host */
+  }
+  return null
+}
+
+/**
+ * Whether an `expo export` run actually died of memory pressure.
+ *
+ * A kill signal on its own is not evidence. Samsara's export exited 7 from
+ * `EACCES: permission denied, mkdir '/app/.expo'` — telemetry writing into a
+ * root-owned `HOME` — with the cgroup's `oom_kill` still at 0, on a 4 GiB
+ * instance that was only close to its limit (SHO-587). Reporting that as an
+ * out-of-memory build sends whoever reads it after the wrong thing, so only the
+ * kernel's own counter moving or V8 saying it exhausted its heap decides it.
+ */
+export function expoExportRanOutOfMemory(input: {
+  /** `oom_kill` delta across the run, or `null` where the kernel doesn't report it. */
+  oomKillDelta: number | null
+  /** The run's stderr (or stdout when it wrote no stderr). */
+  output: string
+}): boolean {
+  if (input.oomKillDelta !== null && input.oomKillDelta > 0) return true
+  return OOM_OUTPUT_PATTERN.test(input.output)
+}
+
+/**
+ * One line naming why a publish export failed, for `publishError`'s detail.
+ *
+ * It reaches the desktop panel and the agent, so it has to carry the cause
+ * rather than point at a build log neither of them can read.
+ */
+function describeExpoExportFailure(result: ExpoExportResult): string {
+  if (result.exitCode === 0) return `expo export exited 0 but produced no web bundle`
+  const how =
+    result.exitCode !== null
+      ? `expo export failed (exit ${result.exitCode})`
+      : result.signal
+        ? `expo export was killed (${result.signal})`
+        : 'expo export could not start'
+  const tail = result.stderrTail.trim()
+    ? result.stderrTail.trim().split('\n').slice(-12).join('\n')
+    : ''
+  if (result.oom) {
+    return tail ? `${how} — out of memory: ${tail}` : `${how} — the process ran out of memory`
+  }
+  return tail ? `${how}: ${tail}` : how
 }
 
 type OneShotBuildOptions = {
@@ -1122,6 +1324,10 @@ export class PreviewManager {
   // not-started-yet), which would let the client load the UI during the
   // window before the sidecar is spawned.
   private hasApiServer: boolean | null = null
+  /** `true` once the "API sidecar skipped: …" line has been logged (once per manager). */
+  private apiSidecarSkipLogged = false
+  /** Timeout for one `shogo generate` run, whole process tree killed after it. */
+  private readonly generateTimeoutMs: number
   private regenerating = false
   /**
    * `true` when a person deliberately stopped this project (`POST
@@ -1196,6 +1402,19 @@ export class PreviewManager {
   private crashCount = 0
   private crashRestartTimer: ReturnType<typeof setTimeout> | null = null
   /**
+   * When the last on-demand recovery was kicked off. Repeated `/api/*` requests
+   * against a crash-looping sidecar would each spawn a fresh process — the
+   * "preview recovery" leak in SHO-509 — so a second attempt inside the
+   * cooldown is refused and the caller keeps its 503.
+   */
+  private lastRecoveryAttemptAt = 0
+  /**
+   * Consecutive on-demand recoveries since the API last came up healthy. Drives
+   * the growing cooldown in {@link recoveryCooldownMs} and is reset on every
+   * healthy start, so a server that recovers cleanly gets the fast path again.
+   */
+  private recoveryAttempts = 0
+  /**
    * `true` if `@expo/ngrok` was found at the time the last Metro tunnel
    * spawn was attempted. `null` means we haven't tried yet (no metro
    * stack, or `start()` hasn't been called) and should report the
@@ -1246,7 +1465,7 @@ export class PreviewManager {
    * promise because they write different staging directories and only the
    * preview export promotes its output into `dist/`.
    */
-  private expoExportInFlight = new Map<string, Promise<void>>()
+  private expoExportInFlight = new Map<string, Promise<ExpoExportResult>>()
   private expoExportQueue: Promise<void> = Promise.resolve()
   /** Debounce timer + trailing-edge state for {@link requestWebRebuild}. */
   private webRebuildTimer: ReturnType<typeof setTimeout> | null = null
@@ -1364,6 +1583,12 @@ export class PreviewManager {
    * "already done" without re-awaiting a resolved promise.
    */
   private _depsSettled = false
+  /**
+   * The `installDepsIfNeeded()` call currently running, if any. `depsSettled`
+   * only flips once an install has *finished*; this is the promise a codegen
+   * caller waits on when the install is still running (SHO-617).
+   */
+  private depsGate: Promise<void> | null = null
 
   constructor(config: PreviewManagerConfig) {
     this.workspaceDir = config.workspaceDir
@@ -1376,6 +1601,7 @@ export class PreviewManager {
     this.apiPort = config.apiPort ?? resolveApiServerPort()
     this.basePath = config.basePath
     this.workspaceProjectId = config.projectId
+    this.generateTimeoutMs = config.generateTimeoutMs ?? GENERATE_TIMEOUT_MS
     this.depsReadyPromise = new Promise<void>((resolve) => {
       this.depsReadyResolve = resolve
     })
@@ -1492,6 +1718,32 @@ export class PreviewManager {
   }
 
   /**
+   * Would codegen in this project write `server.tsx`? When it would not, this
+   * folder is not a Shogo app project: the monorepo root, an agent checkout of
+   * it, any repo whose `shogo.config.json` generates no server. Nothing here
+   * needs an API sidecar, and running codegen against it rewrites tracked files
+   * (or, before SHO-616, resolved `bun x shogo` to the global worker and ran a
+   * paid agent turn).
+   */
+  private isShogoAppProject(): boolean {
+    return emitsServerEntry(this.bundlerCwd)
+  }
+
+  /**
+   * Record that this project has no API sidecar, and say so once per manager.
+   * Leaving `apiPhase` at `idle` (never `crashed`) is what keeps
+   * `maybeRecoverApiServer()` from re-running codegen on every `/api` request,
+   * and `hasApiServer=false` is what makes `ensureApiServer()` report `none`.
+   */
+  private skipApiSidecar(): void {
+    this.apiPhase = 'idle'
+    this.hasApiServer = false
+    if (this.apiSidecarSkipLogged) return
+    this.apiSidecarSkipLogged = true
+    console.log(`[${LOG_PREFIX}] API sidecar skipped: shogo.config.json emits no server entry`)
+  }
+
+  /**
    * Public read-only view of where the bundler runs. Stable across
    * `start()` calls (recomputed each time, not cached, so changes on disk
    * — e.g. a fresh Expo seed — are picked up automatically).
@@ -1588,6 +1840,19 @@ export class PreviewManager {
   /** Last error from `bun run generate` (or its fallback), or null on success. */
   get apiLastGenerateError(): string | null {
     return this.lastGenerateError
+  }
+
+  /**
+   * Flip the sidecar to `healthy` and drop any earlier generate failure. A
+   * sidecar that answered its health check is running generated code that
+   * works, so a `lastGenerateError` from before it came up is stale — and
+   * readiness probes that treat any non-empty `errors.generate` as fatal would
+   * wedge on it forever (Odin's v2.6.8 report, SHO-617). `lastSetupError` and
+   * `lastApiStderr` are separate signals and stay put.
+   */
+  private markApiServerHealthy(): void {
+    this.apiPhase = 'healthy'
+    this.lastGenerateError = null
   }
 
   /**
@@ -1725,6 +1990,14 @@ export class PreviewManager {
    */
   async sync(): Promise<{ ok: boolean; phase: ApiServerPhase; error?: string }> {
     const cwd = this.bundlerCwd
+    if (!this.isShogoAppProject()) {
+      this.skipApiSidecar()
+      return {
+        ok: false,
+        phase: this.apiPhase,
+        error: 'not a Shogo app project (shogo.config.json emits no server)',
+      }
+    }
     const schemaPath = join(cwd, 'prisma', 'schema.prisma')
     if (!existsSync(schemaPath)) {
       return { ok: false, phase: this.apiPhase, error: 'prisma/schema.prisma not found' }
@@ -1780,16 +2053,16 @@ export class PreviewManager {
    *      `bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs generate`
    *      directly. This bypasses `node_modules/.bin/shogo` so we don't
    *      need a working bin shim — pre-warmed templates and partial
-   *      installs can leave node_modules in place without bin shims, in
-   *      which case `bun x shogo` would fall through to npm and 404
-   *      (since `@shogo-ai/sdk` publishes a `shogo` bin but no `shogo`
-   *      package exists on npm).
-   *   3. As a last-ditch fallback, run `bun x shogo generate` so an
-   *      ancient workspace whose lockfile somehow predates the SDK
-   *      install can still re-fetch the bin from a (future) registry
-   *      entry. Today this just produces a clear 404 for
-   *      `@shogo-ai/sdk`-less workspaces, which is better than a silent
-   *      hang.
+   *      installs can leave node_modules in place without bin shims.
+   *
+   * There is deliberately no third path. `bun x shogo generate` used to be
+   * one, and it was a trap: two packages publish a `shogo` bin
+   * (`@shogo-ai/sdk` and `@shogo-ai/worker`), so without a project-local
+   * `.bin/shogo` it resolved to whatever `shogo` was on PATH — on a developer
+   * machine the Homebrew `@shogo-ai/worker`, whose default command is `chat`.
+   * "generate" then arrived as a *prompt*, and every `/api` recovery retry ran
+   * another paid one-shot agent turn in the project directory (SHO-616). With
+   * no script and no local CLI there is nothing to run: say so and stop.
    *
    * All paths read the workspace's `shogo.config.json` (when it
    * exists), so generated `server.tsx` ends up with the right
@@ -1886,8 +2159,33 @@ export class PreviewManager {
     return true
   }
 
+  /**
+   * Codegen needs `node_modules` (the SDK CLI, prisma, the generated client).
+   * On a fresh pod `start()` flips `started` before its background install
+   * finishes, so any on-demand path that reaches codegen first — the gateway's
+   * startup ensure, the `/api/*` proxy, an agent turn — used to spawn
+   * `shogo generate` against an empty `node_modules` and fail instantly with
+   * `Module not found "./node_modules/@shogo-ai/sdk/bin/cli.mjs"`. The message
+   * then stuck on `/preview/status` long after the preview was healthy while a
+   * second, concurrent generate seeded the real outputs (SHO-617).
+   *
+   * Waiting here, at the single entry point every generate call site funnels
+   * through, fixes all of them at once. Resolves immediately when nothing is
+   * installing; a failed install still settles the gate, so we surface the real
+   * generate error instead of hanging. A published boot installs nothing, so
+   * its gate is never set and this returns at once.
+   */
+  private async awaitDepsBeforeGenerate(): Promise<void> {
+    if (this.depsSettled) return
+    const gate = this.depsGate
+    if (!gate) return
+    console.log(`[${LOG_PREFIX}] Dependency install in flight — waiting for it to finish before running shogo generate`)
+    await gate.catch(() => {})
+  }
+
   private async runShogoGenerate(): Promise<boolean> {
     const cwd = this.bundlerCwd
+    await this.awaitDepsBeforeGenerate()
     // Protect the generator+datasource header before the codegen pipeline
     // (which runs `prisma generate`) reads the schema.
     this.healSchemaHeader()
@@ -1918,19 +2216,18 @@ export class PreviewManager {
       // Malformed package.json — fall through to the path-based CLI.
     }
 
-    // Fallback resolution. We prefer the file-path form because
-    // `bun x shogo` resolves through `node_modules/.bin/` first and
-    // then through the npm registry — and there is no `shogo` package
-    // on npm (the bin name is owned by `@shogo-ai/sdk`). Workspaces
-    // bootstrapped without a working `.bin/` shim (pre-warmed templates,
-    // crashed installs, etc.) would 404 there.
+    // Fallback resolution. We prefer the file-path form over
+    // `node_modules/.bin/shogo` because pre-warmed templates and partial
+    // installs can leave node_modules in place without bin shims.
     const sdkCliPath = join(cwd, 'node_modules', '@shogo-ai', 'sdk', 'bin', 'cli.mjs')
     const hasSdkCli = existsSync(sdkCliPath)
 
     // Resolution order, in priority:
     //   1. project's `generate` script
     //   2. project-local node_modules CLI
-    //   3. `bun x shogo` last-ditch
+    // Nothing else: `bun x shogo` resolves to whichever `shogo` bin is on PATH,
+    // which on a developer machine is the global @shogo-ai/worker — whose
+    // default `chat` command would run "generate" as a paid agent prompt.
     let args: string[]
     let cmdLabel: string
     if (useBunRun) {
@@ -1940,8 +2237,11 @@ export class PreviewManager {
       args = [sdkCliPath, 'generate']
       cmdLabel = 'bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs generate'
     } else {
-      args = ['x', 'shogo', 'generate']
-      cmdLabel = 'bun x shogo generate'
+      this.lastGenerateError =
+        'Shogo SDK CLI not installed (node_modules/@shogo-ai/sdk/bin/cli.mjs missing, no "generate" script) — run bun install'
+      console.error(`[${LOG_PREFIX}] ${this.lastGenerateError}`)
+      this.apiPhase = 'crashed'
+      return false
     }
     console.log(`[${LOG_PREFIX}] Running ${cmdLabel} at ${cwd}...`)
 
@@ -1960,7 +2260,7 @@ export class PreviewManager {
       // Use async spawn rather than execSync. The runtime's startup path
       // already drives a vite watcher, an LSP server, and the agent
       // gateway concurrently — blocking the event loop with execSync
-      // starves their stdio pipes and frequently deadlocks `bun x shogo`'s
+      // starves their stdio pipes and frequently deadlocks generate's
       // own child processes (notably `prisma generate`, which speaks to
       // the parent through pipes). spawn + 'ignore' for stdin sidesteps
       // both issues and matches the manual CLI invocation shape.
@@ -1968,6 +2268,13 @@ export class PreviewManager {
         cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: generateEnv,
+        // Own process group on POSIX so one signal reaches the whole tree —
+        // `prisma generate` (and anything else the CLI forks) inherits the
+        // stdio pipes and outlives the leader; killing only `bun` left them
+        // holding `close` open for minutes (SHO-616). On Windows `detached`
+        // would open a new console window, so containment uses a job object
+        // plus `taskkill /T` instead.
+        detached: process.platform !== 'win32',
       })
 
       let stdout = ''
@@ -1975,34 +2282,57 @@ export class PreviewManager {
       proc.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString() })
       proc.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString() })
 
-      const TIMEOUT_MS = 120_000
-      const timer = setTimeout(() => {
-        try { proc.kill('SIGKILL') } catch {}
-      }, TIMEOUT_MS)
+      let settled = false
+      let timedOut = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      let settleTimer: ReturnType<typeof setTimeout> | null = null
+      const settle = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        if (settleTimer) clearTimeout(settleTimer)
+        resolveResult(ok)
+      }
+
+      const containment = containChild(proc, { label: 'shogo-generate' })
+
+      timer = setTimeout(() => {
+        timedOut = true
+        const elapsed = ((Date.now() - start) / 1000).toFixed(0)
+        this.lastGenerateError = `${cmdLabel} timed out after ${elapsed}s`
+        console.error(`[${LOG_PREFIX}] ${cmdLabel} timed out after ${elapsed}s — killing the process tree`)
+        this.apiPhase = 'crashed'
+        void containment.killTree({ graceMs: 0 }).catch(() => {})
+        // `close` waits for every holder of the stdio pipes, and a grandchild
+        // that escaped the group can hold them forever. Stop waiting shortly
+        // after the kill instead of wedging the caller for minutes.
+        settleTimer = setTimeout(() => settle(false), GENERATE_KILL_SETTLE_MS)
+      }, this.generateTimeoutMs)
 
       proc.on('error', (err) => {
-        clearTimeout(timer)
         const elapsed = ((Date.now() - start) / 1000).toFixed(1)
         this.lastGenerateError = err.message
         console.error(`[${LOG_PREFIX}] ${cmdLabel} spawn error after ${elapsed}s: ${err.message}`)
         this.apiPhase = 'crashed'
-        resolveResult(false)
+        settle(false)
       })
 
       proc.on('close', (code) => {
-        clearTimeout(timer)
+        if (settled) return
         const elapsed = ((Date.now() - start) / 1000).toFixed(1)
-        if (code === 0) {
+        if (code === 0 && !timedOut) {
           console.log(`[${LOG_PREFIX}] ${cmdLabel} complete (${elapsed}s)`)
           if (stdout.trim()) console.log(`[${LOG_PREFIX}] generate stdout: ${stdout.trim().slice(0, 500)}`)
-          resolveResult(true)
+          settle(true)
         } else {
-          this.lastGenerateError = stderr.trim().slice(0, 500) || stdout.trim().slice(0, 500) || `exit code ${code}`
-          console.error(`[${LOG_PREFIX}] ${cmdLabel} failed after ${elapsed}s (exit=${code})`)
+          if (!timedOut) {
+            this.lastGenerateError = stderr.trim().slice(0, 500) || stdout.trim().slice(0, 500) || `exit code ${code}`
+            console.error(`[${LOG_PREFIX}] ${cmdLabel} failed after ${elapsed}s (exit=${code})`)
+          }
           if (stdout.trim()) console.error(`[${LOG_PREFIX}] generate stdout: ${stdout.trim().slice(0, 500)}`)
           if (stderr.trim()) console.error(`[${LOG_PREFIX}] generate stderr: ${stderr.trim().slice(0, 500)}`)
           this.apiPhase = 'crashed'
-          resolveResult(false)
+          settle(false)
         }
       })
     })
@@ -2029,6 +2359,13 @@ export class PreviewManager {
    * full kill-server → generate → restart cycle.
    */
   private startSchemaWatcher(): void {
+    // Codegen here writes no `server.tsx`, so there is no sidecar a schema edit
+    // could restart — and watching would only arm a regen cycle that rewrites
+    // this repo's tracked files.
+    if (!this.isShogoAppProject()) {
+      this.skipApiSidecar()
+      return
+    }
     const cwd = this.bundlerCwd
     const prismaDir = join(cwd, 'prisma')
     if (!existsSync(prismaDir)) {
@@ -2265,18 +2602,18 @@ export class PreviewManager {
       const cwd = this.staticBuildCwd()
       if (existsSync(join(cwd, 'package.json'))) await this.installDepsIfNeeded({}, cwd)
       const plan = resolveStaticBuildPlan(cwd, { stagingDir: PUBLISH_STAGING_DIR, basePath: '/' })
-      if ('error' in plan) return { ok: false, error: plan.error }
+      if ('error' in plan) return { ok: false, code: 'build_failed', error: plan.error }
       cleanupStagingOutput(cwd, PUBLISH_STAGING_DIR)
       const result = await runStaticBuild(cwd, plan, {
         stagingDir: PUBLISH_STAGING_DIR,
         basePath: '/',
         env: await this.projectProcessEnv({ NODE_ENV: 'production' }),
       })
-      return result.ok ? { ok: true } : { ok: false, error: result.error }
+      return result.ok ? { ok: true } : { ok: false, code: 'build_failed', error: result.error }
     }
     const cwd = this.bundlerCwd
     if (!existsSync(join(cwd, 'package.json'))) {
-      return { ok: false, error: `No package.json found in ${cwd}` }
+      return { ok: false, code: 'build_failed', error: `No package.json found in ${cwd}` }
     }
 
     const timings: Record<string, number> = {}
@@ -2287,7 +2624,7 @@ export class PreviewManager {
       const devServer = this.resolveDevServer()
       if (devServer === 'vite') {
         const viteBin = this.resolveViteBin(cwd)
-        if (!viteBin) return { ok: false, error: 'Vite is not installed in the project' }
+        if (!viteBin) return { ok: false, code: 'build_failed', error: 'Vite is not installed in the project' }
         const buildLogPath = previewBuildLogPath(this.workspaceDir)
         const isWindows = process.platform === 'win32'
         const ok = await this.runViteOneShotBuild(viteBin, cwd, buildLogPath, isWindows, {
@@ -2297,26 +2634,30 @@ export class PreviewManager {
         })
         return ok
           ? { ok: true }
-          : { ok: false, error: 'Vite publish build failed; inspect the runtime build log' }
+          : { ok: false, code: 'build_failed', error: 'Vite publish build failed; inspect the runtime build log' }
       }
 
       if (devServer === 'metro') {
-        await this.runExpoExportWeb(timings, cwd, {
+        const exportResult = await this.runExpoExportWeb(timings, cwd, {
           basePath: '/',
           stagingDir: PUBLISH_STAGING_DIR,
           promote: false,
         })
-        return existsSync(join(cwd, PUBLISH_STAGING_DIR, 'index.html'))
-          ? { ok: true }
-          : { ok: false, error: `Expo publish build did not produce ${PUBLISH_STAGING_DIR}/index.html` }
+        if (exportResult.ok) return { ok: true }
+        return {
+          ok: false,
+          code: exportResult.oom ? 'build_oom' : 'build_failed',
+          error: describeExpoExportFailure(exportResult),
+        }
       }
 
       return {
         ok: false,
+        code: 'build_failed',
         error: `Cannot create a publish artifact for devServer=${devServer}`,
       }
     } catch (err: any) {
-      return { ok: false, error: err?.message ?? String(err) }
+      return { ok: false, code: 'build_failed', error: err?.message ?? String(err) }
     }
   }
 
@@ -2547,7 +2888,7 @@ export class PreviewManager {
       await this.runPrismaIfNeeded(timings)
       // Pre-generate `server.tsx` + `src/generated/` too, so the post-assign
       // `startApiServer()` skips its on-first-boot codegen and just spawns.
-      if (existsSync(join(bundlerCwd, 'prisma', 'schema.prisma'))) {
+      if (existsSync(join(bundlerCwd, 'prisma', 'schema.prisma')) && this.isShogoAppProject()) {
         await this.runShogoGenerate()
       }
       console.log(`[${LOG_PREFIX}] Pool pre-warm complete:`, JSON.stringify(timings))
@@ -2770,11 +3111,17 @@ export class PreviewManager {
     // and logging the final mode label (web preview, tunnel status, etc.)
     // — keep this wrapper minimal so we don't double-emit phase changes.
     const apiSuffix = this.apiServerProcess ? '+api' : ''
-    const mode = this.metroProcess
-      ? `metro-web${apiSuffix}+tunnel`
-      : this.localMode
-        ? `metro-web${apiSuffix} (tunnel-failed)`
-        : `metro-web${apiSuffix} (cloud-todo)`
+    const bootPlan = publishedMetroBootPlan()
+    let mode: string
+    if (bootPlan.published) {
+      mode = `${bootPlan.exportWeb ? 'published-web (boot export)' : 'published-web (artifact)'}${apiSuffix}`
+    } else if (this.metroProcess) {
+      mode = `metro-web${apiSuffix}+tunnel`
+    } else if (this.localMode) {
+      mode = `metro-web${apiSuffix} (tunnel-failed)`
+    } else {
+      mode = `metro-web${apiSuffix} (cloud-todo)`
+    }
     console.log(`[${LOG_PREFIX}] Background Metro setup complete: ${mode}`)
   }
 
@@ -2796,12 +3143,45 @@ export class PreviewManager {
    *   users to a local Shogo install for device preview.
    */
   private async runSetupTasksMetro(timings: Record<string, number>, bundlerCwd: string): Promise<void> {
-    await this.installDepsIfNeeded(timings, bundlerCwd)
-    // Mobile (Metro/Expo) workspaces ship the same Hono + Prisma backend
-    // at their root as Vite stacks. Generate the Prisma client up-front
-    // so `startApiServer()` can spawn `server.tsx` cleanly below; this
-    // is a no-op when there's no `prisma/schema.prisma` on disk.
-    await this.runPrismaIfNeeded(timings)
+    const bootPlan = publishedMetroBootPlan()
+
+    if (bootPlan.installDeps) {
+      await this.installDepsIfNeeded(timings, bundlerCwd)
+      // Mobile (Metro/Expo) workspaces ship the same Hono + Prisma backend
+      // at their root as Vite stacks. Generate the Prisma client up-front
+      // so `startApiServer()` can spawn `server.tsx` cleanly below; this
+      // is a no-op when there's no `prisma/schema.prisma` on disk.
+      await this.runPrismaIfNeeded(timings)
+    }
+
+    if (bootPlan.published) {
+      // A published pod serves `/api/*` only: its pages were exported on the
+      // editing runtime at publish and are served from the bucket by the
+      // `*.shogo.one` Worker. Re-exporting here needs ~2 GB, and an OOM kill
+      // landed before `server.tsx` ever started (SHO-587). No tunnel and no
+      // watcher either — published source is immutable.
+      if (bootPlan.exportWeb) {
+        console.log(`[${LOG_PREFIX}] published pod has no web artifact — exporting at boot (legacy)`)
+      } else {
+        console.log(
+          `[${LOG_PREFIX}] published mode — web bundle served from the publish artifact, skipping expo export`,
+        )
+      }
+
+      // `apiFirst`: the API is up before any export, so a failed or OOM-killed
+      // export can no longer leave every `/api/*` at 404 behind a 503.
+      this._phase = 'starting-api'
+      await this.startApiServer()
+
+      if (bootPlan.exportWeb) {
+        this._phase = 'building'
+        await this.runExpoExportWeb(timings, bundlerCwd)
+      }
+
+      this._phase = 'ready'
+      this.started = true
+      return
+    }
 
     this._phase = 'building'
     await this.runExpoExportWeb(timings, bundlerCwd)
@@ -2825,7 +3205,22 @@ export class PreviewManager {
     this.started = true
   }
 
-  private async installDepsIfNeeded(timings: Record<string, number>, cwd?: string): Promise<void> {
+  /**
+   * Publish the in-flight install as {@link depsGate} for its whole body — not
+   * just the `runWorkspaceInstall` window — so codegen triggered before the
+   * install starts waits instead of racing it. Cleared on settle; a throwing
+   * install still clears it (the failure is captured in `lastInstallError`).
+   */
+  private installDepsIfNeeded(timings: Record<string, number>, cwd?: string): Promise<void> {
+    const run = this._installDepsIfNeeded(timings, cwd)
+    const gate = run.finally(() => {
+      if (this.depsGate === gate) this.depsGate = null
+    })
+    this.depsGate = gate
+    return gate
+  }
+
+  private async _installDepsIfNeeded(timings: Record<string, number>, cwd?: string): Promise<void> {
     const installCwd = cwd ?? this.bundlerCwd
 
     // Run the legacy-SDK migration before any hash/install gating. Two
@@ -3139,12 +3534,29 @@ export class PreviewManager {
     }
 
     const devDb = join(cwd, 'prisma', 'dev.db')
-    if (existsSync(devDb)) {
-      console.log(`[${LOG_PREFIX}] SQLite db exists — skipping db push`)
+
+    // A published Postgres pod runs a `provider = "postgresql"` schema, and the
+    // API pushes that schema into the environment's database itself
+    // (`pushPublishedSchema`). Pushing `file:…/dev.db` here would exit P1013
+    // ("the URL must start with the protocol postgresql://") — and since SHO-551
+    // made a failed push fatal, that turned into a revision that never became
+    // ready (QA round 1, reproduced). So the pod skips its own push entirely.
+    if (databaseUrlGuard(process.env.DATABASE_URL).isPostgres) {
+      console.log(`[${LOG_PREFIX}] DATABASE_URL is Postgres — the API owns this schema, skipping db push`)
       timings.dbPush = 0
-      // NB: do NOT set `_phase='pushing-db'` before this early return — a skip
-      // would otherwise leave the phase wedged off 'ready' when a caller (e.g.
-      // the schema watcher) doesn't own a subsequent phase restore.
+      return
+    }
+
+    // SHO-551 D: in a published pod, always run an additive db push even when
+    // dev.db already exists — a republish may add new nullable columns that the
+    // server's client expects. In the editor, keep today's behaviour (skip).
+    const isPublishedMode =
+      process.env.SHOGO_PUBLISHED_MODE === 'true' ||
+      process.env.SHOGO_PREBUILT_IMAGE === 'true'
+
+    if (existsSync(devDb) && !isPublishedMode) {
+      console.log(`[${LOG_PREFIX}] SQLite db exists — skipping db push (editor mode)`)
+      timings.dbPush = 0
       return
     }
 
@@ -3155,13 +3567,18 @@ export class PreviewManager {
         env: await this.projectProcessEnv({ DATABASE_URL: `file:${devDb}` }),
       })
       timings.dbPush = Date.now() - t2
-      console.log(`[${LOG_PREFIX}] Prisma db push succeeded (${timings.dbPush}ms)`)
+      const mode = existsSync(devDb) && isPublishedMode ? 'Additive' : 'Fresh'
+      console.log(`[${LOG_PREFIX}] ${mode} db push succeeded (${timings.dbPush}ms)`)
     } catch (err: any) {
       timings.dbPush = Date.now() - t2
-      console.error(`[${LOG_PREFIX}] Prisma db push failed:`, err.message?.slice(0, 200))
+      const msg = err.message?.slice(0, 400) ?? String(err)
+      console.error(`[${LOG_PREFIX}] Prisma db push failed:`, msg)
+      if (isPublishedMode) {
+        // Boot fails → revision marked failed rather than starting against a schema mismatch.
+        throw new Error(`Prisma db push failed (additive schema sync): ${msg}`)
+      }
     }
   }
-
   /**
    * Stop the preview server and kill the bundler process.
    */
@@ -3835,6 +4252,16 @@ export class PreviewManager {
     const isStaleAttempt = () => generation !== this.apiServerGeneration
     const cwd = this.bundlerCwd
 
+    // Not a Shogo app project (monorepo root, an agent checkout of it): codegen
+    // here emits no `server.tsx`, so there is no sidecar to spawn and no reason
+    // to generate. Gate first so every caller — first boot, drift heal, crash
+    // recovery, `sync()`/`server_sync` — short-circuits here rather than leaving
+    // `crashed` for `maybeRecoverApiServer()` to retry on every request.
+    if (!this.isShogoAppProject()) {
+      this.skipApiSidecar()
+      return
+    }
+
     // Every path that wants a fresh server kills the current one first, so a
     // live healthy process here is ours to keep — the reap below would
     // otherwise SIGKILL it as a "stale sidecar" and trip crash recovery.
@@ -3881,6 +4308,13 @@ export class PreviewManager {
         return
       }
 
+      // A fresh pod reaches here from the gateway's boot-time ensure (or an
+      // `/api/*` proxy, an agent turn) while `start()`'s background install is
+      // still writing `node_modules`. Wait for it: generating first fails in
+      // 0.0s with "Module not found …/cli.mjs" and leaves a sticky
+      // `errors.generate` (SHO-617). `runShogoGenerate()` is gated too, so
+      // `sync()` and the schema watcher get the same protection.
+      await this.awaitDepsBeforeGenerate()
       const ok = await this.runShogoGenerate()
       if (isStaleAttempt()) {
         console.log(`[${LOG_PREFIX}] Abandoning stale API server start attempt (superseded by a stop()/restart())`)
@@ -3904,6 +4338,14 @@ export class PreviewManager {
         this.hasApiServer = false
         return
       }
+    } else {
+      // Both outputs are already on disk, so this attempt skips codegen —
+      // nothing would ever clear a `lastGenerateError` left by an earlier,
+      // raced-too-early run, and `/preview/status` kept reporting a failure
+      // for outputs that are demonstrably present (Odin, SHO-617). Clearing it
+      // here covers every caller that reaches the sidecar without generating:
+      // `restart()`, a rehydrate, a bundled workspace that ships `src/generated`.
+      this.lastGenerateError = null
     }
 
     // Drift check: a `server.tsx` that exists on disk but predates the
@@ -3932,7 +4374,7 @@ export class PreviewManager {
           console.error(
             `[${LOG_PREFIX}] Could not heal server.tsx drift: ${heal.reason}. ` +
               `Custom routes will not be mounted at ${drift.apiBasePath}. ` +
-              `Edit server.tsx by hand or run \`bun x shogo generate\`.`,
+              `Edit server.tsx by hand or run \`bun run generate\`.`,
           )
         }
       }
@@ -4123,7 +4565,7 @@ export class PreviewManager {
     }
 
     if (healthy) {
-      this.apiPhase = 'healthy'
+      this.markApiServerHealthy()
       this.lastApiStderr = null
       this.apiReloadedAt = Date.now()
       // First positive evidence the spawned process has bound the
@@ -4136,6 +4578,7 @@ export class PreviewManager {
       // running server that crashes once tomorrow doesn't run out of
       // retries because of yesterday's bad start.
       this.crashCount = 0
+      this.recoveryAttempts = 0
       console.log(`[${LOG_PREFIX}] API server healthy on port ${this.apiPort}`)
     } else if (this.apiServerProcess === proc && !proc.killed) {
       // Process is up but /health never responded — treat as best-effort
@@ -4143,9 +4586,10 @@ export class PreviewManager {
       // /health entirely, prior behaviour was the same fixed-delay return).
       // Flip `apiListening` here too so a template that intentionally
       // skips /health doesn't permanently 503 every /api/* request.
-      this.apiPhase = 'healthy'
+      this.markApiServerHealthy()
       this.apiListening = true
       this.crashCount = 0
+      this.recoveryAttempts = 0
       console.warn(`[${LOG_PREFIX}] API server started but /health never returned 2xx — proceeding anyway`)
     }
 
@@ -4354,6 +4798,17 @@ export class PreviewManager {
     if (this.apiPhase !== 'crashed') return false
     if (this.intentionalStop || this.regenerating) return false
 
+    // A crash-looping sidecar plus a busy proxy would otherwise spawn a fresh
+    // process per request (SHO-509). The first attempt after a crash is
+    // immediate; each further attempt while the API stays `crashed` waits
+    // longer (30s, 60s, 2m … capped at 10 min), so a permanently broken
+    // `server.tsx` cannot spawn a generate every few seconds. The caller keeps
+    // its 503 and the next request past the cooldown retries.
+    const now = Date.now()
+    if (now - this.lastRecoveryAttemptAt < this.recoveryCooldownMs()) return false
+    this.lastRecoveryAttemptAt = now
+    this.recoveryAttempts += 1
+
     console.log(`[${LOG_PREFIX}] API server is in 'crashed' state; attempting on-demand recovery`)
     // Fresh budget for this user-initiated attempt, and flip out of `crashed`
     // immediately so concurrent requests don't each spawn a sidecar.
@@ -4363,6 +4818,18 @@ export class PreviewManager {
       console.error(`[${LOG_PREFIX}] On-demand API recovery failed: ${err?.message ?? err}`)
     })
     return true
+  }
+
+  /**
+   * How long to wait before the next on-demand recovery. Zero for the first
+   * attempt after a crash (the caller's request should not be made to wait),
+   * then exponential from {@link RECOVERY_BACKOFF_BASE_MS}, capped at
+   * {@link RECOVERY_BACKOFF_MAX_MS}. A healthy start resets the count.
+   */
+  private recoveryCooldownMs(): number {
+    if (this.recoveryAttempts <= 0) return 0
+    const exponent = Math.min(this.recoveryAttempts - 1, 16)
+    return Math.min(RECOVERY_BACKOFF_BASE_MS * 2 ** exponent, RECOVERY_BACKOFF_MAX_MS)
   }
 
   /**
@@ -4477,9 +4944,10 @@ export class PreviewManager {
         const health = await this.probeApiServer(port)
         if (health !== 'down') {
           if (this.apiPhase !== 'healthy') {
-            this.apiPhase = 'healthy'
+            this.markApiServerHealthy()
             this.apiListening = true
             this.crashCount = 0
+            this.recoveryAttempts = 0
           }
           this.apiReloadedAt = Date.now()
           return {
@@ -4795,7 +5263,7 @@ export class PreviewManager {
     timings: Record<string, number>,
     cwd: string,
     options: { basePath?: string | null; stagingDir?: string; promote?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<ExpoExportResult> {
     const basePath = options.basePath === undefined ? this.basePath : options.basePath
     const stagingDir = options.stagingDir ?? DEFAULT_STAGING_DIR
     const promote = options.promote ?? true
@@ -4816,7 +5284,10 @@ export class PreviewManager {
       promote,
     }))
     this.expoExportInFlight.set(modeKey, run)
-    this.expoExportQueue = run.catch(() => {})
+    this.expoExportQueue = run.then(
+      () => {},
+      () => {},
+    )
     void run.then(
       () => {
         if (this.expoExportInFlight.get(modeKey) === run) this.expoExportInFlight.delete(modeKey)
@@ -4832,11 +5303,11 @@ export class PreviewManager {
     timings: Record<string, number>,
     cwd: string,
     options: { basePath?: string | null; stagingDir?: string; promote?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<ExpoExportResult> {
     const expoBin = this.resolveExpoBin(cwd)
     if (!expoBin) {
       console.log(`[${LOG_PREFIX}] expo CLI not found in node_modules — skipping web export`)
-      return
+      return { ok: false, exitCode: null, signal: null, stderrTail: '', oom: false }
     }
     const isWindows = process.platform === 'win32'
     const basePath = options.basePath === undefined ? this.basePath : options.basePath
@@ -4854,6 +5325,24 @@ export class PreviewManager {
     // expo export (it expects a clean output dir or none). Drop it
     // before spawning.
     cleanupStagingOutput(cwd, stagingDir)
+    // Expo writes its home directory (`~/.expo`, telemetry's anonymous id) on
+    // every CLI run. A published pod's `HOME` is the image's root-owned `/app`
+    // while the runtime runs as `appuser`, so that write died with `EACCES:
+    // permission denied, mkdir '/app/.expo'` — and node then exited 7 inside its
+    // own error handler, which is the code Samsara's republish reported
+    // (SHO-587). Telemetry buys a build nothing; and in a published pod the
+    // directory Expo would have used points at the workspace instead, so any
+    // other `~/.` write stays inside a tree this process owns. The editing
+    // preview keeps its own `HOME`: it is writable there.
+    const expoHome = join(this.workspaceDir, '.shogo', 'expo-home')
+    const published = publishedMetroBootPlan().published
+    if (published) {
+      try {
+        mkdirSync(expoHome, { recursive: true })
+      } catch (err: any) {
+        console.warn(`[${LOG_PREFIX}] Could not create ${expoHome} for the expo export: ${err?.message ?? err}`)
+      }
+    }
     const exportEnv = await this.projectProcessEnv({
       NODE_ENV: 'development',
       // Expo Router reads this when a project's dynamic config opts
@@ -4862,11 +5351,15 @@ export class PreviewManager {
       ...(basePath ? { EXPO_BASE_URL: normalizeExpoBasePath(basePath) } : {}),
       // CI=1 keeps Expo non-interactive (no prompts to install missing deps).
       CI: '1',
+      EXPO_NO_TELEMETRY: '1',
+      ...(published ? { HOME: expoHome, __UNSAFE_EXPO_HOME_DIRECTORY: expoHome } : {}),
     })
 
     const t0 = Date.now()
     /** Whether this export produced the served output (not a failed run). */
     let landed = false
+    /** Whether the export left an `index.html` behind, i.e. it can be published. */
+    let producedIndex = false
     // Hash the inputs BEFORE `patchExpoAppJsonForBasePath` writes the preview
     // prefix into app.json: this is the tree the export is about to consume.
     // Capturing it here (rather than re-hashing once the export finishes) is
@@ -4880,10 +5373,21 @@ export class PreviewManager {
     const restoreExpoConfig = basePath
       ? patchExpoAppJsonForBasePath(cwd, basePath)
       : () => {}
+    // A failed export has to say why: the last lines it printed are the only
+    // copy of the real error a caller can act on (the build log lives on the
+    // runtime). Kept small — this is a message, not a log.
+    const stdoutTail: string[] = []
+    const stderrTail: string[] = []
+    const rememberOutput = (ring: string[], line: string) => {
+      ring.push(line)
+      if (ring.length > EXPO_OUTPUT_TAIL_LINES) ring.shift()
+    }
+    const oomKillsBefore = readCgroupOomKillCount()
     console.log(`[${LOG_PREFIX}] Running expo export --platform web (staging)...`)
-    let exitCode: number | null
+    let exitCode: number | null = null
+    let exitSignal: string | null = null
     try {
-      exitCode = await new Promise<number | null>((resolveExport) => {
+      await new Promise<void>((resolveExport) => {
         let proc: ChildProcess
         try {
           proc = spawn(isWindows ? `"${expoBin}"` : expoBin, ['export', '--platform', 'web', '--output-dir', stagingDir], {
@@ -4895,7 +5399,7 @@ export class PreviewManager {
           })
         } catch (err: any) {
           console.error(`[${LOG_PREFIX}] Failed to spawn expo export: ${err?.message ?? err}`)
-          resolveExport(null)
+          resolveExport()
           return
         }
         // Async spawn errors (e.g. ENOENT surfaced after the call returns) must
@@ -4903,13 +5407,14 @@ export class PreviewManager {
         // tears down the entire agent runtime process.
         proc.on('error', (err: Error) => {
           console.error(`[${LOG_PREFIX}] expo export error: ${err.message}`)
-          resolveExport(null)
+          resolveExport()
         })
         proc.stdout?.on('data', (data: Buffer) => {
           const text = data.toString()
           for (const raw of text.split('\n')) {
             const line = raw.trim()
             if (!line) continue
+            rememberOutput(stdoutTail, line)
             emitBuildLine(buildLogPath, '[expo-export-stdout]', line, 'stdout')
             this.forwardLogLine(`[expo-export] ${line}`, 'stdout')
           }
@@ -4919,15 +5424,18 @@ export class PreviewManager {
           for (const raw of text.split('\n')) {
             const line = raw.trim()
             if (!line) continue
+            rememberOutput(stderrTail, line)
             emitBuildLine(buildLogPath, '[expo-export-stderr]', line, 'stderr')
             this.forwardLogLine(`[expo-export] ${line}`, 'stderr')
           }
         })
-        proc.on('exit', (code) => {
+        proc.on('exit', (code, signal) => {
+          exitCode = code
+          exitSignal = signal
           if (code !== 0) {
-            console.error(`[${LOG_PREFIX}] expo export failed (code=${code})`)
+            console.error(`[${LOG_PREFIX}] expo export failed (code=${code}, signal=${signal ?? 'none'})`)
           }
-          resolveExport(code)
+          resolveExport()
         })
       })
     } finally {
@@ -4953,6 +5461,7 @@ export class PreviewManager {
         )
         cleanupStagingOutput(cwd, stagingDir)
       } else {
+        producedIndex = true
         const committed = promote
           ? await commitBuildOutputAsync(cwd, stagingDir)
           : true
@@ -4996,6 +5505,22 @@ export class PreviewManager {
     }
 
     timings.expoExport = Date.now() - t0
+
+    // Keep the last lines of stderr for the failure message; a bundler that
+    // wrote nothing there (a Babel crash inside a worker, for one) still left
+    // its reason on stdout.
+    const tail = stderrTail.length > 0 ? stderrTail : stdoutTail
+    const oomKillsAfter = readCgroupOomKillCount()
+    const oomKillDelta =
+      oomKillsAfter !== null && oomKillsBefore !== null ? oomKillsAfter - oomKillsBefore : null
+
+    return {
+      ok: exitCode === 0 && producedIndex,
+      exitCode,
+      signal: exitSignal,
+      stderrTail: tail.join('\n'),
+      oom: expoExportRanOutOfMemory({ oomKillDelta, output: tail.join('\n') }),
+    }
   }
 
   /**

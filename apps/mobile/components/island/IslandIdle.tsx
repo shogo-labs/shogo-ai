@@ -4,9 +4,9 @@
 import { useEffect, useState } from "react"
 import { Pressable, View } from "react-native"
 import { Motion } from "@legendapp/motion"
-import type { BuddyState } from "./buddy/engine"
+import type { BuddyState } from "./buddy/buddy-state"
 import { IslandBuddy, type IslandBuddyEntrance } from "./buddy/IslandBuddy"
-import type { BuddyLook } from "./buddy/look"
+import type { BuddyPresetId } from "./buddy/look"
 import { useIslandAccent } from "./island-accent"
 import {
   IDLE_TAB_HEIGHT,
@@ -55,7 +55,7 @@ export function IslandIdle({
 }: {
   layout: IslandLayout
   reducedMotion: boolean
-  look: BuddyLook
+  look: BuddyPresetId
   buddyState: BuddyState
   entrance: Extract<IslandBuddyEntrance, "logo" | "fold">
   onExpand: () => void

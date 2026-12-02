@@ -30,7 +30,14 @@ export interface MCPCatalogEntry {
   icon: string
   /** Whether this server works in cloud sandboxes (some need local access) */
   cloudCompatible: boolean
-  /** Whether this package is pre-installed in the Docker image for instant startup */
+  /**
+   * Whether this package ships inside the desktop app bundle's
+   * `resources/mcp-packages` (`PREINSTALLED_MCP_PACKAGES` in
+   * `apps/desktop/scripts/bundle-api.mjs`) so it starts without an install.
+   * The cloud runtime image pre-installs nothing (SHO-649) — a catalog server
+   * there installs into the workspace `.mcp-packages` cache on first connect.
+   * Never set this for a package nothing bundles: the flag is what keeps the
+   * desktop bundle list and this catalog honest (SHO-653). */
   preinstalled?: boolean
   /** Auth type: 'composio' for managed OAuth, 'api_key' for user-provided keys, 'none' for no auth */
   authType?: MCPAuthType
@@ -80,20 +87,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['browser_navigate', 'browser_click', 'browser_fill', 'browser_screenshot', 'browser_evaluate'],
     icon: '🎭',
     cloudCompatible: true,
-    preinstalled: true,
-  },
-  {
-    id: 'fetch',
-    name: 'Web Fetch',
-    description: 'Clean web page fetching with automatic readability extraction. Returns markdown content from any URL.',
-    category: 'browse',
-    package: 'mcp-fetch-node@latest',
-    defaultArgs: [],
-    requiredEnv: {},
-    providedTools: ['fetch'],
-    icon: '📄',
-    cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'sqlite',
@@ -109,7 +102,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['sqlite_query', 'sqlite_execute', 'sqlite_list_tables', 'sqlite_describe_table'],
     icon: '💾',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'mongodb',
@@ -124,7 +116,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['mongodb_find', 'mongodb_aggregate', 'mongodb_list_collections', 'mongodb_insert', 'mongodb_update', 'mongodb_delete'],
     icon: '🍃',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'discourse',
@@ -140,7 +131,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['discourse_search', 'discourse_read_topic', 'discourse_read_post', 'discourse_get_user', 'discourse_filter_topics', 'discourse_select_site'],
     icon: '💬',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'stripe',
@@ -155,7 +145,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['stripe_list_customers', 'stripe_create_invoice', 'stripe_get_balance', 'stripe_list_payments'],
     icon: '💳',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'exa',
@@ -170,7 +159,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['exa_search', 'exa_find_similar', 'exa_get_contents'],
     icon: '🔮',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'sentry',
@@ -186,7 +174,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['sentry_list_issues', 'sentry_get_issue', 'sentry_list_projects', 'sentry_search_events'],
     icon: '🔴',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'airbnb',
@@ -199,7 +186,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['airbnb_search', 'airbnb_listing_details'],
     icon: '🏠',
     cloudCompatible: true,
-    preinstalled: true,
   },
   {
     id: 'filesystem',
@@ -215,7 +201,6 @@ export const MCP_CATALOG: MCPCatalogEntry[] = [
     providedTools: ['fs_read_file', 'fs_write_file', 'fs_list_directory', 'fs_search_files'],
     icon: '📂',
     cloudCompatible: false,
-    preinstalled: true,
   },
   {
     id: 'computer-use',
@@ -252,10 +237,11 @@ export function isPreinstalledMcpId(id: string): boolean {
 
 /**
  * In local mode any MCP server is allowed (the user controls their own machine).
- * In cloud mode all catalog entries are allowed (pre-installed ones start
- * instantly from Docker; others are installed to .mcp-packages/ and cached
- * via S3 for fast cold starts). Non-catalog arbitrary packages are still
- * blocked unless the project explicitly allows them via allowedMcpPackages.
+ * In cloud mode all catalog entries are allowed (each installs into the
+ * workspace-local .mcp-packages/ cache on first connect and is cached via S3
+ * for fast cold starts — the image ships no MCP servers since SHO-649).
+ * Non-catalog arbitrary packages are still blocked unless the project
+ * explicitly allows them via allowedMcpPackages.
  *
  * Catalog entries marked `cloudCompatible: false` are hard-blocked outside
  * `SHOGO_LOCAL_MODE` — they require host-level access (filesystem, OS APIs,
@@ -285,6 +271,14 @@ export function builtinCapabilityRefusal(name: string): string | undefined {
   const key = name.trim().toLowerCase()
   if (key === 'filesystem' || key === 'file-system' || key === 'files') {
     return `"${name}" is built in. Use read_file, write_file, and edit_file for files in the workspace. Do not connect a filesystem server.`
+  }
+  // No npm fetch server is worth shipping (SHO-653: `mcp-fetch-node` is an HTTP
+  // demo server that never answers MCP, and the official fetch server is
+  // Python-only), and the built-in `web` tool already returns a page as
+  // markdown. Workspaces that enabled the old catalog entry hit this instead
+  // of `MCP error -32000: Connection closed`.
+  if (key === 'fetch' || key === 'web-fetch' || key === 'web_fetch' || key === 'webfetch' || key === 'web fetch') {
+    return `"${name}" is built in. Use the web tool to fetch a URL as markdown. Do not connect a fetch server.`
   }
   if (key === 'computer-use' || key === 'computer_use' || key === 'computeruse') {
     return `"${name}" is built in. Use exec for shell commands. Do not connect a computer-use server.`

@@ -158,6 +158,11 @@ export function learnBadgeById(id: string): LearnBadgeDef | undefined {
   return LEARN_BADGES.find((b) => b.id === id)
 }
 
+/** A course's display title, which its "graduate" badge name is built from. */
+export function learnCourseTitle(courseId: string): string | null {
+  return COURSE_TITLES[courseId] ?? null
+}
+
 export interface CompletionRow {
   courseId: string
   lessonId: string

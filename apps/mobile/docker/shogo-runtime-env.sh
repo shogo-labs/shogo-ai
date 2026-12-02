@@ -40,16 +40,17 @@ if ! grep -qF "$MARKER" "$HTML"; then
   exit 0
 fi
 
-SNIPPET="<script>window.__SHOGO_ENV__={\"appEnv\":\"${APP_ENV}\",\"apiUrl\":\"${API_URL}\",\"appVersion\":\"${APP_VERSION}\"};</script>"
+SNIPPET="<script>window.__SHOGO_ENV__={\"appEnv\":\"${APP_ENV}\",\"apiUrl\":\"${API_URL}\",\"appVersion\":\"${APP_VERSION}\",\"fbPixelId\":\"${FB}\"};</script>"
 
 if [ -n "$GA4" ]; then
   SNIPPET="${SNIPPET}<script async src=\"https://www.googletagmanager.com/gtag/js?id=${GA4}\"></script>"
-  SNIPPET="${SNIPPET}<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','${GA4}');</script>"
+  SNIPPET="${SNIPPET}<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','${GA4}',{linker:{domains:['shogo.ai','studio.shogo.ai']}});</script>"
 fi
 
+# Facebook Pixel: the id and the `fbq` queue stub only. Starting it is the app's
+# decision (visitor country + consent) in apps/mobile/lib/ad-tracking.ts (SHO-635).
 if [ -n "$FB" ]; then
-  SNIPPET="${SNIPPET}<script>!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,document,'script','https://connect.facebook.net/en_US/fbevents.js');fbq('init','${FB}');fbq('track','PageView');</script>"
-  SNIPPET="${SNIPPET}<noscript><img height=\"1\" width=\"1\" style=\"display:none\" src=\"https://www.facebook.com/tr?id=${FB}&ev=PageView&noscript=1\"/></noscript>"
+  SNIPPET="${SNIPPET}<script>window.__shogoFbPixelId='${FB}';(function(f){if(f.fbq)return;var n=f.fbq=function(){n.callMethod?n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';n.queue=[]})(window);</script>"
 fi
 
 TMP="${HTML}.tmp"

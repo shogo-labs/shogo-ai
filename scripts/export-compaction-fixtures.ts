@@ -27,6 +27,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from '@mariozechner/pi-ai'
 import { collectCompactionFacts } from '../packages/agent-runtime/src/compaction-facts'
+import { DEFAULT_AUTOCOMPACT_TOKENS } from '../packages/agent-runtime/src/session-manager'
 import type { CompactionFixture, CompactionProbe } from '../packages/agent-runtime/src/evals/compaction/types'
 import { redactSecretText } from './lib/redact-secrets'
 
@@ -35,7 +36,9 @@ const OUT_DIR = join(REPO_ROOT, 'packages', 'agent-runtime', 'src', 'evals', 'fi
 const ROOTS_DIR = join(homedir(), 'Library', 'Application Support', 'Shogo', 'data', 'workspaces.noindex', '.workspace-roots')
 
 /** The autocompact cap (`AGENT_AUTOCOMPACT_TOKENS`), in tokens. */
-const CAP_TOKENS = Number(process.env.AGENT_AUTOCOMPACT_TOKENS ?? 235_000)
+const CAP_TOKENS = Number(
+  process.env.AGENT_AUTOCOMPACT_TOKENS ?? DEFAULT_AUTOCOMPACT_TOKENS,
+)
 /** Chars-per-token ruler the session manager uses. */
 const CHARS_PER_TOKEN = 4
 

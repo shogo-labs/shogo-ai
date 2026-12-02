@@ -16,20 +16,29 @@ import { existsSync, mkdirSync, cpSync, rmSync, writeFileSync, readFileSync, rea
 import { auth } from './auth'
 import { resolveSubscriptionContext, selectPlanItem } from './services/stripe-subscription-sync.service'
 import { resolveCheckoutPriceId, normalizeCheckoutPlanId } from './services/stripe-price-lookup.service'
+import { refreshStorageHealthInBackground, storageHealth } from './services/storage-health.service'
+import { buildHealthPayload } from './lib/health-payload'
 // processInterleavedStream no longer needed — V2 SDK handles streaming natively
 import type { InstanceSizeName } from './config/instance-sizes'
 import { resolveWorkspaceDiskMiB, workspaceDiskIncludedGiB } from './config/instance-sizes'
 import { diskAddonMonthlyUsd } from './config/disk-pricing'
 import * as workspaceService from './services/workspace.service'
 import * as workspaceModelsService from './services/workspace-models.service'
-import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer } from './lib/region'
+import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer, RAW_REGION_ID } from './lib/region'
 import { runtimeRoutes } from './routes/runtime'
 import { filesRoutes } from './routes/files'
 import { slidesViewerRoutes } from './routes/slides-viewer'
 import { documentViewerRoutes } from './routes/document-viewer'
 import { projectChatRoutes, trackUsageFromStream } from './routes/project-chat'
 import { pinChatToHomeRegion, pinProjectRoutesToHomeRegion } from './lib/chat-region-pin'
-import { RuntimeNotInHomeRegionError, runtimeNotInHomeRegionResponse } from './lib/runtime-home-region-guard'
+import {
+  RuntimeNotInHomeRegionError,
+  getWorkspaceHomeRegion,
+  isNotInHomeRegion,
+  runtimeOriginFor,
+  runtimeNotInHomeRegionResponse,
+  runtimeNotInHomeRegionUpgradeResponse,
+} from './lib/runtime-home-region-guard'
 import { workspaceChatRoutes } from './routes/workspace-chat'
 import { workspaceRootRoutes } from './routes/workspace-root'
 import { workspaceAgentRoutes, sessionAuthorize } from './routes/workspace-agent'
@@ -65,6 +74,8 @@ import { rbacRoutes } from './routes/rbac'
 import { appActionsRoutes } from './routes/app-actions'
 import { startChatQueueWorker, stopChatQueueWorker } from './jobs/run-chat-queue-drain'
 import { startChatSweepWorker, stopChatSweepWorker } from './jobs/run-chat-sweep'
+import { startTurnFrameSweepWorker, stopTurnFrameSweepWorker } from './jobs/run-turn-frame-sweep'
+import { installProcessErrorHandlers } from './lib/process-error-handlers'
 import { startChannelWorkers, stopChannelWorkers } from './jobs/run-channel-workers'
 import { startConversationRelay, stopConversationRelay } from './lib/conversation-relay'
 import { projectAuthConfigRoutes } from './routes/project-auth-config'
@@ -75,9 +86,12 @@ import { databaseRoutes, stopAllPrismaStudios } from './routes/database'
 import { checkpointRoutes } from './routes/checkpoints'
 import { gitHttpRoutes } from './routes/git-http'
 import { gitLfsRoutes } from './routes/git-lfs'
+import { projectBucketPublicRoutes, projectBucketRoutes } from './routes/project-bucket'
+import { bucketApiOrigin } from './services/project-bucket.service'
 import { thumbnailRoutes, rewriteInlineThumbnails } from './routes/thumbnail'
 import { chatAttachmentRoutes } from './routes/chat-attachments'
 import { sharedFileRoutes } from './routes/shared-files'
+import { emailUnsubscribeRoutes } from './routes/email-unsubscribe'
 import { githubRoutes } from './routes/github'
 import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
@@ -134,6 +148,8 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
+  isRawFileUpload,
   resolveChatAttachmentCap,
 } from './lib/chat-attachment-upload'
 import { techStackRoutes } from './routes/tech-stacks'
@@ -174,7 +190,7 @@ import { resetCloudKeyState } from './lib/cloud-key-state'
 import { userProfileRoutes } from './routes/local-user'
 import { localCloudBillingRoutes } from './routes/local-cloud-billing'
 import { adminSignupRiskRoutes } from './routes/admin-signup-risk'
-import { SIGNUP_CREDIT_TOTAL_USD, SIGNUP_CREDIT_VERIFIED_USD, TRIAL_MAX_SEATS, TRIAL_SEAT_LIMIT_CODE, WORKSPACE_LIMITS, getChatAttachmentCap, getMonthlyIncludedForPlanAndPrice, normalizePlanId, promoCreditAvailableUsd, trialSeatLimitMessage } from './config/usage-plans'
+import { SIGNUP_CREDIT_TOTAL_USD, SIGNUP_CREDIT_VERIFIED_USD, TRIAL_MAX_SEATS, TRIAL_SEAT_LIMIT_CODE, WORKSPACE_LIMITS, getChatAttachmentCap, getMonthlyIncludedForPlanAndPrice, normalizePlanId, trialSeatLimitMessage } from './config/usage-plans'
 import { meetingRoutes } from './routes/meetings'
 import { localProjectsRoutes } from './routes/local-projects'
 import { projectAttachmentRoutes } from './routes/project-attachments'
@@ -183,6 +199,19 @@ import { cloudProjectsRoutes } from './routes/cloud-projects'
 import { publishedSiteSweepRoutes } from './routes/internal-published-sites'
 import { requireSuperAdmin } from './middleware/super-admin'
 import { SANDBOX_EXEC_SETTING_KEY, setSandboxExecOverride, loadSandboxExecOverride } from './lib/sandbox-exec-setting'
+import {
+  linkedinConfigured,
+  setLearnRewardsEnabled,
+  learnRewardsEnabled,
+} from './services/learn-reward-settings.service'
+import { createLinkedInShareApi, unconfiguredLinkedInShareApi } from './services/linkedin.service'
+import { LEARN_REWARDS_SETTING_KEY, LINKEDIN_TIMEOUT_MS } from './config/learn-rewards'
+import { learnRewardThumbnailUrl } from './services/learn-reward.service'
+import { learnSiteOrigin } from './lib/learn-token'
+import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
+import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
+import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
+import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
 import {
   WORKSPACE_BUDGET_SETTING_KEY,
@@ -195,6 +224,7 @@ import { historyRoutes } from './routes/history'
 // desktop/local mode serves /api/voice/tts and /api/voice/music too.
 import { voiceMediaRoutes } from './routes/voice-media'
 import { chatMentionRoutes } from './routes/chat-mentions'
+import { analyticsConsentRoutes } from './routes/analytics-consent'
 // Note: Manual routes (workspaces, projects, folders, starred) removed in favor of generated v2 routes
 import { createRuntimeManager, resolveRuntimeMaxCount, setRuntimeManager, type IRuntimeManager } from './lib/runtime'
 // Generated routes (v2 API)
@@ -203,8 +233,13 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
+import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
+import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
+import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
 import { deployedAppVersionOrUnknown } from './lib/app-version'
 import { toNativeAuthHandback } from './lib/auth-handback'
+import { isDevOriginAllowed } from './lib/dev-origins'
 // Auth middleware for generated routes
 import {
   authMiddleware,
@@ -259,6 +294,7 @@ const Stripe: any = cloud.Stripe ?? class LocalStripeUnavailable {
   }
 }
 const billingService: any = cloud.billingService ?? {}
+const shogoCreditService: any = cloud.shogoCreditService ?? {}
 const billingSummaryService: any = cloud.billingSummaryService ?? {}
 const appleIap: any = cloud.appleIap ?? {}
 const instanceService: any = cloud.instanceService ?? {}
@@ -317,6 +353,7 @@ const authenticateInstanceWs: any = cloud.authenticateInstanceWs ?? (async () =>
 const handleInstanceWsOpen: any = cloud.handleInstanceWsOpen ?? (() => {})
 const handleInstanceWsMessage: any = cloud.handleInstanceWsMessage ?? (() => {})
 const handleInstanceWsClose: any = cloud.handleInstanceWsClose ?? (() => {})
+const drainInstanceTunnels: any = cloud.drainInstanceTunnels ?? (() => 0)
 const startTunnelHeartbeat: any = cloud.startTunnelHeartbeat ?? (() => {})
 const remoteAuditRoutes: any = cloud.remoteAuditRoutes ?? emptyRouter
 const mobilePushRoutes: any = cloud.mobilePushRoutes ?? emptyRouter
@@ -755,26 +792,8 @@ app.onError((err, c) => {
 
 // Process-level handlers: catch unhandled promise rejections and uncaught
 // exceptions that escape Hono's error boundary. Log them instead of crashing.
-process.on('unhandledRejection', (reason: any) => {
-  // AbortSignal.timeout() DOMExceptions are noisy and expected during cold
-  // starts / retries — log a single line instead of the full object.
-  if (reason?.name === 'TimeoutError' || reason?.name === 'AbortError') {
-    console.warn('[API] Suppressed timeout rejection:', reason.message)
-    return
-  }
-  console.error('[API] Unhandled promise rejection:', reason?.message || reason)
-  if (reason?.stack) {
-    console.error('[API] Stack:', reason.stack)
-  }
-})
-
-process.on('uncaughtException', (err: Error) => {
-  console.error('[API] Uncaught exception:', err.message)
-  if (err.stack) {
-    console.error('[API] Stack:', err.stack)
-  }
-  // For truly fatal errors (OOM, etc.), still crash — but DB/network errors should not kill the process
-})
+// Shared with the desktop composer, which had none of these until SHO-482.
+installProcessErrorHandlers('API')
 
 // CORS origins from environment - supports comma-separated list
 // Defaults to localhost for development
@@ -817,15 +836,9 @@ const apiCors = cors({
     }
     // Allow requests with no origin (mobile apps, curl, React Native on Android/iOS)
     if (!origin) return `http://localhost:${VITE_PORT}`
-    const isDevOrLocal = process.env.NODE_ENV !== 'production' || process.env.SHOGO_LOCAL_MODE === 'true'
-    // In dev/local mode, allow any localhost origin, custom protocols, and null origins (Electron custom scheme)
-    if (isDevOrLocal && (origin === 'null' || origin?.startsWith('http://localhost:') || origin?.startsWith('shogo://'))) {
-      return origin
-    }
-    // Allow local network origins in dev/local (React Native on physical devices)
-    if (isDevOrLocal && /^http:\/\/192\.168\.\d+\.\d+/.test(origin)) {
-      return origin
-    }
+    // Dev/local: localhost, custom schemes and LAN devices; `null` only on a
+    // local API (SEC-3).
+    if (isDevOriginAllowed(origin)) return origin
     // Check if origin is in allowed list
     return allowedOrigins.includes(origin) ? origin : allowedOrigins[0]
   },
@@ -861,13 +874,15 @@ const csrfMiddleware = csrf({
     // Hono never passes `undefined` here — the wrapper below handles that
     // case before we get called. Kept defensively in case of upstream changes.
     if (!origin) return true
-    const isDevOrLocal = process.env.NODE_ENV !== 'production' || process.env.SHOGO_LOCAL_MODE === 'true'
-    if (isDevOrLocal && (origin === 'null' || origin.startsWith('http://localhost:') || origin.startsWith('shogo://'))) {
-      return true
-    }
-    if (isDevOrLocal && /^http:\/\/192\.168\.\d+\.\d+/.test(origin)) {
-      return true
-    }
+    // The app's own origin, always (SHO-494). This handler replaces Hono's
+    // default rule (`origin === new URL(c.req.url).origin`), so a form POST from
+    // the API's own origin was refused whenever that origin was not in
+    // ALLOWED_ORIGINS — a self-host, a preview pod, a plain IP — and a channel
+    // attachment upload answered 403 "Forbidden" before its bytes were read. The
+    // URL's origin comes from the Host header, which a browser cannot forge, so
+    // a cross-site page still fails: its Origin is its own domain.
+    if (origin === new URL(c.req.url).origin) return true
+    if (isDevOriginAllowed(origin)) return true
     return allowedOrigins.includes(origin)
   },
 })
@@ -953,6 +968,26 @@ app.use('/api/projects/:projectId/*', pinProjectRoutesToHomeRegion({ skip: isPro
 // project routes have already cached c.get('workspaceId').
 app.use('/api/*', homeRegionWriteProxy)
 
+// The origin a workspace's runtime — and the terminal/port/preview WebSocket
+// bridges in front of it — is actually reachable on.
+//
+// Those bridges are upgraded before Hono, so they cannot be proxied to the home
+// region: a client that connected to the wrong region gets a typed 409 and has
+// to reconnect elsewhere, and it can only learn "elsewhere" over a path that CAN
+// be pinned. This route is under the blanket project pin above, so the request
+// is served by the home region and that region's own origin is the answer (the
+// explicit peer branch covers a pin that was skipped).
+app.get('/api/projects/:projectId/runtime-origin', async (c) => {
+  const workspaceId = c.get('workspaceId') as string | undefined
+  const homeRegion = workspaceId ? await getWorkspaceHomeRegion(workspaceId).catch(() => null) : null
+  const origin = runtimeOriginFor(homeRegion, {
+    region: RAW_REGION_ID,
+    selfOrigin: bucketApiOrigin(),
+    peerUrl: (id) => getPeer(id)?.url,
+  })
+  return c.json({ origin })
+})
+
 // Better Auth handler - mounted BEFORE other /api/* routes
 // Handles all authentication endpoints: sign-up, sign-in, sign-out, session, OAuth callbacks, etc.
 // learn.shogo.ai (see routes/learn.ts). `getSession` is shared with the auth
@@ -1036,6 +1071,63 @@ const learnDeps: LearnRoutesDeps = {
     }
   },
   frontendUrl: getFrontendUrl,
+  /**
+   * LinkedIn share rewards (SHO-573). The offer is off unless an admin turns the
+   * `learn.rewards_enabled` setting on *and* the LinkedIn app's keys are set, so
+   * staging can ship this dark and be switched on without a deploy.
+   */
+  rewards: {
+    isEnabled: () => learnRewardsEnabled(),
+    getLearner: async (userId) => {
+      const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, emailVerified: true } })
+      return user ? { id: user.id, emailVerified: !!user.emailVerified } : null
+    },
+    creditWorkspaceId: findSignupCreditWorkspaceId,
+    trustHold: (workspaceId, userId) => getBillingWorkspaceTrustHold(workspaceId, userId),
+    findReward: (userId, courseId) =>
+      prisma.learnReward.findUnique({ where: { userId_courseId: { userId, courseId } } }) as any,
+    findRewardByMember: (linkedinMemberHash, courseId) =>
+      prisma.learnReward.findUnique({ where: { linkedinMemberHash_courseId: { linkedinMemberHash, courseId } } }) as any,
+    listRewards: (userId) => prisma.learnReward.findMany({ where: { userId } }) as any,
+    grantReward: async (input) => {
+      // The reward row and its credit are home-region owned (SHO-639): this runs
+      // the write here only when this region is the wallet's home region, and
+      // otherwise forwards it. It never falls back to a local write, so a
+      // forwarding failure surfaces as grant_failed rather than a second copy.
+      const reply = await runInCreditHomeRegion<LearnRewardGrantReply>(
+        input.workspaceId,
+        'learn_reward',
+        { reward: input },
+        () => grantLearnRewardLocal(input),
+      )
+      // The reply crosses the wire with ISO dates; hand the callback real ones.
+      return {
+        reward: { ...reply.reward, createdAt: new Date(reply.reward.createdAt) },
+        created: reply.created,
+      }
+    },
+    thumbnail: async (courseId) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), LINKEDIN_TIMEOUT_MS)
+      try {
+        const res = await fetch(learnRewardThumbnailUrl(learnSiteOrigin(), courseId), { signal: controller.signal })
+        if (!res.ok) return null
+        return new Uint8Array(await res.arrayBuffer())
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+    linkedin: linkedinConfigured()
+      ? createLinkedInShareApi({
+          clientId: String(process.env.LINKEDIN_CLIENT_ID),
+          clientSecret: String(process.env.LINKEDIN_CLIENT_SECRET),
+          redirectUri: String(process.env.LINKEDIN_REDIRECT_URI),
+        })
+      : unconfiguredLinkedInShareApi(),
+    log: (event, detail) => console.log(`[LearnReward] ${event} ${JSON.stringify(detail)}`),
+  },
 }
 
 app.on(['GET', 'POST'], '/api/auth/*', async (c) => withLearnCookie(c.req.raw, toNativeAuthHandback(await auth.handler(c.req.raw)), learnDeps))
@@ -1050,15 +1142,19 @@ const healthHandler = async (c: any) => {
   if (!redis.healthy) {
     console.warn('[Health] Redis unhealthy:', redis.error)
   }
-  const ok = !degraded && redis.healthy
-  const body = {
-    ok,
+  // Resolved on the first request and refreshed on a slow interval, so a probe
+  // never waits on a bucket. NOT part of `ok`: see lib/health-payload. The
+  // deploy gate asks for `?storage=refresh` so its verdict is authoritative.
+  const storage = await storageHealth({ force: c.req.query('storage') === 'refresh' })
+  const body = buildHealthPayload({
+    redis,
+    degraded,
+    storage,
     // The release this pod runs. Deploys fail their rollout gate on 0.0.0, so
     // admin analytics can always compare installs against the deployed tag.
     version: deployedAppVersionOrUnknown(),
-    redis: { healthy: redis.healthy, latencyMs: redis.latencyMs, degraded },
-  }
-  return c.json(body, ok ? 200 : 503)
+  })
+  return c.json(body, body.ok ? 200 : 503)
 }
 app.get('/api/health', healthHandler)
 app.get('/health', healthHandler)
@@ -1868,13 +1964,22 @@ startAgentScheduleWorker(getRuntimeManager())
 // Deliver workspace events (member.joined, Composio triggers) to their subscriptions.
 startEventDeliveryWorker(getRuntimeManager())
 void import('./services/composio-triggers.service').then((m) => m.startComposioTriggerReconciler()).catch(() => {})
+// Warm the object-storage verdict at boot (SHO-514). /api/health only ever
+// reads the cache — its probe timeout is 1s — so the first probe after a deploy
+// finds an answer instead of starting a HeadBucket round trip.
+refreshStorageHealthInBackground()
 startChatQueueWorker()
 startChatSweepWorker()
+// Journal retention for cloud too (SHO-482): the desktop sweep was the only one
+// that existed, so old frames accumulated here forever.
+startTurnFrameSweepWorker()
 startChannelWorkers()
 // Forward chat realtime events and presence to sibling regions (no-op in single-region mode).
 startConversationRelay()
 app.route('/api', historyRoutes({ resolveUserId: getAuthUserId }))
 app.route('/api', chatMentionRoutes({ resolveUserId: getAuthUserId }))
+// The cookie banner's public region/consent endpoints (SHO-635).
+app.route('/api/analytics', analyticsConsentRoutes())
 // Workspace-level Slack base agent. Slack's Events API must terminate at one
 // stable API URL, then route each request to an enabled project runtime.
 app.route('/api', slackAgentRoutes({ resolveUserId: getAuthUserId, runtimeManager: getRuntimeManager() }))
@@ -2855,6 +2960,9 @@ app.all('/api/published/:subdomain/api/*', publishedApiHandler)
 
 app.route('/api', chatAttachmentRoutes())
 app.route('/', sharedFileRoutes())
+// One-click lifecycle-email unsubscribe (SHO-615). Public; the HMAC-signed
+// params are the credential (see middleware/api-auth-gate.ts).
+app.route('/api/email', emailUnsubscribeRoutes())
 
 app.post('/api/projects/:projectId/thumbnail', async (c) => {
   const router = thumbnailRoutes()
@@ -3885,6 +3993,10 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   // Only the header carrying it needs forwarding; the `ETag` on the way back
   // already survives the response-header copy below.
   const ifNoneMatch = c.req.header('if-none-match')
+  // Media playback through the tunnel asks for byte ranges; the runtime already
+  // answers 206s, but the range never reached it (SHO-526).
+  const rangeHeader = c.req.header('range')
+  const ifRangeHeader = c.req.header('if-range')
   // Every project is served by a merged-root runtime that authenticates with
   // the WORKSPACE token, not the project token — sending the project token
   // here 401s every proxied call (config, quick-actions, workspace
@@ -3919,11 +4031,13 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   // canonical project URL work for external webhooks regardless of
   // where the agent actually runs.
   if (resolution.kind === 'tunnel') {
-    // An attachment upload is raw file bytes, and the tunnel relays bodies as
-    // text frames — which would corrupt them. Refuse explicitly so the client
-    // can fall back to the inline (data URL) path it used before SHO-213
-    // instead of hanging on a mangled upload.
-    if (isChatAttachmentUpload(c.req.method, path)) {
+    // A raw file body — a chat attachment, or an IDE drop sent as octet-stream —
+    // is bytes, and the tunnel relays bodies as text frames, which would corrupt
+    // them. Refuse explicitly so the client can fall back to its
+    // base64-over-JSON path instead of hanging on a mangled upload. A plain
+    // `writeFile` save is the same method+path with a JSON envelope, which the
+    // tunnel carries fine, so the refusal has to look at the body's type.
+    if (isRawFileUpload(c.req.method, path, contentType)) {
       return c.json(
         {
           error: {
@@ -3941,6 +4055,8 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
       if (contentType) tunnelHeaders['content-type'] = contentType
       if (accept) tunnelHeaders['accept'] = accept
       if (ifNoneMatch) tunnelHeaders['if-none-match'] = ifNoneMatch
+      if (rangeHeader) tunnelHeaders['range'] = rangeHeader
+      if (ifRangeHeader) tunnelHeaders['if-range'] = ifRangeHeader
       tunnelHeaders['x-runtime-token'] = runtimeToken
       if (isChatStream && authedUserId) tunnelHeaders['x-billing-user-id'] = authedUserId
       if (chatSessionIdHeader) tunnelHeaders['x-chat-session-id'] = chatSessionIdHeader
@@ -4030,22 +4146,28 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
     headers.set('x-chat-session-id', chatSessionIdHeader)
   }
 
-  // Attachment bytes are streamed, never buffered: a 200 MB archive would
-  // otherwise sit in this process's memory twice (SHO-213). A stream can only
-  // be forwarded once, so that path also skips the cold-start retry loop.
-  const streamUpload = isChatAttachmentUpload(c.req.method, path)
+  // A file upload's bytes are streamed, never buffered: a 200 MB archive would
+  // otherwise sit in this process's memory twice (SHO-213), and a local-mode
+  // IDE drop has no ceiling at all (SHO-627). A stream can only be forwarded
+  // once, so that path also skips the cold-start retry loop.
+  const streamUpload = isFileUpload(c.req.method, path)
   let requestBody: ArrayBuffer | ReadableStream<Uint8Array> | undefined
   if (streamUpload) {
-    // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
-    // paid tiers get the 500 MB body ceiling. Refuse a declared over-cap
-    // upload before reading a byte, and hand the runtime the same cap so a
-    // chunked body with no `content-length` is still cut off on real bytes.
-    const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
     const declaredLength = c.req.header('content-length')
-    if (declaredLength && Number(declaredLength) > cap.capBytes) {
-      return c.json(chatAttachmentTooLargeBody(cap), 413)
+    if (isChatAttachmentUpload(c.req.method, path)) {
+      // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
+      // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
+      // and then no `x-attachment-max-bytes` header goes to the runtime either.
+      // Refuse a declared over-cap upload before reading a byte, and hand the
+      // runtime the same cap so a chunked body with no `content-length` is still
+      // cut off on real bytes.
+      const cap = await resolveChatAttachmentCap(authedWorkspaceId ?? '')
+      const capBytes = cap.capBytes
+      if (capBytes !== null && declaredLength && Number(declaredLength) > capBytes) {
+        return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
+      }
+      if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
     }
-    headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(cap.capBytes))
     if (declaredLength) headers.set('content-length', declaredLength)
     requestBody = c.req.raw.body ?? undefined
   } else if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
@@ -4782,7 +4904,7 @@ app.put('/api/projects/:projectId/machine', async (c) => {
     )
   }
   const body = await c.req.json<{ size?: string }>().catch(() => ({}) as { size?: string })
-  const plan = planMachineChange(body.size, before.instanceSize)
+  const plan = planMachineChange(body.size)
   if (!plan.ok) return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
 
   await prisma.project.update({
@@ -5176,26 +5298,85 @@ app.post('/api/projects/:projectId/s3/presign', async (c) => {
   return router.fetch(newReq)
 })
 
-// Full workspace manifest (used by `shogo project pull` + worker auto-pull)
+// Full workspace manifest.
+//
+// The runtime answers it: it is the copy publish builds from, the preview
+// serves and the agent edits, so a caller who pulls or diffs against this sees
+// what the project actually is. `?source=s3` still reads the legacy per-file
+// mirror, on purpose — the worker's auto-pull and the desktop's cloud-pull
+// download through `/s3/presign`, so their manifest has to come from the same
+// mirror, and no cloud runtime hydrates from that mirror (SHO-656).
 app.get('/api/projects/:projectId/workspace/manifest', async (c) => {
-  const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
-  const router = filesRoutes({ workspacesDir })
-  const url = new URL(c.req.url)
-  url.pathname = `/projects/${c.req.param('projectId')}/workspace/manifest`
-  const newReq = new Request(url.toString(), { method: 'GET' })
-  return router.fetch(newReq)
+  const projectId = c.req.param('projectId')
+
+  if (c.req.query('source') === 's3') {
+    const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
+    const router = filesRoutes({ workspacesDir })
+    const url = new URL(c.req.url)
+    url.pathname = `/projects/${projectId}/workspace/manifest`
+    const newReq = new Request(url.toString(), { method: 'GET' })
+    return router.fetch(newReq)
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  })
+  if (!project) {
+    return c.json({ error: { code: 'project_not_found', message: 'Project not found' } }, 404)
+  }
+
+  const { runtimeWorkspaceManifest } = await import('./lib/project-runtime-files')
+  const manifest = await runtimeWorkspaceManifest(projectId, project.workspaceId)
+  if (!manifest.ok) {
+    return c.json({ error: { code: manifest.code, message: manifest.message } }, manifest.status)
+  }
+
+  return c.json({
+    ok: true,
+    projectId,
+    files: manifest.value.files,
+    source: 'runtime',
+    // A truncated list must be visible to the caller: a `--delete-remote` diff
+    // against it would treat real files as absent.
+    truncated: manifest.value.truncated,
+    generatedAt: new Date().toISOString(),
+  })
 })
 
-// Delete file (used by `shogo project push --delete-remote`)
+// Delete file (used by `shogo project push --delete-remote` and by
+// `client.projects.deleteFile`). The runtime is authoritative, so it goes
+// first; the mirror delete stays as a best-effort cleanup of legacy objects.
 app.delete('/api/projects/:projectId/files/*', async (c) => {
   const projectId = c.req.param('projectId')
   const filePath = c.req.path.replace(`/api/projects/${projectId}/files/`, '')
-  const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
-  const router = filesRoutes({ workspacesDir })
-  const url = new URL(c.req.url)
-  url.pathname = `/projects/${projectId}/files/${filePath}`
-  const newReq = new Request(url.toString(), { method: 'DELETE' })
-  return router.fetch(newReq)
+  if (!filePath || filePath.split('/').some((part) => part === '..')) {
+    return c.json({ error: { code: 'invalid_path', message: 'Invalid file path' } }, 400)
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  })
+  const { deleteRuntimeWorkspaceFile } = await import('./lib/project-runtime-files')
+  const runtime = await deleteRuntimeWorkspaceFile(projectId, project?.workspaceId ?? null, filePath)
+
+  // Best-effort mirror delete: one object that predates the runtime path, and
+  // never a reason to fail a delete the runtime already did.
+  try {
+    const workspacesDir = process.env.WORKSPACES_DIR || resolve(PROJECT_ROOT, 'workspaces')
+    const router = filesRoutes({ workspacesDir })
+    const url = new URL(c.req.url)
+    url.pathname = `/projects/${projectId}/files/${filePath}`
+    await router.fetch(new Request(url.toString(), { method: 'DELETE' }))
+  } catch (err: any) {
+    console.warn(`[Files] mirror delete failed for ${projectId}/${filePath}:`, err?.message ?? err)
+  }
+
+  if (!runtime.ok) {
+    return c.json({ error: { code: runtime.code, message: runtime.message } }, runtime.status)
+  }
+  return c.json({ ok: true, path: filePath, deleted: runtime.value.deleted })
 })
 
 // =============================================================================
@@ -6459,6 +6640,18 @@ app.route('/api', gitHttpRouter)
 const gitLfsRouter = gitLfsRoutes({ workspacesDir: workspacesDirResolved })
 app.route('/api', gitLfsRouter)
 
+// Mount the project bucket API (SHO-491). Object bytes never pass through the
+// API on cloud — `POST /uploads` mints a presigned PUT (or a multipart upload
+// for big files) and the client streams straight to object storage. Desktop has
+// no object storage, so the same ticket points at this API's upload route,
+// which streams to `<dataDir>/project-buckets/`. Auth is the project's own
+// session or runtime token, applied by `requireProjectAccess`.
+const projectBucketRouter = projectBucketRoutes()
+app.route('/api', projectBucketRouter)
+// The desktop stand-in for `cdn.<publish domain>`: public objects only, bytes
+// streamed from disk with `Range`. Cloud answers 404 here.
+app.route('/', projectBucketPublicRoutes())
+
 // Mount GitHub routes
 const githubRouter = githubRoutes()
 app.route('/api', githubRouter)
@@ -7570,6 +7763,47 @@ app.put('/api/admin/settings/sandbox-exec', async (c) => {
   }
 })
 
+// GET /api/admin/settings/learn-rewards - Read the LinkedIn share-reward switch.
+// `enabled` is the persisted setting (null when never written = off);
+// `effective` also accounts for the LinkedIn app's keys, which the offer needs.
+app.get('/api/admin/settings/learn-rewards', async (c) => {
+  try {
+    const row = await prisma.platformSetting.findUnique({ where: { key: LEARN_REWARDS_SETTING_KEY } })
+    const enabled = row ? row.value === 'true' : null
+    return c.json({ enabled, effective: enabled === true && linkedinConfigured() })
+  } catch (err: any) {
+    return c.json({ error: err.message }, 500)
+  }
+})
+
+// PUT /api/admin/settings/learn-rewards - Turn the offer on or off (SHO-573).
+// `enabled: true|false` pins it; `null` clears the row, which is also "off".
+// The value is a PlatformSetting rather than an env var so it flips without a
+// deploy — the read is cached for ~30s per replica.
+app.put('/api/admin/settings/learn-rewards', async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean | null }
+    const auth = c.get('auth') as any
+    const userId = auth?.user?.id || 'unknown'
+    if (body.enabled !== null && typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'enabled must be true, false or null' }, 400)
+    }
+    if (body.enabled === null) {
+      await prisma.platformSetting.deleteMany({ where: { key: LEARN_REWARDS_SETTING_KEY } })
+      await setLearnRewardsEnabled(false, userId)
+    } else {
+      await setLearnRewardsEnabled(body.enabled, userId)
+    }
+    const effective = (body.enabled === true) && linkedinConfigured()
+    if (body.enabled === true && !linkedinConfigured()) {
+      console.log('[LearnReward] switch on but LINKEDIN_CLIENT_ID/SECRET/REDIRECT_URI are unset; the offer stays off')
+    }
+    return c.json({ ok: true, enabled: body.enabled, effective })
+  } catch (err: any) {
+    return c.json({ error: err.message }, 500)
+  }
+})
+
 // GET /api/admin/settings/docker-class - Read the Docker-capable ("Tier 2") project class gate
 app.get('/api/admin/settings/docker-class', async (c) => {
   try {
@@ -7946,6 +8180,9 @@ app.delete('/api/admin/pods/:projectId', async (c) => {
   return router.fetch(newReq)
 })
 
+/** How much of the first message the title model sees; a title needs the opening, not a pasted file. */
+const MAX_TITLE_SOURCE_CHARS = 2_000
+
 /**
  * Generate a project name from a user prompt using a small language model.
  * This endpoint provides a fast, lightweight way to generate meaningful project names
@@ -8015,7 +8252,7 @@ Examples:
 - "fix the login bug on the dashboard" → {"title": "Login Bug Fix", "description": "Fix authentication issue on the dashboard."}
 - "help me understand how kubernetes works" → {"title": "Kubernetes Intro", "description": "Learning how Kubernetes orchestration works."}
 - "build a dashboard for monitoring servers" → {"title": "Server Monitor", "description": "Monitor server health and performance metrics."}`,
-      prompt: "Here is the first message from a conversation: " + prompt.trim() + ". Generate a short title and description for this message.",
+      prompt: "Here is the first message from a conversation: " + prompt.trim().slice(0, MAX_TITLE_SOURCE_CHARS) + ". Generate a short title and description for this message.",
     })
 
     const parsedTitle = parseTitleResponse(result.text, prompt)
@@ -8302,7 +8539,16 @@ app.post('/api/billing/checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Lets `checkout.session.expired` resolve the person without a lookup by
+      // email (SHO-615). Absent on an unauthenticated attempt; the webhook falls
+      // back to `customer_details.email` then.
+      ...(userId ? { userId } : {}),
       ...(isSoloFounder ? { offer: soloFounderService.SOLO_FOUNDER_OFFER } : {}),
+      // Meta's browser cookies, carried onto the session so the webhook can
+      // send the purchase with the click that produced it (SHO-611). The
+      // session's `metadata` is the only place the webhook can read them: it
+      // has no browser cookies of its own.
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -8386,6 +8632,9 @@ app.post('/api/billing/checkout', async (c) => {
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
+      // Keep the abandoned-checkout recovery link on the expired session so
+      // `checkout.session.expired` can offer a working resume URL (SHO-615).
+      after_expiration: { recovery: { enabled: true } },
     })
 
     return c.json({ sessionId: session.id, url: session.url }, 200)
@@ -8503,6 +8752,34 @@ app.get('/api/billing/workspace-plan', async (c) => {
         : promoRisk?.decision === 'credit_held'
           ? SIGNUP_CREDIT_TOTAL_USD
           : 0
+    // Shogo credit (SHO-572): the sum of live grants on the wallet that funds
+    // this workspace — a personal workspace sees the credit granted on its
+    // owner's team workspace, because that is the credit it spends.
+    const now = new Date()
+    const creditBillingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId).catch(() => workspaceId)
+    const ownShogoCreditUsd = await shogoCreditService.availableShogoCredit(prisma, creditBillingWorkspaceId, now).catch(() => 0)
+    const creditSource = await shogoCreditService.resolveShogoCreditSource(
+      prisma,
+      creditBillingWorkspaceId,
+      ownShogoCreditUsd,
+      now,
+    ).catch(() => null)
+    const shogoCreditUsd = creditSource?.availableUsd ?? 0
+    const shogoCreditExpiresAt =
+      shogoCreditUsd > 0
+        ? await shogoCreditService.soonestShogoCreditExpiry(prisma, creditSource!.workspaceId, now).catch(() => null)
+        : null
+    const shogoCreditPayload = {
+      availableUsd: shogoCreditUsd,
+      // Soonest-expiring live grant, or null when none of them expires (a learn
+      // reward never does).
+      expiresAt: shogoCreditExpiresAt,
+      // What the credit may buy. Not a client preference: it pays for Hoshi
+      // models only.
+      hoshiOnly: true as const,
+      pendingVerificationUsd: promoPendingUsd,
+      emailVerified: promoEmailVerified,
+    }
     const source: 'subscription' | 'grant' | 'free' =
       sub ? 'subscription' : effective !== 'free' ? 'grant' : 'free'
     return c.json({
@@ -8553,18 +8830,30 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,
-      // Signup promo credit: spendable balance (0 once expired), what unlocks
-      // on email verification, and the expiry.
+      // Signup credit is Shogo credit now (SHO-572): one Hoshi-only balance,
+      // spendable for 30 days after signup.
+      shogoCredit: shogoCreditPayload,
+      // Deprecated alias, same numbers, kept one release so an older mobile
+      // build keeps rendering the balance. Remove with the `promoCredit*`
+      // columns.
       promoCredit: {
-        availableUsd: wallet ? promoCreditAvailableUsd(wallet) : 0,
-        grantedUsd: wallet?.promoCreditGrantedUsd ?? 0,
-        expiresAt: wallet?.promoCreditExpiresAt ?? null,
+        availableUsd: shogoCreditPayload.availableUsd,
+        grantedUsd:
+          (await shogoCreditService
+            .grantedShogoCreditUsd(prisma, creditSource?.workspaceId ?? creditBillingWorkspaceId, 'signup')
+            .catch(() => 0)) ?? 0,
+        expiresAt: shogoCreditPayload.expiresAt,
         emailVerified: promoEmailVerified,
         pendingVerificationUsd: promoPendingUsd,
       },
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Why the trial is unavailable (`already_used`, `existing_subscription`,
+      // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
+      // ineligible account can say so instead of doing nothing (SHO-662). Never
+      // carries the internal risk `detail`.
+      trialIneligibleReason: trialCheck.eligible ? null : trialCheck.reason ?? null,
       trialEndsAt: sub?.status === 'trialing' ? (sub as any).currentPeriodEnd ?? null : null,
       // Plan-gated limits the client reads instead of computing (SHO-370).
       // Free = 100 MB per chat attachment; Basic+ = 500 MB.
@@ -8655,6 +8944,13 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
+      // Same reason as the plan checkout above: this session's `metadata` is
+      // the webhook's only source of the click's `_fbc`/`_fbp` (SHO-611).
+      ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+      // The workspace is created before Stripe pays, so an expired session leaves
+      // it paid-free. `userId` lets `checkout.session.expired` still resolve the
+      // owner (SHO-615).
+      userId,
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -8689,6 +8985,9 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
+      // Keep the abandoned-checkout recovery link on the expired session so
+      // `checkout.session.expired` can offer a working resume URL (SHO-615).
+      after_expiration: { recovery: { enabled: true } },
     })
 
     return c.json({ sessionId: session.id, url: session.url, workspaceId: newWorkspaceId }, 200)
@@ -8823,7 +9122,19 @@ app.post('/api/billing/verify-checkout', async (c) => {
 
     const existing = await billingService.getSubscription(workspaceId)
     if (existing?.stripeSubscriptionId === (session.subscription as string)) {
-      return c.json({ ok: true, workspaceId, planId, seats, billingInterval, amountPaid, currency, alreadyProvisioned: true }, 200)
+      // `trialing` tells the app which conversion this checkout was: a $0
+      // trial sends StartTrial, a paid one sends Purchase (SHO-635).
+      return c.json({
+        ok: true,
+        workspaceId,
+        planId,
+        seats,
+        billingInterval,
+        amountPaid,
+        currency,
+        trialing: existing.status === 'trialing',
+        alreadyProvisioned: true,
+      }, 200)
     }
 
     const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
@@ -8913,7 +9224,16 @@ app.post('/api/billing/verify-checkout', async (c) => {
       }
     }
 
-    return c.json({ ok: true, workspaceId, planId, seats, billingInterval, amountPaid, currency }, 200)
+    return c.json({
+      ok: true,
+      workspaceId,
+      planId,
+      seats,
+      billingInterval,
+      amountPaid,
+      currency,
+      trialing: stripeSubscription.status === 'trialing',
+    }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
     return c.json({ error: { code: 'verify_error', message: error.message } }, 500)
@@ -10156,6 +10476,64 @@ app.post('/api/webhooks/stripe', async (c) => {
               console.log('[Webhook] Subscription created + monthly included USD allocated for workspace:', workspaceId, 'plan:', planId, 'seats:', checkoutSeats)
             }
 
+            // Ad conversions (SHO-611): report the purchase server-side, because
+            // the browser cannot be trusted to (ad blockers, a tab closed on the
+            // redirect) and Meta trains on what it sees. The ids match the
+            // pixel's, so whatever did reach Meta is deduped, not counted twice.
+            // Fire-and-forget, and inside its own try: a conversion must never
+            // stop a plan from being provisioned. With neither vendor configured
+            // — desktop, CI, a stack with no secret — this does nothing at all,
+            // not even the two lookups (QA round 1, AC6).
+            if (isMetaCapiConfigured() || isCometlyConfigured()) {
+              try {
+                const buyerUserId = session.metadata?.userId
+                  || (await prisma.member.findFirst({
+                    where: { workspaceId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }))?.userId
+                  || null
+                const attribution = buyerUserId
+                  ? await prisma.signupAttribution.findUnique({
+                    where: { userId: buyerUserId },
+                    select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
+                  })
+                  : null
+                // EEA/UK/CH buyers get no Meta event until they accept the
+                // cookie banner (SHO-635). Cometly is a separate vendor and is
+                // not gated here.
+                const metaAllowed = adConversionsAllowed(attribution)
+                if (trialing) {
+                  // A $0 trial charges nothing, so it is not a Purchase: it is
+                  // one StartTrial, with `trial_<session>` — the id the success
+                  // page fires too, so the two dedupe (SHO-635).
+                  const trialEvent = buildStartTrialEvent(session, {
+                    userId: buyerUserId,
+                    fbclid: attribution?.fbclid ?? null,
+                    fbc: attribution?.fbc ?? null,
+                    fbp: attribution?.fbp ?? null,
+                  })
+                  if (trialEvent && metaAllowed) {
+                    void sendMetaEvents([trialEvent]).catch(() => {})
+                  }
+                } else {
+                  const conversions = buildCheckoutConversionEvents(session, {
+                    userId: buyerUserId,
+                    fbclid: attribution?.fbclid ?? null,
+                    fbc: attribution?.fbc ?? null,
+                    fbp: attribution?.fbp ?? null,
+                  })
+                  if (conversions.meta.length > 0 && metaAllowed) {
+                    void sendMetaEvents(conversions.meta).catch(() => {})
+                  }
+                  if (conversions.cometly) {
+                    void sendCometlyEvent(conversions.cometly).catch(() => {})
+                  }
+                }
+              } catch (conversionErr: any) {
+                console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
+              }
+            }
+
             // Solo Founder fulfilment (SHO-428): the plan is provisioned above,
             // so now the course. The enrollment row is written synchronously and
             // the install (which creates projects) runs after this webhook has
@@ -10220,6 +10598,21 @@ app.post('/api/webhooks/stripe', async (c) => {
           } catch (err: any) {
             console.error('[Webhook] Failed to create subscription:', err.message)
           }
+        }
+        break
+      }
+      case 'checkout.session.expired': {
+        // The person opened Checkout and never paid (SHO-615). Send one recovery
+        // email with Stripe's resume link — once per user per plan, ever. The
+        // service enforces the gates and the ledger; wrap it so a failed send
+        // never 500s the webhook (Stripe would retry forever).
+        const session = event.data.object as StripeTypes.Checkout.Session
+        try {
+          const { handleCheckoutSessionExpired } = await import('./services/abandoned-checkout.service')
+          const result = await handleCheckoutSessionExpired(session)
+          console.log('[Webhook] Abandoned checkout processed:', { sessionId: session.id, ...result })
+        } catch (err: any) {
+          console.error('[Webhook] abandoned-checkout handling failed:', err.message)
         }
         break
       }
@@ -10305,6 +10698,50 @@ app.post('/api/webhooks/stripe', async (c) => {
                   invoiceId: invoice.id,
                   invoiceUrl: invoice.hosted_invoice_url ?? undefined,
                 })
+              }
+
+              // Ad conversions (SHO-618): a free trial's checkout reports no
+              // purchase (amount_total is 0), and the first real money arrives
+              // here, as the first recurring invoice after the trial. Only the
+              // first period after the trial qualifies; `isTrialConversionInvoice`
+              // is pure and checked before the buyer lookups, so a direct
+              // (non-trial) subscription's renewals and the trial's own later
+              // renewals spend no queries and send nothing. Same gate and
+              // fire-and-forget contract as the checkout path (SHO-611): with
+              // neither vendor configured this is a silent no-op, and a
+              // conversion can never stop billing.
+              if ((isMetaCapiConfigured() || isCometlyConfigured())
+                && isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
+                try {
+                  const buyerUserId = await prisma.member.findFirst({
+                    where: { workspaceId: wsId, projectId: null, role: 'owner' },
+                    select: { userId: true },
+                  }).then((m) => m?.userId ?? null)
+                  const attribution = buyerUserId
+                    ? await prisma.signupAttribution.findUnique({
+                      where: { userId: buyerUserId },
+                      select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
+                    })
+                    : null
+                  const conversion = buildInvoiceConversionEvents(
+                    invoice,
+                    { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
+                    {
+                      userId: buyerUserId,
+                      fbclid: attribution?.fbclid ?? null,
+                      fbc: attribution?.fbc ?? null,
+                      fbp: attribution?.fbp ?? null,
+                    },
+                  )
+                  if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
+                    void sendMetaEvents(conversion.meta).catch(() => {})
+                  }
+                  if (conversion.cometly) {
+                    void sendCometlyEvent(conversion.cometly).catch(() => {})
+                  }
+                } catch (conversionErr: any) {
+                  console.warn('[Webhook] trial conversion lookup failed:', conversionErr?.message ?? conversionErr)
+                }
               }
             }
           } catch (err: any) {
@@ -11066,9 +11503,21 @@ async function gracefulShutdown(signal: string) {
   stopEventDeliveryWorker()
   stopChatQueueWorker()
   stopChatSweepWorker()
+  stopTurnFrameSweepWorker()
   stopChannelWorkers()
   stopConversationRelay()
   console.log(`[Server] Received ${signal}, starting graceful shutdown...`)
+
+  // Tell desktops to move their tunnel to another pod before this one goes
+  // away (SHO-565). Each one opens a replacement first and only then closes the
+  // socket here, so a turn being streamed over it is never cut — and, because
+  // the tunnel no longer arrives through queue-proxy, it is not a request this
+  // pod has to wait out either.
+  try {
+    drainInstanceTunnels()
+  } catch (err: any) {
+    console.error('[Server] Tunnel drain failed:', err?.message ?? err)
+  }
 
   // Hand chat turns this pod is following to another replica's reattach job
   // before the trackers die with the process.
@@ -11508,6 +11957,13 @@ export default {
           if (upgraded) return undefined
           return new Response('PTY WebSocket upgrade failed', { status: 500 })
         } catch (err: any) {
+          // A workspace homed in another region is a typed refusal, not an
+          // outage: answer 409 {homeRegion} so the client reconnects there
+          // instead of retrying this region forever.
+          if (isNotInHomeRegion(err)) {
+            console.warn(`[TerminalProxy] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
+            return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
           console.error('[TerminalProxy] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -11551,6 +12007,10 @@ export default {
           if (upgraded) return undefined
           return new Response('Port tunnel WebSocket upgrade failed', { status: 500 })
         } catch (err: any) {
+          if (isNotInHomeRegion(err)) {
+            console.warn(`[PortTunnel] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
+            return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
           console.error('[PortTunnel] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -11591,6 +12051,10 @@ export default {
           if (upgraded) return undefined
           return new Response('Preview WebSocket upgrade failed', { status: 500 })
         } catch (err: any) {
+          if (isNotInHomeRegion(err)) {
+            console.warn(`[preview/port-ws] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
+            return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
           console.error('[preview/port-ws] runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -11954,6 +12418,15 @@ setTimeout(async () => {
       startCreditsResetNotifyCron()
     } catch (err: any) {
       console.error('[CreditsReset] failed to schedule reset-notify cron (non-fatal):', err?.message ?? err)
+    }
+    // "Your idea is still waiting": once-only nudge for a signup with no project
+    // 24h after signup (SHO-615). Returns immediately when email is not
+    // configured, so local mode schedules it and it never runs a query.
+    try {
+      const { startLifecycleNurtureCron } = await import('./jobs/lifecycle-nurture')
+      startLifecycleNurtureCron()
+    } catch (err: any) {
+      console.error('[LifecycleNurture] failed to schedule cron (non-fatal):', err?.message ?? err)
     }
   })()
 }

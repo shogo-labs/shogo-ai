@@ -896,7 +896,13 @@ await transport.downloadAll()
 ```
 
 The `agent-runtime` running on a paired machine reuses this same transport
-under the hood when auto-pull is enabled — see
+under the hood when auto-pull is enabled, with `target: 's3-mirror'`: a
+worker-run project's runtime *is* the worker, so its sync cannot go through the
+project's own agent-proxy.
+
+By default (`target: 'runtime'`) the transport writes to the project's runtime
+through the API's agent-proxy — the copy `publish` builds from and the agent
+reads — and flushes git afterwards so the push survives a suspend. See
 [Cloning projects to a paired machine](https://docs.shogo.ai/docs/features/my-machines/project-pull).
 
 ## Voice (ElevenLabs convai)
@@ -1310,7 +1316,8 @@ Two things to know:
 
 A project can have multiple named agents — one record per
 `(projectId, agentName)` — declared in `shogo.config.json#agents`
-and reconciled to the cloud with `bunx shogo deploy`. Voice and
+and reconciled to the cloud with the SDK CLI's `deploy` command
+(the exact invocation is in the block below). Voice and
 chat share the SAME row per name, so:
 
 ```ts
@@ -1365,14 +1372,20 @@ descriptors freely.
 
 ```bash
 # Preview the diff:
-bunx shogo deploy --dry-run
+bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy --dry-run
 
 # Apply (creates / updates rows; does NOT prune by default):
-bunx shogo deploy
+bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy
 
 # Apply + delete cloud rows that are no longer in the manifest:
-bunx shogo deploy --prune
+bun ./node_modules/@shogo-ai/sdk/bin/cli.mjs deploy --prune
 ```
+
+The `./node_modules/...` form is deliberate: it cannot fall through to a
+global `shogo`. When the project has not been installed, a global `shogo` on
+PATH wins — and on a machine with the Shogo worker installed, that worker's
+default command is `chat`, which starts a paid agent turn instead of running
+`deploy`.
 
 Inside a warm pod (`shogo dev`), the deploy step runs automatically
 on every preflight using the pod's runtime token — so iterating on

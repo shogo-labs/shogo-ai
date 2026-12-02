@@ -51,11 +51,14 @@ import {
   enumerateCronEntries,
   findOutermostLockCall,
   readKnownJobIds,
+  readKnownJobSpecs,
   checkCronWrappers,
+  checkJobScopes,
   checkIntentionallyRegionalSchema,
   checkHomeRegionPartitionedSchema,
   checkUniqueRegistry,
 } from '../check-multiregion-cron-locks'
+import type { JobScopeSpec } from '../check-multiregion-cron-locks'
 
 import * as ts from 'typescript'
 import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -160,6 +163,132 @@ describe('check-multiregion-cron-locks (e2e, current repo state)', () => {
       expect(arg).not.toBeNull()
       if (arg) expect(ids.has(arg)).toBe(true)
     }
+  })
+
+  // SHO-648: the advisory lock is per-region, so `KNOWN_JOB_IDS` membership
+  // alone never said which regions may run a job. Every entry now declares a
+  // scope, and the two-region deploy of 2026-12-01 is the regression: US and EU
+  // each held their own lock on `lifecycle-nurture` and EU re-sent the 20
+  // "your idea is still waiting" emails US had just sent.
+  test('the live registry declares a scope and reason for every job', () => {
+    const specs = readKnownJobSpecs()
+    expect(specs.size).toBeGreaterThan(0)
+    for (const [name, spec] of specs) {
+      expect({ name, hasScope: spec.scope === 'global' || spec.scope === 'region' }).toEqual({
+        name,
+        hasScope: true,
+      })
+      expect({ name, hasReason: Boolean(spec.reason?.trim()) }).toEqual({ name, hasReason: true })
+    }
+    expect(checkJobScopes(specs)).toEqual([])
+  })
+
+  test('lifecycle-nurture is global — the 2026-12-01 duplicate-email regression', () => {
+    const spec = readKnownJobSpecs().get('lifecycle-nurture')
+    expect(spec).toBeDefined()
+    expect(spec!.scope).toBe('global')
+    expect(spec!.partitionedBy).toBeUndefined()
+  })
+
+  test('every region-scoped job names a live HOME_REGION_PARTITIONED function', () => {
+    const partitioned = new Set(HOME_REGION_PARTITIONED.map((r) => r.fn))
+    const regions = [...readKnownJobSpecs().values()].filter((s) => s.scope === 'region')
+    expect(regions.length).toBeGreaterThan(0)
+    for (const spec of regions) {
+      expect({ name: spec.name, partitioned: partitioned.has(spec.partitionedBy ?? '') }).toEqual({
+        name: spec.name,
+        partitioned: true,
+      })
+      // A live partitioned function must also be a discovered cron, otherwise
+      // the partition claim is about code that never runs.
+      const discovered = new Set(enumerateCronEntries().map((e) => e.fn))
+      expect({ name: spec.name, discovered: discovered.has(spec.partitionedBy!) }).toEqual({
+        name: spec.name,
+        discovered: true,
+      })
+    }
+  })
+
+  test('storage-recalculate-all stays region-scoped (lock still serialises one region)', () => {
+    const spec = readKnownJobSpecs().get('storage-recalculate-all')
+    expect(spec!.scope).toBe('region')
+    expect(spec!.partitionedBy).toBe('recalculateAllStorageUsage')
+  })
+})
+
+// ===========================================================================
+// checkJobScopes — scope declaration completeness
+// ===========================================================================
+
+function scopeSpecs(...specs: Array<[string, JobScopeSpec]>): Map<string, JobScopeSpec> {
+  return new Map(specs)
+}
+
+describe('checkJobScopes', () => {
+  test('accepts a global job with a reason and no partition claim', () => {
+    const violations = checkJobScopes(
+      scopeSpecs(['a', { name: 'a', scope: 'global', reason: 'must not run twice' }]),
+    )
+    expect(violations).toEqual([])
+  })
+
+  test('accepts a region job whose partitionedBy is a live HOME_REGION_PARTITIONED fn', () => {
+    const fn = HOME_REGION_PARTITIONED[0].fn
+    const violations = checkJobScopes(
+      scopeSpecs([
+        'a',
+        { name: 'a', scope: 'region', reason: 'disjoint write set', partitionedBy: fn },
+      ]),
+    )
+    expect(violations).toEqual([])
+  })
+
+  test('flags an entry written the pre-SHO-648 way, with no scope', () => {
+    const violations = checkJobScopes(scopeSpecs(['a', { name: 'a' }]))
+    expect(violations).toHaveLength(1)
+    expect(violations[0].message).toContain('does not declare a scope')
+  })
+
+  test('flags an unknown scope value', () => {
+    const violations = checkJobScopes(
+      scopeSpecs(['a', { name: 'a', scope: 'both', reason: 'x' }]),
+    )
+    expect(violations).toHaveLength(1)
+    expect(violations[0].message).toContain('expected `global` or `region`')
+  })
+
+  test('flags a scope declared without a reason', () => {
+    const violations = checkJobScopes(scopeSpecs(['a', { name: 'a', scope: 'global', reason: '  ' }]))
+    expect(violations).toHaveLength(1)
+    expect(violations[0].message).toContain('without a reason')
+  })
+
+  test('flags a region job that names no partitionedBy', () => {
+    const violations = checkJobScopes(
+      scopeSpecs(['a', { name: 'a', scope: 'region', reason: 'disjoint' }]),
+    )
+    expect(violations).toHaveLength(1)
+    expect(violations[0].message).toContain('names no `partitionedBy` function')
+  })
+
+  test('flags a region job whose partitionedBy is not a live allowlist entry', () => {
+    const violations = checkJobScopes(
+      scopeSpecs([
+        'a',
+        { name: 'a', scope: 'region', reason: 'disjoint', partitionedBy: 'runImaginaryJob' },
+      ]),
+    )
+    expect(violations).toHaveLength(1)
+    expect(violations[0].message).toContain('is not a HOME_REGION_PARTITIONED entry')
+  })
+
+  test('flags a global job that claims a partition (the scope and the claim disagree)', () => {
+    const fn = HOME_REGION_PARTITIONED[0].fn
+    const violations = checkJobScopes(
+      scopeSpecs(['a', { name: 'a', scope: 'global', reason: 'x', partitionedBy: fn }]),
+    )
+    expect(violations).toHaveLength(1)
+    expect(violations[0].message).toContain('should be scope `region`')
   })
 })
 

@@ -7,13 +7,14 @@
  */
 
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { createReactNativeMock } from '../../test/react-native-mock'
 
-mock.module('react-native', () => ({
-  Platform: { OS: 'web' },
-  Alert: { alert: () => {} },
-  Linking: { openURL: async () => undefined },
-  InteractionManager: { runAfterInteractions: (task: () => void) => task() },
-}))
+mock.module('react-native', () =>
+  createReactNativeMock({
+    Platform: { OS: 'web' } as never,
+    Alert: { alert: () => {} } as never,
+  }),
+)
 // The download falls back to the shared opener, which presents its in-app
 // browser first (SHO-436).
 mock.module('expo-web-browser', () => ({
@@ -44,6 +45,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  delete (globalThis as { window?: { shogoDesktop?: unknown } }).window?.shogoDesktop
   // @ts-expect-error handing the original back
   delete document.createElement
 })
@@ -90,5 +92,59 @@ describe('handing the file to the browser', () => {
   test('falls back to a usable name when the file has none', async () => {
     await downloadAttachment('https://api.test/api/conversation-files/att-3?t=sig', '   ')
     expect(anchors[0]?.download).toBe('download')
+  })
+})
+
+/**
+ * On the desktop the anchor cannot work: the renderer and the local API are
+ * different origins, so `download` is ignored and the click navigates — which
+ * the shell turns back into the viewer. The shell's own download manager saves
+ * the file, with the session's cookies (SHO-626).
+ */
+describe('handing the file to the desktop shell', () => {
+  function installBridge(overrides: Record<string, unknown> = {}) {
+    const downloadUrl = mock(async () => ({ ok: true }))
+    ;(globalThis as { window?: { shogoDesktop?: unknown } }).window!.shogoDesktop = {
+      isDesktop: true,
+      platform: 'darwin',
+      downloadUrl,
+      ...overrides,
+    }
+    return downloadUrl
+  }
+
+  test('asks the shell to save it, with the download flag, and clicks no link', async () => {
+    const downloadUrl = installBridge()
+
+    await downloadAttachment('/api/f/eyJ0eXA.abc', 'renders.zip')
+
+    expect(downloadUrl).toHaveBeenCalledTimes(1)
+    expect((downloadUrl.mock.calls[0] as unknown[])[0]).toBe(
+      new URL('/api/f/eyJ0eXA.abc?dl=1', window.location.origin).toString(),
+    )
+    expect(clicked).toHaveLength(0)
+  })
+
+  test('keeps the token it was given and asks only for the download', async () => {
+    const downloadUrl = installBridge()
+
+    await downloadAttachment('https://api.test/api/conversation-files/att-1?t=sig', 'renders.zip')
+
+    expect((downloadUrl.mock.calls[0] as unknown[])[0]).toBe(
+      'https://api.test/api/conversation-files/att-1?t=sig&dl=1',
+    )
+  })
+
+  test('falls back to the link when the shell refuses the URL', async () => {
+    installBridge({ downloadUrl: mock(async () => ({ ok: false, error: 'url_not_allowed' })) })
+
+    await downloadAttachment('/api/f/eyJ0eXA.abc', 'renders.zip')
+
+    expect(clicked).toEqual([`${window.location.origin}/api/f/eyJ0eXA.abc?dl=1`])
+  })
+
+  test('falls back to the link on web, where there is no bridge', async () => {
+    await downloadAttachment('/api/f/eyJ0eXA.abc', 'renders.zip')
+    expect(clicked).toHaveLength(1)
   })
 })

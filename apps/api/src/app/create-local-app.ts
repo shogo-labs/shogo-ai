@@ -66,6 +66,7 @@ import { historyRoutes } from '../routes/history'
 import { chatMentionRoutes } from '../routes/chat-mentions'
 import { scopedAnalyticsRoutes } from '../routes/scoped-analytics'
 import { costAnalyticsRoutes } from '../routes/cost-analytics'
+import { HOSTED_ANALYTICS_PATHS, hostedAnalyticsUpstream } from '../routes/local-hosted-analytics'
 import { localSystemRoutes } from '../routes/local-system'
 import { cloudWorkspaceListMiddleware, localCloudWorkspaceRoutes } from '../routes/local-cloud-proxy'
 import { localPlatformRoutes } from '../routes/local-platform'
@@ -79,6 +80,7 @@ import { _resetAgentModelDefaultsCache, _resetUpstreamCredentialCache } from '..
 import { createLocalGeneratedRoutes } from '../generated/local-routes'
 import { runtimeInternalRoutes } from '../routes/internal-runtime-routes'
 import { authenticateRuntimeToken } from '../routes/internal-runtime-auth'
+import { authenticateHostedForward } from '../lib/cross-workspace'
 
 const VITE_PORT = Number(process.env.VITE_PORT || 8081)
 
@@ -128,7 +130,7 @@ export function createLocalApp(): LocalAppBundle {
     }),
   )
   app.route('/', localSharedFileRoutes({ workspacesDir }))
-  app.route('/', localFileReadRoutes({ workspacesDir }))
+  app.route('/', localFileReadRoutes())
   app.route('/api/local/projects', localProjectsRoutes())
   // Publishing from the desktop (SHO-245): build in the project's local
   // runtime, upload to Shogo Cloud, host it on {subdomain}.shogo.one. Mounted
@@ -142,7 +144,12 @@ export function createLocalApp(): LocalAppBundle {
   app.route(
     '/api/internal',
     runtimeInternalRoutes({
-      authenticate: authenticateRuntimeToken,
+      // A call the cloud forwards here because the workspace is hosted on this
+      // desktop arrives with no runtime token — only the tunnel's own headers
+      // (SHO-493). `authenticateHostedForward` accepts exactly that, on exactly
+      // one path shape, and nothing else.
+      authenticate: async (c, projectId) =>
+        (await authenticateHostedForward(c, projectId)) ?? (await authenticateRuntimeToken(c, projectId)),
       loadProjectLifecycle: () => import('../services/project-lifecycle.service'),
       loadAgentCall: () => import('../services/agent-call.service'),
       resolveSharedFileTarget: (scope) => resolveLocalSharedFileTarget({ ...scope, workspacesDir }),
@@ -200,10 +207,10 @@ export function createLocalApp(): LocalAppBundle {
     )
     .catch((err) => console.warn('[Channels] could not settle interrupted replies:', err?.message ?? err))
   // Frames whose turn nobody can recover any more (a session deleted mid-turn,
-  // an app closed before recovery ran) must not accumulate forever (SHO-274).
-  void import('../services/chat-turn-journal')
-    .then(({ sweepTurnFrames }) => sweepTurnFrames())
-    .catch((err) => console.warn('[ChatTurnJournal] boot sweep failed:', err?.message ?? err))
+  // an app closed before recovery ran) are swept by `runTurnFrameSweep`, which
+  // starts a minute after boot — never here. On a large backlog the delete used
+  // to block the event loop past the desktop's health window, so the API was
+  // killed mid-sweep on every relaunch (SHO-482).
   app.route('/api', conversationRoutes({ resolveUserId: getAuthUserId }))
   app.route('/api', workBoardRoutes({ resolveUserId: getAuthUserId }))
   app.route('/api', mailRoutes({ resolveUserId: getAuthUserId }))
@@ -217,6 +224,12 @@ export function createLocalApp(): LocalAppBundle {
   app.route('/api', chatMentionRoutes({ resolveUserId: getAuthUserId }))
   // Usage and Cost Optimizer on the desktop. server.ts mounts these for cloud
   // only; without these two lines every local analytics call 404s.
+  //
+  // A paired desktop that forwards its AI traffic reads these from the cloud
+  // instead (SHO-590 §C): the cloud meters the forward calls, so its ledger is
+  // the one true answer on both surfaces. The gate runs ahead of the routes and
+  // falls through untouched for an unpaired or BYOK install.
+  for (const path of HOSTED_ANALYTICS_PATHS) app.use(path, hostedAnalyticsUpstream())
   app.route('/api', scopedAnalyticsRoutes())
   app.route('/api', costAnalyticsRoutes())
   app.route('/api', diagnosticsRoutes({ workspacesDir }))

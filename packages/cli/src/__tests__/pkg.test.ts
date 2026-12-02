@@ -17,6 +17,7 @@ let _execSyncImpl: (cmd: string, opts?: any) => string = () => ''
 let _spawnFactory: (cmd: string, args: string[], opts: any) => any = () => makeProc({ exitCode: 0 })
 
 let _existsMap: Record<string, boolean> = {}
+let _filesMap: Record<string, string> = {}
 let _lstatIsSymlink = false
 let _readlinkResult = ''
 
@@ -31,6 +32,10 @@ mock.module('node:child_process', () => ({
 
 mock.module('node:fs', () => ({
   existsSync: (p: string) => !!_existsMap[p],
+  readFileSync: (p: string) => {
+    if (!(p in _filesMap)) throw new Error(`ENOENT: ${p}`)
+    return _filesMap[p]
+  },
   readlinkSync: (_p: string) => _readlinkResult,
   lstatSync: (_p: string) => ({ isSymbolicLink: () => _lstatIsSymlink }),
 }))
@@ -44,6 +49,9 @@ import {
   isNodeAvailableOnUnix,
   _resetUnixNodeCache,
   resolveBinInvocation,
+  systemNodeVersion,
+  _nodeSatisfiesRange,
+  _localSatisfiesNodeRange,
   isEresolveStderr,
   PlatformPackageManager,
   NodeMissingError,
@@ -88,6 +96,7 @@ beforeEach(() => {
   _execSyncImpl = () => ''
   _spawnFactory = () => makeProc({ exitCode: 0 })
   _existsMap = {}
+  _filesMap = {}
   _lstatIsSymlink = false
   _readlinkResult = ''
   _resetUnixNodeCache()
@@ -239,6 +248,10 @@ describe('resolveBinInvocation', () => {
     // Temporarily override the module with a throwing lstatSync
     mock.module('node:fs', () => ({
       existsSync: (p: string) => !!_existsMap[p],
+      readFileSync: (p: string) => {
+        if (!(p in _filesMap)) throw new Error(`ENOENT: ${p}`)
+        return _filesMap[p]
+      },
       readlinkSync: (_p: string) => _readlinkResult,
       lstatSync: (_p: string) => { throw new Error('lstat failed') },
     }))
@@ -247,6 +260,10 @@ describe('resolveBinInvocation', () => {
     // Restore state-based mock
     mock.module('node:fs', () => ({
       existsSync: (p: string) => !!_existsMap[p],
+      readFileSync: (p: string) => {
+        if (!(p in _filesMap)) throw new Error(`ENOENT: ${p}`)
+        return _filesMap[p]
+      },
       readlinkSync: (_p: string) => _readlinkResult,
       lstatSync: (_p: string) => ({ isSymbolicLink: () => _lstatIsSymlink }),
     }))
@@ -261,6 +278,175 @@ describe('resolveBinInvocation', () => {
     _readlinkResult = '../vite/bin/vite.js'  // relative target
     const result = resolveBinInvocation('/workspace', 'vite')
     expect(result?.argsPrefix[0]).toBe(jsEntry)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// resolveBinInvocation — engines.node (SHO-657)
+// ---------------------------------------------------------------------------
+
+describe('resolveBinInvocation — engines.node', () => {
+  const SHIM = '/workspace/node_modules/.bin/astro'
+  const JS_ENTRY = '/workspace/node_modules/astro/bin/astro.mjs'
+  const MANIFEST = '/workspace/node_modules/astro/package.json'
+  let prevPath: string | undefined
+
+  function seedAstro(manifest: Record<string, unknown>): void {
+    _existsMap[SHIM] = true
+    _existsMap[JS_ENTRY] = true
+    _existsMap[MANIFEST] = true
+    _filesMap[MANIFEST] = JSON.stringify(manifest)
+    _lstatIsSymlink = true
+    _readlinkResult = JS_ENTRY
+  }
+
+  /** Fake a system node on PATH that reports `version` from `node -v`. */
+  function withSystemNode(version: string): void {
+    _existsMap['/test/bin/node'] = true
+    _execSyncImpl = (cmd) => (cmd === 'node -v' ? `${version}\n` : '')
+  }
+
+  beforeEach(() => {
+    prevPath = process.env.PATH
+    process.env.PATH = '/test/bin'
+    _resetUnixNodeCache()
+  })
+
+  afterEach(() => {
+    process.env.PATH = prevPath
+    _resetUnixNodeCache()
+  })
+
+  test('keeps the shim when system node satisfies engines.node', () => {
+    withSystemNode('v22.23.4')
+    seedAstro({ name: 'astro', engines: { node: '>=22.23.4' } })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: SHIM, argsPrefix: [] })
+  })
+
+  test('routes through the bundled bun when system node is too old', () => {
+    withSystemNode('v22.23.3')
+    seedAstro({ name: 'astro', engines: { node: '>=22.23.4' } })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: 'bun', argsPrefix: [JS_ENTRY] })
+  })
+
+  test('honours SHOGO_BUN_PATH for the too-old fallback', () => {
+    process.env.SHOGO_BUN_PATH = '/opt/shogo/bun'
+    withSystemNode('v22.23.3')
+    seedAstro({ name: 'astro', engines: { node: '>=22.23.4' } })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({
+      cmd: '/opt/shogo/bun',
+      argsPrefix: [JS_ENTRY],
+    })
+  })
+
+  test('keeps the shim when the tool declares no engines.node', () => {
+    withSystemNode('v16.0.0')
+    seedAstro({ name: 'astro' })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: SHIM, argsPrefix: [] })
+  })
+
+  test('keeps the shim when the engines.node range is unparseable', () => {
+    withSystemNode('v16.0.0')
+    seedAstro({ name: 'astro', engines: { node: 'not-a-range' } })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: SHIM, argsPrefix: [] })
+  })
+
+  test('keeps the shim when the node version cannot be probed', () => {
+    _existsMap['/test/bin/node'] = true
+    _execSyncImpl = () => { throw new Error('spawn node ENOENT') }
+    seedAstro({ name: 'astro', engines: { node: '>=22.23.4' } })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: SHIM, argsPrefix: [] })
+  })
+
+  test('node missing still routes through bun, engines or not', () => {
+    seedAstro({ name: 'astro', engines: { node: '>=22.23.4' } })
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: 'bun', argsPrefix: [JS_ENTRY] })
+  })
+
+  test('a non-symlink shim stays direct even when node is too old', () => {
+    _existsMap[SHIM] = true
+    _lstatIsSymlink = false
+    withSystemNode('v16.0.0')
+    expect(resolveBinInvocation('/workspace', 'astro')).toEqual({ cmd: SHIM, argsPrefix: [] })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// systemNodeVersion
+// ---------------------------------------------------------------------------
+
+describe('systemNodeVersion', () => {
+  test('parses `node -v` output and caches it', () => {
+    _execSyncImpl = (cmd) => (cmd === 'node -v' ? 'v22.23.3\n' : '')
+    expect(systemNodeVersion()).toBe('22.23.3')
+    _execSyncImpl = () => 'v99.0.0'
+    expect(systemNodeVersion()).toBe('22.23.3')   // served from cache
+    _resetUnixNodeCache()
+    expect(systemNodeVersion()).toBe('99.0.0')
+  })
+
+  test('returns null when node is missing or prints nothing useful', () => {
+    expect(systemNodeVersion()).toBeNull()
+    _resetUnixNodeCache()
+    _execSyncImpl = () => 'not a version'
+    expect(systemNodeVersion()).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// _nodeSatisfiesRange / _localSatisfiesNodeRange
+// ---------------------------------------------------------------------------
+
+describe('_nodeSatisfiesRange', () => {
+  test('evaluates the ranges engines.node actually uses', () => {
+    expect(_nodeSatisfiesRange('22.23.3', '>=22.23.4')).toBe(false)
+    expect(_nodeSatisfiesRange('22.23.4', '>=22.23.4')).toBe(true)
+    expect(_nodeSatisfiesRange('22.23.3', '^20.19.0 || >=22.12.0')).toBe(true)
+    expect(_nodeSatisfiesRange('20.18.0', '^20.19.0 || >=22.12.0')).toBe(false)
+    expect(_nodeSatisfiesRange('22.23.3', '>= 22.23.4')).toBe(false)
+  })
+
+  test('returns null for a version it cannot parse', () => {
+    expect(_nodeSatisfiesRange('not-a-version', '>=22.23.4')).toBeNull()
+  })
+})
+
+describe('_localSatisfiesNodeRange (fallback when bun decides)', () => {
+  test('comparators', () => {
+    expect(_localSatisfiesNodeRange('22.23.3', '>=22.23.4')).toBe(false)
+    expect(_localSatisfiesNodeRange('22.23.4', '>=22.23.4')).toBe(true)
+    expect(_localSatisfiesNodeRange('21.0.0', '>20.19.0')).toBe(true)
+    expect(_localSatisfiesNodeRange('20.19.0', '<20.19.0')).toBe(false)
+    expect(_localSatisfiesNodeRange('20.19.0', '<=20.19.0')).toBe(true)
+  })
+
+  test('caret and tilde', () => {
+    expect(_localSatisfiesNodeRange('20.19.5', '^20.19.0')).toBe(true)
+    expect(_localSatisfiesNodeRange('21.0.0', '^20.19.0')).toBe(false)
+    expect(_localSatisfiesNodeRange('0.2.9', '^0.2.3')).toBe(true)
+    expect(_localSatisfiesNodeRange('0.3.0', '^0.2.3')).toBe(false)
+    expect(_localSatisfiesNodeRange('0.0.4', '^0.0.3')).toBe(false)
+    expect(_localSatisfiesNodeRange('20.19.9', '~20.19.0')).toBe(true)
+    expect(_localSatisfiesNodeRange('20.20.0', '~20.19.0')).toBe(false)
+    expect(_localSatisfiesNodeRange('20.9.0', '~20')).toBe(true)
+    expect(_localSatisfiesNodeRange('21.0.0', '~20')).toBe(false)
+  })
+
+  test('OR alternatives, AND lists, wildcards and bare versions', () => {
+    expect(_localSatisfiesNodeRange('22.23.3', '^20.19.0 || >=22.12.0')).toBe(true)
+    expect(_localSatisfiesNodeRange('20.18.0', '^20.19.0 || >=22.12.0')).toBe(false)
+    expect(_localSatisfiesNodeRange('20.0.0', '>=18 <21')).toBe(true)
+    expect(_localSatisfiesNodeRange('21.0.0', '>=18 <21')).toBe(false)
+    expect(_localSatisfiesNodeRange('22.23.3', '*')).toBe(true)
+    expect(_localSatisfiesNodeRange('22.23.3', '22.x')).toBe(true)
+    expect(_localSatisfiesNodeRange('23.0.0', '22.x')).toBe(false)
+    expect(_localSatisfiesNodeRange('22.23.3', '22.23.3')).toBe(true)
+    expect(_localSatisfiesNodeRange('22.23.4', '22.23.3')).toBe(false)
+  })
+
+  test('unparseable tokens answer null, so callers keep the direct shim', () => {
+    expect(_localSatisfiesNodeRange('22.23.3', 'not-a-range')).toBeNull()
+    expect(_localSatisfiesNodeRange('nope', '>=22')).toBeNull()
   })
 })
 

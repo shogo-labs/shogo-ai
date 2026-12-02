@@ -18,7 +18,7 @@
  * event). It is invoiced at period end by Stripe.
  */
 
-import { prisma, SubscriptionStatus, BillingInterval } from '../lib/prisma';
+import { prisma, Prisma, SubscriptionStatus, BillingInterval } from '../lib/prisma';
 import { notifyOverageCharged, evaluateUsageAlerts } from './billing-alerts.service';
 import {
   FREE_DAILY_INCLUDED_USD,
@@ -35,7 +35,6 @@ import {
   getPlanAllowance,
   getWindowLimitsForPlan,
   normalizePlanId,
-  promoCreditAvailableUsd,
   TRIAL_MAX_SEATS,
   type WindowLimits,
 } from '../config/usage-plans';
@@ -43,26 +42,51 @@ import { getOveragePriceConfig } from '../config/stripe-prices';
 import type { BilledUsageActionType } from '../config/usage-action-types';
 import { RAW_REGION_ID, PRIMARY_REGION, getPeer } from '../lib/region';
 import { callPeerInternal } from '../lib/region-peer-proxy';
-import {
-  meetsMinimumInstanceSize,
-  type InstanceSizeName,
-} from '../config/instance-sizes';
-import { getMinimumInstanceSize } from '@shogo/shared-runtime';
 import { usageLimitErrorPayload, type BalanceCheck, type UsageBlockReason } from './usage-limits';
 import { getBillingWorkspaceTrustHold, SIGNUP_TRUST_MESSAGES } from '../lib/signup-trust';
 import { recordLocalUsage } from './billing-local';
 import { invalidateAnalyticsCache } from '../lib/analytics-cache';
 import { invalidateAgentReplyCapacity } from './agent-reply-capacity';
+import {
+  availableShogoCredit,
+  isShogoCreditModel,
+  resolveShogoCreditSource,
+  spendShogoCredit,
+  type ShogoCreditSource,
+} from './shogo-credit.service';
 export { usageLimitErrorPayload, type BalanceCheck, type UsageBlockReason };
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
+
+/**
+ * Local mode read at call time, for decisions that must follow the env as it
+ * is *now* rather than as it was at import. `isLocalMode` above caches the
+ * import-time value, which is right for the process-lifetime gates but wrong
+ * for anything a test flips mid-run: `mail.integration.test.ts` boots with
+ * `SHOGO_LOCAL_MODE=true` and then deletes it to exercise the cloud gating,
+ * and a cached `true` made `getPlanStamp` answer "desktop" there (SHO-508).
+ */
+function localModeNow(): boolean {
+  return process.env.SHOGO_LOCAL_MODE === 'true'
+}
 
 /**
  * USD source a usage event was charged against. Mirrors the DB enum.
  * `window` = charged against a rolling usage window (the time-gated
  * "unlimited" path); `overage` = beyond the window, metered to Stripe.
  * `daily`/`monthly` are retained for legacy events and local mode.
+ * `refused` = the provider already charged us but the debit was refused, so
+ * the row carries the real cost with `billedUsd: 0` (SHO-599).
  */
-export type UsageSource = 'daily' | 'monthly' | 'overage' | 'window' | 'promo'
+export type UsageSource = 'daily' | 'monthly' | 'overage' | 'window' | 'promo' | 'refused'
+
+/**
+ * The spend the usage gate admits on: any window room at or above this much.
+ * `checkUsageBalance` and the debit's "a window is exhausted" branch must agree
+ * on it, or a call the gate admits is refused — and a refused debit never moves
+ * the window counters, so the next call is admitted and refused again forever
+ * (SHO-599).
+ */
+const USAGE_GATE_MINIMUM_USD = 0.001
 
 /** Identifies which rolling window gated a request. */
 export type UsageWindowKind = 'five_hour' | 'weekly'
@@ -103,8 +127,9 @@ export async function getSubscriptions(workspaceId: string) {
  *    workspace always resolves to Free even when the host desktop has a paid
  *    entitlement, locking every non-economy model for mobile users.
  *    Safety guard: we only follow the hop when the instance's `userId` is a
- *    member of the hosted workspace, so an unpaired or reassigned machine
- *    cannot lend its entitlement to a workspace its owner isn't part of.
+ *    member of the hosted workspace AND a current owner or billing admin of
+ *    the paying workspace (SEC-29), so an unpaired or reassigned machine, a
+ *    plain member, or an ex-member cannot lend that plan and wallet out.
  *
  * Hierarchy is intentionally a single level (never recurse): only
  * Business/Enterprise workspaces may have children, and a hosted workspace
@@ -139,114 +164,24 @@ export async function resolveBillingWorkspaceId(workspaceId: string): Promise<st
         where: { workspaceId, userId: instance.userId, projectId: null },
         select: { id: true },
       });
-      if (membership) return instance.workspaceId;
+      // SEC-29: being a member of the hosted workspace is not enough. The plan
+      // and wallet being lent belong to the paying workspace, so its holder
+      // must still be an owner or billing admin there; a plain member, or
+      // someone since removed, cannot hand them to outside workspaces.
+      if (membership) {
+        const payer = await prisma.member.findFirst({
+          where: { workspaceId: instance.workspaceId, userId: instance.userId, projectId: null },
+          select: { role: true, isBillingAdmin: true },
+        });
+        if (payer && (payer.role === 'owner' || payer.isBillingAdmin)) return instance.workspaceId;
+      }
     }
   }
 
   return workspaceId;
 }
 
-/** The reads `resolvePromoCreditSource` needs, from `prisma` or a tx client. */
-type PromoCreditSourceClient = {
-  workspace: { findUnique: typeof prisma.workspace.findUnique }
-  member: { findFirst: typeof prisma.member.findFirst }
-  usageWallet: { findUnique: typeof prisma.usageWallet.findUnique }
-}
-
-/** Where a workspace's signup promo credit is spent, and how much is left. */
-export interface PromoCreditSource {
-  walletId: string
-  availableUsd: number
-}
-
-/**
- * Memoise the *resolution* (workspace kind + credit workspace), not the credit
- * itself: `consumeUsage` is the hottest write in billing and the two `member`
- * lookups almost never change, so a team workspace — the common case — costs
- * zero queries after the first call instead of three on every metered request.
- */
-const promoSourceCache = new Map<
-  string,
-  { kind: string | null; creditWorkspaceId: string | null; expiresAt: number }
->()
-const PROMO_SOURCE_TTL_MS = 5 * 60 * 1000
-
-/** Test seam: drop the memoised lookups. */
-export function clearPromoSourceCache() {
-  promoSourceCache.clear()
-}
-
-/**
- * Resolve the wallet that funds promo-credit spend for a billing workspace.
- *
- * Normally that's the workspace's own wallet. But signup credit is granted on
- * the user's *team* workspace, and a new user's first messages are just as
- * likely to land in their *personal* one — without this fallback the free
- * window blocks them at 18 minutes while $10 of their own credit sits
- * untouched one workspace over. So a personal workspace may also draw on the
- * owner's signup-credit wallet.
- *
- * Returns `null` when no unexpired credit is available anywhere.
- */
-async function resolvePromoCreditSource(
-  client: PromoCreditSourceClient,
-  billingWorkspaceId: string,
-  ownWallet: { promoCreditUsd: number; promoCreditExpiresAt: Date | string | null } | null,
-  now: Date,
-): Promise<PromoCreditSource | null> {
-  const ownAvailable = promoCreditAvailableUsd(ownWallet, now)
-  if (ownAvailable > 0) return { walletId: billingWorkspaceId, availableUsd: ownAvailable }
-
-  const cached = promoSourceCache.get(billingWorkspaceId)
-  let entry = cached && cached.expiresAt > now.getTime() ? cached : null
-
-  if (!entry) {
-    const ws = await client.workspace.findUnique({
-      where: { id: billingWorkspaceId },
-      select: { kind: true },
-    })
-    let creditWorkspaceId: string | null = null
-    if (ws?.kind === 'personal') {
-      const owner = await client.member.findFirst({
-        where: { workspaceId: billingWorkspaceId, role: 'owner', projectId: null },
-        select: { userId: true },
-      })
-      if (owner?.userId) {
-        // Same workspace `findSignupCreditWorkspaceId` resolves: the user's
-        // first top-level team workspace is where sign-up granted the credit.
-        const creditWorkspace = await client.member.findFirst({
-          where: {
-            userId: owner.userId,
-            role: 'owner',
-            projectId: null,
-            workspace: { kind: 'team', parentWorkspaceId: null },
-          },
-          select: { workspaceId: true },
-          orderBy: { createdAt: 'asc' },
-        })
-        const id = creditWorkspace?.workspaceId ?? null
-        creditWorkspaceId = id && id !== billingWorkspaceId ? id : null
-      }
-    }
-    entry = {
-      kind: ws?.kind ?? null,
-      creditWorkspaceId,
-      expiresAt: now.getTime() + PROMO_SOURCE_TTL_MS,
-    }
-    promoSourceCache.set(billingWorkspaceId, entry)
-  }
-
-  if (entry.kind !== 'personal' || !entry.creditWorkspaceId) return null
-
-  // Credit only ever decreases, so this read is not cached: granting credit we
-  // have already spent would be worse than one query.
-  const creditWallet = await client.usageWallet.findUnique({
-    where: { workspaceId: entry.creditWorkspaceId },
-    select: { promoCreditUsd: true, promoCreditExpiresAt: true },
-  })
-  const available = promoCreditAvailableUsd(creditWallet, now)
-  return available > 0 ? { walletId: entry.creditWorkspaceId, availableUsd: available } : null
-}
+/** The reads `resolveShogoCreditSource` needs live in `shogo-credit.service`. */
 
 /**
  * Get USD usage wallet for a workspace. Child workspaces resolve to the
@@ -303,20 +238,51 @@ export async function getActiveGrantsForWorkspace(
 }
 
 /**
- * Resolve the "effective" plan id for a workspace given its active
- * paid subscription (if any) and active grants. Returns the highest
- * tier from either source; falls back to `'free'` when neither is
- * present. Normalized via `normalizePlanId`, so callers get one of
- * `free|basic|pro|business|enterprise`.
+ * The plan a workspace is on, plus whether the *install itself* is uncapped.
  *
- * A paid subscription always wins over a grant's `planId` (the
- * subscription is what Stripe is actually billing); the grant only
- * meaningfully upgrades workspaces without a paid sub.
+ * `planId` is `null` only on desktop (`SHOGO_LOCAL_MODE`) with no linked cloud
+ * plan to report — "we don't know", which is not the same as `'free'` and must
+ * never be stamped as one (SHO-508). Keyed like `PLAN_RANK`, so
+ * `free|basic|pro|business|enterprise` in cloud mode.
  */
-export async function getEffectivePlanId(
+export interface PlanStamp {
+  planId: keyof typeof PLAN_RANK | null
+  /**
+   * Desktop has no plan limits at all (channel rule, SHO-43): every gate next
+   * to this one (`hasPaidSubscription`, `hasAdvancedModelAccess`,
+   * `canPublishSubdomain`, ...) already short-circuits on `isLocalMode`. This
+   * flag is how a caller that only needs the *plan id* can still tell
+   * "unlimited desktop" from "free workspace".
+   */
+  desktopUnlimited: boolean
+}
+
+/**
+ * Resolve the plan a workspace is on, as one value, for everything that shows
+ * it to a user or an agent.
+ *
+ * In cloud mode: the highest tier from the active paid subscription (if any)
+ * and active grants, normalized via `normalizePlanId`. A paid subscription
+ * always wins over a grant's `planId` (the subscription is what Stripe is
+ * actually billing); the grant only meaningfully upgrades workspaces without a
+ * paid sub.
+ *
+ * On desktop: there is no `Subscription` row and no grant, so the local rows
+ * can only ever answer `free` — which is a lie when the install is signed into
+ * a paid Shogo Cloud account, and the lie is what made agents refuse working
+ * features (`lib/stamp-workspace-plan.ts` stamped it into the system prompt,
+ * SHO-508). The linked cloud workspace is the only source of truth, so this
+ * reads that instead. Not linked, or the cloud knows no plan: `planId: null`
+ * with `desktopUnlimited: true`.
+ */
+export async function getPlanStamp(
   workspaceId: string,
   now: Date = new Date(),
-): Promise<keyof typeof PLAN_RANK> {
+): Promise<PlanStamp> {
+  if (localModeNow()) {
+    const { getLinkedCloudPlanId } = await import('../lib/linked-cloud-plan')
+    return { planId: await getLinkedCloudPlanId(), desktopUnlimited: true }
+  }
   // Child workspaces pool the parent's plan tier.
   const billingWorkspaceId = await resolveBillingWorkspaceId(workspaceId)
   const sub = await prisma.subscription.findFirst({
@@ -324,10 +290,26 @@ export async function getEffectivePlanId(
     select: { planId: true },
   })
   if (sub) {
-    return normalizePlanId(sub.planId) ?? 'free'
+    return { planId: normalizePlanId(sub.planId) ?? 'free', desktopUnlimited: false }
   }
   const grant = await getActiveGrantsForWorkspace(billingWorkspaceId, now)
-  return normalizePlanId(grant.planId) ?? 'free'
+  return { planId: normalizePlanId(grant.planId) ?? 'free', desktopUnlimited: false }
+}
+
+/**
+ * Resolve the "effective" plan id for a workspace. Same resolution as
+ * `getPlanStamp`, flattened to a `PLAN_RANK` key for the gates that compare
+ * ranks: on desktop the linked cloud plan, falling back to `'free'` only
+ * because this signature has no way to say "unknown". Callers that must not
+ * mistake desktop for free (anything that stamps the plan into a prompt) use
+ * `getPlanStamp` instead.
+ */
+export async function getEffectivePlanId(
+  workspaceId: string,
+  now: Date = new Date(),
+): Promise<keyof typeof PLAN_RANK> {
+  const stamp = await getPlanStamp(workspaceId, now)
+  return stamp.planId ?? 'free'
 }
 
 /**
@@ -819,49 +801,6 @@ export async function canEnableAlwaysOn(
   return { allowed: used < allowance, planAllows: allowance > 0, allowance, used }
 }
 
-/**
- * Check whether a workspace's CURRENT instance size (compute add-on tier —
- * `micro`/`small`/`medium`/`large`/`xlarge`, a separate billing axis from the
- * seat plan checked above) meets `techStackId`'s declared
- * `minimumInstanceSize` floor (e.g. `docker-compose` requires `large`; see
- * `packages/core/src/tech-stack-registry.ts` and
- * `config/instance-sizes.ts`'s `applyDockerStackFloor`). Stacks that declare
- * no floor always pass — this only bites Docker-class stacks today.
- *
- * This is the ONLY check that looks at `workspace.instanceSize` for gating
- * purposes; it is independent of (and should be checked in ADDITION to) the
- * super-admin platform flag `runtime.docker_class_enabled`
- * (`lib/runtime-class-setting.ts`) — a workspace can be big enough AND still
- * be refused if the platform gate is off, or vice versa.
- *
- * In local mode returns `allowed: true` unconditionally so dev workspaces
- * (which are always `micro`, there being no Stripe to upgrade them) aren't
- * blocked from using Docker-class stacks locally.
- */
-export async function canRunTechStackOnInstanceSize(
-  workspaceId: string,
-  techStackId: string | null | undefined,
-): Promise<{
-  allowed: boolean
-  currentSize: InstanceSizeName
-  requiredSize: InstanceSizeName | null
-}> {
-  const requiredSize = getMinimumInstanceSize(techStackId) as InstanceSizeName | null
-  const workspace = await prisma.workspace.findUnique({
-    where: { id: workspaceId },
-    select: { instanceSize: true },
-  })
-  const currentSize = (workspace?.instanceSize ?? 'micro') as InstanceSizeName
-  if (isLocalMode || !requiredSize) {
-    return { allowed: true, currentSize, requiredSize }
-  }
-  return {
-    allowed: meetsMinimumInstanceSize(currentSize, techStackId),
-    currentSize,
-    requiredSize,
-  }
-}
-
 /** Snapshot of one rolling usage window for the usage endpoint / UI. */
 export interface UsageWindowSnapshot {
   kind: UsageWindowKind
@@ -987,21 +926,53 @@ function healStaleOverageFlag(billingWorkspaceId: string): void {
 }
 
 /**
+ * Opt-in for Shogo credit on one balance check / debit (SHO-572).
+ *
+ * `hoshi` = a model call: credit applies only when `shogoCreditModel` is Hoshi.
+ * `turn` = a chat turn whose model is not known yet: any credit balance admits
+ * it, and the per-call check inside the turn still enforces Hoshi-only.
+ */
+export interface ShogoCreditOpts {
+  shogoCredit?: 'hoshi' | 'turn'
+  /** The model the user asked for (never the backing id behind an alias). */
+  shogoCreditModel?: string | null
+}
+
+/**
  * Check if workspace can spend at least `minimumRequiredUsd`, with the
  * reason when it can't. True when either rolling window still has room,
  * when the plan is uncapped, or when metered overage is enabled and within
  * its hard cap *and* the paid entitlement behind it is still live.
+ *
+ * One rule, shared with the debit: a call this gate admits is debited, even
+ * when the call is bigger than the room left. `_consumeUsageTransaction`'s
+ * last-window-absorbs rule charges the whole call to the binding window and
+ * lets it go past the limit, so the next gate call sees no room and refuses.
+ * Without that agreement the gate admitted on a fraction of the call, the
+ * debit refused it, and — because a refused debit never moves the counters —
+ * every following call was admitted and refused again forever (SHO-599).
  *
  * `memberId` (a userId) selects the caller's own seat: on a paid plan the
  * allowance is per member, so the preflight must gate against that member's
  * windows rather than the workspace wallet. Omit it when there is no seat
  * behind the request (internal / unattributed usage) and the pooled allowance
  * (paid) or the free wallet allowance applies.
+ *
+ * `opts.shogoCredit` opts this call in to Shogo credit (SHO-572). It is
+ * **opt-in, never default**: with no opts the credit is ignored entirely, so
+ * voice, media, published apps, VM/storage jobs and the hourly jobs can never
+ * spend it and need no change of their own.
+ *   - `'hoshi'`: an AI-model call. Spends credit only when
+ *     `opts.shogoCreditModel` is a Hoshi model.
+ *   - `'turn'`: a chat turn that starts before its model is known. Admitted on
+ *     any Shogo credit balance; each model call inside the turn is gated again
+ *     with `'hoshi'`, so a non-Hoshi call in that turn is still refused.
  */
 export async function checkUsageBalance(
   workspaceId: string,
-  minimumRequiredUsd = 0.001,
+  minimumRequiredUsd = USAGE_GATE_MINIMUM_USD,
   memberId?: string,
+  opts?: ShogoCreditOpts,
 ): Promise<BalanceCheck> {
   if (isLocalMode) return { ok: true }
 
@@ -1064,7 +1035,7 @@ export async function checkUsageBalance(
 
   // The window that actually blocks, for the refusal log.
   const bindingWindow: UsageWindowKind = fiveRoom <= weekRoom ? 'five_hour' : 'weekly';
-  const refuse = (reason: UsageBlockReason): BalanceCheck => {
+  const refuse = (reason: UsageBlockReason, shogoCreditUsd?: number): BalanceCheck => {
     logUsageRefused({
       workspaceId,
       billingWorkspaceId,
@@ -1076,11 +1047,11 @@ export async function checkUsageBalance(
       usedUsd: bindingWindow === 'five_hour' ? five.used : week.used,
       limitUsd: bindingWindow === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
     });
-    return { ok: false, reason };
+    return { ok: false, reason, ...(shogoCreditUsd != null ? { shogoCreditUsd } : {}) };
   };
 
   // A held signup gets no free allowance at all (SHO-416): the included
-  // windows and the promo credit are for real users. Checked before the window
+  // windows and Shogo credit are for real users. Checked before the window
   // room so a fresh bot account is refused on its first call, not after it has
   // drained a window. Paid tiers are never held — a held account can't have one.
   if (!paidTier) {
@@ -1090,26 +1061,42 @@ export async function checkUsageBalance(
 
   if (windowRoom >= minimumRequiredUsd) return { ok: true };
 
-  // Windows exhausted — unexpired signup promo credit is next. Which models it
-  // can pay for is the plan's model-tier gate in ai-proxy (economy on Free and
-  // Basic); promo credit doesn't change it. A personal workspace can draw the
-  // owner's credit, which is granted on their team workspace.
-  const promoSource = await resolvePromoCreditSource(prisma, billingWorkspaceId, wallet, now);
-  if (promoSource && promoSource.availableUsd >= minimumRequiredUsd) return { ok: true };
+  // Windows exhausted — Shogo credit is next, but only for the calls that
+  // opted in, and (for a known model) only when it is a Hoshi model. Which
+  // models a plan may use is the separate tier gate in ai-proxy; credit does
+  // not change it. A personal workspace can draw the owner's credit, which is
+  // granted on their team workspace.
+  const ownCreditUsd =
+    opts?.shogoCredit ? await availableShogoCredit(prisma, billingWorkspaceId, now) : 0;
+  const creditSource = opts?.shogoCredit
+    ? await resolveShogoCreditSource(prisma, billingWorkspaceId, ownCreditUsd, now)
+    : null;
+  const shogoCreditUsd = creditSource?.availableUsd ?? 0;
+  const creditCanPay =
+    opts?.shogoCredit === 'turn' || (opts?.shogoCredit === 'hoshi' && isShogoCreditModel(opts.shogoCreditModel));
+  if (creditCanPay && shogoCreditUsd >= minimumRequiredUsd) return { ok: true };
+
+  // Credit is sitting there but this call cannot use it (a non-Hoshi model).
+  // Say that instead of a generic limit — "switch to Hoshi" is actionable and
+  // "enable usage-based pricing" is not.
+  const refuseSpend = (fallback: UsageBlockReason): BalanceCheck =>
+    shogoCreditUsd > 0 && opts?.shogoCredit === 'hoshi'
+      ? refuse('shogo_credit_hoshi_only', shogoCreditUsd)
+      : refuse(fallback);
 
   // Overage is the fallback when enabled and uncapped,
   // and only while the paid entitlement behind it is still live.
-  if (!wallet.overageEnabled) return refuse('usage_limit_reached');
+  if (!wallet.overageEnabled) return refuseSpend('usage_limit_reached');
   if (!paidTier) {
     healStaleOverageFlag(billingWorkspaceId);
-    return refuse('entitlement_expired');
+    return refuseSpend('entitlement_expired');
   }
   // A trialing subscription is a paid tier but its card has never been charged
   // (a trial's first invoice is $0). Do not let overage become the first real
   // charge on that card — the fraud trials of Nov 2026 all failed there. The
   // user's `overageEnabled` setting is left alone: it switches on by itself
   // once `firstPaidAt` is set by the first paid invoice.
-  if (!overageTrusted) return refuse('overage_requires_payment');
+  if (!overageTrusted) return refuseSpend('overage_requires_payment');
   if (wallet.overageOutstandingInvoiceId) {
     reconcileOutstandingOverage(billingWorkspaceId, wallet.overageOutstandingInvoiceId).catch((err) =>
       console.error('[billing] failed to reconcile outstanding overage invoice:', err),
@@ -1176,8 +1163,30 @@ export interface ConsumeUsageParams {
    * keeps the real `workspaceId` so per-child usage attribution is preserved.
    */
   billingWorkspaceId?: string
+  /**
+   * The workspace whose billing relationship decides the wallet, when the event
+   * is recorded against a different one (SHO-590). A paired desktop's forwarded
+   * call is recorded against the hosted workspace the turn ran in but paid for
+   * by the workspace that owns the device key — so the wallet is resolved with
+   * `resolveBillingWorkspaceId()` from here, and that workspace's own parent or
+   * host hop still applies, exactly as it did when the event was recorded
+   * against it. Defaults to `workspaceId`, which is every other caller.
+   *
+   * Unlike `billingWorkspaceId` this is a *basis*, not a resolved id: leave it
+   * unset rather than passing the workspace you think pays.
+   */
+  payerWorkspaceId?: string
   projectId: string | null
   memberId: string
+  /**
+   * The member whose seat this debit meters, when that is not the member the
+   * event records (SHO-590). A paired desktop's forwarded call is *attributed*
+   * to the person who sent the turn, but it is *paid for* by the device key's
+   * holder — the seat, the trust hold and the per-member limits must all resolve
+   * to that seat, exactly as they did before attribution moved. Defaults to
+   * `memberId`, which is every other caller.
+   */
+  seatMemberId?: string
   /**
    * Must be registered in `config/usage-action-types.ts`. Typing it here is what
    * makes a new billed type fail typecheck until it is added to the dashboard
@@ -1189,6 +1198,20 @@ export interface ConsumeUsageParams {
   /** Marked-up USD to charge the workspace. */
   billedUsd: number
   actionMetadata?: Record<string, unknown>
+  /**
+   * The model the user asked for (never the backing id behind a public alias).
+   * Shogo credit is spent **only** when this is a Hoshi model, and only on the
+   * call sites that pass it — voice, media, published apps, VM/storage jobs and
+   * the hourly jobs pass nothing and so can never spend credit (SHO-572).
+   */
+  shogoCreditModel?: string | null
+  /**
+   * Upper bound on how much of this debit Shogo credit may cover. A chat-turn
+   * debit bundles token cost with any images/video generated in the same turn;
+   * credit is Hoshi *model* credit, so the caller caps it at the token portion
+   * and the media part falls through to overage (or the plan's window).
+   */
+  shogoCreditMaxUsd?: number
 }
 
 export interface ConsumeUsageResult {
@@ -1347,7 +1370,8 @@ export async function consumeUsage(
   const mode = getUsageWalletHomeWriterMode()
   if (mode !== 'off' && RAW_REGION_ID) {
     const billingWorkspaceId =
-      params.billingWorkspaceId ?? (await resolveBillingWorkspaceId(params.workspaceId))
+      params.billingWorkspaceId ??
+      (await resolveBillingWorkspaceId(params.payerWorkspaceId ?? params.workspaceId))
     const homeRegion = await resolveWorkspaceHomeRegion(billingWorkspaceId)
 
     if (homeRegion !== RAW_REGION_ID) {
@@ -1411,9 +1435,12 @@ export async function consumeUsageLocal(
 
   // Resolve the workspace whose wallet is actually debited (parent for a
   // child workspace). Overage charging and usage alerts operate on that
-  // pooled wallet, not the child.
+  // pooled wallet, not the child. `payerWorkspaceId` keeps that resolution
+  // anchored on the paying workspace when the event is recorded against
+  // another one (SHO-590).
   const billingWorkspaceId =
-    params.billingWorkspaceId ?? (await resolveBillingWorkspaceId(workspaceId))
+    params.billingWorkspaceId ??
+    (await resolveBillingWorkspaceId(params.payerWorkspaceId ?? workspaceId))
 
   for (let attempt = 0; ; attempt++) {
     try {
@@ -1487,11 +1514,70 @@ export async function consumeCredits(
   }
 }
 
+/**
+ * Record provider spend we deliberately do not charge: a debit the wallet
+ * refused, or a partial turn that was discarded.
+ *
+ * The proxy and the session closer debit only after the upstream request has
+ * finished, so a refusal there used to leave no trace of real spend: Anthropic
+ * billed $17,266 for a month in which `usage_events` held $12,140 (SHO-599).
+ * The row charges nothing — `billedUsd: 0`, balances and window counters
+ * untouched — and carries the real cost in `rawUsd`, so admin cost analytics
+ * still count it.
+ *
+ * Written on the outer client, never the debit transaction: a refusal must
+ * stay a clean refusal even if this insert fails (a synthetic workspace has no
+ * row to satisfy the FK), and a failed statement inside an interactive
+ * transaction would poison the whole debit.
+ */
+export async function recordUnbilledUsageEvent(
+  params: ConsumeUsageParams,
+  reason: UsageBlockReason | 'discarded_partial',
+  extra?: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await prisma.usageEvent.create({
+      data: {
+        workspaceId: params.workspaceId,
+        projectId: params.projectId,
+        memberId: params.memberId,
+        actionType: params.actionType,
+        actionMetadata: {
+          ...(params.actionMetadata ?? {}),
+          refused: true,
+          refusalReason: reason,
+          attemptedBilledUsd: params.billedUsd,
+          ...extra,
+        },
+        // The provider cost is the whole point of the row, so fall back to the
+        // price we would have charged when a caller passed no separate cost:
+        // `rawUsd` null would still let the spend disappear from cost analytics.
+        rawUsd: params.rawUsd ?? params.billedUsd,
+        billedUsd: 0,
+        source: 'refused',
+        balanceBefore: 0,
+        balanceAfter: 0,
+      },
+    })
+    invalidateAnalyticsCache({ workspaceId: params.workspaceId, projectId: params.projectId })
+  } catch (err) {
+    console.error(
+      '[billing] failed to record refused usage event:',
+      (err as any)?.message ?? err,
+    )
+  }
+}
+
 async function _consumeUsageTransaction(
   params: ConsumeUsageParams,
 ): Promise<ConsumeUsageResult> {
   const { workspaceId, projectId, memberId, actionType, billedUsd, actionMetadata } = params
   const rawUsd = params.rawUsd ?? null
+  // Who pays and who is recorded can differ: a desktop-forwarded call is
+  // attributed to the person who sent the turn but metered to the device key
+  // holder's seat (SHO-590). Every path below uses `seatMemberId` for the meter,
+  // the trust hold and the seat counters, and `memberId` for the event.
+  const seatMemberId = params.seatMemberId ?? memberId
   // Wallet/windows are pooled to the billing workspace (parent for children);
   // the UsageEvent below is still attributed to the real `workspaceId`.
   const billingWorkspaceId = params.billingWorkspaceId ?? workspaceId
@@ -1499,7 +1585,7 @@ async function _consumeUsageTransaction(
   // Resolved before the transaction: one cached lookup, and a held account must
   // not open a wallet or write a usage row (SHO-416). Whether it applies still
   // depends on `paidTier`, which only the meter inside the transaction knows.
-  const trustHold = await getBillingWorkspaceTrustHold(billingWorkspaceId, memberId)
+  const trustHold = await getBillingWorkspaceTrustHold(billingWorkspaceId, seatMemberId)
 
   return prisma.$transaction(async (tx) => {
     let wallet = await tx.usageWallet.findUnique({
@@ -1517,7 +1603,10 @@ async function _consumeUsageTransaction(
         // allocation failed, fall through
       }
       if (!wallet) {
-        return { success: false, error: 'No usage wallet found for workspace' };
+        await recordUnbilledUsageEvent(params, 'usage_limit_reached', {
+          refusalDetail: 'no_usage_wallet',
+        })
+        return { success: false, error: 'No usage wallet found for workspace' }
       }
     }
 
@@ -1529,14 +1618,14 @@ async function _consumeUsageTransaction(
     const meter = await resolveMeter(tx, {
       workspaceId,
       billingWorkspaceId,
-      memberId,
+      memberId: seatMemberId,
       now,
       wallet,
     })
     const { limits, paidTier, overageTrusted, seat, counters, scope } = meter
 
     // A held signup gets no free allowance (SHO-416). Paid tiers are never
-    // held, so this only ever refuses the free windows and promo credit.
+    // held, so this only ever refuses the free windows and Shogo credit.
     if (!paidTier && trustHold) {
       logUsageRefused({
         workspaceId,
@@ -1546,6 +1635,7 @@ async function _consumeUsageTransaction(
         seatId: seat?.id ?? null,
         reason: trustHold,
       })
+      await recordUnbilledUsageEvent(params, trustHold)
       return {
         success: false,
         error: SIGNUP_TRUST_MESSAGES[trustHold],
@@ -1554,11 +1644,10 @@ async function _consumeUsageTransaction(
       }
     }
 
-    // Which wallet pays for promo spend if a window is exhausted. Usually this
-    // one; a personal workspace falls back to the owner's signup credit, which
-    // lives on their team workspace.
-    const promoSource = await resolvePromoCreditSource(tx, billingWorkspaceId, wallet, now);
-    const promoAvailableUsd = promoSource?.availableUsd ?? 0;
+    // Which wallet pays and how much it holds when a window is exhausted:
+    // this one, or (for a personal workspace) the owner's team workspace.
+    // Resolved only on that path — the common windowed debit costs no query.
+    let shogoSource: ShogoCreditSource | null = null;
 
     // Lazy window reset: a window "opens" on the first action and resets once
     // its full duration has elapsed (fixed-window-from-first-event).
@@ -1614,11 +1703,31 @@ async function _consumeUsageTransaction(
           week.start,
         );
 
-        // Order after the windows: signup promo credit first (it is already
-        // paid for and expires), then metered overage, then the hard limit.
-        // Overage only applies while the paid entitlement behind it is live:
-        // an expired grant / lapsed subscription falls through to the hard
-        // "Usage limit reached" branch instead of metering unbillable usage.
+        // Order after the windows: Shogo credit first (already paid for, and
+        // it can expire), then metered overage, then the hard limit. Credit is
+        // Hoshi-only and opt-in: `shogoCreditModel` is the model the user
+        // asked for, and a call that is not Hoshi leaves it untouched.
+        // Opt-in: a caller that names no model (voice, media, published apps,
+        // hourly jobs) can never spend Shogo credit, so the balance is not even
+        // read — and an unrelated charge is never refused with a Hoshi-only
+        // message just because credit happens to sit in the wallet.
+        const creditOptedIn = params.shogoCreditModel != null;
+        const creditSource = creditOptedIn
+          ? await resolveShogoCreditSource(
+              tx,
+              billingWorkspaceId,
+              await availableShogoCredit(tx, billingWorkspaceId, now),
+              now,
+            )
+          : null;
+        const hoshiOnlyBlocked = creditOptedIn && !isShogoCreditModel(params.shogoCreditModel) && (creditSource?.availableUsd ?? 0) > 0;
+        shogoSource = isShogoCreditModel(params.shogoCreditModel) ? creditSource : null;
+        // Credit covers at most the caller's cap (the token part of a turn that
+        // also generated media), never more than the live balance.
+        const promoAvailableUsd = Math.min(
+          shogoSource?.availableUsd ?? 0,
+          params.shogoCreditMaxUsd ?? Number.POSITIVE_INFINITY,
+        );
         const overageDue = Math.max(0, billedUsd - promoAvailableUsd);
         const overageApplies = wallet.overageEnabled && paidTier && overageTrusted;
         let overageBlock: 'overage_payment_pending' | 'overage_cap_reached' | null = null;
@@ -1634,8 +1743,8 @@ async function _consumeUsageTransaction(
         }
 
         if (promoAvailableUsd > 0 && (overageDue === 0 || !overageApplies || overageBlock)) {
-          // Promo covers the call. When nothing billable sits behind it, the
-          // last of the balance absorbs the whole call: `checkUsageBalance`
+          // Shogo credit covers the call. When nothing billable sits behind it,
+          // the last of the balance absorbs the whole call: `checkUsageBalance`
           // already admitted it on any positive balance, and a refused debit
           // would leave the balance untouched and the call free, repeatedly.
           source = 'promo';
@@ -1655,6 +1764,7 @@ async function _consumeUsageTransaction(
               usedUsd: window === 'five_hour' ? five.used : week.used,
               limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
             })
+            await recordUnbilledUsageEvent(params, 'overage_payment_pending')
             return {
               success: false,
               error: 'Overage payment pending',
@@ -1677,6 +1787,7 @@ async function _consumeUsageTransaction(
               usedUsd: window === 'five_hour' ? five.used : week.used,
               limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
             })
+            await recordUnbilledUsageEvent(params, 'overage_cap_reached')
             return {
               success: false,
               error: 'Usage hard limit reached',
@@ -1688,8 +1799,8 @@ async function _consumeUsageTransaction(
             };
           }
           // Beyond-window usage is metered to overage and does NOT accrue to
-          // the windows (the window is already full). Any remaining promo
-          // balance pays for the first part of the call.
+          // the windows (the window is already full). Any remaining Shogo
+          // credit pays for the first part of the call.
           source = 'overage';
           promoCharged = promoAvailableUsd;
           balanceBefore = overageAccumulatedUsd;
@@ -1697,50 +1808,67 @@ async function _consumeUsageTransaction(
           balanceAfter = overageAccumulatedUsd;
           overageCharged = overageDue;
         } else {
-          // `wallet.overageEnabled` alone doesn't mean overage actually
-          // applies — see `resolveEffectivePlan`'s `paidTier` doc comment.
-          // Capture the reason *before* self-healing below: the update
-          // mutates this same in-memory `wallet` record (the mock and
-          // Prisma's own row cache both do), so reading `overageEnabled`
-          // after the write would always see the just-cleared `false`.
-          const isStaleOverageFlag = wallet.overageEnabled && !paidTier;
-          // Overage is on and the plan is paid, but the card has never been
-          // charged (a trial). Refuse without clearing the flag: the user's
-          // setting stays and switches on by itself after the first payment.
-          const requiresPayment = wallet.overageEnabled && paidTier && !overageTrusted;
-          if (isStaleOverageFlag) {
-            // When the flag is stale (entitlement lapsed) clear it in the
-            // same transaction so the wallet snapshot returned to clients
-            // stops lying about on-demand usage being on.
-            await tx.usageWallet.update({
-              where: { workspaceId: billingWorkspaceId },
-              data: { overageEnabled: false },
-            });
+          // The gate admitted this call on any positive window room, so the
+          // last of that room absorbs the whole call — even past the limit —
+          // instead of refusing a call the provider has already charged for.
+          // See `checkUsageBalance`'s doc: the two must agree, or a refused
+          // call leaves the counters untouched and every following call is
+          // admitted and refused again (SHO-599).
+          const windowRoom = Math.min(fiveRoom, weekRoom)
+          if (windowRoom >= USAGE_GATE_MINIMUM_USD) {
+            source = 'window';
+            balanceBefore = windowRoom;
+            balanceAfter = windowRoom - billedUsd;
+            chargedToWindows = true;
+          } else {
+            // `wallet.overageEnabled` alone doesn't mean overage actually
+            // applies — see `resolveEffectivePlan`'s `paidTier` doc comment.
+            // Capture the reason *before* self-healing below: the update
+            // mutates this same in-memory `wallet` record (the mock and
+            // Prisma's own row cache both do), so reading `overageEnabled`
+            // after the write would always see the just-cleared `false`.
+            const isStaleOverageFlag = wallet.overageEnabled && !paidTier;
+            // Overage is on and the plan is paid, but the card has never been
+            // charged (a trial). Refuse without clearing the flag: the user's
+            // setting stays and switches on by itself after the first payment.
+            const requiresPayment = wallet.overageEnabled && paidTier && !overageTrusted;
+            if (isStaleOverageFlag) {
+              // When the flag is stale (entitlement lapsed) clear it in the
+              // same transaction so the wallet snapshot returned to clients
+              // stops lying about on-demand usage being on.
+              await tx.usageWallet.update({
+                where: { workspaceId: billingWorkspaceId },
+                data: { overageEnabled: false },
+              });
+            }
+            const reason: UsageBlockReason = isStaleOverageFlag
+              ? (hoshiOnlyBlocked ? 'shogo_credit_hoshi_only' : 'entitlement_expired')
+              : requiresPayment
+                ? (hoshiOnlyBlocked ? 'shogo_credit_hoshi_only' : 'overage_requires_payment')
+                : hoshiOnlyBlocked
+                  ? 'shogo_credit_hoshi_only'
+                  : 'usage_limit_reached'
+            logUsageRefused({
+              workspaceId,
+              billingWorkspaceId,
+              memberId,
+              scope,
+              seatId: seat?.id ?? null,
+              reason,
+              window,
+              usedUsd: window === 'five_hour' ? five.used : week.used,
+              limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
+            })
+            await recordUnbilledUsageEvent(params, reason)
+            return {
+              success: false,
+              error: 'Usage limit reached',
+              reason,
+              remainingIncludedUsd: 0,
+              window,
+              resetsAt,
+            };
           }
-          const reason: UsageBlockReason = isStaleOverageFlag
-            ? 'entitlement_expired'
-            : requiresPayment
-              ? 'overage_requires_payment'
-              : 'usage_limit_reached'
-          logUsageRefused({
-            workspaceId,
-            billingWorkspaceId,
-            memberId,
-            scope,
-            seatId: seat?.id ?? null,
-            reason,
-            window,
-            usedUsd: window === 'five_hour' ? five.used : week.used,
-            limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
-          })
-          return {
-            success: false,
-            error: 'Usage limit reached',
-            reason,
-            remainingIncludedUsd: 0,
-            window,
-            resetsAt,
-          };
         }
       }
     }
@@ -1748,6 +1876,16 @@ async function _consumeUsageTransaction(
     if (chargedToWindows) {
       five.used += billedUsd;
       week.used += billedUsd;
+    }
+
+    // Shogo credit is debited from the grants themselves — the wallet's legacy
+    // `promoCredit*` columns are no longer written. `spendShogoCredit` is the
+    // conditional-update walk that makes concurrent debits safe.
+    let shogoCreditGrantIds: string[] = [];
+    if (promoCharged > 0 && shogoSource) {
+      const spend = await spendShogoCredit(tx, shogoSource.workspaceId, promoCharged, now);
+      promoCharged = spend.spentUsd;
+      shogoCreditGrantIds = spend.grantIds;
     }
 
     await tx.usageWallet.update({
@@ -1763,11 +1901,6 @@ async function _consumeUsageTransaction(
               weeklyUsedUsd: week.used,
             }),
         overageAccumulatedUsd,
-        // Promo spend is debited from whichever wallet funded it — this one, or
-        // (for a personal workspace) the owner's signup-credit wallet.
-        ...(promoCharged > 0 && promoSource?.walletId === billingWorkspaceId
-          ? { promoCreditUsd: { decrement: promoCharged } }
-          : {}),
         ...(needsMonthlyReset ? { lastMonthlyReset: now, overageBilledUsd: 0 } : {}),
       },
     });
@@ -1784,20 +1917,17 @@ async function _consumeUsageTransaction(
       })
     }
 
-    if (promoCharged > 0 && promoSource && promoSource.walletId !== billingWorkspaceId) {
-      await tx.usageWallet.update({
-        where: { workspaceId: promoSource.walletId },
-        data: { promoCreditUsd: { decrement: promoCharged } },
-      });
-    }
-
     await tx.usageEvent.create({
       data: {
         workspaceId,
         projectId,
         memberId,
         actionType,
-        actionMetadata: actionMetadata ?? null,
+        // `source: 'promo'` stays the analytics bucket for credit spend; the
+        // grant ids say which credit it was.
+        actionMetadata: (shogoCreditGrantIds.length > 0
+          ? { ...(actionMetadata ?? {}), shogoCreditGrantIds, shogoCreditUsd: promoCharged }
+          : actionMetadata ?? null) as Prisma.InputJsonValue,
         rawUsd,
         billedUsd,
         source,
