@@ -705,13 +705,61 @@ describe('SHO-666: never place a second copy while the first still holds the key
     expect(notHeld.message).toContain('does not hold it')
     expect(owner.vms.has('p0')).toBe(true)
 
+    // A keeper that is only `assigning` is a boot in flight with no guest: it
+    // would leave zero running copies if that boot never lands.
+    keeper.vms.set('p0', 'assigning')
+    const booting: any = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id }).catch((e: any) => e)
+    expect(booting.message).toContain('still booting')
+    expect(owner.vms.has('p0')).toBe(true)
+    keeper.vms.set('p0', 'assigned')
+
     // With the real keeper named it discards the owner and moves the placement.
     const r = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id })
     expect(r.discarded).toBe(true)
+    expect(r.placementMoved).toBe(true)
     expect(w.fleet.discards).toEqual([`${owner.id}|p0`])
     expect(owner.vms.has('p0')).toBe(false)
     expect(keeper.vms.get('p0')).toBe('assigned')
     expect(await w.placementHost('p0')).toBe(keeper.id)
+  })
+
+  it('hole 1: the join path runs the same workspace budget admission as _resolve', async () => {
+    // A lease loser that resumes a suspended copy allocates host memory exactly
+    // like the winner, so the join path must not be a way around the budget.
+    const w = new World()
+    await w.open(0, 'p0')
+    const replica = w.replicas[0] as any
+    const admitted: any[] = []
+    replica.budgetFor = () => ({ workspaceId: 'ws-1', memMiB: 2048 })
+    replica.admitToBudget = async (...args: any[]) => {
+      admitted.push(args)
+    }
+
+    await replica._resolveOnPlacement('p0', async () => ({ PROJECT_ID: 'p0' }))
+
+    expect(admitted).toHaveLength(1)
+    expect(admitted[0]).toEqual(['ws-1', 'p0', 2048])
+  })
+
+  it('a swap that drops the copy but cannot move the placement reports BOTH, never discarded:false', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const keeper = w.fleet.hosts.find((h) => h.id !== owner.id)!
+    keeper.vms.set('p0', 'assigned')
+    const replica = w.replicas[0] as any
+    replica.registry.setPlacement = async () => {
+      throw new Error('redis down')
+    }
+
+    const r = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id })
+
+    // The VM is gone — saying `discarded: false` would tell the operator the
+    // repair did nothing while the placement still names a host with no copy.
+    expect(r.discarded).toBe(true)
+    expect(r.placementMoved).toBe(false)
+    expect(r.reason).toContain('could NOT move the placement')
+    expect(owner.vms.has('p0')).toBe(false)
   })
 })
 

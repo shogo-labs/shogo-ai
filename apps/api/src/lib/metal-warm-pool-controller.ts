@@ -1274,6 +1274,11 @@ export class MetalWarmPoolController {
       throw new MetalPlacementParkedError(placed.hostId, Math.max(0, grace))
     }
     const env = await buildEnv()
+    // The same admission `_resolve` runs (:1390-1399). A lease loser resuming a
+    // suspended copy allocates host memory exactly like the winner does, so
+    // without this the join path is a way around the workspace budget.
+    const budget = this.budgetFor(runtimeKey, env, bind)
+    if (budget) await this.admitToBudget(budget.workspaceId, runtimeKey, budget.memMiB)
     const res = await this.assignOnHost(host, runtimeKey, env, bind, opts)
     this.projectHost.set(runtimeKey, host.hostId)
     assignmentsCounter.add(1, { mode: res.mode ?? 'assigned', source: res.source ?? 'none' })
@@ -1922,7 +1927,14 @@ export class MetalWarmPoolController {
     runtimeKey: string,
     hostId: string,
     opts: { harvestTo?: string; keepHostId?: string } = {},
-  ): Promise<{ discarded: boolean; alreadyStopped?: boolean; refused?: boolean; reason?: string; harvested?: string[] }> {
+  ): Promise<{
+    discarded: boolean
+    alreadyStopped?: boolean
+    refused?: boolean
+    reason?: string
+    harvested?: string[]
+    placementMoved?: boolean
+  }> {
     const placement = await this.registry.getPlacement(runtimeKey).catch(() => null)
     const discardingOwner = placement?.hostId === hostId
     if (discardingOwner) {
@@ -1935,7 +1947,15 @@ export class MetalWarmPoolController {
         throw new Error(`refusing to discard ${runtimeKey} on ${hostId}: keepHostId is the host being discarded`)
       }
       const kept = await this.runtimeStatusOn(opts.keepHostId, runtimeKey)
-      if (!kept || (kept.state !== 'assigned' && kept.state !== 'assigning')) {
+      // `assigning` is a boot in flight with no guest yet. Keeping that copy
+      // would remove the only running one if the boot never completes, so the
+      // caller is told to retry once it is up instead.
+      if (kept?.state === 'assigning') {
+        throw new Error(
+          `refusing to discard ${runtimeKey} on ${hostId}: the copy to keep (${opts.keepHostId}) is still booting — retry once it reports assigned`,
+        )
+      }
+      if (kept?.state !== 'assigned') {
         throw new Error(
           `refusing to discard ${runtimeKey} on ${hostId}: the copy to keep (${opts.keepHostId}) does not hold it (state=${kept?.state ?? 'unreachable'})`,
         )
@@ -1965,15 +1985,22 @@ export class MetalWarmPoolController {
         ...(typeof body?.reason === 'string' ? { reason: body.reason } : {}),
       }
       // The owner's copy is gone: point the placement at the copy we kept, or
-      // the next resolve finds no owner and assigns a third.
+      // the next resolve finds no owner and assigns a third. This runs outside
+      // the catch below — the VM is already dropped, so reporting
+      // `discarded: false` here would tell the operator nothing happened while
+      // the placement still named a host that no longer has the key.
       if (out.discarded && discardingOwner && opts.keepHostId) {
-        await this.registry.setPlacement(runtimeKey, opts.keepHostId, placement?.tier ?? 'local')
-        this.invalidateUrlCache(runtimeKey)
-        console.log(
-          `[metal] split repair moved the placement for ${runtimeKey}: ${hostId} → ${opts.keepHostId}`,
-        )
+        try {
+          await this.registry.setPlacement(runtimeKey, opts.keepHostId, placement?.tier ?? 'local')
+          this.invalidateUrlCache(runtimeKey)
+          console.log(`[metal] split repair moved the placement for ${runtimeKey}: ${hostId} → ${opts.keepHostId}`)
+        } catch (err) {
+          const reason = `discarded ${hostId} but could NOT move the placement to ${opts.keepHostId}: ${(err as any)?.message ?? err} — re-point it by hand`
+          console.error(`[metal] split repair ${runtimeKey}: ${reason}`)
+          return { ...out, placementMoved: false, reason }
+        }
       }
-      return out
+      return { ...out, ...(discardingOwner && opts.keepHostId ? { placementMoved: true } : {}) }
     } catch (err) {
       return { discarded: false, reason: (err as any)?.message ?? String(err) }
     }
