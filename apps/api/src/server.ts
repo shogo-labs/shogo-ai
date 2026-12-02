@@ -97,6 +97,7 @@ import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
 import { aiLiveRoutes } from './routes/ai-live'
 import { authenticateLiveHeaders } from './lib/live-auth'
+import { API_MAX_REQUEST_BODY_BYTES } from './lib/request-body-limit'
 import { STREAM_WS_PATH } from './lib/meeting-stream-ticket'
 import {
   isMeetingStreamSocketData,
@@ -11889,6 +11890,7 @@ async function authenticatePortTunnelWs(
 export default {
   port: API_PORT,
   hostname: "0.0.0.0",
+  maxRequestBodySize: API_MAX_REQUEST_BODY_BYTES,
   fetch: async (req: Request, server: any) => {
     const url = new URL(req.url)
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
