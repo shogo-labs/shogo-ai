@@ -16,7 +16,7 @@
  *   §1 the desktop's own-disk shortcut for a workspace it only relays
  *   §2 the web markdown chip / preview card never attaching a runtime
  *   §4 the cloud relay dropping `Range`, so a video could not seek
- *   §5 the raw route text ("Path is outside the allowed folders") in the viewer
+ *   §5 the raw route text (the API's own wording) shown in the viewer
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { resolve } from "node:path"
@@ -193,7 +193,7 @@ describe("a file shared from a workspace hosted on another machine (SHO-630)", (
     )
   })
 
-  test("a file genuinely outside this machine's folders says so, and keeps Reveal", async () => {
+  test("a refused path shows the app's own copy, never the route's raw text", async () => {
     installDesktop()
     // A renderable type on purpose: a file the viewer cannot render at all
     // takes the local fast path (SHO-626), so it never asks the workspace and
@@ -201,10 +201,15 @@ describe("a file shared from a workspace hosted on another machine (SHO-630)", (
     const path = "/Users/russell/Desktop/loose/photo.png"
     fetcher.setCatchAll(
       () =>
-        new Response(JSON.stringify({ error: { code: "forbidden_path", message: "Path is outside the allowed folders" } }), {
-          status: 403,
-          headers: { "content-type": "application/json" },
-        }),
+        new Response(
+          JSON.stringify({
+            error: { code: "invalid_path", message: "This is not a file path on this computer" },
+          }),
+          {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          },
+        ),
     )
 
     const { container } = render(<ShareFileView target={localTarget(path, "local-ws-1")} />)
@@ -214,8 +219,8 @@ describe("a file shared from a workspace hosted on another machine (SHO-630)", (
       expect(node).toBeTruthy()
       return node!
     })
-    expect(error.textContent).toBe("This file is outside your Shogo folders on this computer")
-    expect(error.textContent).not.toContain("Path is outside the allowed folders")
+    expect(error.textContent).toBe("This link isn't a file path on this computer")
+    expect(error.textContent).not.toContain("This is not a file path on this computer")
     expect(container.querySelector('[data-rn-shim="share-file-reveal"]')).toBeTruthy()
   })
 

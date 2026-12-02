@@ -2211,6 +2211,7 @@ export class MetalWarmPool {
         vmClass: e.vmClass ?? 'standard',
         dataDrive: e.dataDrive,
         workspaceDrive: e.workspaceDrive,
+        stackCache: e.stackCache,
       }
       this.mgr.adoptVM(handle)
       // A VM reclaimed before the restart still has its balloon inflated, but the
@@ -2403,6 +2404,7 @@ export class MetalWarmPool {
       vmClass: a.handle.vmClass,
       dataDrive: a.handle.dataDrive,
       workspaceDrive: a.handle.workspaceDrive,
+      stackCache: a.handle.stackCache,
       assignedAt: a.assignedAt,
       lastTouchedAt: a.lastTouchedAt,
       restoredFrom: a.restoredFrom,
@@ -2506,6 +2508,7 @@ export class MetalWarmPool {
       vmClass: e.vmClass,
       dataDrive: e.dataDrive,
       workspaceDrive: e.workspaceDrive,
+      stackCache: e.stackCache,
     }
     return {
       projectId: e.projectId,
@@ -4525,6 +4528,16 @@ export class MetalWarmPool {
    * restores the durable copy, not `conflict/`.
    */
   repoDurable(a: AssignedVm): boolean {
+    // A published runtime has no repo to make durable and never produces one:
+    // `saveRepoInner` returns before exporting for `published:` ids (its source
+    // is the project's read-only copy, hydrated from `{id}/project-src.tar.gz`),
+    // so `repoExportedHeadSha` can never catch up with the HEAD the guest still
+    // reports and the comparison below is unsatisfiable for the class. Every
+    // published VM was therefore re-refused on every sweep — 606/h flat, the
+    // same set, forever (SHO-651 follow-up). Its durable state is the
+    // published-data archive that `suspend()` exports, which is also the
+    // judgement `storeRepoBytes` already makes for this class.
+    if (publishedSourceId(a.projectId)) return true
     // Nothing to lose: the guest reports no commits at all, so its files are
     // the source backup's already. This holds whatever the lineage says — an
     // untrusted VM that never made a commit is not a risk to stop.
@@ -6119,7 +6132,27 @@ export class MetalWarmPool {
       // DIFFERENT metal machine (snapshot miss) still cold-hydrates real source.
       // Best-effort — the snapshot below is the primary cross-host resume path.
       let finalBackupFailed = false
-      if (!untouchedPrewarm) {
+      if (!untouchedPrewarm && publishedSourceId(a.projectId)) {
+        // A published runtime's ONLY durable write is its writable state. Its
+        // source is the read-only project copy it hydrated from, so every export
+        // inside the branch below is a no-op for this class: the repo (`:4333`),
+        // the source backup and the writable-state backup all return before
+        // touching the guest, and home state is ineligible (`homeStateEligible`).
+        // The published-data export was the last thing in that branch, so the
+        // repo gate it sat behind — one this class can never satisfy — skipped
+        // the single write that mattered. Run it here instead, before the
+        // stale-rootfs gate, and let a failure count: on a superseded rootfs the
+        // archive is the only copy of those writes.
+        await this.exportPublishedData(a).catch((err) => {
+          finalBackupFailed = true
+          metrics.inc(M.publishedDataExportFailing)
+          console.error(
+            `[pool] published-data export for ${a.publishedSubdomain ?? a.projectId} failed on suspend ` +
+              `(the archive is the only copy if this snapshot cannot be pushed):`,
+            err?.message ?? err,
+          )
+        })
+      } else if (!untouchedPrewarm) {
         // The repo goes FIRST because it is the only step that can make a
         // non-durable HEAD durable. If it cannot, this suspend is going to be
         // REFUSED (SHO-442), and every step after it — data, home, source, the
@@ -6343,6 +6376,9 @@ export class MetalWarmPool {
       // a cross-host/cold resume can provision a FRESH empty drive of the
       // right size instead of failing outright when the file isn't local.
       dataDriveMiB: snapshot.dataDrive ? classConfig(this.cfg, vmClass).dataDriveMiB : undefined,
+      // The stack cache is host-wide and never pushed; recorded so a durable
+      // restore can tell the vmstate expects one (SHO-650).
+      stackCache: snapshot.stackCache,
       backupEtag: s.backupEtag,
       dataEtag: s.dataEtag,
       homeEtag: s.homeEtag,
@@ -6422,6 +6458,7 @@ export class MetalWarmPool {
       vmClass,
       dataDrive: s.snapshot.dataDrive,
       workspaceDrive: s.snapshot.workspaceDrive,
+      stackCache: s.snapshot.stackCache,
       backupEtag: s.backupEtag,
       dataEtag: s.dataEtag,
       homeEtag: s.homeEtag,
@@ -6715,6 +6752,19 @@ export class MetalWarmPool {
         return null // absent or stale → cold boot
       }
       await assertArtifacts(pulled.files)
+      // The stack cache is host-wide and never in the durable store, so a
+      // snapshot taken on a host that had one names a block device this host may
+      // not have. That is not a restore this host can serve — cold-boot (which
+      // installs cold, exactly as a fresh host does) instead of failing
+      // LoadSnapshot on a missing file (SHO-650).
+      if (pulled.meta.stackCache && !existsSync(pulled.meta.stackCache)) {
+        console.warn(
+          `[pool] durable snapshot for ${projectId} was taken with stack cache ${pulled.meta.stackCache}, ` +
+            'which this host does not have — cold-booting instead',
+        )
+        metrics.inc(M.resumeColdMiss)
+        return null
+      }
       const vmClass = pulled.meta.vmClass ?? requestedClass
       // The data drive's CONTENTS are never pushed to the durable store (see
       // data-drive.ts) — a cross-host / cache-miss resume of a docker-class
@@ -6746,6 +6796,7 @@ export class MetalWarmPool {
         vmClass,
         dataDrive,
         workspaceDrive: pulled.files.workspaceDrive,
+        stackCache: pulled.meta.stackCache,
       }
       s = {
         projectId,

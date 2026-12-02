@@ -31,6 +31,7 @@ import {
   CROSS_WORKSPACE_REQUESTER_HEADER,
   CROSS_WORKSPACE_TOOL_HEADER,
 } from './cross-workspace-headers'
+import { TUNNEL_SECRET_HEADER, tunnelAuthSecretMatches } from './tunnel-auth-secret'
 
 export {
   CROSS_WORKSPACE_HOSTED_FROM_HEADER,
@@ -251,6 +252,28 @@ export async function relayedCrossWorkspaceRequester(c: {
   return userId
 }
 
+/**
+ * The person a device call relayed from a signed-in desktop is made for
+ * (SHO-665).
+ *
+ * A desktop's turn carries a requester ticket signed with *its* secret, which
+ * this cloud cannot verify. What it can verify is the desktop's sign-in key:
+ * the key names the person, and the requester name the desktop forwards has to
+ * be that same person. A key therefore never speaks for anyone but its owner,
+ * and app install tokens (which are not a person's credential) never qualify.
+ */
+export async function relayedDeviceRequester(c: {
+  req: { header: (n: string) => string | undefined }
+}): Promise<string | null> {
+  const auth = c.req.header('Authorization')
+  if (!auth?.startsWith('Bearer shogo_sk_')) return null
+  const claimed = c.req.header(CROSS_WORKSPACE_REQUESTER_HEADER)
+  if (!claimed) return null
+  const { resolveApiKey } = await import('../routes/api-keys')
+  const key = await resolveApiKey(auth.slice('Bearer '.length)).catch(() => null)
+  return key?.userId && key.userId === claimed ? claimed : null
+}
+
 /** Membership facts for a person in a target workspace (the person's own view). */
 export async function targetWorkspaceAccess(userId: string, targetWorkspaceId: string): Promise<AccessContext> {
   return loadAccess({ userId, via: 'session' }, { workspaceId: targetWorkspaceId })
@@ -365,6 +388,10 @@ async function resolveHostedForward(c: {
   req: { header: (name: string) => string | undefined; path: string; method: string }
 }): Promise<HostedForward | null> {
   if (process.env.SHOGO_LOCAL_MODE !== 'true') return null
+  // The tunnel's own proof, not just the headers it carries (SHO-654): a LAN
+  // client can write `x-tunnel-auth-user-id` and the cross-workspace names, but
+  // it cannot know the secret the tunnel handler stamps on its local fetches.
+  if (!tunnelAuthSecretMatches(c.req.header(TUNNEL_SECRET_HEADER))) return null
   const from = c.req.header(CROSS_WORKSPACE_HOSTED_FROM_HEADER)
   const tunnelUserId = c.req.header('x-tunnel-auth-user-id')
   if (!from || !tunnelUserId) return null

@@ -200,6 +200,12 @@ function streamFromChunks(chunks: Uint8Array[], opts: { closeImmediately?: boole
   })
 }
 
+// `POST /ai/proxy/tokens` authorizes through the RBAC engine; the decision is
+// set per test so the route's own checks are what is under test here.
+let authzDecision: any = { ok: true, access: {} }
+const realAuthz = await import('../lib/authz')
+mock.module('../lib/authz', () => ({ ...realAuthz, authorize: async () => authzDecision }))
+
 // Lazy imports after mocks installed
 const { Hono } = await import('hono')
 const aiProxyMod = await import('../routes/ai-proxy')
@@ -223,6 +229,12 @@ let RT_TOKEN = ''
 
 beforeAll(async () => {
   app = new Hono()
+  // Stands in for authMiddleware: `x-test-user` is the signed-in session.
+  app.use('*', async (c: any, next: any) => {
+    const userId = c.req.header('x-test-user')
+    if (userId) c.set('auth', { userId, isAuthenticated: true, via: 'session' })
+    await next()
+  })
   app.route('/api', aiProxyRoutes())
   TOKEN = await generateProxyToken('proj-1', 'ws-1', 'user-1')
   RT_TOKEN = deriveRuntimeToken('proj-1')
@@ -738,36 +750,66 @@ describe('models + tokens + access + subscription + health', () => {
     expect(res.status).toBe(200)
   })
 
+  const SESSION = { 'x-test-user': 'user-1' }
+
+  test('generate token: unauthenticated → 401 (no session, body userId is not a credential)', async () => {
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1', userId: 'user-1' }) }, false)
+    expect(res.status).toBe(401)
+  })
+
+  test('generate token: a proxy bearer is not a session → 401', async () => {
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1' }) })
+    expect(res.status).toBe(401)
+  })
+
   test('generate token: missing args', async () => {
-    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({}) }, false)
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({}), headers: SESSION }, false)
     expect(res.status).toBe(400)
   })
 
+  test('generate token: caller without access to the project is refused', async () => {
+    authzDecision = { ok: false, status: 404, code: 'not_found', message: 'Project not found' }
+    try {
+      const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1' }), headers: SESSION }, false)
+      expect(res.status).toBe(404)
+    } finally {
+      authzDecision = { ok: true, access: {} }
+    }
+  })
+
   test('generate token: project not found', async () => {
-    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'missing', workspaceId: 'ws-1' }) }, false)
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'missing', workspaceId: 'ws-1' }), headers: SESSION }, false)
     expect(res.status).toBe(404)
   })
 
-  test('generate token: success with custom expiry', async () => {
-    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1', userId: 'user-1', expiryHours: 1 }) }, false)
+  test('generate token: success with custom expiry, user taken from the session', async () => {
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1', userId: 'someone-else', expiryHours: 1 }), headers: SESSION }, false)
     expect(res.status).toBe(200)
     const j: any = await res.json()
     expect(j.token).toBeDefined()
     expect(j.expiresIn).toBe('1h')
+    const { verifyProxyToken } = await import('../lib/ai-proxy-token')
+    const payload = await verifyProxyToken(j.token)
+    expect(payload?.userId).toBe('user-1')
+  })
+
+  test('generate token: expiry over 24h is refused', async () => {
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1', expiryHours: 24 * 365 }), headers: SESSION }, false)
+    expect(res.status).toBe(400)
   })
 
   test('generate token: default expiry 24h', async () => {
-    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1' }) }, false)
+    const res = await call('/ai/proxy/tokens', { method: 'POST', body: JSON.stringify({ projectId: 'proj-1', workspaceId: 'ws-1' }), headers: SESSION }, false)
     expect(res.status).toBe(200)
     const j: any = await res.json()
     expect(j.expiresIn).toBe('24h')
   })
 
-  test('generate token: malformed body → 500', async () => {
+  test('generate token: malformed body → 400', async () => {
     const res = await app.fetch(new Request('http://localhost/api/ai/proxy/tokens', {
-      method: 'POST', body: 'not-json', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', body: 'not-json', headers: { 'Content-Type': 'application/json', ...SESSION },
     }))
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(400)
   })
 
   test('access endpoint requires auth', async () => {

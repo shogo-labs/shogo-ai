@@ -370,13 +370,24 @@ describe('gateway-tools small-tools sweep', () => {
     expect(r.error).toContain('already running')
   })
 
-  test('connect (mcp): catalog success path (preinstalled)', async () => {
+  test('connect (mcp): catalog success path', async () => {
     const mgr = new FakeMcpClientManager()
     const ctx = baseCtx({ mcpClientManager: mgr as any })
-    // playwright is in the catalog and preinstalled
+    // playwright is a plain catalog entry — it installs into the workspace
+    // `.mcp-packages` cache (no catalog server is preinstalled since SHO-653).
     const r = await call(ctx, 'connect', { name: 'playwright', source: 'mcp' })
     expect(r.ok).toBe(true)
     expect(r.toolCount).toBeGreaterThan(0)
+  })
+
+  test('connect (mcp): a removed fetch server gets the built-in hint, not a -32000', async () => {
+    const mgr = new FakeMcpClientManager()
+    const ctx = baseCtx({ mcpClientManager: mgr as any })
+    const r = await call(ctx, 'connect', { name: 'fetch', source: 'mcp' })
+    // Nothing was installed: the catalog dropped it in SHO-653.
+    expect(mgr.getServerNames()).toEqual([])
+    expect(r.error).toContain('built in')
+    expect(r.error).toContain('web tool')
   })
 
   test('connect (mcp): surfaces manager throw', async () => {

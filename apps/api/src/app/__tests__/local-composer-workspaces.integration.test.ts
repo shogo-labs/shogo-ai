@@ -10,8 +10,9 @@
  * composed app and asserts the local lifecycle ran: an owner member and an
  * agent profile exist, and the guards answer with their own error codes.
  *
- * Requests authenticate through `x-tunnel-auth-user-id`, the header the cloud
- * proxy injects on the instance tunnel (middleware/auth.ts, path 3).
+ * Requests authenticate the way a tunnelled call does: `x-tunnel-auth-user-id`
+ * (what the cloud proxy stamped) plus the per-process tunnel secret the desktop's
+ * tunnel handler adds (middleware/auth.ts, path 3 — SHO-654).
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
@@ -19,6 +20,7 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { setupChannelsTestDb } from '../../__tests__/helpers/channels-test-db'
+import { tunnelHeaders } from '../../__tests__/helpers/tunnel-auth'
 
 const { dir } = setupChannelsTestDb()
 const workspacesDir = mkdtempSync(join(tmpdir(), 'shogo-composer-ws-'))
@@ -36,7 +38,7 @@ let userId: string
 const as = (init: RequestInit = {}) => ({
   ...init,
   headers: {
-    'x-tunnel-auth-user-id': userId,
+    ...tunnelHeaders(userId),
     ...(init.body ? { 'content-type': 'application/json' } : {}),
     ...(init.headers ?? {}),
   },

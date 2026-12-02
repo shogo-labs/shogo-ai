@@ -435,11 +435,21 @@ export function workspaceFileRoutes(config: WorkspaceFileRoutesConfig) {
 
   // Flat list of every file path (⌘P index) — covers directories the lazy
   // tree hasn't loaded yet.
+  //
+  // `?stat=1` adds `entries: [{ path, size, mtimeMs }]` and raises the default
+  // cap to the hard maximum: `shogo project push` diffs a local tree against
+  // this list, and a silently truncated list would make real files look
+  // deleted. The hidden/lazy dir sets below are what keeps `.git/`,
+  // `node_modules/` and build output out of that diff entirely.
   app.get('/agent/workspace/file-list', async (c) => {
     const { root } = requestRoot(c)
+    const stat = c.req.query('stat') === '1' || c.req.query('stat') === 'true'
     try {
       const limit = Number(c.req.query('limit'))
-      return c.json(await listWorkspaceFiles(root, Number.isFinite(limit) && limit > 0 ? { limit } : {}))
+      return c.json(await listWorkspaceFiles(root, {
+        ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+        ...(stat ? { stat: true } : {}),
+      }))
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : 'List failed' }, 500)
     }

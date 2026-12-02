@@ -370,6 +370,13 @@ export interface FileListResponse {
   files: string[]
   truncated: boolean
   engine: 'ripgrep' | 'js'
+  /**
+   * `{ path, size, mtimeMs }` for every entry in `files`, present only when
+   * the caller asked for stats. A push diff needs sizes/mtimes, and it needs
+   * the *whole* list — a truncated diff would delete files that simply were
+   * not listed.
+   */
+  entries?: Array<{ path: string; size: number; mtimeMs: number }>
 }
 
 function runRipgrepFiles(rg: string, root: string, limit: number): Promise<FileListResponse> {
@@ -425,12 +432,17 @@ function flattenFilePaths(nodes: WorkspaceTreeNode[], out: string[], limit: numb
  * Every file path in the workspace (not just the lazily loaded part of the
  * tree), for ⌘P. Honours .gitignore, but always adds root-level `.env*` files
  * so config files stay one keystroke away.
+ *
+ * With `stat`, each entry also carries its `size` and `mtimeMs` — what a push
+ * diff needs to tell an unchanged file from a changed one. That call raises
+ * the default cap to the hard maximum: a diff against a silently truncated
+ * list would call real files "absent".
  */
 export async function listWorkspaceFiles(
   root: string,
-  opts: { limit?: number; engine?: 'auto' | 'js' } = {},
+  opts: { limit?: number; engine?: 'auto' | 'js'; stat?: boolean } = {},
 ): Promise<FileListResponse> {
-  const limit = Math.max(1, Math.min(opts.limit ?? 50_000, 200_000))
+  const limit = Math.max(1, Math.min(opts.limit ?? (opts.stat ? HARD_MAX_FILES : 50_000), HARD_MAX_FILES))
   let res: FileListResponse | null = null
   const rg = opts.engine === 'js' ? null : resolveRipgrep()
   if (rg) {
@@ -452,5 +464,40 @@ export async function listWorkspaceFiles(
     }
   } catch { /* unreadable root */ }
   res.files.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0))
+  if (opts.stat) res.entries = await statWorkspaceFiles(root, res.files)
   return res
+}
+
+/** Hard ceiling for the file index — well past any real workspace. */
+const HARD_MAX_FILES = 200_000
+const STAT_CONCURRENCY = 32
+
+/**
+ * `{ path, size, mtimeMs }` for each file, in the given order. A file that
+ * vanished between the walk and the stat is dropped rather than failing the
+ * list — the workspace is live.
+ */
+async function statWorkspaceFiles(
+  root: string,
+  files: string[],
+): Promise<Array<{ path: string; size: number; mtimeMs: number }>> {
+  const out: Array<{ path: string; size: number; mtimeMs: number }> = new Array(files.length)
+  let next = 0
+  const runners: Promise<void>[] = []
+  for (let i = 0; i < Math.min(STAT_CONCURRENCY, files.length); i++) {
+    runners.push((async () => {
+      while (true) {
+        const idx = next++
+        if (idx >= files.length) return
+        const path = files[idx]!
+        try {
+          const st = await fsp.stat(join(root, path))
+          if (!st.isFile()) continue
+          out[idx] = { path, size: st.size, mtimeMs: st.mtimeMs }
+        } catch { /* vanished mid-list */ }
+      }
+    })())
+  }
+  await Promise.all(runners)
+  return out.filter(Boolean)
 }

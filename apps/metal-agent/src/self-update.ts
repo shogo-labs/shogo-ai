@@ -37,8 +37,8 @@ import {
   writeFileSync,
 } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
-import { config, type VmClass } from './config'
+import { dirname, join } from 'path'
+import { config, rootfsGenerationSuffix, STACK_CACHE_FILE, stackCacheGeneration, type VmClass } from './config'
 import { rootDiskUsage } from './disk'
 import { runImageGc } from './image-gc'
 import { metrics, M } from './metrics'
@@ -280,6 +280,73 @@ export function failedRootfsPath(base: string): string {
   return `${base}${FAILED_SUFFIX}`
 }
 
+// --- the paired stack-cache drive --------------------------------------------
+//
+// The stack cache (bun's expo-app/expo-three tarballs, SHO-650) is built beside
+// the rootfs image and belongs to the SAME generation: a vmstate taken on image X
+// names cache X as a block device. So it is kept, activated, rolled back and
+// dropped together with the image it was built with — an activation that moved
+// only the image would hand every guest the previous generation's tarballs, and a
+// rollback would pair the restored image with the cache of the build that failed.
+
+/** The stack-cache file that pairs with a rootfs image (see `stackCacheGeneration`). */
+function stackCachePathFor(image: string): string {
+  if (config.stackCache) return stackCacheGeneration(config.stackCache, image)
+  return join(dirname(image), `${STACK_CACHE_FILE}${rootfsGenerationSuffix(image)}`)
+}
+
+/** `live` → `<live>.prev` for the cache, replacing any earlier generation. */
+function keepPreviousStackCache(image: string): void {
+  const live = stackCachePathFor(image)
+  if (!existsSync(live)) return
+  try {
+    renameSync(live, stackCachePathFor(prevRootfsPath(image)))
+  } catch (err: any) {
+    console.warn(`[self-update] could not keep the previous stack cache ${live}:`, err?.message ?? err)
+  }
+}
+
+/** Move a staged cache over the live one, parking the outgoing generation. */
+function promoteStagedStackCache(image: string): void {
+  const staged = stackCachePathFor(stagedRootfsPath(image))
+  if (!existsSync(staged)) return
+  keepPreviousStackCache(image)
+  try {
+    renameSync(staged, stackCachePathFor(image))
+  } catch (err: any) {
+    console.warn(`[self-update] could not promote the staged stack cache ${staged}:`, err?.message ?? err)
+  }
+}
+
+/** Put the previous generation's cache back, parking the one that failed. */
+function restorePreviousStackCache(image: string): void {
+  const prev = stackCachePathFor(prevRootfsPath(image))
+  if (!existsSync(prev)) return
+  const live = stackCachePathFor(image)
+  try {
+    if (existsSync(live)) {
+      const failed = stackCachePathFor(failedRootfsPath(image))
+      rmSync(failed, { force: true })
+      renameSync(live, failed)
+    }
+    renameSync(prev, live)
+  } catch (err: any) {
+    console.warn(`[self-update] could not restore the previous stack cache ${prev}:`, err?.message ?? err)
+  }
+}
+
+/** Delete one cache generation, logging what it freed. Never throws. */
+function dropStackCache(path: string, label: string): void {
+  if (!existsSync(path)) return
+  try {
+    const gb = statSync(path).size / 1e9
+    rmSync(path, { force: true })
+    console.log(`[self-update] dropped ${path} (${gb.toFixed(1)}GB, ${label} stack cache)`)
+  } catch (err: any) {
+    console.warn(`[self-update] could not drop ${path}:`, err?.message ?? err)
+  }
+}
+
 /** The generation a rollback took out of service, with its serials (SHO-563). */
 export function getRootfsFailed(): RootfsFailed | null {
   return readFailed(config.agentDir)
@@ -375,9 +442,14 @@ export function dropSpareGenerations(usedPct: number): void {
     }
   }
   for (const base of bases) drop(failedRootfsPath(base), 'failed generation')
+  // The cache that pairs with each image generation goes with it, in the same
+  // order for the same reason: the failed build's cache is evidence, never
+  // something a rollback would want (SHO-650).
+  dropStackCache(stackCachePathFor(failedRootfsPath(config.baseRootfs)), 'failed generation')
   clearFailed(config.agentDir)
   if (getRootfsWatch()) return
   for (const base of bases) drop(prevRootfsPath(base), 'previous generation')
+  dropStackCache(stackCachePathFor(prevRootfsPath(config.baseRootfs)), 'previous generation')
   clearPrevious(config.agentDir)
 }
 
@@ -448,10 +520,12 @@ export function shouldRebuildRootfs(
 // which the NVMe watermarks never look at (dal-2 filled it and could not update
 // for ten days). See image-gc.ts for the collector.
 
-/** Images this host must keep: the release image and its docker-class variant. */
+/** Images this host must keep: the release image, its docker-class variant, its stack cache. */
 export function imagesToKeep(desired?: DesiredAgent | null, extra: (string | null | undefined)[] = []) {
   const standard = desired?.runtimeImage ?? process.env.RUNTIME_IMAGE
-  return [standard, dockerRuntimeImage(standard), ...extra]
+  // The stack-cache image lives in the SAME repo as the runtime image, so the
+  // collector would otherwise prune it as an old `shogo-runtime` tag (SHO-650).
+  return [standard, dockerRuntimeImage(standard), stackCacheImage(standard), ...extra]
 }
 
 export type ImageGcFn = (reason: string, keep: (string | null | undefined)[]) => Promise<unknown>
@@ -627,6 +701,10 @@ export function activateStagedImages(baseRootfs: string, dockerBaseRootfs?: stri
   }
   keepPreviousGeneration(baseRootfs)
   renameSync(stagedRootfsPath(baseRootfs), baseRootfs)
+  // The cache is one host-wide file shared by both classes, so it follows the
+  // standard image — moved last, after every image is live, so the live cache
+  // never names a generation whose rootfs is not serving yet (SHO-650).
+  promoteStagedStackCache(baseRootfs)
 }
 
 /** `base` → `base.prev`, replacing any earlier generation. No-op if `base` is missing. */
@@ -865,6 +943,9 @@ export async function rollbackRootfs(
       renameSync(dockerPrev, dockerBase)
     }
     renameSync(prevPath, base)
+    // The image that just came back needs the cache it was built and snapshotted
+    // against, not the one belonging to the build that failed (SHO-650).
+    restorePreviousStackCache(base)
     if (prev.version) writeRootfsMarker(prev.version)
     else clearRootfsMarker()
     clearPrevious(config.agentDir)
@@ -913,6 +994,7 @@ function dropFailedGeneration(): void {
       console.warn(`[self-update] could not drop ${path}:`, err?.message ?? err)
     }
   }
+  dropStackCache(stackCachePathFor(failedRootfsPath(config.baseRootfs)), 'failed generation')
   clearFailed(config.agentDir)
   rmSync(join(config.agentDir, FAILED_DIR), { recursive: true, force: true })
 }
@@ -1213,6 +1295,25 @@ export async function stageRootfs(baseDir: string, desired: DesiredAgent): Promi
     })
     identities.docker = computeRootfsIdentity(config, dockerOut)
   }
+  // The paired stack cache (SHO-650). Built from the same release's
+  // `-stackcache-multiarch-` tag into its own `.staged` file, so activation and
+  // rollback move the image and its cache together. A release without that tag
+  // (older build, hand-built image) fails soft: the host keeps the cache it has.
+  const cacheImage = stackCacheImage(desired.runtimeImage)
+  if (cacheImage) {
+    try {
+      await buildStackCacheImage({
+        script,
+        out: stackCachePathFor(stagedRootfsPath(config.baseRootfs)),
+        image: cacheImage,
+      })
+    } catch (err: any) {
+      console.error(
+        `[self-update] stack-cache build from ${cacheImage} failed (${err?.message ?? err}); ` +
+          'keeping the current cache — the new rootfs is still worth shipping, guests just install expo cold',
+      )
+    }
+  }
   const staged: StagedRootfs = {
     version: desired.version,
     identities,
@@ -1244,6 +1345,59 @@ export interface BuildRootfsOptions {
   runtimeImage?: string
   runtimeRevision?: string
   extraEnv?: Record<string, string>
+}
+
+/**
+ * The stack-cache image for a release (SHO-650): the same repo and tag shape as
+ * the runtime image, with `-stackcache-` where the runtime has `-multiarch-`
+ * (`.github/workflows/runtime-multiarch.yml` pushes both in one run).
+ *
+ * `METAL_STACK_CACHE_IMAGE` overrides it. Undefined means "this host cannot
+ * build a cache" — an older release, or a hand-built image — and the host keeps
+ * whatever cache it already has rather than failing the rootfs rebuild.
+ */
+export function stackCacheImage(image: string | undefined): string | undefined {
+  const override = process.env.METAL_STACK_CACHE_IMAGE?.trim()
+  if (override) return override
+  if (!image) return undefined
+  const idx = image.lastIndexOf(':')
+  if (idx < 0) return undefined
+  const tag = image.slice(idx + 1)
+  if (!tag.includes('multiarch')) return undefined
+  return `${image.slice(0, idx + 1)}${tag.replace('multiarch', 'stackcache-multiarch')}`
+}
+
+export interface BuildStackCacheDeps {
+  run: (cmd: string, args: string[], cwd?: string, extraEnv?: Record<string, string>) => Promise<void>
+}
+
+/**
+ * Build the shared stack-cache drive for a release into `out` (a staged path),
+ * via `build-runtime-rootfs.sh` in STACK_CACHE=1 mode.
+ *
+ * Only the cache dir is exported, and the script writes a sibling temp file it
+ * renames into place, so a failed build can never leave a half-written cache
+ * that the live rootfs would pair with. Never throws on a missing image: the
+ * caller decides whether that is fatal, and it is not (a host without a cache
+ * serves every project, just cold on expo).
+ */
+export async function buildStackCacheImage(
+  opts: { script: string; out: string; image: string },
+  deps: BuildStackCacheDeps = { run },
+): Promise<void> {
+  const tmp = `${opts.out}.new`
+  try {
+    await deps.run('bash', [opts.script], undefined, {
+      STACK_CACHE: '1',
+      STACK_CACHE_IMAGE: opts.image,
+      STACK_CACHE_OUT: tmp,
+    })
+    if (!existsSync(tmp)) throw new Error(`stack-cache build produced no ${tmp}`)
+    renameSync(tmp, opts.out)
+  } catch (err) {
+    rmSync(tmp, { force: true })
+    throw err
+  }
 }
 
 export interface BuildRootfsDeps {

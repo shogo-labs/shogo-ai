@@ -30,9 +30,13 @@ import { generateProxyToken } from './ai-proxy-token'
  * Sentinel ids embedded in the server's own proxy token. Title generation is
  * tagged internal + non-billable, so these never debit a wallet or accumulate
  * into a billing session regardless of whether they map to real rows.
+ *
+ * They are also the proxy's test for "this call is the API server itself": only
+ * a token carrying both may mark a completion non-billable with
+ * `x-shogo-usage-tag` (`routes/ai-proxy.ts` `resolveInternalUsage`).
  */
-const SYSTEM_PROJECT_ID = 'system'
-const SYSTEM_WORKSPACE_ID = 'system'
+export const SYSTEM_PROJECT_ID = 'system'
+export const SYSTEM_WORKSPACE_ID = 'system'
 
 /** Token lifetime and refresh cadence (refresh comfortably before expiry). */
 const TOKEN_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000 // 7 days

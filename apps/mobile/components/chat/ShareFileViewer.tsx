@@ -33,6 +33,7 @@ import { resolveChatAttachmentUrl } from "../../lib/chat-attachment-url"
 import { getDesktopBridge } from "../../lib/desktop-bridge"
 import { isUrlOnOrigin } from "../../lib/same-origin-url"
 import {
+  desktopFileActionErrorText,
   desktopLocalPath,
   desktopLoopbackShareRoute,
   shareFileErrorFromBody,
@@ -134,8 +135,8 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
   const canOpenExternally = !!localPath && !!desktop?.openPath
   // A `file://` share the runtime cannot be asked for — no chat, no workspace,
   // no host that this build can derive — says where the file is instead of
-  // falling back to this machine's disk, which is how it answered "Path is
-  // outside the allowed folders" for a file that was never here (SHO-630).
+  // falling back to this machine's disk, which is how it answered a refusal
+  // for a file that was never here (SHO-630).
   const unreachable = target.kind === "local" && !route
   // A token signed on the desktop's loopback origin is only meaningful to the
   // API that signed it: drop the host and ask our own.
@@ -361,26 +362,14 @@ export function ShareFileView({ target, onClose, embedded = false, className, fl
     if (!localPath || !desktop?.revealPath) return
     setSaveError(null)
     const result = await desktop.revealPath(localPath)
-    if (!result.ok) {
-      setSaveError(
-        result.error === "path_not_allowed"
-          ? "That file is outside your Shogo folders"
-          : result.error || "Could not show the file",
-      )
-    }
+    if (!result.ok) setSaveError(desktopFileActionErrorText(result.error, desktop.platform))
   }, [desktop, localPath])
 
   const openExternally = useCallback(async () => {
     if (!localPath || !desktop?.openPath) return
     setSaveError(null)
     const result = await desktop.openPath(localPath)
-    if (!result.ok) {
-      setSaveError(
-        result.error === "path_not_allowed"
-          ? "That file is outside your Shogo folders"
-          : result.error || "Could not open the file",
-      )
-    }
+    if (!result.ok) setSaveError(desktopFileActionErrorText(result.error, desktop.platform))
   }, [desktop, localPath])
 
   const subtitle =

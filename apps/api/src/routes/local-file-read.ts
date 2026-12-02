@@ -8,6 +8,11 @@
  * path, and serves the bytes from the same disk. It is mounted only by
  * `create-local-app.ts` — never in the cloud app — and it needs the desktop
  * session (unlike `/api/f/<token>`, where the token itself is the capability).
+ *
+ * Being the desktop, there is no folder allowlist: any absolute path that
+ * exists is served (Russell, 2026-12-01). A relative path, or one written for
+ * another OS, is `invalid_path` (400); a path that names nothing is
+ * `file_not_found` (404).
  */
 
 import { Hono } from 'hono'
@@ -16,16 +21,12 @@ import { fileRangeResponse } from '@shogo/shared-runtime'
 import { resolveLocalAbsoluteFileTarget } from '../lib/local-shared-file-target'
 import { contentDispositionForFile, mimeTypeForFile } from '../lib/local-file-mime'
 
-export interface LocalFileReadRoutesConfig {
-  workspacesDir: string
-}
-
 function filenameFor(path: string): string {
-  const filename = path.split('/').pop() || 'file'
+  const filename = path.split(/[\\/]/).pop() || 'file'
   return filename.replace(/[\u0000-\u001f\u007f"\\]/g, '_').slice(0, 255) || 'file'
 }
 
-export function localFileReadRoutes(config: LocalFileReadRoutesConfig): Hono {
+export function localFileReadRoutes(): Hono {
   const app = new Hono()
 
   app.get('/api/local-files', async (c: any) => {
@@ -41,7 +42,7 @@ export function localFileReadRoutes(config: LocalFileReadRoutesConfig): Hono {
 
     let resolution
     try {
-      resolution = await resolveLocalAbsoluteFileTarget({ path, workspacesDir: config.workspacesDir })
+      resolution = await resolveLocalAbsoluteFileTarget({ path })
     } catch (error: any) {
       console.error('[LocalFileRead] Resolve failed:', error?.message || error)
       return c.json({ error: { code: 'read_failed', message: 'Could not read this file' } }, 500)
@@ -51,7 +52,10 @@ export function localFileReadRoutes(config: LocalFileReadRoutesConfig): Hono {
       if (resolution.reason === 'not_found') {
         return c.json({ error: { code: 'file_not_found', message: 'File not found' } }, 404)
       }
-      return c.json({ error: { code: 'forbidden_path', message: 'Path is outside the allowed folders' } }, 403)
+      return c.json(
+        { error: { code: 'invalid_path', message: 'This is not a file path on this computer' } },
+        400,
+      )
     }
 
     try {

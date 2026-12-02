@@ -48,8 +48,11 @@ const INCLUDED_EXTENSIONS = new Set([
 
 /**
  * Directories to exclude from listing.
+ *
+ * Exported for the runtime-backed manifest in `server.ts`, which applies the
+ * same filter to the listing the pod answers with.
  */
-const EXCLUDED_DIRS = new Set([
+export const EXCLUDED_DIRS = new Set([
   'node_modules', '.git', 'dist', 'build', '.vite', '.cache'
 ])
 
@@ -71,7 +74,7 @@ const SENSITIVE_FILE_PATTERNS: RegExp[] = [
   /(^|\/)credentials($|\.)/,
 ]
 
-function isSensitivePath(relativePath: string): boolean {
+export function isSensitivePath(relativePath: string): boolean {
   return SENSITIVE_FILE_PATTERNS.some((re) => re.test(relativePath))
 }
 
@@ -503,6 +506,12 @@ export function filesRoutes(config: FilesRoutesConfig) {
   /**
    * POST /projects/:projectId/s3/presign - Get pre-signed URLs
    *
+   * Writes to the legacy per-file S3 mirror (`shogo-workspaces/<id>/<path>`).
+   * Kept for the SDK transport's explicit `s3-mirror` target (worker
+   * auto-pull, desktop cloud-pull). **No cloud runtime hydrates from this
+   * mirror**, so it is not where a project's content lives — `shogo project
+   * push` writes through the project runtime instead (SHO-656).
+   *
    * Request body:
    * {
    *   files: [
@@ -582,10 +591,16 @@ export function filesRoutes(config: FilesRoutesConfig) {
   /**
    * GET /projects/:projectId/workspace/manifest
    *
-   * Returns every project file in S3 modulo SENSITIVE_FILE_PATTERNS +
-   * EXCLUDED_DIRS, with size/lastModified/etag so the caller can decide
-   * what to (re)download. Used by `shogo project pull` and the worker's
-   * auto-pull path.
+   * Returns every project file in the **per-file S3 mirror** modulo
+   * SENSITIVE_FILE_PATTERNS + EXCLUDED_DIRS, with size/lastModified/etag so
+   * the caller can decide what to (re)download.
+   *
+   * This is the `s3-mirror` backend only, and `server.ts` only routes here for
+   * an explicit `?source=s3`. **No cloud runtime hydrates from this mirror**
+   * (metal pods are restored by the host, knative pods from the Layer-2
+   * archive), so a listing taken from it describes files the pod has never
+   * seen — the runtime is the source of truth and answers the plain
+   * `/workspace/manifest` (SHO-656).
    */
   router.get("/projects/:projectId/workspace/manifest", async (c) => {
     try {

@@ -7,6 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import {
+  desktopFileActionErrorText,
   desktopLocalPath,
   desktopLoopbackShareRoute,
   localFileHref,
@@ -210,9 +211,15 @@ describe("a desktop-implicit link (SHO-625)", () => {
     expect(desktopLocalPath({ kind: "local", href: "/api/local-files?path=C%3A" })).toBeNull()
   })
 
-  test("a file outside the folders on this computer says so, not 'Path is outside'", () => {
-    expect(shareFileErrorText("forbidden_path")).toBe(
-      "This file is outside your Shogo folders on this computer",
+  test("a path written for another OS says it is not a path on this computer", () => {
+    expect(shareFileErrorText("invalid_path")).toBe(
+      "This link isn't a file path on this computer",
+    )
+  })
+
+  test("a code with no copy of its own falls through to the API's message", () => {
+    expect(shareFileErrorText("forbidden_path", "Something the API said")).toBe(
+      "Something the API said",
     )
   })
 
@@ -252,5 +259,33 @@ describe("a desktop-implicit link (SHO-625)", () => {
 
   test("the message for a file that only another machine can read", () => {
     expect(shareFileErrorText("local_file_on_other_device")).toContain("desktop")
+  })
+
+  describe("desktopFileActionErrorText", () => {
+    test("names a missing file and a path from another OS", () => {
+      expect(desktopFileActionErrorText("file_not_found")).toBe("File not found")
+      expect(desktopFileActionErrorText("invalid_path")).toBe(
+        "This link isn't a file path on this computer",
+      )
+    })
+
+    test("says where a launchable file was shown instead, per OS", () => {
+      expect(desktopFileActionErrorText("executable_revealed", "darwin")).toBe(
+        "This file can run a program, so it was shown in Finder instead of opened",
+      )
+      expect(desktopFileActionErrorText("executable_revealed", "win32")).toBe(
+        "This file can run a program, so it was shown in File Explorer instead of opened",
+      )
+      expect(desktopFileActionErrorText("executable_revealed", "linux")).toBe(
+        "This file can run a program, so it was shown in its folder instead of opened",
+      )
+    })
+
+    test("passes the OS's own message through", () => {
+      expect(desktopFileActionErrorText("No application knows how to open this file")).toBe(
+        "No application knows how to open this file",
+      )
+      expect(desktopFileActionErrorText(null)).toBe("Could not open this file")
+    })
   })
 })

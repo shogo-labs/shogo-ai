@@ -5,7 +5,7 @@
 
 For each `<preset>/` it reads frame 0 of `idle.webp` and writes:
 
-  still.webp    256x256, the resting pose, for reduced-motion and first paint
+  still.webp    the resting pose at the loops' own size, for reduced-motion and first paint
   avatar.webp   128x128 head-and-shoulders crop, for lists (team chat, agents)
 
 Frame 0 of `idle` is used because every loop shares one crop and floor line, so
@@ -18,7 +18,6 @@ import sys
 
 from PIL import Image
 
-STILL_SIZE = 256
 AVATAR_SIZE = 128
 # The avatar is a head-and-shoulders square: this share of the character's own
 # height, hung from the top of its bounds so hats and ears stay in frame.
@@ -50,8 +49,9 @@ def main() -> None:
         if not os.path.exists(idle):
             raise SystemExit(f"missing {idle}")
         frame = Image.open(idle).convert("RGBA")
-        still = frame.copy() if frame.size == (STILL_SIZE, STILL_SIZE) else frame.resize((STILL_SIZE, STILL_SIZE), Image.LANCZOS)
-        still.save(os.path.join(root, preset, "still.webp"), lossless=False, quality=82, method=6)
+        # same size as the loops, so swapping still <-> loop never changes sharpness
+        still = frame.copy()
+        still.save(os.path.join(root, preset, "still.webp"), lossless=False, quality=88, method=6)
         crop_avatar(still).save(os.path.join(root, preset, "avatar.webp"), lossless=False, quality=85, method=6)
         print(f"{preset}: still {os.path.getsize(os.path.join(root, preset, 'still.webp')) // 1024} KB, "
               f"avatar {os.path.getsize(os.path.join(root, preset, 'avatar.webp')) // 1024} KB")

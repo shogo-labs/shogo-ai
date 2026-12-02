@@ -46,6 +46,24 @@ else
   log "runtime.ext4 already present; skipping build"
 fi
 
+# --- 2b. Build the paired stack cache (SHO-650) ------------------------------
+# One read-only ext4 per host holding the expo-app / expo-three bun caches that
+# used to be prewarmed into the runtime image. Built beside the rootfs image from
+# the same release's `-stackcache-multiarch-` tag, and attached read-only to
+# every VM. Best-effort: a release without that tag, or a failed build, leaves the
+# host without a warm expo cache — every project still installs, just cold on expo.
+STACK_CACHE_IMAGE="${STACK_CACHE_IMAGE:-$(printf '%s' "$RUNTIME_IMAGE" | sed 's/multiarch/stackcache-multiarch/')}"
+if [ "$STACK_CACHE_IMAGE" = "$RUNTIME_IMAGE" ]; then
+  log "runtime image tag carries no multiarch segment; skipping the stack cache"
+elif [ -f "$WORK/img/stack-cache.ext4" ]; then
+  log "stack-cache.ext4 already present; skipping build"
+else
+  log "building stack-cache.ext4 from $STACK_CACHE_IMAGE..."
+  STACK_CACHE=1 STACK_CACHE_IMAGE="$STACK_CACHE_IMAGE" DOCKER_CONFIG="$DOCKER_CONFIG" \
+    OUT="$WORK/img/runtime.ext4" bash "$SCRIPTS/build-runtime-rootfs.sh" \
+    || log "WARNING: stack-cache build failed; expo installs will be cold on this host"
+fi
+
 # --- 3. Deploy the node-agent source -----------------------------------------
 log "deploying node-agent source..."
 install -d /opt/metal-agent/src

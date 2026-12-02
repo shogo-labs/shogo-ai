@@ -8,9 +8,9 @@
  * against the exact artifacts the Phase 1 spike already validated.
  */
 
-import { readFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { basename, dirname, join } from 'path'
 import { DEFAULT_MIN_FAILURES, DEFAULT_ROLLBACK_RATE, DEFAULT_WATCH_MS } from './rootfs-rollback'
 
 const env = (k: string, d: string) => process.env[k] ?? d
@@ -123,12 +123,63 @@ const dockerClass: VmClassConfig = {
   dataDriveMiB: parseInt(env('METAL_DOCKER_DATA_DRIVE_MIB', '20480'), 10),
 }
 
+/**
+ * The shared read-only stack-cache drive: bun's tarball cache for the heavy tech
+ * stacks (expo-app, expo-three) that used to be baked into the runtime image.
+ * Built beside the rootfs image and attached read-only to every VM on the host,
+ * so one host page cache serves every project's `bun install` instead of every
+ * VM carrying ~1.5 GB of trees in its own rootfs (SHO-650).
+ */
+export const STACK_CACHE_FILE = 'stack-cache.ext4'
+
+/** `imagePath`'s generation suffix, mirrored onto the cache that pairs with it. */
+export function rootfsGenerationSuffix(imagePath: string): string {
+  return /\.(staged|prev|failed)$/.exec(imagePath)?.[0] ?? ''
+}
+
+/**
+ * The stack-cache file that belongs with `imagePath`.
+ *
+ * The cache is anchored on the LIVE file (`liveStackCache`) and only inherits
+ * the image's generation suffix, because the docker class's golden image can sit
+ * in another directory while both classes share one cache drive. An image X that
+ * is staged/previous/failed therefore resolves to cache X — never to the live
+ * one, which belongs to a different rootfs generation.
+ */
+export function stackCacheGeneration(liveStackCache: string, imagePath: string): string {
+  const suffix = rootfsGenerationSuffix(imagePath)
+  return suffix ? join(dirname(liveStackCache), `${basename(liveStackCache)}${suffix}`) : liveStackCache
+}
+
+/**
+ * This host's stack cache: `METAL_STACK_CACHE`, else the file beside the standard
+ * golden image, and only when it is actually there. Null (no drive) is the
+ * normal state of a host that has not built one yet — every install is then cold,
+ * which is what every host did before SHO-650.
+ */
+function resolveStackCache(): string | null {
+  const explicit = process.env.METAL_STACK_CACHE
+  if (explicit) return explicit
+  const p = join(dirname(env('METAL_ROOTFS', `${WORK}/img/rootfs.ext4`)), STACK_CACHE_FILE)
+  return existsSync(p) ? p : null
+}
+
 export const config = {
   work: WORK,
   fcBin: env('METAL_FC_BIN', `${WORK}/bin/firecracker`),
   kernel: env('METAL_KERNEL', `${WORK}/img/vmlinux`),
   /** Read-only golden rootfs. Each VM gets a writable per-VM copy. */
   baseRootfs: env('METAL_ROOTFS', `${WORK}/img/rootfs.ext4`),
+  /**
+   * Shared read-only stack-cache drive (see `STACK_CACHE_FILE`), attached to
+   * every VM of every class. Holds the bun tarball cache for expo-app /
+   * expo-three, which used to be prewarmed into the runtime image and cost every
+   * VM ~1.5 GB of rootfs (SHO-650). `METAL_STACK_CACHE` overrides the path;
+   * otherwise it is the sibling of the standard golden image, and only when that
+   * file exists. Absent → null → no drive: guests install cold, exactly as they
+   * did before this existed.
+   */
+  stackCache: resolveStackCache(),
   /**
    * Size (MiB) of the per-VM workspace drive (see data-drive.ts), attached to
    * every VM regardless of class. The guest's fc-init mounts it by label and

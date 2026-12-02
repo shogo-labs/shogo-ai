@@ -7,6 +7,10 @@
 # `bun run build:packages`. Contents:
 #
 #   /app/node_modules                            (full install, uid 1001)
+#   /app/runtime-deps/node_modules               (agent-runtime-only closure,
+#                                                 uid 1001 — SHO-649; the
+#                                                 runtime image ships this
+#                                                 instead of the full tree)
 #   /app/packages/*/package.json                 (workspace stubs)
 #   /app/packages/*/dist                         (output of build:packages)
 #   /app/packages/agent-runtime/templates/*/dist (per-template canvas dists)
@@ -106,6 +110,19 @@ RUN bun run build:packages
 # postinstall hook also runs this, but rerun explicitly here so the output
 # is part of an immutable layer (postinstall is best-effort).
 RUN bun run generate:routes
+
+# Pruned agent-runtime node_modules (SHO-649).
+#
+# The runtime image used to ship this whole tree (4.0 GB: 4× next, react-native
+# 0.76 + 0.81, monaco, echarts — everything only apps/web, apps/mobile and
+# apps/api use) and then re-link it into a second 2.0 GB layer. Nothing in the
+# runtime image imports any of it: the gateway boots
+# packages/agent-runtime/src/server.ts and every user project brings its own
+# node_modules. This writes /app/runtime-deps/node_modules holding only the
+# transitive closure the runtime resolves at boot, derived from the
+# package.jsons + the symlinks on disk (scripts/prune-runtime-node-modules.ts)
+# rather than a hardcoded list. The API image keeps the full /app/node_modules.
+RUN bun run scripts/prune-runtime-node-modules.ts --root /app --out /app/runtime-deps
 
 # Pre-build per-template canvas dist/ bundles. Reuses the runtime-template
 # node_modules (symlinked into per-template staging dirs) and drops them

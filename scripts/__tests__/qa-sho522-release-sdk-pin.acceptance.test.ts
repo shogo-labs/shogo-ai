@@ -46,20 +46,33 @@ interface StubOptions {
  * A minimal npm registry: every `@shogo-ai/*` packument reports `latest`, and a
  * `/@shogo-ai%2F<name>/<version>` document answers 404 until its request count
  * reaches the configured threshold (a registry catching up after publish).
+ *
+ * A version document is only half of "published" (SHO-647): it points at its
+ * tarball, and the tarball answers 404 until that version's document has been
+ * served — the v2.7.0 shape, where the document was 200 and the tarball lagged.
  */
 function startRegistry(opts: StubOptions = {}): { port: number; hits: string[] } {
   const latest = opts.latest ?? '2.6.0'
   const serveAfter = opts.serveAfter ?? {}
   const hits: string[] = []
   const counts = new Map<string, number>()
+  const servedDocs = new Set<string>()
   const server = Bun.serve({
     port: 0,
     fetch(req) {
       const url = new URL(req.url)
       const path = decodeURIComponent(url.pathname)
       hits.push(path)
-      // /@shogo-ai/<pkg>            -> packument
-      // /@shogo-ai/<pkg>/<version>  -> per-version document
+      // /@shogo-ai/<pkg>                 -> packument
+      // /@shogo-ai/<pkg>/<version>       -> per-version document
+      // /@shogo-ai/<pkg>/-/<pkg>-<v>.tgz -> the tarball that document names
+      const tarball = path.match(/^\/@shogo-ai\/([^/]+)\/-\/([^/]+)\.tgz$/)
+      if (tarball) {
+        const [, pkg, file] = tarball
+        const version = file.startsWith(`${pkg}-`) ? file.slice(pkg.length + 1) : file
+        if (!servedDocs.has(`@shogo-ai/${pkg}@${version}`)) return new Response('not found', { status: 404 })
+        return new Response('stub-tarball', { status: 200 })
+      }
       const m = path.match(/^\/@shogo-ai\/([^/]+)(?:\/(.+))?$/)
       if (!m) return new Response('not found', { status: 404 })
       const pkg = m[1]
@@ -72,7 +85,12 @@ function startRegistry(opts: StubOptions = {}): { port: number; hits: string[] }
       counts.set(key, n)
       const threshold = serveAfter[key] ?? 0
       if (n < threshold) return new Response('{"error":"not found"}', { status: 404 })
-      return Response.json({ name: `@shogo-ai/${pkg}`, version })
+      servedDocs.add(key)
+      return Response.json({
+        name: `@shogo-ai/${pkg}`,
+        version,
+        dist: { tarball: `${url.origin}/@shogo-ai/${pkg}/-/${pkg}-${version}.tgz` },
+      })
     },
   })
   servers.push(server)
