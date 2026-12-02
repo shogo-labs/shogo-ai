@@ -59,6 +59,7 @@ import {
   newestVersionPerDevice,
   type DeviceVersionObservation,
 } from '../lib/device-version-events'
+import { findManyInSessionIdChunks } from './session-id-chunks'
 
 /** Parse actionMetadata that may have been double-JSON-stringified. */
 function parseMeta(raw: unknown): Record<string, any> {
@@ -1290,11 +1291,12 @@ export async function getMemberInsights(
     }),
   ])
 
-  const toolCalls = sessionIds.length === 0
-    ? []
-    : await prisma.toolCallLog.findMany({
+  // Paged by session id, not one `in` list: a workspace can hold thousands of
+  // chats and Prisma caps a statement at 999 bound parameters (SHO-671).
+  const toolCalls = await findManyInSessionIdChunks(sessionIds, (chunk) =>
+    prisma.toolCallLog.findMany({
       where: {
-        chatSessionId: { in: sessionIds },
+        chatSessionId: { in: chunk },
         createdAt: { gte: since },
         ...(options.userId ? { userId: options.userId } : {}),
       },
@@ -1308,7 +1310,7 @@ export async function getMemberInsights(
         linesRemoved: true,
         createdAt: true,
       },
-    })
+    }))
 
   type MutableModel = MemberModelInsight & { rawModel: string }
   type MutableMember = Omit<MemberInsight, 'models' | 'daily'> & {
@@ -3441,9 +3443,7 @@ export async function getUsageSummary(
 
   // Also get tool call counts per user (from ToolCallLog → ChatSession → Project)
   // We aggregate tool calls through the workspace scope if available
-  const totalToolCalls = await prisma.toolCallLog.count({
-    where: await toolCallWhereFor(scope, since),
-  })
+  const totalToolCalls = await countToolCalls(scope, since)
 
   const summaries: UsageSummaryEntry[] = [...aggregateMap.values()]
     .map((agg) => {
@@ -3548,9 +3548,16 @@ export function workspaceSessionIdsSql(d: SqlDialect, workspaceIds: string[]): s
 }
 
 /**
- * The same ids as a plain list, for Prisma callers (`chatSessionId: { in: ids }`
- * / `sessionId: { in: ids }`). Resolve once per read, not per query: the
- * biggest workspace has ~2.9k sessions, far under both bind limits.
+ * The same ids as a plain list, for Prisma callers that need rows
+ * (`chatSessionId: { in: ids }`, paged through
+ * {@link findManyInSessionIdChunks}).
+ *
+ * Never hand this list to Prisma in one `in`: each id is a bound parameter and
+ * Prisma allows 999 per statement on SQLite (32,766 on Postgres), which a
+ * workspace with a few thousand chats exceeds (SHO-671). Counts do not use this
+ * at all — {@link countToolCalls} keeps the ids in a subquery.
+ *
+ * Resolve it once per read, not once per query.
  */
 export async function workspaceSessionIds(workspaceIds: string[]): Promise<string[]> {
   if (workspaceIds.length === 0) return []
@@ -3563,22 +3570,36 @@ export async function workspaceSessionIds(workspaceIds: string[]): Promise<strin
 }
 
 /**
+ * Completed tool calls in a scope and window.
+ *
  * `ToolCallLog` has no workspace column: it reaches the workspace through its
- * chat session, and the session ids come from {@link workspaceSessionIds} —
- * never a relation `OR` (SHO-598).
+ * chat session. The session ids stay a subquery in SQL (`workspaceSessionIdsSql`)
+ * — never a relation `OR` (SHO-598) and never a bound id list: Prisma caps a
+ * statement at 999 binds on SQLite and 32,766 on Postgres, and a workspace with
+ * thousands of chats hit that cap on the desktop (P2029, the Usage tab failed,
+ * SHO-671). Keeping the ids in the database also measured ~8× faster on Local
+ * User Personal (28 ms vs 225 ms for 2,963 sessions). The session join is only
+ * added when the scope filters on a session, so the platform-wide count reads
+ * the table alone as it always did.
  */
-async function toolCallWhereFor(scope: AnalyticsScope, since?: Date): Promise<any> {
-  const where: any = { status: 'complete' }
-  if (scope.userId) where.userId = scope.userId
+async function countToolCalls(scope: AnalyticsScope, since?: Date): Promise<number> {
+  const d = sqlDialect()
+  const bySession = !!(scope.projectId || scope.workspaceId)
+  const conditions = [`tc."status" = 'complete'`]
+  if (scope.userId) conditions.push(`tc."userId" = ${d.bind(scope.userId)}`)
   if (scope.projectId) {
-    where.chatSession = { contextId: scope.projectId }
+    conditions.push(`cs."contextId" = ${d.bind(scope.projectId)}`)
   } else if (scope.workspaceId) {
-    // No sessions is zero tool calls: Prisma answers an empty `in` with a
-    // never-matching predicate, so no second query and no special case.
-    where.chatSessionId = { in: await workspaceSessionIds([scope.workspaceId]) }
+    conditions.push(`tc."chatSessionId" IN ${workspaceSessionIdsSql(d, [scope.workspaceId])}`)
   }
-  if (since) where.createdAt = { gte: since }
-  return where
+  if (since) conditions.push(`tc."createdAt" >= ${d.bind(since)}`)
+  const [row] = await prisma.$queryRawUnsafe<{ count: unknown }[]>(
+    'SELECT COUNT(*) AS "count" FROM "tool_call_logs" tc'
+      + (bySession ? ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"' : '')
+      + ` WHERE ${conditions.join(' AND ')}`,
+    ...d.params,
+  )
+  return toNum(row?.count)
 }
 
 // ============================================================================
@@ -3717,7 +3738,7 @@ export async function getUsageDashboard(
         select: { id: true, name: true, email: true, image: true },
       }),
     modelRegistry.resolveModelLabels(models),
-    toolCallWhereFor(scope, from).then((where) => prisma.toolCallLog.count({ where })),
+    countToolCalls(scope, from),
   ])
   const userMap = new Map(users.map((u) => [u.id, u]))
   const labelFor = (model: string, actionType?: string) =>
@@ -4507,7 +4528,7 @@ export async function getChatAnalytics(
   // series always was, so an unbounded message count divided all-time messages
   // by the window's sessions and reported a nonsense average.
   //
-  // Workspace scope matches sessions by id, the same rule `toolCallWhereFor`
+  // Workspace scope matches sessions by id, the same rule `countToolCalls`
   // uses (SHO-140): a session belongs to the workspace directly or through its
   // project. The old project-only `EXISTS` also left workspace-level chats out
   // of the tile entirely.
@@ -5296,7 +5317,7 @@ export async function getToolCallAnalytics(
   const fromFor = (withProject: boolean) => `FROM "tool_call_logs" tc`
     + ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"'
     + (withProject ? ' LEFT JOIN "projects" pj ON pj."id" = cs."contextId"' : '')
-  // Same session scope as `toolCallWhereFor`: a session belongs to a workspace
+  // Same session scope as `countToolCalls`: a session belongs to a workspace
   // directly or through its project, and the ids come from one indexed
   // subquery instead of a post-join `OR` (SHO-140, SHO-598). No `status` filter
   // here — an error row is a call the page counts *and* classifies.

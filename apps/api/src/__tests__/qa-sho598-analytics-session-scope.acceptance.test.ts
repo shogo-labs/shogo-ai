@@ -300,30 +300,49 @@ describe('SHO-598: the scope shape cannot regress', () => {
     expect(resolved.length).toBeGreaterThan(0)
   })
 
-  test('the tool-call count asks for session ids, never a relation OR', async () => {
-    // `toolCallWhereFor` is Prisma-rendered, so its shape never reaches the raw
-    // statements the test above captures — and it is the query that took 53–119 s
-    // in prod (`COUNT(*) … LEFT JOIN chat_sessions LEFT JOIN projects … OR`). Pin
-    // the `where` every caller hands Prisma, or the OR can come back unobserved.
-    const where: any[] = []
-    const original = db.toolCallLog.count.bind(db.toolCallLog)
+  test('the tool-call count keeps the session ids in SQL, never as binds', async () => {
+    // SHO-671: the count used to hand Prisma the workspace's session ids as one
+    // `in` list, and Prisma caps a statement at 999 bound parameters on SQLite.
+    // A workspace with 3,184 chats threw P2029 and the Usage tab failed, so the
+    // count is raw SQL with the subquery and the ids never leave the database.
+    const statements: { sql: string; args: any[] }[] = []
+    const original = db.$queryRawUnsafe.bind(db)
+    db.$queryRawUnsafe = async (statement: string, ...params: any[]) => {
+      statements.push({ sql: String(statement), args: params })
+      return original(statement, ...params)
+    }
+    const counts: any[] = []
+    const originalCount = db.toolCallLog.count.bind(db.toolCallLog)
     db.toolCallLog.count = async (args: any) => {
-      where.push(args?.where)
-      return original(args)
+      counts.push(args?.where)
+      return originalCount(args)
     }
     try {
       await analytics.getUsageDashboard({ workspaceId }, { period: '30d' })
       await analytics.getUsageSummary({ workspaceId }, '30d')
     } finally {
-      db.toolCallLog.count = original
+      db.$queryRawUnsafe = original
+      db.toolCallLog.count = originalCount
     }
-    expect(where.length).toBe(2)
-    for (const clause of where) {
-      expect(clause.chatSession).toBeUndefined()
-      expect(Array.isArray(clause.chatSessionId.in)).toBe(true)
-      expect(clause.chatSessionId.in.length).toBe(3)
-      expect(clause.status).toBe('complete')
-      expect(JSON.stringify(clause)).not.toContain('"OR"')
+
+    // Nothing binds the ids any more — the failing query is not even issued.
+    expect(counts).toHaveLength(0)
+
+    const countStatements = statements.filter((s) => s.sql.includes('FROM "tool_call_logs" tc'))
+    expect(countStatements).toHaveLength(2)
+    const scoped = new Set([ids.direct, ids.viaProject, ids.both])
+    for (const { sql, args } of countStatements) {
+      expect(sql).toContain('COUNT(*) AS "count"')
+      expect(sql).toContain('"chatSessionId" IN (SELECT "id" FROM "chat_sessions"')
+      expect(sql).toContain(`"status" = 'complete'`)
+      // The shapes that made this a full scan, and the relation OR (SHO-598).
+      expect(sql).not.toContain('LEFT JOIN')
+      expect(sql).not.toContain('"OR"')
+      // Two binds for the workspace (one per `UNION ALL` branch) plus the
+      // window start — no session id among them.
+      expect(args.filter((a) => a === workspaceId)).toHaveLength(2)
+      expect(args.length).toBeLessThanOrEqual(4)
+      expect(args.some((a) => scoped.has(String(a)))).toBe(false)
     }
   })
 
