@@ -637,6 +637,8 @@ interface UsageAggregateEvent {
   rawUsd?: number | null
   actionMetadata: unknown
   actionType?: string
+  /** Set on refused rows; a refused hosting/storage charge cost us nothing. */
+  source?: string | null
 }
 
 /**
@@ -685,11 +687,16 @@ function aggregateUsageByModel(
       meta.totalTokens ||
         inputTokens + outputTokens + Number(meta.cachedInputTokens || 0) + Number(meta.cacheWriteTokens || 0),
     )
-    const rawForEvent = event.rawUsd ?? Number(meta.rawUsd ?? meta.dollarCost ?? 0)
+    // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our
+    // own list price, not a provider's bill (SHO-670).
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    const rawForEvent = refusedZero ? 0 : event.rawUsd ?? Number(meta.rawUsd ?? meta.dollarCost ?? 0)
     const split = splitUsageCost({
       billedUsd: event.billedUsd,
-      rawUsd: event.rawUsd,
+      rawUsd: refusedZero ? 0 : event.rawUsd,
       actionMetadata: meta,
+      actionType: event.actionType,
+      source: event.source,
     })
     const unpriced = meta.pricingUnknown === true ? 1 : 0
     const existing = aggregateMap.get(key)
@@ -1400,6 +1407,7 @@ export async function getMemberInsights(
     return expandUsageEvent(event).map((line) => ({
       memberId: event.memberId,
       actionType: line.actionType,
+      source: event.source,
       billedUsd: line.billedUsd,
       rawUsd: refusedZero ? 0 : line.rawUsd,
       actionMetadata: line.meta,
@@ -1425,6 +1433,8 @@ export async function getMemberInsights(
       billedUsd: line.billedUsd,
       rawUsd: line.rawUsd,
       actionMetadata: meta,
+      actionType: line.actionType,
+      source: line.source,
     })
 
     member.requests += line.requests
@@ -3335,10 +3345,16 @@ export async function getUsageLog(
     }).map((line) => {
       const lineMetaForLabel = line.meta
       const label = usageLabelFor(line.actionType, lineMetaForLabel, modelLabels)
+      // A refused hosting/storage charge cost us nothing: the row's `rawUsd` is
+      // our own list price (for published hosting, the whole backlog), so it
+      // must not show up as provider cost here either (SHO-670).
+      const refusedZero = isRefusedZeroCostUsage(line.actionType, event.source)
       const split = splitUsageCost({
         billedUsd: line.billedUsd,
-        rawUsd: line.rawUsd,
+        rawUsd: refusedZero ? 0 : line.rawUsd,
         actionMetadata: lineMetaForLabel,
+        actionType: line.actionType,
+        source: event.source,
       })
       const isFolded = lineMetaForLabel.foldedIntoChatTurn === true
       return {
@@ -3354,7 +3370,7 @@ export async function getUsageLog(
         outputTokens: isFolded ? 0 : (lineMetaForLabel.outputTokens || 0),
         totalTokens: isFolded ? 0 : (lineMetaForLabel.totalTokens || 0),
         billedUsd: line.billedUsd,
-        rawUsd: line.rawUsd,
+        rawUsd: refusedZero ? 0 : line.rawUsd,
         modelCostUsd: split.modelCostUsd,
         shogoFeeUsd: split.shogoFeeUsd,
         unitemizedUsd: split.unitemizedUsd,

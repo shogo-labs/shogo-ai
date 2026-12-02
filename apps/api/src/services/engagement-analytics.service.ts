@@ -49,6 +49,7 @@ import {
 import { periodToWindow, workspaceSessionIds, type AnalyticsPeriod } from './analytics.service'
 import { BILLED_USAGE_ACTION_TYPE_LIST } from '../config/usage-action-types'
 import { splitUsageCost } from '../lib/usage-cost'
+import { isRefusedZeroCostUsage } from '../config/usage-action-types'
 
 export type EngagementPeriod = AnalyticsPeriod | 'all'
 
@@ -105,7 +106,13 @@ function parseJson(value: unknown): Record<string, any> | null {
   return null
 }
 
-function usageCostUsd(event: { billedUsd: number; rawUsd: number | null }, meta: Record<string, any>): number {
+function usageCostUsd(
+  event: { billedUsd: number; rawUsd: number | null; actionType?: string | null; source?: string | null },
+  meta: Record<string, any>,
+): number {
+  // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our own
+  // list price, not a provider's bill (SHO-670). A refused AI row still counts.
+  if (isRefusedZeroCostUsage(event.actionType, event.source)) return 0
   if (event.billedUsd > 0) return event.billedUsd
   if (event.rawUsd != null && event.rawUsd > 0) return event.rawUsd
   const fromMeta = (meta.rawUsd as number | undefined) ?? (meta.dollarCost as number | undefined)
@@ -165,6 +172,8 @@ export async function collectActivity(
         projectId: true,
         billedUsd: true,
         rawUsd: true,
+        actionType: true,
+        source: true,
         actionMetadata: true,
         createdAt: true,
       },
@@ -383,7 +392,13 @@ export async function collectActivity(
         tokens: Number(meta.totalTokens) || 0,
         model: String(meta.model || meta.modelUsed || 'unknown'),
         costUsd: usageCostUsd(e, meta),
-        ...splitUsageCost({ billedUsd: e.billedUsd, rawUsd: e.rawUsd, actionMetadata: meta }),
+        ...splitUsageCost({
+          billedUsd: e.billedUsd,
+          rawUsd: isRefusedZeroCostUsage(e.actionType, e.source) ? 0 : e.rawUsd,
+          actionMetadata: meta,
+          actionType: e.actionType,
+          source: e.source,
+        }),
       }
     }),
     tools: toolCalls.map((t) => ({

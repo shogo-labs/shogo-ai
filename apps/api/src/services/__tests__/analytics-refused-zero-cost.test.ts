@@ -26,6 +26,7 @@ setupChannelsTestDb()
 
 const { prisma } = await import('../../lib/prisma')
 const analytics = await import('../analytics.service')
+const engagement = await import('../engagement-analytics.service')
 const db = prisma as any
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -176,5 +177,51 @@ describe('SHO-670: refused hosting is not cost', () => {
     for (const value of Object.values(point!.byModel)) {
       expect(value).toBeLessThan(REFUSED_BACKLOG)
     }
+  })
+
+  test('getUsageLog shows no cost or raw price for a refused hosting row', async () => {
+    const log = await analytics.getUsageLog({ workspaceId }, '30d', { limit: 100 })
+    const refused = log.entries.filter(
+      (e: any) => e.category === 'hosting' && e.billedUsd === 0,
+    )
+    // Six refused repeats + one refused storage row are in the fixture.
+    expect(refused.length).toBeGreaterThanOrEqual(6)
+    for (const entry of refused) {
+      expect(entry.rawUsd).toBe(0)
+      expect(entry.modelCostUsd).toBe(0)
+      expect(entry.shogoFeeUsd).toBe(0)
+    }
+    const billed = log.entries.find(
+      (e: any) => e.category === 'hosting' && e.billedUsd > 0,
+    )
+    expect(billed!.rawUsd).toBeCloseTo(BILLED_HOSTING, 12)
+    expect(billed!.modelCostUsd).toBeCloseTo(BILLED_HOSTING, 12)
+  })
+
+  test('the engagement report does not report a refused backlog as cost', async () => {
+    const raw = await engagement.collectActivity(
+      { workspaceId },
+      { from: new Date(Date.now() - 30 * DAY_MS), to: new Date() },
+    )
+    const hosting = (raw.usage as any[]).filter((u) => u.model === 'published-hosting')
+    // Six refused repeats + the one row we actually charged.
+    expect(hosting).toHaveLength(7)
+    const zeroCost = hosting.filter((u) => u.costUsd === 0)
+    expect(zeroCost).toHaveLength(6)
+    for (const row of zeroCost) {
+      expect(row.modelCostUsd).toBe(0)
+      expect(row.shogoFeeUsd).toBe(0)
+      expect(row.unitemizedUsd).toBe(0)
+    }
+    // The hosting we did charge is still cost, and only it.
+    expect(hosting.reduce((sum, r) => sum + r.costUsd, 0)).toBeCloseTo(BILLED_HOSTING, 12)
+    // A refused AI row still carries the provider cost (SHO-599).
+    const refusedAi = (raw.usage as any[]).filter(
+      (u) => u.model === 'paid-model' || u.model === 'unknown',
+    )
+    expect(refusedAi.reduce((sum, r) => sum + r.costUsd, 0)).toBeCloseTo(
+      REFUSED_AI_COST + BILLED_AI,
+      12,
+    )
   })
 })

@@ -129,10 +129,29 @@ export async function getEnvironment(
 }
 
 /**
+ * A site that is not refused must not be sitting behind a `paused:<subdomain>`
+ * marker. Teardown clears it, but a subdomain can be reused after an env row was
+ * deleted, and a marker whose KV write raced a restore can outlive the state, so
+ * every publish also asserts "not paused" (SHO-670 QA D2). A refused row keeps
+ * its marker: the bill job owns that state.
+ */
+async function clearStalePausedMarker(row: PublishedEnvironmentRow): Promise<void> {
+  if (isWalletRefused(row) || row.walletPausedAt != null) return
+  try {
+    const { clearPublishedPaused } = await import('../lib/cloudflare-server-backed-kv')
+    await clearPublishedPaused(row.subdomain)
+  } catch (err: any) {
+    // Best-effort, like every other edge-KV write here.
+    console.warn('[published-environments] could not clear a stale paused marker:', err?.message ?? err)
+  }
+}
+
+/**
  * Ensure the `production` environment row exists for a project. Called on every
  * publish so a project published before this model existed (or one whose
  * backfill migration hasn't run) still gets a row. Idempotent.
  */
+
 export async function ensureProductionEnvironment(
   projectId: string,
   subdomain: string,
@@ -158,11 +177,14 @@ export async function ensureProductionEnvironment(
     } else if (raiseMin) {
       data.minReplicas = 1
     }
-    if (Object.keys(data).length === 0) return existing
-    const updated = await prisma.publishedEnvironment.update({ where: { id: existing.id }, data })
-    return updated as PublishedEnvironmentRow
+    const row =
+      Object.keys(data).length === 0
+        ? existing
+        : ((await prisma.publishedEnvironment.update({ where: { id: existing.id }, data })) as PublishedEnvironmentRow)
+    await clearStalePausedMarker(row)
+    return row
   }
-  const created = await prisma.publishedEnvironment.create({
+  const created = (await prisma.publishedEnvironment.create({
     data: {
       projectId,
       name: 'production',
@@ -171,8 +193,11 @@ export async function ensureProductionEnvironment(
       maxReplicas: DEFAULT_PUBLISHED_SCALE.maxReplicas,
       size: DEFAULT_PUBLISHED_SCALE.size,
     },
-  })
-  return created as PublishedEnvironmentRow
+  })) as PublishedEnvironmentRow
+  // A fresh row for a subdomain an earlier (torn-down or deleted) site left
+  // paused: this site's wallet has never been refused, so it serves now.
+  await clearStalePausedMarker(created)
+  return created
 }
 
 /**
@@ -372,8 +397,16 @@ export async function deleteEnvironmentRow(
 export interface ExhaustedWalletChange {
   environment: PublishedEnvironmentRow
   settings: PublishedScaleSettings
-  /** The grace period just ran out: the subdomain should serve the paused page. */
+  /**
+   * The subdomain should be serving the paused page: true on the tick the grace
+   * period runs out, and on every later tick until the wallet pays. The caller
+   * re-asserts the edge marker each time, so a KV write that failed (or a key
+   * deleted out from under us) heals on the next hourly bill instead of
+   * leaving the site serving for free forever.
+   */
   paused: boolean
+  /** The row was rewritten (first refusal or the pause transition) → push the scale. */
+  scaleDirty: boolean
 }
 
 export async function clampEnvironmentsForExhaustedWallet(
@@ -391,7 +424,21 @@ export async function clampEnvironmentsForExhaustedWallet(
       now.getTime() - refusedAt.getTime() >= PUBLISHED_REFUSED_GRACE_MS
     const alreadyRefusedScale =
       env.minReplicas === REFUSED_MIN_REPLICAS && env.maxReplicas <= REFUSED_MAX_REPLICAS
-    if (!firstRefusal && alreadyRefusedScale && !pauseDue) continue
+    const alreadyPaused = env.walletPausedAt != null
+    const writeRow = firstRefusal || !alreadyRefusedScale || pauseDue
+    // Already clamped and not yet due: nothing to write, nothing to push. An
+    // already-paused site still comes back here every tick so its marker is
+    // re-asserted (SHO-670 QA D1).
+    if (!writeRow && !alreadyPaused) continue
+    if (!writeRow) {
+      changed.push({
+        environment: env,
+        settings: scaleSettingsOf(env),
+        paused: true,
+        scaleDirty: false,
+      })
+      continue
+    }
     const updated = await prisma.publishedEnvironment.update({
       where: { id: env.id },
       data: {
@@ -412,7 +459,8 @@ export async function clampEnvironmentsForExhaustedWallet(
     changed.push({
       environment: updated as PublishedEnvironmentRow,
       settings: scaleSettingsOf(updated as PublishedEnvironmentRow),
-      paused: pauseDue,
+      paused: pauseDue || alreadyPaused,
+      scaleDirty: true,
     })
   }
   return changed

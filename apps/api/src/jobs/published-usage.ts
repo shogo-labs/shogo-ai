@@ -207,6 +207,24 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
       let refused = 0
       let restored = 0
 
+      // Run the refusal state machine end to end: write the clamp, push the
+      // scale, and (re-)write the edge marker. Called on the transition AND on
+      // every later tick of the same stretch, because both the grace-period
+      // pause and a marker whose KV write failed are only healed by the next
+      // tick that runs it (SHO-670 QA D1).
+      const clampRefused = async (projectId: string, refusedSince?: Date | null) => {
+        const changes = await applyExhaustedWalletClamp(projectId, { refusedSince, now })
+        clamped += changes.filter((c) => c.scaleDirty).length
+        const notApplied = changes.filter((c) => c.scaleDirty && !c.applied)
+        if (notApplied.length > 0) {
+          console.error(
+            `[published-usage] clamp persisted but NOT applied for ${projectId}: ` +
+              notApplied.map((c) => c.environment.name).join(', '),
+          )
+        }
+        return changes
+      }
+
       const seen = new Set<string>()
       for (const [environmentId, rows] of byEnv) {
         seen.add(environmentId)
@@ -250,6 +268,10 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
           const probe = await checkUsageBalance(project.workspaceId, billedUsd, memberId)
           if (!probe.ok) {
             refused++
+            // Still run the state machine: this is the tick that may reach the
+            // end of the grace period (pause the site) or repair a paused marker
+            // whose KV write failed last hour.
+            await clampRefused(env.projectId)
             continue
           }
         }
@@ -280,18 +302,7 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
             // The stretch started at the OLDEST unbilled minute, not now: that is
             // when charging really began to fail, so the grace period is honest
             // about how long the owner has been unpaid.
-            const changes = await applyExhaustedWalletClamp(env.projectId, {
-              refusedSince: rows[0]?.minute ?? now,
-              now,
-            })
-            clamped += changes.length
-            const notApplied = changes.filter((c) => !c.applied)
-            if (notApplied.length > 0) {
-              console.error(
-                `[published-usage] clamp persisted but NOT applied for ${env.projectId}: ` +
-                  notApplied.map((c) => c.environment.name).join(', '),
-              )
-            }
+            await clampRefused(env.projectId, rows[0]?.minute ?? now)
           }
           console.warn(
             `[published-usage] charge refused for ${env.projectId}/${env.name} ` +
@@ -334,7 +345,12 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         if (!project?.workspaceId) continue
         const memberId = await getProjectOwnerUserId(env.projectId).catch(() => 'system')
         const probe = await checkUsageBalance(project.workspaceId, 0, memberId)
-        if (!probe.ok) continue
+        if (!probe.ok) {
+          // Still refused and nothing left to charge: this tick is the only
+          // thing that can re-assert a paused marker whose KV write failed.
+          await clampRefused(env.projectId)
+          continue
+        }
         const back = await applyWalletRestore(env.projectId)
         if (back.length > 0) restored++
       }

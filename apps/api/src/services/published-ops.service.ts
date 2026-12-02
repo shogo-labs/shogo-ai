@@ -270,19 +270,32 @@ export async function getEnvironmentLogs(
  * until the paused marker is written. A refused site keeps no warm pod; once the
  * unpaid stretch outlives the grace period, its subdomain — and every custom
  * hostname, which the Worker resolves to that subdomain — serves the "paused,
- * billing" page instead of the app. Returns the environments that were written.
+ * billing" page instead of the app. An already-paused site is reported on every
+ * tick with `scaleDirty: false`, so the marker is re-asserted until a write
+ * succeeds instead of the row being "paused" on paper only (QA D1).
  */
+export interface WalletClampResult {
+  environment: PublishedEnvironmentRow
+  settings: PublishedScaleSettings
+  /** The scale reached Knative (false on a marker-only tick, or when it failed). */
+  applied: boolean
+  /** The row was rewritten; `false` means this tick only re-asserted the marker. */
+  scaleDirty: boolean
+}
+
 export async function applyExhaustedWalletClamp(
   projectId: string,
   opts: { refusedSince?: Date | null; now?: Date } = {},
-): Promise<Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }>> {
+): Promise<WalletClampResult[]> {
   const changed = await clampEnvironmentsForExhaustedWallet(projectId, opts)
   if (changed.length === 0) return []
   const k8s = isKubernetes()
-  const results: Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }> = []
+  const results: WalletClampResult[] = []
   for (const change of changed) {
     let applied = false
-    if (k8s) {
+    // A tick that only re-asserts the paused marker has no new scale to push:
+    // the row was already at 0/1 and Knative already knows it.
+    if (k8s && change.scaleDirty) {
       try {
         const mgr = await manager()
         await mgr.setPublishedScale(projectId, change.settings, change.environment.name as PublishedEnvironmentName)
@@ -300,11 +313,16 @@ export async function applyExhaustedWalletClamp(
       const marked = await setPublishedPaused(change.environment.subdomain)
       if (!marked) {
         console.warn(
-          `[published-ops] ${projectId}/${change.environment.name} is paused but the edge marker could not be written`,
+          `[published-ops] ${projectId}/${change.environment.name} is paused but the edge marker could not be written (retrying next tick)`,
         )
       }
     }
-    results.push({ environment: change.environment, settings: change.settings, applied })
+    results.push({
+      environment: change.environment,
+      settings: change.settings,
+      applied,
+      scaleDirty: change.scaleDirty,
+    })
   }
   return results
 }
@@ -548,8 +566,11 @@ export async function deleteEnvironment(
     await mgr.deletePublishedDomainMapping(env.subdomain).catch(() => {})
   }
   try {
-    const { clearServerBackedFlag } = await import('../lib/cloudflare-server-backed-kv')
+    const { clearServerBackedFlag, clearPublishedPaused } = await import('../lib/cloudflare-server-backed-kv')
     await clearServerBackedFlag(env.subdomain)
+    // The paused marker shares that namespace: a deleted environment must not
+    // leave a 503 in front of a subdomain the project can stage again (QA D2).
+    await clearPublishedPaused(env.subdomain)
   } catch {
     // Edge KV is best-effort; the row removal is what matters.
   }

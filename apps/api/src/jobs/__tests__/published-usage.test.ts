@@ -503,7 +503,12 @@ describe('runPublishedUsageBill', () => {
     expect(checkBalanceCalls).toHaveLength(1)
     expect(pendingRows[0].billedAt).toBeNull()
     expect(s.refused).toBe(1)
-    expect(s.clamped).toBe(0)
+    // …but the state machine still runs: this is the tick that reaches the end
+    // of the grace period, and the one that retries a paused marker whose KV
+    // write failed (SHO-670 QA D1). It must not backdate a new stretch.
+    expect(clampCalls).toHaveLength(1)
+    expect(clampCalls[0].projectId).toBe('p-a')
+    expect(clampCalls[0].opts.refusedSince).toBeUndefined()
   })
 
   it('a successful charge mid-stretch pays the backlog and restores the site', async () => {
@@ -568,6 +573,10 @@ describe('runPublishedUsageBill', () => {
     expect(consumeCalls).toHaveLength(0)
     expect(checkBalanceCalls).toHaveLength(24)
     expect(refuseResults.every((r) => r.refused === 1)).toBe(true)
+    // The clamp ran on every tick, so the grace period is evaluated and an
+    // unpaused site pauses the hour it is due — and a failed marker write is
+    // re-attempted the next hour (QA D1).
+    expect(clampCalls).toHaveLength(24)
     expect(pendingRows.every((r) => r.billedAt === null)).toBe(true)
     expect(restoreCalls).toHaveLength(0)
 
