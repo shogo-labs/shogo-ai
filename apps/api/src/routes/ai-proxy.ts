@@ -54,6 +54,11 @@ import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from '../lib/internal-proxy-co
 import { isModelAccessibleForWorkspace } from '../lib/model-access'
 import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
 import {
+  describeProviderError,
+  isRetryableProviderError,
+  parseProviderErrorBody,
+} from '../lib/provider-error'
+import {
   resolveVisibleModelsForWorkspace,
   isModelProviderConfigured,
 } from '../services/visible-models.service'
@@ -7586,7 +7591,7 @@ export function aiProxyRoutes() {
 
       // ── Cloud routing: OpenAI models (convert Anthropic → OpenAI format) ──
       if (resolvedModelConfig && resolvedModelConfig.provider === 'openai') {
-        const openaiApiKey = process.env.OPENAI_API_KEY
+        const openaiApiKey = getNativeProviderApiKeySync('openai')
         if (!openaiApiKey) {
           capture?.recordResponse({
             status: 503,
@@ -10068,7 +10073,7 @@ export function aiProxyRoutes() {
         )
       }
 
-      const openaiKey = process.env.OPENAI_API_KEY
+      const openaiKey = getNativeProviderApiKeySync('openai')
       if (!openaiKey) {
         return c.json(
           { error: { message: 'OpenAI is not configured on this server (required for audio transcription).', type: 'server_error', code: 'provider_not_configured' } },
@@ -10112,8 +10117,36 @@ export function aiProxyRoutes() {
       })
 
       if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`OpenAI transcription error (${response.status}): ${errorText}`)
+        // The provider's own type/code is the difference between "try again in
+        // a minute" and "this key is dead": a 429 billing_not_active used to
+        // reach clients as a 429 (retry me) with OpenAI's raw body attached
+        // (SHO-664).
+        const info = parseProviderErrorBody(await response.text().catch(() => ''))
+        console.error(`[AI Proxy] Transcription error: openai ${describeProviderError(response.status, info)}`)
+        capture?.finish({ errorType: 'transcription_error' })
+        if (!isRetryableProviderError(response.status, info)) {
+          return c.json(
+            {
+              error: {
+                message: 'Audio transcription is temporarily unavailable on this server.',
+                type: 'server_error',
+                code: 'provider_unavailable',
+              },
+            },
+            503
+          )
+        }
+        const status = response.status === 429 ? 429 : response.status >= 500 ? 502 : 500
+        return c.json(
+          {
+            error: {
+              message: `Transcription provider error (${response.status})`,
+              type: 'server_error',
+              code: 'transcription_error',
+            },
+          },
+          status
+        )
       }
 
       const result = await response.json() as {
