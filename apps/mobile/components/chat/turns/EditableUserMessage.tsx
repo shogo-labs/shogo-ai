@@ -27,7 +27,6 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  ActivityIndicator,
   View,
   Pressable,
   Text,
@@ -561,7 +560,7 @@ export const EditableUserMessage = memo(function EditableUserMessage({
           ) : null}
           {busy ? (
             <View className="mt-1 pr-2">
-              <ActivityIndicator size="small" />
+              <Spinner size="small" />
             </View>
           ) : null}
           {revertedNote ? (
