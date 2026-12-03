@@ -24,10 +24,12 @@ mock.module('../../../hooks/useActiveWorkspace', () => ({
   useActiveWorkspace: () => ({ id: 'ws-desk-1', name: 'Local User Personal' }),
 }))
 // This screen is the desktop's: a move runs on the machine that holds the files,
-// so the flow is only offered in local mode (SHO-682).
+// so the flow is only offered in local mode (SHO-682). The cloud-web case below
+// flips this off, which is the whole point of the gate.
+let localMode = true
 mock.module('../../../lib/platform-config', () => ({
-  usePlatformConfig: () => ({ localMode: true }),
-  isLocalMode: () => true,
+  usePlatformConfig: () => ({ localMode }),
+  isLocalMode: () => localMode,
 }))
 mock.module('../../../hooks/useCloudSession', () => ({
   useCloudSession: () => ({
@@ -110,6 +112,7 @@ afterEach(() => {
   cleanup()
   planCalls.length = 0
   lists = options
+  localMode = true
 })
 
 describe('SHO-631: Settings → Move workspace → an existing workspace', () => {
@@ -224,5 +227,18 @@ describe('SHO-631: Settings → Move workspace → an existing workspace', () =>
 
     await screen.findByText(/The other side refused .*HTTP 401/)
     expect(screen.queryByText(/No cloud workspace you own or administer was found/)).toBeNull()
+  })
+
+  test('on cloud web the card says where a move runs instead of offering a flow that cannot', async () => {
+    localMode = false
+    render(createElement(WorkspaceMoveSection))
+    await screen.findByText('Move workspace')
+
+    // A move starts on the machine that holds the files and the cloud cannot
+    // reach it, so cloud web must not offer the picker at all (SHO-682).
+    expect(screen.getByText(/runs in Shogo Desktop/)).toBeTruthy()
+    expect(screen.queryByText('An existing workspace')).toBeNull()
+    expect(screen.queryByText('Cloud → Desktop')).toBeNull()
+    expect(screen.queryByText('Review what will move')).toBeNull()
   })
 })
