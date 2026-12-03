@@ -5,6 +5,7 @@ import {
   calculateLiveTokenCost,
   getAvailableModels,
   getLivePricing,
+  getModelDollarCosts,
   getModelEntry,
   getModelKind,
   isLiveModel,
@@ -75,17 +76,51 @@ describe('live model catalog', () => {
     const audioOutPerMinute = (1_500 / 1_000_000) * pricing!.audioOutPerMillion
     expect(audioInPerMinute).toBeCloseTo(0.0045, 6)
     expect(audioOutPerMinute).toBeCloseTo(0.018, 6)
+    // Text output is Google's $4.50/1M — the bucket thinking tokens bill into,
+    // so a wrong number here charges every session below cost (SHO-680).
+    expect(pricing!.textInPerMillion).toBe(0.75)
+    expect(pricing!.textOutPerMillion).toBe(4.5)
+  })
+
+  test('the dollar-cost table the seeder reads matches the live card', () => {
+    // `seed-db-models.ts` writes `outputPerMillion` from this table, so a stale
+    // number here reverts a hand-corrected `model_definitions` row on reseed.
+    expect(getModelDollarCosts('gemini-4-live').outputPerMillion).toBe(4.5)
+    expect(getModelDollarCosts('gemini-4-live').inputPerMillion).toBe(0.75)
+  })
+
+  test('every token-billed live model seeds the text buckets the meter charges', () => {
+    // SHO-680: `gemini-4-live` shipped `textOutPerMillion: 3.00` against
+    // Google's $4.50, so the meter billed every text and thinking token 20%
+    // below cost and the seeded `model_definitions` row repeated the number.
+    // These two tables must agree for every token-billed live model, not just
+    // the one this card fixed: the row's input/output is display, the live card
+    // is the bill, and a seeded row that disagrees misleads whoever corrects it.
+    const tokenBilled = Object.keys(MODEL_CATALOG).filter((id) => isLiveModel(id) && getLivePricing(id))
+    expect(tokenBilled).toContain('gemini-4-live')
+    for (const id of tokenBilled) {
+      const pricing = getLivePricing(id)!
+      const costs = getModelDollarCosts(getModelEntry(id)!.billingModel)
+      expect({ id, textIn: costs.inputPerMillion, textOut: costs.outputPerMillion }).toEqual({
+        id,
+        textIn: pricing.textInPerMillion,
+        textOut: pricing.textOutPerMillion,
+      })
+    }
   })
 
   test('calculateLiveTokenCost prices each modality separately', () => {
-    // 1M of each bucket: audio 3 + 12, text 0.75 + 3.
+    // 1M of each bucket: audio 3 + 12, text in 0.75, text out 4.50.
     expect(calculateLiveTokenCost('gemini-4-live', {
       audioInTokens: 1_000_000,
       audioOutTokens: 1_000_000,
       textInTokens: 1_000_000,
       textOutTokens: 1_000_000,
-    })).toBeCloseTo(18.75, 6)
-    expect(calculateLiveTokenCost('gemini-4-live', { textOutTokens: 1_000 })).toBeCloseTo(0.003, 9)
+    })).toBeCloseTo(20.25, 6)
+    expect(calculateLiveTokenCost('gemini-4-live', { textOutTokens: 1_000 })).toBeCloseTo(0.0045, 9)
+    // A session that emits 1M output-text tokens (thinking included) costs its
+    // full $4.50 — not the $3.00 that billed 20% under cost.
+    expect(calculateLiveTokenCost('gemini-4-live', { textOutTokens: 1_000_000 })).toBeCloseTo(4.5, 9)
     expect(calculateLiveTokenCost('gemini-4-live', {})).toBe(0)
     // A per-minute model has no token prices.
     expect(calculateLiveTokenCost('gpt-live-1', { audioInTokens: 1_000_000 })).toBe(0)
