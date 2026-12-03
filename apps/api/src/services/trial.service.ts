@@ -17,6 +17,7 @@
 
 import type Stripe from 'stripe'
 import { prisma } from '../lib/prisma'
+import { checkoutAttributionMetadata } from '../lib/signup-attribution'
 import {
   TRIAL_ELIGIBLE_PLANS,
   TRIAL_MAX_SEATS,
@@ -345,15 +346,35 @@ export async function buildCheckoutTrialFields(params: {
     const seats = Math.max(1, Math.floor(Number(params.metadata?.seats) || 1))
     if (seats > TRIAL_MAX_SEATS) throw new TrialSeatLimitError(seats)
   }
+  // Where the account came from (SHO-683): funnel letter, `ph_did` and the
+  // UTMs, so Stripe itself can say which funnel produced this trial or sale.
+  // Spread first everywhere below: attribution never overrides a key the
+  // checkout route, the trial or an affiliate already set.
+  const attribution = await checkoutAttributionMetadata(params.userId)
   const trial = trialCheckoutParams(eligible ? TRIAL_PERIOD_DAYS : 0, {
+    ...attribution,
     ...params.metadata,
     ...(affiliate.subscription_data?.metadata ?? {}),
   })
-  const subscriptionData = affiliate.subscription_data || trial.subscription_data
-    ? { ...(affiliate.subscription_data ?? {}), ...(trial.subscription_data ?? {}) }
+  const subscriptionMetadata = {
+    ...attribution,
+    // A paid checkout had no subscription metadata at all before this; when we
+    // create it, name the workspace and plan there too, because that is what a
+    // webhook reads — a trial's subscription metadata already carries them.
+    ...(Object.keys(attribution).length ? params.metadata : {}),
+    ...(affiliate.subscription_data?.metadata ?? {}),
+    ...(trial.subscription_data?.metadata ?? {}),
+  }
+  const subscriptionData = affiliate.subscription_data || trial.subscription_data || Object.keys(attribution).length
+    ? {
+        ...(affiliate.subscription_data ?? {}),
+        ...(trial.subscription_data ?? {}),
+        ...(Object.keys(subscriptionMetadata).length && { metadata: subscriptionMetadata }),
+      }
     : undefined
   return {
     metadata: {
+      ...attribution,
       ...params.metadata,
       ...(affiliate.metadata ?? {}),
       ...(trial.metadata ?? {}),

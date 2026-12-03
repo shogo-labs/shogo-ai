@@ -11,19 +11,23 @@
 import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test'
 
 const upsert = mock(() => Promise.resolve({ id: 'attr-1' }))
+const findUnique = mock((): Promise<any> => Promise.resolve(null))
 
 mock.module('../prisma', () => ({
-  prisma: { signupAttribution: { upsert } },
+  prisma: { signupAttribution: { upsert, findUnique } },
 }))
 
 const {
   parseUtmCookie,
   attributionFromCookieHeader,
   recordSignupAttribution,
+  checkoutAttributionMetadata,
 } = await import('../signup-attribution')
 
 beforeEach(() => {
   upsert.mockClear()
+  findUnique.mockClear()
+  findUnique.mockImplementation(() => Promise.resolve(null))
 })
 
 describe('parseUtmCookie', () => {
@@ -525,5 +529,127 @@ describe('recordSignupAttribution → Meta consent gate (SHO-635)', () => {
     await settle()
 
     expect(metaCalls).toHaveLength(1)
+  })
+})
+
+/**
+ * The funnel letter (SHO-683). It is written once, at sign-up, onto the row
+ * that is never cleared, and read back for every Stripe checkout.
+ */
+describe('recordSignupAttribution → sign-up intent tag', () => {
+  const intentCookie = (intent: string) =>
+    `__shogo_intent=${encodeURIComponent(JSON.stringify({ intent }))}`
+
+  test('a funnel sign-up stores its intent tag on the row', async () => {
+    await recordSignupAttribution({
+      userId: 'user-funnel-b',
+      cookieHeader: `theme=dark; ${intentCookie('funnel_b')}`,
+      method: 'credential',
+    })
+
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create.signupIntentTag).toBe('funnel_b')
+  })
+
+  test('an intent cookie without a tag, or a malformed one, stores null and still writes the row', async () => {
+    const headers = [
+      `__shogo_intent=${encodeURIComponent(JSON.stringify({ plan: 'business' }))}`,
+      '__shogo_intent={not json',
+      '__shogo_intent=',
+      '',
+    ]
+    for (const [index, cookieHeader] of headers.entries()) {
+      upsert.mockClear()
+      await recordSignupAttribution({ userId: `user-no-tag-${index}`, cookieHeader, method: 'credential' })
+      const call = upsert.mock.calls[0]![0] as any
+      expect(call.create.signupIntentTag).toBeNull()
+      expect(call.create.sourceTag).toBe('direct')
+    }
+  })
+
+  test('the sanitized tag is what is stored, never the raw cookie text', async () => {
+    await recordSignupAttribution({
+      userId: 'user-funnel-dirty',
+      cookieHeader: intentCookie('funnel-a/$weird value'),
+      method: 'credential',
+    })
+
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create.signupIntentTag).toBe('funnel-aweirdvalue')
+  })
+
+  test('a Google sign-up (the OAuth callback) stores the tag too', async () => {
+    await recordSignupAttribution({
+      userId: 'user-funnel-c',
+      cookieHeader: intentCookie('funnel_c'),
+      method: 'social',
+    })
+
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create.signupIntentTag).toBe('funnel_c')
+  })
+})
+
+describe('checkoutAttributionMetadata', () => {
+  const row = {
+    signupIntentTag: 'funnel_b',
+    posthogDistinctId: 'ph_did_1',
+    utmSource: 'meta',
+    utmCampaign: 'fun-b',
+    sourceTag: 'facebook-ads',
+  }
+
+  test('returns the funnel letter, the raw tag and the join keys', async () => {
+    findUnique.mockImplementation(() => Promise.resolve(row))
+
+    expect(await checkoutAttributionMetadata('user-1')).toEqual({
+      intentTag: 'funnel_b',
+      funnel: 'b',
+      phDid: 'ph_did_1',
+      utmSource: 'meta',
+      utmCampaign: 'fun-b',
+      sourceTag: 'facebook-ads',
+    })
+    expect((findUnique.mock.calls[0]![0] as any).where).toEqual({ userId: 'user-1' })
+  })
+
+  test('a tag that is not a funnel has no `funnel` key', async () => {
+    findUnique.mockImplementation(() =>
+      Promise.resolve({ signupIntentTag: 'hero_prompt', posthogDistinctId: null, utmSource: null, utmCampaign: null, sourceTag: 'direct' }),
+    )
+
+    expect(await checkoutAttributionMetadata('user-2')).toEqual({
+      intentTag: 'hero_prompt',
+      sourceTag: 'direct',
+    })
+  })
+
+  test('a bare `funnel_` is a tag, not a funnel letter', async () => {
+    findUnique.mockImplementation(() =>
+      Promise.resolve({ signupIntentTag: 'funnel_', posthogDistinctId: null, utmSource: null, utmCampaign: null, sourceTag: null }),
+    )
+
+    expect(await checkoutAttributionMetadata('user-3')).toEqual({ intentTag: 'funnel_' })
+  })
+
+  test('values are clipped to Stripe\'s 500-character limit', async () => {
+    findUnique.mockImplementation(() =>
+      Promise.resolve({ signupIntentTag: `funnel_${'a'.repeat(600)}`, posthogDistinctId: null, utmSource: null, utmCampaign: null, sourceTag: null }),
+    )
+
+    const out = await checkoutAttributionMetadata('user-4')
+    expect(out.funnel).toHaveLength(500)
+    expect(out.intentTag).toHaveLength(500)
+  })
+
+  test('no user, no row, or a failed read is {}, never a throw', async () => {
+    expect(await checkoutAttributionMetadata(undefined)).toEqual({})
+    expect(await checkoutAttributionMetadata(null)).toEqual({})
+    expect(findUnique).not.toHaveBeenCalled()
+
+    expect(await checkoutAttributionMetadata('user-5')).toEqual({})
+
+    findUnique.mockImplementation(() => Promise.reject(new Error('db down')))
+    expect(await checkoutAttributionMetadata('user-6')).toEqual({})
   })
 })

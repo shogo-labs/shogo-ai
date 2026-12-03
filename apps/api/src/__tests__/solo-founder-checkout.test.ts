@@ -115,4 +115,34 @@ describe('AC1 checkout session params', () => {
     expect(p.client_reference_id).toBe('aff_42')
     expect(p.customer_creation).toBe('always')
   })
+
+  // SHO-683: the route merges the sign-up attribution into `metadata` before
+  // calling this builder, so the funnel arm has to land on the session and on
+  // the subscription for the Solo Founder checkout too.
+  test('sign-up attribution keys land on the session and the subscription', () => {
+    const attribution = {
+      funnel: 'b',
+      intentTag: 'funnel_b',
+      phDid: 'ph_did_1',
+      utmSource: 'meta',
+      utmCampaign: 'fun-b',
+      sourceTag: 'facebook-ads',
+    }
+    const p = params({
+      metadata: {
+        workspaceId: 'ws-1',
+        planId: 'business',
+        billingInterval: 'annual',
+        seats: '1',
+        offer: SOLO_FOUNDER_OFFER,
+        ...attribution,
+      },
+    })
+
+    expect(p.metadata).toMatchObject(attribution)
+    expect(p.subscription_data?.metadata).toMatchObject(attribution)
+    // The offer's own keys survive the merge.
+    expect(p.subscription_data?.metadata?.offer).toBe(SOLO_FOUNDER_OFFER)
+    expect(p.subscription_data?.metadata?.workspaceId).toBe('ws-1')
+  })
 })
