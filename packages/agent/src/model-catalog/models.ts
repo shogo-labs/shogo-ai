@@ -820,7 +820,10 @@ export const MODEL_CATALOG = {
   // Billed from Gemini's own `usageMetadata`, not by the minute: Google
   // charges audio in/out and text in/out separately, and thinking tokens bill
   // as text output. Audio tokens run at 25/sec, so these rates work out to
-  // ~$0.0045/min audio in and $0.018/min audio out.
+  // ~$0.0045/min audio in and $0.018/min audio out. Text output — including
+  // `thoughtsTokenCount` — is $4.50/1M on Google's published card
+  // (ai.google.dev/gemini-api/docs/pricing), the single most expensive bucket
+  // a voice session can reach, so it must never be priced below that.
   'gemini-4-live': {
     id: 'gemini-4-live',
     provider: 'google',
@@ -838,7 +841,7 @@ export const MODEL_CATALOG = {
       audioInPerMillion: 3.00,
       audioOutPerMillion: 12.00,
       textInPerMillion: 0.75,
-      textOutPerMillion: 3.00,
+      textOutPerMillion: 4.50,
     },
     description: 'Full-duplex Gemini voice with interruption handling, function calls and Google Search.',
   },

@@ -39,7 +39,7 @@ const STATIC_GEMINI_LIVE = {
   kind: 'live',
   billingModel: 'gemini-4-live',
   maxOutputTokens: 0,
-  livePricing: { audioInPerMillion: 3, audioOutPerMillion: 12, textInPerMillion: 0.75, textOutPerMillion: 3 },
+  livePricing: { audioInPerMillion: 3, audioOutPerMillion: 12, textInPerMillion: 0.75, textOutPerMillion: 4.5 },
 }
 
 const STATIC_GPT_LIVE_11 = {

@@ -60,17 +60,20 @@ interface Probe {
   isLoading: boolean
   /** What the provider reported to `onUserChanged`. */
   reported: Array<AuthUser | null>
+  /** Ask the provider to re-read the session, like a page or the IDE embed does. */
+  refresh: () => Promise<void>
 }
 
 async function renderProvider(
   authClient: any,
   props: { cachedUser?: () => AuthUser | null; settle?: boolean } = {},
 ): Promise<Probe> {
-  const probe: Probe = { user: null, isLoading: true, reported: [] }
+  const probe: Probe = { user: null, isLoading: true, reported: [], refresh: async () => {} }
   function Snapshot() {
     const auth = useAuth()
     probe.user = auth.user
     probe.isLoading = auth.isLoading
+    probe.refresh = auth.refreshSession
     return null
   }
   render(
@@ -179,5 +182,56 @@ describe('AuthProvider with the device session', () => {
 
     await waitFor(() => expect(probe.reported).toContainEqual(CACHED))
     expect(probe.reported).toContainEqual(USER)
+  })
+})
+
+/**
+ * A refresh is not a fresh launch: the provider already holds a signed-in user,
+ * so only a definite answer may take them away. The desktop calls this after
+ * local auto-sign-in, which is exactly when a busy API could fail to answer
+ * (SHO-682: the reported "opening this page signed me out").
+ */
+describe('AuthProvider refreshSession', () => {
+  const signedIn = async (refreshAnswer: SessionAnswer) => {
+    const client = fakeAuthClient([{ kind: 'user', user: USER }, refreshAnswer])
+    const probe = await renderProvider(client)
+    await waitFor(() => expect(probe.user).toEqual(USER))
+    return probe
+  }
+
+  it('a dropped connection keeps the signed-in user', async () => {
+    const probe = await signedIn({ kind: 'throws', error: new Error('offline') })
+
+    await act(async () => { await probe.refresh() })
+    expect(probe.user).toEqual(USER)
+  })
+
+  it('a 5xx keeps the signed-in user', async () => {
+    const probe = await signedIn({ kind: 'error', error: { status: 503 } })
+
+    await act(async () => { await probe.refresh() })
+    expect(probe.user).toEqual(USER)
+  })
+
+  it('a 401 signs the user out', async () => {
+    const probe = await signedIn({ kind: 'error', error: { status: 401 } })
+
+    await act(async () => { await probe.refresh() })
+    expect(probe.user).toBeNull()
+  })
+
+  it('a clean "no session" signs the user out', async () => {
+    const probe = await signedIn({ kind: 'signed-out' })
+
+    await act(async () => { await probe.refresh() })
+    expect(probe.user).toBeNull()
+  })
+
+  it('a signed-in answer replaces the user', async () => {
+    const renamed = { ...USER, name: 'Renamed' }
+    const probe = await signedIn({ kind: 'user', user: renamed })
+
+    await act(async () => { await probe.refresh() })
+    expect(probe.user).toEqual(renamed)
   })
 })

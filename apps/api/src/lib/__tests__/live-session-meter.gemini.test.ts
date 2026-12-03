@@ -6,16 +6,29 @@
  *   bun test apps/api/src/lib/__tests__/live-session-meter.gemini.test.ts
  */
 
-import { describe, expect, test, mock } from 'bun:test'
+import { beforeEach, describe, expect, test, mock } from 'bun:test'
+
+const meterRows = new Map<string, any>()
+const updates: Array<{ where: any; data: any }> = []
+const debits: any[] = []
 
 // The meter module reaches the whole API graph through its imports; only the
 // pieces this test drives are worth loading.
 mock.module('../prisma', () => ({
   prisma: {
     liveSessionMeter: {
-      findUnique: async () => null,
-      updateMany: async () => ({ count: 0 }),
-      upsert: async () => ({}),
+      findUnique: async ({ where }: any) => meterRows.get(where.sessionId) ?? null,
+      updateMany: async ({ where, data }: any) => {
+        updates.push({ where, data })
+        const row = meterRows.get(where.sessionId)
+        const matches = !!row && (where.billed === undefined || row.billed === where.billed)
+        if (row && matches) Object.assign(row, data)
+        return { count: matches ? 1 : 0 }
+      },
+      upsert: async ({ where, create }: any) => {
+        if (!meterRows.has(where.sessionId)) meterRows.set(where.sessionId, { ...create, billed: false })
+        return meterRows.get(where.sessionId)
+      },
     },
   },
 }))
@@ -23,15 +36,20 @@ mock.module('../prisma', () => ({
 mock.module('../../routes/ai-proxy', () => ({ recordUsage: () => {} }))
 
 mock.module('../../services/billing-runtime', () => ({
-  consumeUsage: async () => ({ success: true }),
+  consumeUsage: async (input: any) => {
+    debits.push(input)
+    return { success: true }
+  },
 }))
 
+// The catalog's `gemini-4-live` card: $0.75 text in, $4.50 text out (thinking
+// included), $3.00 audio in, $12.00 audio out — Google's published rates.
 const GEMINI_ENTRY = {
   id: 'gemini-4-live',
   provider: 'google',
   apiModel: 'gemini-4-live',
   kind: 'live',
-  livePricing: { audioInPerMillion: 3, audioOutPerMillion: 12, textInPerMillion: 0.75, textOutPerMillion: 3 },
+  livePricing: { audioInPerMillion: 3, audioOutPerMillion: 12, textInPerMillion: 0.75, textOutPerMillion: 4.5 },
 }
 
 // `mock.module` is process-wide in bun, so this stub covers every export the
@@ -119,14 +137,14 @@ describe('geminiTokensFromUsage', () => {
 })
 
 describe('observeGeminiEvent', () => {
+  beforeEach(() => {
+    meterRows.clear()
+    updates.length = 0
+    debits.length = 0
+  })
+
   test('accumulates a session and writes the running cost while unbilled', async () => {
     const { observeGeminiEvent } = await import('../live-session-meter')
-    const { prisma } = await import('../prisma')
-    const updated: any[] = []
-    ;(prisma as any).liveSessionMeter.updateMany = async (args: any) => {
-      updated.push(args)
-      return { count: 1 }
-    }
     const context = {
       sessionId: 'glive_1',
       tokenPayload: { projectId: 'p', workspaceId: 'w', type: 'ai-proxy', iat: 0, exp: 0 } as any,
@@ -154,9 +172,71 @@ describe('observeGeminiEvent', () => {
     // The second turn's prompt reports no modality details, so those 1M input
     // tokens bill as text ($0.75); the response audio adds $12.
     expect(context.liveRawUsd).toBeCloseTo(15.75, 6)
-    expect(updated).toHaveLength(2)
-    expect(updated[1].where).toEqual({ sessionId: 'glive_1', billed: false })
-    expect(updated[1].data.seconds).toBeGreaterThan(50)
+    expect(updates).toHaveLength(2)
+    expect(updates[1].where).toEqual({ sessionId: 'glive_1', billed: false })
+    expect(updates[1].data.seconds).toBeGreaterThan(50)
+  })
+
+  test('bills a mixed session at the published per-modality rates', async () => {
+    const { observeGeminiEvent } = await import('../live-session-meter')
+    const context = {
+      sessionId: 'glive_mixed',
+      tokenPayload: { projectId: 'p', workspaceId: 'w', type: 'ai-proxy', iat: 0, exp: 0 } as any,
+      model: 'gemini-4-live',
+      transport: 'websocket' as const,
+      responseIds: new Set<string>(),
+      startedAtMs: Date.now(),
+    }
+    // One turn carrying 1M of every bucket, with thinking reported separately
+    // (it bills as text output). audio in 3 + audio out 12 + text in 0.75 +
+    // text out 4.50 = 20.25.
+    await observeGeminiEvent(context, JSON.stringify({
+      usageMetadata: {
+        promptTokenCount: 2_000_000,
+        promptTokensDetails: [
+          { modality: 'AUDIO', tokenCount: 1_000_000 },
+          { modality: 'TEXT', tokenCount: 1_000_000 },
+        ],
+        responseTokenCount: 2_000_000,
+        responseTokensDetails: [
+          { modality: 'AUDIO', tokenCount: 1_000_000 },
+          { modality: 'TEXT', tokenCount: 1_000_000 },
+        ],
+        thoughtsTokenCount: 0,
+      },
+    }))
+    expect(context.liveRawUsd).toBeCloseTo(20.25, 6)
+  })
+
+  test('a 1M-token thinking turn costs Google\'s $4.50, not the old $3.00', async () => {
+    const { observeGeminiEvent } = await import('../live-session-meter')
+    const { ensureLiveSessionMeter, finalizeLiveSessionMeter } = await import('../live-session-meter')
+    const { MARKUP_MULTIPLIER } = await import('../usage-cost')
+    const context = {
+      sessionId: 'glive_thoughts',
+      tokenPayload: { projectId: 'p', workspaceId: 'w', userId: 'm', type: 'ai-proxy', iat: 0, exp: 0 } as any,
+      model: 'gemini-4-live',
+      transport: 'websocket' as const,
+      responseIds: new Set<string>(),
+      startedAtMs: Date.now() - 30_000,
+    }
+    await ensureLiveSessionMeter(context)
+    await observeGeminiEvent(context, JSON.stringify({
+      usageMetadata: {
+        promptTokenCount: 0,
+        responseTokenCount: 0,
+        thoughtsTokenCount: 1_000_000,
+      },
+    }))
+    // Thinking tokens bill as text output: 1M at $4.50/1M.
+    expect(context.liveRawUsd).toBeCloseTo(4.5, 6)
+
+    await finalizeLiveSessionMeter(context, { confirmed: true, seconds: 30 })
+    expect(debits).toHaveLength(1)
+    expect(debits[0].rawUsd).toBeCloseTo(4.5, 6)
+    // Billed at the 1.20 markup: $5.40, not the $3.60 the old rate produced.
+    expect(debits[0].billedUsd).toBeCloseTo(5.4, 6)
+    expect(debits[0].billedUsd).toBeCloseTo(debits[0].rawUsd * MARKUP_MULTIPLIER, 6)
   })
 
   test('ignores frames without usageMetadata', async () => {

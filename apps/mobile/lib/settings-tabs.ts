@@ -49,6 +49,12 @@ export type SettingsTabDefinition = {
   label: string;
   Icon: LucideIcon;
   group: SettingsTabGroup;
+  /**
+   * One line under the tab's title, drawn by the Settings header. It exists so a
+   * screen does not have to draw a second heading and blurb of its own under a
+   * header that already names it (SHO-682).
+   */
+  description?: string;
   cloudOnly?: boolean;
   localOnly?: boolean;
   /** Only shown when running inside the Electron desktop shell — regardless
@@ -78,7 +84,14 @@ export const SETTINGS_TABS: readonly SettingsTabDefinition[] = [
   },
   { id: "integrations", label: "Integrations", Icon: Plug, group: "settings" },
   { id: "automations", label: "Automations", Icon: Zap, group: "settings" },
-  { id: "data", label: "Backup & export", Icon: Server, group: "settings" },
+  {
+    id: "data",
+    label: "Backup & export",
+    Icon: Server,
+    group: "settings",
+    description:
+      "Download everything that belongs to this workspace as one archive, restore one, or move the workspace to the other side without an archive at all.",
+  },
   { id: "disk", label: "Disk", Icon: HardDrive, group: "settings" },
   {
     id: "remote-control",

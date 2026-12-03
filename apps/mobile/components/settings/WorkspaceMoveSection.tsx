@@ -14,9 +14,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Platform, Pressable, View } from 'react-native'
+import { Pressable, View } from 'react-native'
 import { observer } from 'mobx-react-lite'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
+import { useCloudSession } from '../../hooks/useCloudSession'
+import { usePlatformConfig } from '../../lib/platform-config'
 import { useDomainHttp } from '../../contexts/domain'
 import { api } from '../../lib/api'
 import { Button, Card, CardContent } from '@shogo/shared-ui/primitives'
@@ -97,6 +99,9 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
   const workspace = useActiveWorkspace()
   const http = useDomainHttp()
   const workspaceId = workspace?.id
+  const { localMode } = usePlatformConfig()
+  const cloudSession = useCloudSession()
+  const [signingIn, setSigningIn] = useState(false)
 
   const [direction, setDirection] = useState<Direction>(initial?.direction ?? 'desktop_to_cloud')
   const [destination, setDestination] = useState<'new' | 'existing'>(
@@ -120,11 +125,14 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
       limitBytes: number | null
       kind: string
     }>
+    /** Set when the destination list could not be looked up (SHO-682). */
+    targetsError: { code: string; message: string } | null
   } | null>(null)
   const [plan, setPlan] = useState<Plan | null>(null)
   const [move, setMove] = useState<Move | null>(null)
   const [busy, setBusy] = useState<'plan' | 'start' | 'action' | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [reloadToken, setReloadToken] = useState(0)
   const poll = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const selection = useMemo(
@@ -145,7 +153,10 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
     void (async () => {
       try {
         const data = await api.getWorkspaceMoveOptions(http, workspaceId, direction)
-        if (!cancelled) setOptions(data)
+        if (!cancelled) {
+          setOptions(data)
+          setError(null)
+        }
       } catch (err: any) {
         if (!cancelled) setError(err?.message || 'Could not list channels and projects.')
       }
@@ -153,7 +164,8 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
     return () => {
       cancelled = true
     }
-  }, [direction, http, workspaceId])
+    // `reloadToken` re-asks after a cloud sign-in from the inline panel below.
+  }, [direction, http, reloadToken, workspaceId])
 
   const stopPolling = useCallback(() => {
     if (poll.current) {
@@ -246,15 +258,42 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
 
   const shown = plan ?? move?.plan ?? null
   const running = move ? ['planning', 'records', 'files', 'handover'].includes(move.status) : false
-  // A cloud -> desktop move is driven by the desktop, so on the web it can only
-  // start once a machine is linked. Without this the section offers a move that
-  // can never run (plan §4).
-  const needsDesktop =
-    direction === 'cloud_to_desktop' && Platform.OS === 'web' && !(options?.desktop?.linked ?? false)
 
   // A move into an existing workspace needs a destination picked and at least
   // one project selected before it can be reviewed or started (SHO-631).
   const destinationReady = destination !== 'existing' || Boolean(targetWorkspaceId && projectIds.length > 0)
+
+  /**
+   * A move runs on the machine that holds the files, and the cloud cannot reach
+   * a laptop — so cloud web (and a phone) cannot drive either direction. Offering
+   * the flow there offered two dead ends; the card says where it runs instead
+   * (SHO-682).
+   */
+  if (!localMode) {
+    return (
+      <Card>
+        <CardContent className="gap-3 p-4">
+          <Text className="text-base font-semibold">Move workspace</Text>
+          <Text className="text-sm text-muted-foreground">
+            Moving a workspace between a computer and this cloud account runs in Shogo Desktop: a
+            move starts on the machine that holds the files, and the cloud cannot reach your
+            machine. Open this workspace in Shogo Desktop to move it.
+          </Text>
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const targetsError = options?.targetsError ?? null
+  const onConnectCloud = async () => {
+    setSigningIn(true)
+    try {
+      const signedIn = await cloudSession.signIn()
+      if (signedIn) setReloadToken((token) => token + 1)
+    } finally {
+      setSigningIn(false)
+    }
+  }
 
   return (
     <Card>
@@ -345,11 +384,29 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
                   )
                 })}
               </View>
+            ) : targetsError ? (
+              // The lookup failed, so "none found" would be a lie about the
+              // person's own account (SHO-682). Say what the side that holds the
+              // list said, and offer the one action that fixes the common cause.
+              targetsError.code === 'cloud_not_signed_in' ? (
+                <View className="gap-2 rounded-lg border border-border bg-muted/40 p-3">
+                  <Text className="text-sm font-medium">Connect to Shogo Cloud</Text>
+                  <Text className="text-xs text-muted-foreground">{targetsError.message}</Text>
+                  <Button variant="outline" onPress={onConnectCloud} disabled={signingIn}>
+                    <Text className="text-sm">{signingIn ? 'Opening sign-in…' : 'Sign in to Shogo Cloud'}</Text>
+                  </Button>
+                  {cloudSession.error ? (
+                    <Text className="text-xs text-amber-400">{cloudSession.error}</Text>
+                  ) : null}
+                </View>
+              ) : (
+                <Text className="text-xs text-amber-400">{targetsError.message}</Text>
+              )
             ) : (
               <Text className="text-xs text-amber-400">
                 {direction === 'cloud_to_desktop'
                   ? 'No desktop workspace to land in was found on this machine.'
-                  : 'No cloud workspace you own or administer was found. Sign in to Shogo Cloud, or create one there first.'}
+                  : 'No cloud workspace you own or administer was found. Create one there first.'}
               </Text>
             )
           ) : null}
@@ -435,22 +492,12 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
         <Button
           variant="outline"
           onPress={review}
-          disabled={busy !== null || running || needsDesktop || !destinationReady}
+          disabled={busy !== null || running || !destinationReady}
         >
           <Text className="text-sm font-medium">{busy === 'plan' ? 'Reviewing…' : 'Review what will move'}</Text>
         </Button>
 
         {error ? <Text className="text-xs text-red-400">{error}</Text> : null}
-
-        {needsDesktop ? (
-          <View className="gap-1 rounded-lg border border-border bg-muted/40 p-3">
-            <Text className="text-sm font-medium">Open in Shogo Desktop to start</Text>
-            <Text className="text-xs text-muted-foreground">
-              A cloud → desktop move is driven by the desktop: the cloud cannot reach your
-              machine. Link one in Settings → My Machines, then open this workspace there.
-            </Text>
-          </View>
-        ) : null}
 
         {shown ? (
           <View className="gap-1 rounded-lg border border-border p-3">
@@ -512,7 +559,7 @@ export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
         {!move ? (
           <Button
             onPress={start}
-            disabled={busy !== null || !shown || !shown.quota.ok || needsDesktop || !destinationReady}
+            disabled={busy !== null || !shown || !shown.quota.ok || !destinationReady}
           >
             <Text className="text-sm font-medium text-primary-foreground">
               {busy === 'start' ? 'Starting…' : 'Start move'}
