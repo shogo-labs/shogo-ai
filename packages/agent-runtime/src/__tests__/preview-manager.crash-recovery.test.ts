@@ -313,15 +313,15 @@ describe('PreviewManager.runPrismaIfNeeded (private)', () => {
     expect(typeof timings.dbPush).toBe('number')
   })
 
-  it('never pushes to a host-supplied app database (SHOGO_APP_DATABASE_URL)', async () => {
+  it('never pushes to a host-supplied app database (SHOGO_HOSTED_APP_DATABASE_URL)', async () => {
     const p = withPackageJson()
     mkdirSync(join(p, 'prisma'), { recursive: true })
     writeFileSync(join(p, 'prisma/schema.prisma'), 'x')
     mkdirSync(join(p, 'node_modules/.prisma/client'), { recursive: true })
     let pushCalls = 0
     prismaDbPushImpl = async () => { pushCalls++ }
-    const saved = process.env.SHOGO_APP_DATABASE_URL
-    process.env.SHOGO_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
     try {
       const m = mk() as any
       const timings: Record<string, number> = {}
@@ -330,8 +330,36 @@ describe('PreviewManager.runPrismaIfNeeded (private)', () => {
       expect(pushCalls).toBe(0)
       expect(timings.dbPush).toBe(0)
     } finally {
-      if (saved === undefined) delete process.env.SHOGO_APP_DATABASE_URL
-      else process.env.SHOGO_APP_DATABASE_URL = saved
+      if (saved === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
+  })
+
+  // SHO-684 blocker: the desktop's own `SHOGO_APP_DATABASE_URL` (its shogo.db)
+  // must not be mistaken for a host-owned app database. Push behaviour stays
+  // exactly as on main — here, a missing dev.db still gets a push.
+  it('still pushes when only the desktop SHOGO_APP_DATABASE_URL is set', async () => {
+    const p = withPackageJson()
+    mkdirSync(join(p, 'prisma'), { recursive: true })
+    writeFileSync(join(p, 'prisma/schema.prisma'), 'x')
+    mkdirSync(join(p, 'node_modules/.prisma/client'), { recursive: true })
+    let pushCalls = 0
+    prismaDbPushImpl = async () => { pushCalls++ }
+    const savedDesktop = process.env.SHOGO_APP_DATABASE_URL
+    const savedHosted = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    process.env.SHOGO_APP_DATABASE_URL = 'file:/Users/me/Library/Application Support/Shogo/data/shogo.db'
+    delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    try {
+      const m = mk() as any
+      const timings: Record<string, number> = {}
+      const log = mock(() => {}); console.log = log as any
+      await m.runPrismaIfNeeded(timings)
+      expect(pushCalls).toBe(1)
+    } finally {
+      if (savedDesktop === undefined) delete process.env.SHOGO_APP_DATABASE_URL
+      else process.env.SHOGO_APP_DATABASE_URL = savedDesktop
+      if (savedHosted === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = savedHosted
     }
   })
 

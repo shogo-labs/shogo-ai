@@ -33,6 +33,7 @@
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { getTechStackPath } from './workspace-defaults'
+import { runtimeHostedAppDatabaseUrl } from './hosted-app-database'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -183,6 +184,24 @@ function commandsFromPackageJson(workspaceDir: string): QuickCommand[] {
   return out
 }
 
+/**
+ * A host-supplied App database owns its own schema (one Postgres schema per App,
+ * DML-only role), so the runtime must never push or reset it. When one is set,
+ * the schema-mutating chips print this message instead of running: the command
+ * is typed into an interactive PTY, so it must not `exit` and kill the shell.
+ */
+const HOST_SCHEMA_REFUSAL_MESSAGE =
+  'The host owns this database schema — Shogo does not push or reset it. Apply the schema change on the host.'
+
+function refuseWhenHostOwnsSchema(cmd: QuickCommand): QuickCommand {
+  if (!runtimeHostedAppDatabaseUrl()) return cmd
+  return {
+    ...cmd,
+    description: 'Unavailable: the host owns this database schema',
+    command: `printf '%s\n' '${HOST_SCHEMA_REFUSAL_MESSAGE}'`,
+  }
+}
+
 function commandsFromPrisma(workspaceDir: string): QuickCommand[] {
   if (!existsSync(join(workspaceDir, 'prisma', 'schema.prisma'))) return []
   return [
@@ -199,22 +218,22 @@ function commandsFromPrisma(workspaceDir: string): QuickCommand[] {
       command: 'bun x --bun prisma generate',
       category: 'database',
     },
-    {
+    refuseWhenHostOwnsSchema({
       id: 'prisma-push',
       label: 'Push Schema',
       description: 'Push schema changes to the database',
       command: 'bun x --bun prisma db push',
       category: 'database',
-    },
-    {
+    }),
+    refuseWhenHostOwnsSchema({
       id: 'prisma-migrate',
       label: 'Run Migrations',
       description: 'Create and apply database migrations',
       command: 'bun x --bun prisma migrate dev --name auto',
       category: 'database',
       timeout: 60_000,
-    },
-    {
+    }),
+    refuseWhenHostOwnsSchema({
       id: 'prisma-reset',
       label: 'Reset Database',
       description: 'Wipe and recreate database from schema (destructive)',
@@ -222,7 +241,7 @@ function commandsFromPrisma(workspaceDir: string): QuickCommand[] {
       category: 'database',
       dangerous: true,
       timeout: 30_000,
-    },
+    }),
   ]
 }
 
