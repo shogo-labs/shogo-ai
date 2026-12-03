@@ -33,6 +33,11 @@ import {
   adConversionsAllowed,
   signupEventId,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
+import {
+  FUNNEL_ATTRIBUTION_COOKIE,
+  deserializeFunnelAttribution,
+  type FunnelAttribution,
+} from '../../../../packages/shared-app/src/funnel-attribution'
 
 /**
  * The attribution payload the marketing site (or the app) stores in
@@ -148,6 +153,19 @@ export function attributionFromCookieHeader(cookieHeader: string | null | undefi
   }
 }
 
+/**
+ * The exact funnel claim (`funnel`, run id, the funnel's own `ph_did`), kept
+ * apart from the global first-touch UTM cookie: a visitor who saw the
+ * marketing site first and claimed a funnel artifact later must still be
+ * credited to that artifact.
+ */
+export function funnelAttributionFromCookieHeader(
+  cookieHeader: string | null | undefined,
+): FunnelAttribution | null {
+  if (!cookieHeader) return null
+  return deserializeFunnelAttribution(parseCookieHeader(cookieHeader, FUNNEL_ATTRIBUTION_COOKIE))
+}
+
 export interface RecordSignupAttributionInput {
   userId: string
   /** Raw `cookie` header of the signup request. */
@@ -187,6 +205,7 @@ export async function recordSignupAttribution(
     // on this row because `User.signupIntent` is cleared when onboarding
     // finishes — and the checkout that follows has to name its funnel (SHO-683).
     const signupIntentTag = parseSignupIntentCookie(input.cookieHeader)?.intent ?? null
+    const funnelClaim = funnelAttributionFromCookieHeader(input.cookieHeader)
     // The banner writes its answer to a first-party cookie, so the sign-up POST
     // carries it: 'granted' | 'denied', anything else is "never asked" (SHO-635).
     const consentCookie = parseCookieHeader(input.cookieHeader ?? '', AD_CONSENT_COOKIE)
@@ -218,6 +237,9 @@ export async function recordSignupAttribution(
         fbp: utm.fbp ?? null,
         posthogDistinctId: utm.phDid ?? null,
         signupIntentTag,
+        funnel: funnelClaim?.funnel ?? null,
+        funnelRunId: funnelClaim?.runId ?? null,
+        funnelPhDid: funnelClaim?.phDid ?? null,
         adConsent,
         country,
       },
@@ -277,7 +299,7 @@ export async function recordSignupAttribution(
 /** Stripe's per-key metadata limit, in characters. */
 const STRIPE_METADATA_VALUE_MAX = 500
 
-/** The website's funnel tag, without its prefix (`funnel_b` → `b`). */
+/** The website's funnel tag, without its prefix (`funnel_b` → `B`). */
 const FUNNEL_TAG_PREFIX = 'funnel_'
 
 function clipMetadataValue(value: string): string {
@@ -291,8 +313,10 @@ function clipMetadataValue(value: string): string {
  *
  * Russell reads funnel → trial → paid straight out of Stripe, so the session
  * and its subscription have to name the funnel arm themselves. The join key
- * already reaches us as `posthogDistinctId` (`ph_did`); the funnel letter is
- * the sign-up intent tag stored permanently on the same row.
+ * already reaches us as `posthogDistinctId` (`ph_did`). `funnel` is the
+ * upper-case arm letter: the validated claim-URL snapshot when the account was
+ * claimed from a funnel artifact (with its `funnelRunId` / `funnelPhDid`),
+ * otherwise the letter in the sign-up intent tag stored on the same row.
  *
  * Callers spread the result **before** their own metadata: these keys must
  * never overwrite `workspaceId`, `planId`, `userId`, `trial`,
@@ -309,6 +333,9 @@ export async function checkoutAttributionMetadata(
       where: { userId },
       select: {
         signupIntentTag: true,
+        funnel: true,
+        funnelRunId: true,
+        funnelPhDid: true,
         posthogDistinctId: true,
         utmSource: true,
         utmCampaign: true,
@@ -322,9 +349,13 @@ export async function checkoutAttributionMetadata(
     if (tag) {
       out.intentTag = clipMetadataValue(tag)
       if (tag.startsWith(FUNNEL_TAG_PREFIX) && tag.length > FUNNEL_TAG_PREFIX.length) {
-        out.funnel = clipMetadataValue(tag.slice(FUNNEL_TAG_PREFIX.length))
+        out.funnel = clipMetadataValue(tag.slice(FUNNEL_TAG_PREFIX.length).toUpperCase())
       }
     }
+    const claimed = row.funnel?.trim()
+    if (claimed) out.funnel = clipMetadataValue(claimed.toUpperCase())
+    if (row.funnelRunId) out.funnelRunId = clipMetadataValue(row.funnelRunId)
+    if (row.funnelPhDid) out.funnelPhDid = clipMetadataValue(row.funnelPhDid)
     if (row.posthogDistinctId) out.phDid = clipMetadataValue(row.posthogDistinctId)
     if (row.utmSource) out.utmSource = clipMetadataValue(row.utmSource)
     if (row.utmCampaign) out.utmCampaign = clipMetadataValue(row.utmCampaign)

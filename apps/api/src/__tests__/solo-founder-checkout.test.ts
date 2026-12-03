@@ -121,7 +121,7 @@ describe('AC1 checkout session params', () => {
   // the subscription for the Solo Founder checkout too.
   test('sign-up attribution keys land on the session and the subscription', () => {
     const attribution = {
-      funnel: 'b',
+      funnel: 'B',
       intentTag: 'funnel_b',
       phDid: 'ph_did_1',
       utmSource: 'meta',

@@ -253,7 +253,7 @@ describe('SHO-683 the seat-plan checkout names its funnel', () => {
     expect(json.sessionId).toBe('cs_sho683')
 
     const expected = {
-      funnel: 'b',
+      funnel: 'B',
       intentTag: 'funnel_b',
       phDid: 'ph_did_1',
       utmSource: 'meta',
@@ -302,7 +302,7 @@ describe('SHO-683 the workspace checkout names its funnel', () => {
 
     const params = lastSession()
     const expected = {
-      funnel: 'b',
+      funnel: 'B',
       intentTag: 'funnel_b',
       phDid: 'ph_did_1',
       utmSource: 'meta',
@@ -331,7 +331,7 @@ describe('SHO-683 the Solo Founder checkout names its funnel', () => {
 
     const params = lastSession()
     const expected = {
-      funnel: 'b',
+      funnel: 'B',
       intentTag: 'funnel_b',
       phDid: 'ph_did_1',
       utmSource: 'meta',

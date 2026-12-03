@@ -231,7 +231,7 @@ describe('buildCheckoutTrialFields', () => {
       sourceTag: 'facebook-ads',
     }
     const expected = {
-      funnel: 'b',
+      funnel: 'B',
       intentTag: 'funnel_b',
       phDid: 'ph_did_1',
       utmSource: 'meta',

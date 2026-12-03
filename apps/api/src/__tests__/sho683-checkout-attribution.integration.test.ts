@@ -15,7 +15,7 @@
  *   1. sign up with `__shogo_intent` = `{ intent: "funnel_b" }`;
  *   2. finish onboarding, with and without `keepPlanOffer`, and dismiss the
  *      kept offer;
- *   3. read the checkout metadata and expect `funnel: "b"` to still be there.
+ *   3. read the checkout metadata and expect `funnel: "B"` to still be there.
  *
  * `lib/prisma` is the real SQLite client built by the migration replay.
  */
@@ -75,7 +75,7 @@ describe('SHO-683 the funnel tag outlives onboarding', () => {
     expect(stored?.signupIntent).toBeNull()
 
     expect(await checkoutAttributionMetadata(userId)).toMatchObject({
-      funnel: 'b',
+      funnel: 'B',
       intentTag: 'funnel_b',
     })
   })
@@ -94,7 +94,7 @@ describe('SHO-683 the funnel tag outlives onboarding', () => {
     const stored = await prisma.user.findUnique({ where: { id: userId }, select: { signupIntent: true } })
     expect(JSON.parse(stored!.signupIntent!)).toEqual({ plan: 'business', trial: true })
 
-    expect((await checkoutAttributionMetadata(userId)).funnel).toBe('c')
+    expect((await checkoutAttributionMetadata(userId)).funnel).toBe('C')
   })
 
   test('dismissing the kept offer clears User.signupIntent and leaves the tag alone', async () => {
@@ -106,7 +106,32 @@ describe('SHO-683 the funnel tag outlives onboarding', () => {
     const stored = await prisma.user.findUnique({ where: { id: userId }, select: { signupIntent: true } })
     expect(stored?.signupIntent).toBeNull()
 
-    expect(await checkoutAttributionMetadata(userId)).toMatchObject({ funnel: 'd', intentTag: 'funnel_d' })
+    expect(await checkoutAttributionMetadata(userId)).toMatchObject({ funnel: 'D', intentTag: 'funnel_d' })
+  })
+
+  test('the exact funnel claim wins over the intent tag and keeps its run id apart from first-touch UTM', async () => {
+    const runId = 'cmx1234567890abcdefghijkl'
+    const user = await prisma.user.create({ data: { email: 'claim-h@example.com' } })
+    await recordSignupAttribution({
+      userId: user.id,
+      cookieHeader: [
+        `__shogo_utm=${encodeURIComponent(JSON.stringify({ utmSource: 'meta', phDid: 'ph_earlier_visit' }))}`,
+        `__shogo_intent=${encodeURIComponent(JSON.stringify({ intent: 'funnel_h' }))}`,
+        `__shogo_funnel_attribution=${encodeURIComponent(JSON.stringify({ funnel: 'H', runId, phDid: 'ph_funnel_h' }))}`,
+      ].join('; '),
+      method: 'credential',
+    })
+    const app = appFor(user.id)
+    expect((await app.request('/onboarding/complete', { method: 'POST' })).status).toBe(200)
+
+    expect(await checkoutAttributionMetadata(user.id)).toMatchObject({
+      funnel: 'H',
+      intentTag: 'funnel_h',
+      funnelRunId: runId,
+      funnelPhDid: 'ph_funnel_h',
+      phDid: 'ph_earlier_visit',
+      utmSource: 'meta',
+    })
   })
 
   test('a sign-up with no funnel has no funnel key at checkout', async () => {

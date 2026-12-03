@@ -20,6 +20,7 @@ mock.module('../prisma', () => ({
 const {
   parseUtmCookie,
   attributionFromCookieHeader,
+  funnelAttributionFromCookieHeader,
   recordSignupAttribution,
   checkoutAttributionMetadata,
 } = await import('../signup-attribution')
@@ -130,6 +131,23 @@ describe('attributionFromCookieHeader', () => {
       phDid: 'ph_7',
       landingPage: '/pricing?utm_source=meta',
     })
+  })
+})
+
+describe('funnelAttributionFromCookieHeader', () => {
+  const runId = 'cmx1234567890abcdefghijkl'
+
+  test('reads the exact funnel claim independently from global UTM attribution', () => {
+    const header = [
+      `__shogo_utm=${encodeURIComponent(JSON.stringify({ phDid: 'earlier_marketing_visit' }))}`,
+      `__shogo_funnel_attribution=${encodeURIComponent(JSON.stringify({ funnel: 'B', runId, phDid: 'ph_funnel' }))}`,
+    ].join('; ')
+    expect(funnelAttributionFromCookieHeader(header)).toEqual({ funnel: 'B', runId, phDid: 'ph_funnel' })
+  })
+
+  test('rejects malformed funnel cookies', () => {
+    expect(funnelAttributionFromCookieHeader('__shogo_funnel_attribution=%7Bbad')).toBeNull()
+    expect(funnelAttributionFromCookieHeader(null)).toBeNull()
   })
 })
 
@@ -604,7 +622,7 @@ describe('checkoutAttributionMetadata', () => {
 
     expect(await checkoutAttributionMetadata('user-1')).toEqual({
       intentTag: 'funnel_b',
-      funnel: 'b',
+      funnel: 'B',
       phDid: 'ph_did_1',
       utmSource: 'meta',
       utmCampaign: 'fun-b',

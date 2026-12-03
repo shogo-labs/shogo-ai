@@ -17,3 +17,16 @@ ALTER TABLE "signup_attributions" ADD COLUMN "signupIntentTag" TEXT;
 -- CreateIndex
 CREATE INDEX "signup_attributions_signupIntentTag_idx"
     ON "signup_attributions"("signupIntentTag");
+
+-- The exact funnel claim (`__shogo_funnel_attribution`): the arm letter, the
+-- funnel run id from the claim URL's `artifact`, and the funnel's own PostHog
+-- id. Kept apart from first-touch UTM so an earlier marketing visit cannot
+-- replace the artifact that actually produced the account.
+ALTER TABLE "signup_attributions" ADD COLUMN "funnel" TEXT;
+ALTER TABLE "signup_attributions" ADD COLUMN "funnelRunId" TEXT;
+ALTER TABLE "signup_attributions" ADD COLUMN "funnelPhDid" TEXT;
+
+CREATE INDEX "signup_attributions_funnel_createdAt_idx"
+    ON "signup_attributions"("funnel", "createdAt");
+CREATE INDEX "signup_attributions_funnelRunId_idx"
+    ON "signup_attributions"("funnelRunId");
