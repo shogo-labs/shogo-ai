@@ -152,16 +152,34 @@ export function ActivityLoadingState() {
 export interface ActivityErrorBannerProps {
   message: string
   onRetry: () => void
+  stale?: boolean
 }
 
-/** Dismissible-by-retry error banner shown above a feed when a (re)load fails. */
-export function ActivityErrorBanner({ message, onRetry }: ActivityErrorBannerProps) {
+/** Retry banner shown above a feed when a (re)load fails. */
+export function ActivityErrorBanner({ message, onRetry, stale = false }: ActivityErrorBannerProps) {
   return (
-    <View className="flex-row items-start gap-2 rounded-2xl border border-destructive bg-destructive/10 px-3 py-3">
-      <CircleAlert size={18} className="mt-0.5 text-destructive" />
-      <Text className="flex-1 text-sm leading-5 text-destructive">{message}</Text>
-      <Pressable onPress={onRetry} accessibilityLabel="Try loading activity again" className="rounded-lg px-2 py-1 active:bg-destructive/10">
-        <Text className="text-sm font-semibold text-destructive">Try again</Text>
+    <View className={cn('flex-row items-start gap-2 rounded-2xl border px-3 py-3', stale ? 'border-border bg-muted/50' : 'border-destructive bg-destructive/10')}>
+      <CircleAlert size={18} className={cn('mt-0.5', stale ? 'text-muted-foreground' : 'text-destructive')} />
+      <Text className={cn('flex-1 text-sm leading-5', stale ? 'text-muted-foreground' : 'text-destructive')}>{message}</Text>
+      <Pressable onPress={onRetry} accessibilityRole="button" accessibilityLabel="Try loading activity again" className={cn('rounded-lg px-2 py-1', stale ? 'active:bg-muted' : 'active:bg-destructive/10')}>
+        <Text className={cn('text-sm font-semibold', stale ? 'text-foreground' : 'text-destructive')}>Try again</Text>
+      </Pressable>
+    </View>
+  )
+}
+
+export function ActivityLoadErrorState({ onRetry }: Pick<ActivityErrorBannerProps, 'onRetry'>) {
+  return (
+    <View className="flex-1 items-center justify-center px-6 py-14">
+      <View className="mb-3 h-11 w-11 items-center justify-center rounded-2xl bg-muted">
+        <CircleAlert size={20} className="text-muted-foreground" />
+      </View>
+      <Text className="text-center text-base font-medium text-foreground">Activity unavailable</Text>
+      <Text className="mt-2 max-w-sm text-center text-sm leading-5 text-muted-foreground">
+        Check your connection. We’ll refresh activity when you’re back online.
+      </Text>
+      <Pressable onPress={onRetry} accessibilityRole="button" accessibilityLabel="Try loading activity again" className="mt-4 rounded-xl bg-primary px-4 py-2.5 active:opacity-80">
+        <Text className="text-sm font-semibold text-primary-foreground">Try again</Text>
       </Pressable>
     </View>
   )

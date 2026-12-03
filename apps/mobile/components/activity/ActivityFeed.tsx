@@ -8,9 +8,10 @@
  * The `Sent` chip is the one view of what *you* did: it swaps the inbound feed
  * for the team-chat messages you sent, newest first.
  */
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FlatList, Image, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native'
 import { useFocusEffect, useRouter } from 'expo-router'
+import * as Network from 'expo-network'
 import { AlarmClock, AtSign, Bot, ChevronRight, Heart, Lock, Megaphone, MessageCircleQuestion, MessageSquare, MessagesSquare, Square, Tag } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
@@ -21,12 +22,13 @@ import { useOpenQuestionCount } from '../../hooks/useOpenQuestions'
 import { useWorkspaceExperience } from '../../hooks/useWorkspaceExperience'
 import { openActiveChat } from '../../lib/open-active-chat'
 import { openConversationTarget } from '../../lib/team-chat-nav'
-import { readableAgentTaskError } from '../../lib/agent-task-ui'
+import { useTeamChatEvents } from '../../lib/team-chat-connection'
 import { ACTIVITY_FILTERS, buildFeed, canStopRunningChat, groupFeed, relativeTime, type ActivityEntry, type ActivityFilter, type FeedHeaderRow } from '../../lib/activity-feed'
 import { stopRunningChat } from '../../lib/stop-running-chat'
 import { AgentAvatar } from '../team-chat/AgentAvatar'
 import type { AgentTask } from '../../lib/api'
 import { RunPeekHover } from './RunPeekHover'
+import { ActivityErrorBanner, ActivityLoadErrorState } from './ActivityFeedPrimitives'
 import type { InboxKind } from '../../lib/team-chat-api'
 import { Spinner } from '@/components/ui/spinner'
 
@@ -95,10 +97,23 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
   )
   /** Day sections, so a long backlog reads as history instead of a flat wall. */
   const rows = useMemo(() => groupFeed(feed.entries), [feed.entries])
+  const hasActivity = feed.running.length > 0 || feed.entries.length > 0
+  const usesInbox = filter !== 'sent' && filter !== 'agents'
+  const usesAgents = filter === 'all' || filter === 'agents'
+  const error = filter === 'sent'
+    ? sent.error
+    : usesInbox
+      ? inbox.error || (usesAgents ? agents.error : null)
+      : agents.error
   const loading = filter === 'sent'
     ? sent.loading && sent.items.length === 0
-    : (inbox.loading && inbox.items.length === 0) || (agents.loading && agents.tasks.length === 0)
-  const empty = !loading && feed.running.length === 0 && feed.entries.length === 0
+    : !hasActivity && (
+      (usesInbox && inbox.loading && inbox.items.length === 0) ||
+      (usesAgents && agents.loading && agents.tasks.length === 0 && agents.activeChats.length === 0)
+    )
+  const stale = Boolean(error && hasActivity && !loading)
+  const unavailable = Boolean(error && !hasActivity && !loading)
+  const empty = !loading && !error && !hasActivity
   /**
    * Paging is explicit in both views: the footer asks for the next page. The
    * list never loads older rows on its own.
@@ -147,6 +162,40 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
       .catch((err: unknown) => setStopError(err instanceof Error ? err.message : 'That run could not be stopped.'))
   }
 
+  const retrying = useRef(false)
+  const retry = useCallback(async () => {
+    if (retrying.current) return
+    retrying.current = true
+    try {
+      if (filter === 'sent') {
+        await sent.refresh()
+        return
+      }
+      if (filter === 'all') {
+        await Promise.all([inbox.refresh(), agents.refresh({ manual: true })])
+      } else if (filter === 'agents') {
+        await agents.refresh({ manual: true })
+      } else {
+        await inbox.refresh()
+      }
+    } finally {
+      retrying.current = false
+    }
+  }, [agents.refresh, filter, inbox.refresh, sent.refresh])
+
+  const errorRef = useRef(error)
+  errorRef.current = error
+  // Refresh on link recovery or on the realtime connection's ready frame.
+  useEffect(() => {
+    const subscription = Network.addNetworkStateListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) void retry()
+    })
+    return () => subscription.remove()
+  }, [retry])
+  useTeamChatEvents(workspaceId, (event) => {
+    if (event.type === 'ready' && errorRef.current) void retry()
+  })
+
   return (
     <View className="flex-1 bg-background">
       <ScrollView
@@ -172,7 +221,7 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
         className="flex-1"
         data={rows}
         keyExtractor={(row) => row.key}
-        contentContainerClassName="pb-28"
+        contentContainerClassName="flex-grow pb-28"
         refreshControl={
           <RefreshControl
             refreshing={agents.refreshing || sent.refreshing}
@@ -203,9 +252,15 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
             {feed.running.length > 0 && <RunningNow entries={feed.running} compact={compact} onOpen={open} onStop={stop} workspaceId={workspaceId} />}
             {loading ? <Spinner className="mt-8" /> : null}
             {stopError && filter !== 'sent' ? <Text className="px-4 pt-2 text-sm text-destructive">{stopError}</Text> : null}
-            {filter !== 'sent' && inbox.error && !loading ? <Text className="px-4 pt-3 text-sm text-destructive">{inbox.error}</Text> : null}
-            {filter !== 'sent' && agents.error && !loading ? <Text className="px-4 pt-3 text-sm text-destructive">{readableAgentTaskError(agents.error, 'We could not refresh agent activity.')}</Text> : null}
-            {filter === 'sent' && sent.error && !loading ? <Text className="px-4 pt-3 text-sm text-destructive">{sent.error}</Text> : null}
+            {stale ? (
+              <View className={cn('px-4 pt-3', compact && 'px-3')}>
+                <ActivityErrorBanner
+                  message="Couldn’t refresh activity. Showing last updated activity."
+                  onRetry={() => void retry()}
+                  stale
+                />
+              </View>
+            ) : null}
           </>
         }
         renderItem={({ item }) =>
@@ -216,7 +271,9 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
           )
         }
         ListEmptyComponent={
-          empty ? (
+          unavailable ? (
+            <ActivityLoadErrorState onRetry={() => void retry()} />
+          ) : empty ? (
             <Text className="px-6 pt-10 text-center text-sm text-muted-foreground">
               {unreadOnly
                 ? "You're all caught up."
