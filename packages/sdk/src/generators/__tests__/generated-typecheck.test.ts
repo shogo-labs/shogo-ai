@@ -11,7 +11,7 @@
  *
  * This test builds a real project from `templates/runtime-template`, drops in a
  * schema that covers the shapes that broke generated code (1-n, n-n and self
- * relations, an enum, optional fields, `@unique`, `@map`/`@@map`), runs the real
+ * relations, an enum, optional fields, `@unique`, `@map`/`@@map`, `Int` ids), runs the real
  * `shogo generate`, and typechecks the result with the template's own
  * `tsconfig.json`.
  *
@@ -80,6 +80,17 @@ model Tag {
   label   String @unique
   authors Author[]
   posts   Post[]
+}
+model Customer {
+  id       Int       @id @default(autoincrement())
+  name     String
+  invoices Invoice[]
+}
+model Invoice {
+  id         Int      @id @default(autoincrement())
+  total      Float
+  customerId Int
+  customer   Customer @relation(fields: [customerId], references: [id])
 }
 `
 /**

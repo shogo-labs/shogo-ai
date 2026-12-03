@@ -12,7 +12,7 @@
  */
 
 import type { PrismaModel, PrismaField } from './prisma-generator'
-import { getScalarFields, getRelationFields, toCamelCase } from './prisma-generator'
+import { getIdTsType, getScalarFields, getRelationFields, toCamelCase } from './prisma-generator'
 import { GENERATED_FILE_LICENSE_HEADER } from './generated-file-license-header'
 
 interface PrismaEnum {
@@ -249,15 +249,15 @@ function generateHookTypes(models: PrismaModel[], enumNames: Set<string> = new S
     '  deny?: boolean',
     '}',
     '',
-    'export interface ModelHooks<TCreate, TUpdate, TModel> {',
+    'export interface ModelHooks<TCreate, TUpdate, TModel, TId = string> {',
     '  beforeList?: (ctx: HookContext) => Promise<ListHookResult | void>',
-    '  beforeGet?: (id: string, ctx: HookContext) => Promise<GetHookResult | void>',
+    '  beforeGet?: (id: TId, ctx: HookContext) => Promise<GetHookResult | void>',
     '  beforeCreate?: (input: TCreate, ctx: HookContext) => Promise<TCreate>',
     '  afterCreate?: (item: TModel, ctx: HookContext) => Promise<void>',
-    '  beforeUpdate?: (id: string, input: TUpdate, ctx: HookContext) => Promise<UpdateHookResult<TUpdate> | void>',
+    '  beforeUpdate?: (id: TId, input: TUpdate, ctx: HookContext) => Promise<UpdateHookResult<TUpdate> | void>',
     '  afterUpdate?: (item: TModel, ctx: HookContext) => Promise<void>',
-    '  beforeDelete?: (id: string, ctx: HookContext) => Promise<DeleteHookResult | void>',
-    '  afterDelete?: (id: string, ctx: HookContext) => Promise<void>',
+    '  beforeDelete?: (id: TId, ctx: HookContext) => Promise<DeleteHookResult | void>',
+    '  afterDelete?: (id: TId, ctx: HookContext) => Promise<void>',
     '}',
     '',
     'export interface ServerFunctionHooks {',
@@ -265,7 +265,7 @@ function generateHookTypes(models: PrismaModel[], enumNames: Set<string> = new S
 
   for (const model of models) {
     const typeName = resolveModelTypeName(model.name, enumNames)
-    lines.push(`  ${model.name}?: ModelHooks<${model.name}CreateInput, ${model.name}UpdateInput, ${typeName}>`)
+    lines.push(`  ${model.name}?: ModelHooks<${model.name}CreateInput, ${model.name}UpdateInput, ${typeName}, ${getIdTsType(model)}>`)
   }
 
   lines.push('}')

@@ -235,6 +235,16 @@ export function getIdField(model: PrismaModel): PrismaField | undefined {
 }
 
 /**
+ * TypeScript type of a model's primary key as it appears in JSON.
+ *
+ * `Int` keys are numbers; everything else (String, and BigInt, which the
+ * generated routes serialise as strings) is a string.
+ */
+export function getIdTsType(model: PrismaModel): 'number' | 'string' {
+  return getIdField(model)?.type === 'Int' ? 'number' : 'string'
+}
+
+/**
  * Convert model name to camelCase
  */
 export function toCamelCase(name: string): string {
