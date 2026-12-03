@@ -96,10 +96,9 @@ import { githubRoutes } from './routes/github'
 import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
 import { aiLiveRoutes } from './routes/ai-live'
-import { authenticateLiveHeaders } from './lib/live-auth'
 import { API_MAX_REQUEST_BODY_BYTES } from './lib/request-body-limit'
 import { STREAM_WS_PATH } from './lib/meeting-stream-ticket'
-import { verifyLiveSessionTicket } from './lib/live-session-ticket'
+import { NOT_LIVE_RELAY, upgradeLiveRelaySocket } from './lib/live-ws-upgrade'
 import {
   EZ_MODE_VOICE_PROVIDER_KEY,
   defaultEzModeVoiceProvider,
@@ -11896,53 +11895,10 @@ export default {
         if (server.upgrade(req, { data })) return undefined
         return new Response('WebSocket upgrade failed', { status: 500 })
       }
-      const livePrimary = url.pathname === '/api/ai/v1/live/sessions'
-      const liveAttach = /^\/api\/ai\/v1\/live\/sessions\/([^/]+)\/attach$/.exec(url.pathname)
-      if (livePrimary || liveAttach) {
-        // EZ Mode's Gemini socket carries a short-lived ticket instead of an
-        // Authorization header: the browser composes nothing and holds no key,
-        // and the relay rebuilds the setup from the ticket's chat session.
-        const geminiTicket = livePrimary ? verifyLiveSessionTicket(url.searchParams.get('ticket')) : null
-        let tokenPayload = geminiTicket
-          ? {
-              projectId: geminiTicket.projectId,
-              workspaceId: geminiTicket.workspaceId,
-              userId: geminiTicket.userId,
-              type: 'ai-proxy' as const,
-              authKind: 'session' as const,
-              iat: Math.floor(Date.now() / 1000),
-              exp: Math.floor(geminiTicket.exp / 1000),
-            }
-          : await authenticateLiveHeaders(req.headers)
-        if (!tokenPayload) return new Response('Unauthorized', { status: 401 })
-        let sessionId: string | undefined
-        try {
-          sessionId = liveAttach ? decodeURIComponent(liveAttach[1]) : undefined
-        } catch {
-          return new Response('Invalid session id', { status: 400 })
-        }
-        const data = {
-          kind: 'live-relay' as const,
-          tokenPayload,
-          ...(sessionId ? { sessionId, attach: true } : {}),
-          ...(geminiTicket
-            ? {
-                geminiTicket: {
-                  chatSessionId: geminiTicket.chatSessionId,
-                  projectId: geminiTicket.projectId,
-                  model: geminiTicket.model,
-                },
-              }
-            : {}),
-        }
-        const upgradeOptions: Record<string, unknown> = { data }
-        if (req.headers.get('sec-websocket-protocol')?.includes('shogo-insecure-api-key.')) {
-          upgradeOptions.headers = { 'Sec-WebSocket-Protocol': 'shogo-live' }
-        }
-        const upgraded = server.upgrade(req, upgradeOptions)
-        if (upgraded) return undefined
-        return new Response('Live WebSocket upgrade failed', { status: 500 })
-      }
+      // Shared with the desktop composer (`local-server.ts`): the same socket is
+      // handed to a local browser and is never relayed to cloud (SHO-676).
+      const liveUpgrade = await upgradeLiveRelaySocket(req, server)
+      if (liveUpgrade !== NOT_LIVE_RELAY) return liveUpgrade
     }
     if (url.pathname === '/api/instances/ws' && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const authResult = await authenticateInstanceWs(req)
