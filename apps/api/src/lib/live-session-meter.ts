@@ -269,7 +269,13 @@ export async function observeLiveEvent(
     if (event.session.id !== context.sessionId) {
       context.sessionId = event.session.id
     }
-    await ensureLiveSessionMeter(context)
+    try {
+      await ensureLiveSessionMeter(context)
+    } catch (error) {
+      // The row is what billing and the sideband attach hang off, but a meter
+      // write must never take the call — or the rest of this frame — with it.
+      logLiveMeterFailure('session.started meter write', context, error)
+    }
   }
 
   // GPT-Live standby: the idle timeout stopped inference and the session bills at

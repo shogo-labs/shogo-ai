@@ -144,18 +144,21 @@ function createMeter(state: RelayState, sessionId: string): LiveSessionMeterCont
 
 async function observeUpstream(state: RelayState, raw: unknown): Promise<void> {
   const event = toJson(raw)
+  // `observeLiveEvent` writes the row itself on `session.started`, and reports a
+  // failed write with its ids instead of throwing. This guard is for anything
+  // else that escapes observation (a duration write, token billing), so the
+  // `session.closed` finalize below still runs: an uncaught rejection here used
+  // to drop the rest of the frame and leave the session unbilled.
   if (!state.meter && event?.type === 'session.started' && typeof event.session?.id === 'string') {
     state.meter = createMeter(state, event.session.id)
+  }
+  if (state.meter) {
     try {
-      await ensureLiveSessionMeter(state.meter)
+      await observeLiveEvent(state.meter, raw)
     } catch (error) {
-      // The upstream session is live either way; losing the meter row must not
-      // kill the call — but it must be visible, and an uncaught rejection here
-      // would drop the rest of this frame's handling too.
-      logLiveMeterFailure('websocket session meter initialization', state.meter, error)
+      logLiveMeterFailure('live event observation', state.meter, error)
     }
   }
-  if (state.meter) await observeLiveEvent(state.meter, raw)
 
   if (event?.type === 'session.closed' && state.meter && !state.finalized) {
     state.finalized = true
@@ -401,7 +404,14 @@ async function startGeminiSession(
       if (isCloud) return undefined
       const sessionId = `glive_${nanoid(24)}`
       state.meter = createMeter(state, sessionId)
-      await ensureLiveSessionMeter(state.meter)
+      try {
+        await ensureLiveSessionMeter(state.meter)
+      } catch (error) {
+        // Report it with the ids and still hand the client its session id: the
+        // Google session is live, and dropping the id used to leave the caller
+        // with an unattachable session and no trace of why.
+        logLiveMeterFailure('gemini setup meter write', state.meter, error)
+      }
       return sessionId
     },
     onFrame: (raw) => {
