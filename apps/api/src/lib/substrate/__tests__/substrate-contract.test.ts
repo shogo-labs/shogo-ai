@@ -107,6 +107,12 @@ const metalCase: Case = {
       async setPublishedAlwaysOn(_id, subdomain, on) {
         alwaysOn.push(`${subdomain}:${on}`)
       },
+      async backupProjectSource() {
+        return { saved: [], failed: [], unreachable: [] }
+      },
+      async refreshPublished() {
+        return { found: false, ok: false }
+      },
     }
     return {
       substrate: new MetalSubstrate(backend, makeKv(kv)),
@@ -322,6 +328,8 @@ describe('MetalSubstrate addresses the anchored workspace runtime key', () => {
       async destroyPublished() {},
       async getPublishedStatus() { return { exists: true, ready: true } },
       async setPublishedAlwaysOn() {},
+      async backupProjectSource() { return { saved: [], failed: [], unreachable: [] } },
+      async refreshPublished() { return { found: false, ok: false } },
     }
     return { calls, substrate: new MetalSubstrate(backend, makeKv(new Map())) }
   }

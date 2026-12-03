@@ -97,6 +97,21 @@ export class PublishedDataSync {
   private flushRequestedDuringFlush = false
   private stopped = false
   private suspended = false
+  /** The endpoint the client actually got, and the addressing it implies. */
+  private endpoint: string | undefined
+  private pathStyle: boolean | undefined
+
+  /**
+   * How the last `restore()` ended.
+   *
+   * `restore()` returns false for BOTH a missing archive and a hard read
+   * failure, so an app whose saved state exists but cannot be read looked
+   * exactly like an app that had never written any — and it served the source
+   * seed over its own data for days with nothing in any plane saying so.
+   */
+  lastRestoreOutcome: 'restored' | 'missing' | 'failed' = 'missing'
+  /** Flushes that have failed since the last successful PUT (0 when healthy). */
+  consecutiveFlushFailures = 0
 
   constructor(config: PublishedDataSyncConfig) {
     this.bucket = config.bucket
@@ -108,6 +123,8 @@ export class PublishedDataSync {
 
     const region = config.region || process.env.S3_REGION || 'us-east-1'
     const endpoint = config.endpoint || process.env.S3_ENDPOINT
+    this.endpoint = endpoint
+    this.pathStyle = endpoint ? (config.forcePathStyle ?? true) : undefined
     this.client = new S3Client({
       region,
       ...(endpoint && {
@@ -122,7 +139,11 @@ export class PublishedDataSync {
         : undefined,
     })
 
-    console.log(`[PublishedDataSync] Initialized for ${this.bucket}/${this.prefix}/${ARCHIVE_KEY}`)
+    console.log(
+      `[PublishedDataSync] Initialized for ${this.bucket}/${this.prefix}/${ARCHIVE_KEY} ` +
+        `(pathStyle=${this.pathStyle === undefined ? 'n/a (no endpoint)' : this.pathStyle}, ` +
+        `endpoint=${this.endpoint ? this.endpoint.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'default'})`,
+    )
   }
 
   private get archiveKey(): string {
@@ -156,6 +177,7 @@ export class PublishedDataSync {
       await tar.extract({ file: archivePath, cwd: this.localDir })
 
       console.log(`[PublishedDataSync] Restored writable state (${buf.length} bytes) from ${this.archiveKey}`)
+      this.lastRestoreOutcome = 'restored'
       return true
     } catch (err: any) {
       const code = err?.name || err?.Code || err?.$metadata?.httpStatusCode
@@ -165,9 +187,21 @@ export class PublishedDataSync {
         err?.$metadata?.httpStatusCode === 404
       if (notFound) {
         console.log(`[PublishedDataSync] No existing archive at ${this.archiveKey} — using source seed`)
+        this.lastRestoreOutcome = 'missing'
         return false
       }
-      console.warn(`[PublishedDataSync] restore() failed (${code}):`, err?.message ?? err)
+      // A hard failure is NOT the same answer as a missing archive: the object
+      // may be there and this pod cannot read it, in which case every write
+      // since publish is one restart away from being served over the seed. Log
+      // it at error with the transport, because the old wording ("failed
+      // (ERR_TLS_CERT_ALTNAME_INVALID)") never said which side of the wire to
+      // look at and no alert watched it.
+      this.lastRestoreOutcome = 'failed'
+      console.error(
+        `[PublishedDataSync] restore() failed (hard) code=${code}: ${err?.message ?? err} ` +
+          `(archive=${this.archiveKey}, pathStyle=${this.pathStyle ?? 'n/a'}, ` +
+          `endpoint=${this.endpoint ?? 'default'}) — this app is serving the source seed, not its saved data`,
+      )
       return false
     } finally {
       if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
@@ -216,10 +250,20 @@ export class PublishedDataSync {
         }),
       )
       this.lastUploadHash = hash
+      this.consecutiveFlushFailures = 0
       console.log(`[PublishedDataSync] Flushed writable state (${buf.length} bytes) to ${this.archiveKey}`)
       return true
     } catch (err: any) {
-      console.warn(`[PublishedDataSync] flush() failed:`, err?.message ?? err)
+      // The only caller is a timer that discards this `false`, so a pod that
+      // can never write says so here or nowhere: the running count is what
+      // distinguishes one transient PUT from "this app has not persisted since
+      // it was published" (which went unnoticed for days at 120 failures/hour).
+      this.consecutiveFlushFailures += 1
+      console.error(
+        `[PublishedDataSync] flush() failed (consecutive=${this.consecutiveFlushFailures}): ` +
+          `${err?.message ?? err} (archive=${this.archiveKey}, pathStyle=${this.pathStyle ?? 'n/a'}, ` +
+          `endpoint=${this.endpoint ?? 'default'})`,
+      )
       return false
     } finally {
       if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})

@@ -20,9 +20,10 @@ import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import { useDomainHttp } from '../../contexts/domain'
 import { api } from '../../lib/api'
 import { Button, Card, CardContent } from '@shogo/shared-ui/primitives'
+import type { WorkspaceMoveInitial } from '../../lib/workspace-move-deeplink'
 import { Text } from './account-sheet-chrome'
 
-type Direction = 'desktop_to_cloud' | 'cloud_to_desktop'
+type Direction = WorkspaceMoveInitial['direction']
 
 interface Plan {
   source: { workspaceId: string; name: string }
@@ -87,17 +88,26 @@ const STATUS_LABEL: Record<string, string> = {
   cancelled: 'Cancelled',
 }
 
-export const WorkspaceMoveSection = observer(function WorkspaceMoveSection() {
+export const WorkspaceMoveSection = observer(function WorkspaceMoveSection({
+  initial,
+}: {
+  /** Preselection from a `?tab=data&move=…` link (SHO-678). Never starts anything. */
+  initial?: WorkspaceMoveInitial
+} = {}) {
   const workspace = useActiveWorkspace()
   const http = useDomainHttp()
   const workspaceId = workspace?.id
 
-  const [direction, setDirection] = useState<Direction>('desktop_to_cloud')
-  const [destination, setDestination] = useState<'new' | 'existing'>('new')
+  const [direction, setDirection] = useState<Direction>(initial?.direction ?? 'desktop_to_cloud')
+  const [destination, setDestination] = useState<'new' | 'existing'>(
+    initial?.destination ?? 'new'
+  )
   const [targetWorkspaceId, setTargetWorkspaceId] = useState<string | null>(null)
-  const [mode, setMode] = useState<'all' | 'selected'>('all')
+  const [mode, setMode] = useState<'all' | 'selected'>(
+    initial?.destination === 'existing' || initial?.projectIds.length ? 'selected' : 'all'
+  )
   const [conversationIds, setConversationIds] = useState<string[]>([])
-  const [projectIds, setProjectIds] = useState<string[]>([])
+  const [projectIds, setProjectIds] = useState<string[]>(initial?.projectIds ?? [])
   const [options, setOptions] = useState<{
     conversations: Plan['selection']['conversations']
     projects: Plan['selection']['projects']

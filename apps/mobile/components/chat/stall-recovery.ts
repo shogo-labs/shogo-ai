@@ -100,6 +100,13 @@ export interface StallTripInput {
   keptAlive?: number
   /** Budget before the body is declared dead. Defaults to {@link DEFAULT_STALL_KEEP_ALIVES}. */
   maxKeptAlive?: number
+  /**
+   * `data-turn-start` has arrived for this turn. The runtime then owes a
+   * `data-turn-seq` keepalive at least every `SEQ_KEEPALIVE_MS` (5 s,
+   * `packages/agent-runtime/src/buffered-turn.ts`), so a full window of
+   * silence is a dead body — no extra grace.
+   */
+  turnStarted?: boolean
 }
 
 /**
@@ -123,8 +130,16 @@ export function decideStallTrip({
   answered,
   keptAlive = 0,
   maxKeptAlive = DEFAULT_STALL_KEEP_ALIVES,
+  turnStarted = false,
 }: StallTripInput): StallTripDecision {
   if (turnStatus === "active") {
+    // A started stream is fed by the runtime's `data-turn-seq` keepalive every
+    // 5 s, so silence past the (short) started-stream threshold already proved
+    // this body dead — a fresh window would only wait on a socket that will
+    // never deliver (SHOGO-IOS-18 / ANDROID-22 waited another 180 s while the
+    // turn was `active`). The one-window grace stays for the pre-turn-start
+    // case it was written for: a live turn whose first frame has not landed.
+    if (turnStarted) return "stop-and-reattach"
     return keptAlive >= maxKeptAlive ? "stop-and-reattach" : "stay-attached"
   }
   if (answered && turnEndedOnServer(turnStatus)) return "stop-and-reload"

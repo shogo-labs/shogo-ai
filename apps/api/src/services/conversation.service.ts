@@ -1826,7 +1826,9 @@ export async function deleteMessage(messageId: string, userId: string) {
   const own = row.authorType === 'user' && row.authorUserId === userId
   if (!own && !canManage(access)) throw new ConversationError(403, 'forbidden', 'You can only delete your own messages')
   await db.conversationReaction.deleteMany({ where: { messageId } })
-  await db.conversationMention.deleteMany({ where: { messageId } })
+  // Agent mentions stay: a person's tag is what lets an agent into a people DM,
+  // and deleting the message must not take that access with it (SHO-673).
+  await db.conversationMention.deleteMany({ where: { messageId, targetType: { not: 'agent' } } })
   return updateMessageInternal(messageId, { text: '', blocks: null, deletedAt: new Date() })
 }
 
