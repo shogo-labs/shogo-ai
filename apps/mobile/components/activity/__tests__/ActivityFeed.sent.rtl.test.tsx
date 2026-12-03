@@ -67,7 +67,10 @@ mock.module('expo-router', () => ({
   },
 }))
 
+let networkState = { isConnected: true, isInternetReachable: true }
+
 mock.module('expo-network', () => ({
+  useNetworkState: () => networkState,
   addNetworkStateListener: () => ({ remove: () => {} }),
 }))
 
@@ -213,6 +216,7 @@ beforeEach(() => {
   }
   sentEnabledCalls = []
   inboxArgs = []
+  networkState = { isConnected: true, isInternetReachable: true }
 })
 
 afterEach(cleanup)
@@ -386,6 +390,36 @@ describe('Activity · inbound paging', () => {
 })
 
 describe('Activity · network errors', () => {
+  test('shows immediately while offline and refreshes only the active filter on recovery', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = { ...baseInbox, loading: true }
+    networkState = { isConnected: false, isInternetReachable: false }
+
+    const view = render(createElement(ActivityFeed))
+    fireEvent.click(screen.getByText('DMs'))
+
+    expect(screen.getByText('Activity unavailable')).toBeTruthy()
+    expect(screen.getByText(/Check your connection/)).toBeTruthy()
+    expect(screen.queryByRole('progressbar')).toBeNull()
+
+    networkState = { isConnected: true, isInternetReachable: true }
+    view.rerender(createElement(ActivityFeed))
+
+    expect(inboxRefresh).toHaveBeenCalledTimes(1)
+    expect(agentRefresh).not.toHaveBeenCalled()
+  })
+
+  test('keeps cached activity visible with a connection-lost notice while offline', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = { ...baseInbox, items: [inboxRow('cached', '2026-10-20T11:00:00.000Z')] }
+    networkState = { isConnected: false, isInternetReachable: false }
+
+    render(createElement(ActivityFeed))
+
+    expect(screen.getByText('preview cached')).toBeTruthy()
+    expect(screen.getByText('Connection lost. Showing last updated activity.')).toBeTruthy()
+  })
+
   test('an inbox timeout in DMs shows retry and only refreshes the inbox', () => {
     agentState = { ...agentState, tasks: [] }
     inboxState = { ...baseInbox, error: 'The request timed out after 20000 ms' }

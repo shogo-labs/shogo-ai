@@ -111,9 +111,11 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
       (usesInbox && inbox.loading && inbox.items.length === 0) ||
       (usesAgents && agents.loading && agents.tasks.length === 0 && agents.activeChats.length === 0)
     )
-  const stale = Boolean(error && hasActivity && !loading)
-  const unavailable = Boolean(error && !hasActivity && !loading)
-  const empty = !loading && !error && !hasActivity
+  const networkState = Network.useNetworkState()
+  const offline = networkState.isConnected === false || networkState.isInternetReachable === false
+  const stale = Boolean((error || offline) && hasActivity && !loading)
+  const unavailable = Boolean((error || offline) && !hasActivity && (!loading || offline))
+  const empty = !loading && !error && !offline && !hasActivity
   /**
    * Paging is explicit in both views: the footer asks for the next page. The
    * list never loads older rows on its own.
@@ -163,6 +165,7 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
   }
 
   const retrying = useRef(false)
+  const wasOnline = useRef<boolean | null>(null)
   const retry = useCallback(async () => {
     if (retrying.current) return
     retrying.current = true
@@ -187,11 +190,11 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
   errorRef.current = error
   // Refresh on link recovery or on the realtime connection's ready frame.
   useEffect(() => {
-    const subscription = Network.addNetworkStateListener((state) => {
-      if (state.isConnected && state.isInternetReachable !== false) void retry()
-    })
-    return () => subscription.remove()
-  }, [retry])
+    if (networkState.isConnected === undefined && networkState.isInternetReachable === undefined) return
+    const isOnline = networkState.isConnected === true && networkState.isInternetReachable !== false
+    if (wasOnline.current === false && isOnline) void retry()
+    wasOnline.current = isOnline
+  }, [networkState.isConnected, networkState.isInternetReachable, retry])
   useTeamChatEvents(workspaceId, (event) => {
     if (event.type === 'ready' && errorRef.current) void retry()
   })
@@ -250,12 +253,12 @@ export function ActivityFeed({ compact = false, withFloatingCreate = false }: Ac
               </Pressable>
             ) : null}
             {feed.running.length > 0 && <RunningNow entries={feed.running} compact={compact} onOpen={open} onStop={stop} workspaceId={workspaceId} />}
-            {loading ? <Spinner className="mt-8" /> : null}
+            {loading && !offline ? <Spinner className="mt-8" /> : null}
             {stopError && filter !== 'sent' ? <Text className="px-4 pt-2 text-sm text-destructive">{stopError}</Text> : null}
             {stale ? (
               <View className={cn('px-4 pt-3', compact && 'px-3')}>
                 <ActivityErrorBanner
-                  message="Couldn’t refresh activity. Showing last updated activity."
+                  message={offline ? 'Connection lost. Showing last updated activity.' : 'Couldn’t refresh activity. Showing last updated activity.'}
                   onRetry={() => void retry()}
                   stale
                 />
