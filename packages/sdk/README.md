@@ -952,6 +952,53 @@ and apply the returned `transport.sdp` as the remote description. Audio then
 flows directly between the client and OpenAI while Shogo meters the session
 through a server-side sideband.
 
+### Gemini Live sessions
+
+`gemini-4-live` runs on the same Live gateway and the same billing meter, but
+Gemini Live is WebSocket-only (`BidiGenerateContent`): no WebRTC, and no
+server-run backend. The Google key stays server-side, and a session is billed
+from Gemini's own `usageMetadata` (audio and text tokens at their own rates,
+thinking as text output) rather than by the minute.
+
+The opening frame is Gemini's `setup` instead of `session.start`. Shogo
+validates it, rewrites the model to `models/gemini-4-live`, and merges in
+`sessionResumption` plus `contextWindowCompression` so a long call survives
+Google's connection rotation:
+
+```ts
+const socket = new WebSocket(
+  `${apiUrl.replace(/^http/, 'ws')}/api/ai/v1/live/sessions`,
+  // The second subprotocol authenticates the socket; the first is the protocol name.
+  ['shogo-live', `shogo-insecure-api-key.${apiKey}`],
+)
+
+socket.onopen = () => {
+  socket.send(JSON.stringify({
+    setup: {
+      model: 'gemini-4-live',
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Puck' } } },
+      },
+      systemInstruction: { parts: [{ text: 'You are a concise product partner.' }] },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+    },
+  }))
+}
+
+// Shogo mints the session id (Gemini has none) and sends it before setupComplete.
+// Then: audio/pcm at 16 kHz up as `realtimeInput.audio`, 24 kHz PCM back as
+// `serverContent.modelTurn.parts[].inlineData`, transcripts as
+// `serverContent.inputTranscription` / `outputTranscription`.
+```
+
+In the browser, `useLiveVoiceConversation` takes either mint: a WebRTC answer
+(`{ sessionId, sdp }`) or a socket
+(`{ transport: 'websocket', url, protocols?, sessionId? }`). It streams 16 kHz
+PCM, plays 24 kHz output, flushes playback on `interrupted`, and answers
+`toolCall.functionCalls` — including `delegate_to_shogo` — with `toolResponse`.
+
 ### What you get
 
 - `@shogo-ai/sdk/voice` — framework-agnostic helpers (`ElevenLabsClient`, `composeAgentPrompt`, `stripAudioTags`, `AUDIO_TAGS`, expressivity block composer).

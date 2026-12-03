@@ -5,7 +5,12 @@ import type { ProxyTokenPayload } from './ai-proxy-token'
 import { prisma } from './prisma'
 import { MARKUP_MULTIPLIER } from './usage-cost'
 import { getMergedModelEntrySync } from '../services/model-registry.service'
-import { calculateLiveSessionCost, getModelEntry } from '@shogo/model-catalog'
+import {
+  calculateLiveSessionCost,
+  calculateLiveTokenCost,
+  getModelEntry,
+  type LiveTokenUsage,
+} from '@shogo/model-catalog'
 import { recordUsage } from '../routes/ai-proxy'
 import * as billingService from '../services/billing-runtime'
 
@@ -16,6 +21,15 @@ export interface LiveSessionMeterContext {
   backendModel?: string
   transport: 'websocket' | 'webrtc' | 'sideband'
   responseIds: Set<string>
+  /**
+   * Relay clock start, used for the elapsed `seconds` on token-billed sessions
+   * (the provider reports no duration of its own).
+   */
+  startedAtMs?: number
+  /** Running token totals for a session billed from the provider's usage report. */
+  liveUsage?: LiveTokenUsage
+  /** Running provider cost for those tokens, in USD before markup. */
+  liveRawUsd?: number
 }
 
 function billingProjectId(payload: ProxyTokenPayload): string | null {
@@ -32,6 +46,106 @@ function liveCost(model: string, seconds: number): number {
   const entry = getMergedModelEntrySync(model) ?? getModelEntry(model)
   if (!entry?.usdPerMinute || !Number.isFinite(seconds) || seconds <= 0) return 0
   return (seconds / 60) * entry.usdPerMinute
+}
+
+/** The catalog entry for a meter's model — a catalog slug or a DB row id. */
+function liveEntry(model: string) {
+  return getMergedModelEntrySync(model) ?? getModelEntry(model)
+}
+
+/**
+ * Provider cost for a session's token totals, in USD before markup. Zero for a
+ * model billed by the minute: `livePricing` is what selects the token path, and
+ * a row cannot invent it (there is no schema field for per-modality prices).
+ */
+function liveTokenCost(model: string, usage: LiveTokenUsage): number {
+  const entry = liveEntry(model)
+  if (!entry?.livePricing) return 0
+  return calculateLiveTokenCost(entry.apiModel || model, usage)
+}
+
+function asTokens(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function modalityTokens(details: unknown, modality: string): number {
+  if (!Array.isArray(details)) return 0
+  return details.reduce<number>((sum, row) => {
+    if (!row || typeof row !== 'object') return sum
+    const { modality: name, tokenCount } = row as { modality?: unknown; tokenCount?: unknown }
+    return name === modality ? sum + asTokens(tokenCount) : sum
+  }, 0)
+}
+
+/**
+ * Split one Gemini `usageMetadata` report into billable buckets.
+ *
+ * Gemini's totals are **per turn**, and the prompt count already includes the
+ * whole conversation that turn was given — so summing them across a session is
+ * the correct total, not double counting (checked against a live session
+ * 2026-12-03: turn 1 prompt 123, turn 2 prompt 199 where turn 1 had produced
+ * 47 audio + 32 thought tokens).
+ *
+ * The per-modality details don't always add up to `promptTokenCount` (the turn
+ * that follows a tool call reports AUDIO only, leaving the tool result's text
+ * unreported), so the totals are taken from `promptTokenCount` /
+ * `responseTokenCount` and the audio split from the details: whatever the
+ * details don't attribute to audio counts as text. That keeps the bill exact
+ * against Google's own tally rather than exact per modality.
+ */
+export function geminiTokensFromUsage(usage: Record<string, unknown>): LiveTokenUsage {
+  const prompt = asTokens(usage.promptTokenCount)
+  const response = asTokens(usage.responseTokenCount)
+  const thoughts = asTokens(usage.thoughtsTokenCount)
+  const audioIn = Math.min(modalityTokens(usage.promptTokensDetails, 'AUDIO'), prompt)
+  const audioOut = Math.min(modalityTokens(usage.responseTokensDetails, 'AUDIO'), response)
+  return {
+    audioInTokens: audioIn,
+    textInTokens: prompt - audioIn,
+    audioOutTokens: audioOut,
+    // Thinking bills at the text-output rate, so it rides in this bucket.
+    textOutTokens: response - audioOut + thoughts,
+  }
+}
+
+/**
+ * Observe one upstream Gemini frame. Only `usageMetadata` carries billing data;
+ * elapsed time comes from the relay clock because Gemini reports no duration.
+ *
+ * The running total is written to the row while it is still unbilled so a
+ * process that dies mid-call still bills what was observed.
+ */
+export async function observeGeminiEvent(
+  context: LiveSessionMeterContext,
+  raw: unknown,
+): Promise<void> {
+  const event = parseEvent(raw)
+  const usage = event?.usageMetadata
+  if (!usage || typeof usage !== 'object') return
+
+  const tokens = geminiTokensFromUsage(usage as Record<string, unknown>)
+  const running = context.liveUsage ?? {
+    audioInTokens: 0,
+    audioOutTokens: 0,
+    textInTokens: 0,
+    textOutTokens: 0,
+  }
+  running.audioInTokens = (running.audioInTokens ?? 0) + (tokens.audioInTokens ?? 0)
+  running.audioOutTokens = (running.audioOutTokens ?? 0) + (tokens.audioOutTokens ?? 0)
+  running.textInTokens = (running.textInTokens ?? 0) + (tokens.textInTokens ?? 0)
+  running.textOutTokens = (running.textOutTokens ?? 0) + (tokens.textOutTokens ?? 0)
+  context.liveUsage = running
+
+  const rawUsd = liveTokenCost(context.model, running)
+  context.liveRawUsd = rawUsd
+  const seconds = context.startedAtMs === undefined
+    ? 0
+    : Math.max(0, (Date.now() - context.startedAtMs) / 1000)
+
+  await (prisma as any).liveSessionMeter.updateMany({
+    where: { sessionId: context.sessionId, billed: false },
+    data: { seconds, rawUsd },
+  })
 }
 
 export async function ensureLiveSessionMeter(
@@ -141,11 +255,17 @@ export async function finalizeLiveSessionMeter(
 ): Promise<void> {
   const row = await (prisma as any).liveSessionMeter.findUnique({
     where: { sessionId: context.sessionId },
-  }) as { billed: boolean; seconds: number; model: string; workspaceId: string; projectId: string | null; memberId: string } | null
+  }) as { billed: boolean; seconds: number; rawUsd: number; model: string; workspaceId: string; projectId: string | null; memberId: string } | null
   if (!row || row.billed) return
 
   const seconds = Math.max(0, options.seconds ?? row.seconds ?? 0)
-  const rawUsd = liveCost(row.model, seconds) || calculateLiveSessionCost(row.model, seconds)
+  // Token-billed sessions (Gemini Live) charge the running total the provider's
+  // own usage reports produced; the row holds it in case this process is not the
+  // one that saw the last event, and the in-memory total wins when it is fresher.
+  const tokenBilled = !!liveEntry(row.model)?.livePricing
+  const rawUsd = tokenBilled
+    ? Math.max(row.rawUsd ?? 0, context.liveRawUsd ?? 0)
+    : liveCost(row.model, seconds) || calculateLiveSessionCost(row.model, seconds)
   const billedUsd = rawUsd * MARKUP_MULTIPLIER
 
   // Claim before charging to make simultaneous close/error paths idempotent.
@@ -177,6 +297,7 @@ export async function finalizeLiveSessionMeter(
           transport: context.transport,
           seconds,
           usageConfirmed: options.confirmed,
+          ...(tokenBilled && context.liveUsage ? { tokens: context.liveUsage } : {}),
         },
       })
       if (!debit.success) {

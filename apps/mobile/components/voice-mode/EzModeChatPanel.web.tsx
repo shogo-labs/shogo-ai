@@ -91,6 +91,7 @@ import {
   ShogoVoiceProvider,
   useLiveVoiceConversation,
   useVoiceConversation,
+  type LiveSessionMint,
   type LiveTranscriptTurn,
 } from '@shogo-ai/sdk/voice/react/conversation'
 
@@ -447,8 +448,8 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
     },
   })
 
-  const mintLiveSession = useCallback(async (sdp: string) => {
-    if (!chatSessionId) throw new Error('A chat session is required for GPT-Live voice')
+  const mintLiveSession = useCallback(async (sdp: string): Promise<LiveSessionMint> => {
+    if (!chatSessionId) throw new Error('A chat session is required for live voice')
     const response = await fetch(
       `${API_URL ?? ''}/api/voice/live/session/${encodeURIComponent(chatSessionId)}`,
       {
@@ -461,12 +462,22 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
     const body = await response.json().catch(() => ({})) as {
       sessionId?: string
       sdp?: string
+      transport?: 'websocket'
+      url?: string
       error?: string | { message?: string }
     }
-    if (!response.ok || !body.sessionId || !body.sdp) {
-      const error =
-        typeof body.error === 'string' ? body.error : body.error?.message
-      throw new Error(error || `GPT-Live session failed (${response.status})`)
+    const error =
+      typeof body.error === 'string' ? body.error : body.error?.message
+    if (!response.ok) {
+      throw new Error(error || `Live voice session failed (${response.status})`)
+    }
+    // Gemini Live answers with a socket URL (resolved against our API origin);
+    // GPT-Live answers with an SDP answer.
+    if (body.transport === 'websocket' && body.url) {
+      return { transport: 'websocket', url: body.url }
+    }
+    if (!body.sessionId || !body.sdp) {
+      throw new Error(error || 'The live voice session response was incomplete')
     }
     return { sessionId: body.sessionId, sdp: body.sdp }
   }, [chatSessionId])
@@ -475,7 +486,7 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
   // the build subsystem back to us. The translator persona answers on the
   // server; its tools run here, same as the text modality.
   const runLiveThinker = useCallback(async (transcript: LiveTranscriptTurn[]) => {
-    if (!chatSessionId) throw new Error('A chat session is required for GPT-Live voice')
+    if (!chatSessionId) throw new Error('A chat session is required for live voice')
     const url = `${API_URL ?? ''}/api/voice/live/delegate/${encodeURIComponent(chatSessionId)}`
     let steps: unknown[] = []
     let toolResults: Array<{ toolCallId: string; toolName: string; output: string }> = []
@@ -493,7 +504,7 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
         error?: string
       }
       if (!response.ok) {
-        throw new Error(body.error || `GPT-Live delegation failed (${response.status})`)
+        throw new Error(body.error || `Live voice delegation failed (${response.status})`)
       }
       if (!body.toolCalls?.length) return body.text ?? ''
       steps = body.steps ?? []
@@ -509,14 +520,22 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
         toolResults.push({ toolCallId: call.toolCallId, toolName: call.toolName, output })
       }
     }
-    throw new Error('GPT-Live delegation did not finish')
+    throw new Error('Live voice delegation did not finish')
   }, [chatSessionId, clientTools])
 
   const liveConversation = useLiveVoiceConversation({
     mintSession: mintLiveSession,
-    onDelegation: ({ transcript }) => runLiveThinker(transcript),
+    // The Gemini mint URL is a path on the API origin; Metro serves the web
+    // bundle from another port, so name the origin explicitly.
+    ...(API_URL ? { websocketBaseUrl: API_URL } : {}),
+    // Gemini Live sends the task text with the delegation; GPT-Live leaves it
+    // to the transcript. Either way the translator answers from the turns.
+    onDelegation: ({ request, transcript }) =>
+      runLiveThinker(
+        request ? [...transcript, { role: 'user', text: request }] : transcript,
+      ),
     onError: (err) => {
-      console.warn('[EzModeChatPanel] GPT-Live voice error', err)
+      console.warn('[EzModeChatPanel] live voice error', err)
       setVoiceError(
         (err as Error)?.message ||
           'Voice connection failed. Check your microphone and try again.',
@@ -524,7 +543,7 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
     },
     onMessage: ({ source, message }) => {
       if (typeof __DEV__ !== 'undefined' && __DEV__) {
-        console.log('[EzModeChatPanel] GPT-Live onMessage', {
+        console.log('[EzModeChatPanel] live voice onMessage', {
           source,
           preview: message?.slice(0, 120),
         })
@@ -553,11 +572,13 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
       .then((text) => {
         if (text.trim()) liveConversation.sendUserMessage(text)
       })
-      .catch((err) => console.warn('[EzModeChatPanel] GPT-Live summary failed', err))
+      .catch((err) => console.warn('[EzModeChatPanel] live voice summary failed', err))
   }, [liveConversation, runLiveThinker])
 
-  const conversation =
-    voiceProvider === 'gpt-live' ? liveConversation : elevenConversation
+  // Both live providers run on the same hook: the mint route decides whether
+  // the session is WebRTC (GPT-Live) or a socket (Gemini Live).
+  const liveVoice = voiceProvider === 'gpt-live' || voiceProvider === 'gemini-live'
+  const conversation = liveVoice ? liveConversation : elevenConversation
 
   const voiceActive =
     conversation.status === 'connected' || conversation.status === 'connecting'
@@ -566,10 +587,8 @@ function EzModeChatPanelInner({ className }: EzModeChatPanelProps) {
     start: conversation.start,
     end: conversation.end,
     restart: conversation.restart,
-    sendContextualUpdate:
-      voiceProvider === 'gpt-live' ? sendLiveSummaryContext : conversation.sendContextualUpdate,
-    sendUserMessage:
-      voiceProvider === 'gpt-live' ? sendLiveSummaryNudge : conversation.sendUserMessage,
+    sendContextualUpdate: liveVoice ? sendLiveSummaryContext : conversation.sendContextualUpdate,
+    sendUserMessage: liveVoice ? sendLiveSummaryNudge : conversation.sendUserMessage,
     sendUserActivity: conversation.sendUserActivity,
     setMuted: conversation.setMuted,
     isSpeaking: conversation.isSpeaking,

@@ -99,6 +99,13 @@ import { aiLiveRoutes } from './routes/ai-live'
 import { authenticateLiveHeaders } from './lib/live-auth'
 import { API_MAX_REQUEST_BODY_BYTES } from './lib/request-body-limit'
 import { STREAM_WS_PATH } from './lib/meeting-stream-ticket'
+import { verifyLiveSessionTicket } from './lib/live-session-ticket'
+import {
+  EZ_MODE_VOICE_PROVIDER_KEY,
+  defaultEzModeVoiceProvider,
+  isEzModeVoiceProvider,
+  type EzModeVoiceProvider,
+} from './lib/ez-mode-voice-provider'
 import {
   isMeetingStreamSocketData,
   meetingStreamClose,
@@ -1272,14 +1279,7 @@ app.get('/api/config', async (c) => {
     publishing: !localMode,
     marketplace: true,
     ezMode: true,
-    ezModeVoiceProvider:
-      getNativeProviderApiKeySync('openai') ||
-      (localMode &&
-        !!process.env.SHOGO_API_KEY &&
-        process.env.AI_MODE !== 'api-keys' &&
-        process.env.AI_MODE !== 'local-llm')
-        ? 'gpt-live'
-        : 'elevenlabs',
+    ezModeVoiceProvider: defaultEzModeVoiceProvider(),
     phoneChannel: !localMode,
     // Companion-shell rollout kill switch: personal workspaces render the
     // simplified Muse/Grok-style companion shell (see `workspaceExperience`)
@@ -1300,7 +1300,7 @@ app.get('/api/config', async (c) => {
 
   // Super-admin overrides from PlatformSetting (absence = use default).
   let overrides: Record<string, boolean> = {}
-  let ezModeVoiceProviderOverride: 'gpt-live' | 'elevenlabs' | undefined
+  let ezModeVoiceProviderOverride: EzModeVoiceProvider | undefined
   try {
     const rows = await prisma.platformSetting.findMany({
       where: {
@@ -1322,10 +1322,7 @@ app.get('/api/config', async (c) => {
       const bool = row.value === 'true'
       if (row.key === 'feature.marketplace') overrides.marketplace = bool
       if (row.key === 'feature.ez_mode') overrides.ezMode = bool
-      if (
-        row.key === 'feature.ez_mode_voice_provider' &&
-        (row.value === 'gpt-live' || row.value === 'elevenlabs')
-      ) {
+      if (row.key === EZ_MODE_VOICE_PROVIDER_KEY && isEzModeVoiceProvider(row.value)) {
         ezModeVoiceProviderOverride = row.value
       }
       if (row.key === 'feature.phone_channel') overrides.phoneChannel = bool
@@ -8053,7 +8050,6 @@ const FEATURE_FLAG_KEYS = {
 } as const
 
 type FeatureFlagName = keyof typeof FEATURE_FLAG_KEYS
-const EZ_MODE_VOICE_PROVIDER_KEY = 'feature.ez_mode_voice_provider'
 
 // GET /api/admin/settings/features - Read feature flag overrides (null = use default)
 app.get('/api/admin/settings/features', async (c) => {
@@ -8135,8 +8131,7 @@ app.get('/api/admin/settings/ez-mode-voice-provider', async (c) => {
     const row = await prisma.platformSetting.findUnique({
       where: { key: EZ_MODE_VOICE_PROVIDER_KEY },
     })
-    const provider =
-      row?.value === 'gpt-live' || row?.value === 'elevenlabs' ? row.value : null
+    const provider = isEzModeVoiceProvider(row?.value) ? row.value : null
     return c.json({ provider })
   } catch (err: any) {
     return c.json({ error: err.message }, 500)
@@ -8154,8 +8149,8 @@ app.put('/api/admin/settings/ez-mode-voice-provider', async (c) => {
       await prisma.platformSetting.deleteMany({ where: { key: EZ_MODE_VOICE_PROVIDER_KEY } })
       return c.json({ ok: true, provider: null })
     }
-    if (provider !== 'gpt-live' && provider !== 'elevenlabs') {
-      return c.json({ error: 'provider must be gpt-live, elevenlabs, or null' }, 400)
+    if (!isEzModeVoiceProvider(provider)) {
+      return c.json({ error: 'provider must be gpt-live, gemini-live, elevenlabs, or null' }, 400)
     }
     await prisma.platformSetting.upsert({
       where: { key: EZ_MODE_VOICE_PROVIDER_KEY },
@@ -11904,7 +11899,21 @@ export default {
       const livePrimary = url.pathname === '/api/ai/v1/live/sessions'
       const liveAttach = /^\/api\/ai\/v1\/live\/sessions\/([^/]+)\/attach$/.exec(url.pathname)
       if (livePrimary || liveAttach) {
-        const tokenPayload = await authenticateLiveHeaders(req.headers)
+        // EZ Mode's Gemini socket carries a short-lived ticket instead of an
+        // Authorization header: the browser composes nothing and holds no key,
+        // and the relay rebuilds the setup from the ticket's chat session.
+        const geminiTicket = livePrimary ? verifyLiveSessionTicket(url.searchParams.get('ticket')) : null
+        let tokenPayload = geminiTicket
+          ? {
+              projectId: geminiTicket.projectId,
+              workspaceId: geminiTicket.workspaceId,
+              userId: geminiTicket.userId,
+              type: 'ai-proxy' as const,
+              authKind: 'session' as const,
+              iat: Math.floor(Date.now() / 1000),
+              exp: Math.floor(geminiTicket.exp / 1000),
+            }
+          : await authenticateLiveHeaders(req.headers)
         if (!tokenPayload) return new Response('Unauthorized', { status: 401 })
         let sessionId: string | undefined
         try {
@@ -11916,6 +11925,15 @@ export default {
           kind: 'live-relay' as const,
           tokenPayload,
           ...(sessionId ? { sessionId, attach: true } : {}),
+          ...(geminiTicket
+            ? {
+                geminiTicket: {
+                  chatSessionId: geminiTicket.chatSessionId,
+                  projectId: geminiTicket.projectId,
+                  model: geminiTicket.model,
+                },
+              }
+            : {}),
         }
         const upgradeOptions: Record<string, unknown> = { data }
         if (req.headers.get('sec-websocket-protocol')?.includes('shogo-insecure-api-key.')) {
