@@ -160,6 +160,20 @@ describe('SHO-682: the destination picker is answered by the side that holds the
     expect(String(res.json.targetsError?.message)).toMatch(/HTTP 401/)
   })
 
+  test('a refused lookup never touches the cloud credential or flags the key', async () => {
+    // What the page must never do (SHO-682): a 401 from the destination list is
+    // the cloud refusing one call, not the desktop's cloud sign-in dying. The
+    // credential and the "key rejected" flag are what the whole desktop turns
+    // signed-out on, so the route path is pinned to leave both alone.
+    setEnv({ localMode: 'true', apiKey: 'shogo_sk_sho682', cloudUrl: `http://127.0.0.1:${stubCloud.port}` })
+    cloudReply = { status: 401 }
+    const { isCloudKeyRejected } = await import('../lib/cloud-key-state')
+    const res = await options('desktop_to_cloud')
+    expect(res.json.targetsError?.code).toBe('cloud_refused_targets')
+    expect(process.env.SHOGO_API_KEY).toBe('shogo_sk_sho682')
+    expect(isCloudKeyRejected()).toBe(false)
+  })
+
   test('a cloud → desktop lookup lists this machine’s workspaces from its own database', async () => {
     setEnv({ localMode: 'true', apiKey: 'shogo_sk_sho682', cloudUrl: `http://127.0.0.1:${stubCloud.port}` })
     cloudReply = { status: 401 }
