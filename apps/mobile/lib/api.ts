@@ -6,6 +6,7 @@ import type { Permission, ProjectRole, WorkspaceRole } from '@shogo/authz'
 import { API_URL } from './api-url'
 import { authClient } from './auth-client'
 import { errorMessage } from './error-message'
+import { assertImportSize, importErrorMessage } from './project-import-error'
 import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
 import { routeUrl } from './workspace-route'
 import type { BuddyPresetId } from '@shogo/shared-app/buddy-look'
@@ -3712,6 +3713,8 @@ export const api = {
     params: { file: Blob; workspaceId: string; filename?: string; includeChats?: boolean },
     authCookie?: string | null,
   ): Promise<{ id: string; name: string; description?: string | null } | null> {
+    assertImportSize(params.file.size)
+
     const formData = new FormData()
     formData.append('file', params.file, params.filename || 'project.shogo')
     formData.append('workspaceId', params.workspaceId)
@@ -3728,7 +3731,7 @@ export const api = {
     })
     if (!res.ok) {
       const text = await res.text()
-      throw new Error(text || `Import failed with status ${res.status}`)
+      throw new Error(importErrorMessage(res.status, text, params.file.size))
     }
 
     const data = (await res.json()) as { project: { id: string; name: string; description?: string | null } }
@@ -3759,6 +3762,7 @@ export const api = {
     onProgress: (ev: ProjectImportProgress) => void,
   ): Promise<ImportDoneResult> {
     const filename = params.filename || 'project.shogo'
+    assertImportSize(params.file.size)
     const opts = {
       file: params.file,
       workspaceId: params.workspaceId,
@@ -4082,7 +4086,7 @@ async function importViaFetchSSE(
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
-    throw new Error(text || `Import failed with status ${res.status}`)
+    throw new Error(importErrorMessage(res.status, text, opts.file.size))
   }
 
   const state: { done?: ImportDoneResult; fatal?: string } = {}
@@ -4148,7 +4152,7 @@ async function importViaXhr(
 
     xhr.onload = () => {
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(xhr.responseText || `Import failed with status ${xhr.status}`))
+        reject(new Error(importErrorMessage(xhr.status, xhr.responseText, opts.file.size)))
         return
       }
       const text = xhr.responseText
