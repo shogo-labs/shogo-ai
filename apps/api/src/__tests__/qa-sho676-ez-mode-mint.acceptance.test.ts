@@ -18,6 +18,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { withPrismaExports } from './helpers/prisma-mock-exports'
 import { Hono } from 'hono'
 
 process.env.AI_PROXY_SECRET = 'qa-sho676-secret'
@@ -27,7 +28,7 @@ process.env.AI_PROXY_SECRET = 'qa-sho676-secret'
 let PLATFORM_SETTINGS: Record<string, string> = {}
 let CONFIGURED_PROVIDERS = new Set<string>()
 
-mock.module('../lib/prisma', () => ({
+mock.module('../lib/prisma', () => withPrismaExports({
   prisma: {
     platformSetting: {
       findUnique: async ({ where }: any) => {

@@ -12,6 +12,7 @@
  */
 
 import { describe, test, expect, beforeEach, mock } from 'bun:test'
+import { withPrismaExports } from './helpers/prisma-mock-exports'
 
 interface UpsertCall {
   id: string
@@ -20,7 +21,7 @@ const updates: Array<{ where: { id: string }; data: Record<string, any> }> = []
 const creates: Array<{ data: Record<string, any> }> = []
 let existingRow: Record<string, any> | null = null
 
-mock.module('../lib/prisma', () => ({
+mock.module('../lib/prisma', () => withPrismaExports({
   prisma: {
     modelDefinition: {
       findFirst: async () => existingRow,

@@ -17,6 +17,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { withPrismaExports } from './helpers/prisma-mock-exports'
 
 // ─── Mutable mock data ──────────────────────────────────────────────────────
 
@@ -24,7 +25,7 @@ let PLATFORM_SETTINGS: Record<string, string> = {}
 let MODEL_DEFS: any[] = []
 let CONFIGURED_PROVIDERS = new Set<string>()
 
-mock.module('../lib/prisma', () => ({
+mock.module('../lib/prisma', () => withPrismaExports({
   prisma: {
     platformSetting: {
       findUnique: async ({ where }: any) => {

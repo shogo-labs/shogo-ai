@@ -142,7 +142,7 @@ export async function observeGeminiEvent(
     ? 0
     : Math.max(0, (Date.now() - context.startedAtMs) / 1000)
 
-  await (prisma as any).liveSessionMeter.updateMany({
+  await prisma.liveSessionMeter.updateMany({
     where: { sessionId: context.sessionId, billed: false },
     data: { seconds, rawUsd },
   })
