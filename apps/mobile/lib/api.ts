@@ -1372,6 +1372,12 @@ export const api = {
         limitBytes: number | null
         kind: string
       }>
+      /**
+       * Why `targets` is empty, when it is empty because the lookup failed —
+       * a desktop that is not signed in to Shogo Cloud, or a cloud that refused
+       * the list. Null when the lookup ran and simply found nothing (SHO-682).
+       */
+      targetsError: { code: string; message: string } | null
     }>(
       `/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}&direction=${direction}`,
     )

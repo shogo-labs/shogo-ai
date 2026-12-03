@@ -23,6 +23,21 @@ mock.module('mobx-react-lite', () => ({ observer: (component: unknown) => compon
 mock.module('../../../hooks/useActiveWorkspace', () => ({
   useActiveWorkspace: () => ({ id: 'ws-desk-1', name: 'Local User Personal' }),
 }))
+// This screen is the desktop's: a move runs on the machine that holds the files,
+// so the flow is only offered in local mode (SHO-682).
+mock.module('../../../lib/platform-config', () => ({
+  usePlatformConfig: () => ({ localMode: true }),
+  isLocalMode: () => true,
+}))
+mock.module('../../../hooks/useCloudSession', () => ({
+  useCloudSession: () => ({
+    cloud: { signedIn: true },
+    pending: null,
+    error: null,
+    signIn: async () => true,
+    signOut: async () => true,
+  }),
+}))
 mock.module('../../../contexts/domain', () => ({ useDomainHttp: () => ({}) }))
 mock.module('@shogo/shared-ui/primitives', () => ({
   cn: (...args: unknown[]) => args.filter(Boolean).join(' '),
@@ -156,7 +171,9 @@ describe('SHO-631: Settings → Move workspace → an existing workspace', () =>
   })
 
   test('a user with no cloud workspace to land in is told why, not offered a dead button', async () => {
-    lists = { ...options, targets: [] }
+    // The lookup ran and found nothing: that is the one case where "none found"
+    // is the truth (SHO-682).
+    lists = { ...options, targets: [], targetsError: null }
     render(createElement(WorkspaceMoveSection))
     await screen.findByText('Move workspace')
 
@@ -164,5 +181,48 @@ describe('SHO-631: Settings → Move workspace → an existing workspace', () =>
 
     await screen.findByText(/No cloud workspace you own or administer was found/)
     expect(button('Review what will move').disabled).toBe(true)
+  })
+
+  test('a desktop that is not signed in to Shogo Cloud is offered the sign-in, not "none found"', async () => {
+    lists = {
+      ...options,
+      targets: [],
+      targetsError: {
+        code: 'cloud_not_signed_in',
+        message: 'Sign in to Shogo Cloud to see the workspaces you can move into.',
+      },
+    }
+    render(createElement(WorkspaceMoveSection))
+    await screen.findByText('Move workspace')
+
+    fireEvent.click(screen.getByText('An existing workspace'))
+
+    await screen.findByText('Connect to Shogo Cloud')
+    expect(
+      screen.getByText('Sign in to Shogo Cloud to see the workspaces you can move into.'),
+    ).toBeTruthy()
+    expect(screen.getByText('Sign in to Shogo Cloud')).toBeTruthy()
+    // The empty-state copy is about a lookup that found nothing, and this one
+    // never ran — so it must not appear.
+    expect(screen.queryByText(/No cloud workspace you own or administer was found/)).toBeNull()
+    expect(button('Review what will move').disabled).toBe(true)
+  })
+
+  test('a refused lookup shows what the cloud said, not a generic empty picker', async () => {
+    lists = {
+      ...options,
+      targets: [],
+      targetsError: {
+        code: 'cloud_refused_targets',
+        message: 'The other side refused /api/workspace-moves/targets: HTTP 401 — Authentication required',
+      },
+    }
+    render(createElement(WorkspaceMoveSection))
+    await screen.findByText('Move workspace')
+
+    fireEvent.click(screen.getByText('An existing workspace'))
+
+    await screen.findByText(/The other side refused .*HTTP 401/)
+    expect(screen.queryByText(/No cloud workspace you own or administer was found/)).toBeNull()
   })
 })

@@ -145,16 +145,17 @@ export function workspaceMoveRoutes(): Hono {
       c.req.query('direction') === 'cloud_to_desktop'
         ? ('cloud_to_desktop' as const)
         : ('desktop_to_cloud' as const)
-    const targets = await moveTargetsFor({
+    // A picker without destinations still lets the user create a new workspace,
+    // so a failed lookup does not fail the whole screen — but it must not be
+    // reported as "you own none" either (SHO-682).
+    const { targets, error: targetsError } = await moveTargetsFor({
       requesterId: String(auth.principal.userId ?? ''),
       direction,
-    }).catch((err) => {
-      // A picker without destinations still lets the user create a new
-      // workspace; failing the whole screen for it would not.
-      console.error('[workspace-move] could not list destination workspaces:', err)
-      return []
     })
-    return c.json({ conversations, projects, desktop, targets })
+    if (targetsError) {
+      console.error('[workspace-move] could not list destination workspaces:', targetsError.message)
+    }
+    return c.json({ conversations, projects, desktop, targets, targetsError })
   })
 
   /**
