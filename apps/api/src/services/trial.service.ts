@@ -30,6 +30,7 @@ import {
   type SignupRequestInfo,
 } from './signup-risk.service'
 import { scoreSignupRisk, type SignupProvider } from './signup-risk-scoring'
+import { parseStoredSignupIntent } from '../lib/signup-intent'
 
 /** Values stored on `trial_redemptions.status`. */
 export const TRIAL_STATUS = {
@@ -302,6 +303,40 @@ export function trialCheckoutParams(
   }
 }
 
+function funnelFromSignupIntent(value: string | null | undefined): string | undefined {
+  const intent = parseStoredSignupIntent(value)?.intent?.toLowerCase()
+  const match = intent?.match(/^funnel_([abdegh])$/)
+  return match?.[1]?.toUpperCase()
+}
+
+/**
+ * Read the immutable signup snapshot once and copy only bounded, non-sensitive
+ * attribution to Stripe. Billing continues normally if tracking is unavailable.
+ */
+async function checkoutAttributionMetadata(userId: string | undefined): Promise<Record<string, string>> {
+  if (!userId) return {}
+  try {
+    const [user, attribution] = await Promise.all([
+      prisma.user.findUnique({ where: { id: userId }, select: { signupIntent: true } }),
+      prisma.signupAttribution.findUnique({
+        where: { userId },
+        select: { funnel: true, funnelRunId: true, funnelPhDid: true, utmSource: true, utmCampaign: true, sourceTag: true },
+      }),
+    ])
+    const entries = [
+      ['funnel', attribution?.funnel ?? funnelFromSignupIntent(user?.signupIntent)],
+      ['funnelRunId', attribution?.funnelRunId],
+      ['funnelPhDid', attribution?.funnelPhDid],
+      ['utmSource', attribution?.utmSource],
+      ['utmCampaign', attribution?.utmCampaign],
+      ['sourceTag', attribution?.sourceTag],
+    ].filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].trim() !== '')
+    return Object.fromEntries(entries)
+  } catch {
+    return {}
+  }
+}
+
 /**
  * Checkout session fields for a seat-plan checkout, with the trial applied when
  * the client asked for one and the account is eligible (otherwise a normal paid
@@ -345,25 +380,34 @@ export async function buildCheckoutTrialFields(params: {
     const seats = Math.max(1, Math.floor(Number(params.metadata?.seats) || 1))
     if (seats > TRIAL_MAX_SEATS) throw new TrialSeatLimitError(seats)
   }
-  const trial = trialCheckoutParams(eligible ? TRIAL_PERIOD_DAYS : 0, {
+  const attribution = await checkoutAttributionMetadata(params.userId)
+  const subscriptionMetadata = {
     ...params.metadata,
     ...(affiliate.subscription_data?.metadata ?? {}),
-  })
-  const subscriptionData = affiliate.subscription_data || trial.subscription_data
-    ? { ...(affiliate.subscription_data ?? {}), ...(trial.subscription_data ?? {}) }
-    : undefined
+    ...attribution,
+  }
+  const trial = trialCheckoutParams(eligible ? TRIAL_PERIOD_DAYS : 0, subscriptionMetadata)
+  const trialSubscriptionMetadata = (trial.subscription_data?.metadata ?? {}) as Record<string, string>
+  // Set this for paid and trial subscriptions: a later invoice or conversion is
+  // otherwise detached from the Checkout Session that created it.
+  const subscriptionData = {
+    ...(affiliate.subscription_data ?? {}),
+    ...(trial.subscription_data ?? {}),
+    metadata: { ...subscriptionMetadata, ...trialSubscriptionMetadata },
+  }
   return {
     metadata: {
       ...params.metadata,
       ...(affiliate.metadata ?? {}),
       ...(trial.metadata ?? {}),
+      ...attribution,
       // Visible on the Stripe session so a refused or accepted trial can be
       // traced back to the score that decided it (SHO-440).
       ...(eligibility.checkoutRiskScore !== undefined && {
         checkoutRiskScore: String(eligibility.checkoutRiskScore),
       }),
     },
-    ...(subscriptionData && { subscription_data: subscriptionData }),
+    subscription_data: subscriptionData,
     ...(trial.payment_method_collection && { payment_method_collection: trial.payment_method_collection }),
     ...(trial.payment_method_types && { payment_method_types: trial.payment_method_types }),
     ...(trial.payment_method_options && { payment_method_options: trial.payment_method_options }),

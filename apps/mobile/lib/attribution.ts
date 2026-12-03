@@ -9,6 +9,13 @@ import {
   buildFbcFromFbclid,
   type AttributionCookiePayload,
 } from '@shogo/shared-app/conversion-events'
+import {
+  FUNNEL_ATTRIBUTION_COOKIE,
+  deserializeFunnelAttribution,
+  parseFunnelAttribution,
+  serializeFunnelAttribution,
+  type FunnelAttribution,
+} from '@shogo/shared-app/funnel-attribution'
 import { safeGetItem, safeSetItem, safeRemoveItem } from './safe-storage'
 
 const STORAGE_KEY = 'shogo_attribution'
@@ -164,6 +171,22 @@ export function readAttributionCookie(): Attribution {
   return parseAttributionCookieValue(readCookie(SHOGO_UTM_COOKIE))
 }
 
+/** The exact funnel claim, intentionally independent from global UTM first-touch data. */
+export function readFunnelAttributionCookie(): FunnelAttribution | null {
+  if (!isWeb()) return null
+  return deserializeFunnelAttribution(readCookie(FUNNEL_ATTRIBUTION_COOKIE))
+}
+
+/** Preserve the first valid funnel claim; later navigation must not replace its run id. */
+export function writeFunnelAttributionCookie(data: FunnelAttribution | null, now = Date.now()): void {
+  if (!isWeb() || !data || readFunnelAttributionCookie()) return
+  writeCookie(
+    FUNNEL_ATTRIBUTION_COOKIE,
+    serializeFunnelAttribution({ ...data, capturedAt: now }),
+    ATTRIBUTION_COOKIE_MAX_AGE_SECONDS,
+  )
+}
+
 /**
  * Write (or fill in) `__shogo_utm` as URL-encoded JSON, the shape
  * `parseUtmCookie` on the server already accepts. Every signup POST then
@@ -239,6 +262,7 @@ export function captureAttribution(): void {
   // The cookie is what the signup POST actually carries: the server reads it
   // from `user.create.after`, where there is no localStorage.
   writeAttributionCookie(captured)
+  writeFunnelAttributionCookie(parseFunnelAttribution((name) => params.get(name)))
   ensureFbcCookie(captured.fbclid)
 }
 

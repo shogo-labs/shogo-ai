@@ -31,6 +31,11 @@ import {
   adConversionsAllowed,
   signupEventId,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
+import {
+  FUNNEL_ATTRIBUTION_COOKIE,
+  deserializeFunnelAttribution,
+  type FunnelAttribution,
+} from '../../../../packages/shared-app/src/funnel-attribution'
 
 /**
  * The attribution payload the marketing site (or the app) stores in
@@ -155,6 +160,12 @@ export function attributionFromCookieHeader(cookieHeader: string | null | undefi
   }
 }
 
+/** Exact funnel claim data is separate from global first-touch UTM attribution. */
+export function funnelAttributionFromCookieHeader(cookieHeader: string | null | undefined): FunnelAttribution | null {
+  if (!cookieHeader) return null
+  return deserializeFunnelAttribution(parseCookieHeader(cookieHeader, FUNNEL_ATTRIBUTION_COOKIE))
+}
+
 export interface RecordSignupAttributionInput {
   userId: string
   /** Raw `cookie` header of the signup request. */
@@ -190,6 +201,7 @@ export async function recordSignupAttribution(
 ): Promise<string | null> {
   try {
     const utm = attributionFromCookieHeader(input.cookieHeader)
+    const funnel = funnelAttributionFromCookieHeader(input.cookieHeader)
     // The banner writes its answer to a first-party cookie, so the sign-up POST
     // carries it: 'granted' | 'denied', anything else is "never asked" (SHO-635).
     const consentCookie = parseCookieHeader(input.cookieHeader ?? '', AD_CONSENT_COOKIE)
@@ -220,6 +232,9 @@ export async function recordSignupAttribution(
         fbc: utm.fbc ?? null,
         fbp: utm.fbp ?? null,
         posthogDistinctId: utm.phDid ?? null,
+        funnel: funnel?.funnel ?? null,
+        funnelRunId: funnel?.runId ?? null,
+        funnelPhDid: funnel?.phDid ?? null,
         adConsent,
         country,
       },

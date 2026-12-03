@@ -19,6 +19,7 @@ mock.module('../prisma', () => ({
 const {
   parseUtmCookie,
   attributionFromCookieHeader,
+  funnelAttributionFromCookieHeader,
   recordSignupAttribution,
 } = await import('../signup-attribution')
 
@@ -129,6 +130,22 @@ describe('attributionFromCookieHeader', () => {
   })
 })
 
+describe('funnelAttributionFromCookieHeader', () => {
+  const runId = 'cmx1234567890abcdefghijkl'
+
+  test('reads the exact funnel claim independently from global UTM attribution', () => {
+    const header = [
+      `__shogo_utm=${encodeURIComponent(JSON.stringify({ phDid: 'earlier_marketing_visit' }))}`,
+      `__shogo_funnel_attribution=${encodeURIComponent(JSON.stringify({ funnel: 'B', runId, phDid: 'ph_funnel' }))}`,
+    ].join('; ')
+    expect(funnelAttributionFromCookieHeader(header)).toEqual({ funnel: 'B', runId, phDid: 'ph_funnel' })
+  })
+
+  test('rejects malformed funnel cookies', () => {
+    expect(funnelAttributionFromCookieHeader('__shogo_funnel_attribution=%7Bbad')).toBeNull()
+  })
+})
+
 describe('recordSignupAttribution', () => {
   test('writes a row with the derived tag for a UTM signup', async () => {
     const tag = await recordSignupAttribution({
@@ -147,6 +164,26 @@ describe('recordSignupAttribution', () => {
     expect(call.create.sourceTag).toBe('sho258')
     // The row is created once and never rewritten on a replay.
     expect(call.update).toEqual({})
+  })
+
+  test('stores a validated funnel snapshot without replacing the global first-touch id', async () => {
+    const runId = 'cmx1234567890abcdefghijkl'
+    await recordSignupAttribution({
+      userId: 'user-funnel',
+      cookieHeader: [
+        `__shogo_utm=${encodeURIComponent(JSON.stringify({ phDid: 'earlier_marketing_visit' }))}`,
+        `__shogo_funnel_attribution=${encodeURIComponent(JSON.stringify({ funnel: 'B', runId, phDid: 'ph_funnel' }))}`,
+      ].join('; '),
+      method: 'credential',
+    })
+
+    const call = upsert.mock.calls[0]![0] as any
+    expect(call.create).toMatchObject({
+      posthogDistinctId: 'earlier_marketing_visit',
+      funnel: 'B',
+      funnelRunId: runId,
+      funnelPhDid: 'ph_funnel',
+    })
   })
 
   test('a signup with no cookies still writes a row, tagged direct', async () => {

@@ -13,9 +13,11 @@ const subscriptions: Row[] = []
 const assessments = new Map<string, Row>()
 const members: Row[] = []
 const users: Row[] = []
+const signupAttributions: Row[] = []
 const cancelled: string[] = []
 let cardOf: Record<string, string | null> = {}
 let fundingOf: Record<string, string> = {}
+let failAttributionLookup = false
 let failNextUpsertWithUniqueViolation = false
 
 function matches(row: Row, where: Row): boolean {
@@ -78,6 +80,12 @@ const prismaDouble = {
     findUnique: async ({ where }: { where: Row }) => users.find((u) => matches(u, where)) ?? null,
     count: async ({ where }: { where: Row }) => users.filter((u) => matches(u, where)).length,
   },
+  signupAttribution: {
+    findUnique: async ({ where }: { where: Row }) => {
+      if (failAttributionLookup) throw new Error('attribution unavailable')
+      return signupAttributions.find((row) => matches(row, where)) ?? null
+    },
+  },
 }
 
 mock.module('../../lib/prisma', () => ({ prisma: prismaDouble }))
@@ -105,9 +113,11 @@ beforeEach(() => {
   assessments.clear()
   members.length = 0
   users.length = 0
+  signupAttributions.length = 0
   cancelled.length = 0
   cardOf = {}
   fundingOf = {}
+  failAttributionLookup = false
   failNextUpsertWithUniqueViolation = false
   members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
 })
@@ -164,6 +174,51 @@ describe('buildCheckoutTrialFields', () => {
     expect(f.payment_method_types).toEqual(['card'])
   })
 
+  test('copies exact funnel attribution to both trial and paid subscription metadata', async () => {
+    users.push({ id: 'u-1', signupIntent: JSON.stringify({ intent: 'funnel_b' }) })
+    signupAttributions.push({
+      userId: 'u-1',
+      funnel: 'B',
+      funnelRunId: 'cmx1234567890abcdefghijkl',
+      funnelPhDid: 'ph_funnel',
+      utmSource: 'meta',
+      utmCampaign: 'w49_funnels',
+      sourceTag: 'meta',
+    })
+
+    for (const wantsTrial of [true, false]) {
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+      })
+      const expected = {
+        funnel: 'B',
+        funnelRunId: 'cmx1234567890abcdefghijkl',
+        funnelPhDid: 'ph_funnel',
+        utmSource: 'meta',
+        utmCampaign: 'w49_funnels',
+        sourceTag: 'meta',
+      }
+      expect(f.metadata).toMatchObject(expected)
+      expect((f.subscription_data as any).metadata).toMatchObject(expected)
+      if (!wantsTrial) expect(f.payment_method_types).toBeUndefined()
+    }
+  })
+
+  test('falls back to the stored funnel intent and never blocks checkout when attribution lookup fails', async () => {
+    users.push({ id: 'u-1', signupIntent: JSON.stringify({ intent: 'funnel_h' }) })
+    const fromIntent = await trial.buildCheckoutTrialFields({
+      wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+    })
+    expect(fromIntent.metadata.funnel).toBe('H')
+
+    failAttributionLookup = true
+    const withoutAttribution = await trial.buildCheckoutTrialFields({
+      wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+    })
+    expect(withoutAttribution.metadata.funnel).toBeUndefined()
+    expect(withoutAttribution.subscription_data).toEqual({ metadata })
+  })
+
   test('ineligible or not requested: a normal checkout that keeps the affiliate tag', async () => {
     redemptions.push({ userId: 'u-1', workspaceId: 'ws-old', status: 'converted' })
     for (const wantsTrial of [true, false]) {
@@ -171,7 +226,7 @@ describe('buildCheckoutTrialFields', () => {
         wantsTrial, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
       })
       expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1' })
-      expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+      expect(f.subscription_data).toEqual({ metadata: { ...metadata, affiliateId: 'aff-1' } })
       expect(f.payment_method_collection).toBeUndefined()
       expect(f.payment_method_types).toBeUndefined()
     }
@@ -203,7 +258,7 @@ describe('buildCheckoutTrialFields', () => {
       wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
       metadata: { ...metadata, seats: '50' }, affiliate,
     })
-    expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+    expect(f.subscription_data).toEqual({ metadata: { ...metadata, seats: '50', affiliateId: 'aff-1' } })
   })
 })
 
