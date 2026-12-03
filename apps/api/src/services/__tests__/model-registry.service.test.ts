@@ -45,6 +45,7 @@ const {
   invalidateModelRegistry,
   getMergedCatalogSync,
   getMergedModelEntrySync,
+  getModelAliasesSync,
   getDbModelEntriesSync,
   getDbRoutingConfigSync,
   getDbModelPricingSync,
@@ -567,5 +568,62 @@ describe('model label resolution', () => {
   test('resolveModelLabel (single, async) resolves an alias and passes through empty', async () => {
     expect(await resolveModelLabel('opus')).toBe('Opus 4.8')
     expect(await resolveModelLabel('')).toBe('')
+  })
+})
+
+/**
+ * GPT-Live 1.1 as a DB row (SHO-681): the row is keyed by a UUID and carries
+ * `apiModel: 'gpt-live-1.1'`, with no standby column — so the standby rate the
+ * meter bills against has to come back from the catalog through `apiModel`.
+ */
+describe('model-registry.service — GPT-Live 1.1 DB row', () => {
+  const LIVE_ROW_ID = '7c3f6f8e-2a5d-4a6c-9c8f-1b2d3e4f5a60'
+
+  beforeEach(async () => {
+    PROVIDERS = []
+    MODELS = [
+      {
+        id: LIVE_ROW_ID,
+        provider: 'openai',
+        providerId: null,
+        apiModel: 'gpt-live-1.1',
+        displayName: 'GPT-Live 1.1',
+        shortDisplayName: 'GPT-Live 1.1',
+        tier: 'standard',
+        family: 'gpt',
+        generation: 'current',
+        kind: 'live',
+        maxOutputTokens: 0,
+        enabled: true,
+        sortOrder: 100,
+        aliases: ['gpt-live-1.1'],
+        capabilities: null,
+        usdPerMinute: 0.05,
+        inputPerMillion: 0,
+        cachedInputPerMillion: 0,
+        cacheWritePerMillion: 0,
+        outputPerMillion: 0,
+      },
+    ]
+    await invalidateModelRegistry()
+  })
+
+  test('resolves the row with the catalog’s billing bucket and standby rate', () => {
+    const entry = getMergedModelEntrySync(LIVE_ROW_ID)
+    expect(entry?.kind).toBe('live')
+    expect(entry?.provider).toBe('openai')
+    expect(entry?.apiModel).toBe('gpt-live-1.1')
+    expect(entry?.usdPerMinute).toBe(0.05)
+    // Not a column on the row: read back from the catalog via `apiModel`.
+    expect(entry?.usdPerMinuteStandby).toBe(0.02)
+    // `deriveBillingModel` would answer 'sonnet'; the live catalog branch wins.
+    expect(entry?.billingModel).toBe('gpt-live-1.1')
+  })
+
+  test('the alias resolves to the same row, and GPT-Live 1 stays separate', () => {
+    expect(getMergedModelEntrySync('gpt-live-1.1')?.id).toBe(LIVE_ROW_ID)
+    // The static 1.0 entry is untouched by the 1.1 row.
+    expect(getMergedModelEntrySync('gpt-live-1')?.id).toBe('gpt-live-1')
+    expect(getModelAliasesSync(LIVE_ROW_ID)).toEqual(['gpt-live-1.1'])
   })
 })

@@ -41,7 +41,8 @@ export type ModelGeneration = 'current' | 'legacy'
 export type ModelKind = 'chat' | 'live'
 export type BillingModel =
   | 'gpt-5.4-nano' | 'haiku' | 'gpt-5.4-mini' | 'sonnet' | 'opus' | 'claude-fable-5-1'
-  | 'gpt-6-astra' | 'gpt-6-sol' | 'gpt-6-luna' | 'gpt-5.6-sol' | 'gpt-5.6-terra' | 'gpt-5.6-luna' | 'gpt-live-1'
+  | 'gpt-6-astra' | 'gpt-6-sol' | 'gpt-6-luna' | 'gpt-5.6-sol' | 'gpt-5.6-terra' | 'gpt-5.6-luna'
+  | 'gpt-live-1' | 'gpt-live-1.1'
   | 'claude-opus-5-5' | 'claude-haiku-5-5'
   | 'gemini-3-1-pro' | 'gemini-3-8-flash' | 'gemini-3-5-flash-lite' | 'gemini-4-argon'
   | 'gemini-4-carbon' | 'gemini-4-neon' | 'gemini-4-hydrogen'
@@ -692,6 +693,25 @@ export const MODEL_CATALOG = {
     // A session minted with `wake_policy: { type: 'speech' }` and an
     // `idle_timeout_s` drops into standby after that many seconds of silence and
     // bills at this rate until speech wakes it ($0.02/min instead of $0.05/min).
+    usdPerMinuteStandby: 0.02,
+    description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
+  },
+  // GPT-Live 1.1 is the successor and the EZ Mode / relay default (SHO-681).
+  // Same published rates as GPT-Live 1, so standby metering carries over. The
+  // 1.0 entry stays: SDK callers still pass `gpt-live-1` by name.
+  'gpt-live-1.1': {
+    id: 'gpt-live-1.1',
+    provider: 'openai',
+    apiModel: 'gpt-live-1.1',
+    displayName: 'GPT-Live 1.1',
+    shortDisplayName: 'GPT-Live 1.1',
+    tier: 'standard',
+    family: 'gpt',
+    generation: 'current',
+    kind: 'live',
+    billingModel: 'gpt-live-1.1',
+    maxOutputTokens: 0,
+    usdPerMinute: 0.05,
     usdPerMinuteStandby: 0.02,
     description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
   },

@@ -205,3 +205,55 @@ describe('seed-db-models --only=gemini', () => {
     }
   })
 })
+
+describe('seed-db-models --only=gpt-live-1.1', () => {
+  const liveRows: Row[] = []
+
+  beforeAll(async () => {
+    // Fresh mock that records only the creates from --only=gpt-live-1.1.
+    const table = (rows: Row[]) => ({
+      findFirst: async () => null,
+      create: async ({ data }: { data: Row }) => {
+        rows.push(data)
+        return { id: `lid-${rows.length}`, ...data }
+      },
+      update: async ({ data }: { data: Row }) => data,
+    })
+    mock.module('../../apps/api/src/lib/prisma', () => ({
+      prisma: { modelDefinition: table(liveRows), modelProvider: table([]) },
+    }))
+
+    const log = console.log
+    console.log = () => {}
+    try {
+      const { main } = await import('../seed-db-models')
+      await main(['--only=gpt-live-1.1'])
+    } finally {
+      console.log = log
+    }
+  })
+
+  it('is a registered seeder', async () => {
+    const { SEEDERS } = await import('../seed-db-models')
+    expect(SEEDERS.map(([key]) => key)).toContain('gpt-live-1.1')
+  })
+
+  it('upserts exactly one openai live row for the 1.1 apiModel', () => {
+    expect(liveRows).toHaveLength(1)
+    const row = liveRows[0]!
+    expect(row).toMatchObject({
+      provider: 'openai',
+      apiModel: 'gpt-live-1.1',
+      displayName: 'GPT-Live 1.1',
+      kind: 'live',
+      generation: 'current',
+      aliases: ['gpt-live-1.1'],
+      usdPerMinute: 0.05,
+      inputPerMillion: 0,
+      outputPerMillion: 0,
+      enabled: true,
+    })
+    // Standby is read back from the catalog through `apiModel`, never a column.
+    expect(row).not.toHaveProperty('usdPerMinuteStandby')
+  })
+})

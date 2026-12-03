@@ -1,9 +1,11 @@
 import {
   MODEL_CATALOG,
+  MODEL_DOLLAR_COSTS,
   calculateLiveSessionCost,
   calculateLiveTokenCost,
   getAvailableModels,
   getLivePricing,
+  getModelEntry,
   getModelKind,
   isLiveModel,
 } from '../index'
@@ -14,6 +16,30 @@ describe('live model catalog', () => {
     expect(getModelKind('gpt-live-1')).toBe('live')
     expect(isLiveModel('gpt-live-1')).toBe(true)
     expect(calculateLiveSessionCost('gpt-live-1', 90)).toBeCloseTo(0.075)
+  })
+
+  test('describes gpt-live-1.1 as the successor live model at the same rates', () => {
+    const entry = getModelEntry('gpt-live-1.1')
+    expect(entry?.kind).toBe('live')
+    expect(entry?.provider).toBe('openai')
+    expect(entry?.apiModel).toBe('gpt-live-1.1')
+    expect(entry?.displayName).toBe('GPT-Live 1.1')
+    expect(entry?.usdPerMinute).toBe(0.05)
+    expect(entry?.usdPerMinuteStandby).toBe(0.02)
+    expect(entry?.generation).toBe('current')
+    // 60 s active + 30 s standby, same split as GPT-Live 1.
+    expect(calculateLiveSessionCost('gpt-live-1.1', 90, 30)).toBeCloseTo(0.06, 6)
+    // Its per-token bucket exists so the catalog shape is complete, at zero:
+    // the minute rate is the bill.
+    expect(MODEL_DOLLAR_COSTS['gpt-live-1.1']).toEqual({
+      inputPerMillion: 0,
+      cacheWritePerMillion: 0,
+      cachedInputPerMillion: 0,
+      outputPerMillion: 0,
+    })
+    // GPT-Live 1 stays, unchanged: SDK callers still pass it by name.
+    expect(MODEL_CATALOG['gpt-live-1'].apiModel).toBe('gpt-live-1')
+    expect(MODEL_CATALOG['gpt-live-1'].usdPerMinute).toBe(0.05)
   })
 
   test('bills GPT-Live standby seconds at the standby rate', () => {
@@ -68,9 +94,11 @@ describe('live model catalog', () => {
   test('live models stay out of chat pickers', () => {
     const chatIds = getAvailableModels().map((model) => model.id)
     expect(chatIds).not.toContain('gpt-live-1')
+    expect(chatIds).not.toContain('gpt-live-1.1')
     expect(chatIds).not.toContain('gemini-4-live')
     const liveIds = getAvailableModels({ kind: 'live' }).map((model) => model.id)
     expect(liveIds).toContain('gpt-live-1')
+    expect(liveIds).toContain('gpt-live-1.1')
     expect(liveIds).toContain('gemini-4-live')
   })
 })

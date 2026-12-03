@@ -84,7 +84,7 @@ import {
 import { resolveVoiceContext, composeVoiceSystemPrompt } from '../lib/voice-context'
 import { resolveShogoTwilioClient, verifyTwilioSignature } from '../lib/twilio'
 import { createLiveWebRtcSession } from '../lib/live-webrtc'
-import type { LiveSessionStart } from '../lib/live-session'
+import { DEFAULT_OPENAI_LIVE_MODEL, type LiveSessionStart } from '../lib/live-session'
 import { createLiveSessionTicket } from '../lib/live-session-ticket'
 import { resolveEzModeVoiceProvider } from '../lib/ez-mode-voice-provider'
 import { DEFAULT_EZ_MODE_GEMINI_MODEL } from '../lib/ez-mode-gemini'
@@ -703,7 +703,7 @@ export function voiceRoutes() {
 
     const contextBlock = await resolveVoiceContextSafe(project.id, c.req.raw.signal)
     const liveSession: LiveSessionStart = {
-      model: process.env.SHOGO_EZ_MODE_LIVE_MODEL || 'gpt-live-1',
+      model: process.env.SHOGO_EZ_MODE_LIVE_MODEL || DEFAULT_OPENAI_LIVE_MODEL,
       instructions: composeVoiceSystemPrompt(TRANSLATOR_LIVE_CONVERSATION_PROMPT, contextBlock),
       audio: {
         // No `format`: WebRTC negotiates media through SDP, and the Live API
