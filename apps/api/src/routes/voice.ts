@@ -85,6 +85,9 @@ import { resolveVoiceContext, composeVoiceSystemPrompt } from '../lib/voice-cont
 import { resolveShogoTwilioClient, verifyTwilioSignature } from '../lib/twilio'
 import { createLiveWebRtcSession } from '../lib/live-webrtc'
 import type { LiveSessionStart } from '../lib/live-session'
+import { createLiveSessionTicket } from '../lib/live-session-ticket'
+import { resolveEzModeVoiceProvider } from '../lib/ez-mode-voice-provider'
+import { DEFAULT_EZ_MODE_GEMINI_MODEL } from '../lib/ez-mode-gemini'
 import {
   getUsdBalance,
   resolvePlanIdForWorkspace,
@@ -636,15 +639,16 @@ export function voiceRoutes() {
   /**
    * POST /voice/live/session/:chatSessionId
    *
-   * Browser EZ Mode entry point for GPT-Live WebRTC sessions. The browser
-   * supplies only its SDP offer; the conversation prompt and model are
-   * composed server-side from the authenticated chat session.
+   * Browser EZ Mode entry point for a live voice session. The browser supplies
+   * only its SDP offer (GPT-Live) or nothing at all (Gemini Live); the
+   * conversation prompt and model are composed server-side from the
+   * authenticated chat session.
    *
-   * The session uses client delegation: GPT-Live runs the spoken
+   * The session uses client delegation: the live model runs the spoken
    * conversation only, and the browser answers each delegation through
    * `POST /voice/live/delegate/:chatSessionId`. Responses delegation is not
-   * used because OpenAI runs that backend itself, which limits it to OpenAI
-   * models; client delegation lets the translator run on Auto.
+   * used because the provider runs that backend itself, which limits it to
+   * OpenAI models; client delegation lets the translator run on Auto.
    */
   router.post('/voice/live/session/:chatSessionId', async (c) => {
     const auth = c.get('auth')
@@ -667,13 +671,34 @@ export function voiceRoutes() {
     } catch {
       return c.json({ error: 'Invalid JSON body' }, 400)
     }
-    if (typeof body.sdp !== 'string' || !body.sdp.trim()) {
-      return c.json({ error: 'sdp is required' }, 400)
-    }
 
     const project = await resolveChatSessionProject(chatSessionId)
     if (!project) {
       return c.json({ error: 'Chat session is not accessible to this user' }, 403)
+    }
+
+    // Gemini Live is WebSocket-only, and the browser must neither hold a key
+    // nor compose the prompt: hand it a short-lived ticket for the relay, which
+    // builds the setup from this chat session when the socket opens.
+    const { provider } = await resolveEzModeVoiceProvider()
+    if (provider === 'gemini-live') {
+      const model =
+        process.env.SHOGO_EZ_MODE_GEMINI_LIVE_MODEL || DEFAULT_EZ_MODE_GEMINI_MODEL
+      const ticket = createLiveSessionTicket({
+        workspaceId: project.workspaceId,
+        userId: auth.userId,
+        projectId: project.id,
+        chatSessionId,
+        model,
+      })
+      return c.json({
+        transport: 'websocket',
+        url: `/api/ai/v1/live/sessions?ticket=${encodeURIComponent(ticket)}`,
+      })
+    }
+
+    if (typeof body.sdp !== 'string' || !body.sdp.trim()) {
+      return c.json({ error: 'sdp is required' }, 400)
     }
 
     const contextBlock = await resolveVoiceContextSafe(project.id, c.req.raw.signal)

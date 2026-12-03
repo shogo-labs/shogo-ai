@@ -14,8 +14,11 @@ export {
 } from './useVoiceConversation.js'
 
 export {
+  isWebSocketLiveSession,
   useLiveVoiceConversation,
+  type LiveSessionMint,
   type LiveVoiceSessionResponse,
+  type LiveWebSocketSessionResponse,
   type LiveTranscriptTurn,
   type LiveDelegationRequest,
   type UseLiveVoiceConversationOptions,

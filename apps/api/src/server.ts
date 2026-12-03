@@ -96,9 +96,15 @@ import { githubRoutes } from './routes/github'
 import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
 import { aiLiveRoutes } from './routes/ai-live'
-import { authenticateLiveHeaders } from './lib/live-auth'
 import { API_MAX_REQUEST_BODY_BYTES } from './lib/request-body-limit'
 import { STREAM_WS_PATH } from './lib/meeting-stream-ticket'
+import { NOT_LIVE_RELAY, upgradeLiveRelaySocket } from './lib/live-ws-upgrade'
+import {
+  EZ_MODE_VOICE_PROVIDER_KEY,
+  defaultEzModeVoiceProvider,
+  isEzModeVoiceProvider,
+  type EzModeVoiceProvider,
+} from './lib/ez-mode-voice-provider'
 import {
   isMeetingStreamSocketData,
   meetingStreamClose,
@@ -1272,14 +1278,7 @@ app.get('/api/config', async (c) => {
     publishing: !localMode,
     marketplace: true,
     ezMode: true,
-    ezModeVoiceProvider:
-      getNativeProviderApiKeySync('openai') ||
-      (localMode &&
-        !!process.env.SHOGO_API_KEY &&
-        process.env.AI_MODE !== 'api-keys' &&
-        process.env.AI_MODE !== 'local-llm')
-        ? 'gpt-live'
-        : 'elevenlabs',
+    ezModeVoiceProvider: defaultEzModeVoiceProvider(),
     phoneChannel: !localMode,
     // Companion-shell rollout kill switch: personal workspaces render the
     // simplified Muse/Grok-style companion shell (see `workspaceExperience`)
@@ -1300,7 +1299,7 @@ app.get('/api/config', async (c) => {
 
   // Super-admin overrides from PlatformSetting (absence = use default).
   let overrides: Record<string, boolean> = {}
-  let ezModeVoiceProviderOverride: 'gpt-live' | 'elevenlabs' | undefined
+  let ezModeVoiceProviderOverride: EzModeVoiceProvider | undefined
   try {
     const rows = await prisma.platformSetting.findMany({
       where: {
@@ -1322,10 +1321,7 @@ app.get('/api/config', async (c) => {
       const bool = row.value === 'true'
       if (row.key === 'feature.marketplace') overrides.marketplace = bool
       if (row.key === 'feature.ez_mode') overrides.ezMode = bool
-      if (
-        row.key === 'feature.ez_mode_voice_provider' &&
-        (row.value === 'gpt-live' || row.value === 'elevenlabs')
-      ) {
+      if (row.key === EZ_MODE_VOICE_PROVIDER_KEY && isEzModeVoiceProvider(row.value)) {
         ezModeVoiceProviderOverride = row.value
       }
       if (row.key === 'feature.phone_channel') overrides.phoneChannel = bool
@@ -8053,7 +8049,6 @@ const FEATURE_FLAG_KEYS = {
 } as const
 
 type FeatureFlagName = keyof typeof FEATURE_FLAG_KEYS
-const EZ_MODE_VOICE_PROVIDER_KEY = 'feature.ez_mode_voice_provider'
 
 // GET /api/admin/settings/features - Read feature flag overrides (null = use default)
 app.get('/api/admin/settings/features', async (c) => {
@@ -8135,8 +8130,7 @@ app.get('/api/admin/settings/ez-mode-voice-provider', async (c) => {
     const row = await prisma.platformSetting.findUnique({
       where: { key: EZ_MODE_VOICE_PROVIDER_KEY },
     })
-    const provider =
-      row?.value === 'gpt-live' || row?.value === 'elevenlabs' ? row.value : null
+    const provider = isEzModeVoiceProvider(row?.value) ? row.value : null
     return c.json({ provider })
   } catch (err: any) {
     return c.json({ error: err.message }, 500)
@@ -8154,8 +8148,8 @@ app.put('/api/admin/settings/ez-mode-voice-provider', async (c) => {
       await prisma.platformSetting.deleteMany({ where: { key: EZ_MODE_VOICE_PROVIDER_KEY } })
       return c.json({ ok: true, provider: null })
     }
-    if (provider !== 'gpt-live' && provider !== 'elevenlabs') {
-      return c.json({ error: 'provider must be gpt-live, elevenlabs, or null' }, 400)
+    if (!isEzModeVoiceProvider(provider)) {
+      return c.json({ error: 'provider must be gpt-live, gemini-live, elevenlabs, or null' }, 400)
     }
     await prisma.platformSetting.upsert({
       where: { key: EZ_MODE_VOICE_PROVIDER_KEY },
@@ -11901,30 +11895,10 @@ export default {
         if (server.upgrade(req, { data })) return undefined
         return new Response('WebSocket upgrade failed', { status: 500 })
       }
-      const livePrimary = url.pathname === '/api/ai/v1/live/sessions'
-      const liveAttach = /^\/api\/ai\/v1\/live\/sessions\/([^/]+)\/attach$/.exec(url.pathname)
-      if (livePrimary || liveAttach) {
-        const tokenPayload = await authenticateLiveHeaders(req.headers)
-        if (!tokenPayload) return new Response('Unauthorized', { status: 401 })
-        let sessionId: string | undefined
-        try {
-          sessionId = liveAttach ? decodeURIComponent(liveAttach[1]) : undefined
-        } catch {
-          return new Response('Invalid session id', { status: 400 })
-        }
-        const data = {
-          kind: 'live-relay' as const,
-          tokenPayload,
-          ...(sessionId ? { sessionId, attach: true } : {}),
-        }
-        const upgradeOptions: Record<string, unknown> = { data }
-        if (req.headers.get('sec-websocket-protocol')?.includes('shogo-insecure-api-key.')) {
-          upgradeOptions.headers = { 'Sec-WebSocket-Protocol': 'shogo-live' }
-        }
-        const upgraded = server.upgrade(req, upgradeOptions)
-        if (upgraded) return undefined
-        return new Response('Live WebSocket upgrade failed', { status: 500 })
-      }
+      // Shared with the desktop composer (`local-server.ts`): the same socket is
+      // handed to a local browser and is never relayed to cloud (SHO-676).
+      const liveUpgrade = await upgradeLiveRelaySocket(req, server)
+      if (liveUpgrade !== NOT_LIVE_RELAY) return liveUpgrade
     }
     if (url.pathname === '/api/instances/ws' && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const authResult = await authenticateInstanceWs(req)
