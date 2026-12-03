@@ -12,7 +12,7 @@
  */
 
 import type { PrismaModel, PrismaField } from './prisma-generator'
-import { getIdTsType, getScalarFields, getRelationFields, toCamelCase } from './prisma-generator'
+import { getIdRouteTsType, getScalarFields, getRelationFields, toCamelCase } from './prisma-generator'
 import { GENERATED_FILE_LICENSE_HEADER } from './generated-file-license-header'
 
 interface PrismaEnum {
@@ -265,7 +265,7 @@ function generateHookTypes(models: PrismaModel[], enumNames: Set<string> = new S
 
   for (const model of models) {
     const typeName = resolveModelTypeName(model.name, enumNames)
-    lines.push(`  ${model.name}?: ModelHooks<${model.name}CreateInput, ${model.name}UpdateInput, ${typeName}, ${getIdTsType(model)}>`)
+    lines.push(`  ${model.name}?: ModelHooks<${model.name}CreateInput, ${model.name}UpdateInput, ${typeName}, ${getIdRouteTsType(model)}>`)
   }
 
   lines.push('}')

@@ -245,6 +245,23 @@ export function getIdTsType(model: PrismaModel): 'number' | 'string' {
 }
 
 /**
+ * TypeScript type of a model's primary key *inside* the generated server code,
+ * i.e. the value the by-id routes pass to Prisma and to hooks.
+ *
+ * This is the parsed key, so `Int` is a number and `BigInt` is a bigint — a
+ * bigint is what Prisma requires for a `BigInt` column, and it is what the route
+ * has after `parseBigIntId`. It differs from {@link getIdTsType} only for
+ * `BigInt`, which JSON serialises as a string, so client-facing types stay
+ * `string` while the server-side hook contract is `bigint`.
+ */
+export function getIdRouteTsType(model: PrismaModel): 'number' | 'bigint' | 'string' {
+  const type = getIdField(model)?.type
+  if (type === 'Int') return 'number'
+  if (type === 'BigInt') return 'bigint'
+  return 'string'
+}
+
+/**
  * Convert model name to camelCase
  */
 export function toCamelCase(name: string): string {

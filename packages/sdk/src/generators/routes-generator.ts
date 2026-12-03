@@ -7,7 +7,8 @@
  */
 
 import type { PrismaModel, PrismaField } from './prisma-generator'
-import { toCamelCase, getIdField, getIdTsType, getScalarFields, getRelationFields } from './prisma-generator'
+import { toCamelCase, getIdField, getIdRouteTsType, getScalarFields, getRelationFields } from './prisma-generator'
+import { idParamLines, getIdParseKind, parseIdHelperLines } from './id-param'
 import { GENERATED_FILE_LICENSE_HEADER } from './generated-file-license-header'
 
 // ============================================================================
@@ -173,33 +174,6 @@ function tsFieldSpecsObject(fields: PrismaField[], enums: Map<string, string[]>)
   ]
 }
 
-/**
- * Emit `parseId`, which turns the `:id` path segment into the key type the
- * schema declares. Prisma rejects a string for an `Int` key, so without this
- * every by-id route on an `Int @id` model answered 500.
- */
-function parseIdLines(idTs: 'number' | 'string'): string[] {
-  if (idTs === 'string') return []
-  return [
-    'function parseId(raw: string): number | null {',
-    '  if (!/^[0-9]+$/.test(raw)) return null',
-    '  const id = Number(raw)',
-    '  return Number.isSafeInteger(id) ? id : null',
-    '}',
-    '',
-  ]
-}
-
-function idParamLines(modelName: string, idTs: 'number' | 'string'): string[] {
-  if (idTs === 'string') return ['      const id = c.req.param("id")']
-  return [
-    '      const id = parseId(c.req.param("id"))',
-    '      if (id === null) {',
-    `        return sendJson(c, { error: { code: "invalid_id", message: "${modelName} id must be a whole number" } }, 400)`,
-    '      }',
-  ]
-}
-
 // ============================================================================
 // Route Generator (Per-Model)
 // ============================================================================
@@ -218,7 +192,8 @@ export function generateModelRoutes(
 
   const modelName = model.name
   const modelLower = toCamelCase(modelName)
-  const idTs = getIdTsType(model)
+  const idTs = getIdRouteTsType(model)
+  const idKind = getIdParseKind(model)
   const ext = config.fileExtension || 'tsx'
   const fileName = `${toFileName(modelName)}.routes.${ext}`
 
@@ -355,7 +330,7 @@ export function generateModelRoutes(
     '  }',
     '}',
     '',
-    ...parseIdLines(idTs),
+    ...parseIdHelperLines([idKind]),
     '// Field allowlists derived from the Prisma schema at code-gen time. Used',
     '// by `pickWritableFields` to keep the create/update payload Prisma-safe.',
     `const WRITABLE_SCALAR_FIELDS = ${tsStringArrayLiteral(writableScalarFieldNames)}`,
@@ -611,7 +586,7 @@ export function generateModelRoutes(
   lines.push('  // GET /:id - Get by ID')
   lines.push('  router.get("/:id", async (c) => {')
   lines.push('    try {')
-  lines.push(...idParamLines(modelName, idTs))
+  lines.push(...idParamLines(modelName, idKind))
   lines.push('      const ctx = buildContext(c)')
   lines.push('      const prisma = getPrisma()')
   lines.push('')
@@ -687,7 +662,7 @@ export function generateModelRoutes(
   lines.push('  // PATCH /:id - Update')
   lines.push('  router.patch("/:id", async (c) => {')
   lines.push('    try {')
-  lines.push(...idParamLines(modelName, idTs))
+  lines.push(...idParamLines(modelName, idKind))
   lines.push('      let body = await c.req.json()')
   lines.push('      const ctx = buildContext(c, body)')
   lines.push('      const prisma = getPrisma()')
@@ -731,7 +706,7 @@ export function generateModelRoutes(
   lines.push('  // DELETE /:id - Delete')
   lines.push('  router.delete("/:id", async (c) => {')
   lines.push('    try {')
-  lines.push(...idParamLines(modelName, idTs))
+  lines.push(...idParamLines(modelName, idKind))
   lines.push('      const ctx = buildContext(c)')
   lines.push('      const prisma = getPrisma()')
   lines.push('')
@@ -780,7 +755,7 @@ export function generateModelRoutes(
  */
 export function generateModelHooks(model: PrismaModel, config: RouteGeneratorConfig = {}): GeneratedHooksFile {
   const modelName = model.name
-  const idTs = getIdTsType(model)
+  const idTs = getIdRouteTsType(model)
   const ext = config.fileExtension || 'tsx'
   const fileName = `${toFileName(modelName)}.hooks.${ext}`
 
