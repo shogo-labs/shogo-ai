@@ -5,6 +5,7 @@ import {
   getAvailableModels,
   getLivePricing,
   getModelDollarCosts,
+  getModelEntry,
   getModelKind,
   isLiveModel,
 } from '../index'
@@ -61,6 +62,26 @@ describe('live model catalog', () => {
     // number here reverts a hand-corrected `model_definitions` row on reseed.
     expect(getModelDollarCosts('gemini-4-live').outputPerMillion).toBe(4.5)
     expect(getModelDollarCosts('gemini-4-live').inputPerMillion).toBe(0.75)
+  })
+
+  test('every token-billed live model seeds the text buckets the meter charges', () => {
+    // SHO-680: `gemini-4-live` shipped `textOutPerMillion: 3.00` against
+    // Google's $4.50, so the meter billed every text and thinking token 20%
+    // below cost and the seeded `model_definitions` row repeated the number.
+    // These two tables must agree for every token-billed live model, not just
+    // the one this card fixed: the row's input/output is display, the live card
+    // is the bill, and a seeded row that disagrees misleads whoever corrects it.
+    const tokenBilled = Object.keys(MODEL_CATALOG).filter((id) => isLiveModel(id) && getLivePricing(id))
+    expect(tokenBilled).toContain('gemini-4-live')
+    for (const id of tokenBilled) {
+      const pricing = getLivePricing(id)!
+      const costs = getModelDollarCosts(getModelEntry(id)!.billingModel)
+      expect({ id, textIn: costs.inputPerMillion, textOut: costs.outputPerMillion }).toEqual({
+        id,
+        textIn: pricing.textInPerMillion,
+        textOut: pricing.textOutPerMillion,
+      })
+    }
   })
 
   test('calculateLiveTokenCost prices each modality separately', () => {
