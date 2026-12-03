@@ -58,7 +58,7 @@ export async function gotoAppHome(page: Page, timeout = 30_000): Promise<void> {
  */
 export async function signUpAndOnboard(page: Page, user: TestUser): Promise<void> {
   await signUp(page, user)
-  if (await onboardToBuildPrompt(page)) {
+  if (await onboardToBuildPrompt(page, user.name)) {
     await page.getByText("I'll explore first", { exact: true }).click()
   }
 
@@ -80,7 +80,7 @@ export async function signUp(page: Page, user: TestUser): Promise<void> {
   // Switch to the Sign Up tab. The LoginScreen renders both tabs as
   // Pressables with role="tab" + accessibilityLabel "Sign Up" / "Sign In".
   await page.getByRole("tab", { name: "Sign Up" }).click()
-  await page.getByPlaceholder("Enter your name").fill(user.name)
+  // The sign-up form has no name field since SHO-613; onboarding asks for it.
   await page.getByPlaceholder("you@example.com").fill(user.email)
   const passwordField = page.getByPlaceholder(/Create a password/)
   await passwordField.fill(user.password)
@@ -100,17 +100,26 @@ export async function signUp(page: Page, user: TestUser): Promise<void> {
 
 /**
  * Walks cloud onboarding (CloudOnboarding) to its last team step, "What do you
- * want to build?". There is no personal-vs-team choice: a new account goes
- * straight to team setup. The team name stays prefilled. The CTAs are
- * Pressables rather than <button>s, so they are matched by visible text.
+ * want to build?". An email sign-up has no name (SHO-613), so onboarding first
+ * asks "What should we call you?"; that step is filled with `name` when shown.
+ * There is no personal-vs-team choice: team setup follows, with the team name
+ * prefilled. The CTAs are Pressables rather than <button>s, so they are matched
+ * by visible text.
  *
  * Returns false when the account is already onboarded.
  */
-export async function onboardToBuildPrompt(page: Page): Promise<boolean> {
+export async function onboardToBuildPrompt(page: Page, name = "E2E User"): Promise<boolean> {
+  const nameStep = page.getByText("What should we call you?", { exact: true })
+  const teamStep = page.getByText("Set up your team workspace")
   try {
-    await page.getByText("Set up your team workspace").waitFor({ timeout: 20_000 })
+    await nameStep.or(teamStep).first().waitFor({ timeout: 20_000 })
   } catch {
     return false
+  }
+  if (await nameStep.isVisible()) {
+    await page.getByPlaceholder("e.g. Alex Kim").fill(name)
+    await page.getByText("Continue", { exact: true }).click()
+    await teamStep.waitFor({ timeout: 20_000 })
   }
   await page.getByText("Continue", { exact: true }).click()
 

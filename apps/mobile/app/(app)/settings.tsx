@@ -142,7 +142,9 @@ import {
 import {
   SETTINGS_TABS,
   settingsNavItems,
+  settingsSidebarSections,
   settingsTab,
+  settingsTabBarIds,
   type SettingsTabId,
 } from "../../lib/settings-tabs";
 import { leaveSettings } from "../../lib/settings-back";
@@ -256,39 +258,23 @@ interface NavItem {
   icon: React.ElementType;
 }
 
-const MOBILE_NAV_ITEMS: NavItem[] = settingsNavItems([
-  "workspace",
-  "people",
-  "chat",
-  "email",
-  "models",
-  "access",
-  "integrations",
-  "automations",
-  "remote-control",
-  "account",
-  "appearance",
-  ...(!HIDE_COMPUTE_PURCHASES_ON_IOS ? ["compute" as TabId] : []),
-  "billing",
-  ...(IS_DESKTOP_CLIENT ? ["updates" as TabId] : []),
-]);
+const MOBILE_NAV_ITEMS: NavItem[] = settingsNavItems(
+  settingsTabBarIds({
+    localMode: false,
+    showBilling: true,
+    isDesktop: IS_DESKTOP_CLIENT,
+    platform: Platform.OS,
+  })
+);
 
-const LOCAL_NAV_ITEMS: NavItem[] = settingsNavItems([
-  "workspace",
-  "chat",
-  "email",
-  "models",
-  "access",
-  "integrations",
-  "automations",
-  "remote-control",
-  "account",
-  "appearance",
-  "security",
-  ...(IS_DESKTOP_CLIENT ? ["computer-files" as TabId] : []),
-  "billing",
-  ...(IS_DESKTOP_CLIENT ? ["updates" as TabId] : []),
-]);
+const LOCAL_NAV_ITEMS: NavItem[] = settingsNavItems(
+  settingsTabBarIds({
+    localMode: true,
+    showBilling: false,
+    isDesktop: IS_DESKTOP_CLIENT,
+    platform: Platform.OS,
+  })
+);
 
 function TabBar({
   activeTab,
@@ -394,42 +380,24 @@ function SettingsSidebar({
 
   const peopleVisible = showPeople ?? !(localMode || !showBilling);
 
-  const workspaceItems: SidebarItem[] = [
-    ...(peopleVisible ? [tabItem("people")] : []),
-    ...(teamChat ? [tabItem("chat"), tabItem("email")] : []),
-    tabItem("models"),
-    tabItem("integrations"),
-    tabItem("automations"),
-    tabItem("disk"),
-    tabItem("remote-control"),
-    ...(showBilling
-      ? [
-          ...(!HIDE_COMPUTE_PURCHASES_ON_IOS ? [tabItem("compute")] : []),
-          tabItem("billing"),
-        ]
-      : [tabItem("billing")]),
-  ];
-
-  const sections: SidebarSection[] = [
-    {
-      id: "workspace",
-      items: workspaceItems,
-    },
-    {
-      id: "account",
-      label: settingsTab("account").label,
-      items: [
-        {
-          ...tabItem("account"),
-          label: userName || settingsTab("account").label,
-        },
-        tabItem("appearance"),
-        ...(!showBilling ? [tabItem("security")] : []),
-        ...(!showBilling && IS_DESKTOP_CLIENT ? [tabItem("computer-files")] : []),
-        ...(IS_DESKTOP_CLIENT ? [tabItem("updates")] : []),
-      ],
-    },
-  ];
+  // The id lists live in lib/settings-tabs.ts so the reachability guard test
+  // can read the real sidebar instead of a copy (SHO-678).
+  const sections: SidebarSection[] = settingsSidebarSections({
+    localMode,
+    showBilling,
+    isDesktop: IS_DESKTOP_CLIENT,
+    teamChat,
+    platform: Platform.OS,
+    showPeople: peopleVisible,
+  }).map((section) => ({
+    id: section.id,
+    label: section.label,
+    items: section.items.map((id) =>
+      id === "account"
+        ? { ...tabItem("account"), label: userName || settingsTab("account").label }
+        : tabItem(id)
+    ),
+  }));
 
   return (
     <ScrollView

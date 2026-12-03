@@ -311,11 +311,19 @@ export function buildUploadedFilesNote(
 /** Default cap for one chat attachment; overridable per runtime. */
 export const DEFAULT_MAX_CHAT_ATTACHMENT_BYTES = 2 * 1024 * 1024 * 1024
 
-/** `MAX_CHAT_ATTACHMENT_BYTES` env override, falling back to the default cap. */
+/**
+ * Cap for one chat attachment.
+ *
+ * An explicit `MAX_CHAT_ATTACHMENT_BYTES` always wins. Without one, local mode
+ * has no cap at all (SHO-627): the desktop streams the upload onto the user's
+ * own disk, so there is nothing to protect. Cloud keeps the 2 GB default.
+ */
 export function maxChatAttachmentBytes(): number {
   const raw = process.env.MAX_CHAT_ATTACHMENT_BYTES
   const parsed = raw ? Number.parseInt(raw, 10) : NaN
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_CHAT_ATTACHMENT_BYTES
+  if (Number.isFinite(parsed) && parsed > 0) return parsed
+  if (process.env.SHOGO_LOCAL_MODE === 'true') return Number.POSITIVE_INFINITY
+  return DEFAULT_MAX_CHAT_ATTACHMENT_BYTES
 }
 
 export class AttachmentTooLargeError extends Error {

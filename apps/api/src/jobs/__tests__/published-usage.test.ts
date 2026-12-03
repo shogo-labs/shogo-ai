@@ -25,6 +25,11 @@ interface FakeEnv {
   /** The workspace home region of the environment's project. */
   homeRegion: string | null
   workspaceId: string
+  /** Set while the wallet refuses this environment's charge (SHO-670). */
+  walletRefusedAt?: Date | null
+  walletPausedAt?: Date | null
+  preRefusalMinReplicas?: number | null
+  preRefusalMaxReplicas?: number | null
 }
 
 let envs: FakeEnv[] = []
@@ -49,6 +54,11 @@ let pendingRows: any[] = []
 let consumeCalls: any[] = []
 let consumeResult: any = { success: true }
 
+let clampCalls: any[] = []
+let restoreCalls: string[] = []
+let checkBalanceCalls: any[] = []
+let checkBalanceResult: { ok: boolean; reason?: string } = { ok: false }
+
 function matchesHome(env: FakeEnv, where: any): boolean {
   if (!where) return true
   // A `Workspace` where-fragment: { homeRegion } | { OR: [{ homeRegion }|{ homeRegion: null }] }
@@ -67,11 +77,21 @@ mock.module('../../lib/prisma', () => ({
     publishedEnvironment: {
       findMany: async (args: any) => {
         lastEnvFindManyArgs = args
+        // The refused-stretch sweep asks for rows with a set `walletRefusedAt`;
+        // every other caller wants the region's environments.
+        if (args?.where?.walletRefusedAt) {
+          return envs
+            .filter((e) => e.walletRefusedAt != null)
+            .filter((e) => !args.where.id?.in || args.where.id.in.includes(e.id))
+            .map((e) => ({ ...e }))
+        }
         return envs.map((e) => ({ id: e.id, projectId: e.projectId, name: e.name }))
       },
       findUnique: async (args: any) => {
         const env = envs.find((e) => e.id === args.where.id)
-        return env ? { ...env, minReplicas: 0, maxReplicas: 1, size: 's' } : null
+        return env
+          ? { ...env, minReplicas: 0, maxReplicas: 1, size: 's' }
+          : null
       },
     },
     project: {
@@ -189,10 +209,21 @@ mock.module('../../services/billing.service', () => ({
     consumeCalls.push(args)
     return consumeResult
   },
+  checkUsageBalance: async (workspaceId: string, amountUsd: number, memberId: string) => {
+    checkBalanceCalls.push({ workspaceId, amountUsd, memberId })
+    return checkBalanceResult
+  },
 }))
 
 mock.module('../../services/published-ops.service', () => ({
-  applyExhaustedWalletClamp: async () => [],
+  applyExhaustedWalletClamp: async (projectId: string, opts: any) => {
+    clampCalls.push({ projectId, opts })
+    return []
+  },
+  applyWalletRestore: async (projectId: string) => {
+    restoreCalls.push(projectId)
+    return [{ environment: { id: projectId }, settings: {}, applied: true }]
+  },
 }))
 
 mock.module('../../lib/project-user-context', () => ({
@@ -226,6 +257,10 @@ beforeEach(() => {
   pendingRows = []
   consumeCalls = []
   consumeResult = { success: true }
+  clampCalls = []
+  restoreCalls = []
+  checkBalanceCalls = []
+  checkBalanceResult = { ok: false }
 })
 
 describe('runPublishedUsageCollect', () => {
@@ -375,6 +410,8 @@ describe('runPublishedUsageBill', () => {
       consumeCalls = []
       usageRows = []
       pendingRows = []
+      // Each region owns its own once-per-hour claim row.
+      settings = new Map()
       homeFilterImpl = { homeRegion: home }
       const e = env('shared', home)
       e.projectId = 'p-shared'
@@ -399,5 +436,165 @@ describe('runPublishedUsageBill', () => {
       expect(rerun.rowsBilled).toBe(0)
       expect(consumeCalls).toHaveLength(1)
     }
+  })
+
+  it('bills a region-hour once: a peer pod in the same hour is skipped even with rows still unbilled', async () => {
+    homeFilterImpl = null
+    envs = [env('a')]
+    pendingRows = [
+      { id: 'r1', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+    ]
+    // A transient failure leaves the row unbilled, so only the claim can stop
+    // the next pod from charging the same backlog again this hour.
+    consumeResult = { success: false, reason: 'provider_error', error: 'peer hiccup' }
+
+    const first = await runPublishedUsageBill(HOUR_LATER)
+    expect(first.skipped).toBe(false)
+    expect(consumeCalls).toHaveLength(1)
+
+    const second = await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + 5_000))
+    expect(second.skipped).toBe(true)
+    expect(consumeCalls).toHaveLength(1)
+
+    // The next hour is a new claim, so the retry does happen.
+    consumeResult = { success: true }
+    const next = await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + 60 * 60_000))
+    expect(next.skipped).toBe(false)
+    expect(consumeCalls).toHaveLength(2)
+    expect(pendingRows[0].billedAt).not.toBeNull()
+  })
+
+  it('the first refusal clamps from the oldest unbilled minute and leaves the rows unbilled', async () => {
+    homeFilterImpl = null
+    envs = [env('a')]
+    const oldest = new Date(MINUTE.getTime() - 3 * 3600_000)
+    pendingRows = [
+      { id: 'r1', environmentId: 'a', minute: oldest, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+      { id: 'r2', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+    ]
+    consumeResult = { success: false, reason: 'usage_limit_reached', error: 'wallet empty' }
+
+    const s = await runPublishedUsageBill(HOUR_LATER)
+
+    expect(clampCalls).toHaveLength(1)
+    expect(clampCalls[0].projectId).toBe('p-a')
+    // Not "now": the grace period is measured from when charging really began
+    // to fail, so an already-unpaid site pauses on the first tick after deploy.
+    expect(clampCalls[0].opts.refusedSince).toEqual(oldest)
+    expect(s.refused).toBe(1)
+    expect(pendingRows.every((r) => r.billedAt === null)).toBe(true)
+  })
+
+  it('a stretch already refused is probed read-only: no debit, no billed rows, no second refused row', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    e.walletRefusedAt = new Date(MINUTE.getTime() - 2 * 3600_000)
+    envs = [e]
+    pendingRows = [
+      { id: 'r1', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+    ]
+    checkBalanceResult = { ok: false }
+
+    const s = await runPublishedUsageBill(HOUR_LATER)
+
+    // The stretch wrote its one refused row when it began; an hourly retry that
+    // called `consumeUsage` again would write another and re-clamp every hour.
+    expect(consumeCalls).toHaveLength(0)
+    expect(checkBalanceCalls).toHaveLength(1)
+    expect(pendingRows[0].billedAt).toBeNull()
+    expect(s.refused).toBe(1)
+    // …but the state machine still runs: this is the tick that reaches the end
+    // of the grace period, and the one that retries a paused marker whose KV
+    // write failed (SHO-670 QA D1). It must not backdate a new stretch.
+    expect(clampCalls).toHaveLength(1)
+    expect(clampCalls[0].projectId).toBe('p-a')
+    expect(clampCalls[0].opts.refusedSince).toBeUndefined()
+  })
+
+  it('a successful charge mid-stretch pays the backlog and restores the site', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    e.walletRefusedAt = new Date(MINUTE.getTime() - 2 * 3600_000)
+    e.preRefusalMinReplicas = 1
+    e.preRefusalMaxReplicas = 3
+    envs = [e]
+    pendingRows = [
+      { id: 'r1', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+    ]
+    checkBalanceResult = { ok: true }
+
+    const s = await runPublishedUsageBill(HOUR_LATER)
+
+    expect(consumeCalls).toHaveLength(1)
+    expect(restoreCalls).toEqual(['p-a'])
+    expect(s.restored).toBe(1)
+    expect(pendingRows[0].billedAt).not.toBeNull()
+  })
+
+  it('restores a refused environment with nothing left to charge once the wallet has room', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    e.walletRefusedAt = new Date(MINUTE.getTime() - 8 * 24 * 3600_000)
+    envs = [e]
+    pendingRows = []
+    checkBalanceResult = { ok: true }
+
+    const s = await runPublishedUsageBill(HOUR_LATER)
+
+    expect(consumeCalls).toHaveLength(0)
+    expect(restoreCalls).toEqual(['p-a'])
+    expect(s.restored).toBe(1)
+  })
+
+  it('a 24-hour unpaid stretch writes no second refused row and pays the whole backlog once', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    // The stretch began 24h ago; the six hours of minutes below are its backlog.
+    e.walletRefusedAt = new Date(HOUR_LATER.getTime() - 24 * 3600_000)
+    envs = [e]
+    pendingRows = Array.from({ length: 6 }, (_, i) => ({
+      id: `r${i}`,
+      environmentId: 'a',
+      minute: new Date(HOUR_LATER.getTime() - (6 - i) * 3600_000),
+      podSeconds: 60,
+      egressBytes: 0n,
+      dbStorageBytes: 0n,
+      billedAt: null,
+    }))
+    checkBalanceResult = { ok: false }
+
+    // 24 hourly ticks with the wallet still empty: every one probes read-only,
+    // so the one `refused` row the stretch already wrote is never repeated and
+    // no debit is attempted.
+    const refuseResults: Array<{ ok: boolean }> = []
+    for (let hour = 0; hour < 24; hour++) {
+      refuseResults.push(await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + hour * 3600_000)))
+    }
+    expect(consumeCalls).toHaveLength(0)
+    expect(checkBalanceCalls).toHaveLength(24)
+    expect(refuseResults.every((r) => r.refused === 1)).toBe(true)
+    // The clamp ran on every tick, so the grace period is evaluated and an
+    // unpaused site pauses the hour it is due — and a failed marker write is
+    // re-attempted the next hour (QA D1).
+    expect(clampCalls).toHaveLength(24)
+    expect(pendingRows.every((r) => r.billedAt === null)).toBe(true)
+    expect(restoreCalls).toHaveLength(0)
+
+    // The wallet has room: one debit for the whole backlog, then the site is back.
+    checkBalanceResult = { ok: true }
+    const paid = await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + 25 * 3600_000))
+    expect(consumeCalls).toHaveLength(1)
+    // Every unbilled row, in one charge — not one per hour of backlog.
+    const { computePublishedCost, roundUsd } = await import('../../config/published-pricing')
+    const expected = roundUsd(computePublishedCost({
+      podSeconds: { s: 6 * 60 },
+      egressBytes: 0,
+      dbStorageBytes: 0,
+      monthFraction: 0,
+    }).podUsd)
+    expect(consumeCalls[0].billedUsd).toBe(expected)
+    expect(pendingRows.every((r) => r.billedAt !== null)).toBe(true)
+    expect(restoreCalls).toEqual(['p-a'])
+    expect(paid.restored).toBe(1)
   })
 })

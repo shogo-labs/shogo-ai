@@ -83,6 +83,19 @@ export interface WorkspaceSpawnLeaseSeams {
   _budgetMs?: number
   /** Log tag. */
   logTag?: string
+  /**
+   * What to do when the lease could not be won within the budget.
+   *
+   * Default: run `fn()` anyway. That is right for the k8s branch, where `fn`
+   * short-circuits on the existing Service and an unsynchronised run is at worst
+   * a redundant no-op.
+   *
+   * The METAL branch must NOT do that (SHO-666): `fn` there picks a host and
+   * assigns on it, so a loser that runs unsynchronised boots a second copy of
+   * the project next to the winner's. It passes this seam instead, to join the
+   * placement the winner is publishing.
+   */
+  onUnleased?: <U>() => Promise<U>
 }
 
 /**
@@ -116,6 +129,15 @@ export async function withWorkspaceSpawnLease<T>(
   }
 
   const why = outcome.reason === 'unavailable' ? 'no lock connection' : 'held elsewhere'
+  if (seams.onUnleased) {
+    // Metal: the winner is already deciding where this runtime lives. Booting a
+    // copy of our own here is how one project ended up running on two hosts at
+    // once (SHO-666), so join its placement instead of running `fn`.
+    console.warn(
+      `[${tag}] could not acquire spawn lease for ${workspaceId} within ${budgetMs}ms (${why}) — joining the holder's placement instead of placing`,
+    )
+    return seams.onUnleased<T>()
+  }
   console.warn(`[${tag}] could not acquire spawn lease for ${workspaceId} within ${budgetMs}ms (${why}) — proceeding without it (fn must self-guard)`)
   return fn()
 }

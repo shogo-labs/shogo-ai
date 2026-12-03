@@ -68,7 +68,11 @@ import {
 } from './stable-compaction'
 import { MIDTURN_KEEP_RECENT_MESSAGES, MidTurnAutocompactor } from './midturn-autocompact'
 import { advertisedTools, createPromptOverheadReader, toolSchemaChars } from './prompt-overhead'
-import { scrubInvalidImages } from './image-size-guard'
+import {
+  MAX_REQUEST_MEDIA_BASE64_BYTES,
+  scrubInvalidImages,
+  type MediaBudgetTrimInfo,
+} from './image-size-guard'
 import {
   CACHE_BOUNDARY,
   fingerprintMessages,
@@ -141,6 +145,7 @@ import {
 } from './workspace-runtime-mode'
 import { initComposioSession, resetComposioSession, isComposioEnabled, isComposioInitialized } from './composio'
 import { createIntegrationCredentialWrapper } from './integration-credentials'
+import { REQUESTER_TICKET_HEADER } from './credential-scope'
 import { agentBoardsRequest, deriveApiUrl, fetchReachableChats, fetchWorkspacePause, getInternalHeaders, getProjectConfig, getProjectToolUsage, getSessionWakeState, getWorkspaceConfig, hasInternalApiCredentials, notifyTaskCompletions, postCostMetric, postInterruptedResume, projectScopedId, runtimeServesProjectId, type SessionWakeState, type WorkspaceAgentsPause } from './internal-api'
 import { fetchEffectiveAbilities } from './access-gate'
 import { buildWorkspaceRootConflictContext, currentWorkspaceRootSync } from './workspace-root-sync'
@@ -1224,6 +1229,18 @@ export class AgentGateway {
    * screenshot.
    */
   private sessionImageMaxDimensions = new Map<string, number>()
+  /**
+   * Per-session cut the whole-request media budget last made (SHO-663): how many
+   * oldest media blocks it replaced, and how many the transcript carried at the
+   * time. A trim goes down to half the budget and this remembers the cut, so
+   * later calls replace at least the same blocks: without it the cut would move
+   * one block forward for every new screenshot and break the cached prompt
+   * prefix on every call. The count is what makes the cut safe to apply — a
+   * checkpoint, microcompact or snip that drops media makes the remembered cut
+   * describe a prefix the request no longer has, and it is ignored. Cleared with
+   * the history, like `sessionImageMaxDimensions`.
+   */
+  private sessionMediaBudgetCutoff = new Map<string, { replacedBlocks: number; mediaBlocks: number }>()
 
   /**
    * The workspace agent's own capability toggles (`Workspace.settings`), held
@@ -1640,6 +1657,7 @@ export class AgentGateway {
     if (!result) return null
     // Compaction rewrote the prefix — the same reset the autocompact paths do.
     this.contentReplacementStates.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     return { messagesBefore: result.messagesBefore, messagesAfter: result.messagesAfter }
   }
 
@@ -2717,6 +2735,7 @@ export class AgentGateway {
     this.sessionChatContexts.delete(sessionId)
     this.contentReplacementStates.delete(sessionId)
     this.sessionImageMaxDimensions.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     this.turnCounters.delete(sessionId)
     this.turnPrefixes.delete(sessionId)
     this.turnReachable.delete(sessionId)
@@ -3335,6 +3354,7 @@ export class AgentGateway {
       title: n.title,
       status: n.status,
       text: formatTaskNotification(n),
+      ...(n.wakeAlone ? { wakeAlone: true } : {}),
     })))
     if (res.ok) {
       reg.markReported(notes.map((n) => n.taskId))
@@ -3603,6 +3623,38 @@ export class AgentGateway {
     return this.getOrCreateCommandRegistry(sessionId).kill(runId)
   }
 
+  /**
+   * Remember the request media budget cut a scrub made for a session, and say
+   * so once per trim (SHO-663). A trim is easy to mistake for a dropped
+   * screenshot later, so it gets a log line where the drop is visible.
+   */
+  private recordMediaBudgetTrim(sessionId: string, info: MediaBudgetTrimInfo): void {
+    // Always the latest cut: it was computed against this request, so it is the
+    // one that describes the prefix later calls will send.
+    this.sessionMediaBudgetCutoff.set(sessionId, {
+      replacedBlocks: info.replacedBlocks,
+      mediaBlocks: info.mediaBlocks,
+    })
+    console.warn(
+      `${this.logPrefix} Media budget trim for session ${sessionId}: ${info.totalBefore} -> ` +
+        `${info.totalAfter} base64 bytes of media, replaced ${info.replacedBlocks} of ` +
+        `${info.mediaBlocks} block(s)`,
+    )
+  }
+
+  /**
+   * The remembered media-budget cut for a session, as scrub options (SHO-663).
+   * Empty when there is none, so a first trim is taken from scratch.
+   */
+  private mediaBudgetCutOptions(sessionId: string): {
+    minReplacedMediaBlocks?: number
+    mediaBlocksAtCut?: number
+  } {
+    const cut = this.sessionMediaBudgetCutoff.get(sessionId)
+    if (!cut) return {}
+    return { minReplacedMediaBlocks: cut.replacedBlocks, mediaBlocksAtCut: cut.mediaBlocks }
+  }
+
   /** Wipe a session's history and everything tied to it, including its background tasks. */
   clearSessionHistory(sessionId: string): void {
     this.sessionManager.clearHistory(sessionId)
@@ -3610,6 +3662,7 @@ export class AgentGateway {
     // so fresh decisions are taken against the new (empty) history.
     this.contentReplacementStates.delete(sessionId)
     this.sessionImageMaxDimensions.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     this.turnCounters.delete(sessionId)
     this.turnPrefixes.delete(sessionId)
     this.shellCwd.delete(sessionId)
@@ -3884,8 +3937,11 @@ export class AgentGateway {
     const allowVideoInput = modelSupportsVideoInput(modelId)
 
     // The device list is fetched once per turn, before the (synchronous) prompt
-    // builder runs, so the agent knows which desktops it can reach.
-    this.devicesContext = await this.buildDevicesContext()
+    // builder runs, so the agent knows which desktops it can reach. It carries
+    // this turn's requester ticket: outside a tool call there is no credential
+    // scope to read one from, and without it the API cannot tell whose devices
+    // to list (SHO-665).
+    this.devicesContext = await this.buildDevicesContext(requesterTicket)
 
     // Pull the shared workspace root before the (synchronous) prompt builder
     // runs. Without this a file another device wrote a second ago is only on
@@ -4306,7 +4362,7 @@ export class AgentGateway {
     // Multi-layer context compaction pipeline (Layers 1-4)
     //
     // One cap, in one place: the resolved model's real window minus the
-    // output/buffer reserve, capped at AGENT_AUTOCOMPACT_TOKENS (235k). Until
+    // output/buffer reserve, capped at AGENT_AUTOCOMPACT_TOKENS (300k). Until
     // SHO-96 nothing ever set the window, so a 1M-window haiku/opus turn was
     // budgeted at 200k while the provider accepted 400k, and summarization —
     // which could only run at a turn boundary anyway — never fired mid-turn.
@@ -4338,8 +4394,9 @@ export class AgentGateway {
     // if the turn is resuming after a wait long enough that the prompt cache
     // is already cold (SHO-259) — summarizing then costs no cache and makes
     // the full write the next request pays smaller. The idle path keeps a
-    // floor: below it the kept tail is the whole context, so a summary would
-    // fold nothing and only lose detail.
+    // floor (`idleCompactFloorTokens`: 150k, and never below the kept tail):
+    // an idle conversation under it is never summarized, because folding it
+    // would only lose detail (SHO-641).
     const contextBeforeLayer4 = this.sessionManager.estimateTokens(session)
     // Live status for a compaction whose summarizer calls are running. Without
     // it a 350k head is 2–5 minutes of a turn that has visibly not started
@@ -4367,7 +4424,7 @@ export class AgentGateway {
     const idleCompaction =
       idleCompactAfterMs > 0 &&
       idleGapMs > idleCompactAfterMs &&
-      contextBeforeLayer4 > this.sessionManager.compactionTailBudgetTokens
+      contextBeforeLayer4 > this.sessionManager.idleCompactFloorTokens
     if (contextBeforeLayer4 > this.sessionManager.autocompactThreshold || idleCompaction) {
       const compactionTrigger = idleCompaction ? 'idle' : 'pre-turn'
       const fileStateSummary = this.fileStateCache.size > 0
@@ -4412,6 +4469,7 @@ export class AgentGateway {
         // Autocompact rewrites the prefix — drop stable-compaction state so
         // the new transformContext decisions are taken against the new history.
         this.contentReplacementStates.delete(sessionId)
+        this.sessionMediaBudgetCutoff.delete(sessionId)
         history = this.sessionManager.buildHistory(sessionId)
         history = applyToolResultBudget(history, contextBudgetChars)
         history = microcompact(history).messages
@@ -5190,10 +5248,11 @@ export class AgentGateway {
         // A gap longer than this between two model calls means the loop was off
         // the model (a `wait`, a blocking subagent/project call, a long `exec`)
         // and the prompt cache is cold, so summarizing costs no cache and makes
-        // the next full write smaller (SHO-259). Floor: below it the kept tail
-        // is the whole context, so a summary would only lose detail.
+        // the next full write smaller (SHO-259). Floor: an idle conversation
+        // under 150k (or the kept tail, if larger) is never summarized — there
+        // is nothing to save and the summary would only lose detail (SHO-641).
         idleCompactAfterMs: resolveIdleCompactAfterMs(),
-        idleCompactFloorTokens: this.sessionManager.compactionTailBudgetTokens,
+        idleCompactFloorTokens: this.sessionManager.idleCompactFloorTokens,
         summarize: (head, previousSummary) => this.sessionManager.summarizeHead(head, previousSummary),
         // Say "Summarizing…" before the calls run, with how many calls are
         // coming, so the user sees the reason the turn has not answered yet.
@@ -5298,9 +5357,17 @@ export class AgentGateway {
         },
         extraHeaders,
         // Stage 1 of the image-400 repair ladder: drop only the blocks that
-        // provably cannot decode, instead of every image in history.
+        // provably cannot decode, instead of every image in history. The same
+        // scrub enforces the whole-request media budget, so a transcript that
+        // is simply too big is repaired here too (SHO-663).
         scrubInvalidImages: (msgs, opts) =>
-          scrubInvalidImages(msgs, { ...opts, allowVideo: allowVideoInput }),
+          scrubInvalidImages(msgs, {
+            ...opts,
+            allowVideo: allowVideoInput,
+            maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+            ...this.mediaBudgetCutOptions(sessionId),
+            onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
+          }),
         // Anthropic names a per-image pixel cap on a long image-heavy request
         // ("… many-image requests: 3000 pixels"). Keep it for the session so
         // later screenshots are replaced before they go out.
@@ -5358,6 +5425,9 @@ export class AgentGateway {
           // stale entries is correctness-safe (inert) but wastes memory and
           // can mis-freeze an id that survived into the summary.
           this.contentReplacementStates.delete(sessionId)
+          // Same for the media budget cut: compaction is what removes media, so
+          // a cut counted against the old history would now over-trim it.
+          this.sessionMediaBudgetCutoff.delete(sessionId)
           let h = this.sessionManager.buildHistory(sessionId)
           h = applyToolResultBudget(h, contextBudgetChars)
           h = microcompact(h).messages
@@ -5389,16 +5459,25 @@ export class AgentGateway {
               `${this.logPrefix} In-loop checkpoint: cleared ${result.stats.checkpointCleared} older tool results ` +
               `(budget ${inLoopBudgetTokens} tokens) for session ${sessionId}`,
             )
+            // The checkpoint empties tool results (and their images): the
+            // remembered media-budget cut was counted against a longer history,
+            // so it would now replace media it never counted — including this
+            // turn's screenshot. Take a fresh cut against what is left.
+            this.sessionMediaBudgetCutoff.delete(sessionId)
           }
           // Final guard: self-heal any image block in history that no provider
           // can accept — corrupt/truncated bytes, an unsupported format, an
-          // oversized payload, or (once this session has been told the cap)
-          // dimensions over it — before it reaches the wire. Deterministic, so it
+          // oversized payload, (once this session has been told the cap)
+          // dimensions over it, or media whose total puts the request over the
+          // provider's ceiling — before it reaches the wire. Deterministic, so it
           // does not disturb the stable-compaction byte-identical prefix
           // invariant.
           const wire = scrubInvalidImages(result.messages, {
             maxDimension: this.sessionImageMaxDimensions.get(sessionId),
             allowVideo: allowVideoInput,
+            maxTotalBytes: MAX_REQUEST_MEDIA_BASE64_BYTES,
+            ...this.mediaBudgetCutOptions(sessionId),
+            onMediaBudgetTrim: (info) => this.recordMediaBudgetTrim(sessionId, info),
           })
           const compacted = await midTurnCompactor.transform(wire)
           const event = compacted.event
@@ -5407,6 +5486,7 @@ export class AgentGateway {
             // fresh ones are taken against the new history (same rule as the
             // turn-boundary and reactive paths).
             this.contentReplacementStates.delete(sessionId)
+            this.sessionMediaBudgetCutoff.delete(sessionId)
             runningContextEstimate = event.tokensAfter
             recordCompaction({
               sessionId,
@@ -7116,14 +7196,23 @@ export class AgentGateway {
    * reach, so the agent knows what it can ask for before it tries. Refreshed
    * every turn like the runtime logs, and silent when the API cannot answer —
    * a device list is never worth failing a turn over.
+   *
+   * `requesterTicket` is the person this turn acts for. The API lists *their*
+   * devices, so a turn with nobody behind it (a heartbeat, a schedule) gets
+   * none — and a signed-in desktop relays the list to the cloud with its
+   * sign-in key, which needs the ticket to know it is the sign-in owner's own
+   * turn (SHO-665).
    */
-  private async buildDevicesContext(): Promise<string | null> {
+  private async buildDevicesContext(requesterTicket?: string): Promise<string | null> {
     const apiUrl = deriveApiUrl()
     if (!apiUrl) return null
     let devices: PairedDeviceSummary[] = []
     try {
       const res = await fetch(`${apiUrl}/api/internal/devices`, {
-        headers: getInternalHeaders(),
+        headers: {
+          ...getInternalHeaders(),
+          ...(requesterTicket ? { [REQUESTER_TICKET_HEADER]: requesterTicket } : {}),
+        },
         signal: AbortSignal.timeout(5_000),
       })
       if (!res.ok) return null
@@ -8503,6 +8592,7 @@ export class AgentGateway {
     // The prefix was rewritten — drop stable-compaction decisions, exactly as
     // every other compaction path does.
     this.contentReplacementStates.delete(sessionId)
+    this.sessionMediaBudgetCutoff.delete(sessionId)
     // Keep the durable copy: the API stores the summary on the ChatSession so
     // losing sessions.db cannot lose it (SHO-137 round 3, R4). Best-effort.
     if (result.summary) {

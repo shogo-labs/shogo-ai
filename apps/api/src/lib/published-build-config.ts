@@ -103,8 +103,9 @@ export function shouldBuildPublishedImage(
  * + LibSQL `db.ts`). QA round 8 proved that on staging: `POST /api/users` 200 with
  * zero rows in the environment's Postgres database.
  *
- * Metal is exempt: its published microVM boots from the uploaded artifact, which
- * does carry the Postgres context, and its substrate never reads `image` at all.
+ * Metal is exempt: its substrate never reads `image` at all. Its published
+ * microVM boots from the project's source backup, which `MetalSubstrate.publish`
+ * writes fresh before it boots the VM.
  * A static publish is exempt too — it has no client to convert.
  *
  * Exported so the rule is testable without driving the whole publish route.

@@ -138,7 +138,14 @@ spec:
       serviceAccountName: api-service-account
       containers:
         - name: api
-          image: us-ashburn-1.ocir.io/idin4oltblww/shogo/shogo-api:production-latest
+          # Rendered at apply time from `API_IMAGE_PLACEHOLDER` (see
+          # .github/scripts/render-overlay.sh). `Apply Kubernetes manifests` fills
+          # it with the image the ksvc runs NOW, never the release, so the apply
+          # cannot start a new revision that migrates at boot and serves before
+          # `Run Prisma migrations` and the subscription refreshes have run
+          # (SHO-648: v2.7.0 served 2.7.0 from EU before its subscriptions were
+          # refreshed). `Apply release images` is the only rollout point.
+          image: API_IMAGE_PLACEHOLDER
           imagePullPolicy: Always
           ports:
             - containerPort: 8002
@@ -401,6 +408,29 @@ spec:
                 secretKeyRef:
                   name: cometly-config
                   key: COMETLY_API_KEY
+                  optional: true
+            # Meta Conversions API (SHO-611/SHO-635): server-side
+            # CompleteRegistration, StartTrial, Activated and Purchase, deduped
+            # against the pixel by `event_id`.
+            # Inert until the `meta-capi` secret exists — desktop, CI and a
+            # stack without it send nothing and log nothing.
+            - name: FB_PIXEL_ID
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: FB_PIXEL_ID
+                  optional: true
+            - name: META_CAPI_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: META_CAPI_ACCESS_TOKEN
+                  optional: true
+            - name: META_CAPI_TEST_EVENT_CODE
+              valueFrom:
+                secretKeyRef:
+                  name: meta-capi
+                  key: META_CAPI_TEST_EVENT_CODE
                   optional: true
             # User-browser-reachable frontend URL used to build links in
             # transactional emails (welcome, invites, billing, member-joined).
@@ -777,6 +807,24 @@ spec:
                   name: api-secrets
                   key: WHATSAPP_WEBHOOK_VERIFY_TOKEN
                   optional: true
+            # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Optional so
+            # the pod boots before the secrets exist; until all three are set the
+            # reward offer stays off. The redirect URI must be registered on the
+            # LinkedIn app's Auth tab.
+            - name: LINKEDIN_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_ID
+                  optional: true
+            - name: LINKEDIN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: LINKEDIN_CLIENT_SECRET
+                  optional: true
+            - name: LINKEDIN_REDIRECT_URI
+              value: "https://studio.shogo.ai/api/learn/linkedin/callback"
             # OpenRouter key for the model-provider fallback. Every deploy job
             # writes it into api-secrets; without this reader the cloud never
             # saw it (SHO-453).
@@ -869,6 +917,11 @@ spec:
             #       SHOGO_METAL_ALL_PROJECTS false
             - name: SHOGO_METAL_ALL_PROJECTS
               value: "true"
+            # How long one /assign waits on a host. A cold boot after a rootfs
+            # rebuild routinely runs past the 30s default, and a chat or render
+            # request that times out fails even though the boot is still going.
+            - name: METAL_ASSIGN_TIMEOUT_MS
+              value: "90000"
             #
             # Metal fleet reconciler: ENABLED runs the loop; ACTUATE
             # (deliberately unset = false) keeps it OBSERVE-only — it logs the

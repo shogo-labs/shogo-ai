@@ -261,7 +261,7 @@ export interface SessionManagerConfig {
    * The *model's* context window in tokens. The summarize threshold is
    * derived from it (minus output/buffer reserve) and capped at
    * `AGENT_AUTOCOMPACT_TOKENS` — see `resolveAutoCompactTokens`.
-   * Leave unset to inherit the 235k cap.
+   * Leave unset to inherit the 300k cap.
    */
   contextWindowTokens?: number
   /** Max output tokens reserved for the model response (default: 16384) */
@@ -342,7 +342,7 @@ export interface SessionStats {
  *
  * Override with `AGENT_AUTOCOMPACT_TOKENS`.
  */
-export const DEFAULT_AUTOCOMPACT_TOKENS = 235_000
+export const DEFAULT_AUTOCOMPACT_TOKENS = 300_000
 
 /**
  * How long a session may sit idle before the next model call summarizes it
@@ -364,6 +364,26 @@ export function resolveIdleCompactAfterMs(
   return minutes === 0 ? 0 : minutes * 60_000
 }
 
+/**
+ * Smallest context the idle rule will summarize (SHO-641). Russell's rule: an
+ * idle conversation under 150k tokens is never summarized — small sessions are
+ * cheap to re-send, and folding them loses detail for no saving. Override with
+ * `AGENT_IDLE_COMPACT_FLOOR_TOKENS`; the effective floor is
+ * `SessionManager.idleCompactFloorTokens`, which never drops below the kept
+ * tail budget (below it a summary would fold nothing).
+ */
+export const DEFAULT_IDLE_COMPACT_FLOOR_TOKENS = 150_000
+
+/** `DEFAULT_IDLE_COMPACT_FLOOR_TOKENS`, from `AGENT_IDLE_COMPACT_FLOOR_TOKENS`. */
+export function resolveIdleCompactFloorTokens(
+  raw: string | undefined = process.env.AGENT_IDLE_COMPACT_FLOOR_TOKENS,
+): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_IDLE_COMPACT_FLOOR_TOKENS
+  const tokens = Number(raw)
+  if (!Number.isFinite(tokens) || tokens <= 0) return DEFAULT_IDLE_COMPACT_FLOOR_TOKENS
+  return Math.floor(tokens)
+}
+
 /** Default output + safety reserve subtracted from a model's window. */
 const DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 const DEFAULT_BUFFER_TOKENS = 15_000
@@ -372,11 +392,11 @@ const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
 
 /**
  * The token count at which LLM summarization fires: the model's window minus
- * the output/buffer reserve, capped at `AGENT_AUTOCOMPACT_TOKENS` (235k).
+ * the output/buffer reserve, capped at `AGENT_AUTOCOMPACT_TOKENS` (300k).
  *
  * `contextWindowTokens` is the *model's* window (from the catalog, or an
  * explicit override); the cap is what keeps a 1M-window model — haiku-5-5,
- * opus-5-5 — summarizing at 235k instead of at 968k. An unknown model keeps
+ * opus-5-5 — summarizing at 300k instead of at 968k. An unknown model keeps
  * the historical 200k window.
  */
 export function resolveAutoCompactTokens(input: {
@@ -393,7 +413,7 @@ export function resolveAutoCompactTokens(input: {
     (input.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS) + (input.bufferTokens ?? DEFAULT_BUFFER_TOKENS)
   const room = windowTokens - reserve
   // A window smaller than the reserve (tiny test models) keeps its own
-  // negative/zero threshold rather than silently inheriting the 235k cap.
+  // negative/zero threshold rather than silently inheriting the 300k cap.
   return room > 0 ? Math.min(room, cap) : room
 }
 
@@ -664,7 +684,7 @@ export class SessionManager {
   /**
    * Token threshold above which Layer 4 autocompact triggers: the model's
    * window minus the output/buffer reserve, capped at
-   * `AGENT_AUTOCOMPACT_TOKENS` (default 235k).
+   * `AGENT_AUTOCOMPACT_TOKENS` (default 300k).
    */
   get autocompactThreshold(): number {
     return resolveAutoCompactTokens({
@@ -1020,6 +1040,16 @@ export class SessionManager {
     if (threshold <= 0) return Number.MAX_SAFE_INTEGER
     const ratio = this.config.compactionTailBudgetRatio ?? resolveTailBudgetRatio()
     return Math.max(1, Math.floor(threshold * (ratio > 0 && ratio < 1 ? ratio : DEFAULT_TAIL_BUDGET_RATIO)))
+  }
+
+  /**
+   * Smallest context the idle rule will summarize: the 150k floor
+   * (`AGENT_IDLE_COMPACT_FLOOR_TOKENS`), never below the kept tail budget —
+   * under it the kept tail is the whole context, so a summary would fold
+   * nothing and only lose detail. The one place the gateway reads it.
+   */
+  get idleCompactFloorTokens(): number {
+    return Math.max(resolveIdleCompactFloorTokens(), this.compactionTailBudgetTokens)
   }
 
   /** Split index bounded by the message count *and* the tail token budget. */

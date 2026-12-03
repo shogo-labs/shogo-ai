@@ -6,7 +6,7 @@ import { useWindowDimensions } from "react-native"
 import { Check, Gift, Mail, Mic, Plane, Presentation, Terminal } from "lucide-react-native"
 import { ShogoBuddy, type ShogoBuddyHandle } from "../island/buddy/ShogoBuddy"
 import { DEFAULT_BUDDY_LOOK, type BuddyLook } from "../island/buddy/look"
-import type { BuddyEmote } from "../island/buddy/engine"
+import type { BuddyEmote } from "../island/buddy/buddy-state"
 import { useReducedMotion } from "../../hooks/useReducedMotion"
 
 type Side = "Life" | "Work"

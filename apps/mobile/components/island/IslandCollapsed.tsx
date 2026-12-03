@@ -6,9 +6,9 @@ import { Motion } from "@legendapp/motion"
 import { Mic } from "lucide-react-native"
 import { cn } from "@shogo/shared-ui/primitives"
 import { formatDuration } from "../../lib/format-duration"
-import type { BuddyState } from "./buddy/engine"
+import type { BuddyState } from "./buddy/buddy-state"
 import { IslandBuddy, type IslandBuddyEntrance } from "./buddy/IslandBuddy"
-import type { BuddyLook } from "./buddy/look"
+import type { BuddyPresetId } from "./buddy/look"
 import { useIslandAccent } from "./island-accent"
 import {
   COLLAPSED_LEFT_WING,
@@ -66,7 +66,7 @@ export function IslandCollapsed({
   layout: IslandLayout
   peek: IslandPeek | null
   reducedMotion: boolean
-  look: BuddyLook
+  look: BuddyPresetId
   buddyState: BuddyState
   entrance: IslandBuddyEntrance
   /** Questions agents asked this person in team channels, still open. */

@@ -17,6 +17,13 @@ import {
   meetingStreamOpen,
   meetingStreamSocketData,
 } from './services/meeting-live-stream'
+import { NOT_LIVE_RELAY, upgradeLiveRelaySocket } from './lib/live-ws-upgrade'
+import {
+  isLiveRelayData,
+  liveRelayClose,
+  liveRelayMessage,
+  liveRelayOpen,
+} from './lib/live-session-relay'
 import { bootstrapLocalDatabase } from './lib/local-bootstrap'
 import {
   createLocalPtyBridgeHandlers,
@@ -28,6 +35,7 @@ import { createLocalApp } from './app/create-local-app'
 import { stopAllPrismaStudios } from './routes/database'
 import { startLocalBackgroundWorkers, stopLocalBackgroundWorkers } from './lib/local-background-workers'
 import { resolveLocalApiPort } from './lib/local-api-port'
+import { resolveLocalApiHost } from './lib/local-api-host'
 import { prisma } from './lib/prisma'
 import { isSecretCryptoConfigured } from './lib/secret-crypto'
 import { ensureTranscriptionEngine } from './services/transcription-install.service'
@@ -72,8 +80,16 @@ void import('./services/composio-triggers.service').then(async (m) => {
 startCloudWorkspaceSync()
 
 const ptyBridge = createLocalPtyBridgeHandlers()
+
 const server = Bun.serve({
   port: API_PORT,
+  // Loopback unless `SHOGO_API_HOST` says otherwise: this API was never meant to
+  // be a network service (SHO-654).
+  hostname: resolveLocalApiHost(),
+  // This composer only ever runs local mode, where there is no upload ceiling
+  // (SHO-627). Bun's default refuses a request body over 128 MB, which used to
+  // cap every large upload before the route that wanted it saw a byte.
+  maxRequestBodySize: Number.MAX_SAFE_INTEGER,
   fetch: async (req, bunServer) => {
     // Live meeting transcript audio. Auth is a signed ticket in the URL.
     if (new URL(req.url).pathname === STREAM_WS_PATH && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
@@ -82,6 +98,10 @@ const server = Bun.serve({
       if ((bunServer as any).upgrade(req, { data })) return undefined
       return new Response('WebSocket upgrade failed', { status: 500 })
     }
+    // EZ Mode / SDK Live voice. The desktop mints this socket itself and
+    // `/api/ai` is LOCAL_ONLY, so the upgrade has to exist here too (SHO-676).
+    const liveUpgrade = await upgradeLiveRelaySocket(req, bunServer as any)
+    if (liveUpgrade !== NOT_LIVE_RELAY) return liveUpgrade
     const upgrade = await upgradeLocalPtySocket(req, bunServer, runtimeManager)
     if (upgrade !== null) return upgrade
     return app.fetch(req, bunServer)
@@ -90,6 +110,7 @@ const server = Bun.serve({
     open(ws: any) {
       if (isConversationSocketData(ws.data)) conversationSocketHandlers.open(ws)
       else if (isCloudSocketRelayData(ws.data)) cloudSocketRelayHandlers.open(ws)
+      else if (isLiveRelayData(ws.data)) liveRelayOpen(ws)
       else if (isMeetingStreamSocketData(ws.data)) meetingStreamOpen(ws)
       else if (isLocalPtyBridgeData(ws.data)) {
         countTerminalSession(runtimeManager, ws.data, 1)
@@ -99,12 +120,14 @@ const server = Bun.serve({
     message(ws: any, message: any) {
       if (isConversationSocketData(ws.data)) void conversationSocketHandlers.message(ws, message)
       else if (isCloudSocketRelayData(ws.data)) cloudSocketRelayHandlers.message(ws, message)
+      else if (isLiveRelayData(ws.data)) liveRelayMessage(ws, message)
       else if (isMeetingStreamSocketData(ws.data)) meetingStreamMessage(ws, message)
       else if (isLocalPtyBridgeData(ws.data)) ptyBridge.message(ws, message)
     },
     close(ws: any, code?: number, reason?: string) {
       if (isConversationSocketData(ws.data)) conversationSocketHandlers.close(ws)
       else if (isCloudSocketRelayData(ws.data)) cloudSocketRelayHandlers.close(ws)
+      else if (isLiveRelayData(ws.data)) liveRelayClose(ws)
       else if (isMeetingStreamSocketData(ws.data)) meetingStreamClose(ws)
       else if (isLocalPtyBridgeData(ws.data)) {
         countTerminalSession(runtimeManager, ws.data, -1)
@@ -115,7 +138,7 @@ const server = Bun.serve({
   idleTimeout: 255,
 })
 
-console.log(`🚀 Local API server running on http://localhost:${server.port}`)
+console.log(`🚀 Local API server running on http://${server.hostname}:${server.port}`)
 console.log(`   Workspace runtime: ws:proj:<anchor>`)
 
 // Registers this machine with Shogo Cloud (heartbeat + on-demand WS). The

@@ -151,6 +151,14 @@ const IN_PROCESS_E2E_SUITES: readonly InProcessE2ESuite[] = [
     files: ['e2e/share-file-roundtrip.integration.test.ts'],
     env: {},
   },
+  // SHO-656: the real CloudFileTransport against the real runtime file routes
+  // over real HTTP, and a real git repo standing in for the pod's workspace.
+  // Binds two ephemeral-port servers, so it gets its own process.
+  {
+    name: 'project push runtime roundtrip',
+    files: ['e2e/sho-656-project-push-runtime-roundtrip.integration.test.ts'],
+    env: {},
+  },
   // SHO-63: `system_apply` against a real HTTP API that answers 401 to an
   // attach from the workspace anchor — the failure that produced six
   // meaningless errors on every workspace apply. Sets its own runtime env,

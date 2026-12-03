@@ -156,3 +156,83 @@ describe('KeyedMutex', () => {
     expect(order.indexOf('o:start')).toBeLessThan(order.indexOf('a:end'))
   })
 })
+
+describe('backupSourceNow (publish writes the source a published VM boots from)', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'metal-backup-now-'))
+  })
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('writes the backup from the bare project runtime that holds it', async () => {
+    const pool = makePool(dir, 0)
+    pool.seed('p1', {})
+    pool.seed('other', {})
+
+    expect(await pool.backupSourceNow('p1')).toEqual({ saved: ['p1'], failed: [] })
+    expect(pool.stored.map((s) => s.projectId)).toEqual(['p1'])
+  })
+
+  test('writes the members of the workspace runtime anchored on the project', async () => {
+    const pool = makePool(dir, 0)
+    const a = pool.seed('ws:proj:p1', {})
+    const saves: string[] = []
+    ;(pool as any).saveWorkspaceMembersToStore = async (vm: AssignedVm) => {
+      saves.push(vm.projectId)
+      return []
+    }
+
+    expect(await pool.backupSourceNow('p1')).toEqual({ saved: ['ws:proj:p1'], failed: [] })
+    expect(saves).toEqual(['ws:proj:p1'])
+    expect(a.lastPeriodicSourceBackupAt).toBeGreaterThan(0)
+  })
+
+  test("reports the project's own member failure, ignoring a sibling member's", async () => {
+    const pool = makePool(dir, 0)
+    pool.seed('ws:proj:p1', {})
+    ;(pool as any).saveWorkspaceMembersToStore = async () => [
+      { projectId: 'p1', reason: 'not promoted (conflict)' },
+      { projectId: 'sibling', reason: 'unrelated' },
+    ]
+
+    expect(await pool.backupSourceNow('p1')).toEqual({
+      saved: [],
+      failed: [{ runtimeKey: 'ws:proj:p1', reason: 'not promoted (conflict)' }],
+    })
+  })
+
+  test('a quarantined write is a failure: the published VM would boot the old archive', async () => {
+    const pool = makePool(dir, 0)
+    pool.seed('p1', {})
+    ;(pool as any).storeSource = async () => 'quarantined'
+
+    expect(await pool.backupSourceNow('p1')).toEqual({
+      saved: [],
+      failed: [{ runtimeKey: 'p1', reason: 'source quarantined' }],
+    })
+  })
+
+  test('a runtime mid-suspend is reported, not exported twice', async () => {
+    const pool = makePool(dir, 0)
+    pool.seed('p1', {})
+    let release!: () => void
+    const held = (pool as any).suspendFlight.run('p1', () => new Promise<void>((r) => (release = r)))
+
+    const out = await pool.backupSourceNow('p1')
+    expect(out.saved).toEqual([])
+    expect(out.failed[0]?.runtimeKey).toBe('p1')
+    expect(pool.exports).toEqual([])
+    release()
+    await held
+  })
+
+  test('never exports from the published microVM itself', async () => {
+    const pool = makePool(dir, 0)
+    pool.seed('published:p1', {})
+
+    expect(await pool.backupSourceNow('p1')).toEqual({ saved: [], failed: [] })
+    expect(pool.exports).toEqual([])
+  })
+})

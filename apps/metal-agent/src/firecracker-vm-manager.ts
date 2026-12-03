@@ -21,7 +21,7 @@
 import { spawn, type Subprocess } from 'bun'
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from 'fs'
 import { join } from 'path'
-import { classConfig, config, type VmClass } from './config'
+import { classConfig, config, stackCacheGeneration, type VmClass } from './config'
 import { DataDriveProvisioner, WORKSPACE_DRIVE_SUFFIX, WORKSPACE_DRIVE_WORKSPACE_REL } from './data-drive'
 import { allocatedBytes } from './disk'
 import { FcApi, computeReclaimMiB } from './fc-api'
@@ -65,6 +65,11 @@ export interface FcVmConfig {
    * path and can pass while every live boot fails (SHO-563).
    */
   rootfsBaseBecomesClassBase?: boolean
+  /**
+   * Explicit stack-cache drive to attach, overriding the host default and the
+   * generation derived from `rootfsBase`. `null` boots with no cache drive.
+   */
+  stackCache?: string | null
 }
 
 export interface FcVmHandle {
@@ -86,6 +91,12 @@ export interface FcVmHandle {
   dataDrive?: string
   /** Workspace drive backing path (/app/workspace in the guest), when enabled. */
   workspaceDrive?: string
+  /**
+   * Read-only stack-cache drive attached to this VM (`/opt/stack-cache` in the
+   * guest), when the host has one. Shared by every VM — never per-VM, never
+   * released on teardown.
+   */
+  stackCache?: string
 }
 
 export interface FcSnapshot {
@@ -107,6 +118,12 @@ export interface FcSnapshot {
   dataDrive?: string
   /** Workspace drive backing path, carried through suspend/resume. */
   workspaceDrive?: string
+  /**
+   * Read-only stack-cache drive this VM was booted with, carried through
+   * suspend/resume. Restore must find the same file: the vmstate names it, and a
+   * missing one means the guest comes back with an empty /opt/stack-cache.
+   */
+  stackCache?: string
 }
 
 /** How often `waitForSocket` looks for the socket (and notices a dead child). */
@@ -604,6 +621,21 @@ export class FirecrackerVMManager {
     return { index, tap: deriveNet(index, this.cfg.tapCidrBase).tap }
   }
 
+  /**
+   * The stack-cache drive a boot off `imagePath` should attach, or null when the
+   * host has none. Read-only and shared: every VM on the host maps the same ext4
+   * file, so the host page cache is shared with it. The generation suffix
+   * follows the image, so a boot probe of a staged rootfs gets the cache that
+   * will go live beside it — never the one the live rootfs is using (SHO-650).
+   */
+  private stackCacheFor(imagePath: string, override?: string | null): string | null {
+    if (override !== undefined) return override
+    const live = this.cfg.stackCache
+    if (!live) return null
+    const path = stackCacheGeneration(live, imagePath)
+    return existsSync(path) ? path : null
+  }
+
   async startVM(cfg: FcVmConfig = {}): Promise<FcVmHandle> {
     const vmClass: VmClass = cfg.vmClass ?? 'standard'
     const cc = classConfig(this.cfg, vmClass)
@@ -624,6 +656,7 @@ export class FirecrackerVMManager {
     })
     let dataDrive: string | undefined
     let workspaceDrive: string | undefined
+    let stackCache: string | undefined
     // From here on any throw must NOT leak the FC process / tap / rootfs: a
     // partial boot (socket never appears, an FC API call fails, guest never
     // starts) otherwise leaves a live `firecracker` child untracked by the pool
@@ -650,6 +683,11 @@ export class FirecrackerVMManager {
         workspaceDrive = await this.dataDrives.provision(id, this.cfg.workspaceDriveMiB, 'workspace')
         await api.dataDrive(workspaceDrive, 'workspace')
       }
+      // The host-wide stack-cache drive, read-only and shared by every VM: one
+      // ext4 file per host (SHO-650). Attached last so it never shifts the
+      // device ordering fc-init's label lookups depend on.
+      stackCache = this.stackCacheFor(cfg.rootfsBase ?? cc.baseRootfs, cfg.stackCache) ?? undefined
+      if (stackCache) await api.dataDrive(stackCache, 'stackcache', true)
       // Enable balloon statistics pre-boot when reclaim is on — they can't be
       // turned on after InstanceStart, and both the idle pass and snapshotVM()
       // poll them to size the reclaim. Free page reporting is pre-boot only too.
@@ -679,6 +717,7 @@ export class FirecrackerVMManager {
         vmClass,
         dataDrive,
         workspaceDrive,
+        stackCache,
       }
     } catch (err) {
       this.killProc(id)
@@ -1099,6 +1138,7 @@ export class FirecrackerVMManager {
       // forward so restoreVM() can rebuild the same handle shape.
       dataDrive: handle.dataDrive,
       workspaceDrive: handle.workspaceDrive,
+      stackCache: handle.stackCache,
     }
   }
 
@@ -1145,6 +1185,13 @@ export class FirecrackerVMManager {
     if (snap.workspaceDrive && !this.dataDrives.exists(snap.workspaceDrive)) {
       throw new Error(`workspace drive missing on restore: ${snap.workspaceDrive}`)
     }
+    // The vmstate names every drive the VM booted with, including the shared
+    // read-only stack cache. It is host-wide, so a missing one is a host problem
+    // (a GC that collected a live generation) rather than this project's, and
+    // LoadSnapshot would fail with a bare path error — say which file.
+    if (snap.stackCache && !existsSync(snap.stackCache)) {
+      throw new Error(`stack-cache drive missing on restore: ${snap.stackCache}`)
+    }
 
     // A partial restore (bad socket / LoadSnapshot failure) must not leak the
     // FC child. Kill it + drop the fresh socket + tap, but LEAVE snap.rootfs
@@ -1190,6 +1237,7 @@ export class FirecrackerVMManager {
         vmClass: snap.vmClass ?? 'standard',
         dataDrive: snap.dataDrive,
         workspaceDrive: snap.workspaceDrive,
+        stackCache: snap.stackCache,
       }
     } catch (err) {
       this.killProc(id)

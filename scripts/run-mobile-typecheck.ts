@@ -6,10 +6,16 @@
  *
  * The mobile tree currently has pre-existing semantic diagnostics, so making
  * every existing diagnostic a hard gate would hide this check behind legacy
- * debt. Unresolved identifiers are a separate, high-signal class: they are
- * runtime ReferenceErrors in the Expo web bundle and are exactly the failure
- * mode that previously reached production. This gate fails on new TS2304 and
- * TS2552 diagnostics while still running the complete compiler.
+ * debt. Two classes are always high signal and block CI:
+ *
+ * - Unresolved identifiers (TS2304/TS2552) — runtime ReferenceErrors in the
+ *   Expo web bundle, and exactly the failure mode that previously reached
+ *   production.
+ * - Files that do not parse — Metro refuses the whole web bundle on one of
+ *   these and the app renders blank. Caught by a `transpileModule` parse pass
+ *   rather than by diagnostic code, because the TS1xxx range also carries
+ *   grammar checks the compiler runs later (TS1117 duplicate object keys, of
+ *   which the tree already has three) and those do not stop a bundle.
  *
  * As the existing mobile diagnostics are fixed, this can become a strict
  * `tsc --noEmit` check without changing the CI entry point.
@@ -18,9 +24,23 @@
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { findUnparseableSources } from "./lib/mobile-parse-gate";
 
 const mobileDir = resolve(import.meta.dir, "../apps/mobile");
 const require = createRequire(import.meta.url);
+const typescript = require("typescript", {
+  paths: [mobileDir],
+}) as typeof import("typescript");
+
+const unparseable = findUnparseableSources(mobileDir, typescript);
+if (unparseable.length > 0) {
+  console.error(
+    "[mobile:typecheck] files that do not parse break the web bundle and must block CI:",
+  );
+  console.error(unparseable.join("\n"));
+  process.exit(1);
+}
+
 const tscPath = require.resolve("typescript/bin/tsc", { paths: [mobileDir] });
 const result = spawnSync(
   "node",

@@ -27,6 +27,7 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES_HEADER,
   chatAttachmentTooLargeBody,
   isChatAttachmentUpload,
+  isFileUpload,
   resolveChatAttachmentCap,
 } from '../lib/chat-attachment-upload'
 import { captureWake, type WakeInfo } from '../lib/wake-capture'
@@ -45,6 +46,7 @@ import { resolveAgentRunModelFor } from '../services/agent-run-model.service'
 import { getWorkspaceKind, loadWorkspaceContext, type WorkspaceKind } from '../services/workspace.service'
 import { autoCheckpointWorkspaceProjects } from '../services/workspace-checkpoint.service'
 import { persistUserMessageForTurn } from '../services/chat-user-message'
+import { readClientIp } from '../services/signup-risk.service'
 import { TurnJournalWriter } from '../services/chat-turn-journal'
 import { createJournalledForwarder } from '../lib/journalled-forwarder'
 import {
@@ -329,24 +331,44 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     const headers = new Headers()
     const contentType = c.req.header('content-type')
     if (contentType) headers.set('content-type', contentType)
+    // Conditional reads and media playback: the IDE asks "is this still the
+    // version I have?" with `If-None-Match`, and AVPlayer asks for a byte range
+    // before it will play or seek. Neither reached the runtime, so a video was
+    // pulled in full (one 16 MiB-capped tunnel frame) and could never seek —
+    // the project sibling forwards these since SHO-526 (SHO-625).
+    const accept = c.req.header('accept')
+    if (accept) headers.set('accept', accept)
+    const ifNoneMatch = c.req.header('if-none-match')
+    if (ifNoneMatch) headers.set('if-none-match', ifNoneMatch)
+    const rangeHeader = c.req.header('range')
+    if (rangeHeader) headers.set('range', rangeHeader)
+    const ifRangeHeader = c.req.header('if-range')
+    if (ifRangeHeader) headers.set('if-range', ifRangeHeader)
     headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
 
     try {
       const method = c.req.method
-      // Attachment bytes are streamed, never buffered — see
-      // `chat-attachment-upload.ts` (SHO-213).
-      const streamUpload = isChatAttachmentUpload(method, path)
-      if (streamUpload) {
+      // A body that is a file — a chat attachment or an IDE file write — is
+      // streamed, never buffered; see `chat-attachment-upload.ts` (SHO-213,
+      // SHO-627).
+      const streamUpload = isFileUpload(method, path)
+      if (isChatAttachmentUpload(method, path)) {
         // Plan-gated cap (SHO-370): Free is a hard 100 MB on every attachment,
-        // paid tiers get the 500 MB body ceiling. Refuse a declared over-cap
-        // upload before reading a byte, and hand the runtime the same cap so a
-        // chunked body with no `content-length` is still cut off on real bytes.
+        // paid tiers get the 500 MB body ceiling. Local mode has none (SHO-627),
+        // and then no `x-attachment-max-bytes` header goes to the runtime either.
+        // Refuse a declared over-cap upload before reading a byte, and hand the
+        // runtime the same cap so a chunked body with no `content-length` is
+        // still cut off on real bytes.
         const cap = await resolveChatAttachmentCap(workspaceId)
+        const capBytes = cap.capBytes
         const declared = c.req.header('content-length')
-        if (declared && Number(declared) > cap.capBytes) {
-          return c.json(chatAttachmentTooLargeBody(cap), 413)
+        if (capBytes !== null && declared && Number(declared) > capBytes) {
+          return c.json(chatAttachmentTooLargeBody({ ...cap, capBytes }), 413)
         }
-        headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(cap.capBytes))
+        if (capBytes !== null) headers.set(CHAT_ATTACHMENT_MAX_BYTES_HEADER, String(capBytes))
+      }
+      if (streamUpload) {
+        const declared = c.req.header('content-length')
         if (declared) headers.set('content-length', declared)
       }
       const body = streamUpload
@@ -360,15 +382,17 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         body,
         ...(streamUpload ? { duplex: 'half' } : {}),
       } as RequestInit)
+      // Every upstream header the client needs, like the project sibling
+      // (`server.ts` agent-proxy): dropping `content-range`/`accept-ranges`
+      // turns a 206 into an unusable one and hides the file's size from the
+      // viewer's probe. Hop-by-hop framing and runtime cookies never cross.
       const responseHeaders = new Headers()
-      const respContentType = response.headers.get('content-type')
-      if (respContentType) responseHeaders.set('content-type', respContentType)
-      const respContentLength = response.headers.get('content-length')
-      if (respContentLength) responseHeaders.set('content-length', respContentLength)
-      // A waking host's refusal says when to come back here as well as in the
-      // body, and the client's retry reads both (SHO-538).
-      const respRetryAfter = response.headers.get('retry-after')
-      if (respRetryAfter) responseHeaders.set('retry-after', respRetryAfter)
+      response.headers.forEach((value, key) => {
+        const k = key.toLowerCase()
+        if (k === 'transfer-encoding' || k === 'connection') return
+        if (k === 'set-cookie') return
+        responseHeaders.set(key, value)
+      })
       return new Response(response.body, { status: response.status, headers: responseHeaders })
     } catch (err: any) {
       console.warn(`[WorkspaceAgentProxy] proxy error for ${workspaceId}${path}:`, err?.message || err)
@@ -717,10 +741,17 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     if ('res' in auth) return auth.res
     const workspaceId = c.req.param('workspaceId')
 
-    // Usage gate (workspace-level balance) — mirrors project-chat.
-    const balanceCheck = await billingService.checkUsageBalance(workspaceId, 0.001, auth.userId)
+    // Usage gate (workspace-level balance) — mirrors project-chat. A turn
+    // starts before its model is known, so it is admitted on any Shogo credit
+    // balance ('turn'); each model call inside the turn is gated Hoshi-only in
+    // ai-proxy, which is where credit is actually spent (SHO-572).
+    const balanceCheck = await billingService.checkUsageBalance(workspaceId, 0.001, auth.userId, {
+      shogoCredit: 'turn',
+    })
     if (!balanceCheck.ok) {
-      const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+      const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        shogoCreditUsd: balanceCheck.shogoCreditUsd,
+      })
       // Records firstCapHitAt + the hit_cap event: this route blocked the most
       // people and used to record nothing (SHO-258 §2).
       const { resetsAt, window } = await buildUsageLimitInfo(workspaceId, {
@@ -966,7 +997,12 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     const persistedUserMessage = await persistUserMessageForTurn(
       sessionId,
       parsedBody as Record<string, unknown>,
-      { model: requestedAgentMode },
+      {
+        model: requestedAgentMode,
+        userId: auth.userId,
+        clientIp: readClientIp(c.req.raw.headers),
+        userAgent: c.req.header('user-agent') ?? null,
+      },
     )
 
     // A hosted workspace whose desktop is offline queues the turn instead of

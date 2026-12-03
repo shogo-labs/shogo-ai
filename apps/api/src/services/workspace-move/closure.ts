@@ -84,7 +84,11 @@ export const MOVE_CLOSURE: Record<string, ClosureRule> = {
   // ── reachable through a foreign key ───────────────────────────────
   // A chat with an agent belongs to the project it is about; a schedule
   // belongs to the chat it reports into; a trigger to the channel it posts to.
-  ChatSession: { mode: 'via', fields: ['projectId'] },
+  // A project chat carries its project in `contextId` (there is no `projectId`
+  // column), so without it a projects-only move took no transcripts — and then
+  // died on the first schedule whose `chatSessionId` pointed at one that had
+  // stayed behind.
+  ChatSession: { mode: 'via', fields: ['projectId', 'contextId'] },
   ChatReminder: { mode: 'via', fields: ['chatSessionId', 'conversationId'] },
   StarredProject: { mode: 'via', fields: ['projectId'] },
   WorkItem: { mode: 'via', fields: ['boardId'] },
@@ -93,7 +97,12 @@ export const MOVE_CLOSURE: Record<string, ClosureRule> = {
   ProblemOccurrence: { mode: 'via', fields: ['projectId', 'problemId'] },
   AgentSchedule: { mode: 'via', fields: ['chatSessionId', 'notifyConversationId', 'goalId'] },
   Goal: { mode: 'via', fields: ['projectId', 'chatSessionId', 'conversationId'] },
-  EventSubscription: { mode: 'via', fields: ['notifyConversationId', 'installId'] },
+  // A trigger aimed at a project (`target: 'project'`) names it in
+  // `targetProjectId`; the chat session it reports into names it too.
+  EventSubscription: {
+    mode: 'via',
+    fields: ['notifyConversationId', 'installId', 'targetProjectId', 'chatSessionId'],
+  },
   AgentTask: { mode: 'via', fields: ['projectId', 'chatSessionId'] },
   VoiceProjectConfig: { mode: 'via', fields: ['projectId'] },
   SocialAutomation: { mode: 'via', fields: ['projectId'] },
@@ -127,6 +136,21 @@ export function closureRuleFor(model: string): ClosureRule | null {
 /** Every included model that still needs a decision — the coverage test. */
 export function modelsWithoutClosureRule(): string[] {
   return insertOrder().filter((model) => !closureRuleFor(model))
+}
+
+/**
+ * Whether a model is workspace furniture: the rows every move carries because
+ * they belong to the workspace as a whole (members, the agent profile, groups,
+ * access policy, folders, sending identity).
+ *
+ * A move into a workspace that already exists must not carry them (SHO-631):
+ * the target's own membership, agent profile and settings are authoritative,
+ * and re-creating them would either collide or quietly overwrite the target.
+ * So this is the one predicate both the plan and the records stream use to
+ * decide what a partial move into an existing workspace leaves behind.
+ */
+export function isWorkspaceFurniture(model: string): boolean {
+  return closureRuleFor(model)?.mode === 'always'
 }
 
 function fkFields(model: string, rule: ClosureRule, row: MoveRow): string[] {

@@ -55,7 +55,7 @@ describe('local platform visible models', () => {
     expect(body.catalogModels).toHaveLength(1)
     expect(body.catalogModels[0]).toMatchObject({
       id: 'gpt-6-sol',
-      reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+      reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
     })
 
     const liveResponse = await app.request('/api/platform/visible-models?includeLive=true')

@@ -1029,6 +1029,108 @@ app.post('/billing/provision', async (c) => {
   }
 })
 
+/**
+ * POST /api/internal/shogo-credit
+ *
+ * Single-writer Shogo credit for a workspace, performed in the region that owns
+ * `shogo_credit_grants` and `usage_wallets`. Called by a region that is NOT the
+ * workspace's `homeRegion` for the writers that can terminate anywhere: the
+ * LinkedIn reward callback, the email-verification release, and admin
+ * approve/revoke (pinned to the primary).
+ *
+ * Each op runs only the *local* writer — it never routes again, so a forwarded
+ * write cannot ping-pong. Every op is idempotent (grant refs, stage markers), so
+ * a retried forward pays once. Authenticated by `SHOGO_INTERNAL_SECRET`.
+ */
+app.post('/shogo-credit', async (c) => {
+  if (!hasInternalSecret(c)) return c.json({ error: 'Unauthorized' }, 401)
+
+  const body = (await c.req.json().catch(() => null)) as Record<string, any> | null
+  if (!body || typeof body.op !== 'string' || typeof body.workspaceId !== 'string') {
+    return c.json({ error: 'Invalid shogo-credit params' }, 400)
+  }
+  const workspaceId: string = body.workspaceId
+  const now = internalDate(body.now)
+
+  const signup = await import('../services/signup-credit.service')
+  try {
+    switch (body.op) {
+      case 'learn_reward': {
+        const reward = body.reward as Record<string, any> | undefined
+        if (
+          !reward ||
+          typeof reward.userId !== 'string' ||
+          typeof reward.courseId !== 'string' ||
+          typeof reward.amountUsd !== 'number' ||
+          typeof reward.workspaceId !== 'string' ||
+          typeof reward.linkedinMemberHash !== 'string' ||
+          typeof reward.linkedinPostUrn !== 'string'
+        ) {
+          return c.json(
+            {
+              error:
+                'reward { userId, courseId, amountUsd, workspaceId, linkedinMemberHash, linkedinPostUrn } required',
+            },
+            400,
+          )
+        }
+        // The reward belongs to the wallet we routed for; a different id would
+        // write one workspace's credit while claiming another's.
+        if (reward.workspaceId !== workspaceId) {
+          return c.json({ error: 'reward.workspaceId must match workspaceId' }, 400)
+        }
+        const learn = await import('../services/learn-reward-grant.service')
+        return c.json(
+          await learn.grantLearnRewardLocal({
+            userId: reward.userId,
+            courseId: reward.courseId,
+            amountUsd: reward.amountUsd,
+            workspaceId: reward.workspaceId,
+            linkedinMemberHash: reward.linkedinMemberHash,
+            linkedinPostUrn: reward.linkedinPostUrn,
+          }),
+        )
+      }
+      case 'signup_grant': {
+        if (typeof body.amountUsd !== 'number' || (body.toStage !== 1 && body.toStage !== 2)) {
+          return c.json({ error: 'amountUsd (number) and toStage (1|2) required' }, 400)
+        }
+        const granted = await signup.grantPromoCreditLocal({
+          workspaceId,
+          amountUsd: body.amountUsd,
+          toStage: body.toStage,
+          now,
+        })
+        return c.json({ granted })
+      }
+      case 'signup_approve':
+        return c.json(await signup.approveSignupGrantLocal({ workspaceId, now }))
+      case 'signup_revoke':
+        return c.json(await signup.revokeSignupGrantLocal({ workspaceId }))
+      default:
+        return c.json({ error: `Unknown shogo-credit op: ${body.op}` }, 400)
+    }
+  } catch (err: any) {
+    if (err?.code === 'shogo_credit_not_in_home_region') {
+      // The write belongs to another region: this pod is not the single writer
+      // for that workspace, so it must not touch the rows. 409, not 500 — the
+      // caller's data is fine, its routing is not.
+      return c.json({ error: 'shogo_credit_not_in_home_region', workspaceId }, 409)
+    }
+    console.error('[Internal] shogo-credit failed:', err?.message ?? err)
+    return c.json({ error: 'shogo_credit_failed' }, 500)
+  }
+})
+
+/** An ISO `now` from a forwarding peer, or the current time when absent/invalid. */
+function internalDate(value: unknown): Date {
+  if (typeof value === 'string') {
+    const parsed = new Date(value)
+    if (!Number.isNaN(parsed.getTime())) return parsed
+  }
+  return new Date()
+}
+
 /** Constant-time check of the shared cross-region secret (`SHOGO_INTERNAL_SECRET`). */
 function hasInternalSecret(c: { req: { header(name: string): string | undefined } }): boolean {
   const expected = process.env.SHOGO_INTERNAL_SECRET
@@ -1146,6 +1248,96 @@ app.post('/mail/apply', async (c) => {
   const { applyMailForward } = await import('../services/mail/webhook')
   await applyMailForward(body as any)
   return c.json({ ok: true })
+})
+
+/**
+ * POST /api/internal/social/apply
+ *
+ * A Zernio webhook's event for a workspace homed here, forwarded from the region
+ * that received it (see `handleZernioWebhook`). The sender verified Zernio's
+ * signature; this checks the region secret and applies it locally, replying with
+ * the same `{ status, body }` the webhook would have returned — so the receiving
+ * region's answer to Zernio (retry or accept) is decided by the region that
+ * actually wrote.
+ */
+app.post('/social/apply', async (c) => {
+  if (!hasInternalSecret(c)) return c.json({ error: 'Unauthorized' }, 401)
+  const body = (await c.req.json().catch(() => null)) as Record<string, any> | null
+  if (!body || typeof body.workspaceId !== 'string' || typeof body.type !== 'string') {
+    return c.json({ error: 'Invalid social event' }, 400)
+  }
+  const { applySocialEvent } = await import('../services/social/webhooks')
+  return c.json(await applySocialEvent(body as any))
+})
+
+/**
+ * POST /api/internal/social/inbox
+ *
+ * An inbox write (a DM/comment reply, or an inbox sweep) for a workspace homed
+ * here, forwarded from the region that received it (see `forwardInboxWrite`).
+ * Runs the write locally and never routes again.
+ */
+app.post('/social/inbox', async (c) => {
+  if (!hasInternalSecret(c)) return c.json({ error: 'Unauthorized' }, 401)
+  const body = (await c.req.json().catch(() => null)) as Record<string, any> | null
+  if (!body || typeof body.workspaceId !== 'string') return c.json({ error: 'Invalid inbox write' }, 400)
+  const inbox = await import('../services/social/inbox.service')
+  try {
+    if (body.kind === 'reply-conversation' && typeof body.conversationId === 'string') {
+      return c.json(
+        await inbox.replyToConversationHere(
+          body.workspaceId,
+          body.conversationId,
+          { text: body.input?.text, idempotencyKey: body.input?.idempotencyKey ?? null },
+          body.projectId ?? null,
+        ),
+      )
+    }
+    if (body.kind === 'reply-comment' && typeof body.commentId === 'string') {
+      return c.json(
+        await inbox.replyToCommentHere(
+          body.workspaceId,
+          body.commentId,
+          { text: body.input?.text, idempotencyKey: body.input?.idempotencyKey ?? null },
+          body.projectId ?? null,
+        ),
+      )
+    }
+    if (body.kind === 'backfill') {
+      const limit = Number(body.limit)
+      return c.json(await inbox.backfillInboxHere(body.workspaceId, Number.isFinite(limit) ? { limit } : {}))
+    }
+    return c.json({ error: 'Invalid inbox write kind' }, 400)
+  } catch (err: any) {
+    // Surface the reason to the caller: a 409 ("no account linked yet") must not
+    // reach the person as a generic 503.
+    const status = typeof err?.status === 'number' ? err.status : 500
+    if (status >= 500) console.error('[Internal] forwarded inbox write failed:', err?.message ?? err)
+    return c.json({ error: err?.code ?? 'inbox_write_failed', message: err?.message ?? String(err) }, status)
+  }
+})
+
+/**
+ * POST /api/internal/conversations/post-message
+ *
+ * A team-chat message for a conversation homed here, forwarded from the region
+ * whose caller wrote it (see `postMessage`). Sequenced, mentioned, woken and
+ * hooked here, once. Replies `{ result }` with the home region's message.
+ */
+app.post('/conversations/post-message', async (c) => {
+  if (!hasInternalSecret(c)) return c.json({ error: 'Unauthorized' }, 401)
+  const body = (await c.req.json().catch(() => null)) as { input?: Record<string, any> } | null
+  if (!body?.input || typeof body.input.conversationId !== 'string' || typeof body.input.text !== 'string') {
+    return c.json({ error: 'Invalid postMessage params' }, 400)
+  }
+  const { postMessageInHomeRegion } = await import('../services/conversation.service')
+  try {
+    return c.json({ result: await postMessageInHomeRegion(body.input as any) })
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500
+    if (status >= 500) console.error('[Internal] forwarded postMessage failed:', err?.message ?? err)
+    return c.json({ error: err?.code ?? 'post_message_failed', message: err?.message ?? String(err) }, status)
+  }
 })
 
 /**

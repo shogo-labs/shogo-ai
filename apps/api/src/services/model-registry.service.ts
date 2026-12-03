@@ -190,6 +190,10 @@ function rowToModelEntry(row: ModelRow): ModelEntry {
     row.capabilities && typeof row.capabilities === 'object'
       ? (row.capabilities as ModelEntry['capabilities'])
       : catalogEntry?.capabilities
+  // Live rows bill by a catalog-declared bucket: `gpt-live-1` by the minute,
+  // `gemini-4-live` from its token usage. `deriveBillingModel` would answer
+  // 'sonnet' for either, and the meter prices off what it finds here.
+  const liveCatalog = row.kind === 'live' ? catalogEntry : undefined
   return {
     id: row.id,
     provider: row.provider as ModelEntry['provider'],
@@ -200,11 +204,17 @@ function rowToModelEntry(row: ModelRow): ModelEntry {
     family: row.family as ModelFamily,
     generation: row.generation as ModelGeneration,
     ...(row.kind === 'live' ? { kind: 'live' as ModelKind } : {}),
-    billingModel: row.kind === 'live' && row.apiModel === 'gpt-live-1'
-      ? 'gpt-live-1'
-      : deriveBillingModel(row.family, row.tier),
+    billingModel: liveCatalog?.billingModel ?? deriveBillingModel(row.family, row.tier),
     maxOutputTokens: row.maxOutputTokens,
-    ...(typeof row.usdPerMinute === 'number' ? { usdPerMinute: row.usdPerMinute } : {}),
+    ...(typeof row.usdPerMinute === 'number'
+      ? { usdPerMinute: row.usdPerMinute }
+      : liveCatalog?.usdPerMinute !== undefined
+        ? { usdPerMinute: liveCatalog.usdPerMinute }
+        : {}),
+    ...(liveCatalog?.usdPerMinuteStandby !== undefined
+      ? { usdPerMinuteStandby: liveCatalog.usdPerMinuteStandby }
+      : {}),
+    ...(liveCatalog?.livePricing ? { livePricing: liveCatalog.livePricing } : {}),
     ...(capabilities ? { capabilities } : {}),
     ...(typeof row.sortOrder === 'number' ? { sortOrder: row.sortOrder } : {}),
     ...(row.description ? { description: row.description } : {}),

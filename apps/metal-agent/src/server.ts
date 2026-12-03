@@ -25,13 +25,15 @@
 
 import { assignResponseBody } from './assign-response'
 import { type AuthMode, bucketPath, decideControlAuth, parseAuthMode } from './auth'
-import { config } from './config'
+import { assertHostId, config } from './config'
 import { injectE2eFault } from './e2e-faults'
 import { ControlFirewall } from './control-firewall'
+import { headroomPctFor } from './gc-policy'
 import { GuestIsolation } from './guest-isolation'
 import { type GuardedInterval, guardedInterval } from './guarded-interval'
 import { HYDRATE_STREAM_PREFIX } from './hydrate-proxy'
 import { currentIdleWindow } from './idle-policy'
+import { memProbe } from './mem-probe'
 import { M, metrics } from './metrics'
 import {
   ForeignMemberError,
@@ -60,6 +62,11 @@ import {
   type KeptImageName,
 } from './self-update'
 import { SerialWatcher } from './serial-watcher'
+
+// Refuse to boot without a stable host id, before anything registers or holds a
+// TAP: a host that cannot name itself must not guess (see config.readHostId).
+assertHostId()
+
 const pool = new MetalWarmPool()
 // Pre-mesh data path: DNAT a public host port to each assigned guest and hand
 // back http://{publicHost}:{port}. No-op (returns the private guest URL) unless
@@ -103,6 +110,14 @@ async function json(req: Request): Promise<any> {
 }
 
 const authMode: AuthMode = parseAuthMode(process.env.METAL_AUTH_MODE)
+
+/**
+ * Where a discarded copy's unique work may be parked. `/stop {discard:true,
+ * harvestTo}` is the split-brain repair's only write path (SHO-666), so it is
+ * fenced to the quarantine keyspace: a harvest can never overwrite a live
+ * project object, whatever the control plane asks for.
+ */
+const HARVEST_PREFIX = /^quarantine\/[A-Za-z0-9._:@/-]+$/
 
 /**
  * Throttle for the uncredentialed-request log line, keyed by path+reason.
@@ -154,7 +169,23 @@ function stoppedResponse(projectId: string, outcome: SuspendOutcome) {
 
 /** How long a restart waits for in-flight control calls before exiting anyway. */
 const DRAIN_TIMEOUT_MS = 10_000
+/**
+ * How much longer a restart waits for a cold OPEN already hydrating (SHO-584).
+ *
+ * An `/assign` on a cold host pulls the member, `.git`, data and home and takes
+ * about a minute — far past the 10 s above. Cutting one off used to leave a
+ * half-hydrated VM the next agent adopted as a normal assigned one, which could
+ * never back up (no lineage) and therefore never stop: 10,391 quarantine copies
+ * of 525 MB in six days. It is bounded on purpose (the control plane retries a
+ * failed open), but generous enough for the archives prod actually has.
+ */
+const DRAIN_OPEN_TIMEOUT_MS = 180_000
 const drain = new RequestDrain()
+
+/** Routes whose normal duration is minutes, not milliseconds (an open). */
+function isLongControlCall(path: string, method: string): boolean {
+  return method === 'POST' && (path === '/assign' || path === '/resume')
+}
 
 const server = Bun.serve({
   hostname: config.listenHost,
@@ -165,7 +196,8 @@ const server = Bun.serve({
     // an /assign still in flight is waiting on it.
     const exempt =
       req.method === 'GET' || path === '/status' || path === '/touch' || path.startsWith(HYDRATE_STREAM_PREFIX)
-    return drain.run(() => handle(req, srv), { exempt })
+    const long = isLongControlCall(path, req.method)
+    return drain.run(() => handle(req, srv), { exempt, long })
   },
 })
 
@@ -357,6 +389,12 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         return Response.json({ hostId: config.hostId, holders: await pool.memberHolders(projectId) })
       }
 
+      if (path === '/backup-source' && req.method === 'POST') {
+        const { projectId } = await json(req)
+        if (typeof projectId !== 'string' || !projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        return Response.json({ hostId: config.hostId, ...(await pool.backupSourceNow(projectId)) })
+      }
+
       if (path.startsWith('/runtimes/') && path.includes('/members/') && req.method === 'DELETE') {
         const marker = '/members/'
         const markerIndex = path.indexOf(marker)
@@ -379,8 +417,29 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         // "stop" == suspend-to-snapshot: free host RAM but keep the project
         // resumable (parity with Knative scale-to-zero). Idempotent — a project
         // that isn't currently assigned is already stopped.
-        const { projectId } = await json(req)
+        //
+        // `discard: true` is the split-brain repair (SHO-666): stop the VM and
+        // forget it locally, writing NOTHING durable — no snapshot, no state
+        // archive. It refuses (409) when the guest holds git history or writable
+        // state the durable copies do not, unless `harvestTo` names a quarantine
+        // prefix to park that work under first.
+        const { projectId, discard, harvestTo } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        if (discard === true) {
+          if (harvestTo !== undefined && (typeof harvestTo !== 'string' || !HARVEST_PREFIX.test(harvestTo))) {
+            return Response.json(
+              { error: 'harvestTo must be a quarantine/ key — a harvest never writes a live object' },
+              { status: 400 },
+            )
+          }
+          if (await pool.isBusy(projectId)) {
+            return Response.json({ ok: true, busy: true, suspended: false, discarded: false })
+          }
+          const r = await pool.discardCopy(projectId, typeof harvestTo === 'string' ? { harvestTo } : {})
+          if (r.refused) return Response.json({ ok: false, ...r }, { status: 409 })
+          fwd.remove(projectId)
+          return Response.json({ ok: true, suspended: false, ...r })
+        }
         if (!pool.getAssigned(projectId)) return Response.json({ ok: true, alreadyStopped: true, suspended: false })
         // Never suspend a project mid-generation: snapshotting it would kill the
         // active agent message. Report busy so the control plane leaves it in the
@@ -463,6 +522,10 @@ console.log(
   `[metal-agent] control auth: ${authMode}` +
     (config.registerToken ? '' : ' (NO TOKEN CONFIGURED — enforce would refuse every non-loopback caller)'),
 )
+// The agent's own memory, attributed: `[mem]` lines whenever RSS is over
+// METAL_MEM_LOG_MIB, plus the metal_agent_* gauges published on every status
+// tick (SHO-593).
+memProbe.start()
 console.log('[metal-agent] warming pool...')
 pool.start().then(
   async (adoption) => {
@@ -660,7 +723,8 @@ let gc: ReturnType<typeof setInterval> | null = null
 if (config.gcIntervalMs > 0) {
   console.log(
     `[metal-agent] gc on: interval=${config.gcIntervalMs}ms high=${config.diskHighPct}% low=${config.diskLowPct}% ` +
-      `cacheMax=${config.cacheMaxBytes || 'off'} rootfsCow=${config.rootfsCow}`,
+      `headroom=${headroomPctFor(config) || 'off'}% cacheMax=${config.cacheMaxBytes || 'off'} ` +
+      `evictWithoutStore=${config.gcEvictWithoutStore} store=${config.snapStore} rootfsCow=${config.rootfsCow}`,
   )
   // Single-flight: the sweep's teardown calls are child processes now (awaited,
   // so they no longer block the loop and starve a boot's socket waiter), which
@@ -807,11 +871,11 @@ process.on('SIGTERM', async () => {
   imageGc?.stop()
   await announceRestarting(pool).catch(() => {})
   const inFlight = drain.active
-  const drained = await drain.drain(DRAIN_TIMEOUT_MS)
+  const drained = await drain.drain(DRAIN_TIMEOUT_MS, { openTimeoutMs: DRAIN_OPEN_TIMEOUT_MS })
   if (inFlight) {
     console.log(
       `[metal-agent] ${drained ? 'drained' : 'timed out draining'} ${inFlight} in-flight request(s)` +
-        (drained ? '' : ` (${drain.active} still running)`),
+        (drained ? '' : ` (${drain.active} still running, ${drain.activeLong} open(s))`),
     )
   }
   server.stop(false)

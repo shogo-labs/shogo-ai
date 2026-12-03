@@ -223,6 +223,13 @@ contextBridge.exposeInMainWorld('shogoDesktop', {
   /** Open a local file with the OS's default app. Main re-checks the path. */
   openPath: (path: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('file:open', path),
+  /**
+   * Save a file the API serves straight to disk (SHO-626). Main hands the URL
+   * to the session's download manager, so the bytes never pass through the
+   * renderer and the click cannot become an in-app navigation.
+   */
+  downloadUrl: (url: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('file:download-url', url),
   // Meeting recording — renderer owns the Web Audio pipeline, main owns the
   // file I/O + (on macOS) the shogo-sysaudio child process.
   startRecording: () => startRecording(),

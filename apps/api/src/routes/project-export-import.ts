@@ -52,7 +52,7 @@ const SUPPORTED_BUNDLE_VERSIONS = new Set(['1.0', '1.1'])
 
 // Total import bundle caps, gated by plan tier. Pro+ (pro/business/enterprise)
 // may import large projects; Free/Basic are limited to a much smaller bundle.
-const MAX_TOTAL_SIZE_PRO = 500 * 1024 * 1024 // 500 MB total bundle (pro+)
+export const MAX_TOTAL_SIZE_PRO = 500 * 1024 * 1024 // 500 MB total bundle (pro+)
 const MAX_TOTAL_SIZE_FREE = 50 * 1024 * 1024 // 50 MB total bundle (free/basic)
 const isKubernetes = () => !!process.env.KUBERNETES_SERVICE_HOST
 

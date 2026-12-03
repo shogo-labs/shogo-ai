@@ -40,6 +40,7 @@ import { derivePendingQuestion, type PendingQuestion } from "../chat/turns/pendi
 import { buildAskUserAnswerMessage } from "../chat/turns/askUserAnswers"
 import { useServerMessageQueue } from "../chat/useServerMessageQueue"
 import { derivePendingPlan } from "./island-inbox"
+import { islandUploadBase, uploadIslandFiles } from "./island-uploads"
 import type {
   IslandAttachment,
   IslandBridge,
@@ -180,6 +181,10 @@ export function useMountedIslandSession(
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const isStreaming = live.status === "running"
+  const uploadBase = islandUploadBase({
+    projectId: ctx.workspaceAgent ? null : projectId,
+    workspaceId: ctx.workspaceId,
+  })
 
   const refresh = useCallback(() => {
     load()
@@ -224,8 +229,21 @@ export function useMountedIslandSession(
     question,
     plan: live.pendingPlan ?? null,
     error,
-    send: (text, files) =>
-      run({ type: "send", target: { kind: "session", projectId, sessionId }, text, ...(files?.length ? { files } : {}) }),
+    send: async (text, files) => {
+      let refs = files
+      try {
+        if (files?.length) refs = await uploadIslandFiles(files, uploadBase)
+      } catch (err) {
+        setError(errorMessage(err))
+        return fail(err)
+      }
+      return run({
+        type: "send",
+        target: { kind: "session", projectId, sessionId },
+        text,
+        ...(refs?.length ? { files: refs } : {}),
+      })
+    },
     stop: () => run({ type: "stop", projectId, sessionId }),
     respondPermission: (decision, pattern) =>
       permission
@@ -245,7 +263,7 @@ export function useMountedIslandSession(
 
 export function useOwnedIslandSession(
   ctx: IslandSessionContext,
-  initialSend?: { text: string; files?: IslandFileRef[]; attachments?: IslandAttachment[] } | null,
+  initialSend?: { text: string; files?: IslandFileRef[] } | null,
 ): IslandChatSession {
   const { bridge, projectId, sessionId, workspaceId, userId, modelId, workspaceAgent } = ctx
   const { collection, load } = useSessionHistory(sessionId)
@@ -258,6 +276,9 @@ export function useOwnedIslandSession(
           "workspace" && workspaceId
         ? workspaceId
         : undefined
+  // Attachments go to the same runtime the turn does, through the API's agent
+  // proxy — streamed, so a big island drop never becomes a data URL (SHO-627).
+  const uploadBase = islandUploadBase({ projectId: chatProjectId, workspaceId: chatWorkspaceId })
 
   const clientTurnIdRef = useRef<string | undefined>(undefined)
   const getClientTurnId = useCallback(() => clientTurnIdRef.current, [])
@@ -394,12 +415,16 @@ export function useOwnedIslandSession(
         clientTurnId,
         confirmedPlan: options.confirmedPlan,
       })
-      const fileParts = attachments.map((file) => ({
-        type: "file" as const,
-        mediaType: file.type || "application/octet-stream",
-        url: file.dataUrl,
-        ...(file.name ? { name: file.name } : {}),
-      }))
+      const fileParts = attachments.map((file) => {
+        if (!file.dataUrl) throw new Error(`"${file.name}" could not be attached.`)
+        return {
+          type: "file" as const,
+          mediaType: file.type || "application/octet-stream",
+          url: file.dataUrl,
+          ...(file.name ? { name: file.name } : {}),
+          ...(file.savedPath ? { savedPath: file.savedPath } : {}),
+        }
+      })
       try {
         if (isStreamingRef.current) {
           await serverQueue.enqueue({
@@ -428,25 +453,22 @@ export function useOwnedIslandSession(
   const send = useCallback(
     async (text: string, files?: IslandFileRef[], options?: IslandSendOptions) => {
       try {
-        return await sendAttachments(text, await resolveAttachments(bridge, files), options)
+        const uploaded = files?.length ? await uploadIslandFiles(files, uploadBase) : []
+        return await sendAttachments(text, await resolveAttachments(bridge, uploaded), options)
       } catch (err) {
         setError(errorMessage(err))
         return fail(err)
       }
     },
-    [bridge, sendAttachments],
+    [bridge, sendAttachments, uploadBase],
   )
 
   const initialSentRef = useRef(false)
   useEffect(() => {
     if (!initialSend || initialSentRef.current || isLoading) return
     initialSentRef.current = true
-    if (initialSend.attachments) {
-      void sendAttachments(initialSend.text, initialSend.attachments)
-    } else {
-      void send(initialSend.text, initialSend.files)
-    }
-  }, [initialSend, isLoading, send, sendAttachments])
+    void send(initialSend.text, initialSend.files)
+  }, [initialSend, isLoading, send])
 
   const stopTurn = useCallback(async () => {
     stop()

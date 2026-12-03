@@ -246,6 +246,42 @@ Failed and timed-out Jobs are deleted by the API after the tail is captured; a
 Job is `ttlSecondsAfterFinished: 3600`, so a successful one lingers an hour at
 most.
 
+## Writable state is not being saved
+
+Every server-backed published app writes its end-user data (the SQLite DB plus
+upload dirs) to `{subdomain}/data.tar.gz` through `PublishedDataSync`. Two log
+lines decide everything, and both now say which transport they used:
+
+```
+[PublishedDataSync] Initialized for <bucket>/<subdomain>/data.tar.gz (pathStyle=…, endpoint=…)
+[PublishedDataSync] flush() failed (consecutive=N): <err> (archive=…, pathStyle=…, endpoint=…)
+```
+
+`ERR_TLS_CERT_ALTNAME_INVALID` on a `data.tar.gz` key is **addressing**, not
+certificates: OCI's S3-compat endpoint only presents a cert for
+`*.compat.objectstorage.<region>.oraclecloud.com`, so virtual-hosted
+(`<bucket>.<ns>.compat…`) can never match. The runtime defaults to path-style
+(`S3_FORCE_PATH_STYLE !== 'false'`), so a pod logging `pathStyle=false` is
+running an image from before that default — **republish the app**, and read the
+`Initialized for …` line to confirm the new pod is path-style. Do not chase
+certificates or rotate the bucket.
+
+Check `restore()` for the same prefix **before** recycling anything:
+
+```sh
+kubectl -n <ns> logs <pod> | grep -E 'Restored writable state|No existing archive|restore\(\) failed'
+```
+
+`restore() failed (hard)` means the archive exists and this pod cannot read it,
+so the pod's in-memory/ephemeral copy is the only copy of every write since
+publish. Pull the writable paths (`prisma/dev.db`, `prisma/dev.db-wal`,
+`uploads/`, `public/uploads/`, `storage/` — see `DEFAULT_WRITABLE_PATHS`) off the
+running pod first, then redeploy, then confirm the new pod both **restores** and
+**flushes**, and only then delete the pulled copy. Recycling first is data loss.
+
+`PublishedDataSyncFlushFailing` (warning, >10 failures/10 min) is the rule for
+the flush side; it pages on-call but never blocks a publish.
+
 ## Cost
 
 One build per commit, not per publish or per boot. The Job requests `500m` /

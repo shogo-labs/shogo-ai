@@ -317,14 +317,34 @@ export async function resolveWorkspaceRuntimeUrl(
     // other runtimes reach it through the remote-tool channel, never a mount.
     // One definition, shared with the `/pod-config` token refresh (SHO-560).
     const metalMembers = workspaceRuntimeMembers({ anchorProjectId: opts.anchorProjectId, forMetal: true })
+    const resolverOpts = {
+      anchorProjectId: opts.anchorProjectId,
+      readonlyProjectIds: [],
+      ...(opts.rootfs ? { rootfs: opts.rootfs } : {}),
+    }
+    /**
+     * A caller that loses the cross-replica spawn lease must join the placement
+     * the winner is publishing, never place on a host of its own (SHO-666): two
+     * replicas that each pick a host is exactly how one project came to run on
+     * two hosts, both writing its durable state.
+     */
+    const joinPlacement = async (): Promise<string> => {
+      const { getMetalWarmPoolController } = await import('./metal-warm-pool-controller')
+      return getMetalWarmPoolController().getMetalWorkspaceUrlOnPlacement(workspaceId, metalMembers, resolverOpts)
+    }
+    // `_metalResolver` is a test seam with no controller behind it, so the join
+    // path is only wired for the real driver.
+    const metalLease =
+      opts._spawnLease ??
+      (<T>(id: string, fn: () => Promise<T>) =>
+        withWorkspaceSpawnLease(id, fn, {
+          logTag: tag,
+          ...(opts._metalResolver ? {} : { onUnleased: <U,>() => joinPlacement() as unknown as Promise<U> }),
+        }))
     const leaseStartedAt = performance.now()
-    const url = await spawnLease(leaseKey, () => {
+    const url = await metalLease(leaseKey, () => {
       spawnLeaseWait.record(performance.now() - leaseStartedAt, { phase: 'api.spawn_lease', mode: 'workspace' })
-      return resolver(workspaceId, metalMembers, {
-        anchorProjectId: opts.anchorProjectId,
-        readonlyProjectIds: [],
-        ...(opts.rootfs ? { rootfs: opts.rootfs } : {}),
-      })
+      return resolver(workspaceId, metalMembers, resolverOpts)
     })
     if (!opts.background && !opts.rootfs) {
       try {

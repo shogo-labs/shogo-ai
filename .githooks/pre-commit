@@ -48,14 +48,14 @@ check_schema() {
   local label="$3"
 
   # Schema not staged? Nothing to check.
-  if ! printf '%s\n' "$staged_files" | grep -qx "$schema_path"; then
+  if ! grep -qx "$schema_path" <<< "$staged_files"; then
     return 0
   fi
 
   echo "[pre-commit] ${label} schema change detected — verifying migration is staged..."
 
   # Look for a staged migration.sql under the matching migrations directory.
-  if printf '%s\n' "$staged_files" | grep -qE "^${migrations_path}/[^/]+/migration\.sql$"; then
+  if grep -qE "^${migrations_path}/[^/]+/migration\.sql$" <<< "$staged_files"; then
     echo "[pre-commit] ${label}: migration file staged alongside schema change — OK."
     return 0
   fi
@@ -98,7 +98,7 @@ check_schema "$LOCAL_SCHEMA" "$LOCAL_MIGRATIONS" "Local" || rc=1
 # prisma/schema.prisma but the SQLite mirror is forgotten — which then
 # crashes the API at runtime in local mode (see scripts/check-schema-parity.ts
 # for details and the allow-list of intentional differences).
-if printf '%s\n' "$staged_files" | grep -qxE "${CLOUD_SCHEMA}|${LOCAL_SCHEMA}"; then
+if grep -qxE "${CLOUD_SCHEMA}|${LOCAL_SCHEMA}" <<< "$staged_files"; then
   echo "[pre-commit] Schema change detected — checking PG ↔ SQLite parity..."
   if command -v bun >/dev/null 2>&1; then
     if ! bun scripts/check-schema-parity.ts --quiet; then
@@ -134,7 +134,7 @@ fi
 # records the failure with finished_at=NULL and P3009 trips forever
 # after). The replay is fast (~1s, in-memory SQLite via bun) so we can
 # afford it on pre-commit when migrations are touched.
-if printf '%s\n' "$staged_files" | grep -qE "^${LOCAL_MIGRATIONS}/[^/]+/migration\.sql$"; then
+if grep -qE "^${LOCAL_MIGRATIONS}/[^/]+/migration\.sql$" <<< "$staged_files"; then
   echo "[pre-commit] Desktop SQLite migration changed — replaying full history..."
   if command -v bun >/dev/null 2>&1; then
     if ! bun scripts/check-migrations.ts --quiet; then
@@ -158,8 +158,8 @@ fi
 # tech-debt doesn't break new PRs (run `bun run check:desktop-schema-drift`
 # locally to see the full state). New drift on any table NOT on the
 # allow-list fails the commit with a pointer to `bun run db:migrate:desktop`.
-if printf '%s\n' "$staged_files" | grep -qxE "${LOCAL_SCHEMA}" \
-   || printf '%s\n' "$staged_files" | grep -qE "^${LOCAL_MIGRATIONS}/[^/]+/migration\.sql$"; then
+if grep -qxE "${LOCAL_SCHEMA}" <<< "$staged_files" \
+   || grep -qE "^${LOCAL_MIGRATIONS}/[^/]+/migration\.sql$" <<< "$staged_files"; then
   echo "[pre-commit] Desktop SQLite schema or migration changed — checking drift..."
   if command -v bun >/dev/null 2>&1; then
     if ! bun scripts/check-desktop-schema-drift.ts --quiet; then
@@ -177,7 +177,7 @@ fi
 # (new cron files), apps/api/src/server.ts (cron startup wiring), or the
 # storage/analytics-digest files directly invoked from server.ts. Catches
 # the 2026-05-21 analytics_digests poison-pill class at commit time.
-if printf '%s\n' "$staged_files" | grep -qE "^(${CLOUD_SCHEMA}|apps/api/src/lib/global-job-lock\.ts|apps/api/src/jobs/|apps/api/src/server\.ts|apps/api/src/services/storage\.service\.ts|apps/api/src/lib/analytics-digest-collector\.ts|scripts/check-multiregion-cron-locks\.ts)"; then
+if grep -qE "^(${CLOUD_SCHEMA}|apps/api/src/lib/global-job-lock\.ts|apps/api/src/jobs/|apps/api/src/server\.ts|apps/api/src/services/storage\.service\.ts|apps/api/src/lib/analytics-digest-collector\.ts|scripts/check-multiregion-cron-locks\.ts)" <<< "$staged_files"; then
   echo "[pre-commit] Cron or schema unique-key change detected — checking multi-region lock + classification..."
   if command -v bun >/dev/null 2>&1; then
     if ! bun scripts/check-multiregion-cron-locks.ts --quiet; then

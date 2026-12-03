@@ -1662,9 +1662,18 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
  * "unsupported", so it needs its own alternatives: without them the error fell
  * through to `classifyRetryability`, was marked non-retryable, and the turn
  * stopped instead of repairing the transcript.
+ *
+ * The whole-request form is a 413 in different clothes (SHO-663): the AI proxy
+ * wraps the provider's `Downloaded image content cannot exceed 30MB` as
+ * `500 custom API error (413): …`. It names neither an image path nor
+ * "unsupported", so it needs the `image content cannot exceed` alternative —
+ * and, because an upstream may reword it, a narrow 413-with-image-wording one.
+ * That one is deliberately bounded to 60 characters on one line: a bare
+ * `413 request too large` must stay with the context-overflow handling, so the
+ * 413 has to sit right next to the word "image" to count as an image rejection.
  */
 const IMAGE_REJECTION_RE =
-  /You have uploaded an unsupported image|unsupported image|invalid image|image\[\d+\]|image\.source|image dimensions? exceed|exceed max allowed size for many-image requests/i
+  /You have uploaded an unsupported image|unsupported image|invalid image|image\[\d+\]|image\.source|image dimensions? exceed|exceed max allowed size for many-image requests|image content cannot exceed|\b413\b[^\n]{0,60}\bimage\b/i
 
 /**
  * The per-image pixel cap named in a dimension rejection

@@ -118,6 +118,39 @@ describe('local agent proxy — conditional reads', () => {
     await app.fetch(new Request(`http://api.test${PATH}`))
 
     expect(store.upstreamCalls[0]!.headers.get('if-none-match')).toBeNull()
+    // Nor is a range invented: a request without one keeps the runtime on its
+    // plain 200, and only a player that asked for a range gets a 206.
+    expect(store.upstreamCalls[0]!.headers.get('range')).toBeNull()
+    expect(store.upstreamCalls[0]!.headers.get('if-range')).toBeNull()
+  })
+
+  test('forwards Range and If-Range, and passes the 206 back', async () => {
+    store.upstream = () =>
+      new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Range': 'bytes 0-3/2048',
+          'Accept-Ranges': 'bytes',
+        },
+      })
+    const app = await buildApp()
+
+    const res = await app.fetch(
+      new Request(`http://api.test${PATH}`, {
+        headers: { range: 'bytes=0-3', 'if-range': '"v1"' },
+      }),
+    )
+
+    expect(store.upstreamCalls[0]!.headers.get('range')).toBe('bytes=0-3')
+    expect(store.upstreamCalls[0]!.headers.get('if-range')).toBe('"v1"')
+    expect(store.upstreamCalls[0]!.headers.get('x-runtime-token')).toBe('runtime-token')
+    // A 206 without its `Content-Range` is unusable: the player cannot place
+    // the bytes it got, so it re-requests and never seeks.
+    expect(res.status).toBe(206)
+    expect(res.headers.get('content-range')).toBe('bytes 0-3/2048')
+    expect(res.headers.get('accept-ranges')).toBe('bytes')
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]))
   })
 
   test('a plain GET is not given a body it did not ask for', async () => {

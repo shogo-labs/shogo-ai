@@ -154,13 +154,23 @@ USER appuser
 RUN --mount=type=cache,target=/home/appuser/.bun/install/cache,uid=1001,gid=1001 \
     bun install --ignore-scripts
 
-# apps/api/src/routes/local-user.ts imports the buddy-look helpers straight out
-# of shared-app (a React Native package, so only this dependency-free file is
-# shipped). Without it the API exits at boot with `Cannot find module
-# '../../../../packages/shared-app/src/buddy-look'`. Copied AFTER the install,
-# owned by appuser: the implicit parent dirs of an earlier COPY would be
-# root-owned and `bun install` (running as appuser) could not link into them.
+# A few apps/api files import dependency-free helpers straight out of shared-app
+# (a React Native package, so only these files are shipped). This list is the
+# whole contract; `scripts/__tests__/api-image-contract.test.ts` fails if an
+# import appears without a copy here — and without a copy the API exits at boot
+# with `Cannot find module` and the pod crash-loops:
+#   routes/local-user.ts, services/conversation*.ts -> src/buddy-look.ts
+#                                                  -> src/buddy-assets.ts
+#   lib/{meta-capi,checkout-conversions,signup-attribution}.ts
+#                                                  -> src/lib/conversion-events.ts
+#   lib/signup-intent.ts                           -> src/signup-intent.ts
+# Copied AFTER the install, owned by appuser: the implicit parent dirs of an
+# earlier COPY would be root-owned and `bun install` (running as appuser) could
+# not link into them.
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/buddy-look.ts ./packages/shared-app/src/buddy-look.ts
+COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/buddy-assets.ts ./packages/shared-app/src/buddy-assets.ts
+COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/signup-intent.ts ./packages/shared-app/src/signup-intent.ts
+COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/lib/conversion-events.ts ./packages/shared-app/src/lib/conversion-events.ts
 
 ARG BUILD_HASH=dev
 ENV BUILD_HASH=$BUILD_HASH

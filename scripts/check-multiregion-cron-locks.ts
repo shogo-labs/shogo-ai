@@ -41,7 +41,15 @@
  *    `regionKeyColumn` proves the schema actually enforces the
  *    region-discriminated unique key the allowlist claims.
  *
- * 2. Schema-level uniques registry.
+ * 2. Job scopes.
+ *    Every `KNOWN_JOB_IDS` entry in `apps/api/src/lib/global-job-lock.ts` must
+ *    declare `spec('<id>', 'global' | 'region', '<reason>'[, '<partitionedBy>'])`.
+ *    A `global` job runs only in `PRIMARY_REGION` while a mesh is active, so an
+ *    entry with no scope would silently run in every region — which is how the
+ *    2026-12-01 v2.7.0 deploy re-sent 20 lifecycle emails from EU. A `region`
+ *    job must name the `HOME_REGION_PARTITIONED` fn that proves its partition.
+ *
+ * 3. Schema-level uniques registry.
  *    Every `@unique` / `@@unique` in `prisma/schema.prisma` must be
  *    categorised in `ACCEPTED_UNIQUE_KEYS` below. New uniques fail
  *    the check until a human classifies them as one of:
@@ -179,7 +187,7 @@ const HOME_REGION_PARTITIONED: HomeRegionPartitioned[] = [
     fn: 'runExpireSignupCredits',
     file: 'apps/api/src/jobs/expire-signup-credits.ts',
     reason:
-      'Each region zeroes only the expired signup promo credit on usage_wallets it owns, via homeWorkspaceIds() inside expireSignupCredits(). usage_wallets is never replicated, so a global lock would let one region settle a peer-owned wallet it cannot see.',
+      'Each region settles only the expired signup Shogo credit grants (shogo_credit_grants) on workspaces it owns, via homeWorkspaceIds() inside expireSignupCredits(). Grants are published (every region holds a copy) but have one writer per workspace — its home region — so a global lock would serialize peers while one region settled a grant against its peer-owned copy, which last_update_wins cannot merge.',
     partitionKeyColumn: 'Workspace.homeRegion',
   },
   {
@@ -280,6 +288,34 @@ const HOME_REGION_PARTITIONED: HomeRegionPartitioned[] = [
       'Each region meters only the workspaces it is the home-writer for (homeRegionWorkspaceWhere()). Both rows it writes — the usage_wallets debit and the Workspace.diskAddonBilledThrough watermark — are home-region rows (usage_wallets is excluded from shogo_all_pub), so the per-region write sets are disjoint and a global lock would only serialize peers over rows they cannot see. claimRegionPeriod de-duplicates the pods inside one region.',
     partitionKeyColumn: 'Workspace.homeRegion',
   },
+  {
+    fn: 'recalculateAllStorageUsage',
+    file: 'apps/api/src/services/storage.service.ts',
+    reason:
+      'measureStorageForWorkspaces() applies homeRegionWorkspaceWhere(), so each pass measures and upserts storage_usage/storage_usage_daily rows only for workspaces this region homes — and both tables are region-local (excluded from shogo_all_pub). The freshness gate reads this region\'s own slice, so a peer\'s pass says nothing about ours. The advisory lock only stops two pods in one region measuring at once.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runMailSender',
+    file: 'apps/api/src/jobs/run-channel-workers.ts',
+    reason:
+      'sendDueMail and wakeSnoozedThreads both filter on `mailbox: { workspace: homeRegionWorkspaceWhere() }`, so a scheduled send or a snooze wake is only ever performed by the workspace home region; mail_messages replicates, and the claim is a local conditional UPDATE. The advisory lock only serialises the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runMailSync',
+    file: 'apps/api/src/jobs/run-channel-workers.ts',
+    reason:
+      'recheckPendingDomains filters on `workspace: homeRegionWorkspaceWhere()` and syncDueAccounts on `mailbox: { workspace: homeRegionWorkspaceWhere() }`, so each domain recheck and each IMAP pull runs in the workspace home region only; the rows they write (mail_domains, mail_accounts, mail_messages) replicate. The advisory lock only serialises the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
+  {
+    fn: 'runVmUsageBill',
+    file: 'apps/api/src/jobs/vm-usage-bill.ts',
+    reason:
+      'runVmUsageBill keeps only the pending vm_usage_hours rows whose workspaceId is in homeWorkspaceIds(), so no region consumes usage for a workspace another region bills — the wallet is home-region state. claimRegionPeriod plus the advisory lock only de-duplicate the pods inside one region.',
+    partitionKeyColumn: 'Workspace.homeRegion',
+  },
 ]
 
 interface UniqueKeyRule {
@@ -368,6 +404,12 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     category: 'external_global_id',
     reason:
       'Stripe assigns the card fingerprint and it is globally stable per card. The dedupe check is racy only if the same card starts two trials in two regions within the same second; the second is still cancelled by the subscription webhook path.',
+  },
+  {
+    key: 'ShogoCreditGrant.(source,sourceRef)',
+    category: 'request_scoped',
+    reason:
+      'SHO-572, corrected by SHO-639: the ref embeds the workspace id (`signup:<workspaceId>:stage1`, a LinkedIn share ref), so a duplicate key can only ever collide inside one workspace\'s own grants — never across tenants. Every writer now goes to the workspace\'s home region (signup, verification, admin approve/revoke and ban forward through `POST /api/internal/shogo-credit`; debits are home-routed inside the billing transaction that already home-routed the wallet), and `grantShogoCredit` refuses to run outside it, so two regions cannot race the same key at all. Within the home region a repeat insert hits the unique index and `grantShogoCredit` treats it as the same grant (P2002 → existing row) instead of a second payout.',
   },
   // --- random secrets / cryptographically-unique tokens --------------------
   {
@@ -670,6 +712,18 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     category: 'request_scoped',
     reason:
       "Awarded inside the learner's own learn request (progress, import, certificate, /me) after recomputing from their rows; insert-if-missing with P2002 ignored, so a duplicate award from a retry is a no-op. No cron writes it.",
+  },
+  {
+    key: 'LearnReward.(courseId,userId)',
+    category: 'request_scoped',
+    reason:
+      "Written only in the wallet workspace's home region, by `grantLearnRewardLocal`: the LinkedIn callback runs it directly when it is served there and otherwise forwards it via `POST /api/internal/shogo-credit` (`routeToHomeRegion`), so a peer region never inserts. One row per learner per course is the payout idempotency key: the second insert gets P2002 and the route reads the existing row instead of paying again. No cron touches it.",
+  },
+  {
+    key: 'LearnReward.(courseId,linkedinMemberHash)',
+    category: 'request_scoped',
+    reason:
+      "Same write path, same home region. One reward per LinkedIn account per course stops a second Shogo account claiming the same share; the hash is keyed on the OIDC sub and the check happens before the post is published, so a race narrows to the one row two callbacks can both read. No cron touches it.",
   },
   {
     key: 'LiveSessionMeter.sessionId',
@@ -1581,6 +1635,71 @@ function readKnownJobIds(): Set<string> {
   return found
 }
 
+/**
+ * One `KNOWN_JOB_IDS` entry as declared in `global-job-lock.ts`: the job name
+ * plus the `spec(...)` arguments the scope check reads.
+ */
+export interface JobScopeSpec {
+  name: string
+  scope?: string
+  reason?: string
+  partitionedBy?: string
+  /** The lock id literal (first `spec(...)` argument), for error messages. */
+  id?: string
+}
+
+/**
+ * Parse `KNOWN_JOB_IDS` for every entry's `spec(<id>, <scope>, <reason>,
+ * <partitionedBy?>)` arguments. A plain `jobNameToLockId(...)` initializer (the
+ * pre-SHO-648 shape) yields an entry with no `scope`, which is exactly what
+ * `checkJobScopes` must report.
+ */
+function readKnownJobSpecs(): Map<string, JobScopeSpec> {
+  const specs = new Map<string, JobScopeSpec>()
+  if (!existsSync(GLOBAL_JOB_LOCK_PATH)) return specs
+  const sf = loadSourceFile(GLOBAL_JOB_LOCK_PATH)
+
+  const literal = (node: ts.Expression | undefined): string | undefined =>
+    node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
+      ? node.text
+      : undefined
+
+  function visit(node: ts.Node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'KNOWN_JOB_IDS' &&
+      node.initializer
+    ) {
+      let init: ts.Expression = node.initializer
+      if (ts.isAsExpression(init)) init = init.expression
+      if (
+        ts.isCallExpression(init) &&
+        ts.isPropertyAccessExpression(init.expression) &&
+        init.expression.name.text === 'freeze'
+      ) {
+        init = init.arguments[0]
+      }
+      if (!init || !ts.isObjectLiteralExpression(init)) return
+      for (const prop of init.properties) {
+        if (!ts.isPropertyAssignment(prop) || !ts.isStringLiteral(prop.name)) continue
+        const spec: JobScopeSpec = { name: prop.name.text }
+        const value = ts.isAsExpression(prop.initializer) ? prop.initializer.expression : prop.initializer
+        if (ts.isCallExpression(value)) {
+          spec.id = literal(value.arguments[0])
+          spec.scope = literal(value.arguments[1])
+          spec.reason = literal(value.arguments[2])
+          spec.partitionedBy = literal(value.arguments[3])
+        }
+        specs.set(prop.name.text, spec)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return specs
+}
+
 // ===========================================================================
 // Checks
 // ===========================================================================
@@ -1754,6 +1873,66 @@ function checkHomeRegionPartitionedSchema(
   return violations
 }
 
+/**
+ * Every `KNOWN_JOB_IDS` entry must declare a scope and a reason, because the
+ * scope is what decides whether the job runs outside the primary region
+ * (SHO-648: `lifecycle-nurture` was `global` in behaviour long before it was
+ * `global` in the registry, and EU re-sent 20 emails because of it).
+ *
+ * A `region` entry must name the `HOME_REGION_PARTITIONED` function that
+ * proves its writes are partitioned — otherwise "region scope" is an
+ * unverified claim, and a job that in fact writes across the whole table would
+ * silently run in both regions.
+ */
+function checkJobScopes(specs: Map<string, JobScopeSpec>): Violation[] {
+  const violations: Violation[] = []
+  const partitioned = new Set(HOME_REGION_PARTITIONED.map((r) => r.fn))
+
+  for (const [name, spec] of specs) {
+    const where = 'apps/api/src/lib/global-job-lock.ts'
+    if (!spec.scope) {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` does not declare a scope. Every entry must be \`spec('<id>', 'global' | 'region', '<reason>'\`): the scope decides whether the job runs in the primary region only or in every region.`,
+      })
+      continue
+    }
+    if (spec.scope !== 'global' && spec.scope !== 'region') {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` declares scope \`${spec.scope}\`; expected \`global\` or \`region\`.`,
+      })
+      continue
+    }
+    if (!spec.reason || spec.reason.trim() === '') {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` declares scope \`${spec.scope}\` without a reason. Write down why, next to the entry — the next person has to be able to check it against the query.`,
+      })
+    }
+    if (spec.scope === 'region') {
+      if (!spec.partitionedBy) {
+        violations.push({
+          where,
+          message: `KNOWN_JOB_IDS.\`${name}\` is scope \`region\` but names no \`partitionedBy\` function, so nothing proves its writes are home-region partitioned. Add the HOME_REGION_PARTITIONED fn, or make the entry \`global\`.`,
+        })
+      } else if (!partitioned.has(spec.partitionedBy)) {
+        violations.push({
+          where,
+          message: `KNOWN_JOB_IDS.\`${name}\`.partitionedBy=\`${spec.partitionedBy}\` is not a HOME_REGION_PARTITIONED entry in scripts/check-multiregion-cron-locks.ts. A \`region\` job must be backed by a written, schema-checked partition justification.`,
+        })
+      }
+    } else if (spec.partitionedBy) {
+      violations.push({
+        where,
+        message: `KNOWN_JOB_IDS.\`${name}\` is scope \`global\` but names partitionedBy=\`${spec.partitionedBy}\`. A partitioned job should be scope \`region\`; a global one has nothing to point at.`,
+      })
+    }
+  }
+
+  return violations
+}
+
 function checkUniqueRegistry(
   models: Map<string, SchemaModel>,
   knownJobIds: Set<string>,
@@ -1870,20 +2049,24 @@ function main(argv: string[]): number {
   const models = parseSchema(SCHEMA_PATH)
   const modelToTable = buildModelToTable(SCHEMA_PATH)
   const knownJobIds = readKnownJobIds()
+  const jobSpecs = readKnownJobSpecs()
   const cronEntries = enumerateCronEntries()
 
   const violations: Violation[] = [
     ...checkIntentionallyRegionalSchema(models, modelToTable),
     ...checkHomeRegionPartitionedSchema(models, modelToTable),
     ...checkCronWrappers(cronEntries, knownJobIds),
+    ...checkJobScopes(jobSpecs),
     ...checkUniqueRegistry(models, knownJobIds),
   ]
 
   if (violations.length === 0) {
     if (!quiet) {
+      const regionScoped = [...jobSpecs.values()].filter((s) => s.scope === 'region').length
       console.log(
         `[check-multiregion-cron-locks] OK — ${cronEntries.length} cron entries, ` +
-          `${knownJobIds.size} wrapped, ${INTENTIONALLY_REGIONAL.length} intentionally regional, ` +
+          `${knownJobIds.size} wrapped (${knownJobIds.size - regionScoped} global, ${regionScoped} region), ` +
+          `${INTENTIONALLY_REGIONAL.length} intentionally regional, ` +
           `${HOME_REGION_PARTITIONED.length} home-region partitioned, ` +
           `${ACCEPTED_UNIQUE_KEYS.length} classified unique constraints.`,
       )
@@ -1923,7 +2106,9 @@ export {
   enumerateCronEntries,
   findOutermostLockCall,
   readKnownJobIds,
+  readKnownJobSpecs,
   checkCronWrappers,
+  checkJobScopes,
   checkIntentionallyRegionalSchema,
   checkHomeRegionPartitionedSchema,
   checkUniqueRegistry,

@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { Fragment, createElement, createRef, forwardRef, useImperativeHandle, useRef } from 'react'
 import { Linking } from 'react-native'
 import { createReactNativeMock } from '../../../test/react-native-mock'
+import { BUDDY_AVATARS } from '../../../lib/buddy-assets'
 
 const sentTyping: string[] = []
 const copied: string[] = []
@@ -22,7 +23,7 @@ let decisionError: string | null = null
 const deletes: string[] = []
 let deleteError: string | null = null
 /** The viewer's own Shogo buddy look, as the buddy-look context reports it. */
-const personalLook = { color: '#FF7A8A', topper: 'cat-ears' }
+const personalPreset = 'party'
 /** What `useMentionables` answers; null until a test needs the workspace agent. */
 const hookMentionables: { value: unknown } = { value: null }
 /** Layout handlers the View shim captured, so a test can report a width. */
@@ -229,6 +230,13 @@ mock.module('../../../hooks/useChatItems', () => ({
   useIsSaved: () => false,
   toggleSaved: async () => {},
 }))
+// The save toast pulls in motion + safe-area modules this suite does not mock;
+// what matters here is that saving calls `toggleSaved`, which the mock above records.
+mock.module('../../ui/toast', () => ({
+  useToast: () => ({ show: () => {}, close: () => {} }),
+  Toast: ({ children }: { children?: unknown }) => children,
+  ToastTitle: ({ children }: { children?: unknown }) => children,
+}))
 mock.module('../../../hooks/useChatPrefs', () => ({
   useUserStatus: () => null,
 }))
@@ -288,11 +296,11 @@ const routed: any[] = []
 mock.module('expo-router', () => ({ useRouter: () => ({ push: (r: any) => routed.push(r) }) }))
 // The real buddy draws on a canvas; here it just reports the look it was given.
 mock.module('../../island/buddy/ShogoBuddy', () => ({
-  ShogoBuddy: ({ look }: any) => createElement('div', { 'data-rn-shim': 'buddy', 'data-topper': look.topper, 'data-color': look.color }),
+  ShogoBuddy: ({ preset, look }: any) => createElement('div', { 'data-rn-shim': 'buddy', 'data-preset': preset ?? look }),
 }))
 // The viewer's own Shogo, as the account-level buddy-look context holds it.
 mock.module('../../../contexts/buddy-look', () => ({
-  useBuddyLook: () => ({ look: personalLook, setLook: () => {}, saving: false, error: '' }),
+  useBuddyLook: () => ({ look: personalPreset, setLook: () => {}, saving: false, error: '' }),
 }))
 // The composer is the shared ChatInput; stub its agent-only dependencies.
 mock.module('@/components/ui/popover', () => ({
@@ -847,9 +855,9 @@ describe('MessageRow', () => {
       text: 'Invoice sent', agentStatus: 'done',
     })
     const { container } = render(<MessageRow message={agentReply} grouped={false} me="u-me" names={names} canManage={false} {...h} />)
-    // A project agent shows its buddy, not its project's screenshot.
-    expect(container.querySelector('img')).toBeNull()
-    expect(shims('buddy').length).toBeGreaterThan(0)
+    // A project agent shows its buddy's static head crop, not its project's screenshot.
+    expect(container.querySelector('img[src*="billing.png"]')).toBeNull()
+    expect(shims('buddy-avatar')).toHaveLength(1)
     expect(screen.queryByTestId('agent-profile-card')).toBeNull()
     fireEvent.click(screen.getAllByLabelText('Billing Bot profile')[0])
     expect(await screen.findByText('Sends invoices')).toBeTruthy()
@@ -958,6 +966,25 @@ describe('MessageRow', () => {
     const row = container.querySelector('[accessibilitylabel]')
     expect(row?.getAttribute('accessibilitylabel')).toBe(`Channel update: ${line}`)
     // A record of what happened, not a message from Shogo.
+    expect(screen.queryByText('Shogo')).toBeNull()
+  })
+
+  test('a removal line keeps who removed them, and is not a message from anybody', () => {
+    const text = 'Swastik Ranjan was removed from 🔒 client-itau-col by Eby.'
+    const { container } = render(
+      <MessageRow
+        message={message({
+          authorType: 'system', author: null, authorUserId: null,
+          text,
+          blocks: { type: 'membership', removedUserIds: ['u-2'], removedById: 'u-1' },
+        })}
+        grouped={false} me="u-me" names={names} canManage={false} {...handlers()}
+      />,
+    )
+    expect(screen.getByText(text)).toBeTruthy()
+    const row = container.querySelector('[accessibilitylabel]')
+    expect(row?.getAttribute('accessibilitylabel')).toBe(`Channel update: ${text}`)
+    // A record of what happened, not a message from anybody in particular.
     expect(screen.queryByText('Shogo')).toBeNull()
   })
 
@@ -2105,15 +2132,17 @@ describe('agent avatars', () => {
 
   test('agents get their own buddy instead of the robot icon, and different agents look different', () => {
     const h = handlers()
-    const toppers: string[] = []
+    // List avatars are the static head crop: no loops play in a busy channel.
+    const heads: string[] = []
     for (const id of ['proj-a', 'proj-b', 'proj-c', 'proj-d', 'proj-e', 'proj-f']) {
-      const { unmount } = render(<MessageRow message={agentReply(id)} grouped={false} me="u-me" names={names} canManage={false} {...h} />)
-      const buddy = shims('buddy')[0]
-      expect(buddy).toBeTruthy()
-      toppers.push(`${buddy.getAttribute('data-topper')}:${buddy.getAttribute('data-color')}`)
+      const { container, unmount } = render(<MessageRow message={agentReply(id)} grouped={false} me="u-me" names={names} canManage={false} {...h} />)
+      expect(shims('buddy')).toHaveLength(0)
+      const avatar = container.querySelector('[data-rn-shim="buddy-avatar"], [data-testid="buddy-avatar"]')
+      expect(avatar).toBeTruthy()
+      heads.push(String(avatar!.querySelector('img')?.getAttribute('data-expo-image')))
       unmount()
     }
-    expect(new Set(toppers).size).toBeGreaterThan(3)
+    expect(new Set(heads).size).toBeGreaterThan(3)
   })
 
   test("the workspace agent's uploaded picture still wins over its buddy", () => {
@@ -2134,11 +2163,10 @@ describe('Shogo on its own messages', () => {
 
   test("a notice from Shogo wears the viewer's own Shogo, still", () => {
     const { container } = renderNotice()
-    const buddy = shims('buddy')[0]
-    expect(buddy).toBeTruthy()
-    expect(buddy.getAttribute('data-color')).toBe(personalLook.color)
-    expect(buddy.getAttribute('data-topper')).toBe(personalLook.topper)
-    expect(shims('buddy-avatar')).toHaveLength(1)
+    const avatar = container.querySelector('[data-rn-shim="buddy-avatar"], [data-testid="buddy-avatar"]')
+    expect(avatar).toBeTruthy()
+    expect(avatar!.querySelector('img')?.getAttribute('data-expo-image')).toBe(String(BUDDY_AVATARS[personalPreset]))
+    expect(shims('buddy')).toHaveLength(0)
     // Shogo is not a person who can be present, so no dot.
     expect(container.querySelector('[data-rn-shim^="presence-"]')).toBeNull()
   })

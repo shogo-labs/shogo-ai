@@ -95,6 +95,7 @@ mock.module('../../../lib/rewardful', () => ({ getRewardfulReferral: () => null 
 mock.module('../../../lib/tracking', () => ({
   trackInitiateCheckout: () => {},
   trackPurchase: () => {},
+  trackTrialStart: () => {},
 }))
 const pricing = { monthly: 20, annual: 180, annualSavingsPct: 25 }
 mock.module('../../../lib/billing-config', () => ({

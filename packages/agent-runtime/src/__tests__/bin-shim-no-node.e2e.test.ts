@@ -223,4 +223,66 @@ describe('resolveBinInvocation e2e (no node on PATH)', () => {
     expect(existsSync(markerPath)).toBe(true)
     expect(readFileSync(markerPath, 'utf8')).toBe('vite-marker:build')
   })
+
+  // -------------------------------------------------------------------------
+  // SHO-657: a node IS on PATH but is older than the tool's engines.node.
+  // The shim would run that node and the tool would refuse to start —
+  // Astro 7.4.13 on Homebrew's node 22.23.3 is the real-world case.
+  // -------------------------------------------------------------------------
+
+  function seedFakeNode(dir: string, version: string): string {
+    const nodeDir = join(dir, 'fake-node')
+    mkdirSync(nodeDir, { recursive: true })
+    const node = join(nodeDir, 'node')
+    writeFileSync(node, `#!/bin/sh\nif [ "$1" = "-v" ]; then echo v${version}; exit 0; fi\nexit 0\n`)
+    chmodSync(node, 0o755)
+    return nodeDir
+  }
+
+  function seedToolEngines(rel: string, range: string): void {
+    writeFileSync(
+      join(TMP, 'node_modules', rel, 'package.json'),
+      JSON.stringify({ name: rel, engines: { node: range } }),
+    )
+  }
+
+  test('routes through bun when the system node is too old for the tool', () => {
+    if (process.platform === 'win32') return
+    const { jsEntry, markerPath } = seedFakeViteShim(TMP)
+    seedToolEngines('vite', '>=22.23.4')
+
+    const nodeDir = seedFakeNode(TMP, '22.23.3')
+    const bunPath = process.execPath
+    process.env.PATH = nodeDir
+    process.env.SHOGO_BUN_PATH = bunPath
+    _resetUnixNodeCache()
+
+    const inv = resolveBinInvocation(TMP, 'vite')
+    expect(inv).not.toBeNull()
+    // Not the shim: that would run node 22.23.3 and the tool would refuse.
+    expect(inv!.cmd).toBe(bunPath)
+    expect(inv!.argsPrefix).toEqual([jsEntry])
+
+    // And the bun route really runs the tool with that old node still on PATH.
+    const result = runCmd(
+      inv!.cmd,
+      [...inv!.argsPrefix, 'build'],
+      { PATH: nodeDir, HOME: process.env.HOME ?? '/tmp' },
+    )
+    expect(result.code).toBe(0)
+    expect(existsSync(markerPath)).toBe(true)
+    expect(readFileSync(markerPath, 'utf8')).toBe('vite-marker:build')
+  })
+
+  test('keeps the fast-path shim when the system node satisfies engines.node', () => {
+    if (process.platform === 'win32') return
+    const { shim } = seedFakeViteShim(TMP)
+    seedToolEngines('vite', '^20.19.0 || >=22.12.0')
+
+    const nodeDir = seedFakeNode(TMP, '22.23.3')
+    process.env.PATH = nodeDir
+    _resetUnixNodeCache()
+
+    expect(resolveBinInvocation(TMP, 'vite')).toEqual({ cmd: shim, argsPrefix: [] })
+  })
 })

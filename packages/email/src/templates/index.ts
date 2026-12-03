@@ -13,6 +13,7 @@ export { wrapInLayout, EMAIL_CONSTANTS, DARK_STYLE_OVERRIDES } from './_layout.j
 export { welcomeTemplate } from './auth/welcome.js'
 export { passwordResetTemplate } from './auth/password-reset.js'
 export { emailVerificationTemplate } from './auth/email-verification.js'
+export { emailOtpTemplate } from './auth/email-otp.js'
 
 // Invitations
 export { workspaceInviteTemplate } from './invitation/workspace-invite.js'
@@ -49,6 +50,11 @@ export {
 // Lifecycle — Activation
 export { buildReadyTemplate } from './lifecycle/build-ready.js'
 export { creditsResetTemplate } from './lifecycle/credits-reset.js'
+export { abandonedCheckoutTemplate } from './lifecycle/abandoned-checkout.js'
+export {
+  firstBuildNudgeTemplate,
+  firstBuildNudgeExamplesTemplate,
+} from './lifecycle/first-build-nudge.js'
 
 // Lifecycle — Conversion
 export {
@@ -65,6 +71,7 @@ import { EmailTemplateRegistry } from '../templates.js'
 import { welcomeTemplate } from './auth/welcome.js'
 import { passwordResetTemplate } from './auth/password-reset.js'
 import { emailVerificationTemplate } from './auth/email-verification.js'
+import { emailOtpTemplate } from './auth/email-otp.js'
 import { workspaceInviteTemplate } from './invitation/workspace-invite.js'
 import { projectInviteTemplate } from './invitation/project-invite.js'
 import { inviteAcceptedTemplate } from './invitation/invite-accepted.js'
@@ -91,6 +98,11 @@ import {
 } from './lifecycle/drip.js'
 import { buildReadyTemplate } from './lifecycle/build-ready.js'
 import { creditsResetTemplate } from './lifecycle/credits-reset.js'
+import { abandonedCheckoutTemplate } from './lifecycle/abandoned-checkout.js'
+import {
+  firstBuildNudgeTemplate,
+  firstBuildNudgeExamplesTemplate,
+} from './lifecycle/first-build-nudge.js'
 import {
   conversionUsageLimitTemplate,
   conversionPowerUserTemplate,
@@ -101,6 +113,7 @@ export const allTemplates: EmailTemplate[] = [
   welcomeTemplate,
   passwordResetTemplate,
   emailVerificationTemplate,
+  emailOtpTemplate,
   workspaceInviteTemplate,
   projectInviteTemplate,
   inviteAcceptedTemplate,
@@ -127,6 +140,9 @@ export const allTemplates: EmailTemplate[] = [
   // Lifecycle — Activation
   buildReadyTemplate,
   creditsResetTemplate,
+  abandonedCheckoutTemplate,
+  firstBuildNudgeTemplate,
+  firstBuildNudgeExamplesTemplate,
   // Lifecycle — Conversion
   conversionUsageLimitTemplate,
   conversionPowerUserTemplate,

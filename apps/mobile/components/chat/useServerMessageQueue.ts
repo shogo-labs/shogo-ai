@@ -90,6 +90,10 @@ function filesFromParts(parts: string | undefined): FileAttachment[] | undefined
         name: "",
       }
       if (typeof part.name === "string") file.name = part.name
+      // A part that names a workspace path is a reference to bytes already on
+      // the runtime; without carrying it, draining the queue would make the
+      // turn upload a file it has had since before the queue existed (SHO-627).
+      if (typeof part.savedPath === "string" && part.savedPath) file.savedPath = part.savedPath
       return file
     })
   return files.length > 0 ? files : undefined
@@ -185,6 +189,7 @@ function queueParts(content: string, files?: FileAttachment[]) {
       mediaType: file.type || "application/octet-stream",
       url: file.dataUrl,
       ...(file.name ? { name: file.name } : {}),
+      ...(file.savedPath ? { savedPath: file.savedPath } : {}),
     })),
   ]
 }

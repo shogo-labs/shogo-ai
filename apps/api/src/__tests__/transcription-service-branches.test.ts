@@ -14,15 +14,27 @@ let spawnPlan: {
 const spawnCalls: any[] = []
 let readFileResult = Buffer.from('fake audio')
 
+// Spread the real modules and override only what this test drives. A factory
+// that returns a partial object breaks the whole import graph the moment a
+// transitive module (lib/prisma reaches this file, for instance) needs another
+// export — on Linux that surfaces as `Export named 'readFileSync' not found in
+// module 'node:fs'` before a single test runs.
+const realFs = await import('fs')
+const realFsp = await import('fs/promises')
+const realChildProcess = await import('child_process')
+
 mock.module('fs', () => ({
+  ...realFs,
   existsSync: (path: string) => existingPaths.has(path),
 }))
 
 mock.module('fs/promises', () => ({
+  ...realFsp,
   readFile: mock(async () => readFileResult),
 }))
 
 mock.module('child_process', () => ({
+  ...realChildProcess,
   spawn: mock((binaryPath: string, args: string[], options: any) => {
     spawnCalls.push({ binaryPath, args, options })
     const proc: any = new EventEmitter()

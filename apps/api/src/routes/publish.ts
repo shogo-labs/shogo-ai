@@ -22,6 +22,7 @@ import { prisma } from "../lib/prisma"
 import { removePublishedCustomDomainMapping } from "../lib/published-custom-domain-mapping"
 import { deriveProjectRuntimeToken } from "../lib/project-runtime-token"
 import { resolvePublishCommitSha as resolvePublishCommitFromHead } from "../lib/publish-commit"
+import { seedNoticeWrite } from "../lib/publish-notice"
 import {
   PUBLISH_BUCKET,
   PUBLISH_DATA_BUCKET,
@@ -30,7 +31,7 @@ import {
 } from "../lib/publish-storage"
 import { flushGitSync } from "../services/publish-git.service"
 import { teardownPublishedSite } from "../services/published-site-teardown"
-import { publishReadinessTimeoutMs, publishStepTimeouts } from "@shogo/shared-runtime/publish-timeouts"
+import { publishReadinessTimeoutMs, publishStepTimeouts, publishUploadConcurrency } from "@shogo/shared-runtime/publish-timeouts"
 import {
   PUBLISH_IN_FLIGHT_STATUSES,
   PUBLISH_IN_PROGRESS_CODE,
@@ -110,11 +111,13 @@ const {
 } = publishStepTimeouts()
 
 /**
- * Race `promise` against a timer so a hung outbound call (S3, substrate
- * control-plane, etc.) can never hang the publish request forever. Rejects
- * with a `TimeoutError`-named error on timeout (checked the same way as the
- * build/download timeouts above); the underlying operation is NOT cancelled,
- * it just stops blocking the HTTP response.
+ * Race `promise` against a timer so a hung outbound call (substrate
+ * control-plane, pod download, etc.) can never hang the publish request
+ * forever. Rejects with a `TimeoutError`-named error on timeout (checked the
+ * same way as the build/download timeouts above); the underlying operation is
+ * NOT cancelled, it just stops blocking the HTTP response — so this is only for
+ * steps whose orphaned work is harmless. The bucket upload needs the work to
+ * actually stop, and uses {@link withAbortTimeout} instead.
  */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -715,14 +718,28 @@ async function triggerBuild(
       signal: AbortSignal.timeout(timeoutMs),
     })
 
-    if (!response.ok) {
-      const errorText = await response.text()
-      return { success: false, code: 'build_failed', error: `Build failed: ${response.status} - ${errorText}` }
+    // The runtime answers a failed build with 500 *and* JSON
+    // (`{ ok: false, code, error }`), so the body is read once and parsed
+    // regardless of status — a 500 must not swallow the reason the runtime
+    // gave for it.
+    const rawBody = await response.text()
+    let result: { ok?: boolean; error?: string; code?: string } | null = null
+    try {
+      result = JSON.parse(rawBody)
+    } catch {
+      /* not the runtime's JSON (a proxy error page) — reported as-is below */
     }
 
-    const result = await response.json() as { ok?: boolean; error?: string }
-    if (result.ok !== true) {
-      return { success: false, code: 'build_failed', error: result.error || 'Publish build failed' }
+    if (!response.ok) {
+      return {
+        success: false,
+        code: result?.code || 'build_failed',
+        error: result?.error || `Build failed: ${response.status} - ${rawBody.slice(0, 400)}`,
+      }
+    }
+
+    if (result?.ok !== true) {
+      return { success: false, code: result?.code || 'build_failed', error: result?.error || 'Publish build failed' }
     }
     console.log(`[Publish] Root-based publish build complete`)
     return { success: true }
@@ -1283,25 +1300,26 @@ async function configurePublishedService(
         )
       }
       currentDbProvider = "postgres"
-      if (prepared.value.orphans.length > 0) {
-        const totalOrphaned = prepared.value.orphans.reduce((sum, o) => sum + o.count, 0)
-        const tableList = prepared.value.orphans
-          .map((o) => `${o.table} (${o.count})`)
-          .join(', ')
-        seedNotice =
-          `${totalOrphaned} row(s) referencing deleted records were not copied to Postgres ` +
-          `(${tableList}). They are still in the SQLite archive and can be recovered.`
+      // A republish of an environment whose schema already exists copies no
+      // rows, so it must not touch the record an earlier seed wrote.
+      const notice = seedNoticeWrite({
+        seeded: prepared.value.seeded,
+        orphans: prepared.value.orphans,
+      })
+      if (notice.notice) {
+        seedNotice = notice.notice
         console.log(`[Publish] ${seedNotice}`)
       }
       // The response body cannot carry this: a publish answers 202 and finishes
       // in the background (SHO-542), so without persisting it the report reaches
-      // nobody but the log. Writing it on every Postgres publish also clears a
-      // stale notice from an earlier seed that had orphans.
-      await prisma.publishedEnvironment
-        .update({ where: { id: environment.id }, data: { publishNotice: seedNotice ?? null } })
-        .catch((err: any) => {
-          console.warn("[Publish] could not record the seed notice:", err?.message ?? err)
-        })
+      // nobody but the log.
+      if (notice.write) {
+        await prisma.publishedEnvironment
+          .update({ where: { id: environment.id }, data: { publishNotice: notice.notice } })
+          .catch((err: any) => {
+            console.warn("[Publish] could not record the seed notice:", err?.message ?? err)
+          })
+      }
     }
 
     // SHO-551 §F: a Postgres environment is not pinned to one replica. 1 at rest
@@ -1561,9 +1579,25 @@ async function tagPublishedCommit(
 }
 
 /**
- * Upload files to S3 bucket under the subdomain prefix
+ * Upload files to S3 bucket under the subdomain prefix.
+ *
+ * Every key is a separate PUT, so the cost is dominated by round-trip latency,
+ * not bytes: sequential uploads could not finish a ~1,400-file static build
+ * inside the upload budget (SHO-659). Keys go up `concurrency` at a time
+ * (default {@link DEFAULT_PUBLISH_UPLOAD_CONCURRENCY}), and the caller's
+ * `signal` is handed to each PUT so a timed-out publish stops writing instead
+ * of racing its own deadline in the background — a half-finished upload can
+ * overwrite files of the version that is currently live.
+ *
+ * Pages go last: an `index.html` (or any other unhashed HTML) that lands before
+ * the hashed `/_astro/*` assets it references would be served with missing
+ * styles and scripts.
  */
-async function uploadToS3(subdomain: string, files: Map<string, Buffer>): Promise<void> {
+export async function uploadToS3(
+  subdomain: string,
+  files: Map<string, Buffer>,
+  opts: { signal?: AbortSignal; concurrency?: number } = {},
+): Promise<void> {
   // Hard-fail in K8s mode if the overlay forgot to set PUBLISH_BUCKET
   // — silently uploading to the LOCAL-DEV fallback would land prod
   // content in a non-existent bucket (or worse, the wrong env's bucket
@@ -1579,22 +1613,151 @@ async function uploadToS3(subdomain: string, files: Map<string, Buffer>): Promis
       "without it.",
     )
   }
-  console.log(`[Publish] Uploading ${files.size} files to S3 bucket ${PUBLISH_BUCKET}/${subdomain}/`)
-  
-  for (const [filePath, content] of files) {
-    const key = `${subdomain}/${filePath}`
-    const contentType = getMimeType(filePath)
-    
-    await s3Client.send(new PutObjectCommand({
-      Bucket: PUBLISH_BUCKET,
-      Key: key,
-      Body: content,
-      ContentType: contentType,
-      CacheControl: staticAssetCacheControl(filePath),
-    }))
+
+  const concurrency = Math.max(1, opts.concurrency ?? publishUploadConcurrency())
+  const entries = [...files.entries()]
+  const assets = entries.filter(([filePath]) => !isHtmlPath(filePath))
+  const pages = entries.filter(([filePath]) => isHtmlPath(filePath))
+  const totalBytes = entries.reduce((sum, [, content]) => sum + content.length, 0)
+  const startedAt = Date.now()
+  let uploaded = 0
+
+  const put = async (filePath: string, content: Buffer) => {
+    if (opts.signal?.aborted) throw abortError(opts.signal)
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: PUBLISH_BUCKET,
+        Key: `${subdomain}/${filePath}`,
+        Body: content,
+        ContentType: getMimeType(filePath),
+        CacheControl: staticAssetCacheControl(filePath),
+      }),
+      opts.signal ? { abortSignal: opts.signal } : undefined,
+    )
+    uploaded++
   }
-  
-  console.log(`[Publish] Upload complete`)
+
+  console.log(
+    `[Publish] Uploading ${files.size} files (${formatMb(totalBytes)}) to ` +
+    `${PUBLISH_BUCKET}/${subdomain}/ — ${assets.length} assets then ${pages.length} pages, ` +
+    `${concurrency} concurrent PUTs`,
+  )
+
+  try {
+    await forEachConcurrently(assets, concurrency, opts.signal, ([filePath, content]) => put(filePath, content))
+    await forEachConcurrently(pages, concurrency, opts.signal, ([filePath, content]) => put(filePath, content))
+  } catch (err: any) {
+    console.error(
+      `[Publish] Upload of ${files.size} files (${formatMb(totalBytes)}) to ` +
+      `${PUBLISH_BUCKET}/${subdomain}/ stopped after ${Date.now() - startedAt}ms with ` +
+      `${uploaded}/${files.size} uploaded: ${err?.message ?? err}`,
+    )
+    throw err
+  }
+
+  console.log(
+    `[Publish] Upload complete: ${files.size} files (${formatMb(totalBytes)}, ${totalBytes} bytes) in ` +
+    `${Date.now() - startedAt}ms`,
+  )
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/** HTML (unhashed, browser-first) versus everything else. */
+function isHtmlPath(filePath: string): boolean {
+  return /\.html?$/i.test(filePath)
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  const err = new Error(reason ? String(reason) : 'The upload was aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+/**
+ * Run `worker` over `items` with at most `limit` in flight, stopping every
+ * worker as soon as one item fails or `signal` aborts. Small enough not to
+ * warrant a dependency.
+ */
+async function forEachConcurrently<T>(
+  items: T[],
+  limit: number,
+  signal: AbortSignal | undefined,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0
+  let failure: unknown
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (failure === undefined) {
+      if (signal?.aborted) {
+        failure = abortError(signal)
+        return
+      }
+      const index = next++
+      if (index >= items.length) return
+      try {
+        await worker(items[index]!)
+      } catch (err) {
+        failure = err
+        return
+      }
+    }
+  })
+  await Promise.all(runners)
+  if (failure !== undefined) throw failure
+}
+
+/** Grace for aborted PUTs to unwind before the step reports its timeout. */
+const UPLOAD_ABORT_GRACE_MS = 5_000
+
+/**
+ * Run `run` with a signal that aborts `ms` from now, and return only once the
+ * work has actually stopped.
+ *
+ * {@link withTimeout} only stops waiting — the loop it wrapped kept uploading
+ * into the bucket while the publish was already reported failed (SHO-659).
+ * Here the timeout aborts the work, and the step returns its `TimeoutError`
+ * after the aborted PUTs have unwound (bounded, so a wedged socket still cannot
+ * hang the publish request).
+ */
+export async function withAbortTimeout<T>(
+  ms: number,
+  label: string,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController()
+  const work = run(controller.signal)
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      console.warn(`[Publish] ${label} timed out after ${ms / 1000}s — aborting in-flight uploads`)
+      resolve('timeout')
+    }, ms)
+  })
+
+  let outcome: T | 'timeout'
+  try {
+    outcome = await Promise.race([work, timedOut])
+  } finally {
+    clearTimeout(timer)
+  }
+
+  if (outcome !== 'timeout') return outcome
+
+  await new Promise<void>((resolve) => {
+    const grace = setTimeout(resolve, UPLOAD_ABORT_GRACE_MS)
+    const done = () => { clearTimeout(grace); resolve() }
+    work.then(done, done)
+  })
+  const err = new Error(`${label} timed out after ${ms / 1000}s`)
+  err.name = 'TimeoutError'
+  throw err
 }
 
 /** Best-effort purge for stable, unhashed URLs after a republish. */
@@ -2049,7 +2212,16 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
           await setPublishStatus(projectId, 'building')
           const buildResult = await triggerBuildWithRetry(projectId)
           if (!buildResult.success) {
-            await setPublishStatus(projectId, 'failed', buildResult.code || 'build_failed')
+            // The detail is the real cause (`expo export failed (exit 7) — out
+            // of memory…`): `setPublishStatus` stores it as `code: detail` and
+            // every reader surfaces it, so a failed publish stops being a bare
+            // code with no explanation.
+            await setPublishStatus(
+              projectId,
+              'failed',
+              buildResult.code || 'build_failed',
+              buildResult.error ?? null,
+            )
             return { ok: false, status: 500, code: buildResult.code || "build_failed", message: buildResult.error || "Build failed" }
           }
 
@@ -2102,7 +2274,11 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
             if (r && typeof r === 'object' && 'notice' in r) configureNotice = (r as any).notice
           },
           upload: async () => {
-            await withTimeout(uploadToS3(subdomain, files), PUBLISH_UPLOAD_TIMEOUT_MS, 'S3 upload')
+            await withAbortTimeout(
+              PUBLISH_UPLOAD_TIMEOUT_MS,
+              'S3 upload',
+              (signal) => uploadToS3(subdomain, files, { signal }),
+            )
             await purgePublishedCache(subdomain)
           },
         })
@@ -2425,7 +2601,11 @@ async function runStagingPipeline(prepared: PreparedStagingPublish): Promise<Pub
             data: prepared.data,
           }),
         upload: async () => {
-          await uploadToS3(subdomain, files)
+          await withAbortTimeout(
+            PUBLISH_UPLOAD_TIMEOUT_MS,
+            'S3 upload',
+            (signal) => uploadToS3(subdomain, files, { signal }),
+          )
           await purgePublishedCache(subdomain)
         },
       })

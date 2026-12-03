@@ -172,6 +172,14 @@ const WORKSPACE_RUN_TTL_S = parseInt(process.env.METAL_WORKSPACE_RUN_TTL_S || `$
 
 const HOST_KEY = 'metal:host:'
 const HOST_SET = 'metal:hosts'
+/**
+ * When a host was last seen, kept LONGER than the host key itself (SHO-666).
+ * A placement outlives a heartbeat lapse: the control plane has to be able to
+ * tell "this host has been gone 40s, its VMs are probably still up" from "this
+ * host has been gone twenty minutes", and the live host key is gone by then.
+ */
+const HOST_SEEN_KEY = 'metal:hostseen:'
+const HOST_DEAD_TTL_S = Math.ceil(parseInt(process.env.METAL_HOST_DEAD_MS || '600000', 10) / 1000)
 const PLACE_KEY = 'metal:place:'
 const PUB_PLACE_KEY = 'metal:pubplace:' // + subdomain → PublishedPlacement JSON
 const LEASE_KEY = 'metal:lease:'
@@ -214,6 +222,7 @@ return 1`
 export class MetalPlacementRegistry {
   // In-process fallback state (used only when Redis is unavailable).
   private memHosts = new Map<string, HostScalars>()
+  private memHostLastSeen = new Map<string, number>()
   private memPlace = new Map<string, Placement>()
   private memPubPlace = new Map<string, PublishedPlacement>()
   private memLease = new Map<string, { holder: string; expiresAt: number }>()
@@ -241,6 +250,9 @@ export class MetalPlacementRegistry {
   // --- host registry -------------------------------------------------------
 
   async upsertHost(h: HostScalars): Promise<void> {
+    // Written before anything else: this is the only record that outlives the
+    // live host key, and a placement's grace window is measured from it.
+    this.memHostLastSeen.set(h.hostId, h.lastSeenAt)
     const r = this.redis()
     if (!r) {
       this.memHosts.set(h.hostId, h)
@@ -250,9 +262,31 @@ export class MetalPlacementRegistry {
       const ttl = Math.ceil(HOST_TTL_MS / 1000)
       await r.set(`${HOST_KEY}${h.hostId}`, JSON.stringify(h), 'EX', ttl)
       await r.sadd(HOST_SET, h.hostId)
+      await r.set(`${HOST_SEEN_KEY}${h.hostId}`, String(h.lastSeenAt), 'EX', HOST_DEAD_TTL_S).catch(() => {})
     } catch {
       this.memHosts.set(h.hostId, h)
     }
+  }
+
+  /**
+   * Epoch ms this host was last seen, or null if this registry has never heard
+   * of it. Survives the host dropping out of the live set, so a caller can tell
+   * a 40-second heartbeat lapse from a host that is really gone (SHO-666).
+   */
+  async getHostLastSeen(hostId: string): Promise<number | null> {
+    const mem = this.memHostLastSeen.get(hostId)
+    const r = this.redis()
+    if (r) {
+      try {
+        const v = await r.get(`${HOST_SEEN_KEY}${hostId}`)
+        const shared = v === null ? null : Number(v)
+        if (shared !== null && Number.isFinite(shared)) return Math.max(shared, mem ?? 0)
+      } catch {
+        /* fall through to the in-process record */
+      }
+    }
+    if (mem === undefined) return null
+    return Date.now() - mem > HOST_DEAD_TTL_S * 1000 ? null : mem
   }
 
   async listHosts(): Promise<HostScalars[]> {

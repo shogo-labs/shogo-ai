@@ -70,6 +70,11 @@ const violationGauge = meter.createObservableGauge('metal.runtime.invariant_viol
 const auditErrors = meter.createCounter('metal.runtime.audit_errors', {
   description: 'Runtime placement audits that failed to run',
 })
+const splitRepairs = meter.createCounter('metal.runtime.split_repairs', {
+  description:
+    'Split-brain audits by outcome: `repaired` (the extra copy was discarded) or `needs_person` ' +
+    '(left alone — no placement, busy, or holding work durable does not have)',
+})
 
 let last: RuntimeAuditReport | null = null
 
@@ -242,4 +247,163 @@ export async function auditMetalRuntimes(deps: RuntimeAuditDeps): Promise<Runtim
     console.warn('[metal-audit] audit failed:', err?.message ?? err)
     return null
   }
+}
+
+// ---------------------------------------------------------------------------
+// Repair (SHO-666)
+//
+// The audit used to only log a `split`, and a split outlived every release
+// because agent self-update adopted BOTH live VMs. So the reconciler leader now
+// repairs what it can prove is safe, and says out loud what it cannot.
+//
+// A split is repairable when all of these hold:
+//   - the placement exists and names one of the two holders (that copy is the
+//     one the control plane routes to, and the one that keeps the durable keys),
+//   - the OTHER copy is not busy, has no active stream, and holds nothing
+//     durable does not (the agent refuses a discard in exactly those cases too,
+//     so this is a pre-check that produces a legible log line, not a safety
+//     guard),
+//   - the key has not been attempted in the last SPLIT_REPAIR_INTERVAL_MS.
+// Anything else is logged as `SPLIT NEEDS A PERSON` with the reason, and the
+// alert rules page for it. `stale_copy` is never repaired here: only one copy
+// is running, so nothing is being written twice, and the alert covers it.
+// ---------------------------------------------------------------------------
+
+/** The per-key outcome of a repair attempt. */
+export type SplitRepairOutcome =
+  | { key: string; outcome: 'repaired'; kept: string; discarded: string; harvested?: string[] }
+  | { key: string; outcome: 'needs_person'; reason: string; hosts: string[] }
+
+export interface SplitRepairDeps {
+  /** Placement owner of a runtime key (the registry's view). */
+  getPlacement: (key: string) => Promise<{ hostId: string } | null>
+  /** `/status` for one key on one host. `undefined` = the host did not answer. */
+  hostStatus: (
+    key: string,
+    hostId: string,
+  ) => Promise<{ state?: string; busy?: boolean; activeStreams?: number; durability?: { state?: string } } | undefined>
+  /** Stop one host's copy, writing nothing durable. */
+  discardCopy: (
+    key: string,
+    hostId: string,
+  ) => Promise<{ discarded: boolean; alreadyStopped?: boolean; refused?: boolean; reason?: string; harvested?: string[] }>
+  now?: () => number
+  /** Minimum gap between attempts for one key. Default 10 minutes. */
+  minIntervalMs?: number
+}
+
+export const SPLIT_REPAIR_INTERVAL_MS = 10 * 60_000
+
+/** Last repair attempt per key, so a key that needs a person is not re-probed every tick. */
+const lastRepairAt = new Map<string, number>()
+
+/** @internal — tests start from a clean slate. */
+export function _resetSplitRepairState(): void {
+  lastRepairAt.clear()
+}
+
+/**
+ * Repair the splits in `report` that are provably safe to repair. Never throws:
+ * a repair must not take down the reconcile loop, and the next tick retries.
+ */
+export async function repairSplitViolations(
+  report: RuntimeAuditReport,
+  deps: SplitRepairDeps,
+): Promise<SplitRepairOutcome[]> {
+  const now = deps.now ?? Date.now
+  const minIntervalMs = deps.minIntervalMs ?? SPLIT_REPAIR_INTERVAL_MS
+  const out: SplitRepairOutcome[] = []
+
+  for (const v of report.violations) {
+    if (v.kind !== 'duplicate_host' || v.severity !== 'split') continue
+    const at = now()
+    const prev = lastRepairAt.get(v.key)
+    if (prev !== undefined && at - prev < minIntervalMs) continue
+    lastRepairAt.set(v.key, at)
+
+    const needsPerson = (reason: string) => {
+      out.push({ key: v.key, outcome: 'needs_person', reason, hosts: v.hosts })
+      splitRepairs.add(1, { outcome: 'needs_person' })
+      console.error(`[metal-audit] SPLIT NEEDS A PERSON ${v.key}: ${reason} (hosts: ${v.hosts.join(', ')})`)
+    }
+
+    let placement: { hostId: string } | null = null
+    try {
+      placement = await deps.getPlacement(v.key)
+    } catch (err: any) {
+      needsPerson(`the placement could not be read (${err?.message ?? err})`)
+      continue
+    }
+    if (!placement?.hostId) {
+      needsPerson('no placement — the control plane cannot say which copy is the real one')
+      continue
+    }
+    if (!v.hosts.includes(placement.hostId)) {
+      needsPerson(`the placement names ${placement.hostId}, which holds neither copy`)
+      continue
+    }
+    const extra = v.hosts.filter((h) => h !== placement.hostId)
+    if (extra.length !== 1) {
+      needsPerson(`${extra.length} copies besides the owner — not a single extra copy to drop`)
+      continue
+    }
+    const victim = extra[0]
+
+    let status: Awaited<ReturnType<SplitRepairDeps['hostStatus']>>
+    try {
+      status = await deps.hostStatus(v.key, victim)
+    } catch (err: any) {
+      needsPerson(`${victim} did not answer /status (${err?.message ?? err})`)
+      continue
+    }
+    if (!status) {
+      needsPerson(`${victim} did not answer /status`)
+      continue
+    }
+    if (status.state === 'assigning') {
+      needsPerson(`${victim} is still booting the copy — nothing to discard yet`)
+      continue
+    }
+    if (status.busy === true || (status.activeStreams ?? 0) > 0) {
+      needsPerson(`${victim} is busy (busy=${status.busy === true}, streams=${status.activeStreams ?? 0})`)
+      continue
+    }
+    if (status.durability?.state && status.durability.state !== 'ok') {
+      // Often the owner is the copy that just booted and saved, so the work is
+      // on the copy we would otherwise drop. Say so plainly: the repair is a
+      // swap, which needs a person to name the copy to keep.
+      needsPerson(
+        `${victim} holds work durable does not (durability=${status.durability.state}) — ` +
+          `if ${placement.hostId} is the empty copy, discard the OWNER instead: ` +
+          `discardCopy(${v.key}, ${placement.hostId}, { keepHostId: '${victim}' })`,
+      )
+      continue
+    }
+
+    let r: Awaited<ReturnType<SplitRepairDeps['discardCopy']>>
+    try {
+      r = await deps.discardCopy(v.key, victim)
+    } catch (err: any) {
+      needsPerson(`discarding ${victim} failed (${err?.message ?? err})`)
+      continue
+    }
+    if (!r.discarded) {
+      needsPerson(`discarding ${victim} was refused (${r.reason ?? 'unknown reason'})`)
+      continue
+    }
+    out.push({
+      key: v.key,
+      outcome: 'repaired',
+      kept: placement.hostId,
+      discarded: victim,
+      ...(r.harvested?.length ? { harvested: r.harvested } : {}),
+    })
+    splitRepairs.add(1, { outcome: 'repaired' })
+    console.log(
+      `[metal-audit] REPAIRED split ${v.key}: kept ${placement.hostId}, discarded ${victim}` +
+        (r.harvested?.length ? ` (harvested to ${r.harvested.join(', ')})` : ''),
+    )
+  }
+
+  return out
 }

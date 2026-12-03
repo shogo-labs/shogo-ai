@@ -6,6 +6,7 @@
 // so the handler logic is exercised in isolation.
 
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { publishInFlightTtlMs } from '@shogo/shared-runtime/publish-status'
 
 // Run the handler's k8s branch so setPublishedMinScale is exercised.
 process.env.KUBERNETES_SERVICE_HOST = '10.0.0.1'
@@ -44,7 +45,7 @@ const prismaApi = {
       if (!projectRow || projectRow.id !== where.id) return { count: 0 }
       const inFlight = ['building', 'uploading', 'configuring'].includes(projectRow.publishStatus)
       const at = (projectRow as any).publishStatusAt instanceof Date ? (projectRow as any).publishStatusAt.getTime() : 0
-      const stale = !at || Date.now() - at > 30 * 60_000
+      const stale = !at || Date.now() - at > publishInFlightTtlMs()
       if (inFlight && !stale) return { count: 0 }
       updateCalls.push({ where, data })
       Object.assign(projectRow, data)
@@ -91,6 +92,10 @@ mock.module('../../lib/cloudflare-server-backed-kv', () => ({
   setServerBackedFlag: async () => true,
   clearServerBackedFlag: async () => true,
   getServerBackedKvConfig: () => null,
+  // `published-ops.service.ts` imports these statically for the refused-wallet
+  // path (SHO-670), so the mock has to carry them or the import itself throws.
+  setPublishedPaused: async () => true,
+  clearPublishedPaused: async () => true,
 }))
 
 // detectServerBacked() fetches `${podUrl}/agent/server-info`. Make it report

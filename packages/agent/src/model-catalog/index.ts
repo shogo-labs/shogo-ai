@@ -44,6 +44,7 @@ export {
   type ModelGeneration,
   type ModelKind,
   type BillingModel,
+  type LivePricing,
   type AgentMode,
   type ModelCapabilities,
   type CapabilityReliability,
@@ -88,9 +89,15 @@ export {
   getContextWindowTokens,
   modelSupportsAudioInput,
   modelSupportsVideoInput,
+  getVideoTokensPerFrame,
+  DEFAULT_VIDEO_TOKENS_PER_FRAME,
+  getProviderForModel,
   getModelKind,
   isLiveModel,
   calculateLiveSessionCost,
+  getLivePricing,
+  calculateLiveTokenCost,
+  type LiveTokenUsage,
   getAvailableModels,
   getModelsByProvider,
   getProviderLabel,
@@ -118,6 +125,17 @@ export {
   lastFrameField,
   supportsLastFrame,
 } from './media-options'
+
+export {
+  MAX_VIDEO_FPS,
+  parseVideoMimeType,
+  stripVideoMimeParams,
+  clampVideoFps,
+  buildVideoMimeType,
+  toGeminiVideoMetadata,
+  type VideoFrameSettings,
+  type ParsedVideoMime,
+} from './video-input'
 
 export {
   registerDynamicModels,

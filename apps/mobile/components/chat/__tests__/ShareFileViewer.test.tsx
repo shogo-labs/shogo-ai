@@ -9,7 +9,7 @@
  * response says `application/octet-stream` (SHO-165).
  */
 
-import { afterEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { resolve } from "node:path"
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react"
 import React from "react"
@@ -66,6 +66,11 @@ mock.module("../../project/panels/ide/CodeEditor", () => ({
 
 const { ShareFileView } = await import("../ShareFileViewer")
 
+// Every read of an app-owned URL now goes through `agentFetch` so the session
+// rides along on native (SHO-625); this suite drives the byte handling, so the
+// authed fetch delegates to whatever the test stubbed on `globalThis.fetch`.
+const { installAgentFetchMock, restoreAgentFetch } = await import("../../../test/helpers/mockAgentFetch")
+
 const target = { kind: "share" as const, href: "/api/f/signed-token", name: "q4-report.pdf" }
 const originalFetch = globalThis.fetch
 const originalCreate = URL.createObjectURL
@@ -83,12 +88,17 @@ function installDesktopBridge(overrides: Record<string, unknown> = {}) {
   return bridge
 }
 
+beforeEach(() => {
+  installAgentFetchMock((input, init) => globalThis.fetch(input as RequestInfo, init))
+})
+
 afterEach(() => {
   cleanup()
   delete (globalThis as any).window.shogoDesktop
   globalThis.fetch = originalFetch
   URL.createObjectURL = originalCreate
   URL.revokeObjectURL = originalRevoke
+  restoreAgentFetch()
 })
 
 function respondWith(body: unknown, init: ResponseInit) {
@@ -263,6 +273,10 @@ describe("a file that is on this machine (local desktop share)", () => {
   }
 
   test("reads the file through the local route, never through file://", async () => {
+    // This page is the desktop that holds the file, which is what a `file://`
+    // share means: the app offers the local route and the shell actions, and
+    // nothing is re-routed through a chat's runtime (SHO-625).
+    installDesktopBridge()
     const calls: string[] = []
     globalThis.fetch = mock(async (input: any) => {
       calls.push(typeof input === "string" ? input : String(input?.url ?? input))
@@ -301,8 +315,8 @@ describe("a file that is on this machine (local desktop share)", () => {
     await waitFor(() => expect(bridge.openPath).toHaveBeenCalledWith("/Users/me/out/report.pdf"))
   })
 
-  test("a path the desktop refuses says so instead of opening anything", async () => {
-    installDesktopBridge({ revealPath: mock(async () => ({ ok: false, error: "path_not_allowed" })) })
+  test("a file the desktop could not find says so instead of opening anything", async () => {
+    installDesktopBridge({ revealPath: mock(async () => ({ ok: false, error: "file_not_found" })) })
     respondWith("on this disk", { status: 200, headers: { "content-type": "text/plain" } })
 
     render(<ShareFileView target={{ ...localTarget, name: "notes.txt" }} />)
@@ -313,8 +327,27 @@ describe("a file that is on this machine (local desktop share)", () => {
       return node as HTMLElement
     })
     fireEvent.click(reveal)
+    await waitFor(() => expect(document.body.textContent).toContain("File not found"))
+  })
+
+  test("Open on a file that can run a program says it was shown in its folder", async () => {
+    installDesktopBridge({
+      openPath: mock(async () => ({ ok: false, error: "executable_revealed" })),
+    })
+    respondWith("on this disk", { status: 200, headers: { "content-type": "text/plain" } })
+
+    render(<ShareFileView target={{ ...localTarget, name: "notes.txt" }} />)
+
+    const open = await waitFor(() => {
+      const node = document.querySelector('[data-rn-shim="share-file-open-external"]')
+      expect(node).toBeTruthy()
+      return node as HTMLElement
+    })
+    fireEvent.click(open)
     await waitFor(() =>
-      expect(document.body.textContent).toContain("That file is outside your Shogo folders"),
+      expect(document.body.textContent).toContain(
+        "This file can run a program, so it was shown in",
+      ),
     )
   })
 
@@ -326,5 +359,83 @@ describe("a file that is on this machine (local desktop share)", () => {
     await waitFor(() => expect(document.body.textContent).toContain("notes.txt"))
     expect(document.querySelector('[data-rn-shim="share-file-reveal"]')).toBeNull()
     expect(document.querySelector('[data-rn-shim="share-file-open-external"]')).toBeNull()
+  })
+})
+
+/**
+ * A zip (or a dmg, an exe) has nothing to render, so the pane must not read its
+ * body: one one-byte range probe gives the size and the dead-link code, and the
+ * Download streams the file when it is clicked (SHO-626).
+ */
+describe("a file with no preview", () => {
+  function probeOnce(total: number, mime = "application/zip") {
+    const requests: Array<{ url: string; range: string | null }> = []
+    globalThis.fetch = mock(async (input: any, init?: RequestInit) => {
+      requests.push({ url: String(input), range: new Headers(init?.headers ?? {}).get("range") })
+      return new Response(null, {
+        status: 206,
+        headers: { "content-type": mime, "content-range": `bytes 0-0/${total}` },
+      })
+    }) as unknown as typeof fetch
+    return requests
+  }
+
+  test("opens on one range probe and never downloads the archive", async () => {
+    const requests = probeOnce(50 * 1024 * 1024)
+    const blobs = stubBlobUrl()
+
+    render(<ShareFileView target={{ ...target, name: "renders.zip", href: "/api/f/zip" }} />)
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-rn-shim="share-file-download"]')).toBeTruthy(),
+    )
+    expect(requests.length).toBe(1)
+    expect(requests[0]!.range).toBe("bytes=0-0")
+    expect(blobs.length).toBe(0)
+    expect(document.body.textContent).toContain("renders.zip")
+    expect(document.body.textContent).toContain("50.0 MB")
+  })
+
+  test("a dead zip link still shows the API's code, not raw JSON", async () => {
+    respondWith({ error: { code: "expired", message: "This download link has expired" } }, {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    })
+
+    render(<ShareFileView target={{ ...target, name: "gone.zip", href: "/api/f/gone" }} />)
+
+    const error = await waitFor(() => {
+      const node = document.querySelector('[data-rn-shim="share-file-error"]')
+      expect(node).toBeTruthy()
+      return node!
+    })
+    expect(error.textContent).toBe("Link expired — ask for a new one")
+    expect(document.querySelector('[data-rn-shim="share-file-download"]')).toBeNull()
+  })
+
+  test("a local zip on desktop reads nothing and keeps Show in Finder / Open", async () => {
+    const bridge = installDesktopBridge()
+    const requests: string[] = []
+    globalThis.fetch = mock(async (input: any) => {
+      requests.push(String(input))
+      return new Response("zip-bytes", { status: 200 })
+    }) as unknown as typeof fetch
+
+    const local = {
+      kind: "local" as const,
+      href: "/api/local-files?path=%2FUsers%2Fme%2Fout%2Frenders.zip",
+      name: "renders.zip",
+      path: "/Users/me/out/renders.zip",
+    }
+    render(<ShareFileView target={local} />)
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-rn-shim="share-file-download"]')).toBeTruthy(),
+    )
+    expect(document.querySelector('[data-rn-shim="share-file-reveal"]')).toBeTruthy()
+    expect(document.querySelector('[data-rn-shim="share-file-open-external"]')).toBeTruthy()
+    // The real file is on this disk: nothing is read to describe it.
+    expect(requests).toEqual([])
+    expect(bridge.revealPath).not.toHaveBeenCalled()
   })
 })

@@ -10,14 +10,16 @@
 import { prisma } from '../lib/prisma'
 import { accessibleProjectsWhere, loadAccess as loadAuthzAccess } from '../lib/authz'
 import { publishConversationEvent } from '../lib/conversation-bus'
+import { routeToHomeRegion } from '../lib/home-region-route'
+import { RAW_REGION_ID } from '../lib/region'
 import { deleteConversationFile, previewForAttachments } from '../lib/conversation-files'
 import { flattenMarkdownBlocks, loadNamesForTexts, parseMentions, renderMentionsAsText, type AgentTarget, type ParsedMention } from './conversation-mentions'
-import { addedMembersNoticeText, membershipChannelLabel } from './conversation-membership-notice'
+import { addedMembersNoticeText, leftMembersNoticeText, membershipChannelLabel, removedMembersNoticeText } from './conversation-membership-notice'
 import { assertNativeChat } from './chat-mode'
 import type { AgentChain } from './conversation-agent-chain'
 import { publicBlocks } from './conversation-message-kind'
 import { publicPreview } from './conversation-file-preview'
-import { normalizeBuddyLook, type BuddyLook } from '../../../../packages/shared-app/src/buddy-look'
+import { buddyLookWire, normalizeBuddyLook, type BuddyLookWire } from '../../../../packages/shared-app/src/buddy-look'
 import { normalizeCapabilitySettings } from '@shogo/shared-runtime/capability-settings'
 import { parseProjectSettings } from '../lib/project-settings'
 import { unreadInboxSnapshot } from './chat-inbox'
@@ -26,11 +28,11 @@ import { cancelDelayedPushes } from './push-delay-queue'
 const db = prisma as any
 
 /** A stored look (JSON text) read leniently; null when nothing usable is saved. */
-export function storedAgentBuddyLook(raw: string | null | undefined): BuddyLook | null {
+export function storedAgentBuddyLook(raw: string | null | undefined): BuddyLookWire | null {
   if (!raw) return null
   try {
     const value = JSON.parse(raw)
-    return value && typeof value === 'object' && !Array.isArray(value) ? normalizeBuddyLook(value) : null
+    return value && typeof value === 'object' && !Array.isArray(value) ? buddyLookWire(normalizeBuddyLook(value)) : null
   } catch {
     return null
   }
@@ -46,7 +48,7 @@ export type WorkspaceRole = 'owner' | 'admin' | 'member' | 'viewer'
 
 export class ConversationError extends Error {
   constructor(
-    public status: 400 | 403 | 404 | 409 | 502,
+    public status: 400 | 403 | 404 | 409 | 502 | 503,
     public code: string,
     message: string,
     public details?: Record<string, unknown>,
@@ -54,6 +56,12 @@ export class ConversationError extends Error {
     super(message)
   }
 }
+
+/**
+ * The home region's half of a forwarded `postMessage` (`POST
+ * /api/internal/conversations/post-message`). Mirrors `MAIL_FORWARD_PATH`.
+ */
+export const POST_MESSAGE_FORWARD_PATH = '/api/internal/conversations/post-message'
 
 const notFound = () => new ConversationError(404, 'not_found', 'Conversation not found')
 
@@ -934,6 +942,7 @@ export async function leaveConversation(conversationId: string, userId: string) 
   const audience = await conversationAudience(access.conversation)
   await db.conversationMember.delete({ where: { id: access.membership.id } })
   publishConversationEvent(access.conversation.workspaceId, { type: 'member.left', conversationId, userId }, audience)
+  await postLeaveNotice(conversationId, userId)
 }
 
 /**
@@ -1016,9 +1025,39 @@ async function displayNamesFor(userIds: string[]): Promise<string[]> {
 }
 
 /**
+ * Posts one membership line on the channel and returns its seq, or 0 when the
+ * line could not be written. Best-effort on purpose — a failed notice must
+ * never fail the membership change it records.
+ */
+async function postMembershipLine(
+  conversationId: string,
+  userIds: string[],
+  blocks: Record<string, unknown>,
+  buildText: (names: string[], channel: string) => string,
+): Promise<number> {
+  try {
+    const conv = await db.conversation.findUnique({
+      where: { id: conversationId },
+      select: { id: true, kind: true, name: true },
+    })
+    if (!conv) return 0
+    const names = await displayNamesFor(userIds)
+    const result = await postMessage({
+      conversationId,
+      authorType: 'system',
+      text: buildText(names, membershipChannelLabel(conv.kind, conv.name ?? 'channel')),
+      blocks: { type: 'membership', ...blocks },
+    })
+    return Number((result.row as { seq?: number } | undefined)?.seq ?? 0)
+  } catch (err) {
+    console.error('[conversations] membership notice failed:', (err as Error).message)
+    return 0
+  }
+}
+
+/**
  * Posts the "who added whom" line and catches the new members' read position up
- * past it, so being added doesn't arrive as unread. Best-effort on purpose — a
- * failed notice must never fail the add itself.
+ * past it, so being added doesn't arrive as unread.
  */
 async function postMembershipNotice(
   conversationId: string,
@@ -1026,29 +1065,46 @@ async function postMembershipNotice(
   actorName: string | null,
   addedById: string | null,
 ): Promise<void> {
+  const seq = await postMembershipLine(
+    conversationId,
+    addedIds,
+    { addedUserIds: addedIds, addedById },
+    (names, channel) => addedMembersNoticeText(names, actorName, channel),
+  )
+  if (seq <= 0) return
   try {
-    const conv = await db.conversation.findUnique({
-      where: { id: conversationId },
-      select: { id: true, kind: true, name: true },
+    await db.conversationMember.updateMany({
+      where: { conversationId, userId: { in: addedIds }, lastReadSeq: { lt: seq } },
+      data: { lastReadSeq: seq, lastReadAt: new Date() },
     })
-    if (!conv) return
-    const names = await displayNamesFor(addedIds)
-    const result = await postMessage({
-      conversationId,
-      authorType: 'system',
-      text: addedMembersNoticeText(names, actorName, membershipChannelLabel(conv.kind, conv.name ?? 'channel')),
-      blocks: { type: 'membership', addedUserIds: addedIds, addedById },
-    })
-    const seq = Number((result.row as { seq?: number } | undefined)?.seq ?? 0)
-    if (seq > 0) {
-      await db.conversationMember.updateMany({
-        where: { conversationId, userId: { in: addedIds }, lastReadSeq: { lt: seq } },
-        data: { lastReadSeq: seq, lastReadAt: new Date() },
-      })
-    }
   } catch (err) {
-    console.error('[conversations] membership notice failed:', (err as Error).message)
+    console.error('[conversations] membership read catch-up failed:', (err as Error).message)
   }
+}
+
+/** The record of a removal, kept for the people who can still read the channel. */
+async function postRemovalNotice(
+  conversationId: string,
+  removedIds: string[],
+  actorName: string | null,
+  removedById: string | null,
+): Promise<void> {
+  await postMembershipLine(
+    conversationId,
+    removedIds,
+    { removedUserIds: removedIds, removedById },
+    (names, channel) => removedMembersNoticeText(names, actorName, channel),
+  )
+}
+
+/** The record of somebody leaving of their own accord. */
+async function postLeaveNotice(conversationId: string, leftId: string): Promise<void> {
+  await postMembershipLine(
+    conversationId,
+    [leftId],
+    { leftUserIds: [leftId] },
+    (names, channel) => leftMembersNoticeText(names, channel),
+  )
 }
 
 export async function addUserMembers(conversationId: string, actorId: string, userIds: string[]) {
@@ -1132,6 +1188,10 @@ export async function removeMember(conversationId: string, actorId: string, memb
   publishConversationEvent(access.conversation.workspaceId, {
     type: 'member.left', conversationId, userId: row.userId ?? undefined, memberId,
   }, audience)
+  if (row.memberType === 'user' && row.userId) {
+    const actorName = (await displayNamesFor([actorId]))[0] ?? null
+    await postRemovalNotice(conversationId, [row.userId], actorName, actorId)
+  }
 }
 
 export async function updateMembership(
@@ -1433,6 +1493,129 @@ export async function postMessage(input: PostMessageInput): Promise<PostMessageR
   const conversation = await db.conversation.findUnique({ where: { id: input.conversationId } })
   if (!conversation) throw notFound()
 
+  const forwarded = await forwardPostMessage(input, conversation)
+  if (forwarded) return forwarded
+
+  return insertMessage(input, conversation, { text, attachmentIds })
+}
+
+/**
+ * The home region's half of a forwarded `postMessage` (`POST
+ * /api/internal/conversations/post-message`). Runs the insert here — seq,
+ * mentions, wakes and hooks happen in this region, once — and never routes
+ * again.
+ */
+export async function postMessageInHomeRegion(input: PostMessageInput & { createdAt?: string | Date | null }): Promise<PostMessageResult> {
+  return insertMessageWithForwardingDisabled({
+    ...input,
+    createdAt: input.createdAt ? new Date(input.createdAt) : undefined,
+  })
+}
+
+/** `postMessage` with the home-region guard skipped (the caller already routed). */
+async function insertMessageWithForwardingDisabled(input: PostMessageInput): Promise<PostMessageResult> {
+  const text = (input.text ?? '').toString()
+  const attachmentIds = (input.attachmentIds ?? []).filter((id) => typeof id === 'string')
+  const conversation = await db.conversation.findUnique({ where: { id: input.conversationId } })
+  if (!conversation) throw notFound()
+  return insertMessage(input, conversation, { text, attachmentIds })
+}
+
+/**
+ * Forward a message insert to the conversation's home region when this region
+ * does not own it. Returns the home region's result, or null to insert locally.
+ *
+ * The guard lives here, at the single insert point, because `postMessage` has
+ * ~40 callers (work boards, the agent dispatcher, chat providers, huddles,
+ * polls, approvals, mail) and many are background paths no HTTP router ever
+ * sees — exactly how Odin's EU channel ended up with rows written in both
+ * regions (SHO-585). A caller that forwards gets the home region's message and
+ * must not re-run its own side effects; `unavailable` is a retryable 503, never
+ * a local write.
+ */
+async function forwardPostMessage(
+  input: PostMessageInput,
+  conversation: { workspaceId: string },
+): Promise<PostMessageResult | null> {
+  const routed = await routeToHomeRegion<{ result: PostMessageResult }>(
+    conversation.workspaceId,
+    POST_MESSAGE_FORWARD_PATH,
+    { input: { ...input, createdAt: input.createdAt ? input.createdAt.toISOString() : null } },
+  )
+  if (routed.outcome === 'local') return null
+  if (routed.outcome === 'rejected') {
+    // The home region understood and refused (empty, too long, not a member).
+    // That answer is final — retrying it would loop — so hand it back as the
+    // caller's own error rather than a 503 that invites another attempt.
+    const answer = routed.error as { error?: unknown; message?: unknown } | null
+    throw new ConversationError(
+      refusedStatus(routed.status),
+      typeof answer?.error === 'string' ? answer.error : 'home_region_refused',
+      typeof answer?.message === 'string' ? answer.message : 'The region that serves this conversation refused the message',
+    )
+  }
+  if (routed.outcome !== 'forwarded' || !routed.data?.result) {
+    throw new ConversationError(
+      503,
+      'home_region_unavailable',
+      'This workspace is served from another region right now — retry in a moment',
+    )
+  }
+  console.log('[region-write] forwarded postMessage', {
+    workspaceId: conversation.workspaceId,
+    conversationId: input.conversationId,
+    authorType: input.authorType ?? 'user',
+    caller: postMessageCaller(),
+    from: RAW_REGION_ID,
+  })
+  return reviveForwardedResult(routed.data.result, conversation)
+}
+
+/**
+ * The home region's refusal as a `ConversationError` status. Only the codes the
+ * error class models are passed through; anything else is a conflict, which is
+ * the honest default — the write was refused, and the caller must not retry.
+ */
+function refusedStatus(status: number | undefined): 400 | 403 | 404 | 409 {
+  return status === 400 || status === 403 || status === 404 || status === 409 ? status : 409
+}
+
+/** The first frame outside this module — how we learn which caller wrote it. */
+function postMessageCaller(): string {
+  const frames = (new Error().stack ?? '').split('\n').slice(2)
+  for (const frame of frames) {
+    if (frame.includes('conversation.service.ts')) continue
+    const match = frame.match(/([^\s(]+\.tsx?:\d+)/)
+    if (match) return match[1]
+  }
+  return 'unknown'
+}
+
+/**
+ * JSON turned the home region's `Date`s into strings. Callers here expect the
+ * same shape `postMessage` returns, and the conversation row is theirs (the
+ * home region's copy catches up by replication), so restore both.
+ */
+function reviveForwardedResult(result: any, conversation: any): PostMessageResult {
+  const toDate = (value: unknown) => (typeof value === 'string' ? new Date(value) : value)
+  if (result?.message) {
+    result.message.createdAt = toDate(result.message.createdAt)
+    result.message.lastReplyAt = toDate(result.message.lastReplyAt)
+  }
+  for (const key of ['createdAt', 'updatedAt', 'lastReplyAt', 'editedAt', 'deletedAt']) {
+    if (result?.row?.[key]) result.row[key] = toDate(result.row[key])
+  }
+  return { ...result, conversation }
+}
+
+/** The insert itself. Everything below here runs in one region, once. */
+async function insertMessage(
+  input: PostMessageInput,
+  conversation: any,
+  prepared: { text: string; attachmentIds: string[] },
+): Promise<PostMessageResult> {
+  const { text, attachmentIds } = prepared
+
   if (input.clientMsgId) {
     const existing = await db.conversationMessage.findFirst({
       where: { conversationId: conversation.id, clientMsgId: input.clientMsgId },
@@ -1643,7 +1826,9 @@ export async function deleteMessage(messageId: string, userId: string) {
   const own = row.authorType === 'user' && row.authorUserId === userId
   if (!own && !canManage(access)) throw new ConversationError(403, 'forbidden', 'You can only delete your own messages')
   await db.conversationReaction.deleteMany({ where: { messageId } })
-  await db.conversationMention.deleteMany({ where: { messageId } })
+  // Agent mentions stay: a person's tag is what lets an agent into a people DM,
+  // and deleting the message must not take that access with it (SHO-673).
+  await db.conversationMention.deleteMany({ where: { messageId, targetType: { not: 'agent' } } })
   return updateMessageInternal(messageId, { text: '', blocks: null, deletedAt: new Date() })
 }
 

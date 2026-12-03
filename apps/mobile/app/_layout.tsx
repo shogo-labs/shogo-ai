@@ -9,6 +9,7 @@ import "../lib/devtools";
 import "../global.css";
 csMark("root:layout:after-global-css");
 import "../lib/icon-interop";
+import "../lib/animated-interop";
 
 import { useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
@@ -80,14 +81,16 @@ import { nativePhoneCanvas } from "../lib/native-phone-layout";
 import { AccentThemeProvider } from "../contexts/accent-theme";
 import { AppearanceProvider } from "../contexts/appearance";
 import { BuddyLookProvider } from "../contexts/buddy-look";
-import { BuddySnapshotHost } from "../components/team-chat/BuddySnapshotHost";
 import { RootErrorBoundary } from "../components/RootErrorBoundary";
 import { ShareFileHost } from "../components/chat/share-file-context";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { LocalApiStatusBanner } from "../components/LocalApiStatusBanner";
 import { GlobalDictationListener } from "../components/dictation/GlobalDictationListener";
 import { captureAttribution } from "../lib/attribution";
-import { safeSetItem } from "../lib/safe-storage";
+import { bootstrapAdTracking, initPixelAdvancedMatching } from "../lib/ad-tracking";
+import { AdConsentBanner } from "../components/consent/AdConsentBanner";
+import { useAuth } from "../contexts/auth";
+import { captureSignupIntent } from "../lib/signup-intent";
 import { setPendingLicenseCode } from "../lib/pending-license";
 import * as ExpoLinking from "expo-linking";
 import { useWhatsNew } from "../lib/whats-new/use-whats-new";
@@ -202,30 +205,9 @@ Sentry.init({
   },
 });
 
-const PENDING_TEMPLATE_KEY = "pending_template_id";
-const PENDING_APP_TEMPLATE_KEY = "pending_app_template";
-
-function useCaptureTemplateDeepLink() {
-  useEffect(() => {
-    if (Platform.OS !== "web" || typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const templateId = params.get("template");
-    if (templateId) {
-      safeSetItem(PENDING_TEMPLATE_KEY, templateId);
-      params.delete("template");
-    }
-    const appTemplateName = params.get("app_template");
-    if (appTemplateName) {
-      safeSetItem(PENDING_APP_TEMPLATE_KEY, appTemplateName);
-      params.delete("app_template");
-    }
-    if (templateId || appTemplateName) {
-      const qs = params.toString();
-      const clean = window.location.pathname + (qs ? `?${qs}` : "");
-      window.history.replaceState({}, "", clean);
-    }
-  }, []);
-}
+// Sign-up intent (`?prompt=`, `?plan=`, `?template=`, …) is captured during
+// the first render below — see `lib/signup-intent.ts` for why it cannot wait
+// for an effect.
 
 // Capture a license-key redeem code from the deep link before the (app)
 // auth guard can redirect an unauthenticated user to sign-in (which drops
@@ -256,6 +238,18 @@ function AuthenticatedAppShell({
   statusBarScheme: "light" | "dark";
 }) {
   const whatsNew = useWhatsNew();
+  const { user: adUser } = useAuth();
+  // Meta pixel: consent first, then load + init (SHO-635). The injected
+  // index.html snippet only defines the `fbq` stub — nothing is fetched or
+  // sent until this has a country and a choice.
+  useEffect(() => {
+    void bootstrapAdTracking();
+  }, []);
+  // Advanced matching once we know who is signed in (and again after a
+  // session restore), so browser events carry em + external_id.
+  useEffect(() => {
+    initPixelAdvancedMatching({ email: adUser?.email, userId: adUser?.id });
+  }, [adUser?.id, adUser?.email]);
   // The desktop island overlay renders only its own route: app-wide banners
   // and modals would draw into the transparent notch window.
   const island = isIslandWindow();
@@ -282,6 +276,7 @@ function AuthenticatedAppShell({
           <GlobalDictationListener />
           <UpdateBanner />
           <LocalApiStatusBanner />
+          <AdConsentBanner />
           <WhatsNewModal
             release={whatsNew.release}
             visible={whatsNew.visible}
@@ -292,8 +287,6 @@ function AuthenticatedAppShell({
       )}
       {/* The island reads the look from its snapshot instead. */}
       <BuddyLookProvider enabled={!island}>
-        {/* Draws agent avatars on native; renders nothing on web or in the island. */}
-        {!bare && <BuddySnapshotHost />}
         {/* Fallback for a file link clicked on a screen with no side pane: it
             opens the app's own viewer instead of a browser tab. */}
         <ShareFileHost>
@@ -334,6 +327,11 @@ function AuthenticatedAppShell({
 
 function RootLayoutInner() {
   csMark("root:layout:render");
+  // Read `?prompt=` / `?plan=` / `?template=` during the first render, not in
+  // an effect: the `/sign-up` → `/sign-in` redirect happens in this same tick
+  // and a redirect rebuilds the href, dropping the query string. Lazy state
+  // initializer = exactly once, synchronously, before any route renders.
+  useState(captureSignupIntent);
   // The device's own session, read before the first tree so `AuthProvider` can
   // paint a signed-in launch instead of holding a spinner for `get-session`
   // (SHO-580). One storage read, already in flight from module load.
@@ -356,7 +354,6 @@ function RootLayoutInner() {
   useEffect(() => {
     captureAttribution();
   }, []);
-  useCaptureTemplateDeepLink();
   useCaptureRedeemDeepLink();
   const systemColorScheme = useColorScheme();
   const { theme, isLoaded } = useTheme();

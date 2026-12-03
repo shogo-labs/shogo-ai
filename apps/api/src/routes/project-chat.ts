@@ -62,6 +62,7 @@ import {
 import { historySeedForTurn, lastUserPromptText } from "../services/chat-history-seed.service"
 import { deleteTurnFrames, TurnJournalWriter } from "../services/chat-turn-journal"
 import { persistUserMessageForTurn } from "../services/chat-user-message"
+import { readClientIp } from "../services/signup-risk.service"
 import { createJournalledForwarder } from "../lib/journalled-forwarder"
 import { compactChatSession } from "../services/chat-compact.service"
 import { resolveAgentRunModelFor } from "../services/agent-run-model.service"
@@ -1794,13 +1795,19 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
 
       // The seat that owns this turn — same identity the usage event bills to.
       const limitUserId = (parsedBody as any)?.userId || c.req.header("X-Billing-User-Id")
+      // A turn starts before its model is known: admit it on any Shogo credit
+      // balance ('turn') and let each model call inside the turn be gated
+      // Hoshi-only in ai-proxy, which is what actually spends (SHO-572).
       const balanceCheck = await billingService.checkUsageBalance(
         project.workspaceId,
         0.001,
         limitUserId || undefined,
+        { shogoCredit: 'turn' },
       )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         chatSpan.setAttribute("error.type", code)
         chatSpan.end()
         // The cap is recorded by buildUsageLimitInfo (firstCapHitAt + hit_cap),
@@ -2241,7 +2248,12 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
       const persistedUserMessage = await persistUserMessageForTurn(
         incomingChatSessionId,
         parsedBody as Record<string, unknown>,
-        { model: requestedAgentMode },
+        {
+          model: requestedAgentMode,
+          userId: requesterUserId ?? null,
+          clientIp: readClientIp(c.req.raw.headers),
+          userAgent: c.req.header('user-agent') ?? null,
+        },
       )
 
       // A hosted workspace whose desktop is offline queues the turn instead of
@@ -2492,7 +2504,7 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
                   // client is told the stream ended.
                   await forwarder.drain()
                   console.log(`[ProjectChat:Stream] Background reader finished: ${chunkCount} chunks, ${clientEnqueueErrors} client errors` +
-                    `${journal ? `, ${forwarder.batches} journal batch(es)` : ', no journal'}`)
+                    `${journal ? `, journal=${forwarder.journalStatus}` : ', no journal'}`)
                 } catch (err: any) {
                   console.log(`[ProjectChat:Stream] Background reader error: ${err.message}`)
                   try { await forwarder.drain() } catch { /* already logged */ }

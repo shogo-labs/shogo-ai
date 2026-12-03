@@ -49,6 +49,11 @@ class Metrics {
 export const M = {
   gcRuns: 'metal_gc_runs_total',
   gcEvicted: 'metal_gc_evicted_total',
+  // Evictions by the trigger that fired (watermark|headroom|cap|force). A host
+  // sitting 0.7 pts under the page reclaims nothing and, until this existed, said
+  // nothing either — the trigger label is what tells "never triggered" apart from
+  // "triggered and had nothing evictable".
+  gcEvictedByTrigger: 'metal_gc_evicted_by_trigger_total',
   gcBytesReclaimed: 'metal_gc_bytes_reclaimed_total',
   gcOrphansRemoved: 'metal_gc_orphans_removed_total',
   gcDurableRemoved: 'metal_gc_durable_removed_total',
@@ -272,6 +277,19 @@ export const M = {
   // with KSM off, which is every prod host until Russell signs off on it.
   hostMemUsedMiB: 'metal_host_mem_used_mib',
   hostMemAvailableMiB: 'metal_host_mem_available_mib',
+  // The agent's OWN memory (SHO-593), which `metal_host_mem_*` cannot show: it
+  // describes the host, so a control-plane process that reached 53 GiB and got
+  // OOM-killed left no trace here. `arrayBuffers` is the one that names the
+  // culprit — when it tracks `rss`, a whole export or S3 object is being held.
+  agentRssBytes: 'metal_agent_rss_bytes',
+  agentExternalBytes: 'metal_agent_external_bytes',
+  agentArrayBuffersBytes: 'metal_agent_array_buffers_bytes',
+  // Guest exports are spooled to disk rather than buffered (SHO-593), so there
+  // is no in-memory budget any more: `inflight` is the bytes currently crossing
+  // the spool (disk, not memory) and `tooLarge` counts the bodies the runaway
+  // ceiling cut off mid-transfer, whose durable backup was left as it was.
+  exportInflightBytes: 'metal_export_inflight_bytes',
+  exportTooLarge: 'metal_export_too_large_total',
   ksmPagesSharing: 'metal_ksm_pages_sharing',
   ksmPagesShared: 'metal_ksm_pages_shared',
   ksmFullScans: 'metal_ksm_full_scans',
@@ -334,6 +352,11 @@ export const M = {
   // A suspend/retire/recycle was refused because the current HEAD is not in the
   // durable repo. The VM keeps running and the next sweep retries.
   repoDurabilityRefused: 'metal_repo_durability_refused_total',
+  // A published VM's writable-state archive could not be written at suspend
+  // time, leaving the snapshot as the only copy. Until this counter existed the
+  // export was `.catch()`-and-log, i.e. no signal at all — the same class the
+  // shared runtime's `PublishedDataSync` fixes on the k8s substrate.
+  publishedDataExportFailing: 'metal_published_data_export_failing_total',
   // Pointers whose bytes are on neither side, reported by the guest's export.
   repoLfsMissing: 'metal_repo_lfs_missing_total',
   repoExportUnchanged: 'metal_repo_export_unchanged_total',
@@ -354,6 +377,23 @@ export const M = {
   // workspace was in use by then, so it was left on the source's .git),
   // `failed`, `abandoned` (the VM went away first).
   repoHydrateDeferred: 'metal_repo_hydrate_deferred_total',
+  // Quarantine writes (`conflict/`), all four writers through quarantine.ts.
+  // `deduped` = identical bytes already durable, so no PUT was made; `capped` =
+  // the project is over its daily cap and the copy was NOT written (callers
+  // must treat that as not saved); `bytes` is what actually reached the bucket.
+  // One identical 525 MB copy every ten minutes for six days is what these
+  // three counters make visible (SHO-584).
+  quarantineDeduped: 'metal_quarantine_deduped_total',
+  quarantineCapped: 'metal_quarantine_capped_total',
+  quarantineBytes: 'metal_quarantine_bytes_total',
+  // A VM adopted after a restart whose open never finished (its assign was cut
+  // off by the drain): the tree is a partial hydrate, so it is marked untrusted
+  // and retired without a snapshot (SHO-584).
+  midOpenAdopted: 'metal_mid_open_adopted_total',
+  // A `.git` the guest reports as corrupt (`bad object` / `missing blob` on the
+  // export's rev-list). Permanent for that VM, so rotation is blocked rather
+  // than retried every ten minutes (SHO-584).
+  repoCorrupt: 'metal_repo_corrupt_total',
   // Bytes and bundles the guest was asked to download, and the wall time of
   // each restore (foreground or deferred) — divide by repoHydrate for averages.
   repoHydrateBytes: 'metal_repo_hydrate_bytes_total',
