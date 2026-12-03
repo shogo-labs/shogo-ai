@@ -5010,6 +5010,11 @@ model PublishedEnvironment {
   /// orphan report; the row keeps it for the dashboard and the status GET.
   publishNotice       String?
   publishStatusAt     DateTime?
+  /// Refused-wallet state (SHO-670). Mirrors prisma/schema.prisma.
+  walletRefusedAt        DateTime?
+  walletPausedAt         DateTime?
+  preRefusalMinReplicas  Int?
+  preRefusalMaxReplicas  Int?
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 

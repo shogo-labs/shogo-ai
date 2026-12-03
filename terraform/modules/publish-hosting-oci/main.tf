@@ -711,6 +711,73 @@ resource "cloudflare_worker_script" "subdomain_router" {
     }
 
     // -----------------------------------------------------------------------
+    // Refused-wallet pause (SHO-670).
+    //
+    // A published site whose owner's wallet refuses the hosting charge keeps no
+    // warm pod immediately and, once the unpaid stretch outlives the grace
+    // period, stops serving its app altogether. The API writes
+    // `paused:<subdomain>` = `billing` into this same SERVER_BACKED namespace:
+    // Knative traffic arrives through this Worker and static files come from the
+    // bucket behind it, so the Worker is the only hop that can replace the whole
+    // site — document, assets and `/api/*` alike.
+    //
+    // Checked before the password gate and before any static or `/api/*` serving,
+    // for a platform subdomain and for a custom hostname alike: a custom hostname
+    // is resolved to its subdomain before this runs, so one key covers both.
+    // -----------------------------------------------------------------------
+    const PAUSED_PREFIX = 'paused:';
+    // Long enough not to hammer anything, short enough that a topped-up wallet
+    // shows the site on the next reload.
+    const PAUSED_RETRY_AFTER_SECONDS = 300;
+
+    function sitePausedHtml(reason) {
+      const detail = reason === 'billing'
+        ? "This site is paused because the owner's Shogo billing needs attention."
+        : 'This site is paused.';
+      return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        + '<title>Site paused</title><style>'
+        + 'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;'
+        + 'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0b0b0f;color:#e7e7ea}'
+        + '.card{width:100%;max-width:420px;padding:32px;background:#16161c;border:1px solid #26262e;border-radius:14px;box-sizing:border-box}'
+        + 'h1{font-size:18px;margin:0 0 10px}p{font-size:14px;line-height:1.55;color:#9a9aa5;margin:0 0 8px}'
+        + 'p.small{font-size:12px;margin:18px 0 0}'
+        + '</style></head><body><div class="card">'
+        + '<h1>This site is paused</h1>'
+        + '<p>' + detail + '</p>'
+        + '<p>It comes back automatically as soon as billing is resolved.</p>'
+        + '<p class="small">Hosted by Shogo.</p>'
+        + '</div></body></html>';
+    }
+
+    function isApiPath(pathname) {
+      return pathname === '/api' || pathname.indexOf('/api/') === 0;
+    }
+
+    // Returns a 503 Response (HTML for pages, JSON for `/api/*`) when the site is
+    // paused, or null when it should be served normally.
+    async function pausedGate(request, env, url, subdomain) {
+      if (!env.SERVER_BACKED) return null;
+      let reason = null;
+      try { reason = (await env.SERVER_BACKED.get(PAUSED_PREFIX + subdomain)) || null; } catch (e) { return null; }
+      if (!reason) return null;
+      const value = String(reason).trim() || 'billing';
+      const headers = {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(PAUSED_RETRY_AFTER_SECONDS),
+      };
+      if (isApiPath(url.pathname)) {
+        headers['Content-Type'] = 'application/json; charset=utf-8';
+        return new Response(JSON.stringify({ error: 'site_paused', reason: value }), {
+          status: 503,
+          headers: headers,
+        });
+      }
+      headers['Content-Type'] = 'text/html; charset=utf-8';
+      return new Response(sitePausedHtml(value), { status: 503, headers: headers });
+    }
+
+    // -----------------------------------------------------------------------
     // Wake-on-visit (server-backed apps).
     //
     // Server-backed published apps scale to zero when idle. The static shell
@@ -1057,6 +1124,12 @@ resource "cloudflare_worker_script" "subdomain_router" {
             308,
           );
         }
+
+        // Refused-wallet pause (SHO-670): a site whose hosting charge the owner's
+        // wallet refuses serves the paused page instead of the app, before the
+        // password gate and before any static or `/api/*` serving.
+        const paused = await pausedGate(request, env, url, subdomain);
+        if (paused) return paused;
 
         // Password gate: when this subdomain is password-protected, require a
         // valid signed cookie before serving ANY path (static OR server-backed

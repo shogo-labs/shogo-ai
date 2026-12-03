@@ -112,6 +112,14 @@ async function json(req: Request): Promise<any> {
 const authMode: AuthMode = parseAuthMode(process.env.METAL_AUTH_MODE)
 
 /**
+ * Where a discarded copy's unique work may be parked. `/stop {discard:true,
+ * harvestTo}` is the split-brain repair's only write path (SHO-666), so it is
+ * fenced to the quarantine keyspace: a harvest can never overwrite a live
+ * project object, whatever the control plane asks for.
+ */
+const HARVEST_PREFIX = /^quarantine\/[A-Za-z0-9._:@/-]+$/
+
+/**
  * Throttle for the uncredentialed-request log line, keyed by path+reason.
  *
  * :9900 faces the internet, so this line is reachable by anyone with a port
@@ -381,6 +389,12 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         return Response.json({ hostId: config.hostId, holders: await pool.memberHolders(projectId) })
       }
 
+      if (path === '/backup-source' && req.method === 'POST') {
+        const { projectId } = await json(req)
+        if (typeof projectId !== 'string' || !projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        return Response.json({ hostId: config.hostId, ...(await pool.backupSourceNow(projectId)) })
+      }
+
       if (path.startsWith('/runtimes/') && path.includes('/members/') && req.method === 'DELETE') {
         const marker = '/members/'
         const markerIndex = path.indexOf(marker)
@@ -403,8 +417,29 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         // "stop" == suspend-to-snapshot: free host RAM but keep the project
         // resumable (parity with Knative scale-to-zero). Idempotent — a project
         // that isn't currently assigned is already stopped.
-        const { projectId } = await json(req)
+        //
+        // `discard: true` is the split-brain repair (SHO-666): stop the VM and
+        // forget it locally, writing NOTHING durable — no snapshot, no state
+        // archive. It refuses (409) when the guest holds git history or writable
+        // state the durable copies do not, unless `harvestTo` names a quarantine
+        // prefix to park that work under first.
+        const { projectId, discard, harvestTo } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        if (discard === true) {
+          if (harvestTo !== undefined && (typeof harvestTo !== 'string' || !HARVEST_PREFIX.test(harvestTo))) {
+            return Response.json(
+              { error: 'harvestTo must be a quarantine/ key — a harvest never writes a live object' },
+              { status: 400 },
+            )
+          }
+          if (await pool.isBusy(projectId)) {
+            return Response.json({ ok: true, busy: true, suspended: false, discarded: false })
+          }
+          const r = await pool.discardCopy(projectId, typeof harvestTo === 'string' ? { harvestTo } : {})
+          if (r.refused) return Response.json({ ok: false, ...r }, { status: 409 })
+          fwd.remove(projectId)
+          return Response.json({ ok: true, suspended: false, ...r })
+        }
         if (!pool.getAssigned(projectId)) return Response.json({ ok: true, alreadyStopped: true, suspended: false })
         // Never suspend a project mid-generation: snapshotting it would kill the
         // active agent message. Report busy so the control plane leaves it in the

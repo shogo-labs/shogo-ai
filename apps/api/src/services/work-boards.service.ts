@@ -19,6 +19,7 @@ import { agentRefOf, sessionAgentRef } from '../lib/session-agent-ref'
 import { checkCourseLessonMove, lessonIdFromFields, recordLessonDone } from './lesson-checks.service'
 import { publishConversationEvent } from '../lib/conversation-bus'
 import { getFrontendUrl } from '../lib/cloud-urls'
+import { agentCanSeeConversation } from './conversation-agent-access'
 import {
   ConversationError,
   agentDisplayName,
@@ -262,16 +263,6 @@ async function canViewBoard(board: any, viewer: BoardViewer): Promise<boolean> {
   }
   if (!board.conversationId) return true
   return agentCanSeeConversation(board.conversationId, viewer.projectId)
-}
-
-async function agentCanSeeConversation(conversationId: string, projectId: string | null): Promise<boolean> {
-  const conversation = await db.conversation.findUnique({ where: { id: conversationId }, select: { kind: true } })
-  if (!conversation) return false
-  if (conversation.kind === 'public' || conversation.kind === 'activity') return true
-  return !!(await db.conversationMember.findFirst({
-    where: { conversationId, memberType: 'agent', projectId },
-    select: { id: true },
-  }))
 }
 
 /** People who can post in the channel work its cards; viewers only read. */

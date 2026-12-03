@@ -10,11 +10,13 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import {
   _resetRuntimeAudit,
+  _resetSplitRepairState,
   auditMetalRuntimes,
   findDuplicateRuntimes,
   findOutsideHomeRuntimes,
   getLastRuntimeAudit,
   projectIdOfRuntimeKey,
+  SPLIT_REPAIR_INTERVAL_MS,
   type RuntimeRow,
 } from '../metal-runtime-audit'
 import { MetalFleetReconciler } from '../metal-fleet-reconciler'
@@ -233,6 +235,71 @@ describe('MetalFleetReconciler runs the audit every tick', () => {
     } finally {
       warnSpy.mockRestore()
       logSpy.mockRestore()
+    }
+  })
+})
+
+describe('SHO-666 (QA): the reconciler tick repairs a live split, once per key per 10 min', () => {
+  /**
+   * AC 5's repo-side half: a forced split of one key across two hosts is
+   * repaired inside a single reconcile tick, through the reconciler's own
+   * wiring — not by calling repairSplitViolations directly — and not twice
+   * inside the rate-limit window.
+   */
+  function harness(discards: string[], clock: { t: number }) {
+    const controller = {
+      getFleetStatus: async () => ({ hosts: [] }),
+      listProjects: async () => [
+        { projectId: 'p1', ready: true, host: 'h1', region: 'us' },
+        { projectId: 'p1', ready: true, host: 'h2', region: 'us' },
+      ],
+      runtimeStatusOn: async () => ({
+        state: 'assigned',
+        busy: false,
+        activeStreams: 0,
+        durability: { state: 'ok' },
+      }),
+      discardCopy: async (key: string, hostId: string) => {
+        discards.push(`${key}|${hostId}`)
+        return { discarded: true }
+      },
+      invalidateUrlCache: () => {},
+    } as any
+    const registry = new MetalPlacementRegistry(() => null)
+    // The control plane routes p1 to h1; h2 is the duplicate the repair may drop.
+    registry.getPlacement = (async (key: string) =>
+      key === 'p1' ? { hostId: 'h1', tier: 'local' } : null) as any
+    const reconciler = new MetalFleetReconciler(controller, registry, { isConfigured: () => false } as any, () => clock.t)
+    return reconciler
+  }
+
+  it('drops the non-owner copy on the first tick and leaves it alone for 10 minutes', async () => {
+    _resetRuntimeAudit()
+    _resetSplitRepairState()
+    const errSpy = spyOn(console, 'error').mockImplementation(() => {})
+    const logSpy = spyOn(console, 'log').mockImplementation(() => {})
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const discards: string[] = []
+      const clock = { t: 1_000_000 }
+      const reconciler = harness(discards, clock)
+
+      await reconciler.reconcileOnce()
+      expect(discards).toEqual(['p1|h2'])
+
+      // A second tick a minute later must not touch the key again.
+      clock.t += 60_000
+      await reconciler.reconcileOnce()
+      expect(discards).toEqual(['p1|h2'])
+
+      // Past the window it may try once more.
+      clock.t += SPLIT_REPAIR_INTERVAL_MS
+      await reconciler.reconcileOnce()
+      expect(discards).toEqual(['p1|h2', 'p1|h2'])
+    } finally {
+      errSpy.mockRestore()
+      logSpy.mockRestore()
+      warnSpy.mockRestore()
     }
   })
 })
