@@ -14,6 +14,7 @@ const validateLiveSessionStart = mock(async () => ({
   upstreamBackendModel: 'gpt-6-luna',
 }))
 const ensureLiveSessionMeter = mock(async () => {})
+const logLiveMeterFailure = mock(() => {})
 const startLiveSidebandMeter = mock(() => {})
 
 mock.module('../live-session', () => ({
@@ -21,6 +22,7 @@ mock.module('../live-session', () => ({
 }))
 mock.module('../live-session-meter', () => ({
   ensureLiveSessionMeter,
+  logLiveMeterFailure,
 }))
 mock.module('../live-session-relay', () => ({
   startLiveSidebandMeter,
@@ -52,6 +54,7 @@ describe('createLiveWebRtcSession', () => {
   beforeEach(() => {
     validateLiveSessionStart.mockClear()
     ensureLiveSessionMeter.mockClear()
+    logLiveMeterFailure.mockClear()
     startLiveSidebandMeter.mockClear()
   })
 
@@ -97,6 +100,39 @@ describe('createLiveWebRtcSession', () => {
       })
       expect(ensureLiveSessionMeter).toHaveBeenCalledTimes(1)
       expect(startLiveSidebandMeter).toHaveBeenCalledTimes(1)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('a meter write failure is reported with its ids and never strands the call', async () => {
+    // SHO-679: the session was created and returned, but the meter row never
+    // landed — so the attach 403'd while the log said nothing useful.
+    ensureLiveSessionMeter.mockImplementationOnce(async () => {
+      throw new Error('Foreign key constraint violated on the fields: (`projectId`)')
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mock(async () => new Response(JSON.stringify({
+      session: { id: 'live-session-9' },
+      transport: { type: 'webrtc', sdp: 'answer-sdp' },
+    }), { status: 200 })) as typeof fetch
+    try {
+      const response = await createLiveWebRtcSession({
+        tokenPayload: { ...tokenPayload, projectId: 'workspace' },
+        session: { model: 'gpt-live-1' },
+        sdp: 'offer-sdp',
+      })
+      // The call still gets its session: a metering failure is not fatal.
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ session: { id: 'live-session-9' } })
+
+      expect(logLiveMeterFailure).toHaveBeenCalledTimes(1)
+      const [where, meterContext, error] = logLiveMeterFailure.mock.calls[0] as any[]
+      expect(where).toContain('session meter')
+      expect(meterContext.sessionId).toBe('live-session-9')
+      expect(meterContext.tokenPayload.workspaceId).toBe('workspace-1')
+      expect(meterContext.tokenPayload.projectId).toBe('workspace')
+      expect(String(error)).toContain('projectId')
     } finally {
       globalThis.fetch = originalFetch
     }

@@ -11,6 +11,7 @@ import { getModelEntry } from '@shogo/model-catalog'
 import {
   ensureLiveSessionMeter,
   finalizeLiveSessionMeter,
+  logLiveMeterFailure,
   observeGeminiEvent,
   observeLiveEvent,
   type LiveSessionMeterContext,
@@ -145,7 +146,14 @@ async function observeUpstream(state: RelayState, raw: unknown): Promise<void> {
   const event = toJson(raw)
   if (!state.meter && event?.type === 'session.started' && typeof event.session?.id === 'string') {
     state.meter = createMeter(state, event.session.id)
-    await ensureLiveSessionMeter(state.meter)
+    try {
+      await ensureLiveSessionMeter(state.meter)
+    } catch (error) {
+      // The upstream session is live either way; losing the meter row must not
+      // kill the call — but it must be visible, and an uncaught rejection here
+      // would drop the rest of this frame's handling too.
+      logLiveMeterFailure('websocket session meter initialization', state.meter, error)
+    }
   }
   if (state.meter) await observeLiveEvent(state.meter, raw)
 

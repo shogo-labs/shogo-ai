@@ -13,6 +13,7 @@ import {
 } from '@shogo/model-catalog'
 import { recordUsage } from '../routes/ai-proxy'
 import * as billingService from '../services/billing-runtime'
+import { isNonProjectSentinel } from './project-sentinel'
 
 export interface LiveSessionMeterContext {
   sessionId: string
@@ -32,10 +33,18 @@ export interface LiveSessionMeterContext {
   liveRawUsd?: number
 }
 
+/**
+ * The Project FK a meter row carries, or `null` for workspace-level billing.
+ *
+ * A workspace runtime with no attached project mints its `AI_PROXY_TOKEN` with
+ * the `'workspace'` sentinel projectId, and an API-key caller carries
+ * `'api-key'`. None of them is a real `Project` row, so writing one is a
+ * `live_session_meters_projectId_fkey` violation — the row never lands, and the
+ * sideband attach then answers 403 `session_not_found` for a session that was
+ * created fine (SHO-679).
+ */
 function billingProjectId(payload: ProxyTokenPayload): string | null {
-  return payload.projectId === 'api-key' || payload.projectId === 'system'
-    ? null
-    : (payload.projectId || null)
+  return isNonProjectSentinel(payload.projectId) ? null : (payload.projectId || null)
 }
 
 function billingMemberId(payload: ProxyTokenPayload): string {
@@ -171,6 +180,33 @@ export async function ensureLiveSessionMeter(
       startedAt,
     },
   })
+}
+
+/**
+ * Report a meter write that failed.
+ *
+ * The session is still returned to the caller — a metering failure must never
+ * strand a live call — so this log is the only evidence it happened. The ids go
+ * out as one JSON payload inside the message so SigNoz records an error-level
+ * event whose body can be filtered by session, workspace and project (plain
+ * `console.error(error)` alone is how SHO-679 hid for an hour).
+ */
+export function logLiveMeterFailure(
+  where: string,
+  context: LiveSessionMeterContext,
+  error: unknown,
+): void {
+  console.error(
+    `[Live] ${where} failed:`,
+    JSON.stringify({
+      sessionId: context.sessionId,
+      workspaceId: context.tokenPayload.workspaceId,
+      projectId: context.tokenPayload.projectId ?? null,
+      model: context.model,
+      transport: context.transport,
+      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    }),
+  )
 }
 
 function parseEvent(raw: unknown): Record<string, any> | null {

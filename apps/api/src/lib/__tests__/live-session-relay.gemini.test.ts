@@ -95,6 +95,7 @@ mock.module('../live-session-meter', () => ({
     meterCalls.finalized.push({ context, options })
   },
   geminiTokensFromUsage: () => ({}),
+  logLiveMeterFailure: () => {},
 }))
 
 let meterRow: any = null
