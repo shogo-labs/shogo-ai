@@ -173,8 +173,11 @@ class FakeAudioContext {
 }
 
 class FakeAudioWorkletNode {
+  static instances: FakeAudioWorkletNode[] = []
   port: { onmessage: ((event: { data: Float32Array }) => void) | null } = { onmessage: null }
-  constructor() {}
+  constructor() {
+    FakeAudioWorkletNode.instances.push(this)
+  }
   connect() {}
   disconnect() {}
 }
@@ -210,6 +213,7 @@ async function connectSocket(
   createdBuffers.length = 0
   createdSources.length = 0
   FakeAudioContext.instances = []
+  FakeAudioWorkletNode.instances = []
   ;(globalThis as { __resetHookState?: () => void }).__resetHookState?.()
   const conversation = useLiveVoiceConversation({
     mintSession: async () => ({ transport: 'websocket', url: '/api/ai/v1/live/sessions?ticket=abc' }),
@@ -336,5 +340,114 @@ describe('useLiveVoiceConversation websocket transport', () => {
     expect(socket.closed).toBe(true)
     // No OpenAI session.close frame reaches Gemini.
     expect(socket.parsed().some((frame) => frame.type === 'session.close')).toBe(false)
+  })
+})
+
+describe('useLiveVoiceConversation pause (Gemini socket)', () => {
+  // 0 status, 5 isPaused, 6 pauseMode, 7 isStandby
+  const hookState = (index: number) =>
+    (globalThis as { __hookState: (index: number) => unknown }).__hookState(index)
+
+  /** Feeds 100 ms of microphone audio through the tap the hook installed. */
+  function speak(amplitude = 0.5) {
+    const node = FakeAudioWorkletNode.instances.at(-1)
+    const samples = new Float32Array(4800).fill(amplitude)
+    node?.port.onmessage?.({ data: samples })
+  }
+
+  const audioFrames = (socket: FakeWebSocket) =>
+    socket.parsed().filter((frame) => frame.realtimeInput?.audio)
+
+  test('pause stops sending audio, ends the input stream once and drops the reply', async () => {
+    const { conversation, socket } = await connectSocket()
+    socket.receive({ setupComplete: {} })
+    speak()
+    expect(audioFrames(socket).length).toBeGreaterThan(0)
+
+    const audioPart = {
+      inlineData: { mimeType: 'audio/pcm;rate=24000', data: BASE64_AUDIO },
+    }
+    socket.receive({ serverContent: { modelTurn: { parts: [audioPart] } } })
+    expect(createdSources).toHaveLength(1)
+
+    conversation.pause()
+    expect(hookState(5)).toBe(true)
+    expect(hookState(6)).toBe('silent')
+
+    // The reply that was playing is flushed out of the speaker.
+    expect(createdSources[0].stopped).toBe(true)
+
+    const sentAfterPause = socket.parsed().length
+    speak()
+    expect(socket.parsed()).toHaveLength(sentAfterPause)
+    expect(
+      socket.parsed().filter((frame) => frame.realtimeInput?.audioStreamEnd === true),
+    ).toHaveLength(1)
+
+    // Audio that arrives late is dropped rather than queued for `resume()`.
+    socket.receive({ serverContent: { modelTurn: { parts: [audioPart] } } })
+    expect(createdBuffers).toHaveLength(1)
+  })
+
+  test('transcripts keep flowing to history while paused', async () => {
+    const onMessage = mock(() => {})
+    const { conversation, socket } = await connectSocket({ onMessage })
+    socket.receive({ setupComplete: {} })
+
+    conversation.pause()
+    socket.receive({
+      serverContent: { outputTranscription: { text: 'Paused but still talking.' }, turnComplete: true },
+    })
+
+    expect(onMessage).toHaveBeenCalledWith({ source: 'agent', message: 'Paused but still talking.' })
+  })
+
+  test('resume restarts the audio stream on the same socket without an audioStreamEnd', async () => {
+    const { conversation, socket } = await connectSocket()
+    socket.receive({ setupComplete: {} })
+
+    conversation.pause()
+    speak()
+    const before = socket.parsed().length
+
+    conversation.resume()
+    expect(hookState(5)).toBe(false)
+    // Nothing is sent to reopen the stream: the next audio frame does it.
+    expect(socket.parsed()).toHaveLength(before)
+    expect(socket.closed).toBe(false)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+
+    speak()
+    expect(audioFrames(socket).length).toBeGreaterThan(0)
+  })
+
+  test('a relay reconnect during a pause leaves the client socket open and paused', async () => {
+    const { conversation, socket } = await connectSocket()
+    socket.receive({ setupComplete: {} })
+    conversation.pause()
+
+    // The relay rotates the upstream connection invisibly to the client (Google
+    // sends goAway to the relay, which resumes with its handle). The client
+    // socket sees only the new setup confirmation.
+    socket.receive({ setupComplete: {} })
+    speak()
+    expect(audioFrames(socket)).toHaveLength(0)
+    expect(socket.closed).toBe(false)
+    expect(hookState(5)).toBe(true)
+
+    conversation.resume()
+    speak()
+    expect(audioFrames(socket).length).toBeGreaterThan(0)
+  })
+
+  test('unmuting no longer sends an audioStreamEnd toggle', async () => {
+    const { conversation, socket } = await connectSocket()
+    socket.receive({ setupComplete: {} })
+
+    conversation.setMuted(true)
+    conversation.setMuted(false)
+
+    const streamEnds = socket.parsed().filter((frame) => 'audioStreamEnd' in (frame.realtimeInput ?? {}))
+    expect(streamEnds).toEqual([{ realtimeInput: { audioStreamEnd: true } }])
   })
 })

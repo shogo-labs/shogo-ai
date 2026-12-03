@@ -5,6 +5,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   BaseVoiceConversationResult,
   ClientToolFn,
+  LivePauseMode,
+  VoicePauseControls,
 } from '../shared/index.js'
 import { requestMicStream } from './mic-access.js'
 
@@ -71,10 +73,17 @@ export interface UseLiveVoiceConversationOptions {
   onMessage?: (message: { source: string; message: string }) => void
 }
 
-export type UseLiveVoiceConversationResult = BaseVoiceConversationResult & {
-  /** Recent transcript across sessions started by this hook, oldest first. */
-  getTranscript: () => LiveTranscriptTurn[]
-}
+export type UseLiveVoiceConversationResult = BaseVoiceConversationResult &
+  VoicePauseControls & {
+    /** Recent transcript across sessions started by this hook, oldest first. */
+    getTranscript: () => LiveTranscriptTurn[]
+    /**
+     * GPT-Live only: whether the session is in standby right now (it stopped
+     * processing after the idle timeout and bills at the standby rate until
+     * speech wakes it).
+     */
+    isStandby: boolean
+  }
 
 type LiveStatus = BaseVoiceConversationResult['status']
 
@@ -231,6 +240,9 @@ export function useLiveVoiceConversation(
   const [isListening, setIsListening] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
   const [sessionId, setSessionId] = useState<string | null>(null)
+  const [isPaused, setIsPaused] = useState(false)
+  const [pauseMode, setPauseMode] = useState<LivePauseMode>('silent')
+  const [isStandby, setIsStandby] = useState(false)
 
   const optionsRef = useRef(options)
   optionsRef.current = options
@@ -247,6 +259,10 @@ export function useLiveVoiceConversation(
   const historyRef = useRef<LiveTranscriptTurn[]>([])
   const closingRef = useRef(false)
   const mutedRef = useRef(false)
+  // Pausing is separate from muting: it silences the microphone and the speaker
+  // on every transport, and `mutedRef` keeps the mute state that `resume()`
+  // restores.
+  const pausedRef = useRef(false)
   // WebSocket (Gemini Live) session state.
   const socketRef = useRef<WebSocket | null>(null)
   const playbackRef = useRef<GeminiPlayback | null>(null)
@@ -314,7 +330,9 @@ export function useLiveVoiceConversation(
 
   const enqueuePcm24k = useCallback((bytes: Uint8Array) => {
     const playback = playbackRef.current
-    if (!playback || bytes.byteLength < 2) return
+    // Paused: a turn the model was already producing is dropped rather than
+    // played late, and its transcript still reaches history.
+    if (!playback || pausedRef.current || bytes.byteLength < 2) return
     const sampleCount = Math.floor(bytes.byteLength / 2)
     const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2)
     const buffer = playback.context.createBuffer(1, sampleCount, GEMINI_OUTPUT_RATE)
@@ -333,7 +351,7 @@ export function useLiveVoiceConversation(
   // ── Gemini Live: microphone ──────────────────────────────────────────────
 
   const sendAudioChunk = useCallback((samples: Float32Array) => {
-    if (mutedRef.current || closingRef.current) return
+    if (mutedRef.current || pausedRef.current || closingRef.current) return
     const socket = socketRef.current
     if (!socket || socket.readyState !== 1) return
     socket.send(JSON.stringify({
@@ -349,6 +367,12 @@ export function useLiveVoiceConversation(
   const onMicSamples = useCallback((samples: Float32Array) => {
     const mic = micRef.current
     if (!mic || mutedRef.current) return
+    // Paused: nothing is captured for sending, and the frame buffer is dropped
+    // so resuming does not replay the audio the model was not allowed to hear.
+    if (pausedRef.current) {
+      mic.pending = new Float32Array(0)
+      return
+    }
     const merged = new Float32Array(mic.pending.length + samples.length)
     merged.set(mic.pending)
     merged.set(samples, mic.pending.length)
@@ -479,7 +503,7 @@ export function useLiveVoiceConversation(
   const handleGeminiEvent = useCallback((event: LiveEvent) => {
     if (event.setupComplete !== undefined) {
       setStatus('connected')
-      setIsListening(!mutedRef.current)
+      setIsListening(!mutedRef.current && !pausedRef.current)
     }
     const shogo = (event as { shogo?: { sessionId?: unknown } }).shogo
     if (shogo && typeof shogo.sessionId === 'string') setSessionId(shogo.sessionId)
@@ -531,14 +555,34 @@ export function useLiveVoiceConversation(
 
     if (type === 'session.started' || type === 'session.created') {
       setStatus('connected')
-      setIsListening(!mutedRef.current)
+      setIsListening(!mutedRef.current && !pausedRef.current)
       const id = typeof nested.session?.id === 'string' ? nested.session.id : null
       if (id) setSessionId(id)
+      // A session minted with `wake_policy: { type: 'speech' }` and an
+      // `idle_timeout_s` drops into standby on its own once it goes quiet, which
+      // is what makes pausing cheaper. It cannot be added later: `session.update`
+      // only accepts Responses delegation settings.
+      const started = nested.session as
+        | { wake_policy?: { type?: string }; idle_timeout_s?: unknown }
+        | undefined
+      const standby =
+        started?.wake_policy?.type === 'speech' && typeof started?.idle_timeout_s === 'number'
+      setPauseMode(standby ? 'standby' : 'silent')
     }
+    if (type === 'session.paused') {
+      // A session that reached standby can be billed at the standby rate — say so
+      // even if the startup config was not visible to this hook.
+      setPauseMode('standby')
+      setIsStandby(true)
+    }
+    // Speech woke the session. While we are paused the user cannot have caused
+    // it (we send silence), so the speaker stays off until `resume()`.
+    if (type === 'session.resumed') setIsStandby(false)
     if (type === 'session.closed') {
       flushTranscripts()
       setStatus('disconnected')
       setIsListening(false)
+      setIsStandby(false)
     }
     if (type === 'error') {
       optionsRef.current.onError?.(new Error(event.error?.message || 'GPT-Live error'))
@@ -652,6 +696,13 @@ export function useLiveVoiceConversation(
     cancelledToolsRef.current.clear()
   }, [])
 
+  const resetPauseState = useCallback(() => {
+    pausedRef.current = false
+    setIsPaused(false)
+    setIsStandby(false)
+    setPauseMode('silent')
+  }, [])
+
   const end = useCallback(() => {
     closingRef.current = true
     flushTranscripts()
@@ -674,7 +725,8 @@ export function useLiveVoiceConversation(
     setIsListening(false)
     setSessionId(null)
     setStatus('disconnected')
-  }, [flushTranscripts, sendEvent, teardownWebSocket])
+    resetPauseState()
+  }, [flushTranscripts, resetPauseState, sendEvent, teardownWebSocket])
 
   // ── connect ──────────────────────────────────────────────────────────────
 
@@ -709,10 +761,11 @@ export function useLiveVoiceConversation(
       setIsSpeaking(false)
       setIsListening(false)
       setStatus('disconnected')
+      resetPauseState()
     }
     startPlayback()
     await startMicTap(stream)
-  }, [flushTranscripts, handleGeminiEvent, startMicTap, startPlayback, teardownWebSocket])
+  }, [flushTranscripts, handleGeminiEvent, resetPauseState, startMicTap, startPlayback, teardownWebSocket])
 
   const startWebRtcSession = useCallback(async (
     mint: LiveVoiceSessionResponse,
@@ -821,17 +874,64 @@ export function useLiveVoiceConversation(
 
   const setMuted = useCallback((muted: boolean) => {
     mutedRef.current = muted
-    mediaStreamRef.current?.getAudioTracks().forEach((track) => { track.enabled = !muted })
+    // A paused session keeps its microphone silent; `resume()` applies whichever
+    // mute state this call left behind.
+    mediaStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !muted && !pausedRef.current
+    })
     if (socketRef.current) {
-      // Gemini has no mute event: closing the audio stream is how a caller
-      // stops sending, and it flushes the model's turn.
-      sendSocketEvent({ realtimeInput: { audioStreamEnd: muted } })
+      // Gemini has no mute event, and `audioStreamEnd` means "the input stream
+      // ended" rather than a toggle: send it once when input stops, and send
+      // nothing when input resumes — the next audio frame restarts the stream.
+      if (muted) sendSocketEvent({ realtimeInput: { audioStreamEnd: true } })
     } else {
       sendEvent({ type: muted ? 'session.input_audio.mute' : 'session.input_audio.unmute' })
     }
     setIsMuted(muted)
-    setIsListening(!muted && status === 'connected')
+    setIsListening(!muted && !pausedRef.current && status === 'connected')
   }, [sendEvent, sendSocketEvent, status])
+
+  const pause = useCallback(() => {
+    if (pausedRef.current) return
+    // Nothing is open yet (or the session already ended): there is nothing to
+    // silence, and a pause recorded now would not survive the next `start()`.
+    if (!mediaStreamRef.current && !socketRef.current) return
+    pausedRef.current = true
+    setIsPaused(true)
+    setIsListening(false)
+    if (socketRef.current) {
+      // Gemini Live: end the input stream so the model finishes the turn it
+      // already has, flush that turn out of the speaker, and drop whatever is
+      // still arriving (transcripts keep flowing into history).
+      sendSocketEvent({ realtimeInput: { audioStreamEnd: true } })
+      flushPlayback()
+      if (micRef.current) micRef.current.pending = new Float32Array(0)
+      return
+    }
+    // GPT-Live: send silence instead of stopping the track — OpenAI expects the
+    // microphone track to stay live, and silence is what lets the idle timeout
+    // drop the session into standby. There is no client event that pauses
+    // inference and none that cancels a reply in flight, so turning the speaker
+    // off is what stops it being heard.
+    mediaStreamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false })
+    if (audioRef.current) audioRef.current.muted = true
+  }, [flushPlayback, sendSocketEvent])
+
+  const resume = useCallback(() => {
+    if (!pausedRef.current) return
+    pausedRef.current = false
+    setIsPaused(false)
+    setIsListening(!mutedRef.current && status === 'connected')
+    // Gemini Live: nothing to send — the next audio frame restarts the stream
+    // on the socket that is already open.
+    if (socketRef.current) return
+    // GPT-Live: the same session wakes on the user's next words, with its history
+    // intact.
+    mediaStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !mutedRef.current
+    })
+    if (audioRef.current) audioRef.current.muted = false
+  }, [status])
 
   const sendContextualUpdate = useCallback((text: string) => {
     if (socketRef.current) {
@@ -883,6 +983,11 @@ export function useLiveVoiceConversation(
     isListening,
     isMuted,
     setMuted,
+    pause,
+    resume,
+    isPaused,
+    pauseMode,
+    isStandby,
     getOutputByteFrequencyData,
     sendContextualUpdate,
     sendUserMessage,
