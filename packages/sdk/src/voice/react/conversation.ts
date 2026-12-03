@@ -14,5 +14,7 @@ export {
   type LiveDelegationRequest,
   type UseLiveVoiceConversationOptions,
   type UseLiveVoiceConversationResult,
+  type LivePauseMode,
+  type VoicePauseControls,
   type ShogoVoiceProviderProps,
 } from '@shogo-ai/voice/react/conversation'
