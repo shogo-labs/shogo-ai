@@ -14,6 +14,9 @@ const assessments = new Map<string, Row>()
 const members: Row[] = []
 const users: Row[] = []
 const cancelled: string[] = []
+/** `signupAttributions` rows by userId (SHO-683). */
+const attributions = new Map<string, Row>()
+let attributionReadFails = false
 let cardOf: Record<string, string | null> = {}
 let fundingOf: Record<string, string> = {}
 let failNextUpsertWithUniqueViolation = false
@@ -78,6 +81,12 @@ const prismaDouble = {
     findUnique: async ({ where }: { where: Row }) => users.find((u) => matches(u, where)) ?? null,
     count: async ({ where }: { where: Row }) => users.filter((u) => matches(u, where)).length,
   },
+  signupAttribution: {
+    findUnique: async ({ where }: { where: Row }) => {
+      if (attributionReadFails) throw new Error('attribution read failed')
+      return attributions.get(where.userId) ?? null
+    },
+  },
 }
 
 mock.module('../../lib/prisma', () => ({ prisma: prismaDouble }))
@@ -106,6 +115,8 @@ beforeEach(() => {
   members.length = 0
   users.length = 0
   cancelled.length = 0
+  attributions.clear()
+  attributionReadFails = false
   cardOf = {}
   fundingOf = {}
   failNextUpsertWithUniqueViolation = false
@@ -204,6 +215,120 @@ describe('buildCheckoutTrialFields', () => {
       metadata: { ...metadata, seats: '50' }, affiliate,
     })
     expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+  })
+
+  /**
+   * Where the account came from (SHO-683). Stripe itself has to name the funnel
+   * arm, on the session and on the subscription, for a trial, an affiliate
+   * checkout and a plain paid one.
+   */
+  describe('signup attribution', () => {
+    const attributionRow = {
+      signupIntentTag: 'funnel_b',
+      posthogDistinctId: 'ph_did_1',
+      utmSource: 'meta',
+      utmCampaign: 'fun-b',
+      sourceTag: 'facebook-ads',
+    }
+    const expected = {
+      funnel: 'B',
+      intentTag: 'funnel_b',
+      phDid: 'ph_did_1',
+      utmSource: 'meta',
+      utmCampaign: 'fun-b',
+      sourceTag: 'facebook-ads',
+    }
+
+    test('a trial carries the funnel on the session and the subscription', async () => {
+      attributions.set('u-1', attributionRow)
+
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial: true, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+
+      expect(f.metadata).toMatchObject({ ...metadata, affiliateId: 'aff-1', trial: 'true', ...expected })
+      expect(f.subscription_data).toMatchObject({
+        trial_period_days: 7,
+        metadata: { ...metadata, affiliateId: 'aff-1', trial: 'true', ...expected },
+      })
+    })
+
+    test('an affiliate paid checkout carries it on both', async () => {
+      attributions.set('u-1', attributionRow)
+
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+
+      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1', ...expected })
+      expect(f.subscription_data).toEqual({ metadata: { ...metadata, ...expected, affiliateId: 'aff-1' } })
+    })
+
+    test('a plain paid checkout gets subscription metadata that today only exists with a trial or an affiliate', async () => {
+      attributions.set('u-1', attributionRow)
+
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+      })
+
+      expect(f.metadata).toEqual({ ...metadata, ...expected })
+      // Named on the subscription too, so a webhook can still resolve the
+      // workspace from it.
+      expect(f.subscription_data).toEqual({ metadata: { ...metadata, ...expected } })
+    })
+
+    test('attribution never overwrites a key the route or the affiliate set', async () => {
+      attributions.set('u-1', attributionRow)
+
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+        metadata: { ...metadata, sourceTag: 'route-set' },
+        affiliate: {},
+      })
+
+      expect(f.metadata!.sourceTag).toBe('route-set')
+      expect((f.subscription_data as any).metadata.sourceTag).toBe('route-set')
+      expect(f.metadata!.workspaceId).toBe('ws-1')
+      expect(f.metadata!.planId).toBe('business')
+    })
+
+    test('with no attribution row the result is exactly what it was before', async () => {
+      const baseline = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+      expect(baseline).toEqual({
+        metadata: { ...metadata, affiliateId: 'aff-1' },
+        subscription_data: { metadata: { affiliateId: 'aff-1' } },
+      })
+
+      const plain = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+      })
+      expect(plain.metadata).toEqual(metadata)
+      expect(plain.subscription_data).toBeUndefined()
+    })
+
+    test('a failed attribution read changes nothing and never fails the checkout', async () => {
+      attributionReadFails = true
+
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+
+      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1' })
+      expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+    })
+
+    test('an anonymous checkout (no userId) reads nothing and adds nothing', async () => {
+      attributionReadFails = true
+
+      const f = await trial.buildCheckoutTrialFields({
+        wantsTrial: false, userId: undefined, workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+      })
+
+      expect(f.metadata).toEqual(metadata)
+      expect(f.subscription_data).toBeUndefined()
+    })
   })
 })
 

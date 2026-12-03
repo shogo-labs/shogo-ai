@@ -408,7 +408,7 @@ jobs:
           SDK=$(has_match '^packages/sdk/')
           SHARED_RUNTIME=$(has_match '^packages/shared-runtime/')
           RUNTIME_PKG=$(has_match '^packages/agent-runtime/')
-          API_APP=$(has_match '^(apps/api/|packages/authz/|packages/shared-app/src/buddy-look\.ts|packages/shared-app/src/buddy-assets\.ts|packages/shared-app/src/signup-intent\.ts|packages/shared-app/src/lib/conversion-events\.ts|prisma/|prisma\.config\.ts|templates/runtime-template/)')
+          API_APP=$(has_match '^(apps/api/|packages/authz/|packages/shared-app/src/buddy-look\.ts|packages/shared-app/src/buddy-assets\.ts|packages/shared-app/src/signup-intent\.ts|packages/shared-app/src/funnel-attribution\.ts|packages/shared-app/src/lib/conversion-events\.ts|prisma/|prisma\.config\.ts|templates/runtime-template/)')
           WEB_APP=$(has_match '^(apps/mobile/|packages/authz/|packages/domain-stores/|packages/shared-app/|packages/shared-ui/|packages/ui-kit/)')
           DOCS_APP=$(has_match '^apps/docs/')
 

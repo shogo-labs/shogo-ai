@@ -23,6 +23,8 @@ import { prisma } from './prisma'
 import { deriveSourceTag } from '../services/analytics.service'
 import { sendCometlyEvent, splitName, COMET_TOKEN_COOKIE } from './cometly'
 import { buildMetaEvent, isMetaCapiConfigured, sendMetaEvents } from './meta-capi'
+import { parseCookieHeader } from './cookies'
+import { parseSignupIntentCookie } from './signup-intent'
 import {
   AD_CONSENT_COOKIE,
   META_FBC_COOKIE,
@@ -31,6 +33,11 @@ import {
   adConversionsAllowed,
   signupEventId,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
+import {
+  FUNNEL_ATTRIBUTION_COOKIE,
+  deserializeFunnelAttribution,
+  type FunnelAttribution,
+} from '../../../../packages/shared-app/src/funnel-attribution'
 
 /**
  * The attribution payload the marketing site (or the app) stores in
@@ -62,20 +69,11 @@ export interface UtmCookie {
   phDid?: string | null
 }
 
-export function parseCookieHeader(header: string, name: string): string | null {
-  if (!header) return null
-  for (const part of header.split(';')) {
-    const eq = part.indexOf('=')
-    if (eq < 0) continue
-    if (part.slice(0, eq).trim() !== name) continue
-    try {
-      return decodeURIComponent(part.slice(eq + 1).trim())
-    } catch {
-      return part.slice(eq + 1).trim()
-    }
-  }
-  return null
-}
+/**
+ * Re-exported from `./cookies`, where it lives so `signup-intent` can read a
+ * cookie without importing this module (SHO-683).
+ */
+export { parseCookieHeader } from './cookies'
 
 /** A string field, or null. Empty and whitespace-only values are "not there". */
 function asValue(value: unknown): string | null {
@@ -155,6 +153,19 @@ export function attributionFromCookieHeader(cookieHeader: string | null | undefi
   }
 }
 
+/**
+ * The exact funnel claim (`funnel`, run id, the funnel's own `ph_did`), kept
+ * apart from the global first-touch UTM cookie: a visitor who saw the
+ * marketing site first and claimed a funnel artifact later must still be
+ * credited to that artifact.
+ */
+export function funnelAttributionFromCookieHeader(
+  cookieHeader: string | null | undefined,
+): FunnelAttribution | null {
+  if (!cookieHeader) return null
+  return deserializeFunnelAttribution(parseCookieHeader(cookieHeader, FUNNEL_ATTRIBUTION_COOKIE))
+}
+
 export interface RecordSignupAttributionInput {
   userId: string
   /** Raw `cookie` header of the signup request. */
@@ -190,6 +201,11 @@ export async function recordSignupAttribution(
 ): Promise<string | null> {
   try {
     const utm = attributionFromCookieHeader(input.cookieHeader)
+    // The funnel letter the marketing link carried (`?intent=funnel_b`). Kept
+    // on this row because `User.signupIntent` is cleared when onboarding
+    // finishes — and the checkout that follows has to name its funnel (SHO-683).
+    const signupIntentTag = parseSignupIntentCookie(input.cookieHeader)?.intent ?? null
+    const funnelClaim = funnelAttributionFromCookieHeader(input.cookieHeader)
     // The banner writes its answer to a first-party cookie, so the sign-up POST
     // carries it: 'granted' | 'denied', anything else is "never asked" (SHO-635).
     const consentCookie = parseCookieHeader(input.cookieHeader ?? '', AD_CONSENT_COOKIE)
@@ -220,6 +236,10 @@ export async function recordSignupAttribution(
         fbc: utm.fbc ?? null,
         fbp: utm.fbp ?? null,
         posthogDistinctId: utm.phDid ?? null,
+        signupIntentTag,
+        funnel: funnelClaim?.funnel ?? null,
+        funnelRunId: funnelClaim?.runId ?? null,
+        funnelPhDid: funnelClaim?.phDid ?? null,
         adConsent,
         country,
       },
@@ -273,6 +293,77 @@ export async function recordSignupAttribution(
   } catch (error: any) {
     console.warn('[Attribution] signup attribution write failed:', error?.message ?? error)
     return null
+  }
+}
+
+/** Stripe's per-key metadata limit, in characters. */
+const STRIPE_METADATA_VALUE_MAX = 500
+
+/** The website's funnel tag, without its prefix (`funnel_b` → `B`). */
+const FUNNEL_TAG_PREFIX = 'funnel_'
+
+function clipMetadataValue(value: string): string {
+  return value.length > STRIPE_METADATA_VALUE_MAX
+    ? value.slice(0, STRIPE_METADATA_VALUE_MAX)
+    : value
+}
+
+/**
+ * Where this account came from, as Stripe Checkout metadata (SHO-683).
+ *
+ * Russell reads funnel → trial → paid straight out of Stripe, so the session
+ * and its subscription have to name the funnel arm themselves. The join key
+ * already reaches us as `posthogDistinctId` (`ph_did`). `funnel` is the
+ * upper-case arm letter: the validated claim-URL snapshot when the account was
+ * claimed from a funnel artifact (with its `funnelRunId` / `funnelPhDid`),
+ * otherwise the letter in the sign-up intent tag stored on the same row.
+ *
+ * Callers spread the result **before** their own metadata: these keys must
+ * never overwrite `workspaceId`, `planId`, `userId`, `trial`,
+ * `checkoutRiskScore` or the affiliate keys. Absent values are omitted
+ * entirely, and no user, no row or a failed read is `{}` — a checkout can
+ * never fail because attribution could not be read.
+ */
+export async function checkoutAttributionMetadata(
+  userId: string | null | undefined,
+): Promise<Record<string, string>> {
+  if (!userId) return {}
+  try {
+    const row = await prisma.signupAttribution.findUnique({
+      where: { userId },
+      select: {
+        signupIntentTag: true,
+        funnel: true,
+        funnelRunId: true,
+        funnelPhDid: true,
+        posthogDistinctId: true,
+        utmSource: true,
+        utmCampaign: true,
+        sourceTag: true,
+      },
+    })
+    if (!row) return {}
+
+    const out: Record<string, string> = {}
+    const tag = row.signupIntentTag?.trim()
+    if (tag) {
+      out.intentTag = clipMetadataValue(tag)
+      if (tag.startsWith(FUNNEL_TAG_PREFIX) && tag.length > FUNNEL_TAG_PREFIX.length) {
+        out.funnel = clipMetadataValue(tag.slice(FUNNEL_TAG_PREFIX.length).toUpperCase())
+      }
+    }
+    const claimed = row.funnel?.trim()
+    if (claimed) out.funnel = clipMetadataValue(claimed.toUpperCase())
+    if (row.funnelRunId) out.funnelRunId = clipMetadataValue(row.funnelRunId)
+    if (row.funnelPhDid) out.funnelPhDid = clipMetadataValue(row.funnelPhDid)
+    if (row.posthogDistinctId) out.phDid = clipMetadataValue(row.posthogDistinctId)
+    if (row.utmSource) out.utmSource = clipMetadataValue(row.utmSource)
+    if (row.utmCampaign) out.utmCampaign = clipMetadataValue(row.utmCampaign)
+    if (row.sourceTag) out.sourceTag = clipMetadataValue(row.sourceTag)
+    return out
+  } catch (error: any) {
+    console.warn('[Attribution] checkout attribution metadata failed:', error?.message ?? error)
+    return {}
   }
 }
 

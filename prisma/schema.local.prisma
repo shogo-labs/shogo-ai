@@ -1313,8 +1313,18 @@ model SignupAttribution {
   gclid              String?
   fbc                String?
   fbp                String?
-  // The website's PostHog anonymous id, carried to studio links as `ph_did`.
+  // The website's PostHog anonymous id, carried to studio links as `ph_did`
+  // (`phDid` on a Stripe checkout, SHO-683).
   posthogDistinctId  String?
+  // The funnel the sign-up came from (`?intent=funnel_b` → `funnel_b`), stored
+  // here because `User.signupIntent` is cleared when onboarding completes.
+  // Never cleared; stamped on every Stripe checkout as `intentTag` / `funnel`.
+  signupIntentTag    String?
+  // The exact funnel claim the claim URL carried (`funnel`, `artifact` run id,
+  // the funnel's own `ph_did`), kept apart from first-touch UTM (SHO-683).
+  funnel             String?
+  funnelRunId        String?
+  funnelPhDid        String?
   // Ad consent (SHO-635). `country` is the edge country the sign-up came from
   // (ISO-3166 alpha-2) and `adConsent` the banner's answer: null = never asked,
   // true = accepted, false = declined. Together they decide whether a Meta
@@ -1330,6 +1340,9 @@ model SignupAttribution {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([sourceTag])
+  @@index([signupIntentTag])
+  @@index([funnel, createdAt])
+  @@index([funnelRunId])
   @@index([createdAt])
   @@map("signup_attributions")
 }

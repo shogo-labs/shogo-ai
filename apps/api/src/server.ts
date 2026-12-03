@@ -240,6 +240,7 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
+import { checkoutAttributionMetadata } from './lib/signup-attribution'
 import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
@@ -8585,7 +8586,11 @@ app.post('/api/billing/checkout', async (c) => {
         discount = { coupon: couponId }
       }
 
-      const subscriptionMetadata = { ...metadata, ...(affiliateOverrides.metadata ?? {}) }
+      // Where the account came from (SHO-683): funnel letter, `ph_did` and the
+      // UTMs. First, so they never override the offer's own keys; the builder
+      // copies the result onto the session and `subscription_data.metadata`.
+      const attribution = await checkoutAttributionMetadata(userId)
+      const subscriptionMetadata = { ...attribution, ...metadata, ...(affiliateOverrides.metadata ?? {}) }
       const session = await stripe.checkout.sessions.create(
         soloFounderService.buildSoloFounderCheckoutParams({
           priceId,
