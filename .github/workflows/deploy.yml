@@ -275,6 +275,7 @@ jobs:
       docs_changed: ${{ steps.set-matrix.outputs.docs_changed }}
       base_tag: ${{ steps.set-matrix.outputs.base_tag }}
       promote: ${{ steps.set-matrix.outputs.promote }}
+      release_sdk_pin: ${{ steps.set-matrix.outputs.release_sdk_pin }}
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -298,6 +299,42 @@ jobs:
           IS_PRODUCTION: ${{ needs.setup.outputs.is_production }}
           FORCE_REBUILD_PRODUCTION: ${{ github.event.inputs.force_rebuild_production || 'false' }}
         run: |
+          # The SDK version a production release must ship (SHO-522). Releases
+          # publish `@shogo-ai/sdk@X.Y.Z` from the same `vX.Y.Z` tag, so the
+          # tag names the exact pin every runtime image of this release must
+          # carry. Empty on staging/main and on a non-release tag.
+          RELEASE_SDK_PIN=""
+          if [ "$IS_PRODUCTION" = "true" ] && [ "$IS_TAG_PUSH" = "true" ]; then
+            if [[ "$CURRENT_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+              RELEASE_SDK_PIN="${BASH_REMATCH[1]}"
+              echo "::notice::release tag $CURRENT_TAG — runtime images must pin @shogo-ai/sdk@$RELEASE_SDK_PIN"
+            fi
+          fi
+          echo "release_sdk_pin=$RELEASE_SDK_PIN" >> "$GITHUB_OUTPUT"
+
+          # Content-hash tag for the runtime base image. Hash exactly the
+          # inputs that define the base (the same files that drive
+          # runtime_base_changed above): Dockerfile.base, both Expo starter
+          # package.json files that feed the Bun prewarm, and the SDK
+          # examples. The base is built and pushed under
+          # shogo-runtime-base:<base_tag> only when this tag is absent in
+          # OCIR, and the runtime image is built FROM that exact tag. So the
+          # heavy base layers stay byte-identical until these inputs actually
+          # change (and a revert reuses the previously built tag).
+          #
+          # Computed for the promote path too: rebuild-release-runtime rebuilds
+          # the runtime chain on a tag and needs the same base (SHO-522).
+          BASE_HASH=$(
+            {
+              sha256sum packages/agent-runtime/Dockerfile.base \
+                        packages/agent-runtime/tech-stacks/expo-three/starter/package.json \
+                        packages/agent-runtime/tech-stacks/expo-app/starter/package.json 2>/dev/null
+              find packages/sdk/examples -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null
+            } | sha256sum | cut -c1-16
+          )
+          echo "base_tag=base-$BASE_HASH" >> $GITHUB_OUTPUT
+          echo "Runtime base content tag: base-$BASE_HASH"
+
           # Production promotes the images staging already built and tested
           # for this commit (promote-images) instead of rebuilding them. Every
           # service gets the release tag; resolve-release-images.sh skips the
@@ -313,7 +350,6 @@ jobs:
               echo "docs_changed=true"
               echo "runtime_changed=true"
               echo "runtime_base_changed=false"
-              echo "base_tag="
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -372,7 +408,7 @@ jobs:
           SDK=$(has_match '^packages/sdk/')
           SHARED_RUNTIME=$(has_match '^packages/shared-runtime/')
           RUNTIME_PKG=$(has_match '^packages/agent-runtime/')
-          API_APP=$(has_match '^(apps/api/|packages/authz/|packages/shared-app/src/buddy-look\.ts|prisma/|prisma\.config\.ts|templates/runtime-template/)')
+          API_APP=$(has_match '^(apps/api/|packages/authz/|packages/shared-app/src/buddy-look\.ts|packages/shared-app/src/buddy-assets\.ts|packages/shared-app/src/signup-intent\.ts|packages/shared-app/src/lib/conversion-events\.ts|prisma/|prisma\.config\.ts|templates/runtime-template/)')
           WEB_APP=$(has_match '^(apps/mobile/|packages/authz/|packages/domain-stores/|packages/shared-app/|packages/shared-ui/|packages/ui-kit/)')
           DOCS_APP=$(has_match '^apps/docs/')
 
@@ -413,26 +449,6 @@ jobs:
           echo "runtime_changed=$RUNTIME_CHANGED" >> $GITHUB_OUTPUT
           echo "runtime_base_changed=$RUNTIME_BASE_CHANGED" >> $GITHUB_OUTPUT
           echo "docs_changed=$DOCS_CHANGED" >> $GITHUB_OUTPUT
-
-          # Content-hash tag for the runtime base image. Hash exactly the
-          # inputs that define the base (the same files that drive
-          # runtime_base_changed above): Dockerfile.base, both Expo starter
-          # package.json files that feed the Bun prewarm, and the SDK
-          # examples. The base is built and pushed under
-          # shogo-runtime-base:<base_tag> only when this tag is absent in
-          # OCIR, and the runtime image is built FROM that exact tag. So the
-          # heavy base layers stay byte-identical until these inputs actually
-          # change (and a revert reuses the previously built tag).
-          BASE_HASH=$(
-            {
-              sha256sum packages/agent-runtime/Dockerfile.base \
-                        packages/agent-runtime/tech-stacks/expo-three/starter/package.json \
-                        packages/agent-runtime/tech-stacks/expo-app/starter/package.json 2>/dev/null
-              find packages/sdk/examples -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null
-            } | sha256sum | cut -c1-16
-          )
-          echo "base_tag=base-$BASE_HASH" >> $GITHUB_OUTPUT
-          echo "Runtime base content tag: base-$BASE_HASH"
 
           ENTRIES=""
           add_entry() {
@@ -549,6 +565,46 @@ jobs:
           cache-to: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:runtime-base,mode=max,image-manifest=true,oci-mediatypes=true
 
   # ===========================================================================
+  # Stage 1.4: Wait for this tag's Publish SDK run (SHO-647)
+  # ===========================================================================
+  # `publish-sdk.yml` and `deploy.yml` both trigger independently on the `v*`
+  # tag push, so on v2.7.0 the runtime rebuild started while the SDK was still
+  # publishing: `sdk-2.7.0.tgz` 404'd and `@shogo-ai/{cli,agent,voice}@2.7.0`
+  # did not exist yet, so `bun install` failed and every prod job after it was
+  # skipped.
+  #
+  # Every job that passes SHOGO_SDK_PIN_VERSION now waits for that publish run
+  # to finish successfully first. The gate is skipped (and the jobs accept
+  # `skipped`) whenever there is no release pin — staging/main pushes, dry
+  # runs — so their graph is unchanged.
+  #
+  # The registry probe in scripts/materialize-runtime-template.ts still waits
+  # for the tarballs and dependent packages: defence in depth for the last few
+  # seconds of CDN lag, and for anything else that pins a release SDK.
+  # ===========================================================================
+  wait-for-sdk-publish:
+    name: Wait for Publish SDK
+    runs-on: ubuntu-latest
+    needs: [resolve-config, detect-changes]
+    if: |
+      needs.resolve-config.result == 'success' &&
+      needs.detect-changes.result == 'success' &&
+      needs.detect-changes.outputs.release_sdk_pin != '' &&
+      needs.resolve-config.outputs.dry_run != 'true'
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Wait for the tag's Publish SDK run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/wait-for-sdk-publish.sh "${{ github.ref_name }}" "${{ github.sha }}"
+
+  # ===========================================================================
   # Stage 1.7: Build Workspace Deps Image
   # ===========================================================================
   # Bakes the JS workspace once per CI run: full `bun install` (uid 1001),
@@ -564,12 +620,27 @@ jobs:
   build-workspace-deps:
     name: Build Workspace Deps Image
     runs-on: ubuntu-24.04-arm
-    needs: [resolve-config, detect-changes]
+    needs: [resolve-config, detect-changes, wait-for-sdk-publish]
     # Runs whenever any matrix image is set to build. Docs doesn't consume
     # workspace-deps, but on a cache hit this rebuild is ~30s and we'd need
     # the matrix `if:` to special-case docs (matrix context isn't available
     # at job level), which gets ugly. Pay the small cost.
-    if: needs.detect-changes.outputs.has_changes == 'true'
+    #
+    # `skipped` from the publish gate is normal: it only runs on a release tag,
+    # and a main/staging push still builds this image exactly as before. A
+    # failed gate skips this job — and therefore the deploy — on purpose: the
+    # image pins the tag's SDK, which is not installable yet (SHO-647).
+    #
+    # `always()` opts out of the implicit success() gate, so the two needs this
+    # job actually reads are re-stated: without them a failed resolve-config
+    # would no longer stop it, and it would run with an empty `environment:` and
+    # ocir_registry. Same shape as rebuild-release-runtime (SHO-647 QA).
+    if: |
+      always() &&
+      needs.resolve-config.result == 'success' &&
+      needs.detect-changes.result == 'success' &&
+      (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped') &&
+      needs.detect-changes.outputs.has_changes == 'true'
     environment: ${{ needs.resolve-config.outputs.environment == 'production' && 'production-us' || needs.resolve-config.outputs.environment }}
     timeout-minutes: 30
 
@@ -602,12 +673,144 @@ jobs:
           platforms: linux/arm64
           push: true
           provenance: false
+          # On a release tag this pins the tag's own SDK and waits for npm to
+          # serve it (SHO-522); empty everywhere else, which pins npm `latest`.
+          build-args: |
+            SHOGO_SDK_PIN_VERSION=${{ needs.detect-changes.outputs.release_sdk_pin }}
           tags: |
             ${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-workspace-deps:latest
             ${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-workspace-deps:${{ github.sha }}
           # Durable in-region OCIR registry cache (see build-base-image).
           cache-from: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:workspace-deps
           cache-to: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:workspace-deps,mode=max,image-manifest=true,oci-mediatypes=true
+
+  # ===========================================================================
+  # Stage 1.6: Rebuild the release's runtime images for its own SDK (SHO-522)
+  # ===========================================================================
+  # A production deploy promotes images built on `main`, i.e. BEFORE the tag
+  # existed — so the promoted runtime chain pins whatever `@shogo-ai/sdk` was
+  # `latest` then, which for a release is the PREVIOUS release's SDK. That is
+  # how the v2.6.1 image shipped pinning `^2.6.0`.
+  #
+  # Promotion cannot deliver a new pin, so on a `vX.Y.Z` tag the two images in
+  # the runtime chain are rebuilt here instead of promoted:
+  #   - shogo-workspace-deps (materializes templates/runtime-template and is
+  #     the carrier of the pin for the api image too), and
+  #   - shogo-runtime (the pod image; COPYs the template from workspace-deps).
+  # Both are rebuilt with SHOGO_SDK_PIN_VERSION=<tag>, which BLOCKS until npm
+  # serves that exact version and fails the deploy if it never does — never a
+  # silent fallback to the previous release.
+  #
+  # api / web / docs are still promoted untouched (their bytes are the ones
+  # staging e2e tested, and only workspace-deps/runtime carry the pin).
+  # Registry cache keeps the rebuild to the layers above the template install.
+  #
+  # It waits on build-base-image: the runtime build is FROM
+  # shogo-runtime-base:<base_tag>, and that tag is only pushed (or confirmed
+  # present) by that job. Running the two in parallel would race a pull of a
+  # tag that does not exist yet; `skipped` is fine (has_changes=false, so the
+  # tag already exists).
+  #
+  # It waits on wait-for-sdk-publish too (SHO-647): on v2.7.0 this job started
+  # while publish-sdk.yml was still uploading, so `sdk-2.7.0.tgz` 404'd and
+  # `bun install` failed the release. The gate waits for that publish run to
+  # finish successfully; `skipped` is fine (no release pin).
+  # ===========================================================================
+  rebuild-release-runtime:
+    name: Rebuild runtime images pinned to the release SDK
+    runs-on: ubuntu-24.04-arm
+    needs: [resolve-config, detect-changes, build-base-image, wait-for-sdk-publish]
+    if: |
+      always() &&
+      needs.resolve-config.result == 'success' &&
+      needs.detect-changes.result == 'success' &&
+      (needs.build-base-image.result == 'success' || needs.build-base-image.result == 'skipped') &&
+      (needs.wait-for-sdk-publish.result == 'success' || needs.wait-for-sdk-publish.result == 'skipped') &&
+      needs.detect-changes.outputs.promote == 'true' &&
+      needs.detect-changes.outputs.release_sdk_pin != '' &&
+      needs.resolve-config.outputs.dry_run != 'true'
+    environment: production-us
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space (runtime image is ~14GB)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Login to OCIR
+        run: |
+          echo "${{ secrets.OCI_AUTH_TOKEN }}" | docker login \
+            ${{ vars.OCI_REGION }}.ocir.io \
+            -u "${{ vars.OCI_TENANCY_NAMESPACE }}/${{ secrets.OCI_USERNAME }}" \
+            --password-stdin
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Build + push workspace-deps with the release SDK pin
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/workspace-deps/Dockerfile
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          build-args: |
+            SHOGO_SDK_PIN_VERSION=${{ needs.detect-changes.outputs.release_sdk_pin }}
+          tags: ${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-workspace-deps:production-${{ github.sha }}
+          cache-from: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:workspace-deps
+          cache-to: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:workspace-deps,mode=max,image-manifest=true,oci-mediatypes=true
+
+      - name: Build + push the runtime image with the release SDK pin
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: packages/agent-runtime/Dockerfile
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-runtime:production-${{ github.sha }}
+            ${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-runtime:production-latest
+          build-args: |
+            BASE_IMAGE=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-runtime-base:${{ needs.detect-changes.outputs.base_tag }}
+            WORKSPACE_DEPS=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-workspace-deps:production-${{ github.sha }}
+            SHOGO_RUNTIME_REVISION=${{ github.sha }}
+          cache-from: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:runtime
+          cache-to: type=registry,ref=${{ needs.resolve-config.outputs.ocir_registry }}/shogo/buildcache:runtime,mode=max,image-manifest=true,oci-mediatypes=true
+
+      # The acceptance evidence: read the pin straight out of the image this
+      # release will run. Nothing else in the pipeline proves the promoted
+      # artifact carries the release's own SDK.
+      - name: Verify the runtime image pins the release's SDK
+        env:
+          PIN: ${{ needs.detect-changes.outputs.release_sdk_pin }}
+          RUNTIME_IMAGE: ${{ needs.resolve-config.outputs.ocir_registry }}/shogo/shogo-runtime:production-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          GOT="$(docker run --rm --entrypoint cat "$RUNTIME_IMAGE" \
+            /app/templates/runtime-template/package.json | jq -r '.dependencies["@shogo-ai/sdk"]')"
+          echo "\`templates/runtime-template/package.json\` pins \`@shogo-ai/sdk\` **${GOT}** (release: **${PIN}**)"
+          {
+            echo "## Runtime SDK pin"
+            echo ""
+            echo "| Image | \`@shogo-ai/sdk\` | Release |"
+            echo "|---|---|---|"
+            echo "| \`shogo-runtime:production-${{ github.sha }}\` | \`${GOT}\` | \`${PIN}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GOT" != "$PIN" ]; then
+            echo "::error::The release runtime image pins @shogo-ai/sdk '${GOT}', not the release's '${PIN}' — refusing to deploy an image that installs a different SDK than this release published."
+            exit 1
+          fi
 
   # ===========================================================================
   # Stage 2: Build and Push Docker Images to OCIR (in parallel)
@@ -795,8 +998,18 @@ jobs:
   promote-images:
     name: Promote staging images
     runs-on: ubuntu-latest
-    needs: [resolve-config, detect-changes]
-    if: needs.detect-changes.outputs.promote == 'true' && needs.resolve-config.outputs.dry_run != 'true'
+    needs: [resolve-config, detect-changes, rebuild-release-runtime]
+    # always(): rebuild-release-runtime depends on build-base-image, which is
+    # skipped on a tag. Without it the implicit success() sees that skipped
+    # ancestor and skips this job even when the rebuild succeeded, so deploy-us
+    # finds no production-<sha> image (v2.6.5, run 45447860619).
+    if: |
+      always() &&
+      needs.resolve-config.result == 'success' &&
+      needs.detect-changes.result == 'success' &&
+      needs.detect-changes.outputs.promote == 'true' &&
+      needs.resolve-config.outputs.dry_run != 'true' &&
+      (needs.rebuild-release-runtime.result == 'success' || needs.rebuild-release-runtime.result == 'skipped')
     environment: production-us
     # 75 > IMAGE_GATE_TIMEOUT_MS (60) so the gate's own timeout message wins.
     timeout-minutes: 75
@@ -807,6 +1020,10 @@ jobs:
       OCIR_REGISTRY: ${{ needs.resolve-config.outputs.ocir_registry }}
       SRC_TAG: staging-${{ github.sha }}
       DST_TAG: production-${{ github.sha }}
+      # When rebuild-release-runtime ran, it already pushed the tag-pinned
+      # shogo-runtime (SHO-522) — promoting the staging one would overwrite it
+      # with an image carrying the previous release's SDK.
+      RELEASE_SDK_PIN: ${{ needs.detect-changes.outputs.release_sdk_pin }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -833,6 +1050,12 @@ jobs:
         run: |
           set -euo pipefail
           REPOS="shogo-api shogo-web shogo-docs shogo-runtime"
+          # shogo-runtime comes from rebuild-release-runtime on a release tag:
+          # its SDK pin is the release's, not the one staging built (SHO-522).
+          if [ -n "$RELEASE_SDK_PIN" ]; then
+            REPOS="shogo-api shogo-web shogo-docs"
+            echo "::notice::shogo-runtime is built by rebuild-release-runtime (pinned to @shogo-ai/sdk ${RELEASE_SDK_PIN}) — not promoting the staging one"
+          fi
           # Belt-and-braces: 'Wait for the staging tag set' already blocked on
           # these tags, so this must never fire. If it does, the gate has a bug.
           MISSING=""
@@ -868,10 +1091,11 @@ jobs:
   replicate-images:
     name: Replicate to ${{ matrix.target_region.region }}
     runs-on: ubuntu-latest
-    needs: [resolve-config, detect-changes, build-base-image, build-and-push, promote-images]
+    needs: [resolve-config, detect-changes, build-base-image, build-and-push, promote-images, rebuild-release-runtime]
     if: |
       always() &&
       needs.resolve-config.outputs.is_production == 'true' &&
+      (needs.rebuild-release-runtime.result == 'success' || needs.rebuild-release-runtime.result == 'skipped') &&
       needs.resolve-config.outputs.dry_run != 'true' &&
       needs.resolve-config.result == 'success' &&
       needs.detect-changes.result == 'success' &&
@@ -1197,7 +1421,7 @@ jobs:
   deploy-us:
     name: Deploy to US (primary)
     runs-on: ubuntu-latest
-    needs: [setup, resolve-config, detect-changes, build-base-image, build-and-push, promote-images, staging-e2e-gate]
+    needs: [setup, resolve-config, detect-changes, build-base-image, build-and-push, promote-images, staging-e2e-gate, rebuild-release-runtime]
     if: |
       always() &&
       needs.setup.outputs.build_only != 'true' &&
@@ -1208,7 +1432,8 @@ jobs:
       needs.detect-changes.result == 'success' &&
       (needs.build-base-image.result == 'success' || needs.build-base-image.result == 'skipped') &&
       (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped') &&
-      (needs.promote-images.result == 'success' || needs.promote-images.result == 'skipped')
+      (needs.promote-images.result == 'success' || needs.promote-images.result == 'skipped') &&
+      (needs.rebuild-release-runtime.result == 'success' || needs.rebuild-release-runtime.result == 'skipped')
     environment: production-us
     # deploy-eu refreshes the US subscription after EU publishes new tables.
     outputs:
@@ -1325,6 +1550,10 @@ jobs:
           if [ -n "${{ secrets.WHATSAPP_META_APP_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_SECRET="${{ secrets.WHATSAPP_META_APP_SECRET }}"); fi
           if [ -n "${{ secrets.WHATSAPP_ES_CONFIG_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_ES_CONFIG_ID="${{ secrets.WHATSAPP_ES_CONFIG_ID }}"); fi
           if [ -n "${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_WEBHOOK_VERIFY_TOKEN="${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}"); fi
+          # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Unset keeps
+          # the reward offer off; LINKEDIN_REDIRECT_URI is a plain overlay value.
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_ID="${{ secrets.LINKEDIN_CLIENT_ID }}"); fi
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_SECRET="${{ secrets.LINKEDIN_CLIENT_SECRET }}"); fi
 
           kubectl create secret generic api-secrets \
             --namespace=${{ env.NS_SYSTEM }} \
@@ -1406,6 +1635,7 @@ jobs:
           set -euo pipefail
           kubectl create configmap node-image-gc --namespace=kube-system \
             --from-file=node-image-gc.sh=scripts/node-image-gc.sh \
+            --from-file=node-disk-taint.sh=scripts/node-disk-taint.sh \
             --dry-run=client -o yaml | kubectl apply -f -
           kubectl apply -f k8s/base/node-image-gc.yaml
           # A changed ConfigMap updates the mounted file, but a running `sh`
@@ -1415,7 +1645,7 @@ jobs:
           # metadata: only a template change triggers a rollout. An unchanged
           # checksum is a no-op, so a redeploy with the same script does not
           # churn every node.
-          SCRIPT_SUM=$(sha256sum scripts/node-image-gc.sh | cut -d' ' -f1)
+          SCRIPT_SUM=$(sha256sum scripts/node-image-gc.sh scripts/node-disk-taint.sh | sha256sum | cut -d' ' -f1)
           cat > /tmp/node-image-gc-patch.json <<JSON
           {"spec":{"template":{"metadata":{"annotations":{"checksum/script":"${SCRIPT_SUM}"}}}}}
           JSON
@@ -1438,9 +1668,10 @@ jobs:
 
       # pgvector must exist before the api pods start: their entrypoint runs
       # `prisma migrate deploy` as `shogo`, which can't create untrusted
-      # extensions. This has to precede `Apply Kubernetes manifests`, whose
-      # ksvc points at the mutable `:<env>-latest` tag and so can start the
-      # new image right away. See k8s/cnpg/ensure-extensions.sql.
+      # extensions. This has to precede `Apply Kubernetes manifests` (which can
+      # bring up a revision on the image the ksvc already runs) and, on a first
+      # deploy, `Run Prisma migrations`.
+      # See k8s/cnpg/ensure-extensions.sql.
       - name: Ensure Postgres extensions
         run: |
           set -euo pipefail
@@ -1502,14 +1733,27 @@ jobs:
           # immutable :<env>-<sha> tag comes from "Resolve release images";
           # apply-release-images.sh re-verifies it downstream as
           # defense-in-depth.
+          #
+          # The API image is the opposite: it is pinned to what the ksvc runs
+          # NOW (`Save current images`), never the release. Applying the release
+          # here rolled a revision that ran `prisma migrate deploy` at boot and
+          # served traffic — and crons — before `Run Prisma migrations` and the
+          # subscription refreshes had run. On v2.7.0 that was 90s of EU serving
+          # new code with an empty `lifecycle_email_sends`, so EU's
+          # lifecycle-nurture re-sent 20 emails, and the rows then broke
+          # sub_from_us tablesync on a duplicate key (SHO-648). The only rollout
+          # point is `Apply release images`, after both refreshes. A first deploy
+          # has no current ksvc, so it falls back to the release image.
+          #
           # The studio image is environment-agnostic; production overlays
           # also carry release-version / GA4 / Facebook Pixel placeholders
           # (staging has none).
           export RUNTIME_IMAGE="${{ steps.release.outputs.runtime_image }}"
+          export API_IMAGE="${{ steps.save-images.outputs.api_image || steps.release.outputs.api_image }}"
           export APP_VERSION="${{ needs.resolve-config.outputs.app_version }}"
           export GA4_MEASUREMENT_ID="${{ secrets.GA4_MEASUREMENT_ID }}"
           export FB_PIXEL_ID="${{ secrets.FB_PIXEL_ID }}"
-          echo "Rendering manifests with RUNTIME_IMAGE=${RUNTIME_IMAGE}"
+          echo "Rendering manifests with API_IMAGE=${API_IMAGE} RUNTIME_IMAGE=${RUNTIME_IMAGE}"
           .github/scripts/render-overlay.sh "${{ env.ENVIRONMENT }}" > /tmp/manifests.yaml
           kubectl apply -f /tmp/manifests.yaml
           # Node-level inotify quota bump — DaemonSet lives in kube-system,
@@ -2077,6 +2321,10 @@ jobs:
           if [ -n "${{ secrets.WHATSAPP_META_APP_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_SECRET="${{ secrets.WHATSAPP_META_APP_SECRET }}"); fi
           if [ -n "${{ secrets.WHATSAPP_ES_CONFIG_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_ES_CONFIG_ID="${{ secrets.WHATSAPP_ES_CONFIG_ID }}"); fi
           if [ -n "${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_WEBHOOK_VERIFY_TOKEN="${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}"); fi
+          # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Unset keeps
+          # the reward offer off; LINKEDIN_REDIRECT_URI is a plain overlay value.
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_ID="${{ secrets.LINKEDIN_CLIENT_ID }}"); fi
+          if [ -n "${{ secrets.LINKEDIN_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_SECRET="${{ secrets.LINKEDIN_CLIENT_SECRET }}"); fi
 
           kubectl create secret generic api-secrets \
             --namespace=${{ env.NS_SYSTEM }} \
@@ -2158,6 +2406,7 @@ jobs:
           set -euo pipefail
           kubectl create configmap node-image-gc --namespace=kube-system \
             --from-file=node-image-gc.sh=scripts/node-image-gc.sh \
+            --from-file=node-disk-taint.sh=scripts/node-disk-taint.sh \
             --dry-run=client -o yaml | kubectl apply -f -
           kubectl apply -f k8s/base/node-image-gc.yaml
           # A changed ConfigMap updates the mounted file, but a running `sh`
@@ -2167,7 +2416,7 @@ jobs:
           # metadata: only a template change triggers a rollout. An unchanged
           # checksum is a no-op, so a redeploy with the same script does not
           # churn every node.
-          SCRIPT_SUM=$(sha256sum scripts/node-image-gc.sh | cut -d' ' -f1)
+          SCRIPT_SUM=$(sha256sum scripts/node-image-gc.sh scripts/node-disk-taint.sh | sha256sum | cut -d' ' -f1)
           cat > /tmp/node-image-gc-patch.json <<JSON
           {"spec":{"template":{"metadata":{"annotations":{"checksum/script":"${SCRIPT_SUM}"}}}}}
           JSON
@@ -2189,12 +2438,14 @@ jobs:
         run: .github/scripts/check-node-disk-headroom.sh 80
 
       # pgvector must exist before any migration runs: migrations run as
-      # `shogo`, which can't create untrusted extensions, and
-      # `Apply Kubernetes manifests` can start the new api image (mutable
-      # `:<env>-latest` tag) before `Run Prisma migrations`. See
-      # k8s/cnpg/ensure-extensions.sql.
+      # `shogo`, which can't create untrusted extensions, and both the api
+      # pods (which run `prisma migrate deploy` at boot) and the
+      # `Run Prisma migrations` Job below need it. Keyed on the same
+      # `steps.release` flag as that Job, so promote mode — where only
+      # `Resolve release images` turns the flag on — still installs it.
+      # See k8s/cnpg/ensure-extensions.sql.
       - name: Ensure Postgres extensions
-        if: needs.detect-changes.outputs.api_changed == 'true'
+        if: steps.release.outputs.api_changed == 'true'
         run: |
           set -euo pipefail
           PRIMARY=$(kubectl get pods -n ${{ env.NS_SYSTEM }} \
@@ -2256,14 +2507,27 @@ jobs:
           # immutable :<env>-<sha> tag comes from "Resolve release images";
           # apply-release-images.sh re-verifies it downstream as
           # defense-in-depth.
+          #
+          # The API image is the opposite: it is pinned to what the ksvc runs
+          # NOW (`Save current images`), never the release. Applying the release
+          # here rolled a revision that ran `prisma migrate deploy` at boot and
+          # served traffic — and crons — before `Run Prisma migrations` and the
+          # subscription refreshes had run. On v2.7.0 that was 90s of EU serving
+          # new code with an empty `lifecycle_email_sends`, so EU's
+          # lifecycle-nurture re-sent 20 emails, and the rows then broke
+          # sub_from_us tablesync on a duplicate key (SHO-648). The only rollout
+          # point is `Apply release images`, after both refreshes. A first deploy
+          # has no current ksvc, so it falls back to the release image.
+          #
           # The studio image is environment-agnostic; production overlays
           # also carry release-version / GA4 / Facebook Pixel placeholders
           # (staging has none).
           export RUNTIME_IMAGE="${{ steps.release.outputs.runtime_image }}"
+          export API_IMAGE="${{ steps.save-images.outputs.api_image || steps.release.outputs.api_image }}"
           export APP_VERSION="${{ needs.resolve-config.outputs.app_version }}"
           export GA4_MEASUREMENT_ID="${{ secrets.GA4_MEASUREMENT_ID }}"
           export FB_PIXEL_ID="${{ secrets.FB_PIXEL_ID }}"
-          echo "Rendering manifests with RUNTIME_IMAGE=${RUNTIME_IMAGE}"
+          echo "Rendering manifests with API_IMAGE=${API_IMAGE} RUNTIME_IMAGE=${RUNTIME_IMAGE}"
           .github/scripts/render-overlay.sh "${{ env.ENVIRONMENT }}" > /tmp/manifests.yaml
           kubectl apply -f /tmp/manifests.yaml
           # Node-level inotify quota bump — DaemonSet lives in kube-system,
@@ -2406,7 +2670,14 @@ jobs:
           echo "✓ shogo owns every table in public on EU"
 
       - name: Run Prisma migrations
-        if: needs.detect-changes.outputs.api_changed == 'true'
+        # Keyed on the RESOLVED image, not on detect-changes: in promote mode
+        # every service gets the release tag and only `Resolve release images`
+        # forces api_changed=true, so `needs.detect-changes.outputs.api_changed`
+        # skipped the migrations of a promoted release (SHO-648). The api ksvc
+        # still runs the OLD image at this point (`Apply Kubernetes manifests`
+        # pinned it), so the migrations run against a cluster no new pod is
+        # touching yet.
+        if: steps.release.outputs.api_changed == 'true'
         # Failure here is fatal. Until 2026-05-26 this used
         # `|| echo "::warning::..."` and EU/India migration P3009s
         # silently passed the deploy while the api ksvcs crashlooped on
@@ -2546,6 +2817,16 @@ jobs:
           echo "BASE_ERR=$BASE_ERR" >> "$GITHUB_ENV"
           echo "EU tablesync sync_error_count baseline: $BASE_ERR"
 
+      # The refresh below copies every row of a NEWLY published table from US. If
+      # EU already wrote rows into one of them, that COPY dies on a duplicate key
+      # and the tablesync worker leaves sub_from_us DISABLED — the deploy then
+      # fails halfway with the mesh broken (v2.7.0 / REL-5, 2026-12-01: EU's
+      # lifecycle-nurture had written 20 lifecycle_email_sends rows moments
+      # earlier). Refuse the refresh up front, naming the tables, while
+      # sub_from_us is still enabled and nothing has been copied.
+      - name: Guard EU refresh against local rows in newly published tables
+        run: .github/scripts/check-eu-prerefresh-rows.sh "${{ env.NS_SYSTEM }}"
+
       # ENABLE first: see the US job. This is the common case — US migrates
       # first, so its new columns reach EU before EU has run the migration.
       - name: Refresh logical replication subscriptions
@@ -2627,15 +2908,20 @@ jobs:
       # data: EU's initial copy above already pulled US's rows, so a US copy
       # would bring them straight back and fail on the primary key, disabling
       # sub_from_eu (the 2026-09-29 incident). It must also run before the EU
-      # api rollout below, while the new tables hold no EU-written rows.
-      # Non-blocking: a failure leaves sub_from_eu trailing the publication,
-      # which the replication-monitor staleness check pages on.
+      # api rollout below.
+      #
+      # copy_data = false has a cost: EU rows written before this refresh reach
+      # US in no other way (537 shogo_credit_grants were missing on US after
+      # v2.7.0). So snapshot pg_subscription_rel around the refresh, write the
+      # relations it ADDED to a file, and let the next step copy their EU rows
+      # over. Fatal, not continue-on-error: a failed refresh or reconcile must
+      # stop the deploy before EU serves new code.
+      #
       # deploy-us's oci_region / ns_system outputs contain "-", which a
       # secret's value matches, so Actions drops them ("Skip output ... may
       # contain secret"). Derive the region from the cluster OCID's region key
       # instead; the system namespace has the same name in both regions.
       - name: Refresh US subscription for tables published on EU
-        continue-on-error: true
         env:
           US_CLUSTER_OCID: ${{ needs.deploy-us.outputs.oke_cluster_ocid }}
         run: |
@@ -2661,11 +2947,54 @@ jobs:
             echo "::error::No primary pod found for platform-pg on US"
             exit 1
           fi
+
+          # The relations sub_from_eu is subscribed to right now, one
+          # schema.table per line.
+          sub_relations() {
+            kubectl --kubeconfig "$US_KUBECONFIG" exec -n "$US_NS_SYSTEM" "$US_PRIMARY" -c postgres -- \
+              psql -U postgres -d shogo -tAc "
+                SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+                FROM pg_subscription_rel sr
+                JOIN pg_class c ON c.oid = sr.srrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE sr.srsubid = (SELECT oid FROM pg_subscription WHERE subname = 'sub_from_eu')
+                ORDER BY 1;
+              "
+          }
+          BEFORE=$(sub_relations)
+
           kubectl --kubeconfig "$US_KUBECONFIG" exec -n "$US_NS_SYSTEM" "$US_PRIMARY" -c postgres -- \
             psql -U postgres -d shogo -v ON_ERROR_STOP=1 \
               -c "ALTER SUBSCRIPTION sub_from_eu ENABLE;" \
               -c "ALTER SUBSCRIPTION sub_from_eu REFRESH PUBLICATION WITH (copy_data = false);" \
             || { echo "::error::REFRESH PUBLICATION failed for sub_from_eu on US; EU writes to new tables will not reach US until it succeeds"; exit 1; }
+
+          AFTER=$(sub_relations)
+          ADDED=$(comm -13 \
+            <(printf '%s\n' "$BEFORE" | sed '/^$/d' | sort) \
+            <(printf '%s\n' "$AFTER" | sed '/^$/d' | sort))
+          ADDED_FILE="$RUNNER_TEMP/added-replicated-tables.txt"
+          printf '%s\n' "$ADDED" | sed '/^$/d' > "$ADDED_FILE"
+          echo "Relations this refresh added to sub_from_eu:"
+          sed 's/^/  /' "$ADDED_FILE"
+
+          # The reconcile step needs both clusters.
+          {
+            echo "US_KUBECONFIG=$US_KUBECONFIG"
+            echo "US_NS_SYSTEM=$US_NS_SYSTEM"
+          } >> "$GITHUB_ENV"
+
+      # Closes the copy_data = false gap: every EU row of a relation the refresh
+      # added is streamed into US and merged on its primary key, inside a session
+      # tagged with sub_from_eu's replication origin so `origin = none` does not
+      # echo the rows straight back to EU. Fatal — a primary key left missing
+      # would sit only in EU with nothing pointing at it.
+      - name: Reconcile rows written on EU before the US refresh
+        run: |
+          set -euo pipefail
+          EU_NS_SYSTEM="$NS_SYSTEM" EU_PG_PRIMARY="$PG_PRIMARY" \
+            .github/scripts/reconcile-new-replicated-tables.sh \
+            "$RUNNER_TEMP/added-replicated-tables.txt"
 
       - name: Deploy Cluster Autoscaler
         run: |
@@ -2865,7 +3194,9 @@ jobs:
   metal-runtime-image:
     name: Prod metal runtime image
     runs-on: ubuntu-latest
-    needs: [resolve-config, deploy-us, deploy-eu, metal-fleet-eu]
+    # detect-changes: its `release_sdk_pin` is what the promotion must preserve
+    # in the guest image (SHO-522).
+    needs: [resolve-config, detect-changes, deploy-us, deploy-eu, metal-fleet-eu]
     # metal-fleet-eu is deliberately not required to succeed: a missing EU
     # fleet reading only makes the gate rebuild.
     if: |
@@ -2915,6 +3246,10 @@ jobs:
           SHA: ${{ github.sha }}
           REGISTRY: ${{ vars.OCI_REGION }}.ocir.io/${{ vars.OCI_TENANCY_NAMESPACE }}
           FORCE_BUILD: ${{ github.event.inputs.force_rebuild_production || 'false' }}
+          # On a release tag the promoted guest image must pin this release's
+          # SDK; the script prefers this tag's own build and refuses an older
+          # image that pins a different SDK (SHO-522).
+          SDK_PIN: ${{ needs.detect-changes.outputs.release_sdk_pin }}
           OCI_NS: ${{ vars.OCI_TENANCY_NAMESPACE }}
           OCI_USERNAME: ${{ secrets.OCI_USERNAME }}
           OCI_AUTH_TOKEN: ${{ secrets.OCI_AUTH_TOKEN }}

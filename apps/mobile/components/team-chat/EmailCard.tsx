@@ -9,7 +9,7 @@
  * row renders under this card as usual.
  */
 import { createElement, useEffect, useState } from 'react'
-import { ActivityIndicator, Platform, Pressable, Text, TextInput, View } from 'react-native'
+import { Platform, Pressable, Text, TextInput, View } from 'react-native'
 import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Paperclip, ShieldAlert, ShieldCheck } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import {
@@ -20,6 +20,7 @@ import {
   type EmailBlock,
   type MailStatus,
 } from '../../lib/mail-api'
+import { Spinner } from '@/components/ui/spinner'
 
 const api = mailApi()
 
@@ -59,12 +60,16 @@ function formatSize(bytes: number): string {
 function useSecondsUntil(iso: string | null | undefined): number {
   const target = iso ? new Date(iso).getTime() : 0
   const [now, setNow] = useState(() => Date.now())
+  const left = target ? Math.max(0, Math.ceil((target - now) / 1000)) : 0
+  const counting = left > 0
   useEffect(() => {
-    if (!target || target <= Date.now()) return
+    // Nothing to count down to, or it has already arrived: the label is final,
+    // and a 1 s timer here is a React commit every second forever (SHO-602).
+    if (!counting) return
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
-  }, [target])
-  return target ? Math.max(0, Math.ceil((target - now) / 1000)) : 0
+  }, [counting])
+  return left
 }
 
 function formatWait(seconds: number): string {
@@ -117,7 +122,7 @@ export function EmailHtmlView({ workspaceId, mailId }: { workspaceId: string; ma
   }, [workspaceId, mailId, images])
 
   if (error) return <Text className="mt-1 text-xs text-destructive">{error}</Text>
-  if (html === null) return <ActivityIndicator className="mt-2 self-start" />
+  if (html === null) return <Spinner className="mt-2 self-start" />
   return (
     <View className="mt-2 gap-1">
       {!images ? (

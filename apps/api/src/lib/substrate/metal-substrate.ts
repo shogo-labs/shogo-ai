@@ -36,14 +36,36 @@ export interface MetalBackend {
   listProjects(): Promise<RuntimeSummary[]>
   // --- published site (published:{id} microVM) ---
   getMetalPublishedUrl(projectId: string, subdomain: string, opts?: { alwaysOn?: boolean }): Promise<{ url: string; hostId?: string; region?: string }>
+  /** The published microVM's own status, for the readiness wait (SHO-536 §C). */
+  getPublishedStatus(projectId: string): Promise<{ exists: boolean; ready: boolean; message?: string }>
   destroyPublished(projectId: string, subdomain?: string): Promise<void>
   setPublishedAlwaysOn(projectId: string, subdomain: string, on: boolean): Promise<void>
+  /** Write the project's source backup (what a published microVM boots from) from its running runtimes. */
+  backupProjectSource(projectId: string): Promise<{
+    saved: string[]
+    failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
+    unreachable: Array<{ hostId: string; reason: string }>
+  }>
+  /** Retire a running published microVM so the next resolve cold-boots it from the current source backup. */
+  refreshPublished(projectId: string): Promise<{ found: boolean; ok: boolean; hostId?: string; error?: string; report?: { steps?: Array<{ step: string; ok: boolean; detail?: string }> } }>
 }
 
 /** Edge-KV control for the Worker's /api/* routing (DI for tests). */
 export interface ServerBackedKv {
   setServerBackedFlag(subdomain: string, backend?: 'knative' | 'metal'): Promise<boolean>
   clearServerBackedFlag(subdomain: string): Promise<boolean>
+}
+
+/**
+ * The publish could not make the published microVM boot the code being
+ * published. Refusing beats reporting a deployment that serves older code.
+ */
+export class PublishedSourceStaleError extends Error {
+  readonly code = 'published_source_stale'
+  constructor(message: string) {
+    super(message)
+    this.name = 'PublishedSourceStaleError'
+  }
 }
 
 async function defaultServerBackedKv(): Promise<ServerBackedKv> {
@@ -148,11 +170,63 @@ export class MetalSubstrate implements ProjectSubstrate {
       return { serverBacked: false, substrate: this.kind }
     }
 
+    // The published microVM boots from the project's source backup, which a
+    // running editing runtime otherwise writes only when it suspends. Write it
+    // now, then retire a running published VM, or the site keeps serving the
+    // code of the editing runtime's last suspend while the deployment row names
+    // the new commit.
+    await this.prepareFreshPublishedSource(projectId)
+
     // Server-backed: boot/refresh the always-on published microVM and flag the
     // edge to proxy `/api/*` to the API published endpoint (backend='metal').
     const { url } = await this.backend.getMetalPublishedUrl(projectId, subdomain, { alwaysOn })
     await kv.setServerBackedFlag(subdomain, 'metal')
-    return { serverBacked: true, substrate: this.kind, url }
+    return {
+      serverBacked: true,
+      substrate: this.kind,
+      url,
+      // The host is the only thing that knows whether the microVM came up;
+      // resolving a placement is not the same as it serving (SHO-536 §C).
+      awaitReady: (timeoutMs: number) => this.waitForPublishedVmReady(projectId, timeoutMs),
+    }
+  }
+
+  private async prepareFreshPublishedSource(projectId: string): Promise<void> {
+    const backup = await this.backend.backupProjectSource(projectId)
+    if (backup.failed.length) {
+      const why = backup.failed.map((f) => `${f.runtimeKey} on ${f.hostId}: ${f.reason}`).join('; ')
+      throw new PublishedSourceStaleError(`Could not save the project's current source before publishing (${why})`)
+    }
+    for (const u of backup.unreachable) {
+      console.warn(`[MetalSubstrate] source backup for ${projectId}: host ${u.hostId} not asked (${u.reason})`)
+    }
+    const refreshed = await this.backend.refreshPublished(projectId)
+    if (refreshed.found && !refreshed.ok) {
+      const failedStep = refreshed.report?.steps?.find((s) => !s.ok)
+      const why = refreshed.error ?? (failedStep ? `${failedStep.step}: ${failedStep.detail ?? 'failed'}` : 'recycle aborted')
+      throw new PublishedSourceStaleError(`Could not restart the live app on the new code (${why})`)
+    }
+  }
+
+  /** Poll the published microVM's status until the host reports it serving. */
+  private async waitForPublishedVmReady(
+    projectId: string,
+    timeoutMs: number,
+  ): Promise<{ ready: true } | { ready: false; reason: string }> {
+    const deadline = Date.now() + timeoutMs
+    let last = 'the host has not reported the published microVM yet'
+    for (;;) {
+      const status = await this.backend.getPublishedStatus(projectId).catch(() => null)
+      if (status?.ready) return { ready: true }
+      if (status?.message) last = status.message
+      if (Date.now() + 2000 > deadline) {
+        return {
+          ready: false,
+          reason: `the published microVM was not ready within ${Math.round(timeoutMs / 1000)}s — ${last}`,
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
   }
 
   async unpublish(projectId: string, subdomain: string): Promise<void> {

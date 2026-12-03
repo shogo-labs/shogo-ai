@@ -773,9 +773,16 @@ export class WorkerRuntimeManager implements RuntimeResolver {
    * (the worker doesn't host an apps/api locally — the desktop adapter
    * subclasses this to add that fallback).
    */
-  async resolveLocalUrl(pathWithQuery: string, projectId?: string): Promise<string | null> {
+  async resolveLocalUrl(
+    pathWithQuery: string,
+    projectId?: string,
+    workspaceId?: string,
+  ): Promise<string | null> {
     const { pathname, search } = splitPathAndQuery(pathWithQuery);
     if (!(pathname.startsWith('/agent/') || pathname === '/agent')) return null;
+    // A workspace-targeted request names a workspace runtime, and this worker
+    // runs per-project runtimes only — never guess one of those instead.
+    if (workspaceId && !projectId) return null;
     if (!projectId) {
       // Without a projectId we can't pick a runtime; pick the first active
       // one if there's exactly one — matches the desktop's permissive fallback.
@@ -818,12 +825,22 @@ export class WorkerRuntimeManager implements RuntimeResolver {
    *                                    single active project to fall
    *                                    back to.
    */
-  describeRejection(pathWithQuery: string, projectId?: string): ResolveRejection {
+  describeRejection(
+    pathWithQuery: string,
+    projectId?: string,
+    workspaceId?: string,
+  ): ResolveRejection {
     const { pathname } = splitPathAndQuery(pathWithQuery);
     if (!(pathname.startsWith('/agent/') || pathname === '/agent')) {
       return {
         code: 'CLI_WORKER_HAS_NO_DATA_API',
         message: `cli-worker only serves /agent/* paths; tried: ${pathname}`,
+      };
+    }
+    if (workspaceId && !projectId) {
+      return {
+        code: 'NO_LOCAL_RUNTIME',
+        message: `cli-worker hosts project runtimes only; workspace=${workspaceId}, path=${pathname}`,
       };
     }
     return {
@@ -1162,11 +1179,15 @@ export class WorkerRuntimeManager implements RuntimeResolver {
       // sync strategy: git → commit+push on flush, files → PUT per file.
       if (auto.watch !== false && !this.watchers.has(projectId)) {
         try {
+          // `s3-mirror` on purpose: a worker-run project's runtime *is* this
+          // worker, so routing the watcher through the project's agent-proxy
+          // would loop back to itself (SHO-656).
           const transport = new CloudFileTransport({
             apiUrl: config.cloudUrl,
             apiKey: config.apiKey,
             projectId,
             localDir: projectDir,
+            target: 's3-mirror',
           });
           const finalMode = this.syncModes.get(projectId) ?? 'files';
           const watcher = new CloudSyncWatcher({
@@ -1209,11 +1230,14 @@ export class WorkerRuntimeManager implements RuntimeResolver {
     log: Pick<Console, 'log' | 'warn' | 'error'>,
   ): Promise<void> {
     log.log(`[WorkerRuntimeManager] auto-pull: file-transport clone of ${projectId} into ${projectDir}`);
+    // Downloading through the mirror keeps this path off the agent-proxy: on a
+    // worker-run project, agent-proxy resolves back to this same worker.
     const transport = new CloudFileTransport({
       apiUrl: config.cloudUrl,
       apiKey: config.apiKey,
       projectId,
       localDir: projectDir,
+      target: 's3-mirror',
     });
     const stats = await transport.downloadAll();
     log.log(
@@ -1240,6 +1264,7 @@ export class WorkerRuntimeManager implements RuntimeResolver {
         apiKey: config.apiKey,
         projectId,
         localDir: projectDir,
+        target: 's3-mirror',
       });
       const manifest = await transport.listManifest();
       const shogoEntries = manifest.filter((e: { path: string }) => e.path === '.shogo' || e.path.startsWith('.shogo/'));

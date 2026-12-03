@@ -21,6 +21,7 @@ import {
   type BillingModel,
   type Provider,
   type CapabilityReliability,
+  type LivePricing,
 } from './models'
 import { MODEL_ALIASES, resolveAgentModeDefault } from './aliases'
 import { getDynamicModel, isAnthropicBacked } from './dynamic-models'
@@ -241,6 +242,35 @@ export function modelSupportsVideoInput(id: string): boolean {
 }
 
 /**
+ * What one sampled video frame costs this model in prompt tokens.
+ *
+ * Measured rates live on the catalog entry (`capabilities.videoTokensPerFrame`);
+ * everything else — including DB-defined rows and OpenRouter models — costs
+ * about 300, the rate measured for the OpenRouter video path in #2268. A
+ * default this far off the measured value would make `read_file`'s frame
+ * budget meaningless, so unknown means "assume the expensive one".
+ */
+export const DEFAULT_VIDEO_TOKENS_PER_FRAME = 300
+
+export function getVideoTokensPerFrame(id: string): number {
+  const fromCatalog = getModelEntry(id)?.capabilities?.videoTokensPerFrame
+  if (typeof fromCatalog === 'number' && fromCatalog > 0) return fromCatalog
+  return DEFAULT_VIDEO_TOKENS_PER_FRAME
+}
+
+/**
+ * The provider a model is routed to, when we know it: the static catalog
+ * first, then the dynamic (DB-defined) registry the API hands the runtime.
+ * Returns undefined for a model neither knows, rather than guessing from the
+ * id — an opaque UUID says nothing about where its bytes go.
+ */
+export function getProviderForModel(id: string): string | undefined {
+  const entry = getModelEntry(id)
+  if (entry) return entry.provider
+  return getDynamicModel(id)?.provider
+}
+
+/**
  * The model's real context window in tokens, when the catalog knows it.
  *
  * Used to derive the summarize threshold (window − output/buffer reserve,
@@ -265,11 +295,59 @@ export function isLiveModel(id: string): boolean {
   return getModelKind(id) === 'live'
 }
 
-/** Calculate the provider charge for a Live session, billed per second. */
-export function calculateLiveSessionCost(id: string, seconds: number): number {
-  const perMinute = getModelEntry(id)?.usdPerMinute ?? 0
+/**
+ * Calculate the provider charge for a Live session, billed per second. Seconds
+ * spent in standby (GPT-Live only) bill at the standby rate, the rest at the
+ * active rate, so `standbySeconds` is clamped to the session's total.
+ */
+export function calculateLiveSessionCost(
+  id: string,
+  seconds: number,
+  standbySeconds = 0,
+): number {
+  const entry = getModelEntry(id)
+  const perMinute = entry?.usdPerMinute ?? 0
   if (!Number.isFinite(seconds) || seconds <= 0 || perMinute <= 0) return 0
-  return (seconds / 60) * perMinute
+  const standbyPerMinute = entry?.usdPerMinuteStandby ?? perMinute
+  const standby = Number.isFinite(standbySeconds)
+    ? Math.min(Math.max(standbySeconds, 0), seconds)
+    : 0
+  return ((seconds - standby) / 60) * perMinute + (standby / 60) * standbyPerMinute
+}
+
+/** Live-session tokens as the provider reported them, split by modality. */
+export interface LiveTokenUsage {
+  audioInTokens?: number
+  audioOutTokens?: number
+  textInTokens?: number
+  /** Output text tokens, thinking tokens included (they bill at this rate). */
+  textOutTokens?: number
+}
+
+/**
+ * Per-token list prices for a Live session model, or `undefined` when the
+ * model is billed by the minute instead. Accepts a catalog slug (`apiModel`)
+ * or a catalog id — DB-defined rows pass the slug.
+ */
+export function getLivePricing(id: string): LivePricing | undefined {
+  return getModelEntry(id)?.livePricing
+}
+
+/**
+ * Provider charge for one Live session's reported token usage, from the
+ * model's `livePricing`. Returns 0 for models without per-token pricing —
+ * `calculateLiveSessionCost` is the per-minute path for those.
+ */
+export function calculateLiveTokenCost(id: string, usage: LiveTokenUsage): number {
+  const pricing = getLivePricing(id)
+  if (!pricing) return 0
+  const tokens = (value: number | undefined) => (Number.isFinite(value) && (value ?? 0) > 0 ? value! : 0)
+  const rawUsd =
+    (tokens(usage.audioInTokens) / 1_000_000) * pricing.audioInPerMillion +
+    (tokens(usage.audioOutTokens) / 1_000_000) * pricing.audioOutPerMillion +
+    (tokens(usage.textInTokens) / 1_000_000) * pricing.textInPerMillion +
+    (tokens(usage.textOutTokens) / 1_000_000) * pricing.textOutPerMillion
+  return rawUsd > 0 ? rawUsd : 0
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +420,11 @@ export const MODEL_DOLLAR_COSTS: Record<BillingModel, {
   'gpt-6-sol':     { inputPerMillion: 2.00,  cacheWritePerMillion: 2.50,  cachedInputPerMillion: 0.20, outputPerMillion: 10.00 },
   'gpt-6-luna':    { inputPerMillion: 0.10,  cacheWritePerMillion: 0.125, cachedInputPerMillion: 0.01, outputPerMillion: 0.50 },
   'gpt-live-1':    { inputPerMillion: 0, cacheWritePerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 },
+  // Gemini Live is billed from `usageMetadata` at per-modality token rates
+  // (`ModelEntry.livePricing`), never through this chat bucket table. These
+  // text rates only keep the catalog shape complete and give the seeded row
+  // sane numbers to display.
+  'gemini-4-live': { inputPerMillion: 0.75, cacheWritePerMillion: 0.9375, cachedInputPerMillion: 0.075, outputPerMillion: 3.00 },
   // Google-published rates (ai.google.dev/gemini-api/docs/pricing, Nov 2026).
   // Gemini caches implicitly and has no cache-write charge, so the write rate
   // is the 1.25x-of-input convention the OpenAI buckets use. `gemini-3-1-pro`

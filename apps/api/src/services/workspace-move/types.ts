@@ -62,6 +62,12 @@ export interface MovePlanProject {
   /** Source project id. */
   id: string
   name: string
+  /**
+   * The name this project lands under when the target already has one with the
+   * same name (`Name (2)`). Only set for a move into an existing workspace; a
+   * new target can never collide.
+   */
+  targetName?: string
   mode: ProjectMoveMode
   /** Folder-linked projects only: where the checkout lives on the source. */
   folderPath?: string
@@ -73,14 +79,39 @@ export interface MovePlanProject {
   filesIgnored: number
 }
 
+/**
+ * What the driver has to know about a target that already exists, before it can
+ * plan a move into it (SHO-631).
+ *
+ * The receiving instance is the only side that can answer this: the desktop
+ * cannot see the cloud's workspaces. `plan.ts` therefore takes this snapshot as
+ * input rather than reading it, and both callers (the UI route and an agent)
+ * go through the same `describeTargetWorkspace` helper.
+ */
+export interface MoveTargetSnapshot {
+  workspaceId: string
+  name: string
+  /** Where the target runs, for the picker's list. */
+  region?: string | null
+  /** Bytes the target already holds, from its latest storage measurement. */
+  usedBytes: number
+  /** The target's own allowance, or null when it has none. */
+  limitBytes: number | null
+  /** Project names already in the target, so the plan can show the renames. */
+  projectNames: string[]
+}
+
 export interface MovePlan {
   direction: MoveDirection
   source: { workspaceId: string; name: string; kind: string }
   /**
    * No `instanceSize`: the target workspace is created with its own default,
    * exactly like a normal create, and a move never sets a runtime size (SHO-256).
+   *
+   * `workspaceId` + `existing` are set when the move lands in a workspace the
+   * user already has (SHO-631) rather than minting `<source> (moved)`.
    */
-  target: { workspaceId?: string; name: string }
+  target: { workspaceId?: string; name: string; existing?: boolean }
   selection: {
     mode: MoveSelection['mode']
     conversations: Array<{ id: string; name: string; kind: string }>
@@ -116,8 +147,8 @@ export interface MoveProgress {
 
 export interface MoveHandoverState {
   /** Source state of every schedule/trigger, keyed by the derived target id. */
-  schedules: Array<{ targetId: string; sourceId: string; name: string; enabled: boolean }>
-  triggers: Array<{ targetId: string; sourceId: string; name: string; enabled: boolean }>
+  schedules: Array<{ targetId: string; sourceId: string; name: string; enabled: boolean; projectId?: string | null }>
+  triggers: Array<{ targetId: string; sourceId: string; name: string; enabled: boolean; projectId?: string | null }>
   switchedOverAt?: string
 }
 

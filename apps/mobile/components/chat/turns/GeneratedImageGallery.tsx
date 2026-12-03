@@ -3,7 +3,6 @@
 
 import { useCallback, useMemo, useState } from "react";
 import {
-  ActivityIndicator,
   Image,
   Pressable,
   Text,
@@ -13,7 +12,8 @@ import {
 import { ImageIcon } from "lucide-react-native";
 import type { ToolCallData } from "../tools/types";
 import { useChatContextSafe } from "../ChatContext";
-import { useAgentImageSource } from "../../../lib/agent-image-source";
+import { agentThumbnailUrl, useAgentImage } from "../../../lib/agent-image-source";
+import { useNearViewport } from "../../../lib/near-viewport";
 import { buildAgentWorkspaceUrl } from "../../../lib/agent-workspace-url";
 import { parseImageSize } from "./image-sizing";
 import { ImagePreviewModal } from "../ImagePreviewModal";
@@ -23,12 +23,14 @@ import {
   type GenerateImageResult,
 } from "./generate-image-result";
 import { runGeneratedImageAction } from "../generated-image-actions";
+import { Spinner } from '@/components/ui/spinner'
 
 export interface GeneratedImageGalleryProps {
   tools: Array<{ tool: ToolCallData; id: string }>;
 }
 
-function GalleryTile({
+/** Exported so its retry behaviour has a render test of its own. */
+export function GalleryTile({
   id,
   result,
   agentUrl,
@@ -45,42 +47,51 @@ function GalleryTile({
   const [failed, setFailed] = useState(false);
   const aspectRatio = parseImageSize(result.size);
   const url = buildAgentWorkspaceUrl(agentUrl, result.path!);
-  const source = useAgentImageSource(url);
+  // A tile paints a 640 px preview, not the multi-MB original it was generated
+  // as (SHO-620). The full-screen viewer still opens the original.
+  const gate = useNearViewport();
+  const image = useAgentImage(agentThumbnailUrl(url), { visible: gate.visible });
+  const broken = failed || image.failed;
 
   return (
     <Pressable
-      onPress={onPress}
+      ref={gate.ref as any}
+      onPress={broken ? image.retry : onPress}
       disabled={!url}
       testID="generated-image-card"
       className="overflow-hidden rounded-xl border border-border bg-muted/30"
       style={{ width, aspectRatio }}
       accessibilityRole="button"
-      accessibilityLabel={`Open generated image ${id}`}
+      accessibilityLabel={broken ? `Retry generated image ${id}` : `Open generated image ${id}`}
     >
-      {!loaded || failed ? (
+      {!loaded || broken ? (
         <View className="absolute inset-0 items-center justify-center">
-          {failed ? (
+          {broken ? (
             <>
               <ImageIcon size={20} className="text-muted-foreground" />
               <Text className="mt-1 text-[10px] text-muted-foreground">
-                Unavailable
+                Tap to retry
               </Text>
             </>
           ) : (
-            <ActivityIndicator size="small" />
+            <Spinner size="small" />
           )}
         </View>
       ) : null}
-      {source ? (
+      {image.source ? (
         <Image
-          source={source}
+          source={image.source}
           resizeMode="cover"
           onLoad={() => setLoaded(true)}
-          onError={() => setFailed(true)}
+          onError={() => {
+            // A dead cached blob is retried once before giving up.
+            if (!image.onImageError()) setFailed(true);
+            setLoaded(false);
+          }}
           style={{
             width: "100%",
             height: "100%",
-            opacity: loaded && !failed ? 1 : 0,
+            opacity: loaded && !broken ? 1 : 0,
           }}
         />
       ) : null}

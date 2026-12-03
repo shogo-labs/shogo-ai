@@ -6,10 +6,13 @@ import type { Permission, ProjectRole, WorkspaceRole } from '@shogo/authz'
 import { API_URL } from './api-url'
 import { authClient } from './auth-client'
 import { errorMessage } from './error-message'
+import { assertImportSize, importErrorMessage } from './project-import-error'
 import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
 import { routeUrl } from './workspace-route'
+import type { BuddyPresetId } from '@shogo/shared-app/buddy-look'
 import { usageLogCsvUrl } from './usage-log-csv'
 import { billingApiBase } from '@shogo/shared-app/hooks'
+import type { SignupIntent } from '@shogo/shared-app/signup-intent'
 
 export { API_URL } from './api-url'
 
@@ -17,6 +20,20 @@ function getNativeAuthCookie(): string | null {
   const getCookie = (authClient as { getCookie?: () => string | null }).getCookie
   return typeof getCookie === 'function' ? getCookie() || null : null
 }
+
+/**
+ * How long a GET may go without an answer on mobile.
+ *
+ * A phone on a dying connection can leave a request open indefinitely: the
+ * socket is still up, the answer never comes, and the screen sits on a spinner
+ * that looks like the app has frozen (SHO-580). 20 s is well past a slow 3G
+ * round trip and short enough that a person sees an error and a retry instead of
+ * waiting. It measures silence, not slowness: the SDK clock only runs while the
+ * JS thread can watch the request, and it stops the moment the answer arrives,
+ * so a busy or cold-starting phone is never cut off (SHO-582). Non-GET requests,
+ * streams and uploads keep no deadline.
+ */
+export const MOBILE_REQUEST_TIMEOUT_MS = 20_000
 
 /**
  * Create a standalone HttpClient for contexts where the SDK domain
@@ -28,6 +45,7 @@ export function createHttpClient(baseUrl?: string): HttpClient {
     baseUrl: baseUrl ?? API_URL!,
     credentials: Platform.OS === 'web' ? 'include' : 'omit',
     getAuthCookie: Platform.OS === 'web' ? undefined : getNativeAuthCookie,
+    requestTimeoutMs: MOBILE_REQUEST_TIMEOUT_MS,
   })
 }
 
@@ -816,6 +834,19 @@ function throwIfBetterAuthErrorPayload(data: unknown): void {
 
 // ─── Published environments (SHO-308) ─────────────────────────
 
+/**
+ * The answer to POST /publish and /republish: the publish was accepted and is
+ * running server-side (SHO-542). `status` is the publish status it starts at —
+ * follow `getPublishState` for the outcome rather than the response.
+ */
+export interface PublishAccepted {
+  accepted: boolean
+  status: string
+  subdomain?: string
+  url?: string
+  environment?: 'production' | 'staging'
+}
+
 export type PublishedSize = 's' | 'm' | 'l'
 
 export interface PublishedScaleSettings {
@@ -911,9 +942,8 @@ export interface ProjectMachineState {
     label: string
     vcpus: number
     memMiB: number
-    allowed: boolean
-    /** Smallest workspace plan that allows this size; null for Standard. */
-    requiredTier: string | null
+    /** USD for one active hour of this size, from the platform's VM pricing. */
+    hourlyUsd: number
   }>
   instanceSize: string
   substrate: 'metal' | 'knative' | 'local'
@@ -930,6 +960,10 @@ export interface RecentAgentChat {
   agentName: string | null
   lastActiveAt: string
   preview: string | null
+  /** The person pinned this chat, so it leads the list. */
+  isPinned: boolean
+  /** A turn is running in it right now. */
+  running: boolean
 }
 
 export const api = {
@@ -1034,7 +1068,7 @@ export const api = {
   },
 
   async verifyCheckout(http: HttpClient, sessionId: string) {
-    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string }>('/api/billing/verify-checkout', { sessionId })
+    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean }>('/api/billing/verify-checkout', { sessionId })
     return res.data
   },
 
@@ -1319,13 +1353,28 @@ export const api = {
   // ─── Desktop <-> cloud workspace move (SHO-246) ───────────────────
 
   /** Channels and projects the move picker offers. No file walk, so it is cheap. */
-  async getWorkspaceMoveOptions(http: HttpClient, workspaceId: string) {
+  async getWorkspaceMoveOptions(
+    http: HttpClient,
+    workspaceId: string,
+    direction: 'desktop_to_cloud' | 'cloud_to_desktop' = 'desktop_to_cloud',
+  ) {
     const res = await http.get<{
       conversations: Array<{ id: string; name: string; kind: string }>
       projects: Array<{ id: string; name: string }>
       /** The caller's own linked desktop (Settings → My Machines), if any. */
       desktop: { linked: boolean; name: string | null; lastSeenAt: string | null }
-    }>(`/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}`)
+      /** Workspaces this move could land in — the ones the caller owns/admins (SHO-631). */
+      targets: Array<{
+        workspaceId: string
+        name: string
+        region: string | null
+        usedBytes: number
+        limitBytes: number | null
+        kind: string
+      }>
+    }>(
+      `/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}&direction=${direction}`,
+    )
     return res.data
   },
 
@@ -1338,6 +1387,8 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      /** Land in a workspace the caller already has instead of a new one (SHO-631). */
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ plan: any }>('/api/workspace-moves/plan', input)
@@ -1352,6 +1403,7 @@ export const api = {
       selection: { mode: 'all' } | { mode: 'selected'; conversationIds: string[]; projectIds: string[] }
       targetKind?: 'cloud' | 'desktop'
       targetName?: string
+      targetWorkspaceId?: string
     },
   ) {
     const res = await http.post<{ move: any; plan: any }>('/api/workspace-moves', input)
@@ -1745,6 +1797,14 @@ export const api = {
       publishedCommitSha?: string
       publishedTag?: string
       publishStatus?: string
+      /**
+       * The code the last publish failed with. `publish_interrupted` means the
+       * pipeline died with its server (a publish runs in the background now,
+       * SHO-542) — publish again rather than waiting for it.
+       */
+      publishError?: string
+      /** One line of user-facing text for `publishError`. */
+      publishErrorMessage?: string
       /** Whether the published app keeps a warm pod (min-scale=1). */
       alwaysOn?: boolean
       /** Pooled always-on slots for the workspace; null = unlimited. */
@@ -1895,13 +1955,10 @@ export const api = {
   // the site doesn't already have a password salted by this subdomain. The
   // server hashes it; the raw value is never persisted.
   //
-  // Publishing can take a while (build + upload + provisioning), but every
-  // step on the server now has its own timeout (60s each, see publish.ts) —
-  // so bounding the whole request at a generous 5 minutes here is purely a
-  // backstop against a request that never got a response at all (dropped
-  // connection, proxy hiccup), not against normal publish latency. Without
-  // this, a hung connection leaves the Publish button spinner running
-  // indefinitely with no way to retry.
+  // This returns as soon as the publish is ACCEPTED (202): the build → upload →
+  // configure pipeline runs server-side, past Cloudflare's ~100 s edge limit
+  // (SHO-542). Callers follow `getPublishState` until `live`/`failed`; there is
+  // no request to abort because there is no long request any more.
   async publishProject(
     http: HttpClient,
     projectId: string,
@@ -1909,17 +1966,11 @@ export const api = {
     accessLevel: string,
     password?: string,
   ) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 5 * 60_000)
-    try {
-      const res = await http.request<{ subdomain: string; publishedAt: number; accessLevel?: string; hasPassword?: boolean }>(
-        `/api/projects/${projectId}/publish`,
-        { method: 'POST', body: { subdomain, accessLevel, ...(password ? { password } : {}) }, signal: controller.signal },
-      )
-      return res.data
-    } finally {
-      clearTimeout(timer)
-    }
+    const res = await http.request<PublishAccepted>(
+      `/api/projects/${projectId}/publish`,
+      { method: 'POST', body: { subdomain, accessLevel, ...(password ? { password } : {}) } },
+    )
+    return res.data
   },
 
   async unpublishProject(http: HttpClient, projectId: string) {
@@ -1957,10 +2008,9 @@ export const api = {
 
   // Rebuild + re-upload the current commit to the same subdomain (and re-tag
   // HEAD as the new live commit). Used by the "Publish latest changes" action.
+  // Accepted (202) like `publishProject` — follow `getPublishState` after it.
   async republishProject(http: HttpClient, projectId: string) {
-    const res = await http.post<{ url: string; subdomain: string; publishedAt: number }>(
-      `/api/projects/${projectId}/republish`,
-    )
+    const res = await http.post<PublishAccepted>(`/api/projects/${projectId}/republish`)
     return res.data
   },
 
@@ -2761,11 +2811,12 @@ export const api = {
   async listRecentAgentChats(
     http: HttpClient,
     workspaceId: string,
-    opts: { limit?: number; perAgent?: boolean } = {},
+    opts: { limit?: number; perAgent?: boolean; includePinned?: boolean } = {},
   ): Promise<RecentAgentChat[]> {
     const params = new URLSearchParams()
     if (opts.limit !== undefined) params.set('limit', String(opts.limit))
     if (opts.perAgent) params.set('perAgent', '1')
+    if (opts.includePinned) params.set('includePinned', '1')
     const query = params.toString() ? `?${params}` : ''
     const res = await http.get<{ chats?: RecentAgentChat[] }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/agent-chats/recent${query}`,
@@ -3410,22 +3461,9 @@ export const api = {
     return res.data
   },
 
-  /** Saves the Shogo buddy look; the server rejects unknown accessories. */
-  async setBuddyLook(
-    http: HttpClient,
-    look: {
-      topper: string
-      face: string
-      tail: string
-      eyewear: string
-      neck: string
-      bolts: boolean
-      blush: boolean
-      color: string | null
-      finish: string
-    },
-  ) {
-    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: look })
+  /** Saves the Shogo buddy preset; the server rejects an unknown id. */
+  async setBuddyLook(http: HttpClient, preset: BuddyPresetId) {
+    const res = await http.request<{ ok: boolean; data?: unknown }>('/api/me/buddy', { method: 'PUT', body: { preset } })
     return res.data
   },
 
@@ -3513,9 +3551,33 @@ export const api = {
     return res.data
   },
 
-  async completeOnboarding(http: HttpClient, body?: { intent?: OnboardingIntent }) {
+  async completeOnboarding(
+    http: HttpClient,
+    body?: { intent?: OnboardingIntent; keepPlanOffer?: boolean },
+  ) {
     const res = await http.post<{ ok: boolean }>('/api/onboarding/complete', body)
     return res.data
+  },
+
+  /**
+   * Forget the kept plan offer (SHO-662) once the trial offer card was acted on
+   * or dismissed, so it does not come back on another device.
+   */
+  async clearOnboardingIntent(http: HttpClient) {
+    const res = await http.delete<{ ok: boolean }>('/api/onboarding/intent')
+    return res.data
+  },
+
+  /**
+   * The sign-up intent the server stored at sign-up (SHO-614). The app's own
+   * copy lives in localStorage; this covers verifying the email on a device
+   * that never opened the marketing link.
+   */
+  async getOnboardingIntent(http: HttpClient): Promise<SignupIntent | null> {
+    const res = await http.get<{ ok: boolean; data?: { intent?: SignupIntent | null } }>(
+      '/api/onboarding/intent',
+    )
+    return res.data?.data?.intent ?? null
   },
 
   async getGettingStarted(http: HttpClient): Promise<GettingStartedProgress | null> {
@@ -3651,6 +3713,8 @@ export const api = {
     params: { file: Blob; workspaceId: string; filename?: string; includeChats?: boolean },
     authCookie?: string | null,
   ): Promise<{ id: string; name: string; description?: string | null } | null> {
+    assertImportSize(params.file.size)
+
     const formData = new FormData()
     formData.append('file', params.file, params.filename || 'project.shogo')
     formData.append('workspaceId', params.workspaceId)
@@ -3667,7 +3731,7 @@ export const api = {
     })
     if (!res.ok) {
       const text = await res.text()
-      throw new Error(text || `Import failed with status ${res.status}`)
+      throw new Error(importErrorMessage(res.status, text, params.file.size))
     }
 
     const data = (await res.json()) as { project: { id: string; name: string; description?: string | null } }
@@ -3698,6 +3762,7 @@ export const api = {
     onProgress: (ev: ProjectImportProgress) => void,
   ): Promise<ImportDoneResult> {
     const filename = params.filename || 'project.shogo'
+    assertImportSize(params.file.size)
     const opts = {
       file: params.file,
       workspaceId: params.workspaceId,
@@ -4021,7 +4086,7 @@ async function importViaFetchSSE(
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
-    throw new Error(text || `Import failed with status ${res.status}`)
+    throw new Error(importErrorMessage(res.status, text, opts.file.size))
   }
 
   const state: { done?: ImportDoneResult; fatal?: string } = {}
@@ -4087,7 +4152,7 @@ async function importViaXhr(
 
     xhr.onload = () => {
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(xhr.responseText || `Import failed with status ${xhr.status}`))
+        reject(new Error(importErrorMessage(xhr.status, xhr.responseText, opts.file.size)))
         return
       }
       const text = xhr.responseText

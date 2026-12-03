@@ -28,6 +28,7 @@ import { getShogoCloudUrl } from '../lib/cloud-urls'
 import { isShogoCloudAuthed } from '../lib/cloud-forwarding'
 import { parseProjectSettings } from '../lib/project-settings'
 import { prisma } from '../lib/prisma'
+import { isNonProjectSentinel, WORKSPACE_KEY_PROJECT_PREFIX } from '../lib/project-sentinel'
 import {
   shouldSkipForwardedHeader,
   shouldSkipResponseHeader,
@@ -232,7 +233,7 @@ async function requireProxyAuth(
       const resolved = await resolveApiKey(token)
       if (resolved) {
         return {
-          projectId: `ws_${resolved.workspaceId}`,
+          projectId: `${WORKSPACE_KEY_PROJECT_PREFIX}${resolved.workspaceId}`,
           workspaceId: resolved.workspaceId,
           userId: resolved.userId,
         }
@@ -370,10 +371,6 @@ function recordSocialUsage(args: {
   })
 }
 
-function isNonProjectSentinel(projectId: string): boolean {
-  return projectId === 'workspace' || projectId === 'api-key' || projectId === 'system' || projectId.startsWith('ws_')
-}
-
 function parseSocialHandle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const handle = raw.trim().replace(/^@+/, '')
@@ -470,7 +467,7 @@ async function socialCapabilityDenied(
   workspaceId: string,
   platform: SocialPlatform,
 ): Promise<Response | null> {
-  if (projectId.startsWith('ws_')) return null
+  if (projectId.startsWith(WORKSPACE_KEY_PROJECT_PREFIX)) return null
 
   let settings: unknown = null
 

@@ -9,9 +9,11 @@
  * (project chat, search, a card), so a file link never falls through to the
  * browser no matter where it was clicked.
  */
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { Platform } from "react-native"
 import { parseInAppFileHref } from "../../lib/share-file-links"
+import { getActiveWorkspaceId } from "../../lib/workspace-store"
+import { useChatContextSafe } from "./ChatContext"
 import { ShareFileSheet, type ShareFileTarget } from "./ShareFileViewer"
 
 export type { ShareFileTarget }
@@ -23,6 +25,31 @@ const ShareFileContext = createContext<OpenShareFile | null>(null)
 /** The nearest way to open a file in-app, or null when nothing can. */
 export function useShareFileOpener(): OpenShareFile | null {
   return useContext(ShareFileContext)
+}
+
+/**
+ * The nearest opener, with the runtime that owns the file attached.
+ *
+ * A `file://` link names a path on the machine that minted it, so the viewer
+ * can only read it through the chat's own runtime — never this device's disk
+ * (SHO-630). Every chat surface opens through this, so no caller has to
+ * remember to pass the chat's `agentUrl` itself.
+ */
+export function useChatShareFileOpener(): OpenShareFile | null {
+  const opener = useShareFileOpener()
+  const chat = useChatContextSafe()
+  const agentUrl = chat?.agentUrl ?? null
+  const workspaceId = chat?.workspaceId ?? null
+  return useMemo(() => {
+    if (!opener) return null
+    if (!agentUrl && !workspaceId) return opener
+    return (target: ShareFileTarget) =>
+      opener({
+        ...target,
+        agentUrl: target.agentUrl ?? agentUrl,
+        workspaceId: target.workspaceId ?? workspaceId,
+      })
+  }, [agentUrl, opener, workspaceId])
 }
 
 export function ShareFileProvider({ open, children }: { open: OpenShareFile; children: ReactNode }) {
@@ -47,7 +74,9 @@ export function ShareFileHost({ children }: { children: ReactNode }) {
     const onOpenFile = (event: Event) => {
       const href = (event as CustomEvent<{ href?: string }>).detail?.href
       const file = parseInAppFileHref(href)
-      if (file) setTarget(file)
+      // The desktop forwards a click from another window, which has no chat in
+      // scope: the file belongs to the workspace on screen (SHO-630).
+      if (file) setTarget({ ...file, workspaceId: getActiveWorkspaceId() ?? null })
     }
     window.addEventListener(OPEN_FILE_EVENT, onOpenFile as EventListener)
     return () => window.removeEventListener(OPEN_FILE_EVENT, onOpenFile as EventListener)

@@ -29,9 +29,11 @@ labels:
     includeSelectors: false
 
 images:
-  - name: shogo-api
-    newName: eu-frankfurt-1.ocir.io/idin4oltblww/shogo/shogo-api
-    newTag: production-latest
+  # The api ksvc deliberately has NO entry here: its image is the
+  # API_IMAGE_PLACEHOLDER token filled by `Apply Kubernetes manifests` with the
+  # image the ksvc already runs, so a `kubectl apply` can never roll the api to
+  # the release before `Run Prisma migrations` and the subscription refreshes
+  # (SHO-648). `Apply release images` patches the release onto the ksvc.
   - name: shogo-web
     newName: eu-frankfurt-1.ocir.io/idin4oltblww/shogo/shogo-web
     newTag: production-latest

@@ -8,12 +8,11 @@ import {
   type IslandChatSession,
   type IslandSessionContext,
 } from "./useIslandChatSession"
-import type { IslandAttachment, IslandFileRef, IslandSession } from "./types"
+import type { IslandFileRef, IslandSession } from "./types"
 
 export interface IslandInitialSend {
   text: string
   files?: IslandFileRef[]
-  attachments?: IslandAttachment[]
 }
 
 interface HostProps {

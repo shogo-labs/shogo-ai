@@ -8,8 +8,8 @@
  * per-call context is p50 162k / p75 234k / max 854k with **no clustering at the
  * threshold**, i.e. sessions hydrated above the cap stayed there. So the contract
  * is asserted on the request the provider receives (`streamFn` boundary), not on
- * the stored session estimate: hydrate 250k tokens of history, run one turn, and
- * the first request must be ≤ the cap.
+ * the stored session estimate: hydrate ~320k tokens of history, run one turn,
+ * and the first request must be ≤ the cap.
  */
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
@@ -26,7 +26,7 @@ function user(text: string): UserMessage {
 }
 
 /**
- * ~250k tokens of history that survives the cheap layers.
+ * ~320k tokens of history that survives the cheap layers and crosses the cap.
  *
  * Tool results alone do not get there: `checkpointOldToolResults` clears them to
  * a budget, which is exactly why production sessions sit at p50 162k with raw
@@ -35,7 +35,7 @@ function user(text: string): UserMessage {
  */
 function hydratedHistory(): Message[] {
   const messages: Message[] = [user('resume: continue the migration where we left off')]
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 16; i++) {
     messages.push(user(`step ${i} request: ` + 'q'.repeat(80_000)))
     messages.push({ role: 'assistant', content: `step ${i} done`, timestamp: Date.now() } as any)
   }
@@ -58,7 +58,7 @@ afterEach(() => {
 })
 
 describe('a resumed session is compacted before its first request goes out', () => {
-  test('hydrated 250k history: first request on the wire is under the cap', async () => {
+  test('hydrated 320k history: first request on the wire is under the cap', async () => {
     trustWorkspaceForTests(workspace)
     const gw = new AgentGateway(workspace, 'proj_sho96_hydrated')
     const sessions = gw.getSessionManager()
@@ -89,11 +89,11 @@ describe('a resumed session is compacted before its first request goes out', () 
 
     expect(onWire.length).toBeGreaterThan(0)
     const firstRequest = wireMessages[0]
-    // The first thing the provider sees is already summarized, not the 250k head.
+    // The first thing the provider sees is already summarized, not the 300k+ head.
     expect(onWire[0]).toBeLessThanOrEqual(DEFAULT_AUTOCOMPACT_TOKENS)
     expect(onWire[0]).toBeLessThan(before)
     // It is a summary, not silent pruning: the request opens with the folded
-    // summary message, so the 240k head became text the model can still use.
+    // summary message, so the 320k head became text the model can still use.
     expect(typeof firstRequest[0]?.content).toBe('string')
     expect(firstRequest[0]!.content as string).toContain('[Previous conversation summary]')
   }, 60_000)

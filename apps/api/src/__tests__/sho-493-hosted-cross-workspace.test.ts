@@ -22,6 +22,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { rmSync } from 'fs'
 import { Hono } from 'hono'
 import { setupChannelsTestDb } from './helpers/channels-test-db'
+import { tunnelSecretHeaders } from './helpers/tunnel-auth'
 
 const { dir } = setupChannelsTestDb()
 // Every env var this file changes is put back in `afterAll`: the api suite runs
@@ -126,6 +127,7 @@ const ticketFor = (workspaceId: string, userId: string) =>
   signRequesterTicket({ projectId: workspaceTicketKey(workspaceId), userId })
 
 const forwardedHeaders = () => ({
+  ...tunnelSecretHeaders(),
   'x-tunnel-auth-user-id': ownerId,
   'X-Cross-Workspace-Hosted-From': personalWorkspaceId,
   'X-Cross-Workspace-Requester': ownerId,
@@ -269,7 +271,9 @@ describe('B · forwarding over the host tunnel', () => {
     expect(res.status).toBe(200)
     expect(await res.text()).toBe(desktopBody)
 
-    expect(wakeCalls[0]).toEqual({ instanceId: hostInstanceId, staleProbeMs: 25 })
+    // The wake is capped at the interactive window so the forward cannot run
+    // past the edge's budget (SHO-538).
+    expect(wakeCalls[0]).toEqual({ instanceId: hostInstanceId, staleProbeMs: 25, maxWaitMs: 20_000 })
     expect(tunnelCalls).toHaveLength(1)
     const sent = tunnelCalls[0].payload
     // The desktop's local API, same path, same query — not the agent proxy.

@@ -23,6 +23,7 @@ import { guestBusy } from './runtime-busy'
 import { describeTurn } from './turn-status'
 import { RepoAdoptGate, isWorkspaceNeutralRequest } from './repo-adopt-gate'
 import { shouldFlushGitBeforeExport } from './git-export-policy'
+import { lfsPushFailureBody } from './lfs-failure-body'
 import {
   existsSync,
   readFileSync,
@@ -103,6 +104,7 @@ import {
   autoTrackLargeFiles,
   lfsPushAll,
   lfsPushIncremental,
+  lfsPushedTips,
   LfsPushError,
   LfsPushRunner,
   lfsPull,
@@ -142,6 +144,7 @@ import {
   resolveWorkspaceTechStackId,
   applyEnvTechStackMarker,
   refreshTechStackMarker,
+  warnOnTechStackDrift,
 } from './workspace-defaults'
 import {
   applyTechStackChange,
@@ -183,7 +186,8 @@ import {
   type PortBridgeWsData,
   type PortHttpWsData,
 } from './port-bridge'
-import { deriveApiUrl, derivePublicApiUrl, getInternalHeaders, postCheckpointRecord, postCheckpointShaRemap, postWorkspaceNotification, postWorktreeStatus, postPlanMirror } from './internal-api'
+import { deriveApiUrl, derivePublicApiUrl, fetchWorkItemBranches, getInternalHeaders, postCheckpointRecord, postCheckpointShaRemap, postWorkspaceNotification, postWorktreeStatus, postPlanMirror } from './internal-api'
+import { pruneClosedCardTmpWorktrees, sweepTmpHygiene, tmpHygieneRoots, type CardBranchRef, type CardBranchIndex } from './tmp-hygiene'
 import { acceptsAppToolToken } from './app-runtime-token'
 import {
   detachMemberFromRootRepo,
@@ -202,7 +206,7 @@ import {
 import { executeRemoteImport } from './project-transfer'
 import { clearGitHubCliEnvCache } from './github-cli-credentials'
 import { HistoryIndex } from './history-index'
-import { WORKTREE_BRANCH_PREFIX } from '@shogo/shared-runtime'
+import { WORKTREE_BRANCH_PREFIX, TECH_STACK_REGISTRY } from '@shogo/shared-runtime'
 import { initTrustResolver, refreshTrust } from './trust-resolver'
 import {
   isWorkspaceRuntimeMode,
@@ -263,6 +267,7 @@ import {
   resolveReferenceAttachment,
 } from './upload-attachments'
 import { chatAttachmentRoutes } from './chat-attachment-routes'
+import { maxRequestBodyBytes } from './request-body-limit'
 import { buildIdeContext, buildReferencedContext } from './reference-context'
 import { maybeRunInteractive } from './interactive/entry'
 import { evaluateServerBacked } from './published-detect'
@@ -574,15 +579,23 @@ async function awaitLfsPush(
   return { state, job }
 }
 
-/** The 503 body for a failed push: the reason, the real stderr, and what is missing. */
-function lfsPushFailureBody(err: LfsPushError) {
-  return {
-    error: `lfs push failed (${err.reason}): ${err.message}`,
-    code: 'lfs-push-failed',
-    reason: err.reason,
-    stderr: err.stderr.slice(0, 16_000),
-    missing: err.missing,
-  }
+/**
+ * Push this repo's new LFS objects for a save, through the SAME runner the
+ * `/pool/export*` routes use, and answer whether the bytes are now durable.
+ *
+ * It used to call `lfsPushAll` directly (SHO-531): `tips: null`, outside the
+ * runner, so a save and a host export each ran a full-history scan plus a full
+ * push, concurrently, on a 2 vCPU guest. Now the tips come from the repo's own
+ * pushed-tips marker (so `rev-list` walks only the commits since the last
+ * successful push) and the runner makes the export join this job instead of
+ * starting a second one.
+ */
+async function pushLfsForSave(dir: string): Promise<boolean> {
+  if (!isLfsActive() || !existsSync(join(dir, '.git'))) return false
+  const cfg = lfsRemoteConfigFromEnv(dir)
+  if (!cfg) return false
+  const push = await awaitLfsPush(dir, lfsPushedTips(dir), LFS_PUSH_WAIT_MS)
+  return push?.state === 'done'
 }
 
 /**
@@ -600,8 +613,7 @@ function lfsPushFailureBody(err: LfsPushError) {
 async function persistDurableRepo(): Promise<{ ok: boolean; changed: boolean; reason?: string }> {
   if (isHostMediatedDurability()) {
     if (isLfsActive()) {
-      const lfsCfg = lfsRemoteConfigFromEnv(WORKSPACE_DIR)
-      if (lfsCfg) s3SyncInstance?.setLfsObjectsDurable(await lfsPushAll(lfsCfg))
+      s3SyncInstance?.setLfsObjectsDurable(await pushLfsForSave(WORKSPACE_DIR))
     }
     // LFS bytes are offloaded via the API; the host packs `.git` on export.
     return { ok: true, changed: false, reason: 'host-mediated' }
@@ -610,13 +622,10 @@ async function persistDurableRepo(): Promise<{ ok: boolean; changed: boolean; re
   if (!repoCfg) return { ok: true, changed: false, reason: 'no-store-config' }
   let excludeLfsObjects = false
   if (isLfsActive()) {
-    const lfsCfg = lfsRemoteConfigFromEnv(WORKSPACE_DIR)
-    if (lfsCfg) {
-      excludeLfsObjects = await lfsPushAll(lfsCfg)
-      // The same "bytes are durable now" fact decides whether the project
-      // archive may store LFS files as pointer text (SHO-478).
-      s3SyncInstance?.setLfsObjectsDurable(excludeLfsObjects)
-    }
+    excludeLfsObjects = await pushLfsForSave(WORKSPACE_DIR)
+    // The same "bytes are durable now" fact decides whether the project
+    // archive may store LFS files as pointer text (SHO-478).
+    s3SyncInstance?.setLfsObjectsDurable(excludeLfsObjects)
   }
   return persistRepoToStore(WORKSPACE_DIR, repoCfg, { excludeLfsObjects })
 }
@@ -1018,6 +1027,12 @@ const { app, state, logTiming } = await createRuntimeApp({
     // metal (SHO-348).
     const liveStreams = streamRegistry.liveCount()
     const busy = guestBusy({ turns: work.turns, tasks: work.tasks, liveStreams })
+    // A merged workspace runtime keeps its projects' repos in subfolders and
+    // never has a root `.git`, and a runtime whose repo was dropped has none
+    // either. Reporting a HEAD it can never export refused that VM for
+    // durability on every sweep, forever (SHO-540).
+    const repoPresent = existsSync(join(WORKSPACE_DIR, '.git'))
+    if (!repoPresent) cachedRepoHeadSha = null
     return {
       activeSessions: stats.length,
       lastActivityAt: lastSessionActivity,
@@ -1027,7 +1042,8 @@ const { app, state, logTiming } = await createRuntimeApp({
       activeTurns: work.turns,
       activeTasks: work.tasks,
       activeChildren: work.children ?? 0,
-      repoHeadSha: cachedRepoHeadSha,
+      repoHeadSha: repoPresent ? cachedRepoHeadSha : null,
+      repoPresent,
       previewHealth: safePreviewHealth(),
     }
   },
@@ -1833,6 +1849,87 @@ app.post('/agent/worktrees/:chatSessionId/merge', async (c) => {
     return c.json({ error: err?.message || 'Merge failed' }, 500)
   }
 })
+
+// ── `.tmp` hygiene (SHO-607) ────────────────────────────────────────────────
+//
+// Agent checkouts under `.tmp` are pruned when their card closes and by a
+// sweep 10 min after boot, then every 6 h. Both are off the readiness path:
+// every git call is an async spawn and every fs call is `fs/promises`.
+
+/** Project dirs whose `.tmp` this runtime owns; folder-linked projects excluded. */
+function tmpHygieneScopeRoots(): string[] {
+  return tmpHygieneRoots({
+    workspaceDir: WORKSPACE_DIR,
+    workingMode: WORKING_MODE,
+    isWorkspaceRuntime: IS_WORKSPACE_RUNTIME,
+    projectIds: WORKSPACE_RUNTIME_PROJECT_IDS,
+    mounts: parseWorkspaceMounts(),
+  })
+}
+
+async function loadCardBranchIndex(): Promise<CardBranchIndex | null> {
+  const workspaceId = process.env.WORKSPACE_ID
+  if (!workspaceId || !deriveApiUrl()) return null
+  const result = await fetchWorkItemBranches(workspaceId)
+  if (!result.ok || !result.data) {
+    console.warn(`[tmp-hygiene] card branch index unavailable: ${result.error ?? 'no data'}`)
+    return null
+  }
+  return result.data as CardBranchIndex
+}
+
+/**
+ * `POST /agent/tmp-hygiene/prune { card }` — called by the API when a card
+ * enters a closed column. The runtime re-reads every open card before removing
+ * anything, so another open card's worktree is never collateral.
+ */
+app.post('/agent/tmp-hygiene/prune', async (c) => {
+  const body = await c.req.json().catch(() => null) as { card?: CardBranchRef } | null
+  const card = body?.card
+  if (!card || typeof card.key !== 'string' || !Array.isArray(card.prs)) {
+    return c.json({ error: 'card { key, number, branch, prs } is required' }, 400)
+  }
+  try {
+    const report = await pruneClosedCardTmpWorktrees({
+      roots: tmpHygieneScopeRoots(),
+      card,
+      loadCardBranches: loadCardBranchIndex,
+    })
+    return c.json({ removed: report.removed, kept: report.kept, deferred: report.deferred, errors: report.errors })
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'tmp hygiene failed' }, 500)
+  }
+})
+
+let tmpHygieneRunning = false
+
+/** One sweep, skipped while a turn holds this runtime. */
+async function runTmpHygieneSweep(): Promise<void> {
+  if (tmpHygieneRunning) return
+  if (state.isPoolMode && !state.poolAssigned) return
+  if (streamRegistry.liveCount() > 0) return
+  tmpHygieneRunning = true
+  try {
+    await sweepTmpHygiene({
+      roots: tmpHygieneScopeRoots(),
+      loadCardBranches: loadCardBranchIndex,
+    })
+  } catch (err: any) {
+    console.warn(`[tmp-hygiene] sweep failed: ${err?.message ?? err}`)
+  } finally {
+    tmpHygieneRunning = false
+  }
+}
+
+/** First sweep 10 min after boot (past the startup burst), then every 6 h. */
+function scheduleTmpHygiene(): void {
+  const first = setTimeout(() => { void runTmpHygieneSweep() }, 10 * 60_000)
+  const every = setInterval(() => { void runTmpHygieneSweep() }, 6 * 60 * 60_000)
+  // Never keep the process alive just to sweep scratch.
+  const unref = (timer: unknown) => (timer as { unref?: () => void }).unref?.()
+  unref(first)
+  unref(every)
+}
 
 // Channel connect — persist to config.json and hot-connect via the gateway
 app.post('/agent/channels/connect', async (c) => {
@@ -2945,6 +3042,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // ---------------------------------------------------------------------------
 
 import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
   serveDistResponse,
@@ -3300,8 +3398,7 @@ app.get('/preview/status', (c) => {
 
 app.post('/preview/restart', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 app.post('/preview/start', async (c) => {
@@ -3597,7 +3694,9 @@ app.post('/pool/export', async (c) => {
     if (isLfsActive() && existsSync(join(destinationDir, '.git'))) {
       const lfsCfg = lfsRemoteConfigFromEnv(destinationDir)
       if (lfsCfg) {
-        const push = await lfsPushRunner.run(lfsCfg, null)
+        // Same tips as the save path, so this joins a running push instead of
+        // starting a second full scan (SHO-531).
+        const push = await lfsPushRunner.run(lfsCfg, lfsPushedTips(destinationDir))
         sync.setLfsObjectsDurable((await lfsPushRunner.settle(push, 0)) === 'done')
       }
     }
@@ -3678,7 +3777,9 @@ app.post('/pool/export-repo', async (c) => {
     // `.git/lfs/objects` itself, so waiting on a push would only delay it.
     if (body?.skipLfsPush !== true) {
       const waitMs = Math.min(Math.max(Number(body?.waitMs) || LFS_PUSH_WAIT_MS, 0), 120_000)
-      const push = await awaitLfsPush(destinationDir, null, waitMs)
+      // Marker tips, like the save path: this is the same job when a save is
+      // already pushing, and a one-commit walk when it is not (SHO-531).
+      const push = await awaitLfsPush(destinationDir, lfsPushedTips(destinationDir), waitMs)
       // Only a finished push lets the tarball drop the local object store;
       // otherwise the bytes would be durable nowhere.
       excludeLfsObjects = push?.state === 'done'
@@ -3828,18 +3929,28 @@ app.post('/pool/export-repo-bundle', async (c) => {
       if (typeof s !== 'string' || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(s)) throw new Error('since must be object ids')
       return s
     })
+    // A workspace runtime keeps its members' repos in subfolders and has no
+    // root `.git`, so there is nothing here to bundle. Asking git for a
+    // snapshot used to answer 500, which the host recorded as a failed export
+    // for a VM that has no repo at all — and, since the guest kept reporting a
+    // HEAD, refused it for durability forever (SHO-540). Say "no repo" instead.
+    if (!existsSync(join(destinationDir, '.git'))) {
+      return c.json({ code: 'no-repo', error: 'this runtime has no root git repo' }, 404)
+    }
     await flushGitBeforeExport(destinationDir)
-    // A workspace runtime keeps its members' repos in subfolders and drops
-    // the root `.git`, so the root can have no repo and nothing to push.
-    //
     // The push is a background job (SHO-442): a media-heavy history takes
     // minutes, so the request waits only `waitMs` and then answers 202 with
     // progress. The next call joins the same job instead of starting over, and
     // a host that stopped waiting cannot make it restart.
     let lfsMissing: import('@shogo/shared-runtime').LfsMissingObject[] = []
-    if (isLfsActive() && existsSync(join(destinationDir, '.git'))) {
+    if (isLfsActive()) {
       const waitMs = Math.min(Math.max(Number(body?.waitMs) || LFS_PUSH_WAIT_MS, 0), 120_000)
-      const push = await awaitLfsPush(destinationDir, since, waitMs)
+      // Both lower bounds are valid: the refs the host's last manifest covered,
+      // and the tips this repo recorded as pushed. Naming both walks the union
+      // of what is still unsent instead of everything since the older one.
+      const marker = since ? lfsPushedTips(destinationDir) : null
+      const base = since && marker?.length ? [...new Set([...since, ...marker])] : since
+      const push = await awaitLfsPush(destinationDir, base, waitMs)
       if (push?.state === 'pending') {
         return c.json(
           {
@@ -4085,8 +4196,15 @@ app.post('/pool/export-data', async (c) => {
     // Deliberately NOT falling back to copying the database files: a torn copy
     // restores as a healthy-looking database with wrong contents, which is
     // worse than no new backup at all (the last good archive stays intact).
-    console.error('[pool/export-data] failed:', err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed' }, 500)
+    //
+    // A snapshot failure carries a NAMED code so the host can tell a database
+    // it cannot read from a guest that is merely unhappy: it records the code
+    // on the VM, alerts once, and backs the retry off to hours instead of
+    // re-exporting a backup that keeps failing every few minutes (SHO-541).
+    // Everything else stays a plain 500.
+    const code = typeof err?.code === 'string' ? err.code : 'export_failed'
+    console.error(`[pool/export-data] failed (${code}):`, err?.message ?? err)
+    return c.json({ error: err?.message ?? 'export failed', code }, 500)
   } finally {
     await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
   }
@@ -4285,8 +4403,7 @@ app.post('/pool/rehydrate', async (c) => {
 // and 404. Keep it a thin alias so existing callers just work.
 app.post('/preview/rebuild', async (c) => {
   const pm = getRootPreviewManager()
-  const result = await pm.restart()
-  return c.json(result)
+  return c.json(await restartPreview(pm, c))
 })
 
 // Watcher pause/resume — used by `shogo push` to run prisma generate + db
@@ -4454,9 +4571,13 @@ app.post('/templates/copy', async (c) => {
     console.log(`[templates/copy] Prisma schema left as-is (Prisma 7.x adapter mode)`)
 
     // Rewrite db.tsx to use @prisma/adapter-libsql for SQLite
-    // (templates ship with PrismaPg adapter but run on SQLite in the runtime)
+    // (templates ship with PrismaPg adapter but run on SQLite in the runtime),
+    // but only when the project is NOT already on Postgres: a published pod whose
+    // DATABASE_URL points at projects-pg must keep its Postgres adapter (SHO-551 B).
+    const projectDatabaseUrl = (process.env.DATABASE_URL ?? '').trim()
+    const isPostgresDatabaseUrl = /^postgres(ql)?:\/\//.test(projectDatabaseUrl)
     const dbTsxPath = join(projectDir, 'src', 'lib', 'db.tsx')
-    if (existsSync(dbTsxPath)) {
+    if (existsSync(dbTsxPath) && !isPostgresDatabaseUrl) {
       const SQLITE_DB_TSX = `import { PrismaLibSql } from '@prisma/adapter-libsql'
 import { PrismaClient } from '../generated/prisma/client'
 
@@ -5301,7 +5422,7 @@ app.post('/agent/workspace/reindex', async (c) => {
 })
 
 // Tool catalog and search — powers the "Tools" tab in the web UI
-import { MCP_CATALOG, MCP_CATEGORIES, isMcpServerAllowed, getPreinstalledPackages } from './mcp-catalog'
+import { MCP_CATALOG, MCP_CATEGORIES, isMcpServerAllowed } from './mcp-catalog'
 import { isComposioEnabled, findComposioToolkit, initComposioSession, registerToolkitProxyTools } from './composio'
 import { parseAccountContext } from './account-context'
 
@@ -5531,21 +5652,22 @@ app.post('/agent/mcp-servers/toggle', async (c) => {
     env?: Record<string, string>
   }
 
-  const entry = MCP_CATALOG.find((e) => e.id === serverId)
-  if (!entry || !isMcpServerAllowed(serverId)) {
-    const allowed = getPreinstalledPackages().map(e => e.id).join(', ')
-    return c.json({ error: `MCP server "${serverId}" is not available. Only preinstalled servers are supported: ${allowed}` }, 400)
-  }
-
   const configPath = join(WORKSPACE_DIR, 'config.json')
   let config: Record<string, any> = {}
   if (existsSync(configPath)) {
     config = JSON.parse(readFileSync(configPath, 'utf-8'))
   }
-
   config.mcpServers = config.mcpServers || {}
 
   if (enabled) {
+    const entry = MCP_CATALOG.find((e) => e.id === serverId)
+    if (!entry) {
+      return c.json({ error: `MCP server "${serverId}" is not in the catalog. Available servers: ${MCP_CATALOG.map(e => e.id).join(', ')}.` }, 400)
+    }
+    if (!isMcpServerAllowed(serverId)) {
+      return c.json({ error: `MCP server "${serverId}" needs local (desktop) mode and cannot run in this environment.` }, 400)
+    }
+
     const args = [entry.package, ...entry.defaultArgs]
     const mergedEnv: Record<string, string> = { ...env }
 
@@ -5565,7 +5687,10 @@ app.post('/agent/mcp-servers/toggle', async (c) => {
       ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
     }
   } else {
-    delete config.mcpServers[entry.id]
+    // Disabling works for any id, including one the catalog has since dropped
+    // (the old `fetch` server, SHO-653) — removing it from config.json is the
+    // whole point.
+    delete config.mcpServers[serverId]
   }
 
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
@@ -5771,9 +5896,11 @@ app.post('/agent/tools/install', async (c) => {
   }
 
   const catalogEntry = MCP_CATALOG.find((e) => e.id === id)
-  if (!catalogEntry || !isMcpServerAllowed(id)) {
-    const allowed = getPreinstalledPackages().map(e => e.id).join(', ')
-    return c.json({ error: `MCP server "${id}" is not available. Only preinstalled servers are supported: ${allowed}` }, 400)
+  if (!catalogEntry) {
+    return c.json({ error: `MCP server "${id}" is not in the catalog. Available servers: ${MCP_CATALOG.map(e => e.id).join(', ')}.` }, 400)
+  }
+  if (!isMcpServerAllowed(id)) {
+    return c.json({ error: `MCP server "${id}" needs local (desktop) mode and cannot run in this environment.` }, 400)
   }
 
   try {
@@ -6204,7 +6331,7 @@ app.get('/agent/ports/listening', async (c) => {
     stoppedByUserProjects.delete(projectId)
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
-    return c.json(await pm.restart())
+    return c.json(await restartPreview(pm, c))
   })
 
   app.post('/p/:projectId/preview/stop', (c) => {
@@ -6644,6 +6771,31 @@ app.post('/agent/published-data/suspend', (c) => {
 })
 
 /**
+ * Upload this pod's writable state NOW instead of at the next sync interval
+ * (§G3). The publish flow calls it inside a write freeze, so the archive it is
+ * about to seed Postgres from holds the last write the SQLite site accepted —
+ * without it, up to `PUBLISHED_DATA_SYNC_INTERVAL` (30 s) of real writes stay on
+ * a pod that the new revision replaces.
+ *
+ * `flushed: false, unchanged: true` is a success: the archive already holds this
+ * pod's current bytes, so there is nothing newer to wait for.
+ */
+app.post('/agent/published-data/flush', async (c) => {
+  if (!IS_PUBLISHED_MODE) {
+    return c.json({ error: 'not_published_mode', message: 'Only server-backed published pods can be flushed' }, 400)
+  }
+  if (!publishedDataSyncInstance) {
+    return c.json({ ok: true, flushed: false, unchanged: true })
+  }
+  try {
+    const flushed = await publishedDataSyncInstance.flush()
+    return c.json({ ok: true, flushed, unchanged: !flushed })
+  } catch (err: any) {
+    return c.json({ error: 'flush_failed', message: err?.message ?? String(err) }, 500)
+  }
+})
+
+/**
  * Whitespace-insensitive fingerprint of `prisma/schema.prisma`, used by the
  * publish flow to detect dev<->published schema drift before pushing the dev
  * database onto the live app (pushing a newer-schema DB onto older published
@@ -6813,6 +6965,11 @@ app.post('/agent/published-schema', async (c) => {
       transformed: result.schema.transformed,
     },
     seed: result.seed,
+    // Where the seed's rows came from. The API REQUIRES this to be `archive`
+    // when it sent `seedArchive`: a runtime that predates SHO-514 ignores the
+    // archive and seeds from the builder's `prisma/dev.db`, and the API has no
+    // other way to tell that from a successful switchover (SHO-541).
+    ...(result.seedSource ? { seedSource: result.seedSource } : {}),
   })
 })
 
@@ -8269,6 +8426,14 @@ void installRuntimeJobGuard().then((armed) => {
 // Start Server
 // =============================================================================
 
+// The registry (what apps/api sizes pods from) and the on-disk stack.json
+// files (what this runtime reads to pick a dev server) must agree. Nothing
+// called this check until SHO-655, which is how Desktop shipped several
+// releases with no `tech-stacks/` at all: every stack silently resolved to
+// the Vite default and Astro/Remotion projects could not preview or publish.
+// Warn only — a packaging bug must not stop the runtime from booting.
+warnOnTechStackDrift(TECH_STACK_REGISTRY)
+
 if (state.isPoolMode && !state.poolAssigned && process.env.SHOGO_POOL_SKIP_PRESEED === '1') {
   // Host warm pool (desktop): the API seeds the project workspace and installs
   // its dependencies before /pool/assign hands the directory over, so the
@@ -8385,6 +8550,10 @@ function isAuthedForPortBridge(req: Request): boolean {
 if (process.env.SHOGO_PERF_LOG === '1') {
   logTiming('server-export-evaluated')
 }
+
+// `.tmp` hygiene (SHO-607): prune stale agent worktrees off the readiness
+// path — first sweep 10 min after boot, then every 6 h, only while idle.
+if (!IS_PUBLISHED_MODE) scheduleTmpHygiene()
 
 export default {
   port: PORT,
@@ -8509,5 +8678,9 @@ export default {
   // is therefore the looser of the two limits and exists to refuse something
   // absurd; a project that genuinely cannot fit fails at extraction with a
   // legible ENOSPC instead.
-  maxRequestBodySize: 4 * 1024 * 1024 * 1024,
+  //
+  // Local mode has no upload ceiling at all (SHO-627): the bytes land on the
+  // user's own disk, and the chat-attachment route streams them straight to a
+  // file, so nothing here needs the 4 GB stop. See `request-body-limit.ts`.
+  maxRequestBodySize: maxRequestBodyBytes(),
 }

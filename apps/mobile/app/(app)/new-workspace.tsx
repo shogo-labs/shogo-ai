@@ -33,7 +33,7 @@ import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import { usePooledWorkspaceCreation } from '../../hooks/usePooledWorkspaceCreation'
 import { api } from '../../lib/api'
 import { getRewardfulReferral } from '../../lib/rewardful'
-import { trackInitiateCheckout, trackPurchase } from '../../lib/tracking'
+import { trackInitiateCheckout, trackPurchase, trackTrialStart } from '../../lib/tracking'
 import {
   PLAN_PRICING,
   SEAT_INCLUDED_USD,
@@ -141,15 +141,21 @@ export default function NewWorkspacePage() {
                 try {
                   const verifyResult = await api.verifyCheckout(http, sessionId)
                   console.log('[NewWorkspace] verify result:', verifyResult)
-                  trackPurchase({
-                    planId: verifyResult.planId,
-                    billingInterval: verifyResult.billingInterval ?? billingInterval,
-                    seats: verifyResult.seats ?? safeSeats,
-                    value: verifyResult.amountPaid,
-                    currency: verifyResult.currency,
-                    workspaceId: verifyResult.workspaceId ?? wsId ?? undefined,
-                    sessionId,
-                  })
+                  // A $0 trial reports StartTrial, a paid checkout reports Purchase —
+                  // one revenue event per sale, never both (SHO-635).
+                  if (verifyResult.trialing || verifyResult.amountPaid === 0) {
+                    trackTrialStart({ planId: verifyResult.planId, currency: verifyResult.currency, sessionId })
+                  } else {
+                    trackPurchase({
+                      planId: verifyResult.planId,
+                      billingInterval: verifyResult.billingInterval ?? billingInterval,
+                      seats: verifyResult.seats ?? safeSeats,
+                      value: verifyResult.amountPaid,
+                      currency: verifyResult.currency,
+                      workspaceId: verifyResult.workspaceId ?? wsId ?? undefined,
+                      sessionId,
+                    })
+                  }
                 } catch (verifyErr) {
                   console.warn('[NewWorkspace] verify failed (webhook will handle):', verifyErr)
                 }

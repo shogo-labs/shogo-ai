@@ -10,8 +10,9 @@ import { Image, Modal, Platform, Pressable, Text, TextInput, View } from 'react-
 import { createPortal } from 'react-dom'
 import { useRouter } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
-import { AlarmClock, AlertCircle, Bookmark, Check, CircleDot, ClipboardCopy, CornerDownRight, FileText, Headphones, KanbanSquare, Link2, Loader2, MessageSquare, MoreHorizontal, NotebookPen, Pencil, Pin, SmilePlus, Trash2, UserPlus } from 'lucide-react-native'
+import { AlarmClock, AlertCircle, Bookmark, Check, CircleDot, ClipboardCopy, CornerDownRight, FileText, Headphones, KanbanSquare, Link2, Loader2, MessageSquare, MoreHorizontal, NotebookPen, Pencil, Pin, SmilePlus, Trash2, UserMinus, UserPlus } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
+import { Toast, ToastTitle, useToast } from '../ui/toast'
 import { ChatMarkdown } from '../chat/ChatMarkdown'
 import type { MentionTarget } from '../chat/file-links'
 import { SidebarContextMenu, type SidebarMenuEntry, type SidebarMenuItem } from '../layout/SidebarContextMenu'
@@ -30,7 +31,8 @@ import { extractMessageQuotes } from '../../lib/message-quotes'
 import { previewOptOutMatcher } from '../../lib/link-preview-consent'
 import { MessageQuoteCards } from './MessageQuoteCard'
 import { activityTarget } from '../../lib/activity-target'
-import { formatFullTime, formatShortTime, formatTime } from '../../lib/team-chat-time'
+import { formatFullTime, rowShortTimeLabel, rowTimeLabel } from '../../lib/team-chat-time'
+import { useStreamingEntry } from '../../lib/team-chat-streaming'
 import { EmojiPicker } from './EmojiPicker'
 import { AgentAvatar } from './AgentAvatar'
 import { ShogoAvatar } from './ShogoAvatar'
@@ -810,7 +812,12 @@ function MessageEditForm({ message, names, mentionables, channelMemberIds, isWeb
 
 function MessageRowImpl(props: MessageRowProps) {
   const router = useRouter()
-  const { message, grouped, me, names, streaming, canManage, inThread } = props
+  const { message, grouped, me, names, canManage, inThread } = props
+  // A live reply is subscribed per message id, so a delta re-renders this row
+  // and not the channel. The prop is the fallback for callers that hand it over
+  // directly (thread views, tests).
+  const streamed = useStreamingEntry(message.id)
+  const streaming = streamed ?? props.streaming
   const { hovered, hoverIn, hoverOut } = useRowHover()
   const [pickerOpen, setPickerOpen] = useState(false)
   // Web anchor for the picker; null means "no button rect" (e.g. opened from the
@@ -823,6 +830,7 @@ function MessageRowImpl(props: MessageRowProps) {
   const active = hovered || !!menu || pickerOpen
   const [editing, setEditing] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
+  const toast = useToast()
   const saved = useIsSaved(message.id)
   const customEmoji = useCustomEmoji()
   const jumboSize = Math.round(bodyTextSize(useMobileWorkspaceChrome()) * JUMBO_EMOJI_SCALE)
@@ -917,7 +925,37 @@ function MessageRowImpl(props: MessageRowProps) {
   }
   const markUnread = props.onMarkUnread && !inThread && !message.threadRootId ? () => props.onMarkUnread!(message) : null
   const pin = () => void api.pin(message.id, !message.pinned).catch(() => {})
-  const save = () => void toggleSaved(message.id, !saved).catch(() => {})
+  /**
+   * Saving left only a badge on the message, so a save looked like it went
+   * nowhere. Say where it went, and let the toast open the list.
+   */
+  const save = () => {
+    const next = !saved
+    void toggleSaved(message.id, next)
+      .then(() => {
+        if (!next) return
+        toast.show({
+          id: 'saved-to-later',
+          placement: 'top',
+          duration: 6000,
+          render: ({ id }: { id: string }) => (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="View saved messages"
+              onPress={() => {
+                toast.close(id)
+                router.push('/(app)/c/later' as any)
+              }}
+            >
+              <Toast nativeID={id} variant="solid" action="success">
+                <ToastTitle>Saved · View Later</ToastTitle>
+              </Toast>
+            </Pressable>
+          ),
+        })
+      })
+      .catch(() => {})
+  }
   const remind = (at: Date) => {
     if (!props.workspaceId) return
     void api.createReminder(props.workspaceId, { messageId: message.id, remindAt: at.toISOString() }).catch(() => {})
@@ -1035,7 +1073,7 @@ function MessageRowImpl(props: MessageRowProps) {
   // "Hey Shogo" in a huddle: the request, with the transcript the agent was given behind a toggle.
   const wakeBlock = huddleWakeBlockOf(message.blocks)
   if (message.authorType === 'system' && wakeBlock) {
-    return <HuddleWakeNote block={wakeBlock} createdAt={formatTime(message.createdAt)} />
+    return <HuddleWakeNote block={wakeBlock} createdAt={rowTimeLabel(message.createdAt)} />
   }
 
   // A huddle's notes: the summary the meeting pipeline wrote, with the transcript behind it.
@@ -1055,7 +1093,7 @@ function MessageRowImpl(props: MessageRowProps) {
               {deleted ? 'Huddle notes deleted' : notesBlock.title || 'Huddle notes'}
             </Text>
             <TimeTooltip iso={message.createdAt}>
-              {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{formatTime(message.createdAt)}</Text>}
+              {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{rowTimeLabel(message.createdAt)}</Text>}
             </TimeTooltip>
           </View>
           {deleted ? null : (
@@ -1098,7 +1136,7 @@ function MessageRowImpl(props: MessageRowProps) {
           <Text className="text-[11px] font-medium text-foreground">Notes</Text>
         </Pressable>
         <TimeTooltip iso={message.createdAt}>
-          {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{formatTime(message.createdAt)}</Text>}
+          {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{rowTimeLabel(message.createdAt)}</Text>}
         </TimeTooltip>
       </View>
     )
@@ -1159,7 +1197,7 @@ function MessageRowImpl(props: MessageRowProps) {
           </Pressable>
         ) : (
           <TimeTooltip iso={message.createdAt}>
-            {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{formatTime(message.createdAt)}</Text>}
+            {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{rowTimeLabel(message.createdAt)}</Text>}
           </TimeTooltip>
         )}
       </Pressable>
@@ -1167,15 +1205,21 @@ function MessageRowImpl(props: MessageRowProps) {
   }
 
   if (message.authorType === 'system' && message.blocks?.type === 'membership') {
+    // The same line records both directions: an add, or somebody taken off the
+    // list (removed, or gone by their own leave). The icon is the only thing
+    // that has to tell them apart.
+    const gone = Array.isArray(message.blocks.removedUserIds) || Array.isArray(message.blocks.leftUserIds)
     return (
       <View
         accessibilityLabel={`Channel update: ${message.text}`}
         className="flex-row items-center gap-2 px-4 py-1.5"
       >
-        <UserPlus size={13} className="text-muted-foreground" />
+        {gone
+          ? <UserMinus size={13} className="text-muted-foreground" />
+          : <UserPlus size={13} className="text-muted-foreground" />}
         <Text className="min-w-0 flex-1 text-xs text-muted-foreground">{message.text}</Text>
         <TimeTooltip iso={message.createdAt}>
-          {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{formatTime(message.createdAt)}</Text>}
+          {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{rowTimeLabel(message.createdAt)}</Text>}
         </TimeTooltip>
       </View>
     )
@@ -1212,7 +1256,7 @@ function MessageRowImpl(props: MessageRowProps) {
             <TimeTooltip iso={message.createdAt} align="start">
               {(h) => (
                 <Text numberOfLines={1} className={cn('pt-1 text-[10px] text-muted-foreground', h && 'underline')}>
-                  {formatShortTime(message.createdAt)}
+                  {rowShortTimeLabel(message.createdAt)}
                 </Text>
               )}
             </TimeTooltip>
@@ -1248,7 +1292,7 @@ function MessageRowImpl(props: MessageRowProps) {
               </View>
             ) : null}
             <TimeTooltip iso={message.createdAt}>
-              {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{formatTime(message.createdAt)}</Text>}
+              {(h) => <Text className={cn('text-[11px] text-muted-foreground', h && 'underline')}>{rowTimeLabel(message.createdAt)}</Text>}
             </TimeTooltip>
           </View>
         )}
@@ -1520,7 +1564,7 @@ function MessageRowImpl(props: MessageRowProps) {
               {message.replyCount} {message.replyCount === 1 ? 'reply' : 'replies'}
             </Text>
             {message.lastReplyAt && (
-              <Text className="text-[11px] text-muted-foreground">Last reply {formatTime(message.lastReplyAt)}</Text>
+              <Text className="text-[11px] text-muted-foreground">Last reply {rowTimeLabel(message.lastReplyAt!)}</Text>
             )}
           </Pressable>
         )}

@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { prisma } from '../lib/prisma'
 import { homeRegionWorkspaceWhere } from '../lib/region'
 import { publishTurnState } from './chat-turn-state.service'
-import { MAX_WAKE_ATTEMPTS, taskWakeBodyResetsRun, taskWakeIdsFromBody, WAKE_PAUSED, WAKE_PAUSED_MARKERS, WAKE_WORKSPACE_PAUSED, type WakeRelease } from './background-tasks.service'
+import { formatTaskNote, getTask, MAX_WAKE_ATTEMPTS, taskWakeBodyIsAlone, taskWakeBodyResetsRun, taskWakeIdsFromBody, WAKE_PAUSED, WAKE_PAUSED_MARKERS, WAKE_WORKSPACE_PAUSED, type WakeRelease } from './background-tasks.service'
 
 /** Well above TURN_REATTACH_AFTER_MS, so the reattach job gets to a dead tracker's turn first. */
 const ACTIVE_TURN_STALE_AFTER_MS = 10 * 60 * 1000
@@ -38,6 +38,19 @@ export const STALE_CLOSED_CARD_WAKE_MS = 30 * 60 * 1000
  */
 export const MAX_WAKES_PER_AGENT_PER_TICK = 2
 export const MAX_WAKES_PER_TICK = 8
+
+/**
+ * What one wake turn may carry when the drain merges the updates waiting behind
+ * the row it claimed: this many tasks, and this much of their text. Anything
+ * left over stays queued and runs in the next turn, which the turn-end drain
+ * starts as soon as this one ends.
+ *
+ * The point is cost, not throughput: each wake turn reloads the whole prompt and
+ * history, so three updates that were already waiting behind a wake must ride in
+ * the same turn instead of paying for three (SHO-604, measured 16% of wake turns).
+ */
+export const MAX_BATCHED_WAKE_TASKS = 10
+export const MAX_BATCHED_WAKE_CHARS = 20_000
 
 const WAKE_STALE = 'stale'
 
@@ -139,6 +152,22 @@ function parseJson<T>(value: string | null | undefined, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+/**
+ * Where a row sits in the queue the claim reads (`position asc, createdAt asc`,
+ * then id as a tie-break so two rows can never rank equal).
+ */
+function queueRank(row: { position?: number | null; createdAt?: Date | string | null; id: string }): [number, number, string] {
+  return [row.position ?? 0, row.createdAt ? new Date(row.createdAt).getTime() : 0, row.id]
+}
+
+function compareRank(a: [number, number, string], b: [number, number, string]): number {
+  for (let index = 0; index < a.length; index++) {
+    if (a[index] === b[index]) continue
+    return (a[index] as number) < (b[index] as number) ? -1 : 1
+  }
+  return 0
 }
 
 async function consumeResponse(response: Response): Promise<void> {
@@ -413,6 +442,16 @@ function taskWakeIds(row: QueueRow): string[] {
   return taskWakeIdsFromBody(row.body)
 }
 
+/** The task rows a wake row is about: what `consumed` and the pause cap read. */
+async function taskRowsForWake(row: QueueRow): Promise<Array<{ consumed: boolean; source: string }>> {
+  const ids = taskWakeIds(row)
+  if (!ids.length) return []
+  return prisma.backgroundTask.findMany({
+    where: { id: { in: ids } },
+    select: { consumed: true, source: true },
+  })
+}
+
 /**
  * Why a queued task wake should not run: every task in it was already seen
  * (`consumed`), or the session has auto-woken too many times in a row. Either
@@ -423,15 +462,9 @@ function taskWakeIds(row: QueueRow): string[] {
  */
 async function taskWakeSkipReason(row: QueueRow): Promise<'consumed' | string | null> {
   const ids = taskWakeIds(row)
-  let cardsOnly = false
-  if (ids.length) {
-    const tasks: Array<{ consumed: boolean; source: string }> = await (prisma as any).backgroundTask.findMany({
-      where: { id: { in: ids } },
-      select: { consumed: true, source: true },
-    })
-    if (!tasks.some((t) => !t.consumed)) return 'consumed'
-    cardsOnly = tasks.every((t) => t.source === 'work_item')
-  }
+  const tasks = await taskRowsForWake(row)
+  if (ids.length && !tasks.some((t) => !t.consumed)) return 'consumed'
+  const cardsOnly = ids.length > 0 && tasks.every((t) => t.source === 'work_item')
   if (taskWakeBodyResetsRun(row.body)) return null
   // A workspace-wide pause holds every automatic wake — task updates, schedules,
   // card hand-offs, team-chat tags. A person's own message is not a
@@ -606,9 +639,10 @@ async function settleSkippedWake(row: QueueRow, skip: string): Promise<string> {
   }
   if (skip === WAKE_STALE) {
     // Seen-by-expiry: the sweep must not queue it again, and a live card watch
-    // keeps listening for the next milestone (`consumeTasks` leaves it running).
-    const { consumeTasks } = await import('./background-tasks.service')
-    await consumeTasks(taskWakeIds(row)).catch(() => 0)
+    // goes back to listening for the next milestone (`deliveredTaskWake` consumes
+    // the update and re-arms the watch).
+    const { deliveredTaskWake } = await import('./background-tasks.service')
+    await deliveredTaskWake(taskWakeIds(row)).catch(() => 0)
     await (prisma as any).chatQueuedMessage.delete({ where: { id: row.id } }).catch(() => {})
     console.log(`[ChatQueue] Dropped stale task wake ${row.id} for session ${row.sessionId}`)
     return 'This update is too old to start a turn for'
@@ -625,7 +659,9 @@ async function settleSkippedWake(row: QueueRow, skip: string): Promise<string> {
 /**
  * The oldest row of a session that may actually run: wakes whose tasks the
  * agent already saw (a turn started in between) are dropped, and a paused one
- * is held so it survives the pause without being retried while it lasts.
+ * is held so it survives the pause without being retried while it lasts. The
+ * wake that survives then takes the wakes queued behind it into its turn
+ * (`absorbFollowingWakes`), so an idle session pays one turn for the batch.
  */
 async function claimNextDispatchableRow(chatSessionId: string): Promise<QueueRow | null> {
   let row = await claimNext(chatSessionId)
@@ -635,7 +671,7 @@ async function claimNextDispatchableRow(chatSessionId: string): Promise<QueueRow
     await settleSkippedWake(row, skip)
     row = await claimNext(chatSessionId)
   }
-  return row
+  return row ? await absorbFollowingWakes(row) : null
 }
 
 /**
@@ -654,6 +690,163 @@ async function claimRow(chatSessionId: string, rowId: string): Promise<QueueRow 
   })
   if (claimed.count !== 1) return null
   return candidate as QueueRow
+}
+
+/**
+ * Merge the wakes waiting behind a claimed one into its turn (SHO-604).
+ *
+ * Each finished task still queues its own row (retry, stale-drop, release and
+ * the UI chip all stay per task), but a session that has been idle since a wake
+ * no longer pays one full prompt + history reload per row: the rows sitting at
+ * the head of the queue ride in the turn the first one starts.
+ *
+ * The turn's text is rendered from the task rows as they are **now** (SHO-369),
+ * not from the rows as they were queued: a milestone that landed after queueing
+ * (QA → Done) is in the note the agent reads. One task contributes exactly one
+ * block however many rows mention it — a duplicate row for a task already in
+ * the turn is dropped, which is also how a pre-upgrade backlog of hundreds of
+ * copies of one card collapses into a single update.
+ *
+ * The merge takes only `task_notification` rows, in queue order, and stops at:
+ * - anything a person queued (a wake must never swallow or overtake a message),
+ * - a row marked `wake: "alone"` (that task asked for a turn of its own), and
+ * - `MAX_BATCHED_WAKE_TASKS` / `MAX_BATCHED_WAKE_CHARS`; the rest runs next turn.
+ *
+ * A candidate the agent already saw (`consumed`) or that is too old to act on is
+ * dropped on the same path the head would have taken, so it is neither delivered
+ * nor left behind to be absorbed again.
+ */
+async function absorbFollowingWakes(head: QueueRow): Promise<QueueRow> {
+  if (head.kind !== 'task_notification') return head
+  if (taskWakeBodyIsAlone(head.body)) return head
+
+  const pending = await prisma.chatQueuedMessage.findMany({
+    where: { sessionId: head.sessionId, status: 'pending' },
+    orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+    take: 100,
+  })
+  const headRank = queueRank(head)
+  const candidates = pending.filter((row) => compareRank(queueRank(row), headRank) > 0)
+
+  const headIds = [...new Set(taskWakeIds(head))]
+  if (!headIds.length) return head
+
+  // The text each id had in the queue, for a task row that is gone by now.
+  const queuedText = new Map<string, string>()
+  for (const row of [head, ...candidates]) {
+    for (const id of taskWakeIds(row)) if (!queuedText.has(id)) queuedText.set(id, row.content)
+  }
+  const blocks = new Map<string, string>()
+  const blockOf = async (id: string): Promise<string> => {
+    const cached = blocks.get(id)
+    if (cached !== undefined) return cached
+    const task = await getTask(id)
+    const text = task ? formatTaskNote(task) : (queuedText.get(id) ?? '')
+    blocks.set(id, text)
+    return text
+  }
+
+  const finalIds = [...headIds]
+  const proposals: QueueRow[] = []
+  let chars = 0
+  for (const id of finalIds) chars += (await blockOf(id)).length + 2
+
+  for (const row of candidates) {
+    if (row.kind !== 'task_notification') break
+    if (taskWakeBodyIsAlone(row.body)) break
+    const ids = taskWakeIds(row)
+    const fresh = ids.filter((id) => !finalIds.includes(id))
+    if (ids.length && !fresh.length) {
+      // The same task again, already in this turn: one block, not two.
+      await settleSkippedWake(row, 'consumed')
+      continue
+    }
+    if (ids.length) {
+      const tasks = await taskRowsForWake(row)
+      if (!tasks.some((t) => !t.consumed)) {
+        await settleSkippedWake(row, 'consumed')
+        continue
+      }
+    }
+    if (await isStaleWake(row)) {
+      await settleSkippedWake(row, WAKE_STALE)
+      continue
+    }
+    if (finalIds.length + fresh.length > MAX_BATCHED_WAKE_TASKS) break
+    let added = 0
+    for (const id of fresh) added += (await blockOf(id)).length + 2
+    if (chars + added > MAX_BATCHED_WAKE_CHARS) break
+    chars += added
+    finalIds.push(...fresh)
+    proposals.push(row)
+  }
+
+  // One [Task update] block per task, in finish order, and one row for the turn.
+  const content = (await Promise.all(finalIds.map(blockOf))).join('\n\n')
+
+  // A backlog stacked before the upgrade is deeper than one page of candidates:
+  // every pending row that only repeats a task already in this turn is dropped,
+  // however many there are (SHO-369). A row carrying a task this turn does not
+  // cover is left alone — it is somebody's next update.
+  for (let page = 0; page < 8; page++) {
+    const rest: Array<{ id: string; body: string | null; position: number | null; createdAt: Date | null }> =
+      await prisma.chatQueuedMessage.findMany({
+        where: { sessionId: head.sessionId, status: 'pending', kind: 'task_notification' },
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+        take: 500,
+        select: { id: true, body: true, position: true, createdAt: true },
+      })
+    const repeats = rest.filter((row) => {
+      if (compareRank(queueRank(row), headRank) <= 0) return false
+      if (taskWakeBodyIsAlone(row.body)) return false
+      const ids = taskWakeIdsFromBody(row.body)
+      return ids.length > 0 && ids.every((id) => finalIds.includes(id))
+    })
+    if (!repeats.length) break
+    await prisma.chatQueuedMessage
+      .deleteMany({ where: { id: { in: repeats.map((row) => row.id) }, status: 'pending' } })
+      .catch(() => null)
+  }
+
+  // Claiming the followers and rewriting the head is one transaction: a row that
+  // another starter took in the meantime is simply not part of this turn, and a
+  // head that stopped being ours rolls the claims back instead of leaving their
+  // updates in no row at all.
+  type Merged = { content: string; parts: string; body: string; count: number } | null
+  let merged: Merged = null
+  try {
+    merged = await prisma.$transaction(async (tx): Promise<Merged> => {
+      const taken: QueueRow[] = []
+      for (const proposal of proposals) {
+        const deleted = await tx.chatQueuedMessage.deleteMany({
+          where: { id: proposal.id, sessionId: head.sessionId, status: 'pending' },
+        })
+        if (deleted?.count === 1) taken.push(proposal)
+      }
+      if (!taken.length && content === head.content) return null
+      const resetsRun = taskWakeBodyResetsRun(head.body) || taken.some((row) => taskWakeBodyResetsRun(row.body))
+      const taskNotification = { taskIds: finalIds, ...(resetsRun ? { wakeRunReset: true } : {}) }
+      const parts = JSON.stringify([
+        { type: 'text', text: content },
+        { type: 'data-task-notification', data: taskNotification },
+      ])
+      const body = JSON.stringify({ ...parseJson<QueueBody>(head.body, {}), text: content, taskNotification })
+      const updated = await tx.chatQueuedMessage.updateMany({
+        where: { id: head.id, sessionId: head.sessionId, status: 'dispatching' },
+        data: { content, parts, body },
+      })
+      if (updated?.count !== 1) throw new Error('wake row is no longer dispatching')
+      return { content, parts, body, count: taken.length }
+    })
+  } catch (err: any) {
+    console.warn(`[ChatQueue] Could not merge wakes into ${head.id}:`, err?.message ?? err)
+    return head
+  }
+  if (!merged) return head
+  if (merged.count) {
+    console.log(`[ChatQueue] Wake ${head.id} carries ${merged.count + 1} update rows in one turn for session ${head.sessionId}`)
+  }
+  return { ...head, content: merged.content, parts: merged.parts, body: merged.body }
 }
 
 /**
@@ -686,9 +879,11 @@ async function startClaimedRow(row: QueueRow): Promise<QueueRowOutcome> {
     // was part of the turn that just started, and leaving it unconsumed lets the
     // next release queue it again for work the session has already been told
     // about (the repeat every sweep tick that reads as an empty-reply loop).
+    // Consuming is also what lets a card watch arm again (SHO-369): it must not
+    // go back to watching before this update is out of the queue.
     if (row.kind === 'task_notification') {
-      const { consumeTasks } = await import('./background-tasks.service')
-      await consumeTasks(taskWakeIds(row)).catch(() => {})
+      const { deliveredTaskWake } = await import('./background-tasks.service')
+      await deliveredTaskWake(taskWakeIds(row)).catch(() => {})
     }
     await (prisma as any).chatQueuedMessage.delete({ where: { id: row.id } })
     // A wake landed (or a person's message went through): the pause is over.
@@ -807,6 +1002,9 @@ export async function dispatchQueuedRow(chatSessionId: string, rowId: string): P
     if (row.kind === 'task_notification') {
       const skip = await taskWakeSkipReason(row)
       if (skip) return { started: false, rowId, error: await settleSkippedWake(row, skip) }
+      // A person starting a wake now still gets one turn for everything that
+      // was already waiting behind it (SHO-604).
+      return startClaimedRow(await absorbFollowingWakes(row))
     }
     return startClaimedRow(row)
   }

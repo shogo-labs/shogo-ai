@@ -145,6 +145,13 @@ interface BillingSession {
   workspaceId: string
   userId: string
   model: string
+  /**
+   * The model the user *asked* for, before any public alias (Hoshi) was
+   * swapped for the id that actually runs. Shogo credit is gated on this
+   * name — see `shogoCreditModel` at charge time (SHO-572). Null for a
+   * session whose callers never answered the question.
+   */
+  requestedModel: string | null
   inputTokens: number
   cachedInputTokens: number
   cacheWriteTokens: number
@@ -210,6 +217,7 @@ function emptySession(projectId: string, chatSessionId: string | null, workspace
     workspaceId,
     userId,
     model: 'sonnet',
+    requestedModel: null,
     inputTokens: 0,
     cachedInputTokens: 0,
     cacheWriteTokens: 0,
@@ -250,6 +258,7 @@ function parseSessionHash(
     workspaceId: hash.workspaceId,
     userId: hash.userId,
     model: hash.model || 'sonnet',
+    requestedModel: hash.requestedModel || null,
     inputTokens: Number(hash.inputTokens || 0),
     cachedInputTokens: Number(hash.cachedInputTokens || 0),
     cacheWriteTokens: Number(hash.cacheWriteTokens || 0),
@@ -295,6 +304,9 @@ if redis.call('EXISTS', KEYS[1]) == 0 then
   return 0
 end
 redis.call('HSET', KEYS[1], 'model', ARGV[1])
+if ARGV[9] ~= '' then
+  redis.call('HSET', KEYS[1], 'requestedModel', ARGV[9])
+end
 redis.call('HINCRBY', KEYS[1], 'inputTokens', ARGV[2])
 redis.call('HINCRBY', KEYS[1], 'outputTokens', ARGV[3])
 redis.call('HINCRBY', KEYS[1], 'cachedInputTokens', ARGV[4])
@@ -414,6 +426,7 @@ function accumulateUsageLocal(
   cacheWriteTokens: number,
   reasoningTokens: number,
   chatSessionId?: string | null,
+  requestedModel?: string | null,
 ): boolean {
   const session = lookupSessionLocal(projectId, chatSessionId)
   if (!session) return false
@@ -424,6 +437,7 @@ function accumulateUsageLocal(
   session.reasoningTokens += reasoningTokens
   session.requestCount += 1
   session.model = model
+  if (requestedModel) session.requestedModel = requestedModel
   session.lastActivityAt = Date.now()
   return true
 }
@@ -603,6 +617,7 @@ async function accumulateUsageRedis(
   cacheWriteTokens: number,
   reasoningTokens: number,
   chatSessionId?: string | null,
+  requestedModel?: string | null,
 ): Promise<boolean> {
   const composite = chatSessionId ? redisHashKey(sessionKey(projectId, chatSessionId)) : null
   const legacy = redisHashKey(projectId)
@@ -611,7 +626,7 @@ async function accumulateUsageRedis(
     const result = await r.eval(
       ACCUMULATE_SCRIPT, 1, key,
       model, String(inputTokens), String(outputTokens), String(cachedInputTokens), String(cacheWriteTokens),
-      String(reasoningTokens), String(now), String(REDIS_TTL_MS),
+      String(reasoningTokens), String(now), String(REDIS_TTL_MS), requestedModel ?? '',
     )
     if (result === 1) return true
   }
@@ -959,16 +974,17 @@ export async function accumulateUsage(
   cacheWriteTokens: number = 0,
   chatSessionId?: string | null,
   reasoningTokens: number = 0,
+  requestedModel?: string | null,
 ): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(accumulateUsageRedis(r, projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId))
+      return await withRedisTimeout(accumulateUsageRedis(r, projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId, requestedModel))
     } catch (err) {
       console.warn(`[BillingSession] Redis accumulateUsage failed, falling back to local map:`, (err as Error).message)
     }
   }
-  return accumulateUsageLocal(projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId)
+  return accumulateUsageLocal(projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId, requestedModel)
 }
 
 /**
@@ -1108,11 +1124,15 @@ export async function setQualitySignals(
  * Close a billing session and charge USD based on total accumulated tokens.
  * Returns the marked-up USD charged (0 if no tokens or session not found).
  *
- * When `discardPartial: true`, the session is dropped WITHOUT charging.
- * Used when the upstream stream EOF'd before the runtime emitted its
- * terminal `data-turn-complete` marker — we don't want to bill a user
- * for a half-finished turn that the auto-resuming-fetch client will
- * reconnect and finish on a subsequent request.
+ * When `discardPartial: true`, the session is dropped WITHOUT charging the
+ * user — but the provider spend is still recorded (a `refused`-source row with
+ * `billedUsd` 0 and the real `rawUsd`, see `recordUnbilledUsageEvent`).
+ * Callers use it on a stream that EOF'd before the runtime emitted its
+ * terminal `data-turn-complete` marker where the auto-resuming-fetch client
+ * reconnects and finishes the turn. Closing pops the session either way, so a
+ * resumed leg accumulates into a fresh one and cannot double-count; chat paths
+ * that own the whole turn therefore charge the partial instead of discarding
+ * it (SHO-599).
  *
  * When `bookkeeping: true`, the close is internal session-map maintenance
  * rather than a turn ending, so a zero-token close does not emit a
@@ -1246,6 +1266,44 @@ export async function closeSession(
       `(stream EOF'd before turn-complete) — ${session.inputTokens} in, ${session.outputTokens} out, ` +
       `${session.requestCount} request(s), ${session.imageGenerationCount} image(s) NOT charged.`
     )
+    // Not charging the turn must not make the provider's spend invisible: the
+    // tokens were really billed to us, so the turn gets a `refused`-source row
+    // with `billedUsd` 0 and the real cost (SHO-599).
+    const discardedTokenCost = calculateUsageCost(
+      session.inputTokens, session.outputTokens, session.model,
+      session.cachedInputTokens, session.cacheWriteTokens,
+    )
+    // A video that was actually billed is charged in its own
+    // `ai_video_generation` row just below, so counting it here too would put
+    // the same provider cost on two rows for one render. Only the video the
+    // separate charge skips stays in this row (SHO-599 QA round 1).
+    const videoChargedSeparately = session.videoBilledUsd > 0
+    const discardedRawUsd = discardedTokenCost.rawUsd + session.imageRawUsd
+      + (videoChargedSeparately ? 0 : session.videoRawUsd)
+      + session.threeDRawUsd + session.musicRawUsd
+    const discardedBilledUsd = discardedTokenCost.billedUsd + session.imageBilledUsd
+      + (videoChargedSeparately ? 0 : session.videoBilledUsd)
+      + session.threeDBilledUsd + session.musicBilledUsd
+    if (discardedRawUsd > 0) {
+      await billingService.recordUnbilledUsageEvent({
+        workspaceId: session.workspaceId,
+        projectId: session.projectId,
+        memberId: session.userId,
+        actionType: 'chat_message',
+        rawUsd: discardedRawUsd,
+        billedUsd: 0,
+        actionMetadata: {
+          model: session.model,
+          inputTokens: session.inputTokens,
+          outputTokens: session.outputTokens,
+          cachedInputTokens: session.cachedInputTokens,
+          cacheWriteTokens: session.cacheWriteTokens,
+          requestCount: session.requestCount,
+          discardedBilledUsd,
+          ...(session.chatSessionId ? { chatSessionId: session.chatSessionId } : {}),
+        },
+      }, 'discarded_partial', { discardedPartialTurn: true })
+    }
     // A finished video is not regenerated when the client retries the turn,
     // and it is too expensive to drop with the partial tokens.
     if (session.videoBilledUsd > 0) {
@@ -1332,6 +1390,14 @@ export async function closeSession(
       actionType: 'chat_message',
       rawUsd,
       billedUsd,
+      // Shogo credit may pay for the model tokens of this turn, and only those:
+      // the cap keeps it off any image/video/3D/music the turn generated, whose
+      // own debits never opt in (SHO-572). The gate is the model the user
+      // asked for — `requestedModel` — never the id a public alias (Hoshi)
+      // resolved to; `session.model` is only the fallback for a caller whose
+      // requests already carried the public name.
+      shogoCreditModel: session.requestedModel ?? session.model,
+      shogoCreditMaxUsd: tokenCost.billedUsd,
       actionMetadata: {
         inputTokens: session.inputTokens,
         cachedInputTokens: session.cachedInputTokens,

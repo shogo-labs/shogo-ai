@@ -23,6 +23,7 @@ import * as affiliateService from './services/affiliate.service'
 import * as trialService from './services/trial.service'
 import * as soloFounderService from './services/solo-founder.service'
 import * as signupCreditService from './services/signup-credit.service'
+import * as shogoCreditService from './services/shogo-credit.service'
 import {
   sendPlanUpgradedEmail,
   sendTrialEndingEmail,
@@ -57,7 +58,7 @@ import { evalOutputRoutes } from './routes/eval-outputs'
 import { projectExportImportRoutes } from './routes/project-export-import'
 import { evalAdminRoutes, evalInternalRoutes } from './routes/eval-admin'
 import { cliAuthRoutes } from './routes/cli-auth'
-import { instanceRoutes, authenticateInstanceWs, handleInstanceWsOpen, handleInstanceWsMessage, handleInstanceWsClose, startTunnelHeartbeat } from './routes/instances'
+import { instanceRoutes, authenticateInstanceWs, handleInstanceWsOpen, handleInstanceWsMessage, handleInstanceWsClose, drainInstanceTunnels, startTunnelHeartbeat } from './routes/instances'
 import { machineRoutes } from './routes/machines'
 import { remoteAuditRoutes } from './routes/remote-audit'
 import { mobilePushRoutes } from './routes/mobile-push'
@@ -94,6 +95,7 @@ export {
   trialService,
   soloFounderService,
   signupCreditService,
+  shogoCreditService,
   sendPlanUpgradedEmail,
   sendTrialEndingEmail,
   sendTrialUnavailableEmail,
@@ -139,6 +141,7 @@ export {
   handleInstanceWsOpen,
   handleInstanceWsMessage,
   handleInstanceWsClose,
+  drainInstanceTunnels,
   startTunnelHeartbeat,
   remoteAuditRoutes,
   mobilePushRoutes,

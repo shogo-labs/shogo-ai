@@ -255,6 +255,11 @@ export interface TaskEntry {
   ref?: string
   /** Where this task's work is happening, for the dock's "open the thread" action. */
   link?: TaskLink
+  /**
+   * `wake: "alone"`: this task's [Task update] gets a turn of its own instead of
+   * riding in a wake with the other updates waiting in the queue (SHO-604).
+   */
+  wakeAlone?: boolean
   /** Wake text the API formatted for this task, when it finished. */
   remoteNote?: string
   /** Absolute path of the output file, when output files are enabled. */
@@ -393,6 +398,8 @@ export interface TaskNotification {
    */
   apiTracked?: boolean
   reported?: boolean
+  /** Its wake gets a turn of its own (`wake: "alone"`), never a shared one. */
+  wakeAlone?: boolean
   /** When the task settled; a turn only injects notes that finished after it started. */
   finishedAt?: number
 }
@@ -540,7 +547,7 @@ export class TaskRegistry {
   // ---------------------------------------------------------------------------
 
   /** Register a freshly spawned shell command. */
-  register(command: string, handle: CommandHandle, opts: { title?: string; notify?: boolean; cwd?: string; link?: TaskLink; service?: boolean; name?: string } = {}): CommandEntry {
+  register(command: string, handle: CommandHandle, opts: { title?: string; notify?: boolean; cwd?: string; link?: TaskLink; service?: boolean; name?: string; wakeAlone?: boolean } = {}): CommandEntry {
     const id = newTaskId()
     let resolveDone!: () => void
     const done = new Promise<void>((r) => { resolveDone = r })
@@ -556,6 +563,7 @@ export class TaskRegistry {
       consumed: false,
       handle,
       link: opts.link,
+      wakeAlone: opts.wakeAlone || undefined,
       service: opts.service || undefined,
       serviceName: opts.name,
       done,
@@ -618,6 +626,8 @@ export class TaskRegistry {
     id?: string
     dormant?: boolean
     link?: TaskLink
+    /** Its [Task update] gets its own turn: `wake: "alone"` (SHO-604). */
+    wakeAlone?: boolean
   }): TaskHandle {
     const id = opts.id ?? newTaskId()
     let resolveDone!: () => void
@@ -635,6 +645,7 @@ export class TaskRegistry {
       backgrounded: opts.backgrounded,
       ref: opts.ref,
       link: opts.link,
+      wakeAlone: opts.wakeAlone || undefined,
       dormant: opts.dormant || undefined,
       done,
     }
@@ -669,6 +680,49 @@ export class TaskRegistry {
     if (!entry) return
     entry.ref = ref
     this.aliases.set(ref, id)
+  }
+
+  /**
+   * Re-key a task under the id the API actually holds for it.
+   *
+   * A create the API deduped answers with the row it kept, which can be an id
+   * this runtime never minted (SHO-636). Every later `get`, `cancel` and
+   * `consume` names that id, so the entry follows it; the id we asked for stays
+   * an alias so a handle the agent already has keeps resolving.
+   *
+   * Only the id-keyed maps that name a task's transport move with it. The wait
+   * bookkeeping (`pendingWaits`, `completionNotes`) captures the id it resolved
+   * when the wait started and releases under that same key, so moving it would
+   * strand the release; and an entry already sitting under `to` is left alone
+   * rather than folded, which cannot happen on the hand-off path (one chat's
+   * create) and keeps this a rename rather than a merge.
+   */
+  adoptId(from: string, to: string): void {
+    if (!from || !to || from === to) return
+    const entry = this.entries.get(from)
+    if (!entry || this.entries.has(to)) return
+    this.entries.delete(from)
+    entry.id = to
+    if (entry.runId === from) entry.runId = to
+    this.entries.set(to, entry)
+    const writer = this.writers.get(from)
+    if (writer) {
+      this.writers.delete(from)
+      this.writers.set(to, writer)
+    }
+    const client = this.clients.get(from)
+    if (client) {
+      this.clients.delete(from)
+      this.clients.set(to, client)
+    }
+    const resolver = this.resolvers.get(from)
+    if (resolver) {
+      this.resolvers.delete(from)
+      this.resolvers.set(to, resolver)
+    }
+    for (const [ref, id] of this.aliases) if (id === from) this.aliases.set(ref, to)
+    this.aliases.set(from, to)
+    this.emitChange()
   }
 
   /** Mirror an API-tracked task. Its status is refreshed through `remote`. */
@@ -883,6 +937,7 @@ export class TaskRegistry {
       remote: entry.remote,
       apiTracked: entry.apiTracked || undefined,
       reported: entry.reported || undefined,
+      wakeAlone: entry.wakeAlone || undefined,
       finishedAt: entry.finishedAt,
     }
   }

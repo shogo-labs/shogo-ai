@@ -77,6 +77,8 @@ export interface LiveVmEntry {
   dataDrive?: string
   /** Workspace drive backing path (see data-drive.ts). */
   workspaceDrive?: string
+  /** Read-only stack-cache drive this VM booted with (SHO-650), if any. */
+  stackCache?: string
   assignedAt: number
   lastTouchedAt: number
   /** Snapshot files this VM was restored from (protected from orphan reclaim). */
@@ -117,6 +119,12 @@ export interface LiveVmEntry {
   homeUntrustedReason?: string
   /** Per-member writable-state lineage for workspace runtimes. See AssignedVm.memberData. */
   memberData?: Record<string, MemberDataState>
+  /**
+   * The guest cannot snapshot this VM's database (SHO-541). Persisted so the
+   * age of the failure survives an agent restart — adopt-on-restart would
+   * otherwise reset the alert's clock every deploy.
+   */
+  dataSnapshotFailure?: { code: string; message: string; since: number; attempts: number }
   /** Mounted member ids for a workspace runtime. See AssignedVm.workspaceMemberIds. */
   workspaceMemberIds?: string[]
   /**
@@ -134,7 +142,38 @@ export interface LiveVmEntry {
   repoLinked?: boolean
   /** See AssignedVm.publishedDataLoaded. */
   publishedDataLoaded?: boolean
+  /** See AssignedVm.quarantine — survives a restart so the cap cannot reset. */
+  quarantine?: LedgerQuarantineState
+  /** See AssignedVm.openState: `'opening'` means the assign was cut off (SHO-584). */
+  openState?: 'opening' | 'ready'
+  /**
+   * See AssignedVm.userSeenSinceAssign — persisted so an adopt can tell whether
+   * a mid-open VM holds work that exists nowhere else (SHO-584).
+   */
+  userSeenSinceAssign?: boolean
+  /** See AssignedVm.repoCorruptFailure. */
+  repoCorruptFailure?: { code: string; message: string; since: number; attempts: number; retryAt: number }
+  /** See AssignedVm.rotateRetryAt / rotationBlocked (SHO-584). */
+  rotateRetryAt?: number
+  rotationBlocked?: { reason: string; since: number }
+  /** See AssignedVm.refuseCount / refusedSince / refuseRetryAt / refusalLogged. */
+  refuseCount?: number
+  refusedSince?: number
+  refuseRetryAt?: number
+  refusalLogged?: boolean
   v: 1
+}
+
+/**
+ * The `conflict/` bookkeeping shape (see quarantine.ts). Redeclared structurally
+ * so this registry file stays free of the S3/quarantine module's dependencies.
+ */
+export interface LedgerQuarantineState {
+  last?: Partial<
+    Record<'source' | 'data' | 'home' | 'repo', { size: number; sha256: string; key: string }>
+  >
+  day?: string
+  writes?: number
 }
 
 export class LiveRegistry {

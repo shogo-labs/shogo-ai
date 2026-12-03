@@ -31,6 +31,7 @@
 import type { Context } from 'hono'
 import { prisma } from './prisma'
 import { getShogoCloudUrl } from './cloud-urls'
+import { TUNNEL_SECRET_HEADER } from './tunnel-auth-secret'
 
 // ─── Auth + gate ────────────────────────────────────────────────────────────
 
@@ -280,6 +281,14 @@ const HEADER_ALLOWLIST = new Set([
   'accept-encoding',
   'accept-language',
   'cache-control',
+  // Media reads: a `<video>` asks for a byte range before it plays, re-asking
+  // with `if-range` when it seeks, and a picture re-asks with `if-none-match`.
+  // Without these the relay answered `200` with the whole file every time, so
+  // a clip could not seek and a probe over the host tunnel pulled all of it
+  // (SHO-630).
+  'range',
+  'if-range',
+  'if-none-match',
   'x-remote-control',
   'x-remote-protocol-version',
   'x-sync-version',
@@ -293,8 +302,18 @@ const HEADER_ALLOWLIST = new Set([
 
 const HEADER_PREFIX_ALLOWLIST = ['x-shogo-']
 
+/**
+ * Never forwarded to cloud, even though the `x-shogo-` prefix would allow them.
+ *
+ * `x-shogo-tunnel-secret` is this process's proof to its *own* local API
+ * (SHO-654); handing it to the cloud would let anything that can read one
+ * desktop's traffic replay it against that machine.
+ */
+const HEADER_DENYLIST = new Set([TUNNEL_SECRET_HEADER])
+
 function isAllowedHeader(name: string): boolean {
   const lower = name.toLowerCase()
+  if (HEADER_DENYLIST.has(lower)) return false
   if (HEADER_ALLOWLIST.has(lower)) return true
   return HEADER_PREFIX_ALLOWLIST.some((p) => lower.startsWith(p))
 }

@@ -162,6 +162,21 @@ describe("decideStallTrip", () => {
     expect(decision).not.toBe("stop")
   })
 
+  test("SHO-674: once turn-start has landed, an active turn reattaches on the first trip", () => {
+    // The runtime owes a `data-turn-seq` keepalive every 5 s from
+    // `data-turn-start` on, so the (short) started-stream threshold already
+    // proved the body dead — a second full window would wait on a socket that
+    // will never deliver (SHOGO-IOS-18 / ANDROID-22).
+    expect(
+      decideStallTrip({ turnStatus: "active", answered: true, turnStarted: true }),
+    ).toBe("stop-and-reattach")
+    // Pre-turn-start keeps the one-window grace it was written for: a cold pod
+    // and a large prompt build are legitimately silent.
+    expect(
+      decideStallTrip({ turnStatus: "active", answered: true, turnStarted: false }),
+    ).toBe("stay-attached")
+  })
+
   test("a turn that already ended server-side reloads history instead of stopping with a banner", () => {
     for (const turnStatus of ["completed", "failed", "aborted"] as const) {
       expect(decideStallTrip({ turnStatus, answered: true })).toBe(

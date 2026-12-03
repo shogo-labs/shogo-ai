@@ -66,15 +66,20 @@ test.describe('SHO-489 on a phone', () => {
     await signInByApi(page)
     await activateTeamWorkspace(page, seed.workspaceId)
 
-    // Hold the attachment POST so "Uploading…" stays on screen to be measured.
+    // Hold the attachment upload so "Uploading…" stays on screen to be measured.
+    // A local-mode composer streams the file as a raw-body PUT with the name in
+    // the query string (SHO-627), so match on the path, not the whole URL.
     let releaseUpload: () => void = () => {}
     const held = new Promise<void>((resolve) => {
       releaseUpload = resolve
     })
-    await page.route('**/api/conversations/*/attachments', async (route) => {
-      await held
-      await route.continue().catch(() => {})
-    })
+    await page.route(
+      (url) => /\/api\/conversations\/[^/]+\/attachments$/.test(url.pathname),
+      async (route) => {
+        await held
+        await route.continue().catch(() => {})
+      },
+    )
 
     await page.goto(`/c/${seed.channelId}`)
     const input = page.getByRole('textbox', { name: 'Message' })

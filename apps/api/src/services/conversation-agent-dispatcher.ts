@@ -58,6 +58,7 @@ import {
   type ChainLimit,
 } from './conversation-agent-chain'
 import { resolveFriendlyMentions } from './conversation-directory'
+import { agentCanSeeConversation, isAgentDm, isPeopleDm } from './conversation-agent-access'
 import { expirePendingApprovals, postApprovalCard, type ApprovalRequest } from './conversation-approvals'
 import type { AgentWork, IntegrationConnectRequest, StatusCard } from './conversation-message-kind'
 import { agentWorkOf } from './agent-work-log'
@@ -360,12 +361,24 @@ async function inWorkspace(workspaceId: string, targets: AgentTarget[]): Promise
   return targets.filter((t) => !t.projectId || allowed.has(t.projectId))
 }
 
-/** Private channels only admit agents that are members. */
+/**
+ * Private channels only admit agents that are members. A people DM has no
+ * members to check: an agent-written tag there passes only for an agent a
+ * person already let in, so one agent cannot pull another into a DM (SHO-673).
+ */
 async function allowedInConversation(conversation: any, targets: AgentTarget[]): Promise<AgentTarget[]> {
-  if (conversation.kind !== 'private' || !targets.length) return targets
-  const members = await listAgentMembers(conversation.id)
-  const keys = new Set(members.map((m: any) => agentKey({ projectId: m.projectId ?? null })))
-  return targets.filter((t) => keys.has(agentKey(t)))
+  if (!targets.length) return targets
+  if (conversation.kind === 'private') {
+    const members = await listAgentMembers(conversation.id)
+    const keys = new Set(members.map((m: any) => agentKey({ projectId: m.projectId ?? null })))
+    return targets.filter((t) => keys.has(agentKey(t)))
+  }
+  if (!isPeopleDm(conversation)) return targets
+  const allowed: AgentTarget[] = []
+  for (const target of targets) {
+    if (await agentCanSeeConversation(conversation, target.projectId)) allowed.push(target)
+  }
+  return allowed
 }
 
 async function relevanceCandidates(workspaceId: string, members: any[]): Promise<RelevanceCandidate[]> {
@@ -1150,10 +1163,6 @@ function agentName(workspaceId: string, target: AgentTarget): Promise<string> {
   return agentDisplayName(workspaceId, target.projectId)
 }
 
-function isAgentDm(conversation: any): boolean {
-  return conversation.kind === 'dm' && typeof conversation.dmKey === 'string' && conversation.dmKey.startsWith('a:')
-}
-
 /** The thread's last run for this agent: the session it used, and how it ended. */
 interface PreviousRun {
   sessionId: string
@@ -1470,6 +1479,9 @@ async function buildPrompt(args: {
       : []),
     'Reply to the latest message addressed to you. Write concise Markdown suitable for a chat message.',
     'Do real work with your tools when asked. The team sees only your final reply here; your full session is linked from it.',
+    ...(isPeopleDm(conversation)
+      ? [`You were tagged in this DM: read the earlier messages with team_chat_read (channel id ${conversation.id}) and reply in your thread.`]
+      : []),
     ...chainContext(conversation, trigger, threadRootId, chain),
     ...(history.some((m) => m.attachments?.length)
       ? ['Files attached below can be read or searched with fetch_chat_files (pass the file id); download one only when you need the raw file.']
@@ -1698,6 +1710,12 @@ export interface StreamProgress {
   text: string
   tool: string | null
   tools: Array<{ name: string; done: boolean }>
+  /**
+   * The runtime is summarizing the context before it can continue (SHO-556).
+   * The dock says "Summarizing…" instead of "Working…" while it is true: the
+   * turn has not started (or cannot continue) and no tool is running.
+   */
+  summarizing?: boolean
 }
 
 export interface StreamSummary {
@@ -1744,6 +1762,14 @@ export async function readAgentStream(
   let segments = 0
   let tool: string | null = null
   const tools: Array<{ id: string; name: string; done: boolean }> = []
+  /**
+   * The runtime is summarizing context (SHO-556). It emits
+   * `data-context-summarizing` before the summarizer calls and
+   * `data-context-summarized` when they land; the dock shows "Summarizing…"
+   * between the two. A turn that ends without the second frame simply reports
+   * `false` on its last progress update — nothing is left spinning.
+   */
+  let summarizing = false
   const connect: IntegrationConnectRequest[] = []
   let failed = false
   let error: string | undefined
@@ -1779,6 +1805,12 @@ export async function readAgentStream(
       tool = null
       const done = tools.find((t) => t.id === String(chunk.toolCallId || chunk.id)) ?? tools.find((t) => !t.done)
       if (done) done.done = true
+    } else if (type === 'data-context-summarizing') {
+      // Status only: the summarizer calls are running (SHO-556). Never
+      // persisted, so the dock is the only place it shows.
+      summarizing = true
+    } else if (type === 'data-context-summarized') {
+      summarizing = false
     } else if (type === 'data-permission-request') {
       // The agent is waiting on a person; ask in the thread. Not text, so no progress update.
       const request = chunk.data ?? chunk
@@ -1800,7 +1832,7 @@ export async function readAgentStream(
     } else {
       return
     }
-    onProgress({ text: afterTool ? '' : current, tool, tools: tools.map(({ name, done }) => ({ name, done })) })
+    onProgress({ text: afterTool ? '' : current, tool, tools: tools.map(({ name, done }) => ({ name, done })), summarizing })
   }
 
   try {

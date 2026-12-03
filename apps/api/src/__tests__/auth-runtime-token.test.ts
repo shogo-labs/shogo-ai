@@ -11,6 +11,7 @@
 
 import { describe, test, expect, mock, beforeAll, afterAll, beforeEach } from 'bun:test'
 import { Hono } from 'hono'
+import { tunnelSecretHeaders } from './helpers/tunnel-auth'
 
 const mockPrisma = {
   project: {
@@ -543,26 +544,51 @@ describe('authMiddleware — runtime-token path', () => {
     }
   })
 
-  test('tunnel headers stamp trusted tunnel auth context', async () => {
-    const { c, stored, calledNext } = makeCtx({
-      headers: {
-        'x-tunnel-auth-user-id': 'user_tunnel',
-        'x-tunnel-auth-email': 'tunnel@example.com',
-        'x-tunnel-auth-name': 'Tunnel User',
-      },
-    })
+  test('tunnel headers stamp trusted tunnel auth only on the desktop, with the tunnel secret', async () => {
+    const saved = process.env.SHOGO_LOCAL_MODE
+    process.env.SHOGO_LOCAL_MODE = 'true'
+    try {
+      const { c, stored, calledNext } = makeCtx({
+        headers: {
+          'x-tunnel-auth-user-id': 'user_tunnel',
+          'x-tunnel-auth-email': 'tunnel@example.com',
+          'x-tunnel-auth-name': 'Tunnel User',
+          ...tunnelSecretHeaders(),
+        },
+      })
 
-    await authMiddleware(c, async () => { calledNext.called = true })
+      await authMiddleware(c, async () => { calledNext.called = true })
 
-    expect(calledNext.called).toBe(true)
-    expect(stored.auth).toEqual({
-      userId: 'user_tunnel',
-      email: 'tunnel@example.com',
-      name: 'Tunnel User',
-      isAuthenticated: true,
-      tunnelAuthenticated: true,
-      via: 'tunnel',
-    })
+      expect(calledNext.called).toBe(true)
+      expect(stored.auth).toEqual({
+        userId: 'user_tunnel',
+        email: 'tunnel@example.com',
+        name: 'Tunnel User',
+        isAuthenticated: true,
+        tunnelAuthenticated: true,
+        via: 'tunnel',
+      })
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_LOCAL_MODE
+      else process.env.SHOGO_LOCAL_MODE = saved
+    }
+  })
+
+  test('tunnel headers are ignored in cloud mode even with the secret (SHO-654)', async () => {
+    const saved = process.env.SHOGO_LOCAL_MODE
+    delete process.env.SHOGO_LOCAL_MODE
+    try {
+      const { c, stored } = makeCtx({
+        headers: { 'x-tunnel-auth-user-id': 'user_tunnel', ...tunnelSecretHeaders() },
+      })
+
+      await authMiddleware(c, async () => {})
+
+      expect(stored.auth?.isAuthenticated).toBe(false)
+      expect(stored.auth?.tunnelAuthenticated).toBeUndefined()
+    } finally {
+      if (saved !== undefined) process.env.SHOGO_LOCAL_MODE = saved
+    }
   })
 
   test('session auth stamps user metadata and session errors set authError', async () => {

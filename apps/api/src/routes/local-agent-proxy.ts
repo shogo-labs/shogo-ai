@@ -6,7 +6,7 @@ import type { IRuntimeManager } from '../lib/runtime'
 import { prisma } from '../lib/prisma'
 import { resolveProjectPodUrl } from '../lib/resolve-pod-url'
 import { deriveProjectRuntimeToken } from '../lib/project-runtime-token'
-import { isChatAttachmentUpload } from '../lib/chat-attachment-upload'
+import { isFileUpload } from '../lib/chat-attachment-upload'
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -78,7 +78,13 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
       const path = c.req.path.replace(`/api/projects/${projectId}/agent-proxy`, '') || '/'
       const target = `${resolved.url.replace(/\/$/, '')}${path}${new URL(c.req.url).search}`
       const headers = new Headers()
-      for (const name of ['content-type', 'accept', 'x-chat-session-id', 'if-none-match']) {
+      // Conditional reads and media playback: the IDE asks "is this still the
+      // version I have?" with `If-None-Match`, and a player asks for a byte
+      // range before it will play or seek. A `Range` that stops here makes the
+      // runtime answer the whole file — over a paired desktop's tunnel that is
+      // one frame past the socket's limit, which drops every request for that
+      // machine (SHO-629).
+      for (const name of ['content-type', 'accept', 'x-chat-session-id', 'if-none-match', 'range', 'if-range']) {
         const value = c.req.header(name)
         if (value) headers.set(name, value)
       }
@@ -86,11 +92,13 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
         workspaceId: project.workspaceId,
       }))
 
-      // An attachment upload is a file, not a JSON document: buffer it and a
-      // large archive costs two full copies in memory before the runtime even
-      // starts writing (SHO-213). Stream it instead, and forward the declared
-      // length so the runtime can refuse an over-cap upload up front.
-      const streamUpload = isChatAttachmentUpload(c.req.method, path)
+      // A body that is a file rather than a JSON document — a chat attachment or
+      // an IDE file write — must not be buffered: a large archive costs two full
+      // copies in memory before the runtime even starts writing (SHO-213), and a
+      // local-mode IDE drop has no ceiling at all (SHO-627). Stream it instead,
+      // and forward the declared length so the runtime can refuse an over-cap
+      // upload up front.
+      const streamUpload = isFileUpload(c.req.method, path)
       if (streamUpload) {
         const declared = c.req.header('content-length')
         if (declared) headers.set('content-length', declared)

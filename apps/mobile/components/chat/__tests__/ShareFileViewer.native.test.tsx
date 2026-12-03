@@ -6,7 +6,7 @@
  * platform's own renderer — a 300 MB PDF must not be buffered to read page one
  * (SHO-388). A dead link still says the API's `code` in words.
  */
-import { afterEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { resolve } from "node:path"
 import React from "react"
 import { createReactNativeMock } from "../../../test/react-native-mock"
@@ -14,7 +14,15 @@ import * as lucideStub from "../../../test/stubs/lucide-react-native"
 
 mock.module("lucide-react-native", () => lucideStub)
 mock.module("../../../lib/agent-image-source", () => ({
+  agentThumbnailUrl: (uri: string | null) => uri,
+  useAgentImage: (uri: string | null) => ({
+    source: uri ? { uri } : null,
+    failed: false,
+    retry: () => {},
+    onImageError: () => false,
+  }),
   useAgentImageSource: (uri: string | null) => (uri ? { uri } : null),
+  getAgentImageSource: (uri: string) => ({ uri }),
 }))
 
 mock.module("react-native", () =>
@@ -65,8 +73,19 @@ mock.module(resolve(import.meta.dir, "../../../lib/attachment-download"), () => 
 const { cleanup, render, waitFor } = await import("@testing-library/react")
 const { ShareFileView } = await import("../ShareFileViewer")
 const { resolveChatAttachmentUrl } = await import("../../../lib/chat-attachment-url")
+// The viewer reads through `agentFetch` so the session rides along on native
+// (SHO-625); this suite is about bytes and probing, so it delegates to the
+// `globalThis.fetch` each test stubs.
+const { installAgentFetchMock, restoreAgentFetch } = await import("../../../test/helpers/mockAgentFetch")
 
-afterEach(cleanup)
+beforeEach(() => {
+  installAgentFetchMock((input, init) => globalThis.fetch(input as RequestInfo, init))
+})
+
+afterEach(() => {
+  cleanup()
+  restoreAgentFetch()
+})
 
 function probeResponds(body: unknown, init: ResponseInit) {
   const response = new Response(typeof body === "string" ? body : JSON.stringify(body), init)

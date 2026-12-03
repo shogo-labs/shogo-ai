@@ -208,11 +208,23 @@ function publicStreamHeaders(upstream: Response): Headers {
 async function checkBalance(
   c: Context,
   payload: ProxyTokenPayload,
+  /** The public model id the caller asked for (`hoshi-1.0`), not its backing id. */
+  requestedModel?: string | null,
 ): Promise<Response | null> {
   if (isLocalDev) return null
-  const balanceCheck = await billingService.checkUsageBalance(payload.workspaceId, 0.001, payload.userId ?? undefined)
+  // Shogo credit is Hoshi-only and opt-in (SHO-572). The public API is where an
+  // external developer calls `hoshi-1.0`, so it has to opt in on the model the
+  // caller named — the backing id that runs is never a Hoshi id.
+  const balanceCheck = await billingService.checkUsageBalance(
+    payload.workspaceId,
+    0.001,
+    payload.userId ?? undefined,
+    { shogoCredit: 'hoshi', shogoCreditModel: requestedModel },
+  )
   if (balanceCheck.ok) return null
-  const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+  const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+    shogoCreditUsd: balanceCheck.shogoCreditUsd,
+  })
   const usageLimit = await buildUsageLimitInfo(payload.workspaceId, {
     userId: payload.userId,
     source: 'public-api',
@@ -305,7 +317,7 @@ export function publicApiRoutes() {
     const publicModel = resolvePublicModelSync(publicId)
     if (!publicModel) return modelNotFound(c, publicId)
 
-    const balanceError = await checkBalance(c, payload)
+    const balanceError = await checkBalance(c, payload, publicId)
     if (balanceError) return balanceError
 
     const backingId = publicModel.backingModelId
@@ -378,8 +390,8 @@ export function publicApiRoutes() {
             request,
             apiKey,
             modelConfig,
-            (inTok, outTok, cachedTok, cacheWriteTok) =>
-              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null),
+            (inTok, outTok, cachedTok, cacheWriteTok, options) =>
+              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, 0, options, publicId),
             c.req.raw.signal,
           )
         } else {
@@ -387,8 +399,8 @@ export function publicApiRoutes() {
             request,
             apiKey,
             modelConfig,
-            (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok) =>
-              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, reasoningTok),
+            (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok, options) =>
+              recordUsage(payload, backingId, inTok, outTok, cachedTok, cacheWriteTok, null, null, reasoningTok, options, publicId),
             c.req.raw.signal,
           )
         }
@@ -421,6 +433,8 @@ export function publicApiRoutes() {
         null,
         null,
         completion.reasoningTokens,
+        undefined,
+        publicId,
       )
 
       if (result && typeof result === 'object') result.model = publicId
@@ -468,7 +482,7 @@ export function publicApiRoutes() {
     const publicModel = resolvePublicModelSync(publicId)
     if (!publicModel) return modelNotFound(c, publicId)
 
-    const balanceError = await checkBalance(c, payload)
+    const balanceError = await checkBalance(c, payload, publicId)
     if (balanceError) return balanceError
 
     const backingId = publicModel.backingModelId
@@ -586,7 +600,7 @@ export function publicApiRoutes() {
           },
           flush() {
             if (inputTokens || outputTokens || cachedInputTokens) {
-              recordUsage(payload, backingId, inputTokens, outputTokens, cachedInputTokens, 0, null)
+              recordUsage(payload, backingId, inputTokens, outputTokens, cachedInputTokens, 0, null, null, 0, undefined, publicId)
             }
           },
         })
@@ -616,6 +630,10 @@ export function publicApiRoutes() {
           cachedInput,
           0,
           null,
+          null,
+          0,
+          undefined,
+          publicId,
         )
       }
       if (result && typeof result === 'object' && typeof result.model === 'string') {

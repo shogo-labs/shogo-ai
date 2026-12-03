@@ -127,13 +127,18 @@ const EXPLICIT_EXCEPTIONS: Record<string, string> = {
   resolveRuntimeBaseUrl:
     'Helper for the terminal REST routes (under /api/projects/:projectId/terminal, blanket pin) and the pre-Hono ' +
     'terminal WebSocket bridge, which cannot be proxied and is backstopped by assertRuntimeInHomeRegion in ' +
-    'resolveWorkspaceRuntimeUrl.',
+    'resolveWorkspaceRuntimeUrl. That bridge now answers the refusal as a typed 409 {"code":' +
+    '"runtime_not_in_home_region", homeRegion} (isNotInHomeRegion -> runtimeNotInHomeRegionUpgradeResponse) ' +
+    'instead of a bare 503, and GET /api/projects/:projectId/runtime-origin (blanket pin) tells the client ' +
+    'which origin to reconnect to.',
   resolveAgentRuntimeUrl:
     'Helper for POST/DELETE /api/projects/:projectId/agent/tool-mocks (blanket pin); demo mode only, which is ' +
     'off whenever isKubernetes() is true.',
   'export default {':
-    'Pre-Hono WebSocket bridges (port tunnel, terminal): they cannot be proxied, so they rely on the ' +
-    'assertRuntimeInHomeRegion backstop inside resolveProjectPodUrl -> resolveWorkspaceRuntimeUrl.',
+    'Pre-Hono WebSocket bridges (port tunnel, terminal, preview): they cannot be proxied, so they rely on the ' +
+    'assertRuntimeInHomeRegion backstop inside resolveProjectPodUrl -> resolveWorkspaceRuntimeUrl, and answer ' +
+    'that refusal as a typed 409 (isNotInHomeRegion -> runtimeNotInHomeRegionUpgradeResponse) so a client ' +
+    'reconnects to its home region instead of retrying this one.',
   "if (process.env.SHOGO_LOCAL_MODE === 'true' && !isKubernetes()) {":
     'Local/desktop startup prewarm. Local mode has no regions.',
 }
@@ -225,6 +230,8 @@ const RESOLVER_FILES: Record<string, string> = {
   'lib/admin-runtime-recycle.ts': 'guard: admin recycle resolves via the resolver layer',
   'lib/chat-runtime-fetch.ts': 'guard: resolves via resolveWorkspaceRuntimeUrl (home-region guard); callers are route-pinned or home-region filtered (chat-turn-reattach)',
   'lib/heartbeat-scheduler.ts': 'cron: partitioned by workspace home region (#1233) + guard backstop',
+  'lib/instance-tunnel.ts':
+    'local-only: the desktop tunnel, started by local-server.ts and reached only through the local-only routes. The workspace runtime it kicks off (SHO-526) is the one on that same machine, and Local mode has no regions to boot a second one in',
   'lib/knative-project-manager.ts': 'resolver: getProjectPodUrl/resolveProjectPodUrl definitions',
   'lib/metal-rewarm.ts': 'cron: rollout re-warm resolves via resolveWorkspaceRuntimeUrl (guard)',
   'lib/project-port-mutations.ts': 'route-pin: called from /api/projects/:projectId/ports routes',

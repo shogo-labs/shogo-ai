@@ -26,6 +26,7 @@ import {
   toolCallCount,
   responseContains,
   toolCallsJson,
+  ranGenerate,
   anyExecToSkillServerSucceeded,
   lastSkillServerExecSucceeded,
   readWorkspaceFile,
@@ -565,12 +566,12 @@ const PHASE_2: AgentEval = {
     },
     {
       id: 'ran-prisma-generate',
-      description: 'Ran prisma generate or shogo generate to scaffold backend',
+      description: 'Ran generate (bun run generate / shogo generate / server_sync), prisma generate or db push to scaffold backend',
       points: 4,
       phase: 'execution',
       validate: (r) => {
         const json = toolCallsJson(r)
-        return json.includes('prisma') || json.includes('shogo generate') || json.includes('db push')
+        return ranGenerate(r) || json.includes('prisma') || json.includes('db push')
       },
     },
     {

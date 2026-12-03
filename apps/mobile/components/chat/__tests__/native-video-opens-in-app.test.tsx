@@ -25,6 +25,7 @@ const VIDEO_URL = "https://files.test/clip.mp4?t=sig"
 mock.module("../markdown-media", () => ({
   useMarkdownMedia: () => ({ url: VIDEO_URL, kind: "video", label: "clip.mp4", fromWorkspace: false }),
   useMarkdownImageUri: () => null,
+  useMarkdownImage: () => ({ source: null, failed: true, retry: () => {}, onImageError: () => false }),
 }))
 mock.module("../VideoPreviewModal", () => ({
   VideoPreviewModal: ({ url, title }: { url: string; title?: string }) => (

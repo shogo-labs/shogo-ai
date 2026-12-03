@@ -80,11 +80,32 @@ describe('agentKeyToProjectId', () => {
 })
 
 describe('setAgentBuddyLook', () => {
-  test('lets the project creator save a look, normalised and announced', async () => {
-    const res = await setAgentBuddyLook('w1', 'creator', 'p1', WIZARD)
-    expect(res.buddyLook?.color).toBe('#7C3AED')
-    expect(JSON.parse(s.projectUpdates[0].data.buddyLook).topper).toBe('wizard')
+  test('lets the project creator save a preset, stored and announced', async () => {
+    const res = await setAgentBuddyLook('w1', 'creator', 'p1', { preset: 'wizard' })
+    expect(res.buddyLook?.preset).toBe('wizard')
+    // Older clients still read the accessory fields of that preset.
+    expect(res.buddyLook?.topper).toBe('wizard')
+    expect(JSON.parse(s.projectUpdates[0].data.buddyLook)).toEqual({ preset: 'wizard' })
     expect(s.events).toEqual([{ workspaceId: 'w1', event: { type: 'agent.updated', projectId: 'p1' } }])
+  })
+
+  test('accepts the old accessory shape from a build that has not updated', async () => {
+    s.role = 'owner'
+    const res = await setAgentBuddyLook('w1', 'someone', 'p1', WIZARD)
+    expect(res.buddyLook?.preset).toBe('wizard')
+    expect(JSON.parse(s.projectUpdates[0].data.buddyLook)).toEqual({ preset: 'wizard' })
+  })
+
+  test('maps the three dropped screen-face presets to their nearest render', async () => {
+    s.role = 'owner'
+    const screen = (topper: string) => ({ ...WIZARD, topper, face: 'screen' })
+    expect((await setAgentBuddyLook('w1', 'someone', 'p1', screen('none')))?.buddyLook?.preset).toBe('visor-bot')
+    expect((await setAgentBuddyLook('w1', 'someone', 'p1', screen('ears')))?.buddyLook?.preset).toBe('kitty')
+  })
+
+  test('rejects an unknown preset id', async () => {
+    s.role = 'owner'
+    await expect(setAgentBuddyLook('w1', 'someone', 'p1', { preset: 'terminal' })).rejects.toMatchObject({ status: 400 })
   })
 
   test('lets workspace admins and owners save', async () => {
@@ -130,10 +151,10 @@ describe('setAgentBuddyLook', () => {
 })
 
 describe('reading a look', () => {
-  test('the agent card carries the look and whether the viewer can edit it', async () => {
-    s.project.buddyLook = JSON.stringify(WIZARD)
+  test('the agent card carries the preset and whether the viewer can edit it', async () => {
+    s.project.buddyLook = JSON.stringify({ preset: 'wizard' })
     const asCreator = await loadAgentCard('w1', 'p1', 'creator')
-    expect(asCreator?.buddyLook?.topper).toBe('wizard')
+    expect(asCreator?.buddyLook?.preset).toBe('wizard')
     expect(asCreator?.canEdit).toBe(true)
     const asMember = await loadAgentCard('w1', 'p1', 'someone')
     expect(asMember?.canEdit).toBe(false)
@@ -147,10 +168,16 @@ describe('reading a look', () => {
     expect((await loadAgentCard('w1', 'p1', 'creator'))?.buddyLook).toBeNull()
   })
 
-  test('mentionables list each agent with its look', async () => {
-    s.project.buddyLook = JSON.stringify(WIZARD)
+  test('mentionables list each agent with its preset', async () => {
+    s.project.buddyLook = JSON.stringify({ preset: 'wizard' })
     const { agents } = await listMentionables('w1', 'someone')
     expect(agents.find((a: any) => a.key === 'ws')?.buddyLook).toBeNull()
-    expect(agents.find((a: any) => a.key === 'p:p1')?.buddyLook?.topper).toBe('wizard')
+    expect(agents.find((a: any) => a.key === 'p:p1')?.buddyLook?.preset).toBe('wizard')
+  })
+
+  test('a look saved by the old customiser still reads as its preset', async () => {
+    s.project.buddyLook = JSON.stringify(WIZARD)
+    const { agents } = await listMentionables('w1', 'someone')
+    expect(agents.find((a: any) => a.key === 'p:p1')?.buddyLook?.preset).toBe('wizard')
   })
 })

@@ -48,6 +48,11 @@ export interface CacheEntry {
   /** Workspace drive backing path (see data-drive.ts). */
   workspaceDrive?: string
   /**
+   * Read-only stack-cache drive the VM booted with (SHO-650). Host-wide, shared
+   * by every VM; carried so a resume across an agent restart reattaches it.
+   */
+  stackCache?: string
+  /**
    * ETag of the durable source backup this snapshot's workspace descends from,
    * persisted so a local resume across a node-agent restart keeps the lineage
    * that gates the write-side anti-clobber guard (see pool.saveBackupToStore).

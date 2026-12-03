@@ -35,11 +35,12 @@ import {
   type BaseVoiceConversationOptions,
   type BaseVoiceConversationResult,
   type ClientToolFn,
+  type VoicePauseControls,
 } from '../shared/index.js'
 import { requestMicStream } from './mic-access.js'
 
 export type UseVoiceConversationOptions = BaseVoiceConversationOptions
-export type UseVoiceConversationResult = BaseVoiceConversationResult
+export type UseVoiceConversationResult = BaseVoiceConversationResult & VoicePauseControls
 
 /**
  * Hook that owns the voice session lifecycle end-to-end. See module docblock
@@ -89,10 +90,18 @@ export function useVoiceConversation(
   // transcript flush and `onConnect` leaves the transcript buffer intact
   // so the reconnect gap is transparent to consumers.
   const isRestartingRef = useRef(false)
+  const [isPaused, setIsPaused] = useState(false)
+  const pausedRef = useRef(false)
+  /** Mute state `resume()` restores: set by `pause()` and by a muted call while paused. */
+  const muteBeforePauseRef = useRef(false)
+  /** Output volume to restore, taken right before it is turned down. */
+  const volumeBeforePauseRef = useRef<number | null>(null)
   const conversationRef = useRef<{
     sendContextualUpdate: (text: string) => void
     sendUserMessage?: (text: string) => void
     sendUserActivity?: () => void
+    setVolume?: (options: { volume: number }) => void
+    getOutputVolume?: () => number
   } | null>(null)
 
   const postJson = useCallback(
@@ -178,6 +187,8 @@ export function useVoiceConversation(
     sendContextualUpdate: (text: string) => void
     sendUserMessage?: (text: string) => void
     sendUserActivity?: () => void
+    setVolume?: (options: { volume: number }) => void
+    getOutputVolume?: () => number
   }
 
   // Flush any pending transcript on `pagehide` using sendBeacon — the regular
@@ -213,6 +224,8 @@ export function useVoiceConversation(
           /* fall through */
         }
       }
+      pausedRef.current = false
+      setIsPaused(false)
       // Web-only: ask the browser for mic permission up front so the
       // signed-URL fetch isn't wasted if the user denies it.
       const micStream = await requestMicStream({ audio: true })
@@ -282,6 +295,46 @@ export function useVoiceConversation(
     [endSession, startInternal],
   )
 
+  /**
+   * Convai has no way to stop inference, so pausing is local: the microphone is
+   * muted and output volume is turned down. The session keeps billing per
+   * connected minute — `pauseMode` says so.
+   */
+  const pause = useCallback(() => {
+    if (status !== 'connected' || pausedRef.current) return
+    muteBeforePauseRef.current = isMuted
+    volumeBeforePauseRef.current = (() => {
+      try {
+        const volume = conversationRef.current?.getOutputVolume?.()
+        return typeof volume === 'number' ? volume : null
+      } catch {
+        return null
+      }
+    })()
+    pausedRef.current = true
+    setIsPaused(true)
+    setMuted(true)
+    conversationRef.current?.setVolume?.({ volume: 0 })
+  }, [isMuted, setMuted, status])
+
+  const resume = useCallback(() => {
+    if (!pausedRef.current) return
+    pausedRef.current = false
+    setIsPaused(false)
+    setMuted(muteBeforePauseRef.current)
+    conversationRef.current?.setVolume?.({ volume: volumeBeforePauseRef.current ?? 1 })
+  }, [setMuted])
+
+  // While paused the microphone stays muted, so a mute toggle only changes what
+  // `resume()` restores.
+  const setMutedPaused = useCallback((muted: boolean) => {
+    if (pausedRef.current) {
+      muteBeforePauseRef.current = muted
+      return
+    }
+    setMuted(muted)
+  }, [setMuted])
+
   const sendContextualUpdate = useCallback((text: string) => {
     conversationRef.current?.sendContextualUpdate(text)
   }, [])
@@ -326,7 +379,11 @@ export function useVoiceConversation(
     isSpeaking,
     isListening,
     isMuted,
-    setMuted,
+    setMuted: setMutedPaused,
+    pause,
+    resume,
+    isPaused,
+    pauseMode: 'mute-only',
     getOutputByteFrequencyData,
     sendContextualUpdate,
     sendUserMessage,

@@ -26,11 +26,13 @@
 import { trace, SpanStatusCode, metrics } from '@opentelemetry/api'
 import { buildProjectEnv, buildPublishedProjectEnv } from './runtime/build-project-env'
 import { buildWorkspaceEnv } from './runtime/build-workspace-env'
+import { workspaceRuntimeMembers } from './runtime/workspace-runtime-members'
 import {
   getMetalPlacementRegistry,
   type HostScalars,
   type MetalPlacementRegistry,
   type RootDiskScalars,
+  type RootfsRejectedReport,
   type StagedRootfsReport,
 } from './metal-placement-registry'
 import type { ResizeOutcome } from './substrate/types'
@@ -109,6 +111,11 @@ const agentRetryCounter = meter.createCounter('metal.agent_restart_retry', {
 })
 const noHostCounter = meter.createCounter('metal.no_host', {
   description: 'getMetalProjectUrl calls with no live host available (falls back to Knative)',
+})
+const hostIdCollisionCounter = meter.createCounter('metal.host.id_collisions', {
+  description:
+    'Host heartbeats rejected because the hostId is already held by a DIFFERENT meshIp — two ' +
+    'node-agents sharing one METAL_HOST_ID, which would otherwise merge two hosts into one series',
 })
 const wakeLatency = meter.createHistogram('metal.wake_latency_ms', {
   description: 'Host-reported restore→ready latency for a resumed project (VM restore + /health only; see metal.wake_total_ms)',
@@ -483,6 +490,8 @@ export interface MetalHostRegistration {
   idle?: { tier: IdleTier; idleMs: number; reason: string; directiveTier?: IdleTier }
   /** See HostScalars.stagedRootfs. */
   stagedRootfs?: StagedRootfsReport
+  /** See HostScalars.rootfsRejected. */
+  rootfsRejected?: RootfsRejectedReport
   /** See HostScalars.restarting. */
   restarting?: boolean
 }
@@ -492,9 +501,28 @@ interface HostEntry extends MetalHostRegistration {
   lastSeenAt: number
 }
 
+/**
+ * Outcome of a host heartbeat. `hostIdCollision` means another agent already
+ * holds this hostId from a different meshIp and the incumbent was kept — the
+ * heartbeat is still acknowledged, so the second agent keeps receiving directives.
+ */
+export interface HostRegistrationResult {
+  hostIdCollision: boolean
+}
+
 /** A host is considered live if it heartbeat within this window. */
 const HOST_TTL_MS = parseInt(process.env.METAL_HOST_TTL_MS || '90000', 10)
 const ASSIGN_TIMEOUT_MS = parseInt(process.env.METAL_ASSIGN_TIMEOUT_MS || '30000', 10)
+/**
+ * How long a host that dropped out of the live set still owns its placements
+ * (SHO-666). An agent restart, a self-update or a rootfs rebuild takes the
+ * control port down for minutes while every microVM keeps running — far longer
+ * than HOST_TTL_MS, which is why a released fleet used to re-place every
+ * project on a second host and leave the first host's live VM running beside
+ * it. Only after this window (or an explicit cordon/drain/removal) may a
+ * project be re-placed.
+ */
+const METAL_HOST_DEAD_MS = parseInt(process.env.METAL_HOST_DEAD_MS || '600000', 10)
 
 /** Each recent cold open on a host counts as this many assigned VMs when placing new projects. */
 const COLD_OPEN_WEIGHT = Math.max(0, parseFloat(process.env.METAL_PLACEMENT_COLD_OPEN_WEIGHT || '2'))
@@ -554,6 +582,28 @@ export class MetalHostUnreachableError extends Error {
 }
 
 /**
+ * The placement owner is out of the live set but still inside the restart grace
+ * window (SHO-666): its microVMs are presumed to be running, so the project is
+ * NOT failed over — the caller retries into the same host instead. Retriable,
+ * exactly like the "runtime still starting" answer a caller already handles.
+ */
+export class MetalPlacementParkedError extends Error {
+  readonly code = 'METAL_OWNER_GRACE'
+  constructor(
+    readonly hostId: string,
+    readonly graceRemainingMs: number,
+    detail?: string,
+  ) {
+    super(
+      detail ??
+        `metal host ${hostId} is out of the live set but within its restart grace window ` +
+          `(${Math.round(graceRemainingMs / 1000)}s left) — keeping the placement instead of failing over`,
+    )
+    this.name = 'MetalPlacementParkedError'
+  }
+}
+
+/**
  * A staged pre-warm (`rootfs: 'staged'`) found the host already holds a
  * snapshot on the staged rootfs for this key: nothing was booted.
  */
@@ -572,6 +622,12 @@ export class RuntimePrewarmedError extends Error {
 interface AssignOpts {
   /** Boot on the host's staged rootfs (switch-over pre-warm). */
   rootfs?: 'staged'
+  /**
+   * Resolve ONLY on the host the placement names — never pick a candidate.
+   * Used by the caller that lost the cross-replica spawn lease: it must join the
+   * placement the winner is making, not boot a copy of its own (SHO-666).
+   */
+  onlyPlacement?: boolean
 }
 
 /**
@@ -855,9 +911,32 @@ export class MetalWarmPoolController {
     }
   }
 
-  /** Upsert a host from its heartbeat, mirroring scalars to the shared registry. */
-  registerHost(reg: MetalHostRegistration): void {
+  /**
+   * Upsert a host from its heartbeat, mirroring scalars to the shared registry.
+   *
+   * A hostId is supposed to identify ONE box. When a second agent registers with
+   * the same id from a different meshIp, adopting its values would overwrite the
+   * incumbent's load/disk/capacity on every heartbeat and merge two hosts into
+   * one fleet entry (a 76%-full host and a 12%-full host read as one series).
+   * The incumbent is kept and the collision is counted instead. The heartbeat is
+   * still acknowledged by the route — liveness and directives must not break for
+   * the second agent — and nothing is published to the registry, so the shared
+   * row keeps the incumbent's numbers.
+   *
+   * The guard holds only while the incumbent is actually alive: once its entry is
+   * older than HOST_TTL_MS the newcomer is adopted. Without that, a host whose
+   * meshIp legitimately changed (re-address, rebuilt host) would be frozen out of
+   * its own fleet entry forever.
+   */
+  registerHost(reg: MetalHostRegistration): HostRegistrationResult {
     const existing = this.hosts.get(reg.hostId)
+    if (existing && existing.meshIp !== reg.meshIp && this.now() - existing.lastSeenAt < HOST_TTL_MS) {
+      hostIdCollisionCounter.add(1, { region: reg.region })
+      console.warn(
+        `[MetalPool] hostId collision: ${reg.hostId} already registered from ${existing.meshIp}, ignoring ${reg.meshIp}`,
+      )
+      return { hostIdCollision: true }
+    }
     const entry: HostEntry = {
       ...reg,
       registeredAt: existing?.registeredAt ?? this.now(),
@@ -879,10 +958,12 @@ export class MetalWarmPoolController {
       disk: reg.disk,
       rootDisk: reg.rootDisk,
       stagedRootfs: reg.stagedRootfs,
+      rootfsRejected: reg.rootfsRejected,
       restarting: reg.restarting,
       lastSeenAt: entry.lastSeenAt,
     }
     void this.registry.upsertHost(scalars).catch(() => {})
+    return { hostIdCollision: false }
   }
 
   /**
@@ -927,7 +1008,11 @@ export class MetalWarmPoolController {
     }
     const byId = new Map<string, HostEntry>()
     for (const s of shared) {
-      // registry rows are already TTL-pruned; treat lastSeenAt as authoritative.
+      // The registry prunes on ITS OWN clock (a Redis TTL). Holding the same
+      // window on this replica's clock keeps one definition of "live" — the
+      // controller's — so placement decisions (and a frozen clock in tests)
+      // never see a host this replica considers gone (SHO-666).
+      if (s.lastSeenAt < this.now() - HOST_TTL_MS) continue
       byId.set(s.hostId, { ...s, registeredAt: s.lastSeenAt })
     }
     // Local view overrides (fresher load/disk from this pod's own heartbeats).
@@ -1038,8 +1123,12 @@ export class MetalWarmPoolController {
     // share the workspace-session VM/cache/placement key.
     const key = workspaceRuntimeKey(workspaceId, opts.anchorProjectId)
     // A project is online only in its own runtime: the member set is the
-    // anchor alone (or nothing for a workspace-session runtime).
-    const members = opts.anchorProjectId ? [opts.anchorProjectId] : []
+    // anchor alone (or nothing for a workspace-session runtime). Shared with the
+    // `/pod-config` token refresh so both agree (SHO-560).
+    const members = workspaceRuntimeMembers({
+      anchorProjectId: opts.anchorProjectId,
+      forMetal: true,
+    })
     if (attachedProjectIds.some((id) => !members.includes(id))) {
       console.warn(`[MetalPool] ${key}: ignoring foreign members ${attachedProjectIds.filter((id) => !members.includes(id)).join(',')}`)
     }
@@ -1051,6 +1140,35 @@ export class MetalWarmPoolController {
       }),
       { workspaceId, attachedProjectIds: members, anchorProjectId: opts.anchorProjectId },
       opts.rootfs ? { rootfs: opts.rootfs } : {},
+    )
+  }
+
+  /**
+   * Resolve a merged-root workspace runtime ONLY on the host its placement
+   * already names (SHO-666). See `_resolveOnPlacement`: this is what a caller
+   * that lost the cross-replica spawn lease runs instead of picking its own
+   * host.
+   */
+  async getMetalWorkspaceUrlOnPlacement(
+    workspaceId: string,
+    attachedProjectIds: string[],
+    opts: { anchorProjectId?: string; readonlyProjectIds?: string[]; rootfs?: 'staged' } = {},
+  ): Promise<string> {
+    const key = workspaceRuntimeKey(workspaceId, opts.anchorProjectId)
+    const members = workspaceRuntimeMembers({ anchorProjectId: opts.anchorProjectId, forMetal: true })
+    if (attachedProjectIds.some((id) => !members.includes(id))) {
+      console.warn(`[MetalPool] ${key}: ignoring foreign members ${attachedProjectIds.filter((id) => !members.includes(id)).join(',')}`)
+    }
+    return this.resolveRuntime(
+      key,
+      () =>
+        buildWorkspaceEnv(workspaceId, members, {
+          forMetal: true,
+          anchorProjectId: opts.anchorProjectId,
+          readonlyProjectIds: [],
+        }),
+      { workspaceId, attachedProjectIds: members, anchorProjectId: opts.anchorProjectId },
+      { onlyPlacement: true, ...(opts.rootfs ? { rootfs: opts.rootfs } : {}) },
     )
   }
 
@@ -1117,9 +1235,58 @@ export class MetalWarmPoolController {
       reportWake({ mode: 'joined' })
       return inflight
     }
-    const p = this._resolve(runtimeKey, buildEnv, bind, opts).finally(() => this.pending.delete(runtimeKey))
+    const p = (opts.onlyPlacement
+      ? this._resolveOnPlacement(runtimeKey, buildEnv, bind, opts)
+      : this._resolve(runtimeKey, buildEnv, bind, opts)
+    ).finally(() => this.pending.delete(runtimeKey))
     this.pending.set(runtimeKey, p)
     return p
+  }
+
+  /**
+   * Resolve a key ONLY on the host its placement already names (SHO-666).
+   *
+   * The caller that timed out on the cross-replica spawn lease lost the race to
+   * decide WHERE the runtime goes. Going ahead without the lease and picking a
+   * candidate of its own is how the same project got assigned on two hosts
+   * (2026-11-23, dal-1 + dal-2). So this path joins: it reads the placement,
+   * assigns on that host only, and throws the retriable parked error when that
+   * host is not answering yet. It never consults `candidates()`.
+   */
+  private async _resolveOnPlacement(
+    runtimeKey: string,
+    buildEnv: () => Promise<Record<string, string>>,
+    bind?: { workspaceId?: string; attachedProjectIds?: string[]; anchorProjectId?: string },
+    opts: AssignOpts = {},
+  ): Promise<string> {
+    const placed = await this.registry.getPlacement(runtimeKey).catch(() => null)
+    if (!placed) {
+      throw new MetalPlacementParkedError(
+        'none',
+        METAL_HOST_DEAD_MS,
+        `no placement for ${runtimeKey} yet — the spawn lease winner has not published one`,
+      )
+    }
+    const live = await this.liveHostsShared()
+    const host = live.find((h) => h.hostId === placed.hostId)
+    if (!host) {
+      const grace = await this.departedHostGraceRemainingMs(placed.hostId)
+      throw new MetalPlacementParkedError(placed.hostId, Math.max(0, grace))
+    }
+    const env = await buildEnv()
+    // The same admission `_resolve` runs (:1390-1399). A lease loser resuming a
+    // suspended copy allocates host memory exactly like the winner does, so
+    // without this the join path is a way around the workspace budget.
+    const budget = this.budgetFor(runtimeKey, env, bind)
+    if (budget) await this.admitToBudget(budget.workspaceId, runtimeKey, budget.memMiB)
+    const res = await this.assignOnHost(host, runtimeKey, env, bind, opts)
+    this.projectHost.set(runtimeKey, host.hostId)
+    assignmentsCounter.add(1, { mode: res.mode ?? 'assigned', source: res.source ?? 'none' })
+    if (URL_CACHE_TTL_MS > 0) {
+      this.urlCache.set(runtimeKey, { url: res.url, hostId: host.hostId, expiresAt: this.now() + URL_CACHE_TTL_MS })
+    }
+    console.log(`[MetalPool] ${runtimeKey}: joined existing placement on ${host.hostId} (spawn lease was held elsewhere)`)
+    return res.url
   }
 
   /** Live cached URL for a project, or undefined if absent/expired/disabled. */
@@ -1184,6 +1351,32 @@ export class MetalWarmPoolController {
           }
         }
         ownerHostId ??= this.projectHost.get(projectId)
+
+        // The placed host dropping out of the live set is NOT the same as it
+        // being dead. A restart, a self-update or a rootfs rebuild takes the
+        // agent's control port down for minutes while every microVM on the host
+        // keeps running — longer than HOST_TTL_MS. Failing over inside that
+        // window is what put a second copy beside the first on 2026-12-02
+        // (SHO-666): keep the placement and let the caller retry.
+        if (placedHostId && ownerHostId === placedHostId && !live.some((h) => h.hostId === placedHostId)) {
+          const grace = await wake.time('owner_grace', () => this.departedHostGraceRemainingMs(placedHostId!))
+          if (grace > 0) {
+            if (gotLease) void this.registry.releaseLease(projectId, this.holderId).catch(() => {})
+            wakeMode = 'owner_unreachable'
+            span.setAttribute('resolve.method', 'owner_unreachable')
+            span.setAttribute('resolve.owner_grace_ms', Math.round(grace))
+            span.setStatus({ code: SpanStatusCode.ERROR, message: 'owner host inside its restart grace window' })
+            console.warn(
+              `[MetalPool] owner host ${placedHostId} for ${projectId} is out of the live set — keeping the placement ` +
+                `(${Math.round(grace / 1000)}s of grace left, METAL_HOST_DEAD_MS=${METAL_HOST_DEAD_MS})`,
+            )
+            throw new MetalPlacementParkedError(placedHostId, grace)
+          }
+          console.warn(
+            `[MetalPool] owner host ${placedHostId} for ${projectId} has been out of the live set past the ` +
+              `${Math.round(METAL_HOST_DEAD_MS / 1000)}s grace window — re-placing`,
+          )
+        }
 
         const cands = this.candidates(projectId, ownerHostId, live)
         if (cands.length === 0) {
@@ -1475,6 +1668,16 @@ export class MetalWarmPoolController {
 
   /** Whether `host` reports a running VM for `projectId`. False when it can't say. */
   private async hostIsRunning(host: HostEntry, projectId: string): Promise<boolean> {
+    const state = await this.runtimeStateOnHost(host, projectId)
+    // `assigning` is a boot in flight: the host holds the key even though the
+    // guest does not answer yet. Reading that as "not running" is how an
+    // /assign 500 during a cold boot failed a project over onto a second host
+    // (SHO-666).
+    return state === 'assigned' || state === 'assigning'
+  }
+
+  /** The guest state one host reports for a key, or undefined if it can't say. */
+  private async runtimeStateOnHost(host: HostEntry, projectId: string): Promise<string | undefined> {
     try {
       const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/status`, {
         method: 'POST',
@@ -1482,8 +1685,45 @@ export class MetalWarmPoolController {
         body: JSON.stringify({ projectId }),
         signal: AbortSignal.timeout(OWNER_PROBE_TIMEOUT_MS),
       })
-      if (!res.ok) return false
-      return ((await res.json()) as { state?: string }).state === 'assigned'
+      if (!res.ok) return undefined
+      return ((await res.json()) as { state?: string }).state
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * How much of a departed host's grace window is left, in ms. 0 means "past
+   * it — the project may be re-placed". Also 0 when this control plane knows
+   * the host was cordoned (draining), or is gone from the declared fleet: both
+   * are decisions to move the project, not an outage to wait out.
+   *
+   * The window is wider than HOST_TTL_MS on purpose: microVMs outlive an agent
+   * restart, a self-update and a rootfs rebuild, while the control port is down
+   * for all of them (SHO-666).
+   */
+  private async departedHostGraceRemainingMs(hostId: string): Promise<number> {
+    if (this.cordoned.has(hostId)) return 0
+    if (await this.hostIsRetired(hostId)) return 0
+    const shared = await this.registry.getHostLastSeen(hostId).catch(() => null)
+    const last = Math.max(shared ?? 0, this.hosts.get(hostId)?.lastSeenAt ?? 0)
+    // Nothing has ever told us this host existed, so nothing is running there
+    // that we could be racing. Re-place.
+    if (!last) return 0
+    return last + METAL_HOST_DEAD_MS - this.now()
+  }
+
+  /**
+   * An admin disabled this host in `metal.fleet.hosts`: it is being retired, so
+   * its placements must move rather than wait. A host that is merely missing
+   * from the DB list or the committed baseline (newly provisioned, staging,
+   * burst) is NOT retired — that distinction is what keeps this grace window
+   * from turning every unknown host into an instant failover.
+   */
+  hostIsRetired: (hostId: string) => Promise<boolean> = async (hostId) => {
+    try {
+      const { getMetalHostRecordMap } = await import('./metal-fleet-hosts')
+      return (await getMetalHostRecordMap()).get(hostId)?.enabled === false
     } catch {
       return false
     }
@@ -1513,7 +1753,10 @@ export class MetalWarmPoolController {
       }),
     )
     const holding = (state: string) => hosts[states.indexOf(state)]?.hostId
-    return holding('assigned') ?? holding('suspended')
+    // `assigning` (a boot in flight) holds the key just as `assigned` does: the
+    // host is bringing the project up, so no second copy may be placed
+    // elsewhere while it does (SHO-666).
+    return holding('assigned') ?? holding('assigning') ?? holding('suspended')
   }
 
   /**
@@ -1637,6 +1880,129 @@ export class MetalWarmPoolController {
       }
     } catch {
       return null
+    }
+  }
+
+  /**
+   * Guest status of one runtime key on one specific host (SHO-666). Used by the
+   * audit repair, which has to look at BOTH copies of a split before it decides
+   * which one is safe to drop. `undefined` when the host can't answer.
+   */
+  async runtimeStatusOn(hostId: string, runtimeKey: string): Promise<{ state?: string; busy?: boolean; activeStreams?: number; durability?: { state?: string } } | undefined> {
+    const host =
+      (await this.liveHostsShared()).find((h) => h.hostId === hostId) ?? this.hosts.get(hostId)
+    if (!host) return undefined
+    try {
+      const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/status`, {
+        method: 'POST',
+        headers: this.agentHeaders(),
+        body: JSON.stringify({ projectId: runtimeKey }),
+        signal: AbortSignal.timeout(OWNER_PROBE_TIMEOUT_MS),
+      })
+      if (!res.ok) return undefined
+      return (await res.json()) as { state?: string; busy?: boolean; activeStreams?: number; durability?: { state?: string } }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Drop ONE host's copy of a runtime without writing anything durable (SHO-666).
+   *
+   * This is the split-brain repair's only mutation: the host stops the VM and
+   * forgets it locally, and the durable objects stay exactly as the kept copy
+   * wrote them. The agent refuses (409) when the copy holds work durable does
+   * not; `harvestTo` parks that work under the quarantine prefix first.
+   *
+   * The placement owner is normally the copy that must survive, so discarding
+   * it is refused unless the caller names the copy to keep with `keepHostId`.
+   * That case is real: a re-place can boot the second copy and have *it* write
+   * the durable store, leaving the owner empty while the other copy holds the
+   * work (SHO-666 evidence, ws:proj:83137f42 and ws:proj:171d5ff4, where the
+   * owner had done no work and the non-owner held an hour of it). When the
+   * owner is discarded the placement is re-pointed at the kept copy, or the
+   * next resolve would assign a third.
+   */
+  async discardCopy(
+    runtimeKey: string,
+    hostId: string,
+    opts: { harvestTo?: string; keepHostId?: string } = {},
+  ): Promise<{
+    discarded: boolean
+    alreadyStopped?: boolean
+    refused?: boolean
+    reason?: string
+    harvested?: string[]
+    placementMoved?: boolean
+  }> {
+    const placement = await this.registry.getPlacement(runtimeKey).catch(() => null)
+    const discardingOwner = placement?.hostId === hostId
+    if (discardingOwner) {
+      if (!opts.keepHostId) {
+        throw new Error(
+          `refusing to discard ${runtimeKey} on ${hostId}: it is the placement owner — pass keepHostId to replace it`,
+        )
+      }
+      if (opts.keepHostId === hostId) {
+        throw new Error(`refusing to discard ${runtimeKey} on ${hostId}: keepHostId is the host being discarded`)
+      }
+      const kept = await this.runtimeStatusOn(opts.keepHostId, runtimeKey)
+      // `assigning` is a boot in flight with no guest yet. Keeping that copy
+      // would remove the only running one if the boot never completes, so the
+      // caller is told to retry once it is up instead.
+      if (kept?.state === 'assigning') {
+        throw new Error(
+          `refusing to discard ${runtimeKey} on ${hostId}: the copy to keep (${opts.keepHostId}) is still booting — retry once it reports assigned`,
+        )
+      }
+      if (kept?.state !== 'assigned') {
+        throw new Error(
+          `refusing to discard ${runtimeKey} on ${hostId}: the copy to keep (${opts.keepHostId}) does not hold it (state=${kept?.state ?? 'unreachable'})`,
+        )
+      }
+    }
+    const host = (await this.liveHostsShared()).find((h) => h.hostId === hostId) ?? this.hosts.get(hostId)
+    if (!host) return { discarded: false, reason: `host ${hostId} is not known here` }
+    try {
+      const res = await this.agentFetch(host, `http://${host.meshIp}:${host.agentPort}/stop`, () => ({
+        method: 'POST',
+        headers: this.agentHeaders(),
+        body: JSON.stringify({ projectId: runtimeKey, discard: true, ...(opts.harvestTo ? { harvestTo: opts.harvestTo } : {}) }),
+        signal: AbortSignal.timeout(STOP_TIMEOUT_MS),
+      }))
+      const body: any = await res.json().catch(() => ({}))
+      if (!res.ok || body?.refused === true) {
+        return {
+          discarded: false,
+          refused: body?.refused === true,
+          reason: body?.reason ?? body?.error ?? `host answered ${res.status}`,
+        }
+      }
+      const out = {
+        discarded: body?.discarded === true,
+        alreadyStopped: body?.alreadyStopped === true,
+        ...(Array.isArray(body?.harvested) ? { harvested: body.harvested as string[] } : {}),
+        ...(typeof body?.reason === 'string' ? { reason: body.reason } : {}),
+      }
+      // The owner's copy is gone: point the placement at the copy we kept, or
+      // the next resolve finds no owner and assigns a third. This runs outside
+      // the catch below — the VM is already dropped, so reporting
+      // `discarded: false` here would tell the operator nothing happened while
+      // the placement still named a host that no longer has the key.
+      if (out.discarded && discardingOwner && opts.keepHostId) {
+        try {
+          await this.registry.setPlacement(runtimeKey, opts.keepHostId, placement?.tier ?? 'local')
+          this.invalidateUrlCache(runtimeKey)
+          console.log(`[metal] split repair moved the placement for ${runtimeKey}: ${hostId} → ${opts.keepHostId}`)
+        } catch (err) {
+          const reason = `discarded ${hostId} but could NOT move the placement to ${opts.keepHostId}: ${(err as any)?.message ?? err} — re-point it by hand`
+          console.error(`[metal] split repair ${runtimeKey}: ${reason}`)
+          return { ...out, placementMoved: false, reason }
+        }
+      }
+      return { ...out, ...(discardingOwner && opts.keepHostId ? { placementMoved: true } : {}) }
+    } catch (err) {
+      return { discarded: false, reason: (err as any)?.message ?? String(err) }
     }
   }
 
@@ -1973,6 +2339,64 @@ export class MetalWarmPoolController {
     return out
   }
 
+  /**
+   * Have every host that runs `projectId` write its source backup now
+   * (`{projectId}/project-src.tar.gz`), which is what a published microVM boots
+   * from. Without it the archive is only as new as the editing runtime's last
+   * suspend. `failed` is a runtime that holds the project and could not write
+   * it; `unreachable` is a host that did not answer or predates
+   * `/backup-source`, which may or may not hold it.
+   */
+  async backupProjectSource(projectId: string): Promise<{
+    saved: string[]
+    failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
+    unreachable: Array<{ hostId: string; reason: string }>
+  }> {
+    const hosts = await this.liveHostsShared()
+    const saved: string[] = []
+    const failed: Array<{ hostId: string; runtimeKey: string; reason: string }> = []
+    const unreachable: Array<{ hostId: string; reason: string }> = []
+    await Promise.all(
+      hosts.map(async (h) => {
+        try {
+          const res = await this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/backup-source`, {
+            method: 'POST',
+            headers: this.agentHeaders(),
+            body: JSON.stringify({ projectId }),
+            signal: AbortSignal.timeout(10 * 60_000),
+          })
+          const body = (await res.json().catch(() => ({}))) as {
+            hostId?: string
+            saved?: string[]
+            failed?: Array<{ runtimeKey: string; reason: string }>
+            error?: string
+          }
+          const hostId = body.hostId ?? h.hostId
+          if (!res.ok) {
+            unreachable.push({ hostId, reason: res.status === 404 ? 'host agent predates /backup-source' : body.error ?? `HTTP ${res.status}` })
+            return
+          }
+          saved.push(...(body.saved ?? []))
+          for (const f of body.failed ?? []) failed.push({ hostId, ...f })
+        } catch (err) {
+          unreachable.push({ hostId: h.hostId, reason: (err as any)?.message ?? String(err) })
+        }
+      }),
+    )
+    return { saved, failed, unreachable }
+  }
+
+  /**
+   * Retire a project's running published microVM so the next resolve
+   * cold-boots it from the current source backup. The host exports the site's
+   * data before it stops the VM, and keeps the VM when that export fails.
+   * A suspended snapshot needs nothing: it is stamped with the source ETag it
+   * booted from and is refused once the backup moves on.
+   */
+  async refreshPublished(projectId: string): Promise<RecycleResult> {
+    return this.recycleRuntime(publishedRuntimeKey(projectId), { reason: 'republished' })
+  }
+
   /** Ask every live host to unmount members that are not the runtime's own project. */
   async drainForeignMembers(): Promise<MetalHostDrainReport[]> {
     const hosts = await this.liveHostsShared()
@@ -2225,6 +2649,9 @@ export class MetalWarmPoolController {
           load: h.load,
           disk: h.disk,
           rootDisk: h.rootDisk,
+          stagedRootfs: h.stagedRootfs,
+          rootfsRejected: h.rootfsRejected,
+          restarting: h.restarting,
           live: h.lastSeenAt >= this.now() - HOST_TTL_MS,
           overWatermark: overWatermark(h),
           cordoned: this.cordoned.has(h.hostId),
@@ -2272,6 +2699,7 @@ export class MetalWarmPoolController {
           disk: h.disk,
           rootDisk: h.rootDisk,
           stagedRootfs: h.stagedRootfs,
+          rootfsRejected: h.rootfsRejected,
           restarting: h.restarting,
           live: true,
           overWatermark: overWatermark(h),
@@ -2409,9 +2837,9 @@ export function _setMetalWarmPoolController(c: MetalWarmPoolController | null): 
   controller = c
 }
 
-export function registerMetalHost(reg: MetalHostRegistration): void {
+export function registerMetalHost(reg: MetalHostRegistration): HostRegistrationResult {
   ensureFleetGauges()
-  getMetalWarmPoolController().registerHost(reg)
+  return getMetalWarmPoolController().registerHost(reg)
 }
 
 export async function metalIdleDirectiveFor(region: string, prevTier: IdleTier | undefined): Promise<IdleDirective> {

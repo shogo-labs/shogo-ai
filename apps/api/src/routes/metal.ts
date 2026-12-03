@@ -18,7 +18,11 @@
 import { Hono } from 'hono'
 import { resolveDesiredForHost, setFleetChannelRelease, type AgentRelease } from '../lib/metal-agent-release'
 import { ingestMetalMeters } from '../lib/vm-metering/ingest'
-import { getMetalPlacementRegistry, type StagedRootfsReport } from '../lib/metal-placement-registry'
+import {
+  getMetalPlacementRegistry,
+  type RootfsRejectedReport,
+  type StagedRootfsReport,
+} from '../lib/metal-placement-registry'
 import { activateRootfsFor, enqueueRefresh } from '../lib/metal-rewarm'
 import {
   registerMetalHost,
@@ -58,6 +62,21 @@ function parseStagedRootfs(raw: any): StagedRootfsReport | undefined {
   }
 }
 
+/**
+ * The last rootfs generation this host proved unusable (SHO-552). Forwarded as
+ * reported — the agent owns the bad list; the control plane only displays it so
+ * a host stuck on an older revision can be explained without shelling into it.
+ */
+function parseRootfsRejected(raw: any): RootfsRejectedReport | undefined {
+  if (!raw || typeof raw !== 'object' || !raw.version) return undefined
+  return {
+    version: String(raw.version),
+    revision: raw.revision != null ? String(raw.revision) : null,
+    reason: String(raw.reason ?? 'unknown'),
+    at: raw.at != null ? Number(raw.at) : 0,
+  }
+}
+
 function expectedToken(): string | undefined {
   return process.env.METAL_REGISTER_TOKEN || process.env.SHOGO_INTERNAL_SECRET
 }
@@ -88,7 +107,7 @@ export function metalRoutes(): Hono {
       return c.json({ ok: false, error: 'hostId, meshIp and agentPort are required' }, 400)
     }
 
-    registerMetalHost({
+    const reg = registerMetalHost({
       hostId: String(body.hostId),
       meshIp: String(body.meshIp),
       agentPort: Number(body.agentPort),
@@ -156,6 +175,7 @@ export function metalRoutes(): Hono {
       metrics: body.metrics && typeof body.metrics === 'object' ? body.metrics : undefined,
       idle: parseHostIdle(body.idle),
       stagedRootfs: parseStagedRootfs(body.stagedRootfs),
+      rootfsRejected: parseRootfsRejected(body.rootfsRejected),
       restarting: body.restarting === true ? true : undefined,
     })
 
@@ -213,6 +233,11 @@ export function metalRoutes(): Hono {
       idleSuspend,
       ...(activateRootfs ? { activateRootfs } : {}),
       ...(meterAck !== undefined ? { meterAck } : {}),
+      // Two agents under one METAL_HOST_ID: the incumbent was kept. Still a 200
+      // (liveness and directives must reach this host), but say so, so a
+      // misprovisioned box is visible in its own heartbeat instead of silently
+      // merged into another host's series.
+      ...(reg.hostIdCollision ? { warning: 'host_id_collision', hostId: String(body.hostId) } : {}),
     })
   })
 

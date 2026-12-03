@@ -11,8 +11,11 @@
  */
 import * as Notifications from 'expo-notifications'
 import * as TaskManager from 'expo-task-manager'
-import { endNativeCall, showNativeIncomingCall } from './native-call'
+import { Platform } from 'react-native'
+import { canRingOnSystemCallScreen, endNativeCall, showNativeIncomingCall } from './native-call'
 import { ringFromPushData } from './native-call-payload'
+import type { NativeCallRing } from './native-call'
+import { HUDDLE_CALLS_CHANNEL, HUDDLE_CALL_CATEGORY } from './notifications/huddle-call-actions'
 import { errorMessage } from './error-message'
 
 export const HUDDLE_BACKGROUND_TASK = 'shogo-huddle-background'
@@ -40,6 +43,31 @@ async function clearHuddleAlerts(huddleId: string): Promise<void> {
   }
 }
 
+/**
+ * Rings as an ordinary notification, the way the server's alert does, for a phone
+ * whose system call screen cannot ring: no enabled phone account means callkeep
+ * would drop the call silently and nothing would ring at all.
+ */
+async function presentHuddleAlert(ring: NativeCallRing): Promise<void> {
+  await Notifications.scheduleNotificationAsync({
+    // One notification per huddle: a repeated push replaces it instead of stacking.
+    identifier: `huddle-call-${ring.huddleId}`,
+    content: {
+      title: ring.from.name,
+      body: 'is calling you',
+      data: {
+        huddleId: ring.huddleId,
+        conversationId: ring.conversationId,
+        workspaceId: ring.workspaceId,
+        kind: ring.kind,
+      },
+      categoryIdentifier: HUDDLE_CALL_CATEGORY,
+      ...(Platform.OS === 'android' ? { channelId: HUDDLE_CALLS_CHANNEL } : {}),
+    },
+    trigger: null,
+  }).catch((err: unknown) => console.warn('[Huddles] could not show the call alert:', errorMessage(err)))
+}
+
 TaskManager.defineTask<Notifications.NotificationTaskPayload>(HUDDLE_BACKGROUND_TASK, async ({ data, error }) => {
   if (error) return Notifications.BackgroundNotificationTaskResult.Failed
   const push = pushDataFrom(data)
@@ -48,7 +76,9 @@ TaskManager.defineTask<Notifications.NotificationTaskPayload>(HUDDLE_BACKGROUND_
   if (push.type === 'huddle-ring') {
     const ring = ringFromPushData(push)
     if (!ring) return Notifications.BackgroundNotificationTaskResult.Failed
-    showNativeIncomingCall(ring)
+    // A headless task can start before the app has read the phone account, so ask now.
+    if (await canRingOnSystemCallScreen()) showNativeIncomingCall(ring)
+    else await presentHuddleAlert(ring)
     return Notifications.BackgroundNotificationTaskResult.NewData
   }
   if (push.type === 'huddle-ring-cancel' && typeof push.huddleId === 'string') {

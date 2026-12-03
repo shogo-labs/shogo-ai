@@ -48,7 +48,6 @@ import {
   Platform,
   StyleSheet,
   type ViewStyle,
-  ActivityIndicator,
   KeyboardAvoidingView,
   Keyboard,
   type NativeScrollEvent,
@@ -77,6 +76,7 @@ import { usePersistedMessageIds } from "./use-persisted-message-ids"
 import { usageLimitNoticeFor } from "./usage-limit-notice"
 import { useAuthOptional, getAuthUserSnapshot } from "../../contexts/auth"
 import AsyncStorage from "@react-native-async-storage/async-storage"
+import { setStorageItem } from '@/lib/storage'
 import {
   extractTextContent,
   formatErrorMessage,
@@ -120,7 +120,12 @@ import {
   withoutRefusedSend,
   type RefusedSend,
 } from "./session-refusal"
-import { resolveHistoryPaint, resolveLiveTurnAttach } from "./history-paint"
+import {
+  carriesReplyContent,
+  findRemovedReplies,
+  resolveHistoryPaint,
+  resolveLiveTurnAttach,
+} from "./history-paint"
 import { mergeTranscriptRows, sortTranscriptRows } from "./transcript-merge"
 import { assistantRowsAtSend, findTurnReplyRow, shouldPaintReconciledHistory } from "./reconcile-reply-row"
 import {
@@ -185,6 +190,12 @@ import {
   shouldAutoRecoverStalledTurn,
 } from "./stall-recovery"
 import { recordAutoResumeAttempt } from "./auto-resume-circuit-breaker"
+import {
+  FOREGROUND_BYTE_GRACE_MS,
+  isAppForeground,
+  resumeTurnAfterForeground,
+  stallRecoveryGate,
+} from "./foreground-resume"
 import { followNextTurn } from "./next-turn-follow"
 import {
   runResumeStreamSingleFlight,
@@ -207,7 +218,11 @@ import { rejoinProbeVerdict } from "./rejoin-probe"
 import { markStoppedTail, mergeStoppedSnapshot } from "./stopped-turn"
 import { cn } from "@shogo/shared-ui/primitives"
 import { useBillingData } from "@shogo/shared-app/hooks"
+import { getPostHogSnapshot } from "../../contexts/posthog"
+import { EVENTS, trackEvent } from "../../lib/analytics"
+import { usageLimitHitKey, usageLimitHitProps } from "./usage-limit-hit"
 import { API_URL, api, createHttpClient } from "../../lib/api"
+import { readTrialOffer, clearTrialOffer, type TrialOffer } from "../../lib/trial-offer"
 import { workspaceHttp } from "../../lib/workspace-http"
 import { agentProxyBase } from "../../lib/agent-proxy-base"
 import {
@@ -216,6 +231,7 @@ import {
   type OutgoingFilePart,
 } from "../../lib/chat-attachment-upload"
 import { decideContentSizeChange } from "../../lib/chat-scroll-follow"
+import { clientUploadLimit } from "../../lib/upload-limits"
 import { releasePreviewUrl } from "../../lib/composer-attachments"
 import { transcriptKeyboardDismissMode } from "../../lib/composer-keyboard-dismiss"
 import { usePlatformConfig } from "../../lib/platform-config"
@@ -277,12 +293,12 @@ import type { AgentHistoryResult } from "@shogo-ai/sdk/agent"
 import { useDualPlan } from "../../lib/dual-plan-preference"
 import {
   isChatStalled,
-  resolveProgressAfterVisibilityChange,
   emptyResponseErrorAfterFinish,
   STALL_TIMEOUT_USER_MESSAGE,
   EMPTY_AGENT_RESPONSE_MESSAGE,
   DEFAULT_SUBMITTED_STALL_MS,
   DEFAULT_STREAMING_STALL_MS,
+  DEFAULT_TURN_STREAM_STALL_MS,
 } from "../../lib/chat-stall-watchdog"
 import {
   createTodoStateStore,
@@ -343,6 +359,12 @@ import { useChatFileIndex } from "./useChatFileIndex"
 import { useIdeBridge } from "./ideBridge"
 
 import { TurnList } from "./turns"
+import { TrialOfferCard } from "./turns/TrialOfferCard"
+import {
+  offerTurnDoneFromTranscript as offerTurnDoneFromTranscriptOf,
+  shouldShowTrialOffer,
+  trialOfferOffersTrial,
+} from "./turns/trial-offer-visibility"
 import {
   createTranscriptScrollSignal,
   optOutOfBrowserScrollAnchoring,
@@ -386,7 +408,7 @@ import {
 import { type PlanData } from "./PlanCard"
 import { usePlanStreamSafe } from "./PlanStreamContext"
 import { AgentClient } from "@shogo-ai/sdk/agent"
-import { agentFetch } from "../../lib/agent-fetch"
+import { agentFetch, authedCredentials, authedFetchInit } from "../../lib/agent-fetch"
 import { openAuthFlow, preCreateAuthWindow } from "@shogo/ui-kit/platform"
 import { PermissionApprovalDialog } from "../security/PermissionApprovalDialog"
 import { IntegrationConnectCard, type IntegrationAuthRequest } from "./IntegrationConnectCard"
@@ -422,6 +444,7 @@ import {
   type WorkspaceExperienceComposer,
 } from "@shogo/shared-app"
 import { openExternalLink } from "../../lib/open-external-link";
+import { Spinner } from '@/components/ui/spinner'
 
 /** Full composer (model picker + interaction modes, no forced mode) — the default for team workspaces and any caller that doesn't pass `composer`. */
 const DEFAULT_CHAT_COMPOSER: WorkspaceExperienceComposer =
@@ -486,6 +509,12 @@ export type QueuedMessage = {
    * the full send path would duplicate both.
    */
   offline?: boolean
+  /**
+   * Queued because the project's runtime was still booting (SHO-605): the row
+   * shows why it is waiting and the panel drains it the moment the runtime is
+   * ready. Never set together with `offline`.
+   */
+  waitingForRuntime?: boolean
   /** Only set when `offline` is true: the exact wire payload to redeliver. */
   offlineRetry?: {
     messagePayload: {
@@ -559,6 +588,14 @@ export interface ChatPanelProps {
    */
   chatScope?: "project" | "workspace"
   localAgentUrl?: string | null
+  /**
+   * The project's runtime is still booting (SHO-605). Only the project page's
+   * cold-run times pass this: history is API-only and paints as usual, but
+   * anything that reaches the runtime (a turn, the live-turn probe, the process
+   * list) waits for the agent-proxy's own cold start, so sends are queued in
+   * the panel's existing `messageQueue` and drained the moment this goes false.
+   */
+  runtimeStarting?: boolean
   children?: React.ReactNode
   className?: string
   onSchemaRefresh?: () => void
@@ -607,8 +644,8 @@ export interface ChatPanelProps {
     hasActiveSubscription: boolean
     hasAdvancedModelAccess?: boolean
     refetchUsageWallet: () => void
-    /** Per-attachment chat upload cap in bytes (SHO-370). */
-    chatAttachmentBytes?: number
+    /** Per-attachment chat upload cap in bytes (SHO-370); `null` = no cap. */
+    chatAttachmentBytes?: number | null
   }
   /** Called whenever the streaming messages array changes (for TerminalPanel etc.) */
   onMessagesChange?: (messages: any[]) => void
@@ -735,7 +772,7 @@ async function getStoredCollapsed(): Promise<boolean> {
 
 async function setStoredCollapsed(collapsed: boolean): Promise<void> {
   try {
-    await AsyncStorage.setItem(STORAGE_KEY_COLLAPSED, String(collapsed))
+    await setStorageItem(STORAGE_KEY_COLLAPSED, String(collapsed))
   } catch {
     // Silently ignore storage errors
   }
@@ -1001,6 +1038,22 @@ const STREAM_ERROR_REPORT_DELAY_MS = 90_000
  */
 const EARLY_PROBE_REUSE_MS = 2_000
 
+/**
+ * Whether the app is on screen right now, on either platform.
+ *
+ * `AppState` and `document.visibilityState` are the two ways to know, and every
+ * path that must not run while the phone is in a pocket reads this one helper
+ * so the watchdog and the recovery loop cannot disagree about it (SHO-674 §D).
+ */
+function appIsForegroundNow(): boolean {
+  return isAppForeground({
+    platform: Platform.OS,
+    documentHidden:
+      typeof document !== "undefined" && document.visibilityState === "hidden",
+    appState: AppState.currentState,
+  })
+}
+
 /** Which turn a message belongs to, for the rejoin's give-up bookkeeping. */
 function rejoinTurnKey(message: UIMessage | undefined): string | null {
   if (!message) return null
@@ -1177,6 +1230,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
   focusedProjectId,
   chatScope = "project",
   localAgentUrl,
+  runtimeStarting = false,
   children,
   className,
   onSchemaRefresh,
@@ -1358,13 +1412,31 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const trialEligible = Boolean(
     (billingData ? (billingData as any).trialEligible : (ownBillingData as any).trialEligible),
   )
-  // Per-attachment upload cap (SHO-370). Undefined when billing is off (local
-  // mode) so ChatInput falls back to the paid default — the server is the gate.
-  const chatAttachmentBytes = billingData
+  // Signup promo credit (SHO-614): while the email is unverified, part of the
+  // credit is waiting behind it, and that is the free way out of a cap.
+  const promoCredit = (billingData ? (billingData as any).promoCredit : (ownBillingData as any).promoCredit) as
+    | { emailVerified?: boolean; pendingVerificationUsd?: number }
+    | undefined
+  const promoPendingUsd = promoCredit?.pendingVerificationUsd ?? 0
+  const promoEmailVerified = promoCredit?.emailVerified
+  // Which rolling window gated the turn, for the `hit_cap` event. The narrow
+  // `billingData` prop has no windows, so only the internally-loaded copy can
+  // answer; the event reports `null` otherwise.
+  const usageWindows = !billingData ? ownBillingData.usageWindows : undefined
+  const capWindow =
+    (usageWindows?.weekly?.utilization ?? 0) >= 1
+      ? "weekly"
+      : (usageWindows?.fiveHour?.utilization ?? 0) >= 1
+        ? "five_hour"
+        : null
+  // Per-attachment upload cap (SHO-370). With billing off there is no plan to
+  // read: a local-mode workspace has no cap at all (SHO-627), and a cloud
+  // workspace opened from the desktop keeps the cloud number.
+  const chatAttachmentBytes: number | null = billingData
     ? billingData.chatAttachmentBytes
     : platformFeatureFlags.billing
       ? ownBillingData.chatAttachmentBytes
-      : undefined
+      : (clientUploadLimit("agent-chat", workspaceId) ?? null)
 
   const handleUpgradeClick = useCallback(() => {
     router.push("/(app)/billing" as any)
@@ -1445,18 +1517,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
           return Array.isArray(response.data?.results) ? response.data.results : []
         }
         const fetchFn = expoFetch ?? globalThis.fetch
-        const headers: Record<string, string> = nativeHeaders
-          ? nativeHeaders()
-          : {}
         const params = new URLSearchParams(search)
         const response = await fetchFn(
           `${API_URL}/api/workspaces/${encodeURIComponent(
             workspaceId,
           )}/history/search?${params}`,
-          {
-            headers,
-            credentials: Platform.OS === "web" ? "include" : undefined,
-          } as any,
+          authedFetchInit() as any,
         )
         if (!response.ok) return []
         const data = await response.json()
@@ -1500,13 +1566,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     if (!url) return
     try {
       const fetchFn = expoFetch ?? globalThis.fetch
-      const headers: Record<string, string> = nativeHeaders
-        ? nativeHeaders()
-        : {}
-      const res = await fetchFn(`${url}/agent/quick-actions`, {
-        headers,
-        credentials: Platform.OS === "web" ? "include" : undefined,
-      } as any)
+      const res = await fetchFn(`${url}/agent/quick-actions`, authedFetchInit() as any)
       if (res.ok) {
         const data = await res.json()
         if (Array.isArray(data?.actions)) {
@@ -1520,13 +1580,17 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
   useEffect(() => {
     if (!isActive) return
+    // The agent-proxy awaits a cold runtime start, so asking while it boots
+    // only holds a request open; this effect re-runs when it is ready
+    // (SHO-605).
+    if (runtimeStarting) return
 
     fetchQuickActions()
 
     // Retry after a delay — the agent runtime may not be ready on first mount
     const retryTimer = setTimeout(() => fetchQuickActions(), 3000)
     return () => clearTimeout(retryTimer)
-  }, [fetchQuickActions, isActive])
+  }, [fetchQuickActions, isActive, runtimeStarting])
 
   // Track whether we've already triggered AI naming for this session
   const hasTriggeredNamingRef = useRef(false)
@@ -2361,13 +2425,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     if (!tasksUrl) return null
     try {
       const fetchFn = expoFetch ?? globalThis.fetch
-      const headers: Record<string, string> = nativeHeaders
-        ? nativeHeaders()
-        : {}
-      const init = {
-        headers,
-        credentials: Platform.OS === "web" ? "include" : undefined,
-      } as any
+      const init = authedFetchInit() as any
       let res = await fetchFn(tasksUrl, init)
       // Runtimes that predate tasks only list shell processes.
       if (res.status === 404) {
@@ -2401,14 +2459,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       setKillingProcesses((prev) => new Set(prev).add(runId))
       try {
         const fetchFn = expoFetch ?? globalThis.fetch
-        const headers: Record<string, string> = nativeHeaders
-          ? nativeHeaders()
-          : {}
-        const init = {
-          method: "POST",
-          headers,
-          credentials: Platform.OS === "web" ? "include" : undefined,
-        } as any
+        const init = authedFetchInit({ method: "POST" }) as any
         let res = await fetchFn(
           `${base}/agent/chat/${currentSessionId}/tasks/${encodeURIComponent(runId)}/cancel`,
           init,
@@ -2448,10 +2499,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
       if (!base || !currentSessionId) return null
       try {
         const fetchFn = expoFetch ?? globalThis.fetch
-        const headers: Record<string, string> = nativeHeaders ? nativeHeaders() : {}
         const res = await fetchFn(
           `${base}/agent/chat/${currentSessionId}/tasks/${encodeURIComponent(taskId)}/output`,
-          { headers, credentials: Platform.OS === "web" ? "include" : undefined } as any,
+          authedFetchInit() as any,
         )
         if (!res.ok) return null
         const data = await res.json()
@@ -2502,15 +2552,17 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // The agent blocked in `wait` (live `data-task-wait` frames during a turn).
   const [taskWait, setTaskWait] = useState<TaskWaitState | null>(null)
 
-  // Seed the process list whenever the active thread changes.
+  // Seed the process list whenever the active thread changes. A cold runtime
+  // would hold this request for the whole boot, so it waits for the ready edge
+  // (SHO-605) — the effect re-runs then because `runtimeStarting` is a dep.
   useEffect(() => {
     setTaskWait(null)
-    if (!currentSessionId) {
+    if (!currentSessionId || runtimeStarting) {
       setRunningProcesses([])
       return
     }
     fetchRunningProcesses()
-  }, [currentSessionId, fetchRunningProcesses])
+  }, [currentSessionId, fetchRunningProcesses, runtimeStarting])
 
   // Durable-turn lifecycle tracking. The runtime emits `data-turn-start`
   // exactly once per turn, periodic `data-turn-seq` heartbeats, and
@@ -2521,6 +2573,23 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const currentTurnIdRef = useRef<string | null>(null)
   const turnCompletedRef = useRef<boolean>(false)
   const turnLastSeqRef = useRef<number>(0)
+  // `data-turn-start` has arrived for the current turn. From that frame on the
+  // runtime writes a `data-turn-seq` keepalive at least every 5 s, so a silent
+  // body is provably dead after three of them — this is what lets the stall
+  // watchdog act in 15 s instead of the pre-turn-start 180 s (SHO-674 §B).
+  const turnStreamStartedRef = useRef(false)
+  // When the app went to the background, for `chat_foreground_resume`.
+  const appBackgroundedAtRef = useRef<number | null>(null)
+  // A recovery the background gate parked, restarted on the next foreground
+  // (SHO-674 §D): probing while Android has the radio off only burns the budget.
+  const parkedStallRecoveryRef = useRef<{
+    sessionId: string
+    turnId: string | null
+  } | null>(null)
+  const stallRecoveryInFlightRef = useRef(false)
+  // One foreground re-check at a time: `focus` and `visibilitychange` (and
+  // AppState's `inactive` → `active`) fire together on some platforms.
+  const foregroundResumeRef = useRef(false)
   // Auto-recovery bookkeeping: which turn we've already tried to auto-recover
   // (so a single stalled turn fires recovery exactly once), and a ref-held
   // recovery callback so the early falling-edge effect can invoke the
@@ -3322,6 +3391,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // cleared it before the turn completed).
         setConnectivityWait(null)
         setUsageLimitNotice(null)
+        // From here the runtime owes a seq keepalive every 5 s (SHO-674 §B).
+        turnStreamStartedRef.current = true
       }
       if (dataPart.type === "data-turn-seq") {
         const seq = (dataPart as any).data?.seq
@@ -3331,7 +3402,16 @@ const ChatPanelContent = observer(function ChatPanelContent({
       }
       if (dataPart.type === "data-turn-complete") {
         turnCompletedRef.current = true
+        turnStreamStartedRef.current = false
         const d = (dataPart as any).data ?? {}
+        // The trial offer waits for a turn that finished on its own (SHO-662):
+        // a stop, an abort or an errored turn is not a finished first build.
+        if (
+          (!d.status || d.status === "completed") &&
+          !userInitiatedStopRef.current
+        ) {
+          setCompletedTurnSessionId(currentSessionIdRef.current)
+        }
         if (
           typeof d.lastSeq === "number" &&
           d.lastSeq > turnLastSeqRef.current
@@ -4162,17 +4242,23 @@ const ChatPanelContent = observer(function ChatPanelContent({
   )
 
 
-  if (isActive && messages.length > 0) {
+  if (messages.length > 0) {
+    // The transcript on screen is the baseline every history paint is judged
+    // against, so the cache follows `messages` on every render — active panel or
+    // not. Gating this on `isActive` left a panel that streamed while it was
+    // behind another chat (or in the desktop's side panel) holding a copy from
+    // before the reply, and the next paint compared history with that copy and
+    // dropped the reply the screen was showing (SHO-328).
     cachedMessagesRef.current = messages
-    if (currentSessionId) {
+    if (isActive && currentSessionId) {
       // Keep the module cache in sync with the latest UI state so a subsequent
       // session switch (or panel remount) can hydrate instantly. This runs on
       // every render while streaming, which is cheap (Map.set by reference).
+      // Only an active panel writes it: an inactive one may never have attached
+      // to the turn, and its copy must not replace a fresher active one.
       writeSessionMessageCache(currentSessionId, messages)
       persistProjectHistoryRef.current?.(currentSessionId, messages)
     }
-  }
-  if (messages.length > 0) {
     lastNonEmptyMessagesRef.current = messages
   }
 
@@ -4556,14 +4642,47 @@ const ChatPanelContent = observer(function ChatPanelContent({
         stoppedTurn: usageLimitNotice,
         currentSessionId,
         trialEligible,
+        promoPendingUsd,
+        emailVerified: promoEmailVerified,
       }),
-    [error?.message, errorDismissed, usageLimitNotice, currentSessionId, trialEligible],
+    [
+      error?.message,
+      errorDismissed,
+      usageLimitNotice,
+      currentSessionId,
+      trialEligible,
+      promoPendingUsd,
+      promoEmailVerified,
+    ],
   )
   const usageLimitBlocked = usageLimitView?.variant === "blocked"
   useEffect(() => {
     if (usageLimitBlocked) refetchUsageWallet()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usageLimitBlocked])
+
+  // Report a cap once per session + variant (SHO-614, G8). This event was
+  // declared and never fired, so "how often does a first build hit the free
+  // cap" had no answer. `first_session` is what separates a brand-new account
+  // (the visitor whose first idea was refused) from a long-standing user.
+  const reportedCaps = useRef(new Set<string>())
+  useEffect(() => {
+    if (!usageLimitView) return
+    const key = usageLimitHitKey(currentSessionId, usageLimitView.variant)
+    if (reportedCaps.current.has(key)) return
+    reportedCaps.current.add(key)
+    trackEvent(
+      getPostHogSnapshot(),
+      EVENTS.USAGE_LIMIT_HIT,
+      usageLimitHitProps({
+        createdAt: getAuthUserSnapshot()?.createdAt,
+        variant: usageLimitView.variant,
+        window: capWindow,
+        emailVerified: promoEmailVerified,
+        promoPendingUsd,
+      }),
+    )
+  }, [usageLimitView, currentSessionId, capWindow, promoEmailVerified, promoPendingUsd])
 
   useEffect(() => {
     if (!isTunnelError || !localAgentUrl) {
@@ -4582,14 +4701,10 @@ const ChatPanelContent = observer(function ChatPanelContent({
         if (cancelled) return
         try {
           const fetchFn = expoFetch ?? globalThis.fetch
-          const hdrs: Record<string, string> = nativeHeaders
-            ? nativeHeaders()
-            : {}
-          const res = await fetchFn(`${localAgentUrl}/agent/health`, {
-            headers: hdrs,
-            credentials: Platform.OS === "web" ? "include" : undefined,
-            signal: AbortSignal.timeout(5000),
-          } as any)
+          const res = await fetchFn(
+            `${localAgentUrl}/agent/health`,
+            authedFetchInit({ signal: AbortSignal.timeout(5000) }) as any,
+          )
           if (res.ok) {
             if (!cancelled) {
               setTunnelReconnecting(false)
@@ -4767,6 +4882,101 @@ const ChatPanelContent = observer(function ChatPanelContent({
     [displayMessages, rejoining],
   )
 
+  // ─── Trial offer at the end of the first build (SHO-662) ─────────────────
+  // A pricing-trial sign-up that typed an idea builds first; onboarding kept
+  // the plan/trial and tied it to this session (`lib/trial-offer.ts`). The
+  // offer appears only in that session, only once its first turn is finished.
+  const [trialOffer, setTrialOffer] = useState<TrialOffer | null>(null)
+  const [completedTurnSessionId, setCompletedTurnSessionId] = useState<string | null>(null)
+  const trialOfferShownRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!currentSessionId) {
+      setTrialOffer(null)
+      return
+    }
+    const offer = readTrialOffer()
+    setTrialOffer(offer && offer.chatSessionId === currentSessionId ? offer : null)
+    setCompletedTurnSessionId(null)
+  }, [currentSessionId])
+
+  // A finished first turn, whether it just streamed (`data-turn-complete`) or
+  // this is a reload of the same session (history rows carry the same
+  // completion marker). A stalled, stopped or still-running turn is not
+  // finished, and neither is a session with no reply yet.
+  const offerTurnDoneFromTranscript = useMemo(
+    () =>
+      offerTurnDoneFromTranscriptOf({
+        messages: rejoinView.messages as UIMessage[],
+        isStreaming: !!isStreaming,
+        historyLoaded: isInitialLoadComplete,
+      }),
+    [rejoinView.messages, isStreaming, isInitialLoadComplete],
+  )
+
+  // Only the session onboarding created, only once its first build finished,
+  // only while the workspace is still on Free.
+  const showTrialOffer = shouldShowTrialOffer({
+    offer: trialOffer,
+    sessionId: currentSessionId,
+    billingEnabled: platformFeatureFlags.billing,
+    hasActiveSubscription,
+    // `trialMaxSeats` only exists once `/billing/workspace-plan` answered, so
+    // the CTA never renders with a guess at eligibility.
+    trialStatusKnown: !!billingData || ownBillingData.trialMaxSeats !== undefined,
+    completedTurn: completedTurnSessionId === currentSessionId,
+    turnDoneFromTranscript: offerTurnDoneFromTranscript,
+  })
+
+  useEffect(() => {
+    if (!showTrialOffer || !trialOffer) return
+    if (trialOfferShownRef.current === trialOffer.chatSessionId) return
+    trialOfferShownRef.current = trialOffer.chatSessionId
+    trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_SHOWN, {
+      plan: trialOffer.plan,
+      trial: trialOfferOffersTrial(trialOffer, trialEligible),
+    })
+  }, [showTrialOffer, trialOffer, trialEligible])
+
+  /**
+   * Clear the offer for good: this browser (so a reload drops the card) and the
+   * account (`DELETE /onboarding/intent`, so it stays gone on another device).
+   */
+  const clearTrialOfferEverywhere = useCallback(() => {
+    clearTrialOffer()
+    setTrialOffer(null)
+    void api
+      .clearOnboardingIntent(workspaceHttp())
+      .catch((err) =>
+        console.warn("[ChatPanel] Cleared the trial offer locally only:", err),
+      )
+  }, [])
+
+  const handleTrialOfferStart = useCallback(() => {
+    if (!trialOffer) return
+    const withTrial = trialOfferOffersTrial(trialOffer, trialEligible)
+    trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_CLICKED, {
+      plan: trialOffer.plan,
+      trial: withTrial,
+    })
+    clearTrialOfferEverywhere()
+    router.push({
+      pathname: "/(app)/billing",
+      params: withTrial
+        ? { trial: trialOffer.plan }
+        : { checkout: trialOffer.plan },
+    } as any)
+  }, [trialOffer, trialEligible, clearTrialOfferEverywhere, router])
+
+  const handleTrialOfferDismiss = useCallback(() => {
+    if (!trialOffer) return
+    trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_DISMISSED, {
+      plan: trialOffer.plan,
+      trial: trialOfferOffersTrial(trialOffer, trialEligible),
+    })
+    clearTrialOfferEverywhere()
+  }, [trialOffer, trialEligible, clearTrialOfferEverywhere])
+
   /**
    * Paints the user's own bubble. `ChatInput` clears the composer synchronously
    * on submit, so anything awaited before this (the live-turn probe, the consent
@@ -4859,8 +5069,17 @@ const ChatPanelContent = observer(function ChatPanelContent({
             chatWorkspaceId,
           ),
           fetch: expoFetch,
-          headers: nativeHeaders ? nativeHeaders() : undefined,
-          credentials: Platform.OS === "web" ? "include" : undefined,
+          // A getter: after a refused credential the probe re-establishes the
+          // session and asks again, and the retry has to carry the refreshed
+          // cookie rather than the dead one (SHO-564).
+          headers: nativeHeaders ?? undefined,
+          credentials: authedCredentials(),
+          // A 401 on this probe used to read as `unknown`, so the rejoin gave up
+          // and the live reply never came back. Refresh the session once and
+          // retry instead; if the refresh fails the snapshot comes back
+          // `refused` and we say the session is gone rather than pretending the
+          // chat is idle.
+          onRefused: () => reauthorizeChatRef.current(),
           retryDelaysMs: opts.retryDelaysMs,
           signal: controller.signal,
         })
@@ -4869,6 +5088,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // (SHO-287) and the "Rejoining live reply…" row (SHO-297). Scoped to the
         // chat on screen: a probe for a chat the person has left says nothing
         // about this one.
+        if (snapshot.refused && sessionId === currentSessionIdRef.current) {
+          setSessionExpired(true)
+        }
         if (sessionId === currentSessionIdRef.current) {
           const live = isLiveTurnOtherThan(snapshot, stoppedTurnIdRef.current)
           setLiveTurnActive(live)
@@ -4918,7 +5140,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       if (currentSessionIdRef.current !== sessionId) return
       earlyProbeRef.current = { sessionId, at: Date.now(), snapshot }
     })
-  }, [isActive, currentSessionId, probeLiveTurn])
+  }, [isActive, currentSessionId, probeLiveTurn, runtimeStarting])
 
   /**
    * The newest saved row for this chat, one row wide. A refocus has to tell
@@ -4943,7 +5165,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               `${API_URL}/api/chat-messages?${new URLSearchParams(query).toString()}`,
               {
                 headers: nativeHeaders ? nativeHeaders() : {},
-                credentials: Platform.OS === "web" ? "include" : undefined,
+                credentials: authedCredentials(),
               } as any,
             )
               .then((response) => (response.ok ? response.json().catch(() => null) : null))
@@ -5091,6 +5313,92 @@ const ChatPanelContent = observer(function ChatPanelContent({
   )
 
   /**
+   * A paint is about to replace the screen with a transcript that no longer
+   * carries a reply the person can see (SHO-328). Reported, never blocked: the
+   * server deleting rows (an edit, a truncate) is a real reason to paint less.
+   *
+   * `chat_history_paint_dropped_reply` only fires from the guard that *keeps*
+   * the live tail, so the paint that actually deleted the reply used to leave no
+   * trace anywhere — every "my reply vanished" report had to be re-derived from
+   * the persisted rows. This is that missing signal.
+   */
+  const reportReplyRemovedByPaint = useCallback(
+    (context: string, previous: readonly any[], next: readonly any[]) => {
+      const removed = findRemovedReplies(previous, next)
+      if (removed.length === 0) return
+      const tailRole = (rows: readonly any[]) => rows[rows.length - 1]?.role ?? "none"
+      console.warn(
+        `[ChatPanel] Paint removed a reply from the screen (${context}, ` +
+          `removed=${removed.map((entry) => entry.id).join(",") || "(no id)"}, ` +
+          `rows=${previous.length}->${next.length}, tail=${tailRole(previous)}->${tailRole(next)})`,
+      )
+      try {
+        Sentry.captureMessage("chat_reply_removed_by_paint", {
+          level: "error",
+          tags: { context },
+          extra: {
+            sessionId: currentSessionIdRef.current,
+            turnId: currentTurnIdRef.current,
+            removedIds: removed.map((entry) => entry.id),
+            removedLengths: removed.map((entry) => entry.contentLength),
+            previousRows: previous.length,
+            nextRows: next.length,
+            previousTailRole: tailRole(previous),
+            nextTailRole: tailRole(next),
+            keepsLiveTail: liveReplySessionRef.current === currentSessionIdRef.current,
+            streaming: isStreamingRef.current,
+          },
+        })
+      } catch (err) {
+        console.warn("[ChatPanel] Sentry.captureMessage threw:", err)
+      }
+    },
+    [],
+  )
+
+  /**
+   * Paint a transcript onto the screen. Every paint that replaces the whole
+   * transcript goes through here so the invariant above sees all of them, and so
+   * the paint baseline (`cachedMessagesRef`) can never disagree with what was
+   * actually painted.
+   */
+  const paintTranscript = useCallback(
+    (next: any[], context: string) => {
+      reportReplyRemovedByPaint(context, messagesRef.current, next)
+      cachedMessagesRef.current = next
+      if (next.length > 0) lastNonEmptyMessagesRef.current = next
+      setMessages(next)
+    },
+    [reportReplyRemovedByPaint, setMessages],
+  )
+
+  /**
+   * Whether a paint handed the reply back to history: it is history's row now, so
+   * the guarded live tail ends with it.
+   *
+   * The tail matters: a paint whose transcript ends on a prompt did *not* adopt
+   * the reply, and clearing the guard there is what left the rest of the turn
+   * unprotected — the next paint then had nothing to refuse for and painted the
+   * reply off the screen (SHO-328).
+   */
+  const paintAdoptedLiveReply = useCallback((painted: readonly any[]) => {
+    const tail = painted[painted.length - 1]
+    return tail?.role === "assistant" && carriesReplyContent(tail)
+  }, [])
+
+  /**
+   * Put the cached transcript back on the screen, unless that would delete a
+   * reply the screen already shows (SHO-328).
+   */
+  const restoreCachedTranscript = useCallback((): boolean => {
+    const cached = cachedMessagesRef.current
+    if (!cached || cached.length === 0) return false
+    if (findRemovedReplies(messagesRef.current, cached).length > 0) return false
+    setMessages(cached)
+    return true
+  }, [setMessages])
+
+  /**
    * Paint the transcript from what the message store holds, unless that would
    * drop a reply the API has not written yet (SHO-85).
    */
@@ -5142,17 +5450,25 @@ const ChatPanelContent = observer(function ChatPanelContent({
         cached?.[painted.length - 1]?.id === painted[painted.length - 1]?.id &&
         cached?.[painted.length - 1]?.content === painted[painted.length - 1]?.content
       if (!unchanged) {
-        cachedMessagesRef.current = painted
-        setMessages(painted)
+        paintTranscript(painted, "paintLoadedHistory")
       }
       // History accounts for the screen again: the reply it was missing has been
       // written (or was never this panel's), so the next paint may go ahead
-      // without the live-tail guard (SHO-85).
-      if (!paint.carriedLiveReply) liveReplySessionRef.current = null
+      // without the live-tail guard (SHO-85) — but only once a paint actually
+      // carried the reply, never because a page that is behind the screen was
+      // painted (SHO-328).
+      if (!paint.carriedLiveReply && paintAdoptedLiveReply(painted)) {
+        liveReplySessionRef.current = null
+      }
       writeSessionMessageCache(sessionId, painted)
       persistProjectHistoryRef.current?.(sessionId, painted)
     },
-    [sessionMessages, setMessages, reportHistoryPaintKeptLiveTail],
+    [
+      sessionMessages,
+      reportHistoryPaintKeptLiveTail,
+      paintTranscript,
+      paintAdoptedLiveReply,
+    ],
   )
   const paintLoadedHistoryRef = useRef(paintLoadedHistory)
   paintLoadedHistoryRef.current = paintLoadedHistory
@@ -5281,43 +5597,308 @@ const ChatPanelContent = observer(function ChatPanelContent({
     }
   })
 
+  /**
+   * One breadcrumb per foreground that had a turn in flight, so the fix can be
+   * measured in Sentry rather than by feel (SHO-674 §E).
+   */
+  const reportForegroundResume = useCallback(
+    (
+      outcome: "healthy" | "reattached" | "reloaded" | "retry-banner",
+      opts: {
+        backgroundMs: number
+        msSinceLastByte: number
+        attempts?: number
+        probeStatus?: string
+        resumedParkedRecovery?: boolean
+      },
+    ) => {
+      const secondsSinceLastByte = Math.round(Math.max(0, opts.msSinceLastByte) / 1000)
+      console.log(
+        `[ChatPanel] foreground resume: ${outcome} after ${Math.round(opts.backgroundMs / 1000)}s away, ` +
+          `${secondsSinceLastByte}s since the last byte (lastSeq=${turnLastSeqRef.current})`,
+      )
+      try {
+        Sentry.captureMessage("chat_foreground_resume", {
+          level: "info",
+          tags: { outcome, platform: Platform.OS },
+          extra: {
+            outcome,
+            backgroundMs: opts.backgroundMs,
+            secondsSinceLastByte,
+            lastSeq: turnLastSeqRef.current,
+            attempts: opts.attempts ?? 0,
+            probeStatus: opts.probeStatus ?? "not-probed",
+            turnStarted: turnStreamStartedRef.current,
+            resumedParkedRecovery: Boolean(opts.resumedParkedRecovery),
+          },
+        })
+      } catch (err) {
+        console.warn("[ChatPanel] Sentry.captureMessage threw:", err)
+      }
+    },
+    [],
+  )
+
+  /**
+   * Everything one return to the foreground has to do, for native
+   * (`AppState` → `active`) and web (`visibilitychange` → visible) alike.
+   *
+   * Two cases, and only the second one is new:
+   *
+   *   - Not streaming: today's pair — attach to a live turn, or repaint a reply
+   *     that landed while the window was behind another chat (SHO-53).
+   *   - Streaming: the body may be half-open. `useChat` still says `streaming`
+   *     while nothing arrives, which is exactly why both of the calls above
+   *     return early and leave the partial reply on screen for minutes
+   *     (SHO-674; SHOGO-IOS-10 / IOS-R / IOS-1D). Give a live socket the flush
+   *     grace, then ask the runtime: still `active` means reattach from
+   *     `lastSeq`, a terminal answer means paint the full saved reply.
+   *
+   * An unanswered probe is retried with a short backoff before it means
+   * anything: right after resume the radio is usually not up yet, and reading
+   * that first silence as "runtime gone" is what put the Retry banner over a
+   * turn that was still running.
+   */
+  const onForeground = useCallback(() => {
+    if (foregroundResumeRef.current) return
+    const sessionId = currentSessionIdRef.current
+    if (!sessionId) return
+    const now = Date.now()
+    // `window.focus` also fires when someone clicks back into a window that
+    // never left: that is not a return from the background, and treating it as
+    // one would both drop a healthy stream for a reattach and keep restarting
+    // the stall window on every click (hiding a genuinely wedged body).
+    const wasAway = appBackgroundedAtRef.current !== null
+    const backgroundMs = wasAway
+      ? now - (appBackgroundedAtRef.current as number)
+      : 0
+    appBackgroundedAtRef.current = null
+    // Background time must never count toward a stall, and every path below
+    // starts its own window. This used to live in a `document`-only listener,
+    // so it was a no-op on native — and the watchdog then tripped 180 s of
+    // background time on the first tick after return.
+    if (wasAway) lastChatProgressAtRef.current = now
+
+    // A recovery parked by the background gate is reattaching work that was
+    // already justified; restart it instead of re-deriving the decision (§D).
+    const parked = parkedStallRecoveryRef.current
+    if (parked && parked.sessionId === sessionId) {
+      parkedStallRecoveryRef.current = null
+      reportForegroundResume("reattached", {
+        backgroundMs,
+        msSinceLastByte: 0,
+        resumedParkedRecovery: true,
+      })
+      stallRecoveryRef.current?.()
+      return
+    }
+
+    if (isStreamingRef.current) {
+      // Only a return from the background can leave a half-open body behind; a
+      // plain window focus is no evidence that anything is wrong. A body that
+      // dies while the window stays visible is the stall watchdog's job.
+      if (!wasAway) return
+      // A recovery loop already owns this turn's probes; a second set here
+      // would race it for the same body.
+      if (stallRecoveryInFlightRef.current) return
+      const turnId = currentTurnIdRef.current
+      foregroundResumeRef.current = true
+      void (async () => {
+        try {
+          // A live socket delivers what the OS buffered for it the moment the
+          // app is active; one with nothing to show is suspect.
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, FOREGROUND_BYTE_GRACE_MS),
+          )
+          if (currentSessionIdRef.current !== sessionId) return
+          if (!isStreamingRef.current) {
+            // It resumed on its own (bytes, or a clean end): nothing to fix.
+            void repaintIfBehindPersistedTailRef.current()
+            return
+          }
+          const msSinceLastByte = Date.now() - lastChatProgressAtRef.current
+          const result = await resumeTurnAfterForeground({
+            isStreaming: true,
+            msSinceLastByte,
+            graceMs: FOREGROUND_BYTE_GRACE_MS,
+            probe: async () => {
+              if (!API_URL) return { answered: false, status: "unknown" as const }
+              try {
+                const snapshot = await probeChatTurnBounded({
+                  url: buildChatTurnUrl(
+                    API_URL,
+                    projectId,
+                    localAgentUrl,
+                    sessionId,
+                    chatWorkspaceId,
+                  ),
+                  fetch: expoFetch,
+                  headers: nativeHeaders ? nativeHeaders() : undefined,
+                  credentials: authedCredentials(),
+                })
+                return { answered: snapshot.answered, status: snapshot.status }
+              } catch {
+                return { answered: false, status: "unknown" as const }
+              }
+            },
+            isCancelled: () =>
+              currentSessionIdRef.current !== sessionId ||
+              (turnId !== null && currentTurnIdRef.current !== turnId),
+          })
+          if (result.cancelled || currentSessionIdRef.current !== sessionId) return
+          // The stream may have come back while the probe was in flight — never
+          // drop a body that is delivering again.
+          if (!isStreamingRef.current) return
+          const meta = {
+            backgroundMs,
+            msSinceLastByte,
+            attempts: result.attempts,
+            probeStatus: result.probe?.status ?? "unanswered",
+          }
+
+          if (result.action === "healthy" || result.action === "idle") {
+            reportForegroundResume("healthy", meta)
+            return
+          }
+
+          if (result.action === "stop-and-reattach") {
+            // The turn is running and this body is not: the same decision the
+            // stall watchdog makes in `stop-and-reattach`, without the wait.
+            console.warn(
+              `[ChatPanel] foreground: turn ${turnId} is active but the body delivered nothing for ` +
+                `${Math.round(msSinceLastByte / 1000)}s — dropping it to reattach from lastSeq=${turnLastSeqRef.current}`,
+            )
+            stallWatchdogTrippedRef.current = false
+            stallKeepAliveRef.current = { turnId, count: 0 }
+            try {
+              void stop()
+            } catch (err) {
+              console.warn("[ChatPanel] foreground stop() threw:", err)
+            }
+            // The SDK finalises the aborted body first; the resume then replays
+            // the buffered tail into the reply already on screen.
+            setTimeout(() => {
+              if (currentSessionIdRef.current !== sessionId) return
+              guardedAutoResumeStream("stall-recovery")
+            }, 250)
+            reportForegroundResume("reattached", meta)
+            return
+          }
+
+          if (result.action === "stop-and-reload") {
+            // The turn already ended while the app was away: the full reply is
+            // saved, so paint it instead of waiting on the dead body.
+            console.warn(
+              `[ChatPanel] foreground: turn ${turnId} ended server-side (${result.probe?.status}) — reloading saved history`,
+            )
+            try {
+              void stop()
+            } catch (err) {
+              console.warn("[ChatPanel] foreground stop() threw:", err)
+            }
+            setTimeout(() => {
+              if (currentSessionIdRef.current !== sessionId) return
+              refreshHistoryRef.current()
+            }, 500)
+            reportForegroundResume("reloaded", meta)
+            return
+          }
+
+          if (result.action === "stop-and-verify") {
+            // The runtime holds no turn for this session: paint what was saved
+            // and only offer Retry when no reply was written.
+            console.warn(
+              `[ChatPanel] foreground: runtime holds no turn for ${sessionId} — painting saved history`,
+            )
+            stallWatchdogTrippedRef.current = false
+            try {
+              void stop()
+            } catch (err) {
+              console.warn("[ChatPanel] foreground stop() threw:", err)
+            }
+            setTimeout(() => {
+              if (currentSessionIdRef.current !== sessionId) return
+              void settleFromSavedHistoryRef.current().then(({ replyMissing }) => {
+                if (!replyMissing || currentSessionIdRef.current !== sessionId) return
+                setErrorDismissed(false)
+                setEmptyResponseError(STALL_TIMEOUT_USER_MESSAGE)
+              })
+            }, 500)
+            reportForegroundResume("reloaded", meta)
+            return
+          }
+
+          // Every probe went unanswered while the network woke up: the existing
+          // unanswered path — break the wedge and offer Retry.
+          console.warn(
+            `[ChatPanel] foreground: ${result.attempts} /turn probes went unanswered after resume — showing Retry`,
+          )
+          stallWatchdogTrippedRef.current = true
+          setErrorDismissed(false)
+          setEmptyResponseError(STALL_TIMEOUT_USER_MESSAGE)
+          try {
+            void stop()
+          } catch (err) {
+            console.warn("[ChatPanel] foreground stop() threw:", err)
+          }
+          reportForegroundResume("retry-banner", meta)
+        } finally {
+          foregroundResumeRef.current = false
+        }
+      })()
+      return
+    }
+
+    // Focus fires on every click back into the window.
+    if (now - lastLiveTurnCheckAtRef.current < 3000) return
+    // Both halves are one-shot per focus event: a live turn is attached to,
+    // and a turn that finished elsewhere is repainted from saved history.
+    // Nothing here polls.
+    void attachToLiveTurnIfAny().then((attached) => {
+      if (attached || currentSessionIdRef.current !== sessionId) return
+      void repaintIfBehindPersistedTail()
+    })
+  }, [
+    projectId,
+    localAgentUrl,
+    chatWorkspaceId,
+    expoFetch,
+    nativeHeaders,
+    stop,
+    guardedAutoResumeStream,
+    attachToLiveTurnIfAny,
+    repaintIfBehindPersistedTail,
+    reportForegroundResume,
+  ])
+
   useEffect(() => {
     if (!isActive || !currentSessionId) return
-    let cancelled = false
-    const recheck = () => {
-      // Focus fires on every click back into the window.
-      if (Date.now() - lastLiveTurnCheckAtRef.current < 3000) return
-      // Both halves are one-shot per focus event: a live turn is attached to,
-      // and a turn that finished elsewhere is repainted from saved history.
-      // Nothing here polls.
-      void attachToLiveTurnIfAny().then((attached) => {
-        if (attached || cancelled) return
-        void repaintIfBehindPersistedTail()
-      })
-    }
     if (Platform.OS === "web") {
       if (typeof window === "undefined" || typeof document === "undefined") {
         return
       }
       const onVisibility = () => {
-        if (document.visibilityState === "visible") recheck()
+        if (document.visibilityState === "hidden") {
+          appBackgroundedAtRef.current = Date.now()
+          return
+        }
+        onForeground()
       }
-      window.addEventListener("focus", recheck)
+      window.addEventListener("focus", onForeground)
       document.addEventListener("visibilitychange", onVisibility)
       return () => {
-        cancelled = true
-        window.removeEventListener("focus", recheck)
+        window.removeEventListener("focus", onForeground)
         document.removeEventListener("visibilitychange", onVisibility)
       }
     }
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") recheck()
+      if (state === "active") onForeground()
+      else appBackgroundedAtRef.current = Date.now()
     })
     return () => {
-      cancelled = true
       subscription.remove()
     }
-  }, [isActive, currentSessionId, attachToLiveTurnIfAny, repaintIfBehindPersistedTail])
+  }, [isActive, currentSessionId, onForeground])
 
   const wasTransportStreamingRef = useRef(false)
   // A window that followed a turn must keep following: the next message in the
@@ -5415,7 +5996,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             url: turnUrl,
             fetch: expoFetch,
             headers: nativeHeaders ? nativeHeaders() : undefined,
-            credentials: Platform.OS === "web" ? "include" : undefined,
+            credentials: authedCredentials(),
           })
         ).status
       },
@@ -5425,6 +6006,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
       reload: () => reloadPersistedResponse({ requireReply: false }),
       isSettled: settled,
       isCancelled: () => cancelled || isStreamingRef.current,
+      isHidden: () =>
+        typeof document !== "undefined" && document.visibilityState === "hidden",
       intervalMs: NOTIFY_WAKE_POLL_INTERVAL_MS,
       maxWaitMs: NOTIFY_WAKE_MAX_WAIT_MS,
       onError: (error) => {
@@ -5495,7 +6078,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             url: turnUrl,
             fetch: expoFetch,
             headers: nativeHeaders ? nativeHeaders() : undefined,
-            credentials: Platform.OS === "web" ? "include" : undefined,
+            credentials: authedCredentials(),
           })
         ).status
       },
@@ -6018,7 +6601,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               `${API_URL}${path}?${new URLSearchParams(query).toString()}`,
               {
                 headers: nativeHeaders ? nativeHeaders() : {},
-                credentials: Platform.OS === "web" ? "include" : undefined,
+                credentials: authedCredentials(),
               } as any,
             )
               .then((response) =>
@@ -6203,14 +6786,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
         (before[before.length - 1] as any)?.content !==
           (painted[painted.length - 1] as any)?.content
       if (changed) {
-        cachedMessagesRef.current = painted
-        lastNonEmptyMessagesRef.current = painted
-        setMessages(painted)
+        paintTranscript(painted, "delta")
       } else if (before) {
         cachedMessagesRef.current = painted
       }
       writeSessionMessageCache(sessionId, painted)
-      if (!paint.carriedLiveReply) liveReplySessionRef.current = null
+      if (!paint.carriedLiveReply && paintAdoptedLiveReply(painted)) {
+        liveReplySessionRef.current = null
+      }
       historyMetaRef.current.set(key, {
         // A delta that carried nothing must not touch the floor: a server that
         // echoes `since` would walk it backwards 5 s per quiet reopen.
@@ -6225,7 +6808,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
       fetchChatChanges,
       persistProjectHistory,
       sessionMessages,
-      setMessages,
+      paintTranscript,
+      paintAdoptedLiveReply,
     ],
   )
 
@@ -6273,9 +6857,13 @@ const ChatPanelContent = observer(function ChatPanelContent({
         if (activeSessionIdRef.current !== sessionId) return
         if (isStreamingRef.current || isSendingMessageRef.current) return
         const painted = entry.messages as any[]
-        cachedMessagesRef.current = painted
-        lastNonEmptyMessagesRef.current = painted
-        setMessages(painted)
+        // The device copy is written from renders, so it can be a beat behind a
+        // reply that is already on screen. Painting it is right for a cold panel
+        // and wrong for one that is showing more than the copy holds (SHO-328).
+        const losesReply = findRemovedReplies(messagesRef.current, painted).length > 0
+        if (!losesReply) {
+          paintTranscript(painted, "device-hydration")
+        }
         setIsInitialLoadComplete(true)
         try {
           if (cursor) {
@@ -6369,6 +6957,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       guardedAutoResumeStream,
       probeLiveTurn,
       giveUpRejoin,
+      runtimeStarting,
     ],
   )
 
@@ -6421,9 +7010,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
             // with no live tail to protect, applying it here would keep the
             // deleted rows on screen forever (SHO-260).
             if (authoritative && liveReplySessionRef.current !== loadSessionId) {
-              cachedMessagesRef.current = aiMessages
-              lastNonEmptyMessagesRef.current = aiMessages
-              setMessages(aiMessages)
+              // The page wins here (rows were deleted), but a reply on screen that
+              // the page does not carry is still reported: this is the one paint
+              // allowed to delete one, so it has to be visible when it does
+              // (SHO-328).
+              paintTranscript(aiMessages, "first-page-authoritative")
               writeSessionMessageCache(loadSessionId, aiMessages)
               cacheRefreshedAtRef.current.set(loadSessionId, performance.now())
               // Adopt the page's own numbers. Without this the entry keeps the
@@ -6480,9 +7071,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
                 textLength(painted[painted.length - 1])
 
             if (changed) {
-              cachedMessagesRef.current = painted
+              paintTranscript(painted, "effect-1")
               writeSessionMessageCache(loadSessionId, painted)
-              setMessages(painted)
               historyPaintAttemptRef.current = 0
             } else {
               // Same shape as cache — still refresh the module cache entry so any
@@ -6491,8 +7081,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
             }
             // History accounts for the screen again: the reply it was missing has
             // been written (or was never this panel's), so the next paint may go
-            // ahead without the live-tail guard (SHO-85).
-            if (!paint.carriedLiveReply) liveReplySessionRef.current = null
+            // ahead without the live-tail guard (SHO-85) — once the paint actually
+            // carried the reply (SHO-328).
+            if (!paint.carriedLiveReply && paintAdoptedLiveReply(painted)) {
+              liveReplySessionRef.current = null
+            }
             // Keep the device copy in step and learn the delta cursor from the
             // newest row this page carried (SHO-260).
             void persistProjectHistory(loadSessionId, painted)
@@ -6612,8 +7205,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
     // See chat-load-decision.test.ts for the regression repro.
     const refreshedAt = cacheRefreshedAtRef.current.get(currentSessionId)
     if (refreshedAt !== undefined && performance.now() - refreshedAt < 5000) {
+      // Restoring the cached transcript must not delete a reply the screen holds:
+      // the cache is written from renders, and this restore used to paint a copy
+      // from before the reply over the live transcript (SHO-328).
       if (hasCached && messagesRef.current !== cachedMessagesRef.current) {
-        setMessages(cachedMessagesRef.current!)
+        restoreCachedTranscript()
       }
       setIsInitialLoadComplete(true)
       return
@@ -6621,7 +7217,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
     if (hasCached) {
       if (messagesRef.current !== cachedMessagesRef.current) {
-        setMessages(cachedMessagesRef.current!)
+        restoreCachedTranscript()
       }
       setIsInitialLoadComplete(true)
     }
@@ -6840,11 +7436,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
         return
       }
 
-      cachedMessagesRef.current = paint.messages as any[]
+      paintTranscript(paint.messages as any[], "load-older")
       writeSessionMessageCache(currentSessionId, paint.messages as any[])
       persistProjectHistoryRef.current?.(currentSessionId, paint.messages as any[])
-      setMessages(paint.messages as any[])
-      if (!paint.carriedLiveReply) liveReplySessionRef.current = null
+      if (!paint.carriedLiveReply && paintAdoptedLiveReply(paint.messages)) {
+        liveReplySessionRef.current = null
+      }
       historyPaintAttemptRef.current = 0
       // NOTE: isLoadingOlderRef is intentionally NOT reset here.
       // It is reset in onContentSizeChange after scroll position is adjusted,
@@ -6856,8 +7453,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
   }, [
     currentSessionId,
     sessionMessages,
-    setMessages,
     reportHistoryPaintKeptLiveTail,
+    paintTranscript,
+    paintAdoptedLiveReply,
   ])
 
   /** Native: load older only when scroll settles near the top — not on every onScroll frame. */
@@ -7316,6 +7914,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
           : undefined
       pendingClientTurnIdRef.current = clientTurnId
       joinedStreamRef.current = false
+      // A send starts pre-turn-start: nothing has been written for it yet, so
+      // the long thresholds apply until its `data-turn-start` lands.
+      turnStreamStartedRef.current = false
       // Both describe THIS request: the refresh the transport may ask for, and
       // the refusal `onError` may report. Nothing from an earlier send carries
       // over.
@@ -7561,6 +8162,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
             extraBody.clientTurnId) ||
           generateClientTurnId()
         pendingClientTurnIdRef.current = clientTurnId
+        // A new logical send starts pre-turn-start: until `data-turn-start`
+        // lands for it, silence is a cold pod / prompt build, not a dead body.
+        turnStreamStartedRef.current = false
 
         // Session list reloads replace the MST node for this id, so look it up
         // now rather than reading a render-time node that may be dead.
@@ -7722,6 +8326,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const processMessageQueue = useCallback(async () => {
     if (isProcessingQueueRef.current) return
     if (isStreaming) return
+    // Nothing may go out while the project's runtime boots: the ready edge
+    // below drains the queue (SHO-605).
+    if (runtimeStarting) return
     if (!currentSessionId) return
     if (messageQueue.length === 0) return
 
@@ -7791,6 +8398,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     messageQueue,
     clearOptimisticEcho,
     setMessages,
+    runtimeStarting,
   ])
 
   // Process queue when streaming completes
@@ -7806,6 +8414,30 @@ const ChatPanelContent = observer(function ChatPanelContent({
       }
     }
   }, [isStreaming, messageQueue.length, processMessageQueue, currentSessionId])
+
+  // Runtime ready edge (SHO-605). A send made while the project's runtime was
+  // booting was queued with `waitingForRuntime`; this is the one place that
+  // turns those rows into ordinary queue entries for the existing drain to
+  // send. Keyed off the rows as well as the edge, so a panel that mounts after
+  // the runtime is ready still drains what the previous mount queued.
+  //
+  // Only the send waits. The live-turn probe and the queued-turn poll are
+  // read-only GETs that answer "unknown" when the runtime is not up yet, and
+  // holding them changed what the resume path decided (an empty paint-time
+  // answer is what tells the panel there is nothing to attach to), so they run
+  // through the boot exactly as they always have.
+  useEffect(() => {
+    if (runtimeStarting) return
+    if (!messageQueue.some((message) => message.waitingForRuntime)) return
+    setMessageQueue((queue) =>
+      queue.map((message) =>
+        message.waitingForRuntime
+          ? { ...message, waitingForRuntime: false }
+          : message,
+      ),
+    )
+    processMessageQueue()
+  }, [runtimeStarting, messageQueue, processMessageQueue])
 
   // Drain offline-queued sends once connectivity looks restored. Unlike the
   // falling-edge effect above (which only fires after a real stream ends),
@@ -7937,25 +8569,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
     lastChatProgressAtRef.current = Date.now()
   }, [messages, status])
 
-  // Restart the stall window whenever the tab returns to the foreground. While
-  // hidden, `setInterval` is throttled/suspended and `Date.now()` jumps, so a
-  // long background stint would otherwise make the watchdog trip on the first
-  // foreground tick — force-stopping a healthy turn and emitting a false
-  // `chat_stall_watchdog_tripped` (Sentry REACT-38: ~half of trips had elapsed
-  // ≫ threshold, up to ~2h). Resetting the progress mark on refocus gives the
-  // turn a fresh threshold window to show progress / auto-resume reattach.
-  useEffect(() => {
-    if (typeof document === "undefined") return
-    const onVisibility = () => {
-      lastChatProgressAtRef.current = resolveProgressAfterVisibilityChange({
-        isVisibleNow: document.visibilityState === "visible",
-        now: Date.now(),
-        lastProgressAt: lastChatProgressAtRef.current,
-      })
-    }
-    document.addEventListener("visibilitychange", onVisibility)
-    return () => document.removeEventListener("visibilitychange", onVisibility)
-  }, [])
+  // The stall window is restarted by `onForeground` (the `AppState` /
+  // `visibilitychange` handler above), not by a `document`-only listener: that
+  // one never fired on native, so a long background on iOS tripped the watchdog
+  // on the first tick after return — force-stopping a healthy turn and
+  // emitting a false `chat_stall_watchdog_tripped` (Sentry REACT-38: ~half of
+  // trips had elapsed ≫ threshold, up to ~2h; SHOGO-IOS-10: `elapsedMs
+  // 297363`). Keeping the reset in one place also means the foreground
+  // decision owns it rather than racing it.
 
   // Desktop-only: same false-stall-trip problem as the tab-visibility case
   // above, but for a real OS sleep/wake (lid close, `pmset sleepnow`, etc.)
@@ -8004,13 +8625,21 @@ const ChatPanelContent = observer(function ChatPanelContent({
       15_000,
     )
     const timer = setInterval(() => {
+      // §D (SHO-674): no watchdog work while the app is away. Nothing arrives
+      // in the background on Android (the radio is blocked) and iOS suspends
+      // the timer, so probing there only burns the `/turn` budget and reports a
+      // trip the person never sees; `onForeground` re-checks on the way back.
+      if (!appIsForegroundNow()) return
       const now = Date.now()
       const lastProgressAt = lastChatProgressAtRef.current
+      const turnStarted =
+        turnStreamStartedRef.current && currentTurnIdRef.current !== null
       if (
         !isChatStalled({
           status,
           lastProgressAt,
           now,
+          turnStarted,
           documentHidden:
             typeof document !== "undefined" &&
             document.visibilityState === "hidden",
@@ -8047,7 +8676,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               url: probeUrl,
               fetch: expoFetch,
               headers: nativeHeaders ? nativeHeaders() : undefined,
-              credentials: Platform.OS === "web" ? "include" : undefined,
+              credentials: authedCredentials(),
             })
           }
         } catch {
@@ -8076,6 +8705,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           turnStatus: snapshot?.status ?? "unknown",
           answered: Boolean(snapshot?.answered),
           keptAlive: keptAliveSoFar,
+          turnStarted,
         })
         stallKeepAliveRef.current =
           decision === "stay-attached"
@@ -8216,6 +8846,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
               elapsedMs,
               submittedThresholdMs: DEFAULT_SUBMITTED_STALL_MS,
               streamingThresholdMs: DEFAULT_STREAMING_STALL_MS,
+              turnStreamThresholdMs: DEFAULT_TURN_STREAM_STALL_MS,
+              turnStarted,
               lastProgressAt,
               now,
               turnId: stalledTurnId,
@@ -8859,6 +9491,29 @@ const ChatPanelContent = observer(function ChatPanelContent({
         setEditingQueuedId(null)
       }
 
+      // The project's runtime is still booting (SHO-605). Posting now would
+      // wait inside the agent-proxy for the whole cold start, and an uncovered
+      // held POST is what the stall watchdog reads as a dead turn, so queue it
+      // here and let the ready edge send it. No echo: a queued row is not a
+      // turn yet (same rule as the streaming queue below).
+      if (runtimeStarting) {
+        clearOptimisticEcho(trimmedContent)
+        setMessageQueue((queue) => [
+          ...queue,
+          {
+            id: `runtime-${Date.now()}-${Math.random()
+              .toString(36)
+              .substr(2, 9)}`,
+            content: trimmedContent,
+            files,
+            selectedModel: perMsgModel,
+            references,
+            waitingForRuntime: true,
+          },
+        ])
+        return
+      }
+
       const queueMessage = async () => {
         // Anything that lands in `displayedQueue` (the dock) must not also sit
         // in the transcript: a queued message is not a turn yet, and its bubble
@@ -8960,6 +9615,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       currentSessionId,
       probeLiveTurn,
       reloadAndAttachLiveTurn,
+      runtimeStarting,
       serverQueue,
       showOptimisticEcho,
     ],
@@ -9212,7 +9868,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               url: turnUrl,
               fetch: expoFetch,
               headers: nativeHeaders ? nativeHeaders() : undefined,
-              credentials: Platform.OS === "web" ? "include" : undefined,
+              credentials: authedCredentials(),
             })
           ).status
         } catch {
@@ -9277,6 +9933,21 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // transition), and any session switch / new turn / user-stop cancels it.
   const attemptStallRecovery = useCallback(() => {
     if (!currentSessionId || !API_URL) return
+    // §D (SHO-674): a recovery must not spend its probe budget in the
+    // background. Android kills the socket the moment the app is backgrounded
+    // (SHOGO-ANDROID-5) and the radio is blocked, so all 12 probes failed and
+    // recovery gave up with nothing left to re-arm it (ANDROID-2C). Park it for
+    // the foreground handler to restart.
+    if (stallRecoveryGate(appIsForegroundNow()) === "park") {
+      console.log(
+        `[ChatPanel] auto-recovery parked while the app is in the background (turn ${currentTurnIdRef.current})`,
+      )
+      parkedStallRecoveryRef.current = {
+        sessionId: currentSessionId,
+        turnId: currentTurnIdRef.current,
+      }
+      return
+    }
     const recoverySessionId = currentSessionId
     const recoveryTurnId = currentTurnIdRef.current
     const fromSeqAtStall = turnLastSeqRef.current
@@ -9289,6 +9960,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     const MAX_ATTEMPTS = 12
 
     setStreamAutoRecovering(true)
+    stallRecoveryInFlightRef.current = true
     void (async () => {
       try {
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -9319,7 +9991,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               url: turnUrl,
               fetch: expoFetch,
               headers: nativeHeaders ? nativeHeaders() : undefined,
-              credentials: Platform.OS === "web" ? "include" : undefined,
+              credentials: authedCredentials(),
             })
           } catch {
             snapshot = { status: "unknown", turnId: null, answered: false }
@@ -9443,6 +10115,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         }
       } finally {
         setStreamAutoRecovering(false)
+        stallRecoveryInFlightRef.current = false
       }
     })()
   }, [
@@ -10665,7 +11338,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             )}
           >
             {reconnecting ? (
-              <ActivityIndicator size="small" />
+              <Spinner size="small" />
             ) : (
               <RefreshCw
                 size={12}
@@ -10899,6 +11572,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             recentTools={recentToolsList}
             waiting={taskWait}
             agentIdle={!isStreaming}
+            sessionId={currentSessionId}
             loadOutput={loadTaskOutput}
             onOpenTask={(proc) =>
               void openTaskThread(proc.id ?? proc.runId, {
@@ -11091,7 +11765,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
                       className="py-2 items-center"
                     >
                       {sessionMessages.isLoadingMore ? (
-                        <ActivityIndicator size="small" />
+                        <Spinner size="small" />
                       ) : (
                         <Text className="text-sm text-primary">
                           Load earlier messages
@@ -11100,27 +11774,37 @@ const ChatPanelContent = observer(function ChatPanelContent({
                     </Pressable>
                   )}
                   {rejoinView.messages.length > 0 || rejoinView.showRejoinRow ? (
-                    <MessageEditProvider
-                      {...messageEditValue}
-                      onInlineEditingChange={
-                        Platform.OS === "web"
-                          ? undefined
-                          : setNativeInlineEditing
-                      }
-                    >
-                      <TurnFooterProvider {...turnFooterValue}>
-                        <TurnList
-                          messages={rejoinView.messages as UIMessage[]}
-                          isStreaming={isStreaming || rejoining}
-                          rejoining={rejoinView.showRejoinRow}
-                          phase={phase}
-                          subagentToolCalls={accumulatedSubagentTools}
-                          scrollSignal={transcriptScrollSignalRef.current}
-                          onContentShift={handleTurnWindowContentShift}
-                          resetKey={currentSessionId}
+                    <>
+                      <MessageEditProvider
+                        {...messageEditValue}
+                        onInlineEditingChange={
+                          Platform.OS === "web"
+                            ? undefined
+                            : setNativeInlineEditing
+                        }
+                      >
+                        <TurnFooterProvider {...turnFooterValue}>
+                          <TurnList
+                            messages={rejoinView.messages as UIMessage[]}
+                            isStreaming={isStreaming || rejoining}
+                            rejoining={rejoinView.showRejoinRow}
+                            phase={phase}
+                            subagentToolCalls={accumulatedSubagentTools}
+                            scrollSignal={transcriptScrollSignalRef.current}
+                            onContentShift={handleTurnWindowContentShift}
+                            resetKey={currentSessionId}
+                          />
+                        </TurnFooterProvider>
+                      </MessageEditProvider>
+                      {showTrialOffer && trialOffer ? (
+                        <TrialOfferCard
+                          plan={trialOffer.plan}
+                          trial={trialOfferOffersTrial(trialOffer, trialEligible)}
+                          onStart={handleTrialOfferStart}
+                          onDismiss={handleTrialOfferDismiss}
                         />
-                      </TurnFooterProvider>
-                    </MessageEditProvider>
+                      ) : null}
+                    </>
                   ) : transcriptLoaderVisible({
                     hasSession: !!currentSessionId,
                     isComplete: isInitialLoadComplete,
@@ -11293,6 +11977,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
                     placeholder={
                       readOnlyReason
                         ? readOnlyReason
+                        : runtimeStarting
+                        ? "Starting agent… messages you send now are queued"
                         : !featureId
                         ? "Message"
                         : hasPendingQuestion

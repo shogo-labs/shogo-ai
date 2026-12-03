@@ -49,17 +49,40 @@ import {
 } from '../services/access-policy.service'
 import { REQUESTER_TICKET_HEADER, verifyRequesterTicketInWorkspace } from '../lib/requester-ticket'
 import { getRbacMode } from '../lib/authz/mode'
+import { authorize, denialResponse } from '../lib/authz'
+import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from '../lib/internal-proxy-config'
+import { isNonProjectSentinel } from '../lib/project-sentinel'
 import { isModelAccessibleForWorkspace } from '../lib/model-access'
 import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
+import {
+  describeProviderError,
+  isRetryableProviderError,
+  parseProviderErrorBody,
+} from '../lib/provider-error'
 import {
   resolveVisibleModelsForWorkspace,
   isModelProviderConfigured,
 } from '../services/visible-models.service'
 import { wipeCloudKeyIfRejected } from '../lib/cloud-key-wipe'
-import { cloudPassthroughHeaders, forwardToShogoCloud } from '../lib/cloud-request-forward'
+import {
+  USAGE_MEMBER_HEADER,
+  USAGE_PROJECT_HEADER,
+  USAGE_WORKSPACE_HEADER,
+  resolveHostedUsageAttribution,
+} from '../lib/hosted-usage-attribution'
+import { cloudPassthroughHeaders, forwardToShogoCloud, type CloudUsageAttribution } from '../lib/cloud-request-forward'
 import { getShogoCloudUrl } from '../lib/cloud-urls'
 import { getRuntimeManager } from '../lib/runtime'
 import { beginCapture } from '../lib/proxy-capture'
+import {
+  buildGeminiNativeBody,
+  convertGeminiNativeResponse,
+  createGeminiNativeSseRewriter,
+  geminiNativeEndpoint,
+  hasGeminiVideoTurn,
+  type NativeChatMessage,
+  type NativeTranslationRequest,
+} from '../lib/gemini-native'
 import {
   MODEL_CATALOG,
   MODEL_ALIASES,
@@ -72,6 +95,7 @@ import {
   getMaxOutputTokens,
   modelSupportsAudioInput,
   modelSupportsVideoInput,
+  stripVideoMimeParams,
   isLiveModel,
   isOpenRouterModel,
   isAutoModel,
@@ -655,11 +679,55 @@ export const TERMINAL_EVENT_RE =
 export const OPENAI_TERMINAL_EVENT_RE =
   /(?:^|\n)data:\s*\[DONE\]|(?:^|\n)data:\s*\{\s*"error"|(?:^|\n)data:[^\n]*"finish_reason"\s*:\s*"(?!null)[a-zA-Z_]+"/
 
+/**
+ * Terminal markers on OpenAI's **Responses** API (`/v1/responses`), which ends
+ * with a named event rather than `[DONE]`:
+ *
+ *     event: response.completed
+ *     data: {"type":"response.completed","response":{…whole response…}}
+ *
+ * `response.incomplete` (a `max_output_tokens` stop) and `response.failed` are
+ * the other two ways it closes a body. Without this dialect every finished
+ * GPT-5.x turn looked truncated and got a retryable error frame appended
+ * (SHO-644). The `data:` line carries the entire response, which is why the
+ * scan has to see each chunk rather than an 8 KB tail.
+ */
+export const OPENAI_RESPONSES_TERMINAL_EVENT_RE =
+  /(?:^|\n)event:\s*response\.(?:completed|incomplete|failed)|(?:^|\n)data:[^\n]*"type"\s*:\s*"response\.(?:completed|incomplete|failed)"/
+
+/**
+ * The ways Google's *native* `generateContent` SSE ends a body on its own
+ * terms. There are three, and the OpenAI markers match none of them — which
+ * made a completed native video turn look truncated and get retried:
+ *
+ *  - a candidate's resolved `finishReason` (the normal end);
+ *  - a mid-stream `{"error": …}` event, e.g. a 503 the provider raised after it
+ *    had already started answering (`FINISH_REASON_UNSPECIFIED` on its own is
+ *    not an end);
+ *  - a prompt-level block, `promptFeedback.blockReason`, which carries no
+ *    candidate at all, so there is no `finishReason` to find.
+ *
+ * A body with none of these is still reported as truncated.
+ */
+export const GOOGLE_NATIVE_TERMINAL_EVENT_RE =
+  /(?:^|\n)data:\s*\{\s*"error"|(?:^|\n)data:[^\n]*"finishReason"\s*:\s*"(?!FINISH_REASON_UNSPECIFIED)[A-Z_]+"|(?:^|\n)data:[^\n]*"blockReason"\s*:\s*"[A-Z_]+"/
+
+/** How an upstream SSE body announces the end of its stream. */
+export type SseTerminalDialect = 'anthropic' | 'openai' | 'openai-responses' | 'google-native'
+
 export function scanForTerminalEvent(
   buffer: string,
-  dialect: 'anthropic' | 'openai' = 'anthropic',
+  dialect: SseTerminalDialect = 'anthropic',
 ): boolean {
+  if (dialect === 'google-native') {
+    return GOOGLE_NATIVE_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  }
   if (dialect === 'openai') return OPENAI_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  if (dialect === 'openai-responses') {
+    // The Responses API names its own end events; TERMINAL_EVENT_RE keeps a
+    // mid-stream `{"type":"error"}` counting as an end, as it does elsewhere.
+    return OPENAI_RESPONSES_TERMINAL_EVENT_RE.test(buffer) || TERMINAL_EVENT_RE.test(buffer)
+  }
   return TERMINAL_EVENT_RE.test(buffer)
 }
 
@@ -801,6 +869,7 @@ export type StreamErrorCode =
   | 'upstream_5xx'         // provider answered 5xx after our headers had gone out
   | 'upstream_rate_limit'  // provider answered 429 after our headers had gone out
   | 'upstream_rejected'    // provider answered 4xx after our headers had gone out
+  | 'upstream_timeout'     // provider sent no headers at all within EARLY_SSE_MAX_WAIT_MS
 
 export interface StreamErrorPayload {
   type: 'error'
@@ -849,6 +918,12 @@ export interface StreamWrapOptions {
    * throws on. Default `anthropic` (every pre-existing caller).
    */
   dialect?: 'anthropic' | 'openai'
+  /**
+   * How the *upstream* body marks its end, when that differs from the error
+   * frame shape. `google-native` = a Gemini `generateContent` SSE body, which
+   * ends on `finishReason` and never sends `[DONE]`. Defaults to `dialect`.
+   */
+  terminal?: SseTerminalDialect
 }
 
 /** One synthetic SSE error frame in the dialect the client's SDK parses. */
@@ -856,6 +931,14 @@ function sseErrorFrame(dialect: 'anthropic' | 'openai', payload: StreamErrorPayl
   const json = JSON.stringify(payload)
   return dialect === 'anthropic' ? `event: error\ndata: ${json}\n\n` : `data: ${json}\n\n`
 }
+
+/**
+ * Characters carried over from the previous chunk when scanning for a terminal
+ * event. It only has to cover the longest marker (an `event:` / `data:` prefix
+ * plus a response event name), so a marker split across a chunk boundary is
+ * still seen; keep it small so the scan stays linear in the stream's length.
+ */
+const TERMINAL_SCAN_CARRY_CHARS = 512
 
 /**
  * Wrap an upstream SSE body so that (a) mid-stream disconnects surface as
@@ -888,7 +971,9 @@ export function wrapSseForErrorVisibility(
   const maxIdleMs = options.maxIdleMs ?? MAX_IDLE_MS
   const watchdogIntervalMs = options.watchdogIntervalMs ?? 5_000
   const dialect = options.dialect ?? 'anthropic'
+  const terminal = options.terminal ?? dialect
   let tailBuffer = ''
+  let scanCarry = ''
   let sawTerminalEvent = false
   let chunkCount = 0
   let totalBytes = 0
@@ -982,10 +1067,16 @@ export function wrapSseForErrorVisibility(
             totalBytes += value.byteLength
             lastChunkAt = Date.now()
             const text = decoder.decode(value, { stream: true })
-            tailBuffer = (tailBuffer + text).slice(-8192)
-            if (!sawTerminalEvent && scanForTerminalEvent(tailBuffer, dialect)) {
-              sawTerminalEvent = true
+            // Scan the new chunk plus a short carry-over from the previous one,
+            // *before* any trimming: a terminal marker at the start of a single
+            // 100 KB+ line (a Responses API `response.completed` carries the
+            // whole response) would otherwise be sliced away unseen (SHO-644).
+            if (!sawTerminalEvent) {
+              const scanned = scanCarry + text
+              if (scanForTerminalEvent(scanned, terminal)) sawTerminalEvent = true
+              else scanCarry = scanned.slice(-TERMINAL_SCAN_CARRY_CHARS)
             }
+            tailBuffer = (tailBuffer + text).slice(-8192)
             controller.enqueue(value)
           }
         }
@@ -1056,18 +1147,37 @@ export function wrapSseForErrorVisibility(
 /** How long a streaming request may wait for provider headers. */
 const EARLY_HEADERS_GRACE_MS = 10_000
 
+/**
+ * Hard ceiling on the wait for provider headers once the early `200` has gone
+ * out. Nothing the client can do about a provider that never answers, so the
+ * stream must end with a typed `upstream_timeout` frame it can act on instead of
+ * leaving it to whatever infrastructure happens to notice first (Knative's
+ * 300s activator cut, the desktop local server's 255s socket idle timeout, a
+ * Cloudflare reset) — each of which lands as plain text or a raw ECONNRESET,
+ * which the agent then retries as a network blip.
+ *
+ * 240s sits under all of them, and above the longest first byte a huge-context
+ * write actually takes in production.
+ */
+const EARLY_SSE_MAX_WAIT_MS = 240_000
+
 let earlySseTiming = {
   graceMs: EARLY_HEADERS_GRACE_MS,
   keepaliveMs: KEEPALIVE_INTERVAL_MS,
+  maxWaitMs: EARLY_SSE_MAX_WAIT_MS,
 }
 
-/** Test hook: shrink the grace/keepalive windows so a unit test can observe them. */
+/**
+ * Test hook: shrink the grace/keepalive/max-wait windows so a unit test can
+ * observe them.
+ */
 export function __setEarlySseTimingForTests(
-  timing?: { graceMs?: number; keepaliveMs?: number },
+  timing?: { graceMs?: number; keepaliveMs?: number; maxWaitMs?: number },
 ): void {
   earlySseTiming = {
     graceMs: timing?.graceMs ?? EARLY_HEADERS_GRACE_MS,
     keepaliveMs: timing?.keepaliveMs ?? KEEPALIVE_INTERVAL_MS,
+    maxWaitMs: timing?.maxWaitMs ?? EARLY_SSE_MAX_WAIT_MS,
   }
 }
 
@@ -1124,8 +1234,18 @@ interface DeferredSseOptions {
   providerLabel: string
   /** Wire shape of the frames this stream writes to the client. */
   dialect: 'anthropic' | 'openai'
+  /** How the upstream marks the end of its stream. Defaults to `dialect`. */
+  terminal?: SseTerminalDialect
   keepaliveMs: number
   startedAt: number
+  /**
+   * Ceiling on the wait for provider headers, measured from `startedAt`. When
+   * it expires the upstream request is aborted and the client gets one typed
+   * `upstream_timeout` frame instead of waiting for a hop to reset the socket.
+   */
+  maxWaitMs: number
+  /** Aborts the in-flight upstream request (used by the cap above). */
+  abortUpstream: () => void
   transform?: (body: ReadableStream<Uint8Array>, upstream: Response) => ReadableStream<Uint8Array>
 }
 
@@ -1136,14 +1256,18 @@ function openDeferredSse(
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null
+  let capTimer: ReturnType<typeof setTimeout> | null = null
   let innerReader: ReadableStreamDefaultReader<Uint8Array> | null = null
   let cancelled = false
+  let capped = false
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const stopKeepalive = () => {
+      const stopTimers = () => {
         if (keepaliveTimer) clearInterval(keepaliveTimer)
         keepaliveTimer = null
+        if (capTimer) clearTimeout(capTimer)
+        capTimer = null
       }
       const emitFrame = (payload: StreamErrorPayload) => {
         if (cancelled) return
@@ -1156,8 +1280,7 @@ function openDeferredSse(
       const close = () => {
         try { controller.close() } catch { /* already closed / cancelled */ }
       }
-
-      keepaliveTimer = setInterval(() => {
+      const keepalive = () => {
         if (cancelled) return
         try {
           controller.enqueue(
@@ -1166,12 +1289,40 @@ function openDeferredSse(
         } catch {
           cancelled = true
         }
-      }, options.keepaliveMs)
+      }
+
+      // Flush the response head *now*. Nothing is written until the first chunk,
+      // so waiting for the interval to tick put the "early" 200 out a full
+      // keepalive period late (10s grace + 15s tick = 25s) — most of the edge's
+      // header budget spent for nothing.
+      keepalive()
+      keepaliveTimer = setInterval(keepalive, options.keepaliveMs)
+
+      capTimer = setTimeout(() => {
+        if (cancelled || capped) return
+        capped = true
+        stopTimers()
+        options.abortUpstream()
+        const seconds = Math.round(options.maxWaitMs / 1000)
+        console.warn(
+          `[AI Proxy] ${options.providerLabel} sent no response headers within ${options.maxWaitMs}ms — aborting the upstream request`,
+        )
+        // Nothing was generated, so nothing is metered: the caller's completion
+        // hook only runs off the upstream body, which never existed.
+        emitFrame(
+          deferredErrorPayload(
+            'upstream_timeout',
+            `The model did not start responding within ${seconds}s. Split large tool calls (e.g. write_file then append).`,
+            true,
+          ),
+        )
+        close()
+      }, Math.max(0, options.maxWaitMs - (Date.now() - options.startedAt)))
 
       try {
         const upstream = await pending
-        stopKeepalive()
-        if (cancelled) {
+        stopTimers()
+        if (capped || cancelled) {
           try { upstream.body?.cancel() } catch { /* noop */ }
           return
         }
@@ -1209,10 +1360,12 @@ function openDeferredSse(
 
         // Keepalives + mid-stream error framing come from the same wrapper every
         // other streaming path uses, so an early stream and a fast stream end
-        // exactly the same way.
+        // exactly the same way. The cap above only ever covers the wait *for
+        // headers*: a stream that has started is never cut (SHO-529).
         const wrapped = wrapSseForErrorVisibility(upstream.body, options.providerLabel, {
           keepaliveMs: options.keepaliveMs,
           dialect: options.dialect,
+          terminal: options.terminal,
         })
         const body = options.transform ? options.transform(wrapped, upstream) : wrapped
         innerReader = body.getReader()
@@ -1223,8 +1376,8 @@ function openDeferredSse(
         }
         close()
       } catch (err: any) {
-        stopKeepalive()
-        if (cancelled || err?.name === 'AbortError') {
+        stopTimers()
+        if (capped || cancelled || err?.name === 'AbortError') {
           close()
           return
         }
@@ -1242,12 +1395,13 @@ function openDeferredSse(
         )
         close()
       } finally {
-        stopKeepalive()
+        stopTimers()
       }
     },
     cancel(reason) {
       cancelled = true
       if (keepaliveTimer) clearInterval(keepaliveTimer)
+      if (capTimer) clearTimeout(capTimer)
       try { innerReader?.cancel(reason) } catch { /* noop */ }
       pending.then((upstream) => {
         try { upstream.body?.cancel() } catch { /* noop */ }
@@ -1268,6 +1422,8 @@ export interface EarlySseOptions {
    * (`proxyAnthropicStream`).
    */
   clientDialect?: 'anthropic' | 'openai'
+  /** How the upstream marks the end of its stream. Defaults to `dialect`. */
+  terminal?: SseTerminalDialect
   /** Response headers for the streamed 200. */
   headers?: Record<string, string>
   /**
@@ -1285,6 +1441,21 @@ export interface EarlySseOptions {
   graceMs?: number
   /** Keepalive override (tests). */
   keepaliveMs?: number
+  /** Ceiling on the wait for provider headers, measured from the request start. */
+  maxWaitMs?: number
+  /**
+   * The caller's own abort signal (usually `c.req.raw.signal`). It is combined
+   * with the cap's controller and handed to `startUpstream`, so a client cancel
+   * and an `upstream_timeout` abort both reach the provider fetch.
+   */
+  signal?: AbortSignal
+  /**
+   * Called exactly once when the body this returns is finished with: a clean
+   * end, the client cancelling (Stop, tunnel cut), an idle-watchdog teardown or
+   * an upstream error. Lets a streamed call record the tokens it already saw,
+   * which is the only trace of a call the provider billed (SHO-599).
+   */
+  onStreamEnd?: (outcome: StreamUsageOutcome) => void
 }
 
 /**
@@ -1293,20 +1464,29 @@ export interface EarlySseOptions {
  *
  * - Provider answers inside the grace window → identical to fetching directly:
  *   real status, real body; a non-2xx is handed to `onUpstreamError`.
- * - Provider is slower → `200 text/event-stream` immediately, `: keepalive`
- *   comments every `keepaliveMs`, then the provider's stream (or one typed
- *   `[shogo:retryable=…;code=…]` error frame if it fails after headers).
+ * - Provider is slower → `200 text/event-stream` immediately (flushed with the
+ *   first `: keepalive` comment), `: keepalive` comments every `keepaliveMs`,
+ *   then the provider's stream (or one typed `[shogo:retryable=…;code=…]` error
+ *   frame if it fails after headers).
+ * - Provider still silent at `maxWaitMs` → the upstream request is aborted and
+ *   the client gets one `upstream_timeout` frame, so the agent can reshape the
+ *   call instead of waiting for a hop to drop the socket.
  */
 export async function proxySseWithEarlyHeaders(
-  startUpstream: () => Promise<Response>,
+  startUpstream: (signal: AbortSignal) => Promise<Response>,
   options: EarlySseOptions,
 ): Promise<Response> {
   const dialect = options.dialect ?? 'anthropic'
   const clientDialect = options.clientDialect ?? dialect
   const graceMs = options.graceMs ?? earlySseTiming.graceMs
   const keepaliveMs = options.keepaliveMs ?? earlySseTiming.keepaliveMs
+  const maxWaitMs = options.maxWaitMs ?? earlySseTiming.maxWaitMs
   const startedAt = Date.now()
-  const pending = startUpstream()
+  const capController = new AbortController()
+  const upstreamSignal = options.signal
+    ? AbortSignal.any([options.signal, capController.signal])
+    : capController.signal
+  const pending = startUpstream(upstreamSignal)
 
   // Race the headers, not the body. A rejection inside the window is the
   // caller's problem (throw it); a rejection after it becomes an SSE frame.
@@ -1362,22 +1542,31 @@ export async function proxySseWithEarlyHeaders(
     const wrapped = wrapSseForErrorVisibility(upstream.body!, options.providerLabel, {
       keepaliveMs,
       dialect,
+      terminal: options.terminal,
     })
     const body = options.transform ? options.transform(wrapped, upstream) : wrapped
-    return new Response(body, { status: upstream.status, headers })
+    return new Response(withStreamEnd(body, options.onStreamEnd), { status: upstream.status, headers })
   }
 
   console.warn(
     `[AI Proxy] ${options.providerLabel} sent no response headers within ${graceMs}ms — answering 200 SSE now, streaming when the provider answers`,
   )
   return new Response(
-    openDeferredSse(pending, {
-      providerLabel: options.providerLabel,
-      dialect: clientDialect,
-      keepaliveMs,
-      startedAt,
-      transform: options.transform,
-    }),
+    withStreamEnd(
+      openDeferredSse(pending, {
+        providerLabel: options.providerLabel,
+        dialect: clientDialect,
+        terminal: options.terminal,
+        keepaliveMs,
+        startedAt,
+        maxWaitMs,
+        abortUpstream: () => {
+          capController.abort(new Error('upstream_timeout'))
+        },
+        transform: options.transform,
+      }),
+      options.onStreamEnd,
+    ),
     { status: 200, headers: sseHeaders },
   )
 }
@@ -1900,7 +2089,20 @@ function convertOpenAIResponseToAnthropic(openaiResp: any, model: string): any {
   }
 }
 
-export function convertOpenAIStreamToAnthropicStream(body: ReadableStream<Uint8Array>, model: string): ReadableStream<Uint8Array> {
+/**
+ * Rewrite an OpenAI chat-completions SSE stream into Anthropic message events.
+ *
+ * `onUsage` receives the token counts an `include_usage` chunk carries, and
+ * `onOutputChars` the size of each streamed delta, so a cancelled conversion
+ * can still be priced (SHO-599). Both are optional: the local LLM route uses
+ * this converter without metering because it is not a paid provider.
+ */
+export function convertOpenAIStreamToAnthropicStream(
+  body: ReadableStream<Uint8Array>,
+  model: string,
+  onUsage?: (usage: Partial<StreamUsageTotals>) => void,
+  onOutputChars?: (chars: number) => void,
+): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
   let sseBuffer = ''
@@ -1964,6 +2166,19 @@ export function convertOpenAIStreamToAnthropicStream(body: ReadableStream<Uint8A
             try {
               const chunk = JSON.parse(data)
               const delta = chunk.choices?.[0]?.delta
+              if (chunk.usage) {
+                const prompt = splitOpenAIPromptUsage(chunk.usage)
+                const completion = splitOpenAICompletionUsage(chunk.usage)
+                onUsage?.({
+                  inputTokens: prompt.inputTokens,
+                  cachedInputTokens: prompt.cachedInputTokens,
+                  cacheWriteTokens: prompt.cacheWriteTokens,
+                  outputTokens: completion.outputTokens,
+                  reasoningTokens: completion.reasoningTokens,
+                })
+              }
+              const chars = streamedCharsFromOpenAIChunk(chunk)
+              if (chars) onOutputChars?.(chars)
               if (delta?.content && openBlock === 0) {
                 contentIndex += delta.content.length
                 controller.enqueue(event('content_block_delta', {
@@ -2019,7 +2234,13 @@ export async function proxyAnthropicStream(
   request: ChatCompletionRequest,
   apiKey: string,
   modelConfig: ModelConfig,
-  onComplete?: (inputTokens: number, outputTokens: number, cachedInputTokens: number, cacheWriteTokens: number) => void,
+  onComplete?: (
+    inputTokens: number,
+    outputTokens: number,
+    cachedInputTokens: number,
+    cacheWriteTokens: number,
+    options?: StreamRecordOptions,
+  ) => void,
   signal?: AbortSignal,
 ): Promise<Response> {
   const body = convertToAnthropicFormat({
@@ -2040,6 +2261,16 @@ export async function proxyAnthropicStream(
   let cacheWriteTokens = 0
   let outputTokens = 0
 
+  const meter = createStreamUsageMeter((usage, outcome, usageEstimated) => {
+    onComplete?.(
+      usage.inputTokens,
+      usage.outputTokens,
+      usage.cachedInputTokens,
+      usage.cacheWriteTokens,
+      streamRecordOptions(outcome, usageEstimated),
+    )
+  }, { estimatedInputTokens: estimateTokensFromChars(JSON.stringify(body).length) })
+
   const transformStream = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       const text = decoder.decode(chunk, { stream: true })
@@ -2057,14 +2288,19 @@ export async function proxyAnthropicStream(
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(openAIChunk)}\n\n`))
           }
 
+          const outputChars = streamedCharsFromAnthropicEvent(event)
+          if (outputChars) meter.noteOutputChars(outputChars)
+
           if (event.type === 'message_start' && event.message?.usage) {
             const usage = event.message.usage
             inputTokens = usage.input_tokens || 0
             cacheWriteTokens = usage.cache_creation_input_tokens || 0
             cachedInputTokens = usage.cache_read_input_tokens || 0
+            meter.note({ inputTokens, cachedInputTokens, cacheWriteTokens })
           }
           if (event.type === 'message_delta' && event.usage) {
             outputTokens = event.usage.output_tokens || 0
+            meter.note({ outputTokens })
           }
         } catch {
           // Skip unparseable lines
@@ -2092,7 +2328,7 @@ export async function proxyAnthropicStream(
         ),
       )
       controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-      onComplete?.(inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens)
+      meter.settle('complete')
     },
   })
 
@@ -2104,7 +2340,7 @@ export async function proxyAnthropicStream(
   // thinking: Cloudflare drops a headerless request at 125s, which a large
   // context writing a whole file in one tool call easily exceeds.
   return proxySseWithEarlyHeaders(
-    () => fetchAnthropicWithRetry(
+    (upstreamSignal) => fetchAnthropicWithRetry(
       'https://api.anthropic.com/v1/messages',
       {
         method: 'POST',
@@ -2114,9 +2350,9 @@ export async function proxyAnthropicStream(
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
-        signal,
+        signal: upstreamSignal,
       },
-      { label: 'anthropic', signal },
+      { label: 'anthropic', signal: upstreamSignal },
     ),
     {
       providerLabel: 'anthropic',
@@ -2125,11 +2361,13 @@ export async function proxyAnthropicStream(
       // gone out never reaches `transformStream`, so it must be written in the
       // dialect the caller's SDK parses.
       clientDialect: 'openai',
+      signal,
       headers: {
         'X-Proxy-Provider': 'anthropic',
         'X-Proxy-Model': modelConfig.apiModel,
       },
       transform: (upstreamBody) => upstreamBody.pipeThrough(transformStream),
+      onStreamEnd: (outcome) => meter.settle(outcome),
       onUpstreamError: async (response) => {
         const errorText = await response.text()
         throw new Error(`Anthropic API error (${response.status}): ${errorText}`)
@@ -2471,52 +2709,295 @@ export function applyGoogleThoughtSignatures(messages: any[]): any[] {
   })
 }
 
+// ---------------------------------------------------------------------------
+// Gemini thinking summaries
+// ---------------------------------------------------------------------------
+
 /**
- * Per-stream rewriter for Gemini SSE. A signature can arrive in the same chunk
- * as its tool call or in a later chunk that only carries the call's `index`, so
- * the id is remembered across lines.
+ * Gemini's OpenAI-compatible layer reports its thinking summary as ordinary
+ * `content`, wrapped in `<thought>` … `</thought>` and (usually) flagged with
+ * `extra_content.google.thought`. pi-ai has no notion of either, so without
+ * this the summary is rendered as reply text. The proxy rewrites it into
+ * `reasoning_content`, the field pi-ai already turns into a thinking block.
+ *
+ * A tag can be split across two SSE chunks ("…</thou" then "ght>The ball
+ * costs…"), so one state object per response carries the open/closed state and
+ * whatever trailing tag prefix is being held back.
  */
-export function createGoogleSseRewriter(): (line: string) => string {
+const GOOGLE_THOUGHT_OPEN = '<thought>'
+const GOOGLE_THOUGHT_CLOSE = '</thought>'
+
+interface GoogleThoughtState {
+  /** A `</thought>` is still owed before the text is reply content again. */
+  inside: boolean
+  /** Content or a tool call has been seen; an opening tag is only valid before that. */
+  started: boolean
+  /** A trailing prefix of a tag, held until the next chunk completes or denies it. */
+  held: string
+}
+
+/** Length of the longest suffix of `text` that is a proper prefix of `tag`. */
+function heldTagPrefix(text: string, tag: string): number {
+  for (let length = Math.min(tag.length - 1, text.length); length > 0; length -= 1) {
+    if (text.endsWith(tag.slice(0, length))) return length
+  }
+  return 0
+}
+
+/**
+ * Split one chunk of Gemini `content` into thinking (`reasoning`) and reply
+ * (`content`) text.
+ *
+ *  - A chunk Google flagged as a thought is thinking, with its `<thought>`
+ *    opener stripped.
+ *  - Otherwise `<thought>` only opens a thought at the very start of the
+ *    stream, so a reply that quotes the literal text passes through untouched.
+ *  - While a thought is open, everything up to `</thought>` is thinking. The
+ *    text after the closing tag is reply content, which is why one chunk can
+ *    produce both.
+ */
+function splitGoogleThoughtChunk(
+  state: GoogleThoughtState,
+  text: string,
+  thoughtFlagged: boolean,
+): { state: GoogleThoughtState; reasoning: string; content: string } {
+  let buffer = state.held + text
+  let inside = state.inside
+  let started = state.started
+
+  if (!inside && (thoughtFlagged || !started)) {
+    if (buffer.startsWith(GOOGLE_THOUGHT_OPEN)) {
+      inside = true
+      started = true
+      buffer = buffer.slice(GOOGLE_THOUGHT_OPEN.length)
+    } else if (!thoughtFlagged && !started && GOOGLE_THOUGHT_OPEN.startsWith(buffer)) {
+      // Wholly a prefix of the opening tag — hold it until the next chunk.
+      return { state: { inside, started, held: buffer }, reasoning: '', content: '' }
+    } else if (thoughtFlagged) {
+      inside = true
+      started = true
+    }
+  }
+
+  if (!inside) {
+    return { state: { inside, started: started || buffer.length > 0, held: '' }, reasoning: '', content: buffer }
+  }
+
+  const close = buffer.indexOf(GOOGLE_THOUGHT_CLOSE)
+  if (close >= 0) {
+    return {
+      state: { inside: false, started: true, held: '' },
+      reasoning: buffer.slice(0, close),
+      content: buffer.slice(close + GOOGLE_THOUGHT_CLOSE.length),
+    }
+  }
+
+  const held = heldTagPrefix(buffer, GOOGLE_THOUGHT_CLOSE)
+  return {
+    state: { inside, started: true, held: buffer.slice(buffer.length - held) },
+    reasoning: buffer.slice(0, buffer.length - held),
+    content: '',
+  }
+}
+
+/** Cursor over one response's thought state, shared by the stream and non-stream paths. */
+function createGoogleThoughtReader() {
+  let state: GoogleThoughtState = { inside: false, started: false, held: '' }
+  return {
+    push(text: string, thoughtFlagged = false) {
+      const part = splitGoogleThoughtChunk(state, text, thoughtFlagged)
+      state = part.state
+      return { reasoning: part.reasoning, content: part.content }
+    },
+    /** A tool call counts as content for the "opening tag must be first" rule. */
+    markStarted() {
+      state = { ...state, started: true }
+    },
+    /** Release whatever was held back when the stream ends. */
+    drain() {
+      const { held, inside } = state
+      state = { ...state, held: '' }
+      return inside ? { reasoning: held, content: '' } : { reasoning: '', content: held }
+    },
+  }
+}
+
+/**
+ * Move a complete (non-streamed) message's thought summary out of `content`
+ * and into `reasoning_content`, dropping the marker Google attaches to it.
+ */
+export function splitGoogleThoughtMessage(payload: any): boolean {
+  const choices = Array.isArray(payload?.choices) ? payload.choices : []
+  let changed = false
+  for (const choice of choices) {
+    const message = choice?.message
+    if (!message || typeof message.content !== 'string' || message.content.length === 0) continue
+    const flagged = message?.extra_content?.google?.thought === true
+    if (!flagged && !message.content.includes(GOOGLE_THOUGHT_OPEN)) continue
+    const reader = createGoogleThoughtReader()
+    const head = reader.push(message.content, flagged)
+    const tail = reader.drain()
+    const reasoning = head.reasoning + tail.reasoning
+    const content = head.content + tail.content
+    delete message.extra_content
+    if (reasoning) {
+      message.reasoning_content = typeof message.reasoning_content === 'string'
+        ? message.reasoning_content + reasoning
+        : reasoning
+    }
+    message.content = content || null
+    changed = true
+  }
+  return changed
+}
+
+/**
+ * A line rewriter may need to emit more than one line, and may hold text back.
+ *
+ * Every returned string is written as **one complete SSE event** by the proxy
+ * (that is the only consumer), so a rewriter can answer one upstream line with
+ * several `data:` chunks without them collapsing into a single event whose
+ * data is the lines joined with `\n`. Non-`data:` lines it hands back are sent
+ * unchanged.
+ */
+export interface SseLineRewriter {
+  (line: string): string | string[]
+  /** Lines owed when the upstream stream ends (text held back mid-tag). */
+  flush?: () => string | string[]
+}
+
+/**
+ * Per-stream rewriter for Gemini SSE. Two jobs:
+ *
+ *  - A thought signature can arrive in the same chunk as its tool call or in a
+ *    later chunk that only carries the call's `index`, so the id is remembered
+ *    across lines.
+ *  - Thinking summaries are moved into `reasoning_content`.
+ *
+ * A chunk carrying `"</thought>answer"` has to become two lines: pi-ai reads
+ * `content` before `reasoning_content` within one delta, so a single delta
+ * would emit the answer's text block in front of the thinking block.
+ */
+export function createGoogleSseRewriter(): SseLineRewriter {
   const idByIndex = new Map<number, string>()
-  return (line: string) => {
+  const thoughts = createGoogleThoughtReader()
+  let envelope: Record<string, unknown> | null = null
+
+  const standalone = (data: Record<string, unknown>): string =>
+    `data: ${JSON.stringify({
+      ...(envelope ?? { id: null, object: 'chat.completion.chunk', created: 0, model: 'unknown' }),
+      choices: [{ index: 0, delta: data, finish_reason: null }],
+    })}`
+
+  const rewriter = (line: string): string | string[] => {
     if (!line.startsWith('data: ')) return line
     const raw = line.slice(6).trim()
-    if (!raw || raw === '[DONE]') return line
+    if (!raw) return line
+    if (raw === '[DONE]') {
+      // Same field choice as `flush` below: a held prefix of `<thought>` that
+      // never completed is reply text, not thinking.
+      const owed = thoughts.drain()
+      if (!owed.reasoning && !owed.content) return line
+      const tail = owed.reasoning ? { reasoning_content: owed.reasoning } : { content: owed.content }
+      return [standalone(tail), line]
+    }
     let parsed: any
     try {
       parsed = JSON.parse(raw)
     } catch {
       return line
     }
+    if (parsed?.id !== undefined || parsed?.model !== undefined) {
+      envelope = {
+        id: parsed.id ?? envelope?.id ?? null,
+        object: parsed.object ?? envelope?.object ?? 'chat.completion.chunk',
+        created: parsed.created ?? envelope?.created ?? 0,
+        model: parsed.model ?? envelope?.model ?? 'unknown',
+      }
+    }
     const choices = Array.isArray(parsed?.choices) ? parsed.choices : []
+    const reasoningChunks: string[] = []
     let changed = false
     for (const choice of choices) {
       const delta = choice?.delta
-      const toolCalls = delta?.tool_calls
-      if (!Array.isArray(toolCalls)) continue
-      const found: Array<{ id: string; data: string }> = []
-      for (const toolCall of toolCalls) {
-        const index = typeof toolCall?.index === 'number' ? toolCall.index : undefined
-        const id = typeof toolCall?.id === 'string' && toolCall.id ? toolCall.id : undefined
-        if (index !== undefined && id) idByIndex.set(index, id)
-        const signature = googleThoughtSignature(toolCall)
-        if (!signature) continue
-        delete toolCall.extra_content
-        const owner = id ?? (index === undefined ? undefined : idByIndex.get(index))
-        if (!owner) continue
-        found.push({ id: owner, data: signature })
-        changed = true
+      if (!delta) continue
+      const toolCalls = delta.tool_calls
+      if (Array.isArray(toolCalls)) {
+        thoughts.markStarted()
+        const found: Array<{ id: string; data: string }> = []
+        for (const toolCall of toolCalls) {
+          const index = typeof toolCall?.index === 'number' ? toolCall.index : undefined
+          const id = typeof toolCall?.id === 'string' && toolCall.id ? toolCall.id : undefined
+          if (index !== undefined && id) idByIndex.set(index, id)
+          const signature = googleThoughtSignature(toolCall)
+          if (!signature) continue
+          delete toolCall.extra_content
+          const owner = id ?? (index === undefined ? undefined : idByIndex.get(index))
+          if (!owner) continue
+          found.push({ id: owner, data: signature })
+          changed = true
+        }
+        if (found.length > 0) {
+          const details: any[] = Array.isArray(delta.reasoning_details) ? [...delta.reasoning_details] : []
+          for (const item of found) {
+            if (details.some((detail) => detail?.id === item.id)) continue
+            details.push({ type: 'reasoning.encrypted', id: item.id, data: item.data })
+          }
+          delta.reasoning_details = details
+        }
       }
-      if (found.length === 0) continue
-      const details: any[] = Array.isArray(delta.reasoning_details) ? [...delta.reasoning_details] : []
-      for (const item of found) {
-        if (details.some((detail) => detail?.id === item.id)) continue
-        details.push({ type: 'reasoning.encrypted', id: item.id, data: item.data })
+
+      const flagged = delta?.extra_content?.google?.thought === true
+      if (typeof delta.content === 'string' && (flagged || delta.content.length > 0)) {
+        const { reasoning, content } = thoughts.push(delta.content, flagged)
+        if (flagged) {
+          delete delta.extra_content.google.thought
+          if (Object.keys(delta.extra_content.google).length === 0) delete delta.extra_content
+        }
+        if (reasoning || content !== delta.content) {
+          changed = true
+          if (content) {
+            delta.content = content
+          } else {
+            delete delta.content
+          }
+          if (reasoning) {
+            const handed = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
+            if (content) {
+              // Emit the reasoning as its own line so it lands before the text
+              // block pi-ai builds for this delta's content.
+              reasoningChunks.push(standaloneChoice(parsed, choice, handed + reasoning))
+              delete delta.reasoning_content
+            } else {
+              delta.reasoning_content = handed + reasoning
+            }
+          }
+        }
       }
-      delta.reasoning_details = details
     }
-    return changed ? `data: ${JSON.stringify(parsed)}` : line
+    if (!changed) return line
+    const lines = [...reasoningChunks.map((payload) => `data: ${payload}`), `data: ${JSON.stringify(parsed)}`]
+    return lines.length === 1 ? lines[0] : lines
   }
+
+  rewriter.flush = () => {
+    const owed = thoughts.drain()
+    const extra = owed.reasoning || owed.content
+    if (!extra) return []
+    return [standalone(owed.reasoning ? { reasoning_content: extra } : { content: extra })]
+  }
+
+  return rewriter
+}
+
+/** A standalone reasoning line for a delta that also carries reply text. */
+function standaloneChoice(parsed: any, choice: any, reasoning: string): string {
+  const payload: any = {
+    ...parsed,
+    choices: [{ index: choice?.index ?? 0, delta: { reasoning_content: reasoning }, finish_reason: null }],
+  }
+  delete payload.usage
+  return JSON.stringify(payload)
 }
 
 /**
@@ -2667,6 +3148,48 @@ function stripCacheMarkersFromMessage(
 }
 
 /**
+ * Drop the frame-rate parameters from every video block.
+ *
+ * `read_file` carries a caller's `fps`/`start`/`end` on the block's MIME type
+ * (`data:video/mp4;fps=10;base64,…`) because that is the only field pi-ai
+ * passes through untouched. Only Google's *native* API understands them (as
+ * `videoMetadata`); every other endpoint sees `video/mp4;fps=10` as an unknown
+ * media type and rejects the request, so the parameters are stripped here —
+ * once, for all the routes that are not the native one.
+ *
+ * Returns the same array reference when nothing needed stripping, so
+ * prompt-cache hashes stay stable for every turn that carries no video.
+ */
+export function stripVideoMimeParamsFromMessages(
+  messages: ChatCompletionRequest['messages'],
+): ChatCompletionRequest['messages'] {
+  let mutated = false
+  const next = messages.map((message) => {
+    if (!Array.isArray(message.content)) return message
+    let contentMutated = false
+    const content = message.content.map((block) => {
+      const url = block?.type === 'image_url' ? block.image_url?.url : block?.type === 'video_url' ? block.video_url?.url : undefined
+      if (typeof url !== 'string' || !url.startsWith('data:video/')) return block
+      const comma = url.indexOf(',')
+      if (comma === -1) return block
+      const meta = url.slice('data:'.length, comma)
+      if (!meta.endsWith(';base64')) return block
+      const bare = `${stripVideoMimeParams(meta.slice(0, -';base64'.length))};base64`
+      if (bare === meta) return block
+      contentMutated = true
+      const stripped = `data:${bare},${url.slice(comma + 1)}`
+      return block.type === 'video_url'
+        ? { ...block, video_url: { url: stripped } }
+        : { ...block, image_url: { url: stripped } }
+    })
+    if (!contentMutated) return message
+    mutated = true
+    return { ...message, content }
+  })
+  return mutated ? next : messages
+}
+
+/**
  * Rewrite pi-ai's `image_url` carrying a `data:video/*` payload into
  * OpenRouter's `video_url` block.
  *
@@ -2677,12 +3200,16 @@ function stripCacheMarkersFromMessage(
  * Anything else (real images, text, tool calls) passes through untouched, and
  * the message/array references are preserved when nothing needed rewriting so
  * prompt-cache hashes stay stable.
+ *
+ * OpenRouter has no frame-rate setting, so any MIME parameters the runtime
+ * attached are stripped: it would read `video/mp4;fps=10` as an unknown
+ * media type.
  */
 export function bridgeVideoContentBlocks(
   messages: ChatCompletionRequest['messages'],
 ): ChatCompletionRequest['messages'] {
   let mutated = false
-  const next = messages.map((message) => {
+  const next = stripVideoMimeParamsFromMessages(messages).map((message) => {
     if (!Array.isArray(message.content)) return message
     let contentMutated = false
     const content = message.content.map((block) => {
@@ -2695,6 +3222,48 @@ export function bridgeVideoContentBlocks(
     return { ...message, content }
   })
   return mutated ? next : messages
+}
+
+/**
+ * Thinking levels each Gemini text model accepts, and the lowest one it will
+ * run at. Thinking cannot be turned off on Gemini 3 and newer, so `off` — and
+ * every other "less than the minimum" effort — becomes that model's floor
+ * instead of a disabled config.
+ *
+ * The Flash family keeps `minimal`: `gemini-3.5-flash-lite` is billed at the
+ * `minimal` rate, so flooring it at `low` would quietly make our cheapest model
+ * more expensive on every call. `xhigh` is accepted only by Neon and Hydrogen.
+ *
+ * Do not widen a set without probing it — an unsupported level is a 400, not a
+ * silent downgrade. To re-check a model, send one request per level:
+ *
+ *   curl -s -o /dev/null -w '%{http_code}\n' \
+ *     -H "Authorization: Bearer $GOOGLE_API_KEY" -H 'Content-Type: application/json' \
+ *     -d '{"model":"<model>","max_tokens":1,"messages":[{"role":"user","content":"hi"}],
+ *          "extra_body":{"google":{"thinking_config":{"thinking_level":"<level>","include_thoughts":true}}}}' \
+ *     "$GOOGLE_BASE_URL/chat/completions"
+ */
+const GOOGLE_THINKING_LEVELS: Record<string, { levels: readonly string[]; lowest: string }> = {
+  'gemini-4-carbon': { levels: ['low', 'medium', 'high'], lowest: 'low' },
+  'gemini-4-argon': { levels: ['low', 'medium', 'high'], lowest: 'low' },
+  'gemini-4-neon': { levels: ['low', 'medium', 'high', 'xhigh'], lowest: 'low' },
+  'gemini-4-hydrogen': { levels: ['low', 'medium', 'high', 'xhigh'], lowest: 'low' },
+  'gemini-3.1-pro-preview': { levels: ['low', 'medium', 'high'], lowest: 'low' },
+  'gemini-3.8-flash': { levels: ['minimal', 'low', 'medium', 'high'], lowest: 'minimal' },
+  'gemini-3.5-flash-lite': { levels: ['minimal', 'low', 'medium', 'high'], lowest: 'minimal' },
+}
+
+/** A model this table has never seen: the levels every Gemini text model takes. */
+const DEFAULT_GOOGLE_THINKING = { levels: ['low', 'medium', 'high'], lowest: 'low' } as const
+
+/** Map a caller's reasoning effort onto a `thinking_level` the model accepts. */
+export function googleThinkingLevel(apiModel: string, effort?: string): string {
+  const { levels, lowest } = GOOGLE_THINKING_LEVELS[apiModel] ?? DEFAULT_GOOGLE_THINKING
+  const requested = (effort ?? 'medium').trim().toLowerCase()
+  if (requested === 'off' || requested === 'none') return lowest
+  if (requested === 'minimal') return levels.includes('minimal') ? 'minimal' : lowest
+  if (requested === 'xhigh') return levels.includes('xhigh') ? 'xhigh' : 'high'
+  return levels.includes(requested) ? requested : 'medium'
 }
 
 export function buildOpenAICompatibleBody(
@@ -2744,13 +3313,61 @@ export function buildOpenAICompatibleBody(
   // rejects OpenAI-only bookkeeping fields, cannot disable thinking on 3 and
   // newer, and enforces thought signatures on replayed function calls.
   if (modelConfig.provider === 'google') {
+    // Read the effort before the provider-options bag is dropped: pi-ai's
+    // shogo namespace is the caller's explicit override, ahead of the field it
+    // sends itself and the catalog default.
+    const providerOptions = body.providerOptions as ProviderOptionsField | undefined
+    // `modelConfig.reasoningEffort` only carries a value for DB-routed rows, so
+    // fall back to the merged catalog entry: it is the same table the picker
+    // reads, and it is what keeps Flash-Lite on `minimal`.
+    const catalogEffort = modelConfig.reasoningEffort ?? getMergedModelEntrySync(modelConfig.apiModel)?.reasoningEffort
+    const requestedEffort =
+      providerOptions?.shogo?.reasoning_effort ??
+      (typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined) ??
+      catalogEffort ??
+      'medium'
+
     delete body.store
     delete body.providerOptions
     delete body.thinking
     delete body.reasoning_content
-    if (body.reasoning_effort === 'none') delete body.reasoning_effort
+    // Google rejects `reasoning_effort` alongside a custom `thinking_config`
+    // ("Expected one of either reasoning_effort or custom thinking_config;
+    // found both"), so the level is the only control we send.
+    delete body.reasoning_effort
+
+    // Thinking cannot be turned off on Gemini 3 and newer, and a turn that
+    // thinks with no summaries is a user staring at an empty bubble until the
+    // first tool call. Always ask for the summary, at the level the model will
+    // accept.
+    const existingExtra =
+      body.extra_body && typeof body.extra_body === 'object' && !Array.isArray(body.extra_body)
+        ? (body.extra_body as Record<string, unknown>)
+        : {}
+    const existingGoogle =
+      existingExtra.google && typeof existingExtra.google === 'object' && !Array.isArray(existingExtra.google)
+        ? (existingExtra.google as Record<string, unknown>)
+        : {}
+    const existingThinking =
+      existingGoogle.thinking_config && typeof existingGoogle.thinking_config === 'object'
+        ? (existingGoogle.thinking_config as Record<string, unknown>)
+        : {}
+    body.extra_body = {
+      ...existingExtra,
+      google: {
+        ...existingGoogle,
+        thinking_config: {
+          ...existingThinking,
+          thinking_level: googleThinkingLevel(modelConfig.apiModel, requestedEffort),
+          include_thoughts: true,
+        },
+      },
+    }
+
     if (Array.isArray(body.messages)) {
-      body.messages = applyGoogleThoughtSignatures(body.messages as any[])
+      body.messages = applyGoogleThoughtSignatures(
+        stripVideoMimeParamsFromMessages(body.messages as ChatCompletionRequest['messages']) as any[],
+      )
     }
     return body
   }
@@ -2971,6 +3588,81 @@ function openAIProxyHeaders(modelConfig: ModelConfig): Record<string, string> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Gemini native video turns (§A of SHO-591)
+// ---------------------------------------------------------------------------
+
+const geminiNativeVideoCounter = aiProxyMeter.createCounter('ai_proxy.gemini_native_video_turns', {
+  description: 'Gemini chat turns routed through native generateContent so videoMetadata.fps is honoured',
+  unit: '{turn}',
+})
+
+/**
+ * Whether this request must take Google's native endpoint.
+ *
+ * Only a Google-served turn that actually carries video does: that is the one
+ * case the compat endpoint cannot serve correctly, because it samples every
+ * clip at 1 fps with no setting to change it (#2268). Every other Google turn
+ * keeps the compat path byte-for-byte.
+ */
+export function usesGeminiNativeVideo(request: ChatCompletionRequest, modelConfig: ModelConfig): boolean {
+  if (modelConfig.provider !== 'google') return false
+  return hasGeminiVideoTurn(request.messages as unknown as NativeChatMessage[])
+}
+
+/** The generation options both native routes share, resolved the way the compat block resolves them. */
+function geminiNativeTurnOptions(
+  request: ChatCompletionRequest,
+  modelConfig: ModelConfig,
+): { apiModel: string; thinkingLevel: string; maxOutputTokens: number } {
+  // Same precedence as `buildOpenAICompatibleBody`: the caller's explicit
+  // shogo namespace, then the field pi-ai sends, then the DB/catalog effort.
+  const providerOptions = (request as { providerOptions?: ProviderOptionsField }).providerOptions
+  const catalogEffort = modelConfig.reasoningEffort ?? getMergedModelEntrySync(modelConfig.apiModel)?.reasoningEffort
+  const requestedEffort =
+    providerOptions?.shogo?.reasoning_effort ??
+    (typeof request.reasoning_effort === 'string' ? request.reasoning_effort : undefined) ??
+    catalogEffort ??
+    'medium'
+  const requestedMax =
+    request.max_tokens ?? (request as { max_completion_tokens?: number }).max_completion_tokens
+  return {
+    apiModel: modelConfig.apiModel,
+    thinkingLevel: googleThinkingLevel(modelConfig.apiModel, requestedEffort),
+    maxOutputTokens: requestedMax ?? getMaxOutputTokens(request.model),
+  }
+}
+
+/**
+ * POST a native `generateContent` / `streamGenerateContent` call.
+ *
+ * Deliberately not retried on a fallback upstream: a fallback re-sends the
+ * clip down a path that samples it at 1 fps, which is the bug this route
+ * exists to avoid. A failure here is surfaced as-is.
+ */
+async function fetchGeminiNative(
+  request: ChatCompletionRequest,
+  apiKey: string,
+  modelConfig: ModelConfig,
+  stream: boolean,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const options = geminiNativeTurnOptions(request, modelConfig)
+  const body = buildGeminiNativeBody(request as unknown as NativeTranslationRequest, options)
+  geminiNativeVideoCounter.add(1, { route: 'gemini_native_video', model: modelConfig.apiModel })
+  const response = await fetch(geminiNativeEndpoint(modelConfig.apiModel, stream), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    body: JSON.stringify(body),
+    signal,
+  })
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => '')
+    throw new Error(`${modelConfig.provider} API error (${response.status}): ${errorText}`)
+  }
+  return response
+}
+
 /** Copy OpenRouter's `reasoning` / `reasoning_details` onto DeepSeek's `reasoning_content`. */
 function rewriteOpenRouterReasoningPayload(payload: any): boolean {
   const choices = payload?.choices
@@ -3085,10 +3777,13 @@ export async function proxyOpenAIStream(
     cachedInputTokens: number,
     reasoningTokens: number,
     cacheWriteTokens: number,
+    options?: StreamRecordOptions,
   ) => void,
   signal?: AbortSignal,
 ): Promise<Response> {
   let served: ModelConfig = modelConfig
+  /** Video turns take Google's native API; see `usesGeminiNativeVideo`. */
+  const nativeVideo = usesGeminiNativeVideo(request, modelConfig)
 
   const pickLineRewriter = (config: ModelConfig) =>
     // Gemini also needs a per-line rewrite: it returns the thought signature on
@@ -3112,11 +3807,24 @@ export async function proxyOpenAIStream(
   let loggedOpenRouterCost = false
   let sseBuffer = ''
 
+  const meter = createStreamUsageMeter((usage, outcome, usageEstimated) => {
+    onComplete?.(
+      usage.inputTokens,
+      usage.outputTokens,
+      usage.cachedInputTokens,
+      usage.reasoningTokens,
+      usage.cacheWriteTokens,
+      streamRecordOptions(outcome, usageEstimated),
+    )
+  }, { estimatedInputTokens: estimateTokensFromChars(JSON.stringify(request).length) })
+
   const noteUsage = (parsed: any) => {
+    meter.noteOutputChars(streamedCharsFromOpenAIChunk(parsed))
     if (!parsed?.usage) return
     const usage = parsed.usage
     ;({ inputTokens, cachedInputTokens, cacheWriteTokens } = splitOpenAIPromptUsage(usage))
     ;({ outputTokens, reasoningTokens } = splitOpenAICompletionUsage(usage))
+    meter.note({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, reasoningTokens })
     if (
       shouldRewriteOpenRouterReasoning(served) &&
       typeof usage.cost === 'number' &&
@@ -3127,7 +3835,48 @@ export async function proxyOpenAIStream(
     }
   }
 
-  const buildTransformStream = (lineRewriter: ((line: string) => string) | null) =>
+  /**
+   * Write one rewritten piece as one complete SSE event.
+   *
+   * A rewriter answers an upstream line with several OpenAI chunk lines (the
+   * Gemini rewriters push a content chunk and a usage chunk, sometimes a
+   * reasoning chunk as well), and under the SSE spec consecutive `data:` lines
+   * are *one* event whose data is those lines joined with `\n`. Writing the
+   * pieces as `piece\n` and letting the upstream blank line end the event made
+   * the client `JSON.parse("{…}\n{…}")` and die with "Could not parse message
+   * into JSON" on the very first chunk of every native video turn. So each
+   * piece carries its own terminating blank line, and the upstream separator
+   * that follows is dropped instead of being re-emitted as an empty event.
+   */
+  const emit = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    rewritten: string | string[] | undefined,
+  ) => {
+    if (rewritten === undefined) return
+    for (const piece of Array.isArray(rewritten) ? rewritten : [rewritten]) {
+      if (piece.trim() === '') continue
+      if (!piece.startsWith('data:')) {
+        // `event:`, `id:`, `retry:` and comments go through untouched; the
+        // data line that follows closes the event they belong to.
+        controller.enqueue(encoder.encode(`${piece}\n`))
+        continue
+      }
+      const data = piece.slice('data:'.length).trim()
+      if (data && data !== '[DONE]') {
+        try {
+          noteUsage(JSON.parse(data))
+        } catch {
+          // Skip unparseable lines
+        }
+      }
+      // A CRLF body leaves the upstream `\r` on the piece; the event's own
+      // terminator makes it redundant, so the output stays canonical `\n\n`.
+      const framed = piece.endsWith('\r') ? piece.slice(0, -1) : piece
+      controller.enqueue(encoder.encode(`${framed}\n\n`))
+    }
+  }
+
+  const buildTransformStream = (lineRewriter: SseLineRewriter | null) =>
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         const rewrite = lineRewriter
@@ -3149,41 +3898,21 @@ export async function proxyOpenAIStream(
           return
         }
 
+        // A rewriter can turn one upstream line into several (the Gemini
+        // thought rewriter splits "</thought>answer" into thinking then text),
+        // so each piece is enqueued and counted on its own — as its own event.
         sseBuffer += decoder.decode(chunk, { stream: true })
         const lines = sseBuffer.split('\n')
         sseBuffer = lines.pop() ?? ''
         for (const line of lines) {
-          const rewritten = rewrite(line)
-          if (rewritten.startsWith('data: ')) {
-            const data = rewritten.slice(6).trim()
-            if (data && data !== '[DONE]') {
-              try {
-                noteUsage(JSON.parse(data))
-              } catch {
-                // Skip unparseable lines
-              }
-            }
-          }
-          controller.enqueue(encoder.encode(`${rewritten}\n`))
+          emit(controller, rewrite(line))
         }
       },
       flush(controller) {
         const rewrite = lineRewriter
-        if (rewrite && sseBuffer) {
-          const rewritten = rewrite(sseBuffer)
-          if (rewritten.startsWith('data: ')) {
-            const data = rewritten.slice(6).trim()
-            if (data && data !== '[DONE]') {
-              try {
-                noteUsage(JSON.parse(data))
-              } catch {
-                // Skip unparseable lines
-              }
-            }
-          }
-          controller.enqueue(encoder.encode(`${rewritten}\n`))
-        }
-        onComplete?.(inputTokens, outputTokens, cachedInputTokens, reasoningTokens, cacheWriteTokens)
+        if (rewrite && sseBuffer) emit(controller, rewrite(sseBuffer))
+        if (rewrite?.flush) emit(controller, rewrite.flush())
+        meter.settle('complete')
       },
     })
 
@@ -3191,13 +3920,16 @@ export async function proxyOpenAIStream(
   // thinking: Cloudflare drops a headerless request at 125s, and a Gemini call
   // on a huge context writing a whole file emits nothing for longer than that.
   return proxySseWithEarlyHeaders(
-    async () => {
+    async (upstreamSignal) => {
+      if (nativeVideo) {
+        return fetchGeminiNative(request, apiKey, modelConfig, true, upstreamSignal)
+      }
       const { response, served: upstreamServed } = await fetchOpenAICompatible(
         request,
         apiKey,
         modelConfig,
         { stream: true, stream_options: { include_usage: true } },
-        signal,
+        upstreamSignal,
       )
       served = upstreamServed
       return response
@@ -3205,12 +3937,19 @@ export async function proxyOpenAIStream(
     {
       providerLabel: modelConfig.provider,
       dialect: 'openai',
+      terminal: nativeVideo ? 'google-native' : undefined,
+      signal,
       headers: openAIProxyHeaders(modelConfig),
       transform: (upstreamBody) => {
-        const lineRewriter = pickLineRewriter(served)
+        // A native video turn already speaks our chunks: its rewriter replaces
+        // the compat one wholesale rather than running after it.
+        const lineRewriter = nativeVideo
+          ? createGeminiNativeSseRewriter({ model: modelConfig.apiModel })
+          : pickLineRewriter(served)
         if (!onComplete && !lineRewriter) return upstreamBody
         return upstreamBody.pipeThrough(buildTransformStream(lineRewriter))
       },
+      onStreamEnd: (outcome) => meter.settle(outcome),
       onUpstreamError: async (response) => {
         const errorText = await response.text()
         throw new Error(`${served.provider} API error (${response.status}): ${errorText}`)
@@ -3228,6 +3967,11 @@ export async function proxyOpenAINonStream(
   modelConfig: ModelConfig,
   signal?: AbortSignal,
 ) {
+  if (usesGeminiNativeVideo(request, modelConfig)) {
+    const nativeResponse = await fetchGeminiNative(request, apiKey, modelConfig, false, signal)
+    return convertGeminiNativeResponse(await nativeResponse.json(), modelConfig.apiModel)
+  }
+
   const { response, served } = await fetchOpenAICompatible(
     request,
     apiKey,
@@ -3244,6 +3988,9 @@ export async function proxyOpenAINonStream(
   const result = await response.json()
   if (served.provider === 'google') {
     liftGoogleThoughtSignatures(result)
+    // Non-streamed Gemini reports its summary the same way the stream does —
+    // inside `content`, wrapped in <thought> tags.
+    splitGoogleThoughtMessage(result)
   }
   if (shouldRewriteOpenRouterReasoning(served)) {
     rewriteOpenRouterReasoningPayload(result)
@@ -3387,6 +4134,67 @@ export function resolveUsageMemberId(tokenPayload: {
 }
 
 /**
+ * The person a `UsageEvent` records for this call (SHO-590).
+ *
+ * Separate from {@link resolveUsageMemberId} on purpose: that one decides the
+ * *seat* — balance preflight, model access and per-member limits must keep
+ * reading the credential's own acting user, never a hint the request carried.
+ * This one only labels the ledger row, and only ever sees a member the proxy
+ * auth validator already proved is in the hosted workspace.
+ */
+export function resolveUsageAttributionMemberId(tokenPayload: ProxyTokenPayload): string | undefined {
+  return tokenPayload.usageMemberId || resolveUsageMemberId(tokenPayload)
+}
+
+/**
+ * Where a proxied call's `UsageEvent` / wallet debit is booked (SHO-590).
+ *
+ * `workspaceId` / `projectId` on the token are the *credential's* scope: gates,
+ * balance preflight and per-member limits read those, and for a device key they
+ * name the paying workspace, not the workspace the turn ran in. A paired desktop
+ * additionally proves which hosted workspace (and project) the call belongs to;
+ * that is attribution, and it is what the usage writers must record, because
+ * otherwise every desktop turn lands on the paying workspace as "no project" and
+ * the hosted workspace's Analytics reads nothing.
+ *
+ * The wallet does not move: whenever the attribution differs from the
+ * credential's scope, the resolver also names the credential's own workspace as
+ * `payerWorkspaceId`, and `consumeUsage` resolves the wallet from *that* through
+ * `resolveBillingWorkspaceId` — the same payer, and the same parent/host hop, as
+ * before the hint existed. The hint is proved by membership, which is weaker
+ * than SEC-29's owner-or-billing-admin check on the paying workspace, so relying
+ * on the hop from the attributed workspace would move the debit onto the hosted
+ * workspace's own unpaid wallet exactly when SEC-29 refuses it (a plain member,
+ * an owner demoted after pairing).
+ */
+export function resolveUsageAttribution(tokenPayload: ProxyTokenPayload): {
+  /** Workspace the usage is recorded against. */
+  workspaceId: string
+  /** Real project row, or null (workspace agent / no proof). */
+  projectId: string | null
+  /**
+   * Workspace whose billing relationship decides the wallet. Set only when the
+   * attribution moved, so `consumeUsage` never re-derives the payer from the
+   * hosted workspace.
+   */
+  payerWorkspaceId?: string
+} {
+  if (tokenPayload.usageWorkspaceId) {
+    const attributedProject = tokenPayload.usageProjectId
+    return {
+      workspaceId: tokenPayload.usageWorkspaceId,
+      projectId: attributedProject && !isNonProjectSentinel(attributedProject) ? attributedProject : null,
+      payerWorkspaceId: tokenPayload.workspaceId,
+    }
+  }
+  // No proof: the credential's own scope, exactly as before SHO-590.
+  return {
+    workspaceId: tokenPayload.workspaceId,
+    projectId: isNonProjectSentinel(tokenPayload.projectId) ? null : (tokenPayload.projectId || null),
+  }
+}
+
+/**
  * Resolve the person a proxied request acts for and stamp it on the payload.
  *
  * A valid requester ticket wins — the runtime sends it on LLM calls too, so a
@@ -3405,6 +4213,53 @@ async function stampActingUser(c: any, payload: ProxyTokenPayload): Promise<void
   } catch {
     payload.actingUserId = payload.userId || undefined
   }
+}
+
+/**
+ * The three attribution hints a paired desktop sends on a forwarded call
+ * (SHO-590). `null` when it sends none — every other caller — so the proxy can
+ * skip the lookup entirely.
+ */
+function readHostedUsageHints(
+  c: any,
+): { workspaceId: string; projectId: string | null; memberId: string | null } | null {
+  const workspaceId = c.req.header(USAGE_WORKSPACE_HEADER)
+  if (!workspaceId) return null
+  return {
+    workspaceId,
+    projectId: c.req.header(USAGE_PROJECT_HEADER) || null,
+    memberId: c.req.header(USAGE_MEMBER_HEADER) || null,
+  }
+}
+
+/**
+ * Stamp the hosted workspace a device key's call belongs to on the payload.
+ *
+ * Attribution only — nothing here changes which workspace is charged or which
+ * seat the gates meter; `payload.workspaceId` and `payload.actingUserId` stay
+ * exactly as the credential resolved them. A hint `resolveHostedUsageAttribution`
+ * cannot prove is ignored, so the call records as it did before SHO-590.
+ */
+async function stampHostedUsageAttribution(
+  c: any,
+  payload: ProxyTokenPayload,
+  resolved: { workspaceId: string; userId: string; kind: string; deviceId?: string | null },
+): Promise<void> {
+  const hints = readHostedUsageHints(c)
+  if (!hints) return
+  const attribution = await resolveHostedUsageAttribution(
+    {
+      workspaceId: resolved.workspaceId,
+      userId: resolved.userId,
+      kind: resolved.kind,
+      deviceId: resolved.deviceId,
+    },
+    hints,
+  )
+  if (!attribution.ok) return
+  payload.usageWorkspaceId = attribution.attribution.workspaceId
+  payload.usageProjectId = attribution.attribution.projectId
+  payload.usageMemberId = attribution.attribution.memberId
 }
 
 /**
@@ -3543,20 +4398,8 @@ const INTERNAL_USAGE_TAG_HEADER = 'x-shogo-usage-tag'
 /** Allowlisted internal usage tags the server may request via the header. */
 const INTERNAL_USAGE_TAGS = new Set<string>(['title_generation', 'analytics_digest', 'learn_coach'])
 
-/**
- * Sentinel `projectId` values that never correspond to a real `Project` row:
- * - `'api-key'` — workspace-scoped Shogo API key auth (no single project).
- * - `'system'` — the API server's own internal proxy token.
- * - `'workspace'` — a workspace runtime with zero attached projects (e.g. a
- *   brand-new personal companion); see build-workspace-env.ts's fallback
- *   AI_PROXY_TOKEN mint.
- *
- * Billing/attribution code throughout this file treats all three the same
- * way: fall back to workspace-level attribution instead of a Project FK.
- */
-function isNonProjectSentinel(projectId: string | undefined | null): boolean {
-  return projectId === 'api-key' || projectId === 'system' || projectId === 'workspace'
-}
+/** Longest lifetime `POST /ai/proxy/tokens` will mint. */
+const MAX_MINTED_TOKEN_HOURS = 24
 
 /**
  * Runtime keys whose idle clocks a model call from this token should reset.
@@ -3575,13 +4418,17 @@ export function runtimeTouchKeys(payload: ProxyTokenPayload | null): string[] {
 /**
  * Resolve the internal (non-billable) usage tag for a request, if any.
  *
- * Security: only the server's own proxy-JWT (`authKind === 'proxy-jwt'`) is
- * trusted to mark a completion non-billable. Workspace API keys (`api-key`) and
- * per-project pod runtime tokens (`runtime`) MUST NOT be able to dodge billing
- * by setting this header, so they're rejected here.
+ * Security: only the API server's own proxy JWT — `authKind === 'proxy-jwt'`
+ * minted for the `system` project and workspace by `lib/internal-proxy-config`
+ * — may mark a completion non-billable. Every other proxy JWT (the one each
+ * pod gets as `AI_PROXY_TOKEN`, workspace runtime and meeting tokens, tokens
+ * from `POST /ai/proxy/tokens`) is held by code a user controls, as are
+ * workspace API keys (`api-key`) and pod runtime tokens (`runtime`), so the
+ * header is ignored for all of them and the call is billed.
  */
-function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): { actionType: string } | null {
+export function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): { actionType: string } | null {
   if (tokenPayload.authKind !== 'proxy-jwt') return null
+  if (tokenPayload.projectId !== SYSTEM_PROJECT_ID || tokenPayload.workspaceId !== SYSTEM_WORKSPACE_ID) return null
   const tag = c.req.header(INTERNAL_USAGE_TAG_HEADER)
   if (tag && INTERNAL_USAGE_TAGS.has(tag)) return { actionType: tag }
   return null
@@ -3612,6 +4459,196 @@ async function isTurnInFlight(c: any, tokenPayload: ProxyTokenPayload): Promise<
   return hasActiveSession(billingProjectId, c.req.header('x-chat-session-id') || null)
 }
 
+// =============================================================================
+// Streamed usage metering (SHO-599)
+// =============================================================================
+
+export interface StreamUsageTotals {
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  cacheWriteTokens: number
+  reasoningTokens: number
+}
+
+export type StreamUsageOutcome = 'complete' | 'cancelled'
+
+/** Flags that ride along into `recordUsage`'s `actionMetadata`. */
+export interface StreamRecordOptions {
+  streamOutcome?: 'cancelled'
+  usageEstimated?: boolean
+}
+
+export interface StreamUsageMeter {
+  /** Provider-reported usage for one frame; only the keys present are set. */
+  note(usage: Partial<StreamUsageTotals>): void
+  /** Streamed output characters seen so far, for the cancel estimate. */
+  noteOutputChars(chars: number): void
+  /** Records once, from every exit: `flush`, client cancel, watchdog, error. */
+  settle(outcome: StreamUsageOutcome): void
+}
+
+/** Rough token count for text a provider has not priced yet (~4 chars/token). */
+export function estimateTokensFromChars(chars: number): number {
+  return chars > 0 ? Math.ceil(chars / 4) : 0
+}
+
+/** Options for `recordUsage`, or `undefined` when the call completed cleanly. */
+export function streamRecordOptions(
+  outcome: StreamUsageOutcome,
+  usageEstimated: boolean,
+): StreamRecordOptions | undefined {
+  if (outcome !== 'cancelled' && !usageEstimated) return undefined
+  return {
+    ...(outcome === 'cancelled' ? { streamOutcome: 'cancelled' as const } : {}),
+    ...(usageEstimated ? { usageEstimated: true } : {}),
+  }
+}
+
+/**
+ * Characters an Anthropic frame adds to the answer. A stream cut before
+ * `message_delta` never reports output tokens, so the text the client already
+ * saw is the only way to price it.
+ */
+export function streamedCharsFromAnthropicEvent(event: any): number {
+  const delta = event?.delta
+  if (!delta) return 0
+  if (typeof delta.text === 'string') return delta.text.length
+  if (typeof delta.thinking === 'string') return delta.thinking.length
+  if (typeof delta.partial_json === 'string') return delta.partial_json.length
+  return 0
+}
+
+/** Characters an OpenAI-compatible chunk adds to the answer (content, reasoning, tool arguments). */
+export function streamedCharsFromOpenAIChunk(chunk: any): number {
+  let chars = 0
+  for (const choice of chunk?.choices ?? []) {
+    const delta = choice?.delta
+    if (!delta) continue
+    if (typeof delta.content === 'string') chars += delta.content.length
+    if (typeof delta.reasoning === 'string') chars += delta.reasoning.length
+    if (typeof delta.reasoning_content === 'string') chars += delta.reasoning_content.length
+    for (const call of delta.tool_calls ?? []) {
+      const args = call?.function?.arguments
+      if (typeof args === 'string') chars += args.length
+    }
+  }
+  return chars
+}
+
+/**
+ * In-flight usage for one streamed provider call.
+ *
+ * Usage arrives in pieces (`message_start` carries the input and cache tokens,
+ * `message_delta` the cumulative output), and a stream can end without either:
+ * a client Stop, an idle-watchdog teardown, a tunnel cut or an upstream error
+ * cancels it before any `flush()` runs. Before this existed only `flush()`
+ * recorded, so a cancelled stream dropped the input and cache tokens Anthropic
+ * had already billed (SHO-599). `settle()` records what was seen — estimating
+ * and flagging whatever the provider never reported — exactly once, on every
+ * exit.
+ */
+export function createStreamUsageMeter(
+  record: (usage: StreamUsageTotals, outcome: StreamUsageOutcome, usageEstimated: boolean) => void,
+  opts: { estimatedInputTokens?: number } = {},
+): StreamUsageMeter {
+  const totals: StreamUsageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+  }
+  let sawProviderUsage = false
+  let outputChars = 0
+  let settled = false
+
+  return {
+    note(usage: Partial<StreamUsageTotals>) {
+      let sawValue = false
+      for (const key of Object.keys(usage) as Array<keyof StreamUsageTotals>) {
+        const value = usage[key]
+        if (typeof value !== 'number' || !Number.isFinite(value)) continue
+        totals[key] = value
+        if (value > 0) sawValue = true
+      }
+      if (sawValue) sawProviderUsage = true
+    },
+    noteOutputChars(chars: number) {
+      if (chars > 0) outputChars += chars
+    },
+    settle(outcome: StreamUsageOutcome) {
+      if (settled) return
+      settled = true
+      let usageEstimated = false
+      if (!sawProviderUsage) {
+        totals.inputTokens = opts.estimatedInputTokens ?? 0
+        totals.outputTokens = estimateTokensFromChars(outputChars)
+        usageEstimated = true
+      } else if (totals.outputTokens === 0 && outputChars > 0) {
+        totals.outputTokens = estimateTokensFromChars(outputChars)
+        usageEstimated = true
+      }
+      const total = totals.inputTokens + totals.outputTokens
+        + totals.cachedInputTokens + totals.cacheWriteTokens + totals.reasoningTokens
+      if (total === 0) return
+      try {
+        record({ ...totals }, outcome, usageEstimated)
+      } catch (err) {
+        console.error('[AI Proxy] stream usage meter failed to record:', err)
+      }
+    },
+  }
+}
+
+/**
+ * Call `onEnd` exactly once when a response body is finished with, however it
+ * ends: a clean EOF, the client cancelling (Stop, tunnel cut) or an error.
+ * Deliberately a pass-through reader rather than a `TransformStream`, whose
+ * `cancel` is not a reliable terminal signal.
+ */
+function withStreamEnd(
+  body: ReadableStream<Uint8Array>,
+  onEnd?: (outcome: StreamUsageOutcome) => void,
+): ReadableStream<Uint8Array> {
+  if (!onEnd) return body
+  const reader = body.getReader()
+  let settled = false
+  const settle = (outcome: StreamUsageOutcome) => {
+    if (settled) return
+    settled = true
+    try {
+      onEnd(outcome)
+    } catch {
+      // Metering must never break the stream it is watching.
+    }
+  }
+  return new ReadableStream<Uint8Array>({
+    // Demand-driven: the pass-through keeps the caller's backpressure instead of
+    // draining the whole upstream body into memory as fast as it arrives.
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          settle('complete')
+          try { controller.close() } catch { /* downstream gone */ }
+          try { reader.releaseLock() } catch { /* noop */ }
+          return
+        }
+        if (value && value.byteLength > 0) controller.enqueue(value)
+      } catch (err) {
+        settle('cancelled')
+        try { controller.error(err) } catch { /* downstream gone */ }
+        try { reader.releaseLock() } catch { /* noop */ }
+      }
+    },
+    cancel(reason) {
+      settle('cancelled')
+      try { reader.cancel(reason) } catch { /* noop */ }
+    },
+  })
+}
+
 export async function recordUsage(
   tokenPayload: ProxyTokenPayload,
   model: string,
@@ -3622,6 +4659,8 @@ export async function recordUsage(
   chatSessionId?: string | null,
   internalUsage?: { actionType: string } | null,
   reasoningTokens: number = 0,
+  options?: StreamRecordOptions,
+  requestedModel?: string | null,
 ) {
   // For API-key auth the projectId is a sentinel ('api-key'), the API
   // server's own internal proxy token uses 'system', and a project-less
@@ -3630,6 +4669,11 @@ export async function recordUsage(
   const billingProjectId = isNonProjectSentinel(tokenPayload.projectId)
     ? null
     : (tokenPayload.projectId || null)
+  // What the ledger records. For every caller but a paired desktop's forwarded
+  // call these are the credential's own scope; for that call they are the
+  // hosted workspace and project the turn ran in (SHO-590).
+  const attribution = resolveUsageAttribution(tokenPayload)
+  const attributedMemberId = resolveUsageAttributionMemberId(tokenPayload)
 
   // Internal, non-billable completion (e.g. server-initiated title generation):
   // record the real cost for ADMIN cost-tracking only — never debit a wallet,
@@ -3644,7 +4688,7 @@ export async function recordUsage(
       // The server's internal token attributes usage to the `system` sentinel
       // workspace, which must exist as a real row for this UsageEvent to satisfy
       // its workspaceId FK. Ensure it (idempotent, memoized) before recording.
-      if (tokenPayload.workspaceId === billingService.SYSTEM_WORKSPACE_ID) {
+      if (attribution.workspaceId === billingService.SYSTEM_WORKSPACE_ID) {
         await billingService.ensureSystemWorkspace()
       }
       const billingModel = proxyModelToBillingModel(model)
@@ -3652,11 +4696,11 @@ export async function recordUsage(
       // Record the model the cost was actually priced as (the real id for a
       // DB-priced model), not the collapsed bucket — Hoshi is not Haiku.
       const recordedModel = pricedAs ?? billingModel
-      const billingUserId = resolveUsageMemberId(tokenPayload) || 'system'
+      const billingUserId = attributedMemberId || 'system'
       await prisma.usageEvent.create({
         data: {
-          workspaceId: tokenPayload.workspaceId,
-          projectId: billingProjectId,
+          workspaceId: attribution.workspaceId,
+          projectId: attribution.projectId,
           memberId: billingUserId,
           actionType: internalUsage.actionType,
           rawUsd,
@@ -3664,19 +4708,23 @@ export async function recordUsage(
           source: 'daily',
           balanceBefore: 0,
           balanceAfter: 0,
-          actionMetadata: { model, billingModel: recordedModel, rawUsd, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, totalTokens, internal: true, billable: false, ...(pricingUnknown ? { pricingUnknown } : {}) },
+          actionMetadata: { model, billingModel: recordedModel, rawUsd, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, totalTokens, internal: true, billable: false, ...(options ?? {}), ...(chatSessionId ? { chatSessionId } : {}), ...(pricingUnknown ? { pricingUnknown } : {}) },
         },
       })
       console.log(`[AI Proxy] 🗒️ Recorded internal '${internalUsage.actionType}' usage (raw $${rawUsd.toFixed(4)}, ${totalTokens} tokens, model: ${recordedModel}) — not billed`)
-      invalidateAnalyticsCache({ workspaceId: tokenPayload.workspaceId, projectId: billingProjectId ?? undefined })
+      invalidateAnalyticsCache({ workspaceId: attribution.workspaceId, projectId: attribution.projectId ?? undefined })
     } catch (err) {
       console.error('[AI Proxy] Failed to record internal usage:', err)
     }
     return
   }
 
-  // If a billing session is open, accumulate — the session closer will charge
-  if (billingProjectId && await accumulateUsage(billingProjectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, chatSessionId, reasoningTokens)) {
+  // If a billing session is open, accumulate — the session closer will charge.
+  // Keyed on the credential's own project: a desktop-forwarded call has no
+  // cloud billing session of its own, and per-call debiting must not start
+  // folding into one just because its attribution names a real project
+  // (SHO-590).
+  if (billingProjectId && await accumulateUsage(billingProjectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, chatSessionId, reasoningTokens, requestedModel)) {
     const totalTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens
     // Per-request cache breakdown — same gate as the agent-runtime cache-debug
     // logs so a single env flag turns the whole picture on. This is the
@@ -3701,19 +4749,29 @@ export async function recordUsage(
     // Record the model the cost was actually priced as (the real id for a
     // DB-priced model), not the collapsed bucket — Hoshi is not Haiku.
     const recordedModel = pricedAs ?? billingModel
-    const billingUserId = resolveUsageMemberId(tokenPayload) || 'system'
-    if (billingUserId === 'system') {
+    const billedMemberId = attributedMemberId || 'system'
+    // The seat is the credential's own acting user, always: attribution names
+    // the person on the ledger row, but the device key holder is who pays.
+    const seatMemberId = resolveUsageMemberId(tokenPayload) || 'system'
+    if (billedMemberId === 'system') {
       console.warn(`[AI Proxy] ⚠️ No real userId for project ${tokenPayload.projectId} — billing as 'system'. Token userId: ${tokenPayload.userId}`)
     }
 
     const result = await billingService.consumeUsage({
-      workspaceId: tokenPayload.workspaceId,
-      projectId: billingProjectId,
-      memberId: billingUserId,
+      workspaceId: attribution.workspaceId,
+      projectId: attribution.projectId,
+      ...(attribution.payerWorkspaceId ? { payerWorkspaceId: attribution.payerWorkspaceId } : {}),
+      memberId: billedMemberId,
+      ...(seatMemberId !== billedMemberId ? { seatMemberId } : {}),
       actionType: 'ai_proxy_completion',
       rawUsd,
       billedUsd,
-      actionMetadata: { model, billingModel: recordedModel, rawUsd, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, totalTokens, ...(pricingUnknown ? { pricingUnknown } : {}) },
+      // Direct proxy usage is token-only, so the whole charge is model spend:
+      // Shogo credit may pay for it when the call ran on Hoshi (SHO-572).
+      // `requestedModel` is the name the caller asked for, before the alias was
+      // resolved — that is what the credit gate reads.
+      shogoCreditModel: requestedModel ?? model,
+      actionMetadata: { model, billingModel: recordedModel, rawUsd, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, totalTokens, ...(options ?? {}), ...(chatSessionId ? { chatSessionId } : {}), ...(pricingUnknown ? { pricingUnknown } : {}) },
     })
 
     if (result.success) {
@@ -4137,11 +5195,14 @@ async function recordMediaUsage(tokenPayload: ProxyTokenPayload, charge: MediaCh
     const billingProjectId = isNonProjectSentinel(tokenPayload.projectId)
       ? null
       : (tokenPayload.projectId || null)
-    const billingUserId = resolveUsageMemberId(tokenPayload) || 'system'
+    const attribution = resolveUsageAttribution(tokenPayload)
+    const billedMemberId = resolveUsageAttributionMemberId(tokenPayload) || 'system'
+    const seatMemberId = resolveUsageMemberId(tokenPayload) || 'system'
 
     // If a billing session is open for this project, fold the USD into the
     // session so the chat turn produces a single `chat_message` wallet debit
-    // instead of an extra per-media row.
+    // instead of an extra per-media row. The credential's own project decides
+    // that, never the attribution (SHO-590).
     if (billingProjectId) {
       const accumulated = kind === 'video'
         ? await accumulateVideoUsage(billingProjectId, model, charge.seconds ?? 0, rawUsd, billedUsd, chatSessionId)
@@ -4157,13 +5218,15 @@ async function recordMediaUsage(tokenPayload: ProxyTokenPayload, charge: MediaCh
     }
 
     const result = await billingService.consumeUsage({
-      workspaceId: tokenPayload.workspaceId,
-      projectId: billingProjectId,
-      memberId: billingUserId,
+      workspaceId: attribution.workspaceId,
+      projectId: attribution.projectId,
+      ...(attribution.payerWorkspaceId ? { payerWorkspaceId: attribution.payerWorkspaceId } : {}),
+      memberId: billedMemberId,
+      ...(seatMemberId !== billedMemberId ? { seatMemberId } : {}),
       actionType: charge.actionType,
       rawUsd,
       billedUsd,
-      actionMetadata: { model, ...charge.metadata, rawUsd },
+      actionMetadata: { model, ...charge.metadata, rawUsd, ...(chatSessionId ? { chatSessionId } : {}) },
     })
 
     if (result.success) {
@@ -4783,15 +5846,16 @@ export async function recordTranscriptionUsage(
     const { rawUsd, billedUsd } = calculateTranscriptionUsageCost(durationSeconds)
     if (billedUsd === 0) return
 
-    const billingProjectId = isNonProjectSentinel(tokenPayload.projectId)
-      ? null
-      : (tokenPayload.projectId || null)
-    const billingUserId = resolveUsageMemberId(tokenPayload) || 'system'
+    const attribution = resolveUsageAttribution(tokenPayload)
+    const billedMemberId = resolveUsageAttributionMemberId(tokenPayload) || 'system'
+    const seatMemberId = resolveUsageMemberId(tokenPayload) || 'system'
 
     const result = await billingService.consumeUsage({
-      workspaceId: tokenPayload.workspaceId,
-      projectId: billingProjectId,
-      memberId: billingUserId,
+      workspaceId: attribution.workspaceId,
+      projectId: attribution.projectId,
+      ...(attribution.payerWorkspaceId ? { payerWorkspaceId: attribution.payerWorkspaceId } : {}),
+      memberId: billedMemberId,
+      ...(seatMemberId !== billedMemberId ? { seatMemberId } : {}),
       actionType: 'ai_audio_transcription',
       rawUsd,
       billedUsd,
@@ -5130,7 +6194,7 @@ export function aiProxyRoutes() {
       // credential, and the client needs the code to show a verify CTA.
       const hold = await getSignupTrustHold(resolved.userId)
       if (hold) throw new SignupTrustHoldError(hold)
-      return {
+      const payload: ProxyTokenPayload = {
         projectId: 'api-key',
         workspaceId: resolved.workspaceId,
         userId: resolved.userId,
@@ -5139,6 +6203,8 @@ export function aiProxyRoutes() {
         iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 3600,
       }
+      await stampHostedUsageAttribution(c, payload, resolved)
+      return payload
     }
 
     if (token.startsWith('rt_v1_')) {
@@ -5193,16 +6259,39 @@ export function aiProxyRoutes() {
   }
 
   /**
+   * What a forwarded call tells the cloud about where it belongs (SHO-590).
+   *
+   * The local token payload already names the workspace and project this call
+   * was made for — the sentinels (`'api-key'` / `'workspace'` / `'system'`) are
+   * not real projects, so they are dropped — and `actingUserId` is the person
+   * the turn was for (a locally verified requester ticket wins). The cloud only
+   * trusts this from a device key that provably hosts the workspace, so a bug
+   * here cannot mis-bill anything.
+   */
+  function cloudUsageAttribution(tokenPayload: ProxyTokenPayload): CloudUsageAttribution {
+    return {
+      workspaceId: tokenPayload.workspaceId,
+      projectId: isNonProjectSentinel(tokenPayload.projectId) ? null : tokenPayload.projectId,
+      memberId: tokenPayload.actingUserId || tokenPayload.userId || null,
+    }
+  }
+
+  /**
    * Forward an OpenAI-compatible chat completions request to the Shogo Cloud proxy.
    */
-  async function forwardChatCompletionsToCloud(c: any, request: ChatCompletionRequest, signal?: AbortSignal): Promise<Response> {
+  async function forwardChatCompletionsToCloud(
+    c: any,
+    request: ChatCompletionRequest,
+    signal?: AbortSignal,
+    tokenPayload?: ProxyTokenPayload,
+  ): Promise<Response> {
     const cloudUrl = getShogoCloudUrl()
     const shogoKey = process.env.SHOGO_API_KEY!
 
     const response = await fetch(`${cloudUrl}/api/ai/v1/chat/completions`, {
       method: 'POST',
       headers: {
-        ...cloudPassthroughHeaders(c),
+        ...cloudPassthroughHeaders(c, tokenPayload && cloudUsageAttribution(tokenPayload)),
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${shogoKey}`,
         'x-shogo-client': 'desktop',
@@ -5248,14 +6337,19 @@ export function aiProxyRoutes() {
    * id. Without this the Responses path 503s (or bypasses the cloud), and GPT
    * reasoning never reaches the client.
    */
-  async function forwardResponsesToCloud(c: any, request: any, signal?: AbortSignal): Promise<Response> {
+  async function forwardResponsesToCloud(
+    c: any,
+    request: any,
+    signal?: AbortSignal,
+    tokenPayload?: ProxyTokenPayload,
+  ): Promise<Response> {
     const cloudUrl = getShogoCloudUrl()
     const shogoKey = process.env.SHOGO_API_KEY!
 
     const response = await fetch(`${cloudUrl}/api/ai/v1/responses`, {
       method: 'POST',
       headers: {
-        ...cloudPassthroughHeaders(c),
+        ...cloudPassthroughHeaders(c, tokenPayload && cloudUsageAttribution(tokenPayload)),
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${shogoKey}`,
         'x-shogo-client': 'desktop',
@@ -5293,7 +6387,13 @@ export function aiProxyRoutes() {
   /**
    * Forward an Anthropic-native request to the Shogo Cloud proxy.
    */
-  async function forwardAnthropicToCloud(c: any, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+  async function forwardAnthropicToCloud(
+    c: any,
+    body: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+    tokenPayload?: ProxyTokenPayload,
+  ): Promise<Response> {
     const cloudUrl = getShogoCloudUrl()
     const shogoKey = process.env.SHOGO_API_KEY!
     const parsed = JSON.parse(body)
@@ -5302,7 +6402,7 @@ export function aiProxyRoutes() {
     splitSystemBlocksForCaching(parsed)
 
     const forwardHeaders: Record<string, string> = {
-      ...cloudPassthroughHeaders(c),
+      ...cloudPassthroughHeaders(c, tokenPayload && cloudUsageAttribution(tokenPayload)),
       'Content-Type': 'application/json',
       'x-api-key': shogoKey,
       'x-shogo-client': 'desktop',
@@ -5380,11 +6480,12 @@ export function aiProxyRoutes() {
    * thing this wrapper adds is where the request lands: everything after the
    * `/api` mount, plus the query string.
    */
-  async function forwardMediaToCloud(c: any): Promise<Response> {
+  async function forwardMediaToCloud(c: any, tokenPayload: ProxyTokenPayload): Promise<Response> {
     const originalUrl = new URL(c.req.url)
     return forwardToShogoCloud(c, {
       pathname: aiRelativePath(originalUrl.pathname),
       search: originalUrl.search,
+      attribution: cloudUsageAttribution(tokenPayload),
     })
   }
 
@@ -5417,7 +6518,7 @@ export function aiProxyRoutes() {
       )
     }
 
-    return forwardMediaToCloud(c)
+    return forwardMediaToCloud(c, tokenPayload)
   })
 
   // =========================================================================
@@ -5443,6 +6544,10 @@ export function aiProxyRoutes() {
     // anything reads `request.model` — including the cloud-forwarding branch
     // below, which must send the cloud a concrete id rather than `auto`.
     const request: ChatCompletionRequest = await c.req.json()
+    // The name the caller asked for, before `auto`/`basic`/`advanced` is
+    // resolved. Shogo credit is gated on THIS name (SHO-572): read after the
+    // rewrite, a call the user made on Hoshi would look like its backing model.
+    const requestedModelForCredit: string | null = request?.model ?? null
     if (request?.model) {
       request.model = (await resolveRequestModel(request.model, tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))).resolvedModel
     }
@@ -5453,7 +6558,7 @@ export function aiProxyRoutes() {
         const denied = await enforceModelAccess(c, tokenPayload, request.model)
         if (denied) return denied
         console.log(`[AI Proxy] Forwarding to Shogo Cloud: ${request.model} (stream: ${!!request.stream})`)
-        return await forwardChatCompletionsToCloud(c, request, c.req.raw.signal)
+        return await forwardChatCompletionsToCloud(c, request, c.req.raw.signal, tokenPayload)
       } catch (error: any) {
         console.error('[AI Proxy] Cloud forwarding error:', error.message)
         return c.json({ error: { message: `Cloud proxy error: ${error.message}`, type: 'server_error', code: 'cloud_proxy_error' } }, 502)
@@ -5474,9 +6579,16 @@ export function aiProxyRoutes() {
     if (!isLocalDev && !internalUsage && !(await isTurnInFlight(c, tokenPayload))) {
       const accessDenied = await enforceSpendAndRate(c, tokenPayload)
       if (accessDenied) return accessDenied
-      const balanceCheck = await billingService.checkUsageBalance(tokenPayload.workspaceId, 0.001, resolveUsageMemberId(tokenPayload))
+      const balanceCheck = await billingService.checkUsageBalance(
+        tokenPayload.workspaceId,
+        0.001,
+        resolveUsageMemberId(tokenPayload),
+        { shogoCredit: 'hoshi', shogoCreditModel: requestedModelForCredit ?? request.model },
+      )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
           userId: tokenPayload.userId,
           source: 'ai-proxy',
@@ -5693,13 +6805,13 @@ export function aiProxyRoutes() {
       // Route to provider
       if (request.stream) {
         if (modelConfig.provider === 'anthropic') {
-          const upstream = await proxyAnthropicStream(request, apiKey, modelConfig, (inTok, outTok, cachedTok, cacheWriteTok) => {
-            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage)
+          const upstream = await proxyAnthropicStream(request, apiKey, modelConfig, (inTok, outTok, cachedTok, cacheWriteTok, options) => {
+            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, 0, options, requestedModelForCredit ?? request.model)
           }, c.req.raw.signal)
           return capture?.wrapStream(upstream, 'openai-chat') || upstream
         } else {
-          const upstream = await proxyOpenAIStream(request, apiKey, modelConfig, isByokOpenRouter ? undefined : (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok) => {
-            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, reasoningTok)
+          const upstream = await proxyOpenAIStream(request, apiKey, modelConfig, isByokOpenRouter ? undefined : (inTok, outTok, cachedTok, reasoningTok, cacheWriteTok, options) => {
+            recordUsage(tokenPayload, request.model, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, reasoningTok, options, requestedModelForCredit ?? request.model)
           }, c.req.raw.signal)
           return capture?.wrapStream(upstream, 'openai-chat') || upstream
         }
@@ -5725,6 +6837,8 @@ export function aiProxyRoutes() {
             chatSessionId,
             internalUsage,
             completionUsage.reasoningTokens,
+            undefined,
+            requestedModelForCredit ?? request.model,
           )
         }
 
@@ -5780,6 +6894,9 @@ export function aiProxyRoutes() {
     // Read the body and resolve the requested model (incl. `auto`) before the
     // cloud-forwarding branch below (see chat/completions).
     const body = await c.req.json()
+    // The name the caller asked for, before it is resolved (SHO-572): Shogo
+    // credit reads this, never the id that replaced it.
+    const requestedModelForCredit: string | null = body?.model ?? null
     if (body?.model) {
       body.model = (await resolveRequestModel(body.model, tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))).resolvedModel
     }
@@ -5793,7 +6910,7 @@ export function aiProxyRoutes() {
         const denied = await enforceModelAccess(c, tokenPayload, body?.model)
         if (denied) return denied
         console.log(`[AI Proxy] Forwarding Responses API to Shogo Cloud: ${body?.model} (stream: ${!!body?.stream})`)
-        return await forwardResponsesToCloud(c, body, c.req.raw.signal)
+        return await forwardResponsesToCloud(c, body, c.req.raw.signal, tokenPayload)
       } catch (error: any) {
         console.error('[AI Proxy] Cloud forwarding error (responses):', error.message)
         return c.json({ error: { message: `Cloud proxy error: ${error.message}`, type: 'server_error', code: 'cloud_proxy_error' } }, 502)
@@ -5807,9 +6924,16 @@ export function aiProxyRoutes() {
     if (!isLocalDev && !internalUsage && !(await isTurnInFlight(c, tokenPayload))) {
       const accessDenied = await enforceSpendAndRate(c, tokenPayload)
       if (accessDenied) return accessDenied
-      const balanceCheck = await billingService.checkUsageBalance(tokenPayload.workspaceId, 0.001, resolveUsageMemberId(tokenPayload))
+      const balanceCheck = await billingService.checkUsageBalance(
+        tokenPayload.workspaceId,
+        0.001,
+        resolveUsageMemberId(tokenPayload),
+        { shogoCredit: 'hoshi', shogoCreditModel: requestedModelForCredit ?? body?.model },
+      )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
           userId: tokenPayload.userId,
           source: 'ai-proxy',
@@ -5930,6 +7054,8 @@ export function aiProxyRoutes() {
             usage.output_tokens_details?.reasoning_tokens ||
               usage.completion_tokens_details?.reasoning_tokens ||
               0,
+            undefined,
+            requestedModelForCredit ?? requestedModel,
           )
         }
         capture?.recordResponse({
@@ -5954,6 +7080,22 @@ export function aiProxyRoutes() {
       let cachedInputTokens = 0
       let sseBuffer = ''
 
+      const meter = createStreamUsageMeter((usage, outcome, usageEstimated) => {
+        recordUsage(
+          tokenPayload,
+          requestedModel,
+          usage.inputTokens,
+          usage.outputTokens,
+          usage.cachedInputTokens,
+          usage.cacheWriteTokens,
+          chatSessionId,
+          internalUsage,
+          usage.reasoningTokens,
+          streamRecordOptions(outcome, usageEstimated),
+          requestedModelForCredit ?? requestedModel,
+        )
+      }, { estimatedInputTokens: estimateTokensFromChars(JSON.stringify(forwardBody).length) })
+
       const transformStream = new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
           controller.enqueue(chunk)
@@ -5966,6 +7108,9 @@ export function aiProxyRoutes() {
             if (data === '[DONE]') continue
             try {
               const parsed = JSON.parse(data)
+              if (typeof parsed.type === 'string' && parsed.type.endsWith('.delta') && typeof parsed.delta === 'string') {
+                meter.noteOutputChars(parsed.delta.length)
+              }
               if (parsed.type === 'response.completed' && parsed.response?.usage) {
                 const usage = parsed.response.usage
                 const totalInput = usage.input_tokens || 0
@@ -5977,35 +7122,41 @@ export function aiProxyRoutes() {
                   usage.prompt_cache_miss_tokens ??
                   Math.max(0, totalInput - cachedInputTokens)
                 outputTokens = usage.output_tokens || 0
+                meter.note({ inputTokens, outputTokens, cachedInputTokens })
               }
             } catch {}
           }
         },
         flush() {
-          if (inputTokens || outputTokens || cachedInputTokens) {
-            recordUsage(tokenPayload, requestedModel, inputTokens, outputTokens, cachedInputTokens, 0, chatSessionId, internalUsage)
-          }
+          meter.settle('complete')
         },
       })
 
       const streamedResponse = await proxySseWithEarlyHeaders(
-        () => fetch('https://api.openai.com/v1/responses', {
+        (upstreamSignal) => fetch('https://api.openai.com/v1/responses', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${apiKey}`,
           },
           body: JSON.stringify(forwardBody),
-          signal: c.req.raw.signal,
+          signal: upstreamSignal,
         }),
         {
           providerLabel: 'openai-responses',
           dialect: 'openai',
+          // The wire shape of the frames we write is OpenAI's, but the upstream
+          // ends on `response.completed` / `response.incomplete` / `response.failed`
+          // — not `[DONE]` — so the truncation guard needs the Responses dialect
+          // or every finished GPT-5.x turn is flagged truncated (SHO-644).
+          terminal: 'openai-responses',
+          signal: c.req.raw.signal,
           headers: {
             'X-Proxy-Provider': modelConfig.provider,
             'X-Proxy-Model': modelConfig.apiModel,
           },
           transform: (upstreamBody) => upstreamBody.pipeThrough(transformStream),
+          onStreamEnd: (outcome) => meter.settle(outcome),
           onUpstreamError: async (response) => {
             const errorText = await response.text()
             console.error(`[AI Proxy] Responses API error (${response.status}): ${errorText.slice(0, 300)}`)
@@ -6057,14 +7208,32 @@ export function aiProxyRoutes() {
     // One entitlement resolution per request, and only for a model that needs
     // it: `hasAdvancedModelAccess` is workspace-wide, so it is memoised here
     // rather than consulted once per model id.
+    //
+    // The promise is what gets memoised, not its result. The list below is built
+    // with `Promise.all`, so every model starts its accessibility check before
+    // the first lookup settles; assigning the resolved value (`??= await …`)
+    // therefore left `advancedAccess` undefined for all of them and issued one
+    // query per model — 13 per `GET /v1/models`, ~5,900 s/day of DB time.
     let advancedAccess: boolean | undefined
+    let advancedAccessLookup: Promise<boolean> | undefined
+    const resolveAdvancedAccess = (): Promise<boolean> => {
+      if (advancedAccess !== undefined) return Promise.resolve(advancedAccess)
+      advancedAccessLookup ??= billingService.hasAdvancedModelAccess(tokenPayload.workspaceId).then(
+        (granted) => {
+          advancedAccess = granted
+          return granted
+        },
+        (error) => {
+          advancedAccessLookup = undefined
+          throw error
+        },
+      )
+      return advancedAccessLookup
+    }
     const isAccessible = (id: string): Promise<boolean> =>
       isModelAccessibleForWorkspace(tokenPayload.workspaceId, id, {
         advancedAccess,
-        resolveAdvancedAccess: async () => {
-          advancedAccess ??= await billingService.hasAdvancedModelAccess(tokenPayload.workspaceId)
-          return advancedAccess
-        },
+        resolveAdvancedAccess,
       })
 
     const models = [
@@ -6098,17 +7267,38 @@ export function aiProxyRoutes() {
   // =========================================================================
   // POST /ai/proxy/tokens - Generate a proxy token for a project
   // =========================================================================
+  // `/api/ai/` is a public prefix (the proxy authenticates its own tokens), so
+  // this route checks the session itself: a token bills the project's
+  // workspace, so minting one needs a signed-in person who can edit the
+  // project, the token carries that person, and it lives at most a day.
   router.post('/ai/proxy/tokens', async (c) => {
     try {
-      const body = await c.req.json()
-      const { projectId, workspaceId, userId, expiryHours } = body
+      const authUserId = (c.get('auth') as { userId?: string } | undefined)?.userId
+      if (!authUserId) {
+        return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+      }
 
-      if (!projectId || !workspaceId) {
+      const body = await c.req.json().catch(() => ({}))
+      const { projectId, workspaceId, expiryHours } = body ?? {}
+
+      if (!projectId || !workspaceId || typeof projectId !== 'string' || typeof workspaceId !== 'string') {
         return c.json(
           { error: { code: 'invalid_request', message: 'projectId and workspaceId are required' } },
           400
         )
       }
+      if (
+        expiryHours !== undefined &&
+        (typeof expiryHours !== 'number' || !Number.isFinite(expiryHours) || expiryHours <= 0 || expiryHours > MAX_MINTED_TOKEN_HOURS)
+      ) {
+        return c.json(
+          { error: { code: 'invalid_request', message: `expiryHours must be a number between 0 and ${MAX_MINTED_TOKEN_HOURS}` } },
+          400
+        )
+      }
+
+      const decision = await authorize(c, 'project:update', { projectId })
+      if (!decision.ok) return denialResponse(c, decision)
 
       // Validate project exists and belongs to workspace
       const project = await prisma.project.findFirst({
@@ -6128,7 +7318,7 @@ export function aiProxyRoutes() {
         ? expiryHours * 60 * 60 * 1000
         : undefined // Default: 24 hours
 
-      const token = await generateProxyToken(projectId, workspaceId, userId, expiryMs)
+      const token = await generateProxyToken(projectId, workspaceId, authUserId, expiryMs)
 
       return c.json({
         token,
@@ -6185,7 +7375,7 @@ export function aiProxyRoutes() {
       // Same trust gate as the OpenAI-compatible path (SHO-416).
       const hold = await getSignupTrustHold(resolved.userId)
       if (hold) throw new SignupTrustHoldError(hold)
-      return {
+      const payload: ProxyTokenPayload = {
         projectId: 'api-key',
         workspaceId: resolved.workspaceId,
         userId: resolved.userId,
@@ -6194,6 +7384,8 @@ export function aiProxyRoutes() {
         iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 3600,
       }
+      await stampHostedUsageAttribution(c, payload, resolved)
+      return payload
     }
 
     if (apiKey.startsWith('rt_v1_')) {
@@ -6247,7 +7439,7 @@ export function aiProxyRoutes() {
           body = JSON.stringify(parsed)
         }
         console.log(`[AI Proxy] Forwarding Anthropic to Shogo Cloud: ${parsed.model || 'unknown'} (stream: ${!!parsed.stream})`)
-        return await forwardAnthropicToCloud(c, body, headers, c.req.raw.signal)
+        return await forwardAnthropicToCloud(c, body, headers, c.req.raw.signal, tokenPayload)
       } catch (error: any) {
         console.error('[AI Proxy] Cloud forwarding error:', error.message)
         return c.json({ type: 'error', error: { type: 'api_error', message: `Cloud proxy error: ${error.message}` } }, 502)
@@ -6258,14 +7450,30 @@ export function aiProxyRoutes() {
     // chat/completions for the credit-ledger FK rationale).
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
+    // Read the body before the preflight: the model the user asked for lives in
+    // it, and that is what decides whether Shogo credit (Hoshi-only) can pay
+    // for this call. Hono caches the body, so the handler's own read below is
+    // the same bytes.
+    const body = await c.req.text()
+    let parsed: any = {}
+    try { parsed = JSON.parse(body) } catch { /* cloud reports malformed bodies */ }
+    const requestModel = parsed.model || 'advanced'
+
     // Pre-check usage balance (skip in local dev and for internal usage). An
     // already-admitted chat turn still in flight is never re-gated mid-message.
     if (!isLocalDev && !internalUsage && !(await isTurnInFlight(c, tokenPayload))) {
       const accessDenied = await enforceSpendAndRate(c, tokenPayload)
       if (accessDenied) return accessDenied
-      const balanceCheck = await billingService.checkUsageBalance(tokenPayload.workspaceId, 0.001, resolveUsageMemberId(tokenPayload))
+      const balanceCheck = await billingService.checkUsageBalance(
+        tokenPayload.workspaceId,
+        0.001,
+        resolveUsageMemberId(tokenPayload),
+        { shogoCredit: 'hoshi', shogoCreditModel: requestModel },
+      )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+          shogoCreditUsd: balanceCheck.shogoCreditUsd,
+        })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
           userId: tokenPayload.userId,
           source: 'ai-proxy',
@@ -6279,10 +7487,6 @@ export function aiProxyRoutes() {
 
     let capture: Awaited<ReturnType<typeof beginCapture>> = null
     try {
-      const body = await c.req.text()
-      let parsed: any = {}
-      try { parsed = JSON.parse(body) } catch { /* ok */ }
-      const requestModel = parsed.model || 'advanced'
       const isStream = !!parsed.stream
       const chatSessionId = c.req.header('x-chat-session-id') || null
 
@@ -6391,7 +7595,7 @@ export function aiProxyRoutes() {
 
       // ── Cloud routing: OpenAI models (convert Anthropic → OpenAI format) ──
       if (resolvedModelConfig && resolvedModelConfig.provider === 'openai') {
-        const openaiApiKey = process.env.OPENAI_API_KEY
+        const openaiApiKey = getNativeProviderApiKeySync('openai')
         if (!openaiApiKey) {
           capture?.recordResponse({
             status: 503,
@@ -6410,6 +7614,11 @@ export function aiProxyRoutes() {
           model: resolvedModel,
           messages: openaiMessages,
           stream: isStream,
+        }
+        if (isStream) {
+          // Without this OpenAI never reports usage, so the whole call went
+          // unrecorded even when it completed (SHO-599).
+          openaiBody.stream_options = { include_usage: true }
         }
         if (parsed.max_tokens) openaiBody.max_completion_tokens = parsed.max_tokens
         if (parsed.temperature !== undefined) openaiBody.temperature = parsed.temperature
@@ -6440,7 +7649,30 @@ export function aiProxyRoutes() {
         }
 
         if (isStream) {
-          const anthropicStream = convertOpenAIStreamToAnthropicStream(response.body!, resolvedModel)
+          const meter = createStreamUsageMeter((usage, outcome, usageEstimated) => {
+            recordUsage(
+              tokenPayload,
+              resolvedModel,
+              usage.inputTokens,
+              usage.outputTokens,
+              usage.cachedInputTokens,
+              usage.cacheWriteTokens,
+              chatSessionId,
+              internalUsage,
+              usage.reasoningTokens,
+              streamRecordOptions(outcome, usageEstimated),
+              requestModel,
+            )
+          }, { estimatedInputTokens: estimateTokensFromChars(JSON.stringify(openaiBody).length) })
+          const anthropicStream = withStreamEnd(
+            convertOpenAIStreamToAnthropicStream(
+              response.body!,
+              resolvedModel,
+              (usage) => meter.note(usage),
+              (chars) => meter.noteOutputChars(chars),
+            ),
+            (outcome) => meter.settle(outcome),
+          )
           const streamedResponse = new Response(anthropicStream, {
             headers: {
               'Content-Type': 'text/event-stream',
@@ -6454,7 +7686,10 @@ export function aiProxyRoutes() {
           const openaiResult = await response.json() as any
           const oaiPrompt = splitOpenAIPromptUsage(openaiResult.usage)
           const oaiCompletion = splitOpenAICompletionUsage(openaiResult.usage)
-          recordUsage(tokenPayload, resolvedModel, oaiPrompt.inputTokens, oaiCompletion.outputTokens, oaiPrompt.cachedInputTokens, oaiPrompt.cacheWriteTokens, chatSessionId, internalUsage, oaiCompletion.reasoningTokens)
+          // `resolvedModel` is what ran; `requestModel` is what the user asked
+          // for, and only that can look like Hoshi behind a public alias —
+          // Shogo credit reads the asked-for name (SHO-572).
+          recordUsage(tokenPayload, resolvedModel, oaiPrompt.inputTokens, oaiCompletion.outputTokens, oaiPrompt.cachedInputTokens, oaiPrompt.cacheWriteTokens, chatSessionId, internalUsage, oaiCompletion.reasoningTokens, undefined, requestModel)
           const anthropicResult = convertOpenAIResponseToAnthropic(openaiResult, resolvedModel)
           capture?.recordResponse({
             status: 200,
@@ -6547,7 +7782,7 @@ export function aiProxyRoutes() {
         const cacheWriteTok = responseBody.usage?.cache_creation_input_tokens || 0
         const cachedTok = responseBody.usage?.cache_read_input_tokens || 0
         const outTok = responseBody.usage?.output_tokens || 0
-        recordUsage(tokenPayload, resolvedModel, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage)
+        recordUsage(tokenPayload, resolvedModel, inTok, outTok, cachedTok, cacheWriteTok, chatSessionId, internalUsage, 0, undefined, requestModel)
         capture?.recordResponse({
           status: 200,
           body: responseBody,
@@ -6575,6 +7810,22 @@ export function aiProxyRoutes() {
       const sseDecoder = new TextDecoder()
       let sseBuffer = ''
 
+      const meter = createStreamUsageMeter((usage, outcome, usageEstimated) => {
+        recordUsage(
+          tokenPayload,
+          resolvedModel,
+          usage.inputTokens,
+          usage.outputTokens,
+          usage.cachedInputTokens,
+          usage.cacheWriteTokens,
+          chatSessionId,
+          internalUsage,
+          usage.reasoningTokens,
+          streamRecordOptions(outcome, usageEstimated),
+          requestModel,
+        )
+      }, { estimatedInputTokens: estimateTokensFromChars(forwardBody.length) })
+
       const tokenTrackingTransform = new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
           controller.enqueue(chunk)
@@ -6587,20 +7838,28 @@ export function aiProxyRoutes() {
             if (data === '[DONE]') continue
             try {
               const event = JSON.parse(data)
+              const outputChars = streamedCharsFromAnthropicEvent(event)
+              if (outputChars) meter.noteOutputChars(outputChars)
               if (event.type === 'message_start' && event.message?.usage) {
                 const usage = event.message.usage
                 streamInputTokens = usage.input_tokens || 0
                 streamCacheWriteTokens = usage.cache_creation_input_tokens || 0
                 streamCachedInputTokens = usage.cache_read_input_tokens || 0
+                meter.note({
+                  inputTokens: streamInputTokens,
+                  cachedInputTokens: streamCachedInputTokens,
+                  cacheWriteTokens: streamCacheWriteTokens,
+                })
               }
               if (event.type === 'message_delta' && event.usage) {
                 streamOutputTokens = event.usage.output_tokens || 0
+                meter.note({ outputTokens: streamOutputTokens })
               }
             } catch {}
           }
         },
         flush() {
-          recordUsage(tokenPayload, resolvedModel, streamInputTokens, streamOutputTokens, streamCachedInputTokens, streamCacheWriteTokens, chatSessionId, internalUsage)
+          meter.settle('complete')
         },
       })
 
@@ -6608,21 +7867,23 @@ export function aiProxyRoutes() {
       // and the headers go out inside the grace window so a slow first byte
       // (a huge context writing a whole file) is not cut off by the edge.
       const streamedResponse = await proxySseWithEarlyHeaders(
-        () => fetchAnthropicWithRetry(
+        (upstreamSignal) => fetchAnthropicWithRetry(
           'https://api.anthropic.com/v1/messages',
           {
             method: 'POST',
             headers,
             body: forwardBody,
-            signal: c.req.raw.signal,
+            signal: upstreamSignal,
           },
-          { label: 'anthropic', signal: c.req.raw.signal },
+          { label: 'anthropic', signal: upstreamSignal },
         ),
         {
           providerLabel: 'anthropic',
           dialect: 'anthropic',
+          signal: c.req.raw.signal,
           headers: responseHeaders,
           transform: (upstreamBody) => upstreamBody.pipeThrough(tokenTrackingTransform),
+          onStreamEnd: (outcome) => meter.settle(outcome),
           onUpstreamError: async (response) => {
             const errorBody = await response.text()
             logUpstreamError('Anthropic', response.status, parsed.model, errorBody)
@@ -8816,7 +10077,7 @@ export function aiProxyRoutes() {
         )
       }
 
-      const openaiKey = process.env.OPENAI_API_KEY
+      const openaiKey = getNativeProviderApiKeySync('openai')
       if (!openaiKey) {
         return c.json(
           { error: { message: 'OpenAI is not configured on this server (required for audio transcription).', type: 'server_error', code: 'provider_not_configured' } },
@@ -8860,8 +10121,36 @@ export function aiProxyRoutes() {
       })
 
       if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`OpenAI transcription error (${response.status}): ${errorText}`)
+        // The provider's own type/code is the difference between "try again in
+        // a minute" and "this key is dead": a 429 billing_not_active used to
+        // reach clients as a 429 (retry me) with OpenAI's raw body attached
+        // (SHO-664).
+        const info = parseProviderErrorBody(await response.text().catch(() => ''))
+        console.error(`[AI Proxy] Transcription error: openai ${describeProviderError(response.status, info)}`)
+        capture?.finish({ errorType: 'transcription_error' })
+        if (!isRetryableProviderError(response.status, info)) {
+          return c.json(
+            {
+              error: {
+                message: 'Audio transcription is temporarily unavailable on this server.',
+                type: 'server_error',
+                code: 'provider_unavailable',
+              },
+            },
+            503
+          )
+        }
+        const status = response.status === 429 ? 429 : response.status >= 500 ? 502 : 500
+        return c.json(
+          {
+            error: {
+              message: `Transcription provider error (${response.status})`,
+              type: 'server_error',
+              code: 'transcription_error',
+            },
+          },
+          status
+        )
       }
 
       const result = await response.json() as {

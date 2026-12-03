@@ -6,24 +6,37 @@
  */
 import React, { Suspense, lazy, useState } from "react"
 import {
-  useMarkdownImageUri,
+  useMarkdownImage,
   useMarkdownMedia,
   useMarkdownVideoUrl,
   type MarkdownMediaTarget,
 } from "./markdown-media"
+import { useNearViewport } from "../../lib/near-viewport"
 
 const ImagePreviewModal = lazy(() => import("./ImagePreviewModal").then((m) => ({ default: m.ImagePreviewModal })))
 
 const MEDIA_CLASS = "my-1 block max-h-[420px] max-w-full rounded-md border border-border"
 
-function Unavailable({ label }: { label: string }) {
+function Unavailable({ label, onRetry }: { label: string; onRetry?: () => void }) {
+  if (!onRetry) {
+    return (
+      <span
+        data-testid="chat-media-unavailable"
+        className="inline-block rounded bg-muted px-2 py-1 text-sm text-muted-foreground"
+      >
+        Image unavailable: {label}
+      </span>
+    )
+  }
   return (
-    <span
+    <button
+      type="button"
       data-testid="chat-media-unavailable"
-      className="inline-block rounded bg-muted px-2 py-1 text-sm text-muted-foreground"
+      onClick={onRetry}
+      className="inline-block cursor-pointer rounded bg-muted px-2 py-1 text-sm text-muted-foreground underline"
     >
-      Image unavailable: {label}
-    </span>
+      Image unavailable: {label} — tap to retry
+    </button>
   )
 }
 
@@ -38,28 +51,54 @@ function Loading({ label }: { label: string }) {
 }
 
 function MarkdownImage({ target }: { target: MarkdownMediaTarget }) {
-  const uri = useMarkdownImageUri(target)
+  const gate = useNearViewport()
+  const image = useMarkdownImage(target, { visible: gate.visible })
   const [failed, setFailed] = useState(false)
   const [open, setOpen] = useState(false)
-  if (!target.url || failed) return <Unavailable label={target.label} />
-  if (!uri) return <Loading label={target.label} />
+  const uri = image.source?.uri ?? null
+  if (!target.url || failed || image.failed) {
+    return (
+      <Unavailable
+        label={target.label}
+        onRetry={
+          target.url
+            ? () => {
+                setFailed(false)
+                image.retry()
+              }
+            : undefined
+        }
+      />
+    )
+  }
   return (
     <>
-      <img
-        src={uri}
-        alt={target.label}
-        title={target.label}
-        data-testid="chat-media-image"
-        className={`${MEDIA_CLASS} cursor-zoom-in object-contain`}
-        onError={() => setFailed(true)}
-        onClick={() => setOpen(true)}
-      />
+      {/* The gate needs an element that is always there, so the image can wait
+          for the viewport instead of the wrapper waiting for the image. */}
+      <span ref={gate.ref as any} className="inline-block">
+        {uri ? (
+          <img
+            src={uri}
+            alt={target.label}
+            title={target.label}
+            data-testid="chat-media-image"
+            className={`${MEDIA_CLASS} cursor-zoom-in object-contain`}
+            onError={() => {
+              if (!image.onImageError()) setFailed(true)
+            }}
+            onClick={() => setOpen(true)}
+          />
+        ) : (
+          <Loading label={target.label} />
+        )}
+      </span>
       {open ? (
         <Suspense fallback={null}>
           <ImagePreviewModal
             visible
             onClose={() => setOpen(false)}
-            url={uri}
+            // The viewer asks for the original: the thumbnail is a 640 px JPEG.
+            url={target.url}
             title={target.label}
             alt={target.label}
           />

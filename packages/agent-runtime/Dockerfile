@@ -6,8 +6,12 @@
 # image now layers source from the pre-baked shogo-workspace-deps image
 # (`docker/workspace-deps/Dockerfile`) onto the system-package base image
 # (`packages/agent-runtime/Dockerfile.base`). All of bun install,
-# build:packages, runtime-template install, build-template-dists, and
-# fetch-external-skills happen exactly once per CI run inside workspace-deps.
+# build:packages, runtime-template install, build-template-dists,
+# fetch-external-skills and the agent-runtime dependency prune happen exactly
+# once per CI run inside workspace-deps. This file only COPIES: the pruned
+# dependency tree, the workspace packages the gateway imports, the runtime
+# template — then stamps the revision. (SHO-649 removed the trailing relink
+# `bun install`, which rewrote the whole tree into a second 2.0 GB layer.)
 #
 # Build:
 #   DOCKER_BUILDKIT=1 docker build \
@@ -29,10 +33,6 @@ FROM ${BASE_IMAGE}
 
 WORKDIR /app
 
-# node_modules and built source from workspace-deps. Files are already owned
-# by uid 1001 (workspace-deps installs as appuser), so COPY preserves
-# ownership without --chown traversal.
-COPY --from=workspace /app/node_modules ./node_modules
 COPY --from=workspace /app/packages/shared-runtime ./packages/shared-runtime
 COPY --from=workspace /app/packages/agent-runtime ./packages/agent-runtime
 # pty-core (34123b03 "feat(desktop): add cursor-parity terminal") holds the
@@ -42,6 +42,11 @@ COPY --from=workspace /app/packages/agent-runtime ./packages/agent-runtime
 # `Cannot find module '@shogo/pty-core'`. Same omission pattern as 27619a00.
 COPY --from=workspace /app/packages/pty-core ./packages/pty-core
 COPY --from=workspace /app/packages/model-catalog ./packages/model-catalog
+# access-gate.ts imports `@shogo/authz` (SHO-539). Without it the gateway never
+# starts (`Cannot find package '@shogo/authz'`) and every chat answers
+# "Agent gateway still starting". scripts/__tests__/runtime-image-contract.test.ts
+# fails CI when a workspace dependency of agent-runtime is missing here.
+COPY --from=workspace /app/packages/authz ./packages/authz
 COPY --from=workspace /app/packages/sdk ./packages/sdk
 COPY --from=workspace /app/packages/shogo-worker ./packages/shogo-worker
 # SDK split-out packages (3a2798abc "refactor(sdk): split monorepo into focused
@@ -56,21 +61,20 @@ COPY --from=workspace /app/packages/db ./packages/db
 COPY --from=workspace /app/packages/email ./packages/email
 COPY --from=workspace /app/packages/voice ./packages/voice
 COPY --from=workspace /app/packages/cli ./packages/cli
+# The pruned agent-runtime dependency tree (SHO-649), NOT the monorepo one.
+# `/app/runtime-deps` is written by `scripts/prune-runtime-node-modules.ts` in
+# workspace-deps and mirrors the `/app` resolution roots the runtime boots with:
+#   node_modules/.bun/<spec>/node_modules/<pkg>   the packages themselves
+#   node_modules/<name>, packages/*/node_modules/<name>   the links that resolve them
+# Without the per-package link dirs nothing resolves (each `packages/<pkg>/dist`
+# looks in its own `node_modules` first) and the gateway dies on the first
+# import. The links are relative, so they stay correct wherever the overlay
+# lands; files are already owned by uid 1001, so COPY preserves ownership
+# without --chown traversal.
+COPY --from=workspace /app/runtime-deps/ ./
+
 COPY --from=workspace /app/templates/runtime-template ./templates/runtime-template
 COPY --from=workspace /app/package.json /app/bun.lock /app/tsconfig.base.json ./
-
-# Stub package.jsons for every workspace member not shipped in the image
-# (the `bun install --ignore-scripts` further down still walks the workspace
-# graph; missing package.jsons fail with `error: Workspace dependency not
-# found`). The `/app/./` pivot tells BuildKit to preserve everything after
-# `/app/`. Already-shipped source dirs get their package.json overwritten
-# here, which is fine because the content is identical.
-COPY --from=workspace --parents /app/./packages/*/package.json ./
-COPY --from=workspace --parents /app/./apps/*/package.json ./
-
-# Same patches workspace-deps used during install — `bun install
-# --ignore-scripts` below resolves patchedDependencies and fails without them.
-COPY --from=workspace /app/patches ./patches
 
 COPY --chown=appuser:appgroup packages/agent-runtime/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
@@ -90,22 +94,6 @@ HEALTHCHECK --interval=3s --timeout=2s --start-period=5s --retries=10 \
   CMD curl -sf http://localhost:8080/health || exit 1
 
 USER appuser
-
-# Rebuild bun's module resolution links from .bun/ cache (no downloads).
-# Running as appuser so output is correctly owned — no chown -R needed.
-# Cache target matches BUN_INSTALL_CACHE_DIR set in Dockerfile.base.
-#
-# Skipping the lockfile save is required: the stubbed workspace package.jsons
-# copied above make bun recompute the dependency graph, so a plain `bun install`
-# tries to persist an updated bun.lock by writing a temp file into the
-# root-owned /app dir and fails with
-# `EACCES: failed to create temporary file to save lockfile`. We only need the
-# node_modules relink here, never a lockfile rewrite. BUN_CONFIG_SKIP_SAVE_LOCKFILE
-# is the documented, guaranteed switch for this; --no-save is kept as a belt-and-
-# suspenders (and to leave package.json untouched), mirroring the prewarm install
-# in Dockerfile.base.
-RUN --mount=type=cache,target=/app/.bun/cache,uid=1001,gid=1001 \
-    BUN_CONFIG_SKIP_SAVE_LOCKFILE=1 bun install --ignore-scripts --no-save
 
 # The commit this image was built from. Metal hosts read this file out of the
 # rootfs they bake to prove which guest code they run, so it must stay the
