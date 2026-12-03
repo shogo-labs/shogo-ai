@@ -49,7 +49,7 @@ const STATIC_GEMINI_LIVE_ENTRY = {
     audioInPerMillion: 3,
     audioOutPerMillion: 12,
     textInPerMillion: 0.75,
-    textOutPerMillion: 3,
+    textOutPerMillion: 4.5,
   },
 }
 

@@ -423,8 +423,9 @@ export const MODEL_DOLLAR_COSTS: Record<BillingModel, {
   // Gemini Live is billed from `usageMetadata` at per-modality token rates
   // (`ModelEntry.livePricing`), never through this chat bucket table. These
   // text rates only keep the catalog shape complete and give the seeded row
-  // sane numbers to display.
-  'gemini-4-live': { inputPerMillion: 0.75, cacheWritePerMillion: 0.9375, cachedInputPerMillion: 0.075, outputPerMillion: 3.00 },
+  // sane numbers to display — they mirror the live card's text buckets so the
+  // seeded row never disagrees with what the meter actually charges.
+  'gemini-4-live': { inputPerMillion: 0.75, cacheWritePerMillion: 0.9375, cachedInputPerMillion: 0.075, outputPerMillion: 4.50 },
   // Google-published rates (ai.google.dev/gemini-api/docs/pricing, Nov 2026).
   // Gemini caches implicitly and has no cache-write charge, so the write rate
   // is the 1.25x-of-input convention the OpenAI buckets use. `gemini-3-1-pro`
