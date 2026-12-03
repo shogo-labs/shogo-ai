@@ -6119,6 +6119,15 @@ app.get('/agent/skill-server/status', async (c) => {
   return c.json(await getRootPreviewManager().apiServerStatus())
 })
 
+// The host applies schema changes to a database it supplies
+// (`SHOGO_HOSTED_APP_DATABASE_URL`); this returns the SQL for them without applying it.
+app.get('/agent/data/schema-sql', async (c) => {
+  const result = await getRootPreviewManager().hostDatabaseSchemaSql()
+  if (!result) return c.json({ error: 'no_host_database', message: 'SHOGO_HOSTED_APP_DATABASE_URL is not set' }, 409)
+  if (!result.ok) return c.json({ error: result.error, message: result.message }, result.error === 'no_schema' ? 404 : 500)
+  return c.json({ sql: result.sql })
+})
+
 app.post('/agent/api-server/sync', async (c) => {
   if (!agentGateway) return c.json({ ok: false, error: 'gateway not running' }, 503)
   try {

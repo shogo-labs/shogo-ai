@@ -363,6 +363,31 @@ describe('PreviewManager.runPrismaIfNeeded (private)', () => {
     }
   })
 
+  it('computes schema SQL only for a host-supplied app database', async () => {
+    const p = withPackageJson()
+    mkdirSync(join(p, 'prisma'), { recursive: true })
+    writeFileSync(join(p, 'prisma/schema.prisma'), 'x')
+    const calls: Array<{ dir: string; url: string }> = []
+    const runMigrateDiff = async (dir: string, url: string, out: string) => {
+      calls.push({ dir, url })
+      writeFileSync(out, 'ALTER TABLE "Customer" ADD COLUMN "phone" TEXT;\n')
+    }
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    try {
+      const m = mk() as any
+      expect(await m.hostDatabaseSchemaSql({ runMigrateDiff })).toBeNull()
+
+      process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+      const result = await m.hostDatabaseSchemaSql({ runMigrateDiff })
+      expect(result).toEqual({ ok: true, sql: 'ALTER TABLE "Customer" ADD COLUMN "phone" TEXT;\n' })
+      expect(calls).toEqual([{ dir: m.bundlerCwd, url: 'postgres://app_rt@pg/odin?schema=app_42' }])
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
+  })
+
   it('catches db push errors without throwing', async () => {
     const p = withPackageJson()
     mkdirSync(join(p, 'prisma'), { recursive: true })
