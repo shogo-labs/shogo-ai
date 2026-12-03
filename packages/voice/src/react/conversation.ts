@@ -23,6 +23,8 @@ export {
   type UseLiveVoiceConversationResult,
 } from './useLiveVoiceConversation.js'
 
+export type { LivePauseMode, VoicePauseControls } from '../shared/types.js'
+
 export {
   ShogoVoiceProvider,
   type ShogoVoiceProviderProps,

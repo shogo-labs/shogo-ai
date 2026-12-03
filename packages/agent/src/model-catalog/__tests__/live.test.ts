@@ -16,6 +16,19 @@ describe('live model catalog', () => {
     expect(calculateLiveSessionCost('gpt-live-1', 90)).toBeCloseTo(0.075)
   })
 
+  test('bills GPT-Live standby seconds at the standby rate', () => {
+    expect(MODEL_CATALOG['gpt-live-1'].usdPerMinuteStandby).toBe(0.02)
+    // 60 s active + 30 s in standby.
+    expect(calculateLiveSessionCost('gpt-live-1', 90, 30)).toBeCloseTo(0.06, 6)
+    // All standby.
+    expect(calculateLiveSessionCost('gpt-live-1', 60, 60)).toBeCloseTo(0.02, 6)
+    // Standby can never exceed the session total, and negative time is ignored.
+    expect(calculateLiveSessionCost('gpt-live-1', 30, 90)).toBeCloseTo(30 / 60 * 0.02, 6)
+    expect(calculateLiveSessionCost('gpt-live-1', 30, -10)).toBeCloseTo(30 / 60 * 0.05, 6)
+    // A model without a standby rate bills every second at its only rate.
+    expect(calculateLiveSessionCost('gpt-6-sol', 60, 30)).toBe(0)
+  })
+
   test('describes gemini-4-live as a Google live model billed by token', () => {
     const entry = MODEL_CATALOG['gemini-4-live']
     expect(entry.kind).toBe('live')

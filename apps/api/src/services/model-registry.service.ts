@@ -209,6 +209,9 @@ function rowToModelEntry(row: ModelRow): ModelEntry {
       : liveCatalog?.usdPerMinute !== undefined
         ? { usdPerMinute: liveCatalog.usdPerMinute }
         : {}),
+    ...(liveCatalog?.usdPerMinuteStandby !== undefined
+      ? { usdPerMinuteStandby: liveCatalog.usdPerMinuteStandby }
+      : {}),
     ...(liveCatalog?.livePricing ? { livePricing: liveCatalog.livePricing } : {}),
     ...(capabilities ? { capabilities } : {}),
     ...(typeof row.sortOrder === 'number' ? { sortOrder: row.sortOrder } : {}),

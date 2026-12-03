@@ -31,6 +31,13 @@ export interface LiveSessionMeterContext {
   liveUsage?: LiveTokenUsage
   /** Running provider cost for those tokens, in USD before markup. */
   liveRawUsd?: number
+  /**
+   * Seconds this session has spent in standby so far, accumulated from the
+   * provider's `session.paused`/`session.resumed` events on the server clock.
+   */
+  standbySeconds?: number
+  /** When the current standby interval started, if the session is in standby. */
+  standbySince?: number
 }
 
 /**
@@ -51,10 +58,30 @@ function billingMemberId(payload: ProxyTokenPayload): string {
   return payload.userId || 'system'
 }
 
-function liveCost(model: string, seconds: number): number {
+function liveCost(model: string, seconds: number, standbySeconds = 0): number {
   const entry = getMergedModelEntrySync(model) ?? getModelEntry(model)
   if (!entry?.usdPerMinute || !Number.isFinite(seconds) || seconds <= 0) return 0
-  return (seconds / 60) * entry.usdPerMinute
+  const standbyPerMinute = entry.usdPerMinuteStandby ?? entry.usdPerMinute
+  const standby = Number.isFinite(standbySeconds)
+    ? Math.min(Math.max(standbySeconds, 0), seconds)
+    : 0
+  return ((seconds - standby) / 60) * entry.usdPerMinute + (standby / 60) * standbyPerMinute
+}
+
+/**
+ * Close an open standby interval and return the session's total standby seconds.
+ * The sideband's own clock is the only source: OpenAI reports cumulative
+ * `usage.seconds` without splitting active from standby time, and this process
+ * is the one watching every upstream event. Nothing the client sends reaches
+ * this counter.
+ */
+function closeStandbyInterval(context: LiveSessionMeterContext, now = Date.now()): number {
+  if (context.standbySince !== undefined) {
+    const elapsed = Math.max(0, (now - context.standbySince) / 1000)
+    context.standbySince = undefined
+    context.standbySeconds = (context.standbySeconds ?? 0) + elapsed
+  }
+  return context.standbySeconds ?? 0
 }
 
 /** The catalog entry for a meter's model — a catalog slug or a DB row id. */
@@ -245,6 +272,15 @@ export async function observeLiveEvent(
     await ensureLiveSessionMeter(context)
   }
 
+  // GPT-Live standby: the idle timeout stopped inference and the session bills at
+  // the standby rate until speech wakes it.
+  if (event.type === 'session.paused') {
+    if (context.standbySince === undefined) context.standbySince = Date.now()
+  }
+  if (event.type === 'session.resumed' || event.type === 'session.closed') {
+    closeStandbyInterval(context)
+  }
+
   const seconds =
     typeof event.usage?.seconds === 'number'
       ? event.usage.seconds
@@ -252,9 +288,13 @@ export async function observeLiveEvent(
         ? event.session.usage.seconds
         : null
   if (seconds !== null && Number.isFinite(seconds)) {
+    const total = Math.max(0, seconds)
+    // Keep the running cost on the row while the session is unbilled, so a
+    // process that dies mid-call still charges its standby seconds correctly.
+    const standby = Math.min(context.standbySeconds ?? 0, total)
     await (prisma as any).liveSessionMeter.updateMany({
       where: { sessionId: context.sessionId, billed: false },
-      data: { seconds: Math.max(0, seconds) },
+      data: { seconds: total, rawUsd: liveCost(context.model, total, standby) },
     })
   }
 
@@ -295,13 +335,18 @@ export async function finalizeLiveSessionMeter(
   if (!row || row.billed) return
 
   const seconds = Math.max(0, options.seconds ?? row.seconds ?? 0)
+  // A session that closes while parked still owes standby time up to the close.
+  const standbySeconds = Math.min(closeStandbyInterval(context), seconds)
   // Token-billed sessions (Gemini Live) charge the running total the provider's
   // own usage reports produced; the row holds it in case this process is not the
   // one that saw the last event, and the in-memory total wins when it is fresher.
   const tokenBilled = !!liveEntry(row.model)?.livePricing
+  const minuteCost =
+    liveCost(row.model, seconds, standbySeconds) ||
+    calculateLiveSessionCost(row.model, seconds, standbySeconds)
   const rawUsd = tokenBilled
     ? Math.max(row.rawUsd ?? 0, context.liveRawUsd ?? 0)
-    : liveCost(row.model, seconds) || calculateLiveSessionCost(row.model, seconds)
+    : Math.max(minuteCost, row.rawUsd ?? 0)
   const billedUsd = rawUsd * MARKUP_MULTIPLIER
 
   // Claim before charging to make simultaneous close/error paths idempotent.
@@ -333,6 +378,7 @@ export async function finalizeLiveSessionMeter(
           transport: context.transport,
           seconds,
           usageConfirmed: options.confirmed,
+          ...(standbySeconds > 0 ? { standbySeconds } : {}),
           ...(tokenBilled && context.liveUsage ? { tokens: context.liveUsage } : {}),
         },
       })

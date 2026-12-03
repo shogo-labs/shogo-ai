@@ -145,6 +145,12 @@ export interface ModelEntry {
   /** Provider charge in USD per minute for session-based models. */
   usdPerMinute?: number
   /**
+   * Provider charge in USD per minute while the session is parked somewhere
+   * cheaper — GPT-Live's standby rate. Absent when the provider has no such
+   * mode, in which case every second bills at `usdPerMinute`.
+   */
+  usdPerMinuteStandby?: number
+  /**
    * Per-token list prices for a session model billed from the provider's own
    * usage report instead of a flat per-minute rate. Takes precedence over
    * `usdPerMinute` when both are present.
@@ -683,6 +689,10 @@ export const MODEL_CATALOG = {
     billingModel: 'gpt-live-1',
     maxOutputTokens: 0,
     usdPerMinute: 0.05,
+    // A session minted with `wake_policy: { type: 'speech' }` and an
+    // `idle_timeout_s` drops into standby after that many seconds of silence and
+    // bills at this rate until speech wakes it ($0.02/min instead of $0.05/min).
+    usdPerMinuteStandby: 0.02,
     description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
   },
 

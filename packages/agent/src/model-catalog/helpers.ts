@@ -295,11 +295,24 @@ export function isLiveModel(id: string): boolean {
   return getModelKind(id) === 'live'
 }
 
-/** Calculate the provider charge for a Live session, billed per second. */
-export function calculateLiveSessionCost(id: string, seconds: number): number {
-  const perMinute = getModelEntry(id)?.usdPerMinute ?? 0
+/**
+ * Calculate the provider charge for a Live session, billed per second. Seconds
+ * spent in standby (GPT-Live only) bill at the standby rate, the rest at the
+ * active rate, so `standbySeconds` is clamped to the session's total.
+ */
+export function calculateLiveSessionCost(
+  id: string,
+  seconds: number,
+  standbySeconds = 0,
+): number {
+  const entry = getModelEntry(id)
+  const perMinute = entry?.usdPerMinute ?? 0
   if (!Number.isFinite(seconds) || seconds <= 0 || perMinute <= 0) return 0
-  return (seconds / 60) * perMinute
+  const standbyPerMinute = entry?.usdPerMinuteStandby ?? perMinute
+  const standby = Number.isFinite(standbySeconds)
+    ? Math.min(Math.max(standbySeconds, 0), seconds)
+    : 0
+  return ((seconds - standby) / 60) * perMinute + (standby / 60) * standbyPerMinute
 }
 
 /** Live-session tokens as the provider reported them, split by modality. */
