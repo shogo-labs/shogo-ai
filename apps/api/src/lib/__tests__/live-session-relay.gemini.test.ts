@@ -42,8 +42,19 @@ const STATIC_GEMINI_LIVE = {
   livePricing: { audioInPerMillion: 3, audioOutPerMillion: 12, textInPerMillion: 0.75, textOutPerMillion: 4.5 },
 }
 
+const STATIC_GPT_LIVE_11 = {
+  ...STATIC_GPT_LIVE,
+  id: 'gpt-live-1.1',
+  apiModel: 'gpt-live-1.1',
+  displayName: 'GPT-Live 1.1',
+  shortDisplayName: 'GPT-Live 1.1',
+  billingModel: 'gpt-live-1.1',
+  usdPerMinuteStandby: 0.02,
+}
+
 const ENTRIES: Record<string, any> = {
   'gpt-live-1': STATIC_GPT_LIVE,
+  'gpt-live-1.1': STATIC_GPT_LIVE_11,
   'gemini-4-live': STATIC_GEMINI_LIVE,
 }
 
@@ -82,12 +93,15 @@ const meterCalls = {
   ensured: [] as any[],
   geminiEvents: [] as any[],
   finalized: [] as any[],
+  openaiEvents: [] as any[],
 }
 mock.module('../live-session-meter', () => ({
   ensureLiveSessionMeter: async (context: any) => {
     meterCalls.ensured.push(context)
   },
-  observeLiveEvent: async () => {},
+  observeLiveEvent: async (context: any, raw: unknown) => {
+    meterCalls.openaiEvents.push({ context, raw })
+  },
   observeGeminiEvent: async (context: any, raw: unknown) => {
     meterCalls.geminiEvents.push({ context, raw })
   },
@@ -185,11 +199,13 @@ beforeEach(() => {
   FakeSocket.instances = []
   VISIBLE = [
     { id: 'gpt-live-1', provider: 'openai', kind: 'live' },
+    { id: 'gpt-live-1.1', provider: 'openai', kind: 'live' },
     { id: 'gemini-4-live', provider: 'google', kind: 'live' },
   ]
   meterCalls.ensured = []
   meterCalls.geminiEvents = []
   meterCalls.finalized = []
+  meterCalls.openaiEvents = []
   meterRow = null
   delete process.env.SHOGO_LOCAL_MODE
   delete process.env.SHOGO_API_KEY
@@ -319,6 +335,27 @@ describe('live relay provider branch', () => {
     expect(first.type).toBe('session.start')
     expect(first.session.model).toBe('gpt-live-1')
     expect(meterCalls.ensured).toHaveLength(0)
+  })
+
+  test('a session.start for gpt-live-1.1 reaches the OpenAI socket as gpt-live-1.1 and the meter records it', async () => {
+    const client = fakeClient()
+    liveRelayOpen(client)
+    liveRelayMessage(client, JSON.stringify({
+      type: 'session.start',
+      session: { model: 'gpt-live-1.1', instructions: 'hi' },
+    }))
+    await flush()
+
+    const upstream = FakeSocket.instances[0]
+    expect(upstream.url).toBe('wss://api.openai.com/v1/live/sessions')
+    upstream.open()
+    expect(upstream.parsed()[0].session.model).toBe('gpt-live-1.1')
+
+    // The meter is minted from the provider's `session.started`, priced by the
+    // caller's model id — never a hardcoded 1.0 fallback.
+    upstream.receive({ type: 'session.started', session: { id: 'sess_live_11' } })
+    await flush()
+    expect(meterCalls.openaiEvents.at(-1)?.context.model).toBe('gpt-live-1.1')
   })
 
   test('a sideband attach is refused for a Gemini session', async () => {

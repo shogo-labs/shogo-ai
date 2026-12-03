@@ -200,6 +200,7 @@ beforeEach(async () => {
   resolveLanguageModelCalls.length = 0
   autoTierCalls.length = 0
   delete process.env.SHOGO_EZ_MODE_LIVE_BACKEND_MODEL
+  delete process.env.SHOGO_EZ_MODE_LIVE_MODEL
   sessionAllowed = true
   const mod = await import('../routes/voice')
   voiceRoutes = mod.voiceRoutes
@@ -355,6 +356,24 @@ describe('GPT-Live session routes', () => {
       workspaceId: 'workspace-1',
       userId: 'user-1',
     })
+  })
+
+  test('live session defaults to GPT-Live 1.1 when no model is pinned', async () => {
+    const res = await post('/voice/live/session/session-1', { sdp: 'offer-sdp' })
+
+    expect(res.status).toBe(200)
+    expect(liveSessionCalls[0].session.model).toBe('gpt-live-1.1')
+  })
+
+  test('SHOGO_EZ_MODE_LIVE_MODEL still pins an explicitly chosen model', async () => {
+    process.env.SHOGO_EZ_MODE_LIVE_MODEL = 'gpt-live-1'
+    try {
+      const res = await post('/voice/live/session/session-1', { sdp: 'offer-sdp' })
+      expect(res.status).toBe(200)
+      expect(liveSessionCalls[0].session.model).toBe('gpt-live-1')
+    } finally {
+      delete process.env.SHOGO_EZ_MODE_LIVE_MODEL
+    }
   })
 
   test('live session omits audio.format because WebRTC negotiates it', async () => {

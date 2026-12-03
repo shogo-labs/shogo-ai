@@ -420,6 +420,7 @@ export const MODEL_DOLLAR_COSTS: Record<BillingModel, {
   'gpt-6-sol':     { inputPerMillion: 2.00,  cacheWritePerMillion: 2.50,  cachedInputPerMillion: 0.20, outputPerMillion: 10.00 },
   'gpt-6-luna':    { inputPerMillion: 0.10,  cacheWritePerMillion: 0.125, cachedInputPerMillion: 0.01, outputPerMillion: 0.50 },
   'gpt-live-1':    { inputPerMillion: 0, cacheWritePerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 },
+  'gpt-live-1.1':  { inputPerMillion: 0, cacheWritePerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 },
   // Gemini Live is billed from `usageMetadata` at per-modality token rates
   // (`ModelEntry.livePricing`), never through this chat bucket table. These
   // text rates only keep the catalog shape complete and give the seeded row
