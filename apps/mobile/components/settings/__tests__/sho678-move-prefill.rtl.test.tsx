@@ -18,6 +18,19 @@ mock.module('mobx-react-lite', () => ({ observer: (component: unknown) => compon
 mock.module('../../../hooks/useActiveWorkspace', () => ({
   useActiveWorkspace: () => ({ id: 'ws-desk-1', name: 'Local User Personal' }),
 }))
+mock.module('../../../lib/platform-config', () => ({
+  usePlatformConfig: () => ({ localMode: true }),
+  isLocalMode: () => true,
+}))
+mock.module('../../../hooks/useCloudSession', () => ({
+  useCloudSession: () => ({
+    cloud: { signedIn: true },
+    pending: null,
+    error: null,
+    signIn: async () => true,
+    signOut: async () => true,
+  }),
+}))
 mock.module('../../../contexts/domain', () => ({ useDomainHttp: () => ({}) }))
 mock.module('@shogo/shared-ui/primitives', () => ({
   cn: (...args: unknown[]) => args.filter(Boolean).join(' '),

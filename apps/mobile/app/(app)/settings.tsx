@@ -4023,6 +4023,7 @@ export default observer(function SettingsPage({
 
   const userName = user?.name || "";
   const activeTabLabel = settingsTab(activeTab).label;
+  const activeTabDescription = settingsTab(activeTab).description;
   const exitSettings = () => {
     if (onClose) {
       onClose();
@@ -4065,13 +4066,18 @@ export default observer(function SettingsPage({
         >
           <View className="w-full max-w-[1080px] self-center">
             <View className="mb-6 flex-row items-end justify-between border-b border-border/70 pb-5">
-              <View>
+              <View className="flex-1 pr-6">
                 <Text className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   Settings
                 </Text>
                 <Text className="mt-1 text-2xl font-semibold text-foreground">
                   {activeTabLabel}
                 </Text>
+                {activeTabDescription ? (
+                  <Text className="mt-2 max-w-[720px] text-sm text-muted-foreground">
+                    {activeTabDescription}
+                  </Text>
+                ) : null}
               </View>
               <Pressable
                 onPress={() => openExternalLink(DOCS_URL)}
@@ -4127,6 +4133,9 @@ export default observer(function SettingsPage({
             <Text className="text-xl font-semibold text-foreground">
               {activeTabLabel}
             </Text>
+            {activeTabDescription ? (
+              <Text className="mt-1 text-xs text-muted-foreground">{activeTabDescription}</Text>
+            ) : null}
           </View>
         </View>
       )}
