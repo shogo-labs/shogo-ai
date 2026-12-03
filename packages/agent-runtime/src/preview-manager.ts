@@ -1012,7 +1012,8 @@ export function detectLocalMode(): boolean {
  *      the parent had.
  *   2. `DATABASE_URL` — pinned to the workspace's local sqlite file so
  *      Prisma in the sidecar talks to the same db the runtime's other
- *      tools (db studio, generate, etc.) do.
+ *      tools (db studio, generate, etc.) do, unless the host supplies the
+ *      app's database (see {@link hostAppDatabaseUrl}).
  *   3. `SHOGO_API_URL` (local-mode default only) — when the parent
  *      process declared `SHOGO_LOCAL_MODE=true` but didn't itself
  *      export `SHOGO_API_URL`, inject `http://localhost:8002` so the
@@ -1056,10 +1057,25 @@ export function resolveApiServerEnv(input: {
 }
 
 /**
+ * The app database a host supplies to a single-project runtime
+ * (`SHOGO_APP_DATABASE_URL`), or null.
+ *
+ * The host owns that database's schema: the runtime hands the URL to the API
+ * sidecar and to `shogo generate`, and never pushes a schema to it. The
+ * pod's own `DATABASE_URL` is not used for this because in the agent
+ * sandbox it is a platform secret, not the app's database.
+ */
+export function hostAppDatabaseUrl(env: NodeJS.ProcessEnv): string | null {
+  const url = (env.SHOGO_APP_DATABASE_URL ?? '').trim()
+  return url.length > 0 ? url : null
+}
+
+/**
  * Resolve the `DATABASE_URL` for a project's API sidecar. Prefers a
  * per-project entry in the `WORKSPACE_DATABASE_URLS` env map (cloud
- * provisioned DBs in workspace mode); otherwise pins the local sqlite file
- * inside the project's own working directory (per-subfolder isolation).
+ * provisioned DBs in workspace mode), or the host-supplied app database in
+ * a single-project runtime; otherwise pins the local sqlite file inside the
+ * project's own working directory (per-subfolder isolation).
  */
 function resolveSidecarDatabaseUrl(
   parentEnv: NodeJS.ProcessEnv,
@@ -1067,7 +1083,7 @@ function resolveSidecarDatabaseUrl(
   projectId?: string,
 ): string {
   const sqliteDefault = `file:${join(cwd, 'prisma', 'dev.db')}`
-  if (!projectId) return sqliteDefault
+  if (!projectId) return hostAppDatabaseUrl(parentEnv) ?? sqliteDefault
   const raw = parentEnv.WORKSPACE_DATABASE_URLS
   if (!raw) return sqliteDefault
   try {
@@ -2249,8 +2265,10 @@ export class PreviewManager {
     // middleware) across this regeneration. Captured before the overwrite,
     // re-applied after a successful generate. No-op when there are none.
     const preservedRegions = captureServerCustomRegions(cwd)
+    const hostDatabaseUrl = this.hostDatabaseUrl()
     const generateEnv = await this.projectProcessEnv({
-      DATABASE_URL: `file:${join(cwd, 'prisma', 'dev.db')}`,
+      DATABASE_URL: hostDatabaseUrl ?? `file:${join(cwd, 'prisma', 'dev.db')}`,
+      ...(hostDatabaseUrl ? { SHOGO_SKIP_DB_PUSH: '1' } : {}),
       // Hint to non-TTY child processes (Prisma's spinner library,
       // chalk, etc.) so they don't waste cycles on TTY queries.
       CI: '1',
@@ -3546,6 +3564,11 @@ export class PreviewManager {
       timings.dbPush = 0
       return
     }
+    if (this.hostDatabaseUrl()) {
+      console.log(`[${LOG_PREFIX}] SHOGO_APP_DATABASE_URL is set — the host owns this schema, skipping db push`)
+      timings.dbPush = 0
+      return
+    }
 
     // SHO-551 D: in a published pod, always run an additive db push even when
     // dev.db already exists — a republish may add new nullable columns that the
@@ -4216,6 +4239,11 @@ export class PreviewManager {
   private async fetchAppRuntimeToken(): Promise<string | null | undefined> {
     if (process.env.WORKSPACE_RUNTIME !== 'true' || !this.workspaceProjectId) return undefined
     return fetchAppRuntimeToken(this.workspaceProjectId)
+  }
+
+  /** The host-supplied app database; workspace projects use `WORKSPACE_DATABASE_URLS` instead. */
+  private hostDatabaseUrl(): string | null {
+    return this.workspaceProjectId ? null : hostAppDatabaseUrl(process.env)
   }
 
   /** {@link resolveProjectProcessEnv} for this project, plus `extra`. */

@@ -313,6 +313,28 @@ describe('PreviewManager.runPrismaIfNeeded (private)', () => {
     expect(typeof timings.dbPush).toBe('number')
   })
 
+  it('never pushes to a host-supplied app database (SHOGO_APP_DATABASE_URL)', async () => {
+    const p = withPackageJson()
+    mkdirSync(join(p, 'prisma'), { recursive: true })
+    writeFileSync(join(p, 'prisma/schema.prisma'), 'x')
+    mkdirSync(join(p, 'node_modules/.prisma/client'), { recursive: true })
+    let pushCalls = 0
+    prismaDbPushImpl = async () => { pushCalls++ }
+    const saved = process.env.SHOGO_APP_DATABASE_URL
+    process.env.SHOGO_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+    try {
+      const m = mk() as any
+      const timings: Record<string, number> = {}
+      const log = mock(() => {}); console.log = log as any
+      await m.runPrismaIfNeeded(timings)
+      expect(pushCalls).toBe(0)
+      expect(timings.dbPush).toBe(0)
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_APP_DATABASE_URL
+      else process.env.SHOGO_APP_DATABASE_URL = saved
+    }
+  })
+
   it('catches db push errors without throwing', async () => {
     const p = withPackageJson()
     mkdirSync(join(p, 'prisma'), { recursive: true })
