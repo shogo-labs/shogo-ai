@@ -95,8 +95,13 @@ function buildContext(c: any, body?: any) {
  * with \`unauthorized\` / \`forbidden\` / \`not_found\` / \`wrong_account\` codes,
  * and state conflicts with \`already_member\` / \`last_owner\` /
  * \`trial_seat_limit\`.
+ *
+ * A hook that knows its own status (e.g. \`409\` for a conflict it owns, \`502\`
+ * for a dependency that refused) returns \`error.status\` and it wins — the
+ * route must not report a payment failure as the generic 400.
  */
-function hookErrorStatus(error: { code?: string } | undefined): number {
+function hookErrorStatus(error: { code?: string; status?: number } | undefined): number {
+  if (typeof error?.status === "number") return error.status
   switch (error?.code) {
     case "unauthorized": return 401
     case "forbidden": return 403
@@ -522,7 +527,7 @@ exports[`generated route output model hooks 1`] = `
  */
 export interface HookResult<T = any> {
   ok: boolean
-  error?: { code: string; message: string }
+  error?: { code: string; message: string; status?: number }
   data?: T
 }
 

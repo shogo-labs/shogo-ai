@@ -161,14 +161,20 @@ export function removeAppOwnedTree(path: string, workspacesDir: string): void {
 /**
  * Everything a workspace owns on disk and in the database, sized for the
  * "here is what disappears" preview. Read-only: it mutates nothing.
+ *
+ * `includeFiles: false` is the cloud shape of the same payload: the API host
+ * does not have the workspace's directories (they live where its runtimes do),
+ * so the disk walk is skipped and only the database counts are reported. Still
+ * one function, so desktop and cloud cannot describe the delete differently.
  */
 export async function workspaceFileInventory(
   workspaceId: string,
-  opts: { workspacesDir?: string; prisma?: any } = {},
+  opts: { workspacesDir?: string; prisma?: any; includeFiles?: boolean } = {},
 ): Promise<WorkspaceFileInventory | null> {
   const prisma = opts.prisma ?? (await import('../lib/prisma')).prisma
   const db = prisma as any
   const workspacesDir = resolveWorkspacesDir(opts.workspacesDir)
+  const includeFiles = opts.includeFiles !== false
 
   const workspace = await db.workspace.findUnique({
     where: { id: workspaceId },
@@ -192,60 +198,65 @@ export async function workspaceFileInventory(
   const removedDirs: string[] = []
   let totalBytes: number | null = 0
 
-  for (const project of projects as Array<{
-    id: string
-    name: string
-    workingMode?: string | null
-    projectFolders?: Array<{ path: string; isPrimary: boolean }>
-  }>) {
-    const folderLinked = project.workingMode === 'external'
-    const primary = project.projectFolders?.find((f) => f.isPrimary) ?? project.projectFolders?.[0]
-    const projectDir = join(workspacesDir, project.id)
-    const path = folderLinked ? null : projectDir
+  // Cloud asks for the same payload without the disk walk: the API host does
+  // not have the workspace's directories, so it reports the database counts and
+  // no paths (rather than a list of directories that do not exist here).
+  if (includeFiles) {
+    for (const project of projects as Array<{
+      id: string
+      name: string
+      workingMode?: string | null
+      projectFolders?: Array<{ path: string; isPrimary: boolean }>
+    }>) {
+      const folderLinked = project.workingMode === 'external'
+      const primary = project.projectFolders?.find((f) => f.isPrimary) ?? project.projectFolders?.[0]
+      const projectDir = join(workspacesDir, project.id)
+      const path = folderLinked ? null : projectDir
 
-    // Task logs are app-owned whatever the working mode: they live outside the
-    // project tree and outside the user's folder, and nothing else can ever
-    // read them once the project is gone.
-    const stateDir = projectTaskStateDir(workspacesDir, project.id)
-    if (existsSync(stateDir)) {
-      removedDirs.push(stateDir)
-      const stateSize = directorySize(stateDir, deadline)
-      if (stateSize === null || totalBytes === null) totalBytes = null
-      else totalBytes += stateSize
-    }
+      // Task logs are app-owned whatever the working mode: they live outside the
+      // project tree and outside the user's folder, and nothing else can ever
+      // read them once the project is gone.
+      const stateDir = projectTaskStateDir(workspacesDir, project.id)
+      if (existsSync(stateDir)) {
+        removedDirs.push(stateDir)
+        const stateSize = directorySize(stateDir, deadline)
+        if (stateSize === null || totalBytes === null) totalBytes = null
+        else totalBytes += stateSize
+      }
 
-    if (path && existsSync(path)) {
-      removedDirs.push(path)
-      const size = directorySize(path, deadline)
-      if (size === null || totalBytes === null) totalBytes = null
-      else totalBytes += size
+      if (path && existsSync(path)) {
+        removedDirs.push(path)
+        const size = directorySize(path, deadline)
+        if (size === null || totalBytes === null) totalBytes = null
+        else totalBytes += size
+        inventoryProjects.push({
+          id: project.id,
+          name: project.name,
+          path,
+          sizeBytes: size,
+          folderLinked: false,
+          folderPath: null,
+        })
+        continue
+      }
+
       inventoryProjects.push({
         id: project.id,
         name: project.name,
-        path,
-        sizeBytes: size,
-        folderLinked: false,
-        folderPath: null,
+        path: null,
+        sizeBytes: null,
+        folderLinked,
+        folderPath: primary?.path ?? null,
       })
-      continue
     }
 
-    inventoryProjects.push({
-      id: project.id,
-      name: project.name,
-      path: null,
-      sizeBytes: null,
-      folderLinked,
-      folderPath: primary?.path ?? null,
-    })
-  }
-
-  // Both merged-root names are derived directories: a workspace-session
-  // runtime roots at the workspace id, a project-anchored one at `proj-<anchor>`.
-  const rootsDir = join(workspacesDir, '.workspace-roots')
-  for (const rootName of [workspaceId, ...projects.map((p: any) => `proj-${p.id}`)]) {
-    const dir = join(rootsDir, rootName)
-    if (existsSync(dir)) removedDirs.push(dir)
+    // Both merged-root names are derived directories: a workspace-session
+    // runtime roots at the workspace id, a project-anchored one at `proj-<anchor>`.
+    const rootsDir = join(workspacesDir, '.workspace-roots')
+    for (const rootName of [workspaceId, ...projects.map((p: any) => `proj-${p.id}`)]) {
+      const dir = join(rootsDir, rootName)
+      if (existsSync(dir)) removedDirs.push(dir)
+    }
   }
 
   const [channelCount, boardCount, chatCount, bucketTotals] = await Promise.all([
