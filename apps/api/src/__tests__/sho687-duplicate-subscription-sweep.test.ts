@@ -14,8 +14,11 @@
  */
 import { describe, expect, test } from 'bun:test'
 import {
+  applyDuplicates,
   findDuplicates,
   findDuplicateWorkspaces,
+  type CustomerOwner,
+  type DuplicateWorkspace,
   type StripeSubscriptionLike,
   type TrackedRow,
 } from '../../scripts/find-duplicate-subscriptions'
@@ -107,7 +110,7 @@ describe('SHO-687 the sweep reports a workspace paying twice', () => {
 
     const duplicates = await findDuplicates({
       stripe: stripe as any,
-      loadRows: async (workspaceIds) => rows.filter((row) => workspaceIds.includes(row.workspaceId)),
+      loadRows: async ({ workspaceIds }) => rows.filter((row) => workspaceIds.includes(row.workspaceId)),
     })
 
     expect(duplicates).toHaveLength(1)
@@ -151,5 +154,209 @@ describe('SHO-687 the sweep reports a workspace paying twice', () => {
     const [duplicate] = findDuplicateWorkspaces([a, b], [])
     expect(duplicate.trackedSubscriptionId).toBeNull()
     expect(duplicate.subscriptions.every((s) => s.tracked === false)).toBe(true)
+  })
+})
+
+/**
+ * QA round 1, F1: 13 of the 75 live subscriptions on prod carry no
+ * `workspaceId` metadata — including the surviving subscription of the
+ * 9873c02d case — so grouping on metadata alone reported "none" on the very day
+ * the case was found. A subscription must resolve through the row that names
+ * it, then through the row (or billing account) that names its customer.
+ */
+describe('SHO-687 the sweep attributes subscriptions that carry no metadata', () => {
+  test('a sub with no metadata resolves through the row that names its subscription id', () => {
+    const older = subscription({ id: 'sub_untagged_old', customer: 'cus_a', created: NOW - 3 * DAY, metadata: {} })
+    const newer = subscription({ id: 'sub_tagged_new', customer: 'cus_b', created: NOW - DAY, metadata: { workspaceId: 'ws_dup' } })
+    const rows: TrackedRow[] = [
+      {
+        workspaceId: 'ws_dup',
+        stripeSubscriptionId: 'sub_untagged_old',
+        stripeCustomerId: 'cus_a',
+        planId: 'basic',
+        status: 'active',
+      },
+    ]
+
+    const [duplicate] = findDuplicateWorkspaces([older, newer], rows)
+    expect(duplicate.workspaceId).toBe('ws_dup')
+    expect(duplicate.subscriptions.map((s) => s.id)).toEqual(['sub_tagged_new', 'sub_untagged_old'])
+    expect(duplicate.trackedSubscriptionId).toBe('sub_untagged_old')
+  })
+
+  test('the 9873c02d shape: two subs, no metadata, two customers, one workspace', () => {
+    // The real case: Basic annual on `cus_VdX1…`, Business monthly 15 hours
+    // later on `cus_VdlH…`, neither carrying `workspaceId`.
+    const basic = subscription({
+      id: 'sub_1UcFy3',
+      customer: 'cus_VdX1',
+      created: NOW - 30 * DAY,
+      metadata: {},
+      items: { data: [{ id: 'si_b', quantity: 1, price: { id: 'price_basic_annual', unit_amount: 7800 } }] },
+    })
+    const business = subscription({
+      id: 'sub_1UcTlh',
+      customer: 'cus_VdlH8',
+      created: NOW - 2 * DAY,
+      metadata: {},
+      items: { data: [{ id: 'si_n', quantity: 1, price: { id: 'price_business_monthly', unit_amount: 1600 } }] },
+    })
+    // The row tracks the newer Business sub on its own customer.
+    const rows: TrackedRow[] = [
+      {
+        workspaceId: 'ws_9873c02d',
+        stripeSubscriptionId: 'sub_1UcTlh',
+        stripeCustomerId: 'cus_VdlH8',
+        planId: 'business',
+        status: 'active',
+      },
+    ]
+    // The older Basic sub's customer is only known to the billing account.
+    const customerOwners: CustomerOwner[] = [
+      { stripeCustomerId: 'cus_VdX1', workspaceId: 'ws_9873c02d' },
+    ]
+
+    const duplicates = findDuplicateWorkspaces([basic, business], rows, customerOwners)
+    expect(duplicates).toHaveLength(1)
+    expect(duplicates[0].workspaceId).toBe('ws_9873c02d')
+    expect(duplicates[0].subscriptions.map((s) => s.id)).toEqual(['sub_1UcTlh', 'sub_1UcFy3'])
+    expect(duplicates[0].trackedSubscriptionId).toBe('sub_1UcTlh')
+  })
+
+  test('the DB loader is asked for the ids and customers it needs to attribute', async () => {
+    const seen: Array<{ workspaceIds: string[]; subscriptionIds: string[]; customerIds: string[] }> = []
+    const stripe = {
+      subscriptions: {
+        list: async () => page([
+          subscription({ id: 'sub_tagged', customer: 'cus_t', created: NOW - DAY, metadata: { workspaceId: 'ws' } }),
+          subscription({ id: 'sub_bare', customer: 'cus_b', created: NOW - 2 * DAY, metadata: {} }),
+        ]) as any,
+      },
+    }
+
+    await findDuplicates({
+      stripe: stripe as any,
+      loadRows: async (query) => {
+        seen.push(query)
+        return []
+      },
+      loadCustomerOwners: async (customerIds) =>
+        customerIds.includes('cus_b') ? [{ stripeCustomerId: 'cus_b', workspaceId: 'ws' }] : [],
+    })
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0].subscriptionIds).toEqual(['sub_tagged', 'sub_bare'])
+    expect(seen[0].customerIds.sort()).toEqual(['cus_b', 'cus_t'])
+    expect(seen[0].workspaceIds).toEqual(['ws'])
+  })
+})
+
+/**
+ * QA round 1, F1: `--apply` left the winner's row unwritten when the workspace
+ * tracked nothing (`trackedSubscriptionId: null`) and stopped after the first
+ * loser on a workspace with three live subscriptions.
+ */
+describe('SHO-687 --apply retires every extra and writes the winner', () => {
+  function duplicateOf(over: Partial<DuplicateWorkspace> & { workspaceId: string }): DuplicateWorkspace {
+    return {
+      trackedSubscriptionId: null,
+      trackedStatus: null,
+      subscriptions: [],
+      ...over,
+    }
+  }
+
+  function sub(id: string, created: number, plan: string) {
+    return { id, customer: `cus_${id}`, plan, amountCents: 1600, created, tracked: false }
+  }
+
+  function applyStripe() {
+    const calls: string[] = []
+    return {
+      calls,
+      stripe: {
+        subscriptions: {
+          retrieve: async (id: string) => {
+            calls.push(`retrieve:${id}`)
+            return {}
+          },
+          cancel: async (id: string) => {
+            calls.push(`cancel:${id}`)
+            return { id }
+          },
+        },
+        invoices: {
+          list: async () => {
+            calls.push('invoices.list')
+            return { data: [] }
+          },
+        },
+        refunds: {
+          create: async () => {
+            calls.push('refunds.create')
+            return { id: 're_1' }
+          },
+        },
+      } as any,
+    }
+  }
+
+  test('writes the winner even when the row tracked nothing, and retires every loser', async () => {
+    const { stripe, calls } = applyStripe()
+    const writes: Array<{ workspaceId: string; id: string; supersedes: string | null }> = []
+    const notified: string[] = []
+
+    await applyDuplicates({
+      stripe,
+      duplicates: [
+        duplicateOf({
+          workspaceId: 'ws_three',
+          trackedSubscriptionId: null,
+          subscriptions: [sub('sub_new', NOW, 'business'), sub('sub_mid', NOW - DAY, 'pro'), sub('sub_old', NOW - 2 * DAY, 'basic')],
+        }),
+      ],
+      writeRow: async (workspaceId, id, supersedes) => {
+        writes.push({ workspaceId, id, supersedes })
+      },
+      notify: async ({ workspaceId }) => {
+        notified.push(workspaceId)
+      },
+    })
+
+    // Both extras cancelled (not just the first), and the winner's row written.
+    expect(calls.filter((c) => c.startsWith('cancel:'))).toEqual(['cancel:sub_mid', 'cancel:sub_old'])
+    expect(writes).toEqual([{ workspaceId: 'ws_three', id: 'sub_new', supersedes: null }])
+    expect(notified).toHaveLength(2)
+  })
+
+  test('passes the tracked sub as `supersedes` so a live row may be repointed, and does not rewrite a row already on the winner', async () => {
+    const { stripe } = applyStripe()
+    const writes: Array<{ id: string; supersedes: string | null }> = []
+
+    await applyDuplicates({
+      stripe,
+      duplicates: [
+        duplicateOf({
+          workspaceId: 'ws_row_old',
+          trackedSubscriptionId: 'sub_old',
+          trackedStatus: 'active',
+          subscriptions: [sub('sub_new', NOW, 'business'), sub('sub_old', NOW - DAY, 'basic')],
+        }),
+        duplicateOf({
+          workspaceId: 'ws_row_new',
+          trackedSubscriptionId: 'sub_new2',
+          trackedStatus: 'active',
+          subscriptions: [sub('sub_new2', NOW, 'business'), sub('sub_dead', NOW - DAY, 'basic')],
+        }),
+      ],
+      writeRow: async (_workspaceId, id, supersedes) => {
+        writes.push({ id, supersedes })
+      },
+      notify: async () => {},
+    })
+
+    // Only the workspace whose row was on the loser is repointed — and it names
+    // the sub it is replacing, which `syncFromStripe` requires over a live row.
+    expect(writes).toEqual([{ id: 'sub_new', supersedes: 'sub_old' }])
   })
 })

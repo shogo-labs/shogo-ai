@@ -362,14 +362,19 @@ function checkoutCompleted(options: {
   }
 }
 
-/** A `customer.subscription.updated` for an existing subscription fixture. */
-function subscriptionUpdated(subscriptionId: string) {
+/**
+ * A `customer.subscription.updated` for an existing subscription fixture.
+ * `over` overrides the payload only — Stripe's own state is not touched, which
+ * is how a redelivered event can describe a subscription that has since been
+ * cancelled.
+ */
+function subscriptionUpdated(subscriptionId: string, over: Record<string, unknown> = {}) {
   const fixture = subscriptionsById.get(subscriptionId)!
   return {
     id: `evt_upd_${subscriptionId}_${crypto.randomUUID().slice(0, 6)}`,
     object: 'event',
     type: 'customer.subscription.updated',
-    data: { object: stripeShape(fixture) },
+    data: { object: { ...stripeShape(fixture), ...over } },
   }
 }
 
@@ -485,7 +490,8 @@ describe('SHO-687 a second completed checkout supersedes the first', () => {
     expect(sentEmails).toHaveLength(1)
   })
 
-  // AC2 — a late renewal for the loser must not flip the row back.
+  // AC2 — a late renewal for the loser must not flip the row back, and a stale
+  // *redelivery* of an event for the loser must not retire it twice.
   test('a late subscription.updated for the superseded sub leaves the row on the winner', async () => {
     const { workspace } = await makeWorkspace()
     const now = nowSeconds()
@@ -516,15 +522,28 @@ describe('SHO-687 a second completed checkout supersedes the first', () => {
     await deliver(checkoutCompleted({ sessionId: uid('cs_newer'), subscriptionId: b.id, workspaceId: workspace.id }))
     expect((await rowFor(workspace.id)).stripeSubscriptionId).toBe(newerId)
 
-    // Stripe says A is still live (its cancel has not landed / the event raced
-    // ours): the row must not follow the older subscription.
-    subscriptionsById.get(olderId)!.status = 'active'
-    await deliver(subscriptionUpdated(olderId))
+    // A stale redelivery: Stripe cancelled A when B arrived, but this event was
+    // generated before that, so its payload still says `active`. The row must
+    // not follow the older subscription, and the retirement must not happen a
+    // second time — no second cancel, no second refund attempt (the idempotency
+    // key only lives 24 h), and no second "we cancelled your plan" email
+    // (QA round 1, F2).
+    await deliver(subscriptionUpdated(olderId, { status: 'active' }))
 
     expect((await rowFor(workspace.id)).stripeSubscriptionId).toBe(newerId)
     expect((await rowFor(workspace.id)).planId).toBe('business')
-    // No second refund of A: the idempotency key is the subscription.
+    expect(cancels.map((c) => c.id)).toEqual([olderId])
+    expect(refundCalls).toHaveLength(1)
     expect(refundsByKey.size).toBe(1)
+    expect(sentEmails).toHaveLength(1)
+
+    // The same delivery for a sub Stripe has genuinely let die is a no-op too.
+    subscriptionsById.get(olderId)!.status = 'canceled'
+    await deliver(subscriptionUpdated(olderId, { status: 'active' }))
+    expect((await rowFor(workspace.id)).stripeSubscriptionId).toBe(newerId)
+    expect(cancels).toHaveLength(1)
+    expect(refundCalls).toHaveLength(1)
+    expect(sentEmails).toHaveLength(1)
   })
 })
 

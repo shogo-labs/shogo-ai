@@ -237,17 +237,18 @@ export async function verifyAndSyncReceipt(args: VerifyArgs): Promise<VerifyResu
 
   // An App Store purchase on a workspace that still has a live Stripe
   // subscription is the same duplicate the webhook supersedes (SHO-687). The
-  // App Store is the newer purchase and cannot be cancelled from here, so the
-  // Stripe sub is the one that has to go — best effort: if Stripe is
-  // unreachable the purchase is still recorded (as it always was) and the
-  // duplicate is left for the sweep script to report.
+  // App Store purchase cannot be cancelled from here, so when it is the newer
+  // of the two the Stripe sub is the one that goes. When it is the older one
+  // (a re-verified receipt for a purchase the person has since replaced), the
+  // Stripe sub must keep the row — see the verdict check below.
   if (existing && !existing.stripeSubscriptionId.startsWith('apple:')) {
     const stripeKey = process.env.STRIPE_SECRET_KEY;
+    let stripeRetired = false;
     if (stripeKey) {
       try {
         const { default: Stripe } = await import('stripe');
         const stripe = new Stripe(stripeKey, { apiVersion: STRIPE_API_VERSION as any });
-        await billingService.supersedeDuplicateSubscription({
+        const verdict = await billingService.supersedeDuplicateSubscription({
           stripe,
           workspaceId: args.workspaceId,
           incoming: {
@@ -258,11 +259,32 @@ export async function verifyAndSyncReceipt(args: VerifyArgs): Promise<VerifyResu
             planId: mapped.planId,
           },
         });
+        stripeRetired = verdict.action === 'kept-incoming';
       } catch (err: any) {
         console.error('[AppleIAP] could not retire the Stripe subscription this purchase replaces:', err?.message ?? err);
       }
     } else {
       console.warn('[AppleIAP] replacing a Stripe subscription with no STRIPE_SECRET_KEY to cancel it:', args.workspaceId);
+    }
+
+    // Honour the verdict: this receipt is the *older* purchase (or the Stripe
+    // sub could not be retired), so the live Stripe subscription keeps billing.
+    // Pointing the row at `apple:` here would leave it charging with nothing
+    // pointing at it — the exact bug SHO-687 closes — so the row stays put and
+    // the conflict is reported instead (SHO-687 QA round 1, F3).
+    if (!stripeRetired) {
+      console.error('[AppleIAP] refusing to replace a live Stripe subscription with an older App Store receipt', {
+        workspaceId: args.workspaceId,
+        stripeSubscriptionId: existing.stripeSubscriptionId,
+        appleTransactionId: stableId,
+        purchasedAt: purchasedAt.toISOString(),
+      });
+      return {
+        ok: false,
+        reason:
+          'A newer Stripe subscription is still active on this workspace, so this App Store purchase was not applied. ' +
+          'Cancel the Stripe subscription first (Billing → Change plan), then verify the receipt again.',
+      };
     }
   }
 

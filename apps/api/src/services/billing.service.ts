@@ -2793,7 +2793,15 @@ export async function supersedeDuplicateSubscription(params: {
   // an event for one already cancelled) must never displace anything: nothing
   // has been charged for it. Checked before the row, so a replay of the loser's
   // own checkout event is a no-op rather than a write the row later refuses.
-  if (!isLiveSubscriptionStatus(params.incoming.status)) {
+  //
+  // Stripe is the source of truth, not the event payload: a redelivery, a retry
+  // or an out-of-order delivery describes the subscription as it was when the
+  // event was generated, so an event for a sub we already retired keeps saying
+  // `active` forever. Reading only the payload meant a stale
+  // `customer.subscription.updated` cancelled, refunded and emailed a second
+  // time for one retirement (SHO-687 QA round 1, F2).
+  const incomingNow = await readSubscriptionState(params.stripe, params.incoming)
+  if (!incomingNow.live) {
     return { ...nothing, action: 'kept-existing' }
   }
 
@@ -2804,7 +2812,7 @@ export async function supersedeDuplicateSubscription(params: {
     return { ...nothing, action: 'kept-incoming', supersededSubscriptionId: row.stripeSubscriptionId }
   }
 
-  const incomingWins = params.incoming.created >= (Number(current.created) || 0)
+  const incomingWins = incomingNow.created >= (Number(current.created) || 0)
   const loser = incomingWins
     ? { id: row.stripeSubscriptionId, planId: row.planId }
     : { id: params.incoming.id, planId: params.incoming.planId ?? null }
@@ -2885,6 +2893,29 @@ export async function findStripeCustomerId(workspaceId: string): Promise<string 
   return customerId && !customerId.startsWith('apple:') && !customerId.startsWith('debug_')
     ? customerId
     : null
+}
+
+/**
+ * What Stripe holds now for the subscription an event describes — the payload
+ * only for ids Stripe does not own (`apple:`, `debug_`).
+ *
+ * Webhook payloads are a snapshot from when the event was generated, so they
+ * cannot decide whether money has already been moved for a subscription
+ * (SHO-687 QA round 1, F2).
+ */
+async function readSubscriptionState(
+  stripe: SupersedeStripe,
+  incoming: IncomingSubscription,
+): Promise<{ live: boolean; created: number }> {
+  if (incoming.id.startsWith('apple:') || incoming.id.startsWith('debug_')) {
+    return { live: isLiveSubscriptionStatus(incoming.status), created: incoming.created }
+  }
+  const sub = await retrieveStripeSubscription(stripe, incoming.id)
+  if (!sub) return { live: false, created: incoming.created }
+  return {
+    live: isLiveSubscriptionStatus(sub.status),
+    created: Number(sub.created) || incoming.created,
+  }
 }
 
 async function retrieveStripeSubscription(
@@ -3002,8 +3033,11 @@ async function resolveInvoicePaymentTarget(
   return null
 }
 
-/** The owner's short notice: which plan went, and what came back. */
-async function notifyDuplicateSubscriptionRetired(params: {
+/**
+ * The owner's short notice: which plan went, and what came back. Also used by
+ * the sweep script's `--apply`, so a retirement is never silent.
+ */
+export async function notifyDuplicateSubscriptionRetired(params: {
   workspaceId: string
   planId: string | null
   refundId: string | null

@@ -9,13 +9,21 @@
  * and Business monthly, 15 hours apart, on different customers.
  *
  * The dry run is the default and touches nothing. It lists every live Stripe
- * subscription, groups them by `metadata.workspaceId` and prints each workspace
+ * subscription, attributes each one to a workspace and prints each workspace
  * with more than one: ids, customers, plans, amounts, created dates, and which
  * of them the DB row tracks.
  *
- * `--apply` runs `supersedeDuplicateSubscription` for each extra subscription
- * (the most recently created one wins, as in the webhook) and points the row at
- * the winner — so the DB and the money agree afterwards.
+ * `metadata.workspaceId` alone is not enough to attribute a subscription: on
+ * prod, 13 of 75 live subscriptions carry no such metadata — including the
+ * surviving subscription of the 9873c02d case, so a sweep keyed on it alone
+ * reported "no workspace has more than one live subscription" the day support
+ * found that case. Each sub therefore falls back to the row that names it and
+ * then to the row (or billing account) that names its customer.
+ *
+ * `--apply` retires every extra subscription (the most recently created one
+ * wins, as in the webhook), tells the owner, and writes the winner's row —
+ * including when the row tracked nothing, so a workspace never ends up paying
+ * for a plan its row does not show.
  *
  * Subscriptions are replicated across regions, so run it once against the
  * primary:
@@ -30,8 +38,8 @@ import { planFromPriceId } from '../src/config/stripe-prices'
 import { selectPlanItem } from '../src/services/stripe-subscription-sync.service'
 import {
   isLiveSubscriptionStatus,
+  notifyDuplicateSubscriptionRetired,
   retireDuplicateSubscription,
-  supersedeDuplicateSubscription,
   syncFromStripe,
   type SupersedeStripe,
 } from '../src/services/billing.service'
@@ -50,8 +58,16 @@ export interface StripeSubscriptionLike {
 export interface TrackedRow {
   workspaceId: string
   stripeSubscriptionId: string
+  /** Present from the DB loader; lets a sub with no metadata resolve by customer. */
+  stripeCustomerId?: string | null
   planId: string
   status: string
+}
+
+/** A billing account's customer, the last way to attribute a subscription. */
+export interface CustomerOwner {
+  stripeCustomerId: string
+  workspaceId: string
 }
 
 export interface DuplicateSubscription {
@@ -84,17 +100,48 @@ function priceIdOf(item: NonNullable<NonNullable<StripeSubscriptionLike['items']
 }
 
 /**
+ * Attribute a live subscription to its workspace.
+ *
+ * `metadata.workspaceId` is only stamped by checkouts that go through our
+ * current code, so it is the first guess, not the answer: 13 of 75 live
+ * subscriptions on prod carry none. Fall back to the row that names the
+ * subscription, then to the row (or billing account) that names its customer.
+ */
+function buildWorkspaceResolver(rows: TrackedRow[], customerOwners: CustomerOwner[]) {
+  const rowBySubscriptionId = new Map(rows.map((row) => [row.stripeSubscriptionId, row]))
+  const rowByCustomerId = new Map<string, TrackedRow>()
+  for (const row of rows) {
+    if (row.stripeCustomerId && !rowByCustomerId.has(row.stripeCustomerId)) {
+      rowByCustomerId.set(row.stripeCustomerId, row)
+    }
+  }
+  const workspaceByCustomerId = new Map(customerOwners.map((owner) => [owner.stripeCustomerId, owner.workspaceId]))
+
+  return (sub: StripeSubscriptionLike): string | null => {
+    const tagged = sub.metadata?.workspaceId
+    if (tagged) return tagged
+    const bySubscription = rowBySubscriptionId.get(sub.id)
+    if (bySubscription) return bySubscription.workspaceId
+    const customerId = customerIdOf(sub)
+    if (!customerId) return null
+    return rowByCustomerId.get(customerId)?.workspaceId ?? workspaceByCustomerId.get(customerId) ?? null
+  }
+}
+
+/**
  * Group live Stripe subscriptions by workspace and return the ones with more
  * than one, newest first. Pure: no writes, no API calls of its own.
  */
 export function findDuplicateWorkspaces(
   liveSubscriptions: StripeSubscriptionLike[],
   rows: TrackedRow[],
+  customerOwners: CustomerOwner[] = [],
 ): DuplicateWorkspace[] {
+  const resolveWorkspaceId = buildWorkspaceResolver(rows, customerOwners)
   const byWorkspace = new Map<string, StripeSubscriptionLike[]>()
   for (const sub of liveSubscriptions) {
     if (!isLiveSubscriptionStatus(sub.status)) continue
-    const workspaceId = sub.metadata?.workspaceId
+    const workspaceId = resolveWorkspaceId(sub)
     if (!workspaceId) continue
     const list = byWorkspace.get(workspaceId) ?? []
     list.push(sub)
@@ -161,12 +208,34 @@ async function listLiveSubscriptions(stripe: Stripe): Promise<StripeSubscription
 /** Everything the sweep needs, so the dry-run test can drive it without Stripe. */
 export async function findDuplicates(deps: {
   stripe: Pick<Stripe, 'subscriptions'>
-  loadRows: (workspaceIds: string[]) => Promise<TrackedRow[]>
+  loadRows: (query: {
+    workspaceIds: string[]
+    subscriptionIds: string[]
+    customerIds: string[]
+  }) => Promise<TrackedRow[]>
+  loadCustomerOwners?: (customerIds: string[]) => Promise<CustomerOwner[]>
 }): Promise<DuplicateWorkspace[]> {
   const live = await listLiveSubscriptions(deps.stripe as Stripe)
   const workspaceIds = [...new Set(live.map((sub) => sub.metadata?.workspaceId).filter(Boolean))] as string[]
-  const rows = workspaceIds.length ? await deps.loadRows(workspaceIds) : []
-  return findDuplicateWorkspaces(live, rows)
+  const subscriptionIds = live.map((sub) => sub.id)
+  const customerIds = [...new Set(live.map(customerIdOf).filter(Boolean))] as string[]
+  const rows = await deps.loadRows({ workspaceIds, subscriptionIds, customerIds })
+  const customerOwners = deps.loadCustomerOwners && customerIds.length
+    ? await deps.loadCustomerOwners(customerIds)
+    : []
+
+  const resolve = buildWorkspaceResolver(rows, customerOwners)
+  const unattributed = live.filter((sub) => !resolve(sub))
+  if (unattributed.length) {
+    // Report it rather than drop it: an unattributable live subscription is
+    // still money leaving someone's card.
+    console.warn(
+      `[dup-subs] ${unattributed.length} live subscription(s) could not be attributed to a workspace: ` +
+        unattributed.map((sub) => `${sub.id} (${customerIdOf(sub) ?? 'no customer'})`).join(', '),
+    )
+  }
+
+  return findDuplicateWorkspaces(live, rows, customerOwners)
 }
 
 async function main(): Promise<void> {
@@ -176,11 +245,31 @@ async function main(): Promise<void> {
 
   const duplicates = await findDuplicates({
     stripe,
-    loadRows: (workspaceIds) =>
-      prisma.subscription.findMany({
-        where: { workspaceId: { in: workspaceIds } },
-        select: { workspaceId: true, stripeSubscriptionId: true, planId: true, status: true },
-      }),
+    loadRows: ({ workspaceIds, subscriptionIds, customerIds }) => {
+      const matches = [
+        ...(workspaceIds.length ? [{ workspaceId: { in: workspaceIds } }] : []),
+        ...(subscriptionIds.length ? [{ stripeSubscriptionId: { in: subscriptionIds } }] : []),
+        ...(customerIds.length ? [{ stripeCustomerId: { in: customerIds } }] : []),
+      ]
+      if (!matches.length) return Promise.resolve([])
+      return prisma.subscription.findMany({
+        where: { OR: matches },
+        select: {
+          workspaceId: true,
+          stripeSubscriptionId: true,
+          stripeCustomerId: true,
+          planId: true,
+          status: true,
+        },
+      })
+    },
+    loadCustomerOwners: async (customerIds) => {
+      const accounts = await prisma.billingAccount.findMany({
+        where: { stripeCustomerId: { in: customerIds } },
+        select: { stripeCustomerId: true, workspaceId: true },
+      })
+      return accounts.filter((account): account is CustomerOwner => Boolean(account.stripeCustomerId))
+    },
   })
 
   if (duplicates.length === 0) {
@@ -209,45 +298,59 @@ async function main(): Promise<void> {
     return
   }
 
-  for (const duplicate of duplicates) {
+  await applyDuplicates({ stripe, duplicates })
+}
+
+/** What `--apply` does to one workspace's duplicates, with the writes injectable. */
+export async function applyDuplicates(deps: {
+  stripe: Stripe
+  duplicates: DuplicateWorkspace[]
+  writeRow?: (workspaceId: string, stripeSubscriptionId: string, supersedes: string | null) => Promise<void>
+  notify?: typeof notifyDuplicateSubscriptionRetired
+}): Promise<void> {
+  const writeRow =
+    deps.writeRow ??
+    ((workspaceId, stripeSubscriptionId, supersedes) =>
+      writeRowFromStripe(deps.stripe, workspaceId, stripeSubscriptionId, supersedes))
+  const notify = deps.notify ?? notifyDuplicateSubscriptionRetired
+
+  for (const duplicate of deps.duplicates) {
     const [winner, ...losers] = duplicate.subscriptions
     if (!winner) continue
+    // Every loser, not just the first: a workspace with three live subs is as
+    // broken as one with two.
     for (const loser of losers) {
-      if (loser.id === duplicate.trackedSubscriptionId) {
-        // The row still points at the older sub, so the winner takes the row:
-        // `supersedeDuplicateSubscription` cancels the row's sub, and the row is
-        // then written from the winner — never left billing a cancelled plan.
-        const verdict = await supersedeDuplicateSubscription({
-          stripe: stripe as unknown as SupersedeStripe,
-          workspaceId: duplicate.workspaceId,
-          incoming: {
-            id: winner.id,
-            customer: winner.customer,
-            created: winner.created,
-            status: 'active',
-            planId: winner.plan,
-          },
-        })
-        await writeRowFromStripe(stripe, duplicate.workspaceId, winner.id, verdict.supersededSubscriptionId)
-        console.log('[dup-subs] superseded', {
-          workspaceId: duplicate.workspaceId,
-          kept: winner.id,
-          cancelled: verdict.cancelledSubscriptionId,
-          refundId: verdict.refundId,
-          refundAmountCents: verdict.refundAmountCents,
-        })
-        continue
-      }
       const retired = await retireDuplicateSubscription(
-        stripe as unknown as SupersedeStripe,
+        deps.stripe as unknown as SupersedeStripe,
         loser.id,
       )
       console.log('[dup-subs] superseded', {
         workspaceId: duplicate.workspaceId,
         kept: winner.id,
         cancelled: loser.id,
+        cancelledPlan: loser.plan,
         refundId: retired.refundId,
         refundAmountCents: retired.refundAmountCents,
+      })
+      await notify({
+        workspaceId: duplicate.workspaceId,
+        planId: loser.plan,
+        refundId: retired.refundId,
+        refundAmountCents: retired.refundAmountCents,
+      })
+    }
+    // The row follows the winner even when it tracked nothing or tracked a sub
+    // that is no longer live: retiring the extras without writing the winner
+    // would leave the workspace paying for a plan its row does not show.
+    if (duplicate.trackedSubscriptionId !== winner.id) {
+      await writeRow(
+        duplicate.workspaceId,
+        winner.id,
+        duplicate.trackedSubscriptionId,
+      )
+      console.log('[dup-subs] row now tracks the winner', {
+        workspaceId: duplicate.workspaceId,
+        stripeSubscriptionId: winner.id,
       })
     }
   }
