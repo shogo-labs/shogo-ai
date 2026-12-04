@@ -26,6 +26,9 @@ mock.module('../services/workspace.service', () => ({
 }))
 mock.module('../services/billing.service', () => ({
   getEffectivePlanId: async () => effectivePlan,
+  // SHO-688: the delete hook invoices the final overage before cancelling. No
+  // row here owns a subscription, so this is never reached with an amount.
+  chargeOverage: async () => 0,
 }))
 mock.module('../lib/region', () => ({
   homeRegionForNewWorkspace: () => 'us-east',
@@ -93,6 +96,13 @@ function makeCtx(opts: {
       member: {
         create: async () => ({}),
       },
+      // SHO-688: beforeDelete cancels this workspace's live Stripe rows before
+      // anything is removed. This fake owns none, which is also the "delete
+      // behaves exactly as before" case the other tests here rely on.
+      subscription: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
+      instanceSubscription: { findFirst: async () => null, updateMany: async () => ({ count: 0 }) },
+      courseEnrollment: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
+      marketplaceInstall: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
     },
   } as any
 }
