@@ -298,6 +298,7 @@ function AuthenticatedAppShell({
             }}
           >
             <Stack.Screen name="index" />
+            <Stack.Screen name="business-trial" />
             <Stack.Screen name="(auth)" />
             <Stack.Screen name="invite/[token]" />
             <Stack.Screen name="invitations/[id]/accept" />

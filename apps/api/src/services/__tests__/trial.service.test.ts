@@ -163,6 +163,21 @@ describe('buildCheckoutTrialFields', () => {
     metadata: { affiliateId: 'aff-1' },
   }
 
+  test('a required trial cannot silently become a paid checkout', async () => {
+    const result = trial.buildCheckoutTrialFields({
+      wantsTrial: true, requireTrial: true, userId: 'u-1', workspaceId: 'ws-1',
+      planId: 'free', metadata, affiliate,
+    })
+    await expect(result).rejects.toMatchObject({ code: 'trial_not_eligible' })
+  })
+
+  test('a required trial also refuses an account that already used a trial', async () => {
+    redemptions.push({ userId: 'u-1', workspaceId: 'ws-old', status: 'converted' })
+    await expect(trial.buildCheckoutTrialFields({
+      wantsTrial: true, requireTrial: true, userId: 'u-1', workspaceId: 'ws-new',
+      planId: 'business', metadata, affiliate,
+    })).rejects.toMatchObject({ code: 'trial_not_eligible' })
+  })
   test('eligible trial: merges affiliate and trial subscription data, card-only', async () => {
     const f = await trial.buildCheckoutTrialFields({
       wantsTrial: true, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
@@ -333,6 +348,14 @@ describe('buildCheckoutTrialFields', () => {
 })
 
 describe('trialEligibility', () => {
+  test('preflights a new workspace before it is created', async () => {
+    expect(await trial.trialEligibility({ userId: 'u-1', workspaceId: null, planId: 'business' })).toEqual({ eligible: true })
+    redemptions.push({ userId: 'u-1', workspaceId: 'ws-old', status: 'converted' })
+    expect(await trial.trialEligibility({ userId: 'u-1', workspaceId: null, planId: 'business' })).toEqual({
+      eligible: false,
+      reason: 'already_used',
+    })
+  })
   test('a fresh user upgrading a workspace is eligible', async () => {
     expect(await trial.trialEligibility({ userId: 'u-1', workspaceId: 'ws-1', planId: 'business' })).toEqual({ eligible: true })
   })
@@ -450,6 +473,20 @@ describe('recordTrialStart (one trial per card)', () => {
     expect(outcome).toBe('blocked')
     expect(cancelled).toEqual(['sub_2'])
     expect(redemptions.find((r) => r.workspaceId === 'ws-1')!.status).toBe('blocked_duplicate_card')
+  })
+
+  test('Stripe test mode allows its shared 4242 card to start separate local trials', async () => {
+    redemptions.push({ userId: 'u-0', workspaceId: 'ws-other', cardFingerprint: 'fp_4242', status: 'trialing' })
+    cardOf['sub_test'] = 'fp_4242'
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_test', stripeCustomerId: 'cus_test', testMode: true,
+    })
+
+    expect(outcome).toBe('recorded')
+    expect(cancelled).toHaveLength(0)
+    expect(redemptions.find((r) => r.workspaceId === 'ws-1')!.cardFingerprint).toBeNull()
   })
 
   test('a re-delivered webhook for a blocked trial stays blocked (does not un-block)', async () => {

@@ -377,6 +377,8 @@ export interface CheckoutParams {
   cancelUrl?: string
   /** Start the 7-day free trial (card required). Ignored when not eligible. */
   trial?: boolean
+  /** Refuse checkout if the trial is unavailable. */
+  requireTrial?: boolean
 }
 
 /**
@@ -428,12 +430,30 @@ export interface WorkspaceCheckoutParams {
   planId: string
   seats?: number
   billingInterval: 'monthly' | 'annual'
-  userId: string
   userEmail?: string
   referralId?: string
   successUrl?: string
   cancelUrl?: string
+  /** Start the 7-day free trial (card required). */
+  trial?: boolean
+  /** Refuse checkout if the trial is unavailable. */
+  requireTrial?: boolean
 }
+
+/** Server-authorized target for the Business landing-page trial. */
+export type BusinessTrialStatus =
+  | {
+      action: 'manage_existing_plan'
+      workspace: { id: string; name: string }
+      plan: { planId: string; status: string }
+    }
+  | { action: 'select_workspace'; workspaces: Array<{ id: string; name: string; kind: 'personal' | 'team' }> }
+  | { action: 'create_workspace' }
+  | {
+      action: 'ineligible'
+      reason: 'already_used' | 'existing_subscription' | 'risk_review'
+      workspace?: { id: string; name: string }
+    }
 
 export interface ChildWorkspaceSummary {
   id: string
@@ -1010,7 +1030,12 @@ export const api = {
   },
 
   async createWorkspaceCheckout(http: HttpClient, params: WorkspaceCheckoutParams) {
-    const res = await http.post<{ url?: string }>('/api/billing/workspace-checkout', params)
+    const res = await http.post<{ url?: string; workspaceId?: string }>('/api/billing/workspace-checkout', params)
+    return res.data
+  },
+
+  async getBusinessTrialStatus(http: HttpClient) {
+    const res = await http.get<BusinessTrialStatus>('/api/billing/business-trial-status')
     return res.data
   },
 
@@ -1019,6 +1044,13 @@ export const api = {
       `/api/billing/workspace-plan?workspaceIds=${workspaceIds.join(',')}`
     )
     return res.data?.plans ?? {}
+  },
+
+  async getWorkspacePlan(http: HttpClient, workspaceId: string) {
+    const res = await http.get<{ ok?: boolean; planId?: string; status?: string | null; trialEndsAt?: string | null }>(
+      `/api/billing/workspace-plan?workspaceId=${encodeURIComponent(workspaceId)}`
+    )
+    return res.data
   },
 
   /**

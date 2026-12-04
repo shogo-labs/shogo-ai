@@ -108,7 +108,6 @@ export default function NewWorkspacePage() {
         planId,
         seats: safeSeats,
         billingInterval,
-        userId: user.id,
         userEmail: user.email ?? undefined,
         referralId: getRewardfulReferral(),
         ...(redirectBase && {

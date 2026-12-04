@@ -16,6 +16,8 @@ import { existsSync, mkdirSync, cpSync, rmSync, writeFileSync, readFileSync, rea
 import { auth } from './auth'
 import { resolveSubscriptionContext, selectPlanItem } from './services/stripe-subscription-sync.service'
 import { resolveCheckoutPriceId, normalizeCheckoutPlanId } from './services/stripe-price-lookup.service'
+import { isCheckoutPaymentConfirmed } from './lib/checkout-payment-status'
+import { subscriptionPeriodEndMs } from './lib/stripe-helpers'
 import { refreshStorageHealthInBackground, storageHealth } from './services/storage-health.service'
 import { buildHealthPayload } from './lib/health-payload'
 // processInterleavedStream no longer needed — V2 SDK handles streaming natively
@@ -321,6 +323,7 @@ const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
 const trialService: any = cloud.trialService ?? {}
+const businessTrialService: any = cloud.businessTrialService ?? {}
 const signupCreditService: any = cloud.signupCreditService ?? {}
 const soloFounderService: any = cloud.soloFounderService ?? {}
 const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
@@ -8422,6 +8425,49 @@ function trialSeatLimitResponse(c: any) {
   }, 400)
 }
 
+type BusinessTrialStatus =
+  | { action: 'manage_existing_plan'; workspace: { id: string; name: string }; plan: { planId: string; status: string } }
+  | { action: 'select_workspace'; workspaces: Array<{ id: string; name: string; kind: 'personal' | 'team' }> }
+  | { action: 'create_workspace' }
+  | { action: 'ineligible'; reason: 'already_used' | 'existing_subscription' | 'risk_review'; workspace?: { id: string; name: string } }
+
+/**
+ * The Business landing page is an account flow, not a blank-workspace flow.
+ * Keep its decision here so the status screen and both Checkout routes apply
+ * the same rule instead of trusting a client-selected workspace.
+ */
+async function getBusinessTrialStatus(userId: string, request?: any): Promise<BusinessTrialStatus> {
+  return businessTrialService.getBusinessTrialStatus({ userId, request })
+}
+
+async function businessTrialCheckoutResponse(
+  c: any,
+  userId: string,
+  workspaceId: string | null,
+): Promise<Response | null> {
+  const status = await getBusinessTrialStatus(userId, readSignupRequestInfo(c.req.raw.headers))
+  const allowed = workspaceId
+    ? status.action === 'select_workspace' && status.workspaces.some((workspace) => workspace.id === workspaceId)
+    : status.action === 'create_workspace'
+  if (allowed) return null
+
+  const message = status.action === 'manage_existing_plan'
+    ? 'This account already has a plan. Manage it from Billing instead of starting another trial.'
+    : 'The 7-day Business trial is not available for this account. No payment was taken.'
+  return c.json({ error: { code: 'trial_not_eligible', message } }, 409)
+}
+
+app.get('/api/billing/business-trial-status', async (c) => {
+  try {
+    const userId = (c.get('auth') as any)?.userId as string | undefined
+    if (!userId) return c.json({ error: { code: 'unauthorized', message: 'Sign in to start your trial' } }, 401)
+    return c.json(await getBusinessTrialStatus(userId))
+  } catch (error: any) {
+    console.error('[Billing] Business trial status error:', error)
+    return c.json({ error: { code: 'business_trial_status_failed', message: 'Could not check trial eligibility. Please try again.' } }, 500)
+  }
+})
+
 app.post('/api/billing/checkout', async (c) => {
   try {
     if (!stripe) {
@@ -8442,6 +8488,7 @@ app.post('/api/billing/checkout', async (c) => {
       successUrl: clientSuccessUrl,
       cancelUrl: clientCancelUrl,
       trial: wantsTrial,
+      requireTrial,
       // `offer: 'solo_founder'` is the $99 Solo Founder checkout (SHO-428). It is
       // the same route, not a second one: membership, affiliate attribution and
       // the success/cancel URLs are the same, and the server decides every
@@ -8452,6 +8499,12 @@ app.post('/api/billing/checkout', async (c) => {
 
     if (!workspaceId || (!requestedOffer && (!planId || !requestedInterval))) {
       return c.json({ error: { code: 'invalid_request', message: 'Missing required fields' } }, 400)
+    }
+    if (requireTrial === true && wantsTrial !== true) {
+      return c.json({ error: { code: 'invalid_request', message: 'A required trial must request a trial' } }, 400)
+    }
+    if (requireTrial === true && !userId) {
+      return c.json({ error: { code: 'unauthorized', message: 'Sign in to start your trial' } }, 401)
     }
 
     if (!await verifyWorkspaceMembership(c, workspaceId)) {
@@ -8482,6 +8535,9 @@ app.post('/api/billing/checkout', async (c) => {
     }
 
     const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
+    if (requireTrial === true && isSoloFounder) {
+      return c.json({ error: { code: 'invalid_request', message: 'This offer does not include a free trial' } }, 400)
+    }
 
     if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
       return c.json({ error: { code: 'invalid_plan', message: `Unknown plan: ${planId}` } }, 400)
@@ -8497,6 +8553,11 @@ app.post('/api/billing/checkout', async (c) => {
     // Basic is single-user, always 1 seat. Business defaults to 1, can be more.
     // The Solo Founder offer is one person, one seat, no exceptions.
     const seats = checkoutPlanId === 'basic' || isSoloFounder ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
+
+    if (wantsTrial === true && checkoutPlanId === 'business') {
+      const blocked = await businessTrialCheckoutResponse(c, userId!, workspaceId)
+      if (blocked) return blocked
+    }
 
     if (isSoloFounder) {
       const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId })
@@ -8528,6 +8589,13 @@ app.post('/api/billing/checkout', async (c) => {
 
     if (!priceId) {
       return c.json({ error: { code: 'price_not_provisioned', message: `The ${checkoutPlanId} ${billingInterval} price has not been created in Stripe yet` } }, 503)
+    }
+
+    const checkoutEmail = requireTrial === true && userId
+      ? (await prisma.user.findUnique({ where: { id: userId }, select: { email: true } }))?.email
+      : userEmail
+    if (requireTrial === true && !checkoutEmail) {
+      return c.json({ error: { code: 'unauthorized', message: 'Sign in to start your trial' } }, 401)
     }
 
     const metadata: Record<string, string> = {
@@ -8609,6 +8677,7 @@ app.post('/api/billing/checkout', async (c) => {
 
     const trialFields = await trialService.buildCheckoutTrialFields({
       wantsTrial: Boolean(wantsTrial),
+      requireTrial: requireTrial === true,
       userId,
       workspaceId,
       planId: checkoutPlanId,
@@ -8622,7 +8691,7 @@ app.post('/api/billing/checkout', async (c) => {
       line_items: [{ price: priceId, quantity: seats }],
       success_url: successUrl,
       cancel_url: cancelUrl,
-      ...(userEmail && { customer_email: userEmail }),
+      ...(checkoutEmail && { customer_email: checkoutEmail }),
       // `referralId` was the Rewardful query parameter. Kept for one
       // release so in-flight mobile clients don't 500; ignored server-side
       // when the native affiliate flag is on (affiliateCheckoutOverrides
@@ -8641,6 +8710,7 @@ app.post('/api/billing/checkout', async (c) => {
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
     if (error?.code === TRIAL_SEAT_LIMIT_CODE) return trialSeatLimitResponse(c)
+    if (error?.code === 'trial_not_eligible') return c.json({ error: { code: error.code, message: error.message } }, 409)
     console.error('[Billing] Checkout error:', error)
     return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
   }
@@ -8904,10 +8974,13 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     }
 
     const body = await c.req.json()
-    const { workspaceName, planId, seats: rawSeats, billingInterval, userEmail, referralId, successUrl: clientSuccessUrl, cancelUrl: clientCancelUrl, trial: wantsTrial } = body
+    const { workspaceName, planId, seats: rawSeats, billingInterval, userEmail, referralId, successUrl: clientSuccessUrl, cancelUrl: clientCancelUrl, trial: wantsTrial, requireTrial } = body
 
     if (!workspaceName || !planId || !billingInterval) {
       return c.json({ error: { code: 'invalid_request', message: 'Missing required fields: workspaceName, planId, billingInterval' } }, 400)
+    }
+    if (requireTrial === true && wantsTrial !== true) {
+      return c.json({ error: { code: 'invalid_request', message: 'A required trial must request a trial' } }, 400)
     }
 
     if (planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
@@ -8926,9 +8999,34 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     // workspace behind.
     if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
 
+    if (wantsTrial === true && checkoutPlanId === 'business') {
+      const blocked = await businessTrialCheckoutResponse(c, userId, null)
+      if (blocked) return blocked
+    }
+
     const priceId = await resolveCheckoutPriceId(stripe, checkoutPlanId as 'basic' | 'pro' | 'business', billingInterval as 'monthly' | 'annual')
     if (!priceId) {
       return c.json({ error: { code: 'price_not_provisioned', message: `The ${checkoutPlanId} ${billingInterval} price has not been created in Stripe yet` } }, 503)
+    }
+
+    // The trial owner and Stripe customer must be the authenticated signup account.
+    const checkoutEmail = requireTrial === true
+      ? (await prisma.user.findUnique({ where: { id: userId }, select: { email: true } }))?.email
+      : userEmail
+    if (requireTrial === true && !checkoutEmail) {
+      return c.json({ error: { code: 'unauthorized', message: 'Sign in to start your trial' } }, 401)
+    }
+
+    if (requireTrial === true) {
+      const eligibility = await trialService.trialEligibility({
+        userId,
+        workspaceId: null,
+        planId: checkoutPlanId,
+        request: readSignupRequestInfo(c.req.raw.headers),
+      })
+      if (!eligibility.eligible) {
+        return c.json({ error: { code: 'trial_not_eligible', message: 'The 7-day free trial is not available for this account. No payment was taken.' } }, 409)
+      }
     }
 
     // Create workspace + owner membership immediately (bypasses hook limit)
@@ -8966,6 +9064,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
     const trialFields = await trialService.buildCheckoutTrialFields({
       wantsTrial: Boolean(wantsTrial),
+      requireTrial: requireTrial === true,
       userId,
       workspaceId: newWorkspaceId,
       planId: checkoutPlanId,
@@ -8979,7 +9078,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       line_items: [{ price: priceId, quantity: seats }],
       success_url: successUrl,
       cancel_url: cancelUrl,
-      ...(userEmail && { customer_email: userEmail }),
+      ...(checkoutEmail && { customer_email: checkoutEmail }),
       ...(referralId && { client_reference_id: referralId }),
       ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
@@ -8994,6 +9093,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
     if (error?.code === TRIAL_SEAT_LIMIT_CODE) return trialSeatLimitResponse(c)
+    if (error?.code === 'trial_not_eligible') return c.json({ error: { code: error.code, message: error.message } }, 409)
     console.error('[Billing] Workspace checkout error:', error)
     return c.json({ error: { code: 'stripe_error', message: error.message } }, 500)
   }
@@ -9098,9 +9198,6 @@ app.post('/api/billing/verify-checkout', async (c) => {
     }
 
     const session = await stripe.checkout.sessions.retrieve(sessionId)
-    if (session.payment_status !== 'paid') {
-      return c.json({ error: { code: 'not_paid', message: 'Checkout session not paid' } }, 400)
-    }
 
     const { workspaceId, planId, billingInterval, seats: seatsRaw } = session.metadata || {}
     if (!workspaceId || !planId || !billingInterval || !session.subscription || !session.customer) {
@@ -9120,8 +9217,16 @@ app.post('/api/billing/verify-checkout', async (c) => {
       return c.json({ error: { code: 'forbidden', message: 'Access denied to this workspace' } }, 403)
     }
 
+    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
+      current_period_start?: number
+      current_period_end?: number
+    }
+    if (!isCheckoutPaymentConfirmed(session.status, session.payment_status, stripeSubscription.status)) {
+      return c.json({ error: { code: 'checkout_incomplete', message: 'Checkout has not completed' } }, 400)
+    }
+
     const existing = await billingService.getSubscription(workspaceId)
-    if (existing?.stripeSubscriptionId === (session.subscription as string)) {
+    if (existing?.stripeSubscriptionId === stripeSubscription.id && existing.status === stripeSubscription.status) {
       // `trialing` tells the app which conversion this checkout was: a $0
       // trial sends StartTrial, a paid one sends Purchase (SHO-635).
       return c.json({
@@ -9135,11 +9240,6 @@ app.post('/api/billing/verify-checkout', async (c) => {
         trialing: existing.status === 'trialing',
         alreadyProvisioned: true,
       }, 200)
-    }
-
-    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-      current_period_start?: number
-      current_period_end?: number
     }
 
     // Trial seat cap (SHO-422): a session opened before the deploy, or one made
@@ -9161,15 +9261,34 @@ app.post('/api/billing/verify-checkout', async (c) => {
         notifyTrialBlocked(workspaceId, planId, 'blocked_seat_limit')
       }
       if (cap.action !== 'none') return trialSeatLimitResponse(c)
+      const trialOutcome = await trialService.recordTrialStart({
+        stripe,
+        workspaceId,
+        userId: null,
+        planId,
+        subscriptionId: stripeSubscription.id,
+        stripeCustomerId: session.customer as string,
+        testMode: stripeSubscription.livemode === false,
+      })
+      if (trialOutcome === 'blocked' || trialOutcome === 'already_blocked') {
+        const blockStatus = await trialService.getTrialBlockStatus(workspaceId)
+        if (trialOutcome === 'blocked') notifyTrialBlocked(workspaceId, planId, blockStatus)
+        return c.json({
+          error: {
+            code: 'trial_not_eligible',
+            message: blockStatus === 'blocked_duplicate_card'
+              ? 'This card has already been used for a Shogo free trial. No payment was taken.'
+              : 'This Business trial is not available for this account. No payment was taken.',
+          },
+        }, 409)
+      }
     }
 
     const now = Date.now()
     const currentPeriodStart = stripeSubscription.current_period_start
       ? stripeSubscription.current_period_start * 1000
       : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-    const currentPeriodEnd = stripeSubscription.current_period_end
-      ? stripeSubscription.current_period_end * 1000
-      : now + (30 * 24 * 60 * 60 * 1000)
+    const currentPeriodEnd = subscriptionPeriodEndMs(stripeSubscription, now)
 
     // The buyer's return trip provisions the same subscription the webhooks do,
     // so the prepaid refusal has to hold here too (SHO-428) — otherwise landing
@@ -9209,7 +9328,11 @@ app.post('/api/billing/verify-checkout', async (c) => {
       cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
     })
 
-    await billingService.allocateMonthlyIncluded(workspaceId, planId, seats)
+    if (stripeSubscription.status === 'trialing') {
+      await billingService.allocateFreeWallet(workspaceId)
+    } else {
+      await billingService.allocateMonthlyIncluded(workspaceId, planId, seats)
+    }
     console.log('[Billing] Verify-checkout: subscription provisioned for workspace:', workspaceId, 'plan:', planId, 'seats:', seats)
 
     // The Solo Founder purchase also owns a course, and its install runs after
@@ -10096,6 +10219,7 @@ app.post('/api/webhooks/stripe', async (c) => {
                 planId: metaPlanId,
                 subscriptionId: subscription.id,
                 stripeCustomerId: subscription.customer as string,
+                testMode: subscription.livemode === false,
               })
               if (trialOutcome === 'blocked' || trialOutcome === 'already_blocked') {
                 if (trialOutcome === 'blocked') {
@@ -10134,9 +10258,7 @@ app.post('/api/webhooks/stripe', async (c) => {
             const currentPeriodStart = subscription.current_period_start
               ? subscription.current_period_start * 1000
               : (subscription.billing_cycle_anchor || subscription.start_date) * 1000 || now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const currentPeriodEnd = subscriptionPeriodEndMs(subscription, now)
 
             await billingService.syncFromStripe({
               stripeSubscriptionId: subscription.id,
@@ -10382,9 +10504,7 @@ app.post('/api/webhooks/stripe', async (c) => {
             const currentPeriodStart = stripeSubscription.current_period_start
               ? stripeSubscription.current_period_start * 1000
               : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-            const currentPeriodEnd = stripeSubscription.current_period_end
-              ? stripeSubscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const currentPeriodEnd = subscriptionPeriodEndMs(stripeSubscription, now)
 
             // Solo Founder (SHO-428): the cheap year of Business must not be a
             // prepaid card. Checkout cannot filter by funding type, so the card
@@ -10421,6 +10541,7 @@ app.post('/api/webhooks/stripe', async (c) => {
                 planId,
                 subscriptionId: stripeSubscription.id,
                 stripeCustomerId: session.customer as string,
+                testMode: stripeSubscription.livemode === false,
               })
               if (trialOutcome === 'blocked' || trialOutcome === 'already_blocked') {
                 if (trialOutcome === 'blocked') {

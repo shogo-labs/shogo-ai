@@ -19,6 +19,17 @@
 
 export const STRIPE_API_VERSION = '2026-01-28.clover' as const
 
+/** Stripe's trial_end is the source of truth for the first charge date. */
+export function subscriptionPeriodEndMs(
+  subscription: { status: string; trial_end?: number | null; current_period_end?: number | null },
+  now = Date.now(),
+): number {
+  const seconds = subscription.status === 'trialing'
+    ? subscription.trial_end ?? subscription.current_period_end
+    : subscription.current_period_end
+  return seconds ? seconds * 1000 : now + 30 * 24 * 60 * 60 * 1000
+}
+
 type InvoiceSubShape = {
   subscription?: string | { id?: string | null } | null
   parent?: {

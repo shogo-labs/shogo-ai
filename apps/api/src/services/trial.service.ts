@@ -65,6 +65,14 @@ export class TrialSeatLimitError extends Error {
   }
 }
 
+export class TrialNotEligibleError extends Error {
+  readonly code = 'trial_not_eligible'
+  constructor() {
+    super('The 7-day free trial is not available for this account. No payment was taken.')
+    this.name = 'TrialNotEligibleError'
+  }
+}
+
 export interface TrialEligibility {
   eligible: boolean
   reason?: 'plan_not_eligible' | 'already_used' | 'existing_subscription' | 'risk_review'
@@ -142,11 +150,12 @@ function providerFromSignals(signals: unknown): SignupProvider {
  * re-scored with the checkout's IP and device, so a farmed account cannot pass
  * on a clean signup score and then start a trial from the same network
  * (SHO-440). The signup assessment is never overwritten: signup credit depends
- * on it.
+ * on it. A null workspaceId checks a new workspace before creating it.
  */
 export async function trialEligibility(params: {
   userId: string | null | undefined
-  workspaceId: string
+  /** Null while checking a new workspace before it exists. */
+  workspaceId: string | null
   planId?: string
   request?: SignupRequestInfo
 }): Promise<TrialEligibility> {
@@ -157,7 +166,7 @@ export async function trialEligibility(params: {
   const priorRedemption = await prisma.trialRedemption.findFirst({
     where: {
       OR: [
-        { workspaceId: params.workspaceId },
+        ...(params.workspaceId ? [{ workspaceId: params.workspaceId }] : []),
         ...(params.userId ? [{ userId: params.userId }] : []),
       ],
       // A seat-limit block is not a used trial (SHO-422): the workspace never
@@ -172,10 +181,10 @@ export async function trialEligibility(params: {
 
   // A workspace that already had a subscription (any status) has used its
   // paid entry. Trials are for first-time upgrades only.
-  const priorSubscription = await prisma.subscription.findFirst({
+  const priorSubscription = params.workspaceId ? await prisma.subscription.findFirst({
     where: { workspaceId: params.workspaceId },
     select: { id: true },
-  })
+  }) : null
   if (priorSubscription) return { eligible: false, reason: 'existing_subscription' }
 
   if (!params.userId) return { eligible: true }
@@ -189,10 +198,10 @@ export async function trialEligibility(params: {
   // Anyone in the workspace being upgraded counts, not just the buyer: the
   // Nov 18 farm put its one high-risk account into another account's trial
   // workspace (SHO-440). A manual `approved` review clears a member.
-  const members = await prisma.member.findMany({
+  const members = params.workspaceId ? await prisma.member.findMany({
     where: { workspaceId: params.workspaceId, projectId: null, userId: { not: params.userId } },
     select: { userId: true },
-  })
+  }) : []
   if (members.length > 0) {
     const riskyMember = await prisma.signupRiskAssessment.findFirst({
       where: {
@@ -311,6 +320,8 @@ export function trialCheckoutParams(
  */
 export async function buildCheckoutTrialFields(params: {
   wantsTrial: boolean
+  /** Refuse checkout instead of silently turning a requested trial into a charge. */
+  requireTrial?: boolean
   userId: string | undefined
   workspaceId: string
   planId: string
@@ -339,6 +350,7 @@ export async function buildCheckoutTrialFields(params: {
       })
     : { eligible: false }
   const eligible = eligibility.eligible
+  if (params.requireTrial && !eligible) throw new TrialNotEligibleError()
   // Second check behind the routes' own gate (SHO-422): a trial may never be
   // opened above `TRIAL_MAX_SEATS`, so a future caller cannot skip it. A paid
   // checkout keeps any seat count.
@@ -441,6 +453,8 @@ export async function recordTrialStart(params: {
   planId: string
   subscriptionId: string
   stripeCustomerId: string
+  /** Stripe test mode uses shared card numbers such as 4242, so their fingerprints cannot be deduplicated. */
+  testMode?: boolean
 }): Promise<'recorded' | 'already_recorded' | 'blocked' | 'already_blocked'> {
   const existing = await prisma.trialRedemption.findUnique({
     where: { workspaceId: params.workspaceId },
@@ -477,8 +491,8 @@ export async function recordTrialStart(params: {
   }
 
   const card = await readSubscriptionCard(params.stripe, params.subscriptionId)
-  const fingerprint = card?.fingerprint ?? null
-  if (!fingerprint) {
+  const fingerprint = params.testMode ? null : card?.fingerprint ?? null
+  if (!fingerprint && !params.testMode) {
     console.warn('[trial] trial started without a card fingerprint; card dedupe skipped', {
       workspaceId: params.workspaceId,
       subscriptionId: params.subscriptionId,

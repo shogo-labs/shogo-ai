@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
-import { describe, it, expect } from 'bun:test'
-import { STRIPE_API_VERSION, resolveInvoiceSubscriptionId } from '../stripe-helpers'
+import { describe, it, expect, test } from 'bun:test'
+import { STRIPE_API_VERSION, resolveInvoiceSubscriptionId, subscriptionPeriodEndMs } from '../stripe-helpers'
+
+test('a trial uses Stripe trial_end for its first charge date', () => {
+  expect(subscriptionPeriodEndMs({ status: 'trialing', trial_end: 1800000000, current_period_end: 1900000000 })).toBe(1800000000000)
+  expect(subscriptionPeriodEndMs({ status: 'active', trial_end: 1800000000, current_period_end: 1900000000 })).toBe(1900000000000)
+})
 
 describe('STRIPE_API_VERSION', () => {
   it('is pinned to a stable, explicit version string', () => {
