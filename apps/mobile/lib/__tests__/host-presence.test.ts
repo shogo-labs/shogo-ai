@@ -13,6 +13,9 @@
  *   bun test apps/mobile/lib/__tests__/host-presence.test.ts
  */
 
+// test-clock: format-only — the fixed dates in `formatOfflineSince` are inputs to
+// a display formatter and are never compared against the current time.
+
 import { beforeEach, describe, expect, test } from 'bun:test'
 import {
   _resetHostPresenceForTests,
