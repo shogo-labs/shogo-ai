@@ -310,20 +310,50 @@ async function walkTheChat(page: Page): Promise<void> {
   await page.waitForTimeout(1_000)
 }
 
+/**
+ * Mount every turn in the transcript, then wait until every image has asked for
+ * its preview.
+ *
+ * A chat mounts only the turns its window covers: the panel keeps a span of
+ * rows, and an image in a turn outside it is not requested until that turn
+ * mounts. In a 60-turn transcript the window is measured while the images are
+ * still sizing, so the topmost turns can stay unmounted until something
+ * scrolls — measured on CI at 50 of 60 requested and then flat, twice in one
+ * run, while the same run reached 60 in 21 s on the retry. Walking the whole
+ * chat first is what makes "every image" deterministic instead of dependent on
+ * how tall the first layout measured.
+ */
+async function walkTheChatAndAwaitEveryImage(page: Page, state: ImageChatState): Promise<void> {
+  await walkTheChat(page)
+  await waitForEveryImage(state)
+  await page.waitForTimeout(2_000)
+}
+
 /** Every mounted thumbnail paints a loaded blob, and none says "Unavailable". */
 async function expectEveryTileHealthy(page: Page, when: string): Promise<void> {
   await expect(
     page.getByTestId("chat-media-unavailable"),
     `an image showed "Unavailable" ${when}`,
   ).toHaveCount(0)
-  const sources = await page
-    .getByTestId("chat-media-image")
-    .evaluateAll((nodes) => nodes.map((node) => (node as HTMLImageElement).getAttribute("src") ?? ""))
-  expect(sources.length, `no thumbnail was mounted ${when}`).toBeGreaterThan(0)
-  const broken = sources.filter((src) => !src.startsWith("blob:"))
-  expect(broken, `a mounted thumbnail ${when} paints an unloaded source: ${broken.slice(0, 3)}`).toEqual(
-    [],
-  )
+  // A tile the scroll just remounted settles a moment later, so wait for its
+  // blob rather than sampling one instant and calling a loading tile broken.
+  await expect
+    .poll(
+      async () => {
+        const sources = await page
+          .getByTestId("chat-media-image")
+          .evaluateAll((nodes) =>
+            nodes.map((node) => (node as HTMLImageElement).getAttribute("src") ?? ""),
+          )
+        if (sources.length === 0) return "no thumbnail was mounted"
+        return sources
+          .filter((src) => !src.startsWith("blob:"))
+          .slice(0, 3)
+          .join(", ")
+      },
+      { timeout: 30_000, message: `a mounted thumbnail ${when} never painted a loaded source` },
+    )
+    .toBe("")
 }
 
 test.describe("a chat with 60 agent images", () => {
@@ -333,14 +363,14 @@ test.describe("a chat with 60 agent images", () => {
     test.setTimeout(300_000)
     await page.setViewportSize({ width: 1440, height: 900 })
     const state = await openImageChat(page)
-    await waitForEveryImage(state)
     await page.waitForTimeout(2_000)
     await expectEveryTileHealthy(page, "while the chat settled")
 
     // The bug's second cause: with more than 40 loaded, the cache evicted the
     // images still on screen, which left them Unavailable when the turn window
-    // remounted them. Scrolling the whole chat up and back is that remount.
-    await walkTheChat(page)
+    // remounted them. Scrolling the whole chat up and back is that remount —
+    // and it is also what mounts the turns the panel did not open on.
+    await walkTheChatAndAwaitEveryImage(page, state)
     await expectEveryTileHealthy(page, "after the chat was scrolled up and back")
   })
 
@@ -350,8 +380,7 @@ test.describe("a chat with 60 agent images", () => {
     test.setTimeout(300_000)
     await page.setViewportSize({ width: 1440, height: 900 })
     const state = await openImageChat(page)
-    await waitForEveryImage(state)
-    await page.waitForTimeout(2_000)
+    await walkTheChatAndAwaitEveryImage(page, state)
 
     const wrongWidth = previews(state).filter((download) => !download.search.includes("w=640"))
     expect(
@@ -366,9 +395,15 @@ test.describe("a chat with 60 agent images", () => {
       "a thumbnail downloaded the full-size original",
     ).toEqual([])
 
-    // One request per image, even after the whole chat is on screen.
+    // Every image has been asked for, and the first request any of them made
+    // was for the preview. Not "exactly one request per image": past the
+    // 40-entry cache a turn that scrolls out and back is legitimately fetched
+    // again, so the count is a property of where the window sits, not of the
+    // fix.
     const paths = previews(state).map((download) => download.path)
-    expect(new Set(paths).size, `an image was fetched twice: ${paths.join(", ")}`).toBe(IMAGE_COUNT)
+    expect(new Set(paths).size, `only ${new Set(paths).size} images asked for a preview`).toBe(
+      IMAGE_COUNT,
+    )
 
     // Opening the viewer is the one thing that asks for the original.
     const last = page.getByTestId("chat-media-image").last()
