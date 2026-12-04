@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
+// test-clock: format-only — the billing period dates below are seeded and
+// asserted as ISO strings; nothing here compares them against the current time.
 /**
  * SHO-688 — deleting a workspace cancels its Stripe subscriptions first.
  *
