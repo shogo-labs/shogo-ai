@@ -1424,6 +1424,12 @@ const MAX_IDLE_RECLAIMS_PER_PASS = 8
 const HYDRATE_BUDGET_CEILING_MS = 30 * 60_000
 
 /**
+ * Ceiling on the repo-export deadline, mirroring {@link HYDRATE_BUDGET_CEILING_MS}:
+ * past this a guest is not slow, it is stuck, and the sweep should move on.
+ */
+const REPO_EXPORT_BUDGET_CEILING_MS = 30 * 60_000
+
+/**
  * Extract the published subdomain from an assign env when the control plane
  * flagged this as a server-backed published microVM. Returns undefined for an
  * ordinary dev/preview VM (no PUBLISHED_SUBDOMAIN / SHOGO_PUBLISHED_MODE).
@@ -3516,6 +3522,23 @@ export class MetalWarmPool {
   }
 
   /**
+   * Repo-export deadline: the same flat-plus-per-MiB shape as
+   * {@link hydrateBudgetMs}, but on its own clock.
+   *
+   * `/pool/export-repo` is not a transfer. The guest flushes git, optionally
+   * pushes every LFS object to the remote, packs the whole `.git`, and this
+   * side spools the body to disk — so it was never comparable to a hydrate
+   * round trip, and measuring it with `hydrateTimeoutMs` made a large repo
+   * permanently unexportable rather than merely slow.
+   */
+  protected repoExportBudgetMs(bytes = 0): number {
+    const perMiB = this.cfg.repoExportTimeoutPerMiBMs
+    if (!perMiB || bytes <= 0) return this.cfg.repoExportTimeoutMs
+    const want = this.cfg.repoExportTimeoutMs + Math.ceil(bytes / (1024 * 1024)) * perMiB
+    return Math.min(want, REPO_EXPORT_BUDGET_CEILING_MS)
+  }
+
+  /**
    * Pull the guest's packed source archive over the control channel. A
    * `protected` seam so tests can inject bytes (or null) without a live guest.
    * Returns null when the guest reports nothing to back up (204, empty project).
@@ -4206,7 +4229,7 @@ export class MetalWarmPool {
     token?: string,
     opts: { skipLfsPush?: boolean } = {},
   ): Promise<RepoExport | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.repoExportBudgetMs())
     try {
       return await this.readRepoExport(handle, token, dl, opts)
     } catch (err) {
