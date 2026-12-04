@@ -27,12 +27,10 @@ export interface WorkspaceDeletionRouteOptions {
    * payload carries the DB counts and no paths.
    */
   includeFiles?: boolean
-  prisma?: any
 }
 
 export function workspaceDeletionRoutes(options: WorkspaceDeletionRouteOptions = {}): Hono {
   const app = new Hono()
-  const db = options.prisma ?? defaultPrisma
 
   app.get('/:id/deletion-preview', async (c) => {
     const userId = principalOf(c).userId
@@ -45,7 +43,7 @@ export function workspaceDeletionRoutes(options: WorkspaceDeletionRouteOptions =
     // preview, an outsider gets 403. Deliberately not `decide('workspace:read')`
     // — that honours the RBAC enforcement mode, and a preview must not become
     // readable by a non-member because the mode is off.
-    const member = await (db as any).member.findFirst({
+    const member = await defaultPrisma.member.findFirst({
       where: { userId, workspaceId, projectId: null },
       select: { id: true },
     })
@@ -54,7 +52,7 @@ export function workspaceDeletionRoutes(options: WorkspaceDeletionRouteOptions =
     }
 
     const preview = await buildWorkspaceDeletionPreview(workspaceId, {
-      prisma: db,
+      prisma: defaultPrisma,
       workspacesDir: options.workspacesDir,
       includeFiles: options.includeFiles,
     })
