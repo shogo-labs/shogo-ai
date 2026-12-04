@@ -105,6 +105,8 @@ const paidInvoices = new Map<string, any[]>()
 const createdSessions: any[] = []
 const cancels: Array<{ id: string; params: any }> = []
 const refundCalls: Array<{ params: any; idempotencyKey: string | null }> = []
+/** `customers.update` calls — an affiliate tag has to land on the reused customer. */
+const customerUpdates: Array<{ id: string; params: any }> = []
 /** Stripe dedupes on the idempotency key; so does this. */
 const refundsByKey = new Map<string, { id: string }>()
 
@@ -207,7 +209,10 @@ class StripeStub {
   }
 
   customers = {
-    update: async (id: string, params: any) => ({ id, ...params }),
+    update: async (id: string, params: any) => {
+      customerUpdates.push({ id, params })
+      return { id, ...params }
+    },
     retrieve: async (id: string) => ({ id, invoice_settings: { default_payment_method: null } }),
   }
 }
@@ -402,6 +407,7 @@ beforeEach(() => {
   createdSessions.length = 0
   cancels.length = 0
   refundCalls.length = 0
+  customerUpdates.length = 0
   refundsByKey.clear()
   sentEmails.length = 0
 })
@@ -695,5 +701,69 @@ describe('SHO-687 the checkout guard sees every live status', () => {
 
     expect(res.status).toBe(200)
     expect(createdSessions).toHaveLength(1)
+  })
+})
+
+// ============================================================================
+// QA — an affiliate tag lands on the customer we reuse (§B)
+// ============================================================================
+
+describe('SHO-687 an affiliate tag is written onto the reused customer', () => {
+  test('the session reuses `cus_X` and the tag goes on that customer, not a new one', async () => {
+    const customerId = uid('cus_affiliate')
+    const subscriptionId = uid('sub_canceled')
+    const { owner, workspace } = await makeWorkspace({
+      subscription: { status: 'canceled', customer: customerId, subscriptionId },
+    })
+    addSubscription({
+      id: subscriptionId,
+      customer: customerId,
+      created: nowSeconds() - 90 * DAY,
+      status: 'canceled',
+      workspaceId: workspace.id,
+    })
+
+    // Native affiliate attribution for the buyer. Checkout cannot create or tag
+    // a customer it did not make, and Stripe rejects `customer` together with
+    // `customer_creation`, so the tag has to be written with `customers.update`.
+    const affiliateUser = await db.user.create({
+      data: { name: `aff-${uid('u')}`, email: `${uid('aff')}@example.com` },
+    })
+    const affiliate = await db.affiliate.create({
+      data: { userId: affiliateUser.id, code: uid('code') },
+    })
+    await db.affiliateAttribution.create({
+      data: { userId: owner.id, affiliateId: affiliate.id },
+    })
+
+    process.env.SHOGO_AFFILIATES_NATIVE = 'true'
+    try {
+      const res = await server.fetch(
+        post(owner.id, '/api/billing/checkout', {
+          workspaceId: workspace.id,
+          planId: 'business',
+          billingInterval: 'monthly',
+          seats: 1,
+          userEmail: owner.email,
+        }),
+      )
+
+      expect(res.status).toBe(200)
+      const params = createdSessions[0]
+      expect(params.customer).toBe(customerId)
+      expect(params).not.toHaveProperty('customer_creation')
+      expect(params).not.toHaveProperty('customer_email')
+
+      expect(customerUpdates).toHaveLength(1)
+      expect(customerUpdates[0].id).toBe(customerId)
+      expect(customerUpdates[0].params.metadata).toEqual({
+        affiliateId: affiliate.id,
+        source: 'web_stripe',
+      })
+      // The attribution still rides on the subscription the session creates.
+      expect(params.subscription_data.metadata).toMatchObject({ affiliateId: affiliate.id })
+    } finally {
+      delete process.env.SHOGO_AFFILIATES_NATIVE
+    }
   })
 })
