@@ -109,7 +109,7 @@ describe('device target on the remote tool channel', () => {
     const result = await read.execute('r1', { path: '/Users/russell/canary.txt', device: "Russell's MacBook" })
 
     expect(seen).toHaveLength(1)
-    expect(seen[0]!.url).toBe('http://api.test/api/internal/devices/inst-mac/remote-tool')
+    expect(seen[0]!.url).toBe('http://api.test/api/internal/devices/inst-mac/remote-tool?tool=read_file')
     expect(seen[0]!.body).toEqual({ tool: 'read_file', args: { path: '/Users/russell/canary.txt' } })
     expect(JSON.stringify(result.content)).toContain('canary')
   })
@@ -149,8 +149,8 @@ describe('device target on the remote tool channel', () => {
     await read.execute('r1', { path: 'a.txt', device: 'inst-win' })
     await read.execute('r2', { path: 'a.txt', device: 'samsara' })
     expect(urls).toEqual([
-      'http://api.test/api/internal/devices/inst-win/remote-tool',
-      'http://api.test/api/internal/devices/inst-win/remote-tool',
+      'http://api.test/api/internal/devices/inst-win/remote-tool?tool=read_file',
+      'http://api.test/api/internal/devices/inst-win/remote-tool?tool=read_file',
     ])
   })
 

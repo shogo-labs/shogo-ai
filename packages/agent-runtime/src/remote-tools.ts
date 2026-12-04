@@ -169,9 +169,13 @@ export async function callRemoteTool(
   const apiUrl = deriveApiUrl()
   if (!apiUrl) throw new RemoteToolError('No API URL configured', 0)
   const timeout = AbortSignal.timeout(REMOTE_TOOL_REQUEST_TIMEOUT_MS)
+  // The tool name rides in the query as well as the body. The HTTP span this
+  // call emits is auto-instrumented, so the URL is the only thing it can
+  // attribute: without the name every remote tool looks the same and its cost
+  // cannot be split from another's (PERF-24).
   let res: Response
   try {
-    res = await fetch(`${apiUrl}/api/internal/projects/${encodeURIComponent(targetProjectId)}/remote-tool`, {
+    res = await fetch(`${apiUrl}/api/internal/projects/${encodeURIComponent(targetProjectId)}/remote-tool?tool=${encodeURIComponent(tool)}`, {
       method: 'POST',
       headers: getInternalHeaders(),
       body: JSON.stringify({ tool, args: clampRemoteArgs(tool, args) }),
@@ -227,7 +231,7 @@ export async function callRemoteDeviceTool(
   const timeout = AbortSignal.timeout(REMOTE_TOOL_REQUEST_TIMEOUT_MS)
   let res: Response
   try {
-    res = await fetch(`${apiUrl}/api/internal/devices/${encodeURIComponent(instanceId)}/remote-tool`, {
+    res = await fetch(`${apiUrl}/api/internal/devices/${encodeURIComponent(instanceId)}/remote-tool?tool=${encodeURIComponent(tool)}`, {
       method: 'POST',
       headers: getInternalHeaders(),
       body: JSON.stringify({ tool, args: clampRemoteArgs(tool, args) }),
