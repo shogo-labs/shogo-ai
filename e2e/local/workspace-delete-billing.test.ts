@@ -165,7 +165,8 @@ test.describe("Delete workspace dialog — billing (local mode)", () => {
     await expect(page.getByLabel("Confirm delete workspace")).toHaveText("Cancel plan and delete")
 
     // Closing must delete nothing: the seeded team workspace stays.
-    await page.getByRole("button", { name: "Cancel" }).last().click()
+    // RN-web renders the dialog buttons as text, not <button>: click the label.
+    await page.getByText("Cancel", { exact: true }).last().click()
     await page.unroute("**/api/workspaces/*/deletion-preview")
     const workspaces = await listWorkspaces(page)
     expect(workspaces.some((w) => w.id === teamWorkspace.id)).toBe(true)
@@ -177,6 +178,7 @@ test.describe("Delete workspace dialog — billing (local mode)", () => {
 
     await expect(page.locator('[data-testid="workspace-deletion-billing"]')).toHaveCount(0)
     await expect(page.getByLabel("Confirm delete workspace")).toHaveText("Delete workspace")
-    await page.getByRole("button", { name: "Cancel" }).last().click()
+    // RN-web renders the dialog buttons as text, not <button>: click the label.
+    await page.getByText("Cancel", { exact: true }).last().click()
   })
 })
