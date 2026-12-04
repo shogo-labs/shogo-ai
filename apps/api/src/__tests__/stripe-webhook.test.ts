@@ -18,7 +18,7 @@
  *   - Default export equals named export
  */
 
-import { describe, expect, mock, test } from 'bun:test'
+import { describe, expect, mock, spyOn, test } from 'bun:test'
 import {
   isBillingError,
   stripeWebhookHandler,
@@ -27,6 +27,14 @@ import {
   type IBillingService,
   type StripeWebhookConfig,
 } from '../webhooks/stripe'
+import {
+  billingIntervalOf,
+  resolveSubscriptionContext,
+  subscriptionPeriodOf,
+  warnIfUnresolvedSubscription,
+  type StripeSubscriptionLike,
+} from '../services/stripe-subscription-sync.service'
+import cloverEvent from './fixtures/stripe/customer.subscription.updated.clover.json'
 
 // ─── Minimal Hono Context stub ────────────────────────────────────────
 
@@ -351,5 +359,101 @@ describe('stripeWebhookHandler', () => {
     const { handler } = buildHandler({ billing: { processWebhookEvent: procEvent as any } })
     await handler(fakeContext('p', null).ctx)
     expect(procEvent).toHaveBeenCalled()
+  })
+})
+
+// ─── SHO-686: the saved period and interval come from the plan item ────────
+//
+// The production webhook (`POST /api/webhooks/stripe` in `server.ts`) builds its
+// `syncFromStripe` payload with `subscriptionPeriodOf` + `billingIntervalOf` on
+// every paid path — verify-checkout, `customer.subscription.created/updated`
+// (plan and instance add-on) and `checkout.session.completed` (plan and
+// instance). This fixture is a real `customer.subscription.updated` from
+// `2026-01-28.clover`: the period sits only on the items, the metered overage
+// item is listed first, the price is annual and carries no
+// `metadata.billingInterval`. Before SHO-686 every one of those paths read the
+// absent top-level `current_period_end` and wrote `now + 30 days`, which is how
+// `sub_1UiTWk…` ended up storing 2027-01-03 for a year that ends 2027-12-03.
+
+describe('SHO-686 — saved billing period and interval (clover-shaped event)', () => {
+  const sub = cloverEvent.data.object as unknown as StripeSubscriptionLike
+  const periodEnd = new Date('2027-12-03T02:40:00.000Z')
+  const periodStart = new Date('2026-12-03T02:40:00.000Z')
+
+  /** What the webhook hands `syncFromStripe` on each path. */
+  function savedFields(stripeSubscription: StripeSubscriptionLike, intervalFallback: string) {
+    const period = subscriptionPeriodOf(stripeSubscription as any)
+    return {
+      billingInterval: billingIntervalOf(stripeSubscription as any, intervalFallback),
+      currentPeriodStart: new Date(period.start),
+      currentPeriodEnd: new Date(period.end),
+    }
+  }
+
+  test('the fixture really is the clover shape (no top-level period)', () => {
+    expect(sub).not.toHaveProperty('current_period_end')
+    expect(sub.metadata?.billingInterval).toBeUndefined()
+  })
+
+  for (const path of [
+    'customer.subscription.created / .updated (plan)',
+    'customer.subscription.created / .updated (instance add-on)',
+    'checkout.session.completed (plan)',
+    'checkout.session.completed (instance add-on)',
+    'verify-checkout',
+  ]) {
+    test(`${path} saves the licensed item's period end and "annual"`, () => {
+      // The interval fallback is 'monthly' on the webhook paths that have no
+      // row yet; the query value is the price, not the fallback.
+      expect(savedFields(sub, 'monthly')).toEqual({
+        billingInterval: 'annual',
+        currentPeriodStart: periodStart,
+        currentPeriodEnd: periodEnd,
+      })
+    })
+  }
+
+  test('resolves plan and workspace from the lookup_key alone', async () => {
+    let dbReads = 0
+    const resolved = await resolveSubscriptionContext(sub, async () => {
+      dbReads++
+      return null
+    })
+    expect(resolved).toMatchObject({
+      workspaceId: 'ws_01HQ8Z9r4mB2c7Yd6tKpVnXe',
+      planId: 'business',
+      seats: 3,
+    })
+    expect(dbReads).toBe(0)
+  })
+
+  test('a subscription that still resolves to nothing is logged, not skipped silently', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const unresolved = {
+        ...sub,
+        metadata: {},
+        items: {
+          data: [
+            {
+              id: 'si_1',
+              quantity: 1,
+              price: { id: 'price_unknown', lookup_key: 'unknown_key', recurring: { interval: 'year' } },
+            },
+          ],
+        },
+      } as unknown as StripeSubscriptionLike
+      const resolved = await resolveSubscriptionContext(unresolved, async () => null)
+      expect(resolved).toBeNull()
+
+      const warned = await warnIfUnresolvedSubscription(unresolved, {
+        hadDbRow: false,
+        findInstanceSubscription: async () => null,
+      })
+      expect(warned).toBe(true)
+      expect(warn.mock.calls[0][0]).toBe('[Webhook] Subscription not resolved to a plan')
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

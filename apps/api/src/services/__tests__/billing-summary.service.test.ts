@@ -654,6 +654,37 @@ describe('applyPlanChange', () => {
     expect(stripeCalls.length).toBeGreaterThan(before)
   })
 
+  it('keeps the item’s real renewal date when Stripe sends the period on the items only', async () => {
+    // clover shape: the update response has no top-level period (SHO-686).
+    stripeUpdateResult = {
+      id: 'sub_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: {
+        data: [
+          {
+            id: 'si_seat',
+            quantity: 4,
+            current_period_start: 1_796_265_600,
+            current_period_end: 1_827_801_600,
+            price: { id: 'price_business_annual', recurring: { usage_type: 'licensed', interval: 'year' } },
+          },
+        ],
+      },
+    }
+
+    await summary.applyPlanChange({
+      workspaceId: 'w1',
+      stripe: fakeStripe,
+      planId: 'business',
+      billingInterval: 'annual',
+      seats: 4,
+    })
+
+    expect(syncCalls[0].currentPeriodStart).toEqual(new Date(1_796_265_600 * 1000))
+    expect(syncCalls[0].currentPeriodEnd).toEqual(new Date(1_827_801_600 * 1000))
+  })
+
   it('defaults the proration date to now when the client sends none', async () => {
     setSystemTime(new Date('2026-03-15T12:00:00Z'))
 

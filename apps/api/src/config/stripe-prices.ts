@@ -144,6 +144,24 @@ export function getPriceLookupKey(
 }
 
 /**
+ * The plan a price's `lookup_key` belongs to, or `null` for a key that is not
+ * one of the v2.5.0 plan prices.
+ *
+ * A v2 price id only reaches this process through `STRIPE_PRICE_*`, and k8s
+ * does not set those for every environment — but the price object Stripe sends
+ * on a subscription event always carries its `lookup_key`. That makes the key
+ * the one plan signal a webhook can rely on when the static id map misses.
+ */
+export function planFromLookupKey(lookupKey: string | null | undefined): PlanType | null {
+  if (!lookupKey) return null
+  for (const plan of ['basic', 'pro', 'business'] as const) {
+    const keys = PLAN_PRICE_LOOKUP_KEYS[plan]
+    if (keys.monthly === lookupKey || keys.annual === lookupKey) return plan
+  }
+  return null
+}
+
+/**
  * Resolve the price id to put on a new Checkout session.
  *
  * Prefers the statically configured id; otherwise looks the price up by
