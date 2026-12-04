@@ -8,7 +8,7 @@
  */
 
 import { useMemo } from 'react'
-import { createAutoResumingFetch } from './auto-resuming-fetch'
+import { createAutoResumingFetch, type QueuedChatTurn } from './auto-resuming-fetch'
 import { trimLegacyInlineAttachments, type ChatHistoryMessage } from './trim-history-attachments'
 
 export interface ChatTransportOptions {
@@ -77,6 +77,12 @@ export interface ChatTransportOptions {
    * predate it ignore the flag and replay as before.
    */
   resumeSnapshot?: boolean
+  /**
+   * Called when the server queued the send instead of running it (SHO-689):
+   * the workspace's desktop is offline and the turn waits for it. The response
+   * is an empty stream, so nothing else about the send changes.
+   */
+  onQueuedTurn?: (turn: QueuedChatTurn) => void
 }
 
 export interface ChatTransportConfig {
@@ -248,13 +254,14 @@ export function useChatTransportConfig({
   onChunk,
   getClientTurnId,
   resumeSnapshot = false,
+  onQueuedTurn,
 }: ChatTransportOptions): ChatTransportConfig | undefined {
   return useMemo(() => {
     if (!projectId && !workspaceId && !localAgentUrl) return undefined
 
     const baseFetch = customFetch ?? globalThis.fetch
     const fetch = durableResume
-      ? createAutoResumingFetch(baseFetch.bind(globalThis), { onChunk })
+      ? createAutoResumingFetch(baseFetch.bind(globalThis), { onChunk, onQueued: onQueuedTurn })
       : baseFetch
 
     // Compose `headers` so the caller-provided headers (cookies, auth), the
@@ -303,5 +310,5 @@ export function useChatTransportConfig({
         prepareReconnectToStreamRequest: ({ id, api }) => ({ api: `${api}/${id}/stream?snapshot=1` }),
       }),
     }
-  }, [apiBaseUrl, projectId, workspaceId, localAgentUrl, credentials, customFetch, headers, chatSessionId, durableResume, onChunk, getClientTurnId, resumeSnapshot])
+  }, [apiBaseUrl, projectId, workspaceId, localAgentUrl, credentials, customFetch, headers, chatSessionId, durableResume, onChunk, getClientTurnId, resumeSnapshot, onQueuedTurn])
 }

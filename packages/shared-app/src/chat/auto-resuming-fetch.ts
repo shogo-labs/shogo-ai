@@ -67,9 +67,30 @@ export interface AutoResumingFetchOptions {
    * break the body pipeline.
    */
   onChunk?: (info: { bytes: number; resumed: boolean }) => void
+  /**
+   * A chat send that the server queued instead of running (SHO-689): the
+   * workspace's desktop is offline, so the turn waits for it. The answer is a
+   * `202` with a JSON body (`{ queued: true, queuedMessageId, … }`), which the AI
+   * SDK would otherwise read as an empty event stream — the message sat in the
+   * transcript with no reply and no explanation.
+   *
+   * The wrapper reports it here and answers with an event stream that ends at
+   * once, so no assistant turn is started. The caller shows the message as
+   * queued and the desktop runs the turn when it comes back.
+   */
+  onQueued?: (info: QueuedChatTurn) => void
 }
 
-const DEFAULT_OPTIONS: Required<Omit<AutoResumingFetchOptions, 'buildResumeUrl' | 'logger' | 'onChunk'>> = {
+/** What a `202 { queued: true }` chat answer says. */
+export interface QueuedChatTurn {
+  queuedMessageId: string | null
+  /** The machine the turn waits for, when the server named it. */
+  hostName: string | null
+  instanceId: string | null
+  message: string | null
+}
+
+const DEFAULT_OPTIONS: Required<Omit<AutoResumingFetchOptions, 'buildResumeUrl' | 'logger' | 'onChunk' | 'onQueued'>> = {
   initialRequestAttempts: 2,
   maxResumeAttempts: 8,
   initialBackoffMs: 500,
@@ -278,6 +299,66 @@ async function ensureReadableErrorBody(response: Response): Promise<Response> {
 }
 
 /**
+ * Read a `202 { queued: true }` chat answer, or null for anything else.
+ *
+ * The body is read from a clone: a response that turns out not to be a queue
+ * answer is still the caller's to consume. A queue answer is small JSON, so the
+ * clone costs nothing.
+ */
+async function queuedTurnFrom(response: Response): Promise<QueuedChatTurn | null> {
+  if (response.status !== 202) return null
+  if (!/application\/json/i.test(response.headers.get('content-type') ?? '')) return null
+  let body: any
+  try {
+    body = await response.clone().json()
+  } catch {
+    return null
+  }
+  if (!body || body.queued !== true) return null
+  // A queue answer names the queued row (the server persisted the person's
+  // message) or refuses with `host_offline`. Other 202 JSON — the context
+  // compaction route answers `{ compacted: false, queued: true }` — is not a
+  // turn the desktop owes a reply to and must pass through untouched.
+  const refusal = body.error ?? {}
+  if (typeof body.queuedMessageId !== 'string' && refusal.code !== 'host_offline') return null
+  const host = body.host ?? {}
+  return {
+    queuedMessageId: typeof body.queuedMessageId === 'string' ? body.queuedMessageId : null,
+    hostName: typeof host.name === 'string' && host.name.trim() ? host.name : null,
+    instanceId:
+      typeof host.instanceId === 'string'
+        ? host.instanceId
+        : typeof refusal.instanceId === 'string'
+          ? refusal.instanceId
+          : null,
+    message: typeof refusal.message === 'string' ? refusal.message : null,
+  }
+}
+
+/**
+ * An event stream with nothing in it, for a turn that is queued rather than
+ * running. It closes at once, so the AI SDK finishes the send without starting
+ * an assistant message — the queued row is the whole story.
+ */
+function emptyEventStreamResponse(): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.close()
+    },
+  })
+  if (responseConstructorSupportsReadableStreamBody()) {
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+    })
+  }
+  return new Response(null, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+  })
+}
+
+/**
  * Wrap a fetch implementation so that any chat POST whose response carries
  * `X-Turn-Id` + `X-Chat-Session-Id` headers, and any `…/<chatSessionId>/stream`
  * resume GET whose response carries `X-Turn-Id`, becomes auto-resuming on
@@ -343,6 +424,18 @@ export function createAutoResumingFetch(
     // unusual fetch implementations that resolve without a Response.
     if (initialRequestError || !initialResponse) {
       throw initialRequestError ?? new TypeError('Initial chat request failed')
+    }
+    // A send the server queued for an offline desktop (SHO-689). Reported before
+    // the HTTP checks below: 202 is `ok`, and its JSON body is not a stream.
+    const queuedTurn = await queuedTurnFrom(initialResponse)
+    if (queuedTurn) {
+      try {
+        opts.onQueued?.(queuedTurn)
+      } catch (err) {
+        // The caller's UI must never be able to break the send path.
+        opts.logger?.warn('[AutoResume] onQueued threw:', err)
+      }
+      return emptyEventStreamResponse()
     }
     if (!initialResponse.ok) return ensureReadableErrorBody(initialResponse)
     if (!initialResponse.body) return initialResponse

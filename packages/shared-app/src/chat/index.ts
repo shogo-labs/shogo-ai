@@ -55,6 +55,7 @@ export {
   createAutoResumingFetch,
   defaultBuildResumeUrl,
   type AutoResumingFetchOptions,
+  type QueuedChatTurn,
 } from './auto-resuming-fetch'
 
 export {

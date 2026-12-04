@@ -163,6 +163,12 @@ export interface BillingDataState {
   /** An invoiced-but-unpaid overage block; overage stays paused until paid. */
   overagePayment: OveragePaymentPending | null
   /**
+   * The workspace this one's plan and wallet are actually charged to, when it
+   * is not itself — a workspace hosted on a paired desktop bills through the
+   * host owner's paid workspace (SHO-689). Null otherwise.
+   */
+  billingWorkspace: { id: string; name: string } | null
+  /**
    * Per-attachment cap for agent-chat uploads, in bytes (SHO-370). Free is a
    * hard 100 MB; paid tiers get 500 MB. Falls back to the paid cap while the
    * plan is still loading (or when billing is off / local mode), so a desktop
@@ -224,6 +230,8 @@ export function useBillingData(
   const [trialIneligibleReason, setTrialIneligibleReason] = useState<TrialIneligibleReason | null>(null)
   // Most seats a trial may hold (SHO-422). `undefined` until the plan resolves.
   const [trialMaxSeats, setTrialMaxSeats] = useState<number | undefined>(undefined)
+  // The workspace the plan is charged to, when it is not this one (SHO-689).
+  const [billingWorkspace, setBillingWorkspace] = useState<{ id: string; name: string } | null>(null)
   // `null` = not yet loaded. Kept separate from `effectivePlan` so callers
   // can distinguish "still loading" from "definitely not paid" and avoid a
   // flash of "entitlement expired" before the first fetch resolves.
@@ -270,6 +278,7 @@ export function useBillingData(
           overagePaymentPending?: boolean
           overageOutstandingUsd?: number
           overageOutstandingInvoiceUrl?: string | null
+          billingWorkspace?: { id: string; name: string } | null
         }>(
           `/api/billing/workspace-plan?workspaceId=${encodeURIComponent(workspaceId)}`,
         )
@@ -295,6 +304,7 @@ export function useBillingData(
             setTrial({ eligible: !!data.trialEligible, endsAt: data.trialEndsAt ?? null })
             setTrialIneligibleReason(data.trialEligible ? null : data.trialIneligibleReason ?? null)
             if (typeof data.paidTier === "boolean") setPaidTier(data.paidTier)
+            setBillingWorkspace(data.billingWorkspace ?? null)
             setOveragePayment(
               data.overagePaymentPending
                 ? { amountUsd: data.overageOutstandingUsd ?? 0, invoiceUrl: data.overageOutstandingInvoiceUrl ?? null }
@@ -548,5 +558,6 @@ export function useBillingData(
     trialIneligibleReason,
     trialEndsAt: trial.endsAt,
     trialMaxSeats,
+    billingWorkspace,
   }
 }

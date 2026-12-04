@@ -188,6 +188,7 @@
     "scripts/training-export/index.test.ts": 1
   },
   "allow": {
+    "apps/mobile/lib/__tests__/host-presence.test.ts": "format-only",
     "scripts/__tests__/check-test-clock.test.ts": "format-only"
   }
 }
