@@ -20,6 +20,14 @@
 
 import { prisma, Prisma, SubscriptionStatus, BillingInterval } from '../lib/prisma';
 import { notifyOverageCharged, evaluateUsageAlerts } from './billing-alerts.service';
+import { sendDuplicateSubscriptionRefundEmail } from './email.service';
+import { getFrontendUrl } from '../lib/cloud-urls';
+import {
+  LIVE_SUBSCRIPTION_STATUSES,
+  LIVE_DB_SUBSCRIPTION_STATUSES,
+  isLiveSubscriptionStatus,
+  normalizeSubscriptionStatus,
+} from '../config/subscription-statuses';
 import {
   FREE_DAILY_INCLUDED_USD,
   PLAN_INCLUDED_USD,
@@ -2679,8 +2687,372 @@ export async function reportOverageToStripe(
 }
 
 /**
+ * Re-exported from `config/subscription-statuses` so every billing caller keeps
+ * finding them here, while the checkout guard and the abandoned-checkout
+ * service can import the same list without pulling this service in (SHO-687).
+ */
+export {
+  LIVE_SUBSCRIPTION_STATUSES,
+  LIVE_DB_SUBSCRIPTION_STATUSES,
+  isLiveSubscriptionStatus,
+  normalizeSubscriptionStatus,
+}
+
+/**
+ * A write would replace a live subscription on a workspace with a different
+ * one, leaving the first one billing with nothing pointing at it (SHO-687).
+ */
+export class DuplicateSubscriptionError extends Error {
+  readonly code = 'duplicate_subscription'
+  constructor(
+    readonly workspaceId: string,
+    readonly currentSubscriptionId: string,
+    readonly incomingSubscriptionId: string,
+  ) {
+    super(
+      `Workspace ${workspaceId} already has live subscription ${currentSubscriptionId}; ` +
+        `refusing to replace it with ${incomingSubscriptionId} without an explicit supersede`,
+    )
+    this.name = 'DuplicateSubscriptionError'
+  }
+}
+
+/** The Stripe surface these helpers need, so they stay testable without Stripe. */
+export type SupersedeStripe = {
+  subscriptions: {
+    retrieve: (id: string, params?: any) => Promise<any>
+    cancel: (id: string, params?: any) => Promise<any>
+  }
+  invoices: { list: (params: any) => Promise<{ data: any[] }> }
+  refunds: { create: (params: any, options?: any) => Promise<any> }
+  invoicePayments?: { list: (params: any) => Promise<{ data: any[] }> }
+}
+
+/** What Stripe's own object tells us about the subscription a checkout produced. */
+export interface IncomingSubscription {
+  id: string
+  customer: string | null
+  /** Unix seconds, as Stripe sends it. Newest wins when two subs are live. */
+  created: number
+  status: string
+  planId?: string | null
+}
+
+export interface SupersedeResult {
+  /**
+   * `none`: nothing to supersede. `kept-incoming`: the row's older live sub was
+   * retired, so the caller may write the incoming one. `kept-existing`: the
+   * incoming sub is the loser, so the caller must NOT write it.
+   */
+  action: 'none' | 'kept-incoming' | 'kept-existing'
+  /** The row's sub id the caller is replacing — pass it as `supersedes`. */
+  supersededSubscriptionId: string | null
+  cancelledSubscriptionId: string | null
+  refundId: string | null
+  refundAmountCents: number
+}
+
+/**
+ * Retire a subscription we are about to stop tracking, so one workspace never
+ * pays for two plans (SHO-687).
+ *
+ * Called from every path that provisions a subscription (verify-checkout,
+ * `checkout.session.completed`, `customer.subscription.created|updated`) before
+ * `syncFromStripe`, because the 409 guard in `/api/billing/checkout` only runs
+ * when a session is *created*: a session paid later (two tabs, a slow webhook,
+ * Stripe's own abandoned-checkout recovery link) never passes it again.
+ *
+ * The most recently created subscription wins — it is the person's latest
+ * purchase, and it is the one their plan should follow. The loser is cancelled
+ * immediately (`prorate: false`, so Stripe adds no credit of its own) and the
+ * unused share of its latest paid invoice is refunded to the original charge,
+ * which is what a proper upgrade would have credited anyway.
+ *
+ * The refund carries `supersede:<loserSubId>` as its idempotency key, so a
+ * replayed webhook returns the same refund instead of sending the money twice.
+ */
+export async function supersedeDuplicateSubscription(params: {
+  stripe: SupersedeStripe
+  workspaceId: string
+  incoming: IncomingSubscription
+}): Promise<SupersedeResult> {
+  const nothing: SupersedeResult = {
+    action: 'none',
+    supersededSubscriptionId: null,
+    cancelledSubscriptionId: null,
+    refundId: null,
+    refundAmountCents: 0,
+  }
+  const row = await prisma.subscription.findUnique({
+    where: { workspaceId: params.workspaceId },
+    select: { stripeSubscriptionId: true, status: true, planId: true },
+  })
+  if (!row || row.stripeSubscriptionId === params.incoming.id) return nothing
+
+  // A subscription that is not live (an `incomplete` checkout, or a replay of
+  // an event for one already cancelled) must never displace anything: nothing
+  // has been charged for it. Checked before the row, so a replay of the loser's
+  // own checkout event is a no-op rather than a write the row later refuses.
+  if (!isLiveSubscriptionStatus(params.incoming.status)) {
+    return { ...nothing, action: 'kept-existing' }
+  }
+
+  // The row can be stale (a cancellation whose webhook has not landed), so the
+  // sub it names is re-read before we decide anything about it.
+  const current = await retrieveStripeSubscription(params.stripe, row.stripeSubscriptionId)
+  if (!current || !isLiveSubscriptionStatus(current.status)) {
+    return { ...nothing, action: 'kept-incoming', supersededSubscriptionId: row.stripeSubscriptionId }
+  }
+
+  const incomingWins = params.incoming.created >= (Number(current.created) || 0)
+  const loser = incomingWins
+    ? { id: row.stripeSubscriptionId, planId: row.planId }
+    : { id: params.incoming.id, planId: params.incoming.planId ?? null }
+
+  const retired = await cancelAndRefundSubscription(params.stripe, loser.id)
+
+  console.log('[Billing] duplicate subscription superseded', {
+    workspaceId: params.workspaceId,
+    kept: incomingWins ? params.incoming.id : row.stripeSubscriptionId,
+    keptCustomer: (incomingWins ? params.incoming.customer : current.customer) ?? null,
+    cancelled: loser.id,
+    cancelledCustomer: (incomingWins ? current.customer : params.incoming.customer) ?? null,
+    cancelledPlanId: loser.planId,
+    refundId: retired.refundId,
+    refundAmountCents: retired.refundAmountCents,
+  })
+
+  await notifyDuplicateSubscriptionRetired({
+    workspaceId: params.workspaceId,
+    planId: loser.planId,
+    refundId: retired.refundId,
+    refundAmountCents: retired.refundAmountCents,
+  })
+
+  return incomingWins
+    ? {
+        action: 'kept-incoming',
+        supersededSubscriptionId: row.stripeSubscriptionId,
+        cancelledSubscriptionId: loser.id,
+        refundId: retired.refundId,
+        refundAmountCents: retired.refundAmountCents,
+      }
+    : {
+        action: 'kept-existing',
+        supersededSubscriptionId: null,
+        cancelledSubscriptionId: loser.id,
+        refundId: retired.refundId,
+        refundAmountCents: retired.refundAmountCents,
+      }
+}
+
+/**
+ * The workspace's live subscription as Stripe sees it, including the statuses
+ * our row cannot store (`unpaid`, `incomplete`). Null when the workspace has
+ * never reached Stripe, so a first checkout makes no API call at all.
+ */
+export async function findLiveStripeSubscription(params: {
+  stripe: { subscriptions: { list: (p: any) => Promise<{ data: any[] }> } }
+  workspaceId: string
+}): Promise<{ id: string; status: string; planId: string | null } | null> {
+  const customerId = await findStripeCustomerId(params.workspaceId)
+  if (!customerId) return null
+  const subs = await params.stripe.subscriptions.list({
+    customer: customerId,
+    status: 'all',
+    limit: 20,
+  })
+  const live = (subs.data ?? []).filter((sub: any) => isLiveSubscriptionStatus(sub?.status))
+  const newest = live.sort((a: any, b: any) => (Number(b.created) || 0) - (Number(a.created) || 0))[0]
+  return newest
+    ? { id: newest.id, status: newest.status, planId: newest.metadata?.planId ?? null }
+    : null
+}
+
+/** Any customer we have ever billed this workspace on, newest row first. */
+export async function findStripeCustomerId(workspaceId: string): Promise<string | null> {
+  const account = await prisma.billingAccount.findUnique({
+    where: { workspaceId },
+    select: { stripeCustomerId: true },
+  })
+  if (account?.stripeCustomerId) return account.stripeCustomerId
+  const row = await prisma.subscription.findUnique({
+    where: { workspaceId },
+    select: { stripeCustomerId: true },
+  })
+  const customerId = row?.stripeCustomerId ?? null
+  // `apple:` and `debug_` ids are ours, not Stripe's.
+  return customerId && !customerId.startsWith('apple:') && !customerId.startsWith('debug_')
+    ? customerId
+    : null
+}
+
+async function retrieveStripeSubscription(
+  stripe: SupersedeStripe,
+  subscriptionId: string,
+): Promise<any | null> {
+  try {
+    return await stripe.subscriptions.retrieve(subscriptionId)
+  } catch (err: any) {
+    // A sub that no longer exists is simply not live; anything else is a
+    // transient Stripe failure and must not be read as "the row is stale".
+    if (err?.code === 'resource_missing' || err?.statusCode === 404) return null
+    console.error('[Billing] could not re-read subscription before a supersede:', subscriptionId, err?.message ?? err)
+    throw err
+  }
+}
+
+/** Cancel the losing subscription and refund the unused share of its last invoice. */
+export async function retireDuplicateSubscription(
+  stripe: SupersedeStripe,
+  subscriptionId: string,
+): Promise<{ refundId: string | null; refundAmountCents: number }> {
+  return cancelAndRefundSubscription(stripe, subscriptionId)
+}
+
+/** Cancel the losing subscription and refund the unused share of its last invoice. */
+async function cancelAndRefundSubscription(
+  stripe: SupersedeStripe,
+  subscriptionId: string,
+): Promise<{ refundId: string | null; refundAmountCents: number }> {
+  try {
+    // `prorate: false`: the credit is the refund below, never a Stripe proration
+    // item on a subscription we are about to delete.
+    await stripe.subscriptions.cancel(subscriptionId, { prorate: false })
+  } catch (err: any) {
+    // Retried by the next delivery: a cancel that failed leaves the sub live,
+    // and the caller still writes the winner, so the row is honest either way.
+    console.error('[Billing] could not cancel the superseded subscription:', subscriptionId, err?.message ?? err)
+  }
+  return refundUnusedShare(stripe, subscriptionId)
+}
+
+/**
+ * Refund the unused portion of a subscription's latest paid invoice.
+ *
+ * Unused = what is left of the invoice's own service period. Idempotent: the
+ * idempotency key is the subscription, so a webhook replay returns the same
+ * refund object rather than refunding twice.
+ */
+async function refundUnusedShare(
+  stripe: SupersedeStripe,
+  subscriptionId: string,
+): Promise<{ refundId: string | null; refundAmountCents: number }> {
+  const none = { refundId: null, refundAmountCents: 0 }
+  try {
+    const invoices = await stripe.invoices.list({ subscription: subscriptionId, status: 'paid', limit: 1 })
+    const invoice: any = invoices.data?.[0]
+    if (!invoice || !invoice.amount_paid || invoice.amount_paid <= 0) return none
+
+    const now = Math.floor(Date.now() / 1000)
+    const start = Number(invoice.period_start) || 0
+    const end = Number(invoice.period_end) || 0
+    const periodSeconds = end - start
+    if (!periodSeconds || end <= now) return none
+    const unusedShare = Math.min(1, Math.max(0, (end - now) / periodSeconds))
+    const amount = Math.floor(Number(invoice.amount_paid) * unusedShare)
+    if (amount <= 0) return none
+
+    const target = await resolveInvoicePaymentTarget(stripe, invoice)
+    if (!target) {
+      console.warn('[Billing] superseded invoice has no charge or payment intent to refund:', invoice.id)
+      return none
+    }
+    const refund = await stripe.refunds.create(
+      { ...target, amount, reason: 'duplicate' },
+      { idempotencyKey: `supersede:${subscriptionId}` },
+    )
+    return { refundId: refund?.id ?? null, refundAmountCents: amount }
+  } catch (err: any) {
+    // The subscription is already cancelled; the money is what is left to fix.
+    console.error('[Billing] refund of the superseded subscription failed:', subscriptionId, err?.message ?? err)
+    return none
+  }
+}
+
+/**
+ * Where to send a refund for an invoice. `Invoice.charge`/`payment_intent` were
+ * removed in the 2025+ API versions; the payment now lives on the invoice's
+ * `invoice_payments`. Both shapes are tried so the pinned API version can move
+ * without silently refunding nothing.
+ */
+async function resolveInvoicePaymentTarget(
+  stripe: SupersedeStripe,
+  invoice: any,
+): Promise<{ charge: string } | { payment_intent: string } | null> {
+  const idOf = (value: any): string | null =>
+    typeof value === 'string' ? value : value?.id ?? null
+
+  const legacyCharge = idOf(invoice.charge)
+  if (legacyCharge) return { charge: legacyCharge }
+  const legacyIntent = idOf(invoice.payment_intent)
+  if (legacyIntent) return { payment_intent: legacyIntent }
+
+  if (typeof stripe.invoicePayments?.list !== 'function') return null
+  try {
+    const payments = await stripe.invoicePayments.list({ invoice: invoice.id, status: 'paid', limit: 1 })
+    const payment: any = payments.data?.[0]?.payment
+    const charge = idOf(payment?.charge)
+    if (charge) return { charge }
+    const intent = idOf(payment?.payment_intent)
+    if (intent) return { payment_intent: intent }
+  } catch (err: any) {
+    console.error('[Billing] could not read the invoice payment to refund:', invoice.id, err?.message ?? err)
+  }
+  return null
+}
+
+/** The owner's short notice: which plan went, and what came back. */
+async function notifyDuplicateSubscriptionRetired(params: {
+  workspaceId: string
+  planId: string | null
+  refundId: string | null
+  refundAmountCents: number
+}): Promise<void> {
+  try {
+    const workspace = await prisma.workspace.findUnique({
+      where: { id: params.workspaceId },
+      select: {
+        name: true,
+        members: {
+          where: { role: 'owner', projectId: null },
+          select: { user: { select: { email: true } } },
+          orderBy: { createdAt: 'asc' },
+          take: 1,
+        },
+      },
+    })
+    const email = workspace?.members?.[0]?.user?.email
+    if (!email || !workspace) return
+    await sendDuplicateSubscriptionRefundEmail({
+      to: email,
+      workspaceName: workspace.name,
+      cancelledPlanName: displayPlanName(params.planId),
+      refundedAmount: params.refundId
+        ? `$${(params.refundAmountCents / 100).toFixed(2)}`
+        : null,
+      dashboardUrl: `${getFrontendUrl()}/billing`,
+    })
+  } catch (err: any) {
+    console.error('[Billing] duplicate-subscription notice failed:', err?.message ?? err)
+  }
+}
+
+function displayPlanName(planId: string | null): string {
+  if (!planId) return 'previous'
+  return planId.charAt(0).toUpperCase() + planId.slice(1)
+}
+
+/**
  * Sync subscription from Stripe webhook data.
  * One row per workspace (@@unique(workspaceId)); upsert updates stripeSubscriptionId when it changes.
+ *
+ * That swap is the dangerous part (SHO-687): the id is the only pointer to the
+ * subscription we bill against, so replacing it silently orphans the old one —
+ * it keeps charging the card while the row, the plan and the portal all follow
+ * the new one. A live row is therefore only swapped with an explicit
+ * `supersedes`, and the caller that sets it has already retired (cancelled and
+ * refunded) the subscription it names — see `supersedeDuplicateSubscription`.
  */
 export async function syncFromStripe(data: {
   stripeSubscriptionId: string;
@@ -2700,10 +3072,34 @@ export async function syncFromStripe(data: {
   currentPeriodStart: Date;
   currentPeriodEnd: Date;
   cancelAtPeriodEnd?: boolean;
-}) {
+}, options: {
+  /**
+   * The live subscription id this write is deliberately replacing. Only
+   * `supersedeDuplicateSubscription`'s callers, the debug override and Apple
+   * IAP pass it; everything else is refused rather than losing a live sub.
+   */
+  supersedes?: string | null;
+} = {}) {
   const seats = Math.max(1, Math.floor(data.seats ?? 1));
   const priceFields =
     data.stripePriceId === undefined ? {} : { stripePriceId: data.stripePriceId };
+  const status = normalizeSubscriptionStatus(data.status);
+  const existing = await prisma.subscription.findUnique({
+    where: { workspaceId: data.workspaceId },
+    select: { stripeSubscriptionId: true, status: true },
+  });
+  if (
+    existing &&
+    existing.stripeSubscriptionId !== data.stripeSubscriptionId &&
+    LIVE_DB_SUBSCRIPTION_STATUSES.includes(existing.status) &&
+    options.supersedes !== existing.stripeSubscriptionId
+  ) {
+    throw new DuplicateSubscriptionError(
+      data.workspaceId,
+      existing.stripeSubscriptionId,
+      data.stripeSubscriptionId,
+    );
+  }
   const subscription = await prisma.subscription.upsert({
     where: { workspaceId: data.workspaceId },
     create: {
@@ -2713,7 +3109,7 @@ export async function syncFromStripe(data: {
       planId: data.planId,
       stripePriceId: data.stripePriceId ?? null,
       seats,
-      status: data.status,
+      status,
       billingInterval: data.billingInterval,
       currentPeriodStart: data.currentPeriodStart,
       currentPeriodEnd: data.currentPeriodEnd,
@@ -2725,7 +3121,7 @@ export async function syncFromStripe(data: {
       planId: data.planId,
       ...priceFields,
       seats,
-      status: data.status,
+      status,
       billingInterval: data.billingInterval,
       currentPeriodStart: data.currentPeriodStart,
       currentPeriodEnd: data.currentPeriodEnd,

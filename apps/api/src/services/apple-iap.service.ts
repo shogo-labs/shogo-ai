@@ -10,6 +10,7 @@
  */
 import { prisma, type SubscriptionStatus, type BillingInterval } from '../lib/prisma';
 import * as billingService from './billing.service';
+import { STRIPE_API_VERSION } from '../lib/stripe-helpers';
 import { X509Certificate, verify as cryptoVerify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -234,6 +235,37 @@ export async function verifyAndSyncReceipt(args: VerifyArgs): Promise<VerifyResu
     };
   }
 
+  // An App Store purchase on a workspace that still has a live Stripe
+  // subscription is the same duplicate the webhook supersedes (SHO-687). The
+  // App Store is the newer purchase and cannot be cancelled from here, so the
+  // Stripe sub is the one that has to go — best effort: if Stripe is
+  // unreachable the purchase is still recorded (as it always was) and the
+  // duplicate is left for the sweep script to report.
+  if (existing && !existing.stripeSubscriptionId.startsWith('apple:')) {
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+    if (stripeKey) {
+      try {
+        const { default: Stripe } = await import('stripe');
+        const stripe = new Stripe(stripeKey, { apiVersion: STRIPE_API_VERSION as any });
+        await billingService.supersedeDuplicateSubscription({
+          stripe,
+          workspaceId: args.workspaceId,
+          incoming: {
+            id: stableId,
+            customer: null,
+            created: Math.floor(purchasedAt.getTime() / 1000),
+            status,
+            planId: mapped.planId,
+          },
+        });
+      } catch (err: any) {
+        console.error('[AppleIAP] could not retire the Stripe subscription this purchase replaces:', err?.message ?? err);
+      }
+    } else {
+      console.warn('[AppleIAP] replacing a Stripe subscription with no STRIPE_SECRET_KEY to cancel it:', args.workspaceId);
+    }
+  }
+
   await billingService.syncFromStripe({
     workspaceId: args.workspaceId,
     stripeSubscriptionId: stableId,
@@ -245,7 +277,7 @@ export async function verifyAndSyncReceipt(args: VerifyArgs): Promise<VerifyResu
     currentPeriodStart: purchasedAt,
     currentPeriodEnd: expiresAt,
     cancelAtPeriodEnd,
-  });
+  }, { supersedes: existing?.stripeSubscriptionId ?? null });
 
   return {
     ok: true,
