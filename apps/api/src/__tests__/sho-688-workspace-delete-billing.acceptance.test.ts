@@ -302,6 +302,9 @@ describe('deletion preview', () => {
 })
 
 describe('customer.subscription.deleted after the workspace is gone', () => {
+  // `qa-sho688-webhook-after-delete.e2e.test.ts` posts a genuinely signed event
+  // at the real `server.ts` and proves the 200 and the writes-or-not; this one
+  // pins the individual steps the branch runs, in-process and cheaply.
   test('the handler’s steps are a clean no-op and write nothing', async () => {
     const workspace = await makeWorkspace()
     const subscription = await makePlanSubscription(workspace.id)
