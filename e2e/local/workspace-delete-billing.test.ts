@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { test, expect, type Page, type Locator } from "@playwright/test"
-import { LOCAL_API_BASE } from "./helpers"
+import { LOCAL_API_BASE, seedActiveWorkspace } from "./helpers"
 
 /**
  * SHO-688 — the delete dialog tells the owner what happens to their plan.
@@ -138,6 +138,11 @@ test.describe("Delete workspace dialog — billing (local mode)", () => {
     const team = workspaces.find((w) => (w.kind ?? "team") === "team")
     expect(team, "the local stack seeds a team workspace").toBeTruthy()
     teamWorkspace = team!
+    // Settings only offers the delete section for a deletable workspace (owner,
+    // more than one workspace, not the companion space), and a fresh tab opens
+    // on the seeded personal one. Land every load on the team workspace first,
+    // the way the switcher would.
+    await seedActiveWorkspace(page, teamWorkspace.id, "team")
   })
 
   test.afterAll(async () => {
