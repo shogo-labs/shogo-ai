@@ -21,10 +21,13 @@ import {
 import cloverEvent from '../../src/__tests__/fixtures/stripe/customer.subscription.updated.clover.json'
 
 const cloverSub = cloverEvent.data.object as any
-const REAL_START = new Date('2026-12-03T02:40:00.000Z')
-const REAL_END = new Date('2027-12-03T02:40:00.000Z')
-/** What the bug wrote: `now + 30 days` (2026-12-03 → 2027-01-02). */
-const WRONG_END = new Date('2027-01-02T02:40:00.000Z')
+
+/** The licensed (annual) item — the only place clover puts the period. */
+const licensedItem = (cloverSub.items.data as any[]).find((i) => i.price?.recurring?.usage_type === 'licensed')!
+const REAL_START = new Date(licensedItem.current_period_start * 1000)
+const REAL_END = new Date(licensedItem.current_period_end * 1000)
+/** What the bug wrote: `now + 30 days` from the period start (2027-01-02). */
+const WRONG_END = new Date(REAL_START.getTime() + 30 * 24 * 60 * 60 * 1000)
 
 function subscriptionRow(overrides: Partial<ReconcileRow> = {}): ReconcileRow & { stripeSubscriptionId: string } {
   return {

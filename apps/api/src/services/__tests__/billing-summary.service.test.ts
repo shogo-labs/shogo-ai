@@ -685,6 +685,39 @@ describe('applyPlanChange', () => {
     expect(syncCalls[0].currentPeriodEnd).toEqual(new Date(1_827_801_600 * 1000))
   })
 
+  it('a monthly seat change mid-cycle keeps the real renewal date, not now + 30d', async () => {
+    // Nov 15 -> Dec 15 is a month but not 30 days from Dec 3, so a `now + 30d`
+    // fallback cannot accidentally satisfy this (SHO-686).
+    setSystemTime(new Date('2026-12-03T02:40:00Z'))
+    stripeUpdateResult = {
+      id: 'sub_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: {
+        data: [
+          {
+            id: 'si_seat',
+            quantity: 5,
+            current_period_start: Math.floor(Date.parse('2026-11-15T09:00:00Z') / 1000),
+            current_period_end: Math.floor(Date.parse('2026-12-15T09:00:00Z') / 1000),
+            price: { id: 'price_business_monthly', recurring: { usage_type: 'licensed', interval: 'month' } },
+          },
+        ],
+      },
+    }
+
+    await summary.applyPlanChange({
+      workspaceId: 'w1',
+      stripe: fakeStripe,
+      planId: 'business',
+      billingInterval: 'monthly',
+      seats: 5,
+    })
+
+    expect(syncCalls[0].currentPeriodStart).toEqual(new Date('2026-11-15T09:00:00Z'))
+    expect(syncCalls[0].currentPeriodEnd).toEqual(new Date('2026-12-15T09:00:00Z'))
+  })
+
   it('defaults the proration date to now when the client sends none', async () => {
     setSystemTime(new Date('2026-03-15T12:00:00Z'))
 

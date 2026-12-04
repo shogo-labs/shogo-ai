@@ -11,7 +11,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { LEGACY_PLAN_PRICES, OVERAGE_PRICE_STAGING } from '../../config/stripe-prices'
+import { LEGACY_PLAN_PRICES, OVERAGE_PRICE_STAGING, planFromPriceId } from '../../config/stripe-prices'
 import {
   billingIntervalOf,
   planItemSeats,
@@ -269,6 +269,10 @@ describe('resolveSubscriptionContext — the price lookup_key is a plan signal',
       dbReads++
       return null
     })
+
+    // The premise: this v2 price id is not in the static map (k8s does not set
+    // `STRIPE_PRICE_BUSINESS_ANNUAL_V2`), so the key is the only plan signal.
+    expect(planFromPriceId('price_1UiTWlAp5PDuxitpZx9yVq3W')).toBeNull()
 
     expect(resolved?.planId).toBe('business')
     expect(resolved?.lookupKey).toBe('business_seat_annual_v2')

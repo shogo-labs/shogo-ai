@@ -375,10 +375,14 @@ describe('stripeWebhookHandler', () => {
 // absent top-level `current_period_end` and wrote `now + 30 days`, which is how
 // `sub_1UiTWk…` ended up storing 2027-01-03 for a year that ends 2027-12-03.
 
+// NOTE: this file covers the helpers' output for a real event. The six call
+// sites in `server.ts` — where the bug actually lived — are pinned by
+// `qa-sho686-plan-item-period.acceptance.test.ts`, which reads those sources.
 describe('SHO-686 — saved billing period and interval (clover-shaped event)', () => {
   const sub = cloverEvent.data.object as unknown as StripeSubscriptionLike
-  const periodEnd = new Date('2027-12-03T02:40:00.000Z')
-  const periodStart = new Date('2026-12-03T02:40:00.000Z')
+  const licensedItem = (sub.items?.data ?? []).find((i) => (i.price as any)?.recurring?.usage_type === 'licensed')
+  const periodStart = new Date((licensedItem?.current_period_start as number) * 1000)
+  const periodEnd = new Date((licensedItem?.current_period_end as number) * 1000)
 
   /** What the webhook hands `syncFromStripe` on each path. */
   function savedFields(stripeSubscription: StripeSubscriptionLike, intervalFallback: string) {
@@ -395,23 +399,20 @@ describe('SHO-686 — saved billing period and interval (clover-shaped event)', 
     expect(sub.metadata?.billingInterval).toBeUndefined()
   })
 
-  for (const path of [
-    'customer.subscription.created / .updated (plan)',
-    'customer.subscription.created / .updated (instance add-on)',
-    'checkout.session.completed (plan)',
-    'checkout.session.completed (instance add-on)',
-    'verify-checkout',
-  ]) {
-    test(`${path} saves the licensed item's period end and "annual"`, () => {
-      // The interval fallback is 'monthly' on the webhook paths that have no
-      // row yet; the query value is the price, not the fallback.
-      expect(savedFields(sub, 'monthly')).toEqual({
-        billingInterval: 'annual',
-        currentPeriodStart: periodStart,
-        currentPeriodEnd: periodEnd,
-      })
+  test('saves the licensed item\'s period end and "annual", not now + 30d', () => {
+    // The interval fallback is 'monthly' on the webhook paths that have no row
+    // yet; the price's own interval is what wins.
+    const saved = savedFields(sub, 'monthly')
+    expect(saved).toEqual({
+      billingInterval: 'annual',
+      currentPeriodStart: periodStart,
+      currentPeriodEnd: periodEnd,
     })
-  }
+    // Spelled out, so the assertion cannot drift with the fixture: the year the
+    // real `sub_1UiTWk…` ends, not the one-month period the old read wrote.
+    expect(saved.currentPeriodStart.toISOString()).toBe('2026-12-03T02:40:00.000Z')
+    expect(saved.currentPeriodEnd.toISOString()).toBe('2027-12-03T02:40:00.000Z')
+  })
 
   test('resolves plan and workspace from the lookup_key alone', async () => {
     let dbReads = 0
