@@ -24,7 +24,7 @@
 import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import { WorkerTunnel, type RuntimeResolver } from '@shogo-ai/worker/tunnel'
-import { relayWorkspaceDownload, tunnelResponseBody } from '../lib/tunnel-body'
+import { relayWorkspaceDownload } from '../lib/tunnel-body'
 
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 
