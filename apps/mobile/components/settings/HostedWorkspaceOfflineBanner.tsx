@@ -9,9 +9,11 @@
  * nothing on screen said why. The customer who hit it spent ten hours sending
  * 887 failing calls and then deleted the workspace.
  *
- * So the workspace says it itself, wherever it is opened. Rendered next to
- * `WorkspaceMovedBanner` on the workspace home and in the project layout — one
- * component, because desktop and web both render `apps/mobile`.
+ * So the workspace says it itself, wherever it is opened: the agent landing
+ * (`WorkspaceAgentChatScreen` — the screen `/` actually renders), the phone home
+ * feed, the pre-landing builder and the project layout, next to
+ * `WorkspaceMovedBanner`. One component, because desktop and web both render
+ * `apps/mobile`.
  */
 import { View } from 'react-native'
 import { WifiOff } from 'lucide-react-native'
@@ -19,7 +21,7 @@ import { Text } from '../ui/text'
 import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
 import { formatOfflineSince } from '../../lib/host-presence'
 
-export function HostedWorkspaceOfflineBanner() {
+export function HostedWorkspaceOfflineBanner({ insetTop = 0 }: { insetTop?: number } = {}) {
   const view = useWorkspaceInView()
   // Cloud workspaces have no machine to be away, and until the first answer
   // comes back there is nothing to say — a warning that flashes on every open
@@ -38,6 +40,7 @@ export function HostedWorkspaceOfflineBanner() {
         accessibilityRole="status"
         testID="hosted-workspace-reconnecting"
         className="border-b border-border bg-muted/40 px-4 py-1.5"
+        style={insetTop ? { marginTop: insetTop } : undefined}
       >
         <Text className="text-xs text-muted-foreground">Reconnecting to {name}…</Text>
       </View>
@@ -50,6 +53,7 @@ export function HostedWorkspaceOfflineBanner() {
       accessibilityRole="alert"
       testID="hosted-workspace-offline-banner"
       className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2"
+      style={insetTop ? { marginTop: insetTop } : undefined}
     >
       <View className="flex-row items-center gap-2">
         <WifiOff size={14} className="text-amber-600 dark:text-amber-400" />

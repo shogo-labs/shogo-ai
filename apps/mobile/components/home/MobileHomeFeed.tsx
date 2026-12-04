@@ -35,6 +35,7 @@ import { relativeTime } from '../../lib/activity-feed'
 import { agentChatRoute } from '../../lib/team-chat-nav'
 import type { RecentAgentChat } from '../../lib/api'
 import { getPinnedProjectIds } from '../../lib/project-prefs-store'
+import { HostedWorkspaceOfflineBanner } from '../settings/HostedWorkspaceOfflineBanner'
 
 function useFocused(): boolean {
   const [focused, setFocused] = useState(true)
@@ -317,40 +318,45 @@ export const MobileHomeFeed = observer(function MobileHomeFeed() {
       title={workspace?.name ?? 'Home'}
       leading={<WorkspaceSidebarAvatar workspaceName={workspace?.name} />}
     >
-      <SectionList
-        testID="home-sections"
-        sections={visibleSections}
-        keyExtractor={keyExtractor}
-        renderItem={renderItem}
-        renderSectionHeader={renderSectionHeader}
-        stickySectionHeadersEnabled={false}
-        contentContainerClassName="px-1 pb-36"
-        initialNumToRender={12}
-        maxToRenderPerBatch={8}
-        windowSize={7}
-        removeClippedSubviews={Platform.OS !== 'web'}
-        {...scroll}
-        ListHeaderComponent={
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Ask the workspace agent"
-            onPress={() => router.push('/(app)/agent' as any)}
-            className="mx-3 mb-3 mt-1 flex-row items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3.5 active:bg-accent/50"
-          >
-            <Sparkles size={18} className="text-primary" />
-            <Text className="flex-1 text-base text-muted-foreground">Ask the workspace agent…</Text>
-          </Pressable>
-        }
-        refreshControl={
-          <RefreshControl
-            refreshing={activity.refreshing}
-            onRefresh={() => {
-              void activity.refresh({ manual: true })
-              void refreshApprovals()
-            }}
-          />
-        }
-      />
+      {/* `/home` on a phone is the other landing a hosted workspace opens on,
+          so it says when that workspace's machine is away (SHO-689). */}
+      <HostedWorkspaceOfflineBanner />
+      <View className="flex-1">
+        <SectionList
+          testID="home-sections"
+          sections={visibleSections}
+          keyExtractor={keyExtractor}
+          renderItem={renderItem}
+          renderSectionHeader={renderSectionHeader}
+          stickySectionHeadersEnabled={false}
+          contentContainerClassName="px-1 pb-36"
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS !== 'web'}
+          {...scroll}
+          ListHeaderComponent={
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Ask the workspace agent"
+              onPress={() => router.push('/(app)/agent' as any)}
+              className="mx-3 mb-3 mt-1 flex-row items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3.5 active:bg-accent/50"
+            >
+              <Sparkles size={18} className="text-primary" />
+              <Text className="flex-1 text-base text-muted-foreground">Ask the workspace agent…</Text>
+            </Pressable>
+          }
+          refreshControl={
+            <RefreshControl
+              refreshing={activity.refreshing}
+              onRefresh={() => {
+                void activity.refresh({ manual: true })
+                void refreshApprovals()
+              }}
+            />
+          }
+        />
+      </View>
     </TabScreen>
   )
 })
