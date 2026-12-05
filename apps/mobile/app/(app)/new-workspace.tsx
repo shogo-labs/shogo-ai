@@ -40,7 +40,9 @@ import {
   BUSINESS_FEATURES,
   ENTERPRISE_FEATURES,
   formatUsd,
+  trialSeatsExceedCap,
 } from '../../lib/billing-config'
+import { useBillingData } from '@shogo/shared-app/hooks'
 import { SeatCounter } from '../../components/billing/SeatCounter'
 import { FeatureList } from '../../components/billing/FeatureList'
 import { CreateWorkspaceModal } from '../../components/layout/sidebar/CreateWorkspaceModal'
@@ -80,7 +82,14 @@ export default function NewWorkspacePage() {
 
   const businessPricing = PLAN_PRICING.business
 
-  const handleCheckout = useCallback(async (planType: 'business', seats: number) => {
+  // A workspace created now starts on the 7-day trial when the buyer is
+  // eligible for one and the seats fit the trial cap (SHO-692). The label
+  // follows that answer, never the price the checkout would charge.
+  const { newWorkspaceTrialEligible, trialMaxSeats } = useBillingData(currentWorkspace?.id)
+  const offersNewWorkspaceTrial =
+    newWorkspaceTrialEligible && !trialSeatsExceedCap(businessSeats, trialMaxSeats)
+
+  const handleCheckout = useCallback(async (planType: 'business', seats: number, opts?: { trial?: boolean }) => {
     if (!user?.id) return
     if (Platform.OS === 'ios') {
       setError('Additional workspace creation is not available in the iOS app.')
@@ -111,6 +120,10 @@ export default function NewWorkspacePage() {
         userId: user.id,
         userEmail: user.email ?? undefined,
         referralId: getRewardfulReferral(),
+        // Three-state (SHO-692): the trial button asks explicitly, "or pay now"
+        // declines, and nothing is sent on the paid path — the server starts the
+        // trial when the buyer is eligible and the seats fit the cap.
+        ...(opts?.trial !== undefined && { trial: opts.trial }),
         ...(redirectBase && {
           successUrl: `${redirectBase}/?workspace={WORKSPACE_ID}&checkout=workspace_created&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${redirectBase}/?workspace={WORKSPACE_ID}&checkout=canceled`,
@@ -436,24 +449,63 @@ export default function NewWorkspacePage() {
                     />
                   </View>
 
-                  <Pressable
-                    onPress={() => handleCheckout('business', businessSeats)}
-                    disabled={isCheckoutLoading}
-                    className={cn(
-                      'min-h-12 w-full items-center justify-center rounded-xl',
-                      isCheckoutLoading ? 'bg-muted' : 'bg-primary active:bg-primary/80'
-                    )}
-                    accessibilityRole="button"
-                    accessibilityLabel="Subscribe to Business and create workspace"
-                    aria-disabled={isCheckoutLoading}
-                  >
-                    <Text className={cn(
-                      'text-sm font-semibold',
-                      isCheckoutLoading ? 'text-muted-foreground' : 'text-primary-foreground'
-                    )}>
-                      {isCheckoutLoading ? 'Redirecting...' : 'Subscribe & Create'}
-                    </Text>
-                  </Pressable>
+                  {offersNewWorkspaceTrial ? (
+                    <>
+                      <Pressable
+                        onPress={() => handleCheckout('business', businessSeats, { trial: true })}
+                        disabled={isCheckoutLoading}
+                        className={cn(
+                          'min-h-12 w-full items-center justify-center rounded-xl',
+                          isCheckoutLoading ? 'bg-muted' : 'bg-primary active:bg-primary/80'
+                        )}
+                        accessibilityRole="button"
+                        accessibilityLabel="Start 7-day free trial and create workspace"
+                        aria-disabled={isCheckoutLoading}
+                      >
+                        <Text className={cn(
+                          'text-sm font-semibold',
+                          isCheckoutLoading ? 'text-muted-foreground' : 'text-primary-foreground'
+                        )}>
+                          {isCheckoutLoading ? 'Redirecting...' : 'Start 7-day free trial & create'}
+                        </Text>
+                      </Pressable>
+                      <Text className="text-xs text-center text-muted-foreground">
+                        $0 today, card required, cancel anytime.
+                      </Text>
+                      {/* The one explicit opt-out (SHO-692), same as the plan cards. */}
+                      <Pressable
+                        onPress={() => handleCheckout('business', businessSeats, { trial: false })}
+                        disabled={isCheckoutLoading}
+                        accessibilityRole="button"
+                        accessibilityLabel="Pay for Business now, without the trial, and create workspace"
+                        testID="new-workspace-pay-now"
+                        className="w-full items-center justify-center py-1 active:opacity-60"
+                      >
+                        <Text className="text-xs font-medium text-primary underline">
+                          or pay now
+                        </Text>
+                      </Pressable>
+                    </>
+                  ) : (
+                    <Pressable
+                      onPress={() => handleCheckout('business', businessSeats)}
+                      disabled={isCheckoutLoading}
+                      className={cn(
+                        'min-h-12 w-full items-center justify-center rounded-xl',
+                        isCheckoutLoading ? 'bg-muted' : 'bg-primary active:bg-primary/80'
+                      )}
+                      accessibilityRole="button"
+                      accessibilityLabel="Subscribe to Business and create workspace"
+                      aria-disabled={isCheckoutLoading}
+                    >
+                      <Text className={cn(
+                        'text-sm font-semibold',
+                        isCheckoutLoading ? 'text-muted-foreground' : 'text-primary-foreground'
+                      )}>
+                        {isCheckoutLoading ? 'Redirecting...' : 'Subscribe & Create'}
+                      </Text>
+                    </Pressable>
+                  )}
 
                   <View className="gap-2 border-t border-border pt-4">
                     <Text className="text-sm font-medium text-foreground">

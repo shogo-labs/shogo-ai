@@ -8515,10 +8515,19 @@ app.post('/api/billing/checkout', async (c) => {
       }
     }
 
+    // The trial is the default for every seat-plan checkout (SHO-692): an
+    // omitted `trial` flag asks the server to decide, `true` is an explicit
+    // request and `false` is the "or pay now" opt-out.
+    const trialMode = trialService.checkoutTrialMode(wantsTrial)
+
     // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
     // rather than quietly charging them: they asked for a trial, and a paid
-    // checkout is a different decision. Paid checkouts keep any seat count.
-    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+    // checkout is a different decision. Paid checkouts keep any seat count —
+    // including the default trial an over-cap checkout silently falls back to
+    // (SHO-692).
+    if (trialMode === 'requested' && seats > TRIAL_MAX_SEATS) {
+      return trialSeatLimitResponse(c)
+    }
 
     // Resolved from the configured id, or by `lookup_key` when the v2.5.0
     // price's id has not been deployed as an env var yet (SHO-339). Never
@@ -8608,7 +8617,7 @@ app.post('/api/billing/checkout', async (c) => {
     }
 
     const trialFields = await trialService.buildCheckoutTrialFields({
-      wantsTrial: Boolean(wantsTrial),
+      trialMode,
       userId,
       workspaceId,
       planId: checkoutPlanId,
@@ -8729,7 +8738,7 @@ app.get('/api/billing/workspace-plan', async (c) => {
     // throwing trial check once 500'd this route and every grant workspace
     // looked Free (SHO-459).
     const cloudUserId = userId && !LOCAL_MODE ? userId : null
-    const [promoUser, promoRisk, trialCheck] = await Promise.all([
+    const [promoUser, promoRisk, trialCheck, newWorkspaceTrialCheck] = await Promise.all([
       planDecoration('promo user', cloudUserId
         ? prisma.user.findUnique({ where: { id: cloudUserId }, select: { emailVerified: true } })
         : null, null),
@@ -8740,6 +8749,16 @@ app.get('/api/billing/workspace-plan', async (c) => {
         ? trialService.trialEligibility({
             userId: cloudUserId,
             workspaceId,
+            request: readSignupRequestInfo(c.req.raw.headers),
+          })
+        : { eligible: false }, { eligible: false }),
+      // Whether a *brand-new* workspace would start on a trial (SHO-692): it
+      // has no redemption and no subscription of its own, so only the
+      // user-level rules apply. The New workspace page labels its button from
+      // this; the checkout route re-checks the real id it creates.
+      planDecoration('new workspace trial eligibility', cloudUserId
+        ? trialService.trialEligibility({
+            userId: cloudUserId,
             request: readSignupRequestInfo(c.req.raw.headers),
           })
         : { eligible: false }, { eligible: false }),
@@ -8849,6 +8868,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Whether a workspace created now would start on a trial (SHO-692). The
+      // New workspace page labels its button from this, so it never promises a
+      // trial the checkout would turn into a sale.
+      newWorkspaceTrialEligible: newWorkspaceTrialCheck.eligible,
       // Why the trial is unavailable (`already_used`, `existing_subscription`,
       // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
       // ineligible account can say so instead of doing nothing (SHO-662). Never
@@ -8921,10 +8944,16 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     }
     const seats = checkoutPlanId === 'basic' ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
-    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Checked
-    // before `createPaidWorkspace` so a refused trial leaves no orphan
-    // workspace behind.
-    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+    // The trial is the default for every seat-plan checkout (SHO-692): an
+    // omitted `trial` flag asks the server to decide, `true` is an explicit
+    // request and `false` is the "or pay now" opt-out.
+    const trialMode = trialService.checkoutTrialMode(wantsTrial)
+
+    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
+    // an explicit request above the cap before `createPaidWorkspace` so the
+    // refusal leaves no orphan workspace behind. A default trial above the cap
+    // is simply a paid checkout, decided inside the builder (SHO-692).
+    if (trialMode === 'requested' && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
 
     const priceId = await resolveCheckoutPriceId(stripe, checkoutPlanId as 'basic' | 'pro' | 'business', billingInterval as 'monthly' | 'annual')
     if (!priceId) {
@@ -8965,7 +8994,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
     const trialFields = await trialService.buildCheckoutTrialFields({
-      wantsTrial: Boolean(wantsTrial),
+      trialMode,
       userId,
       workspaceId: newWorkspaceId,
       planId: checkoutPlanId,
