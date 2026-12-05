@@ -2212,7 +2212,7 @@ async function resolveEffectivePlan(
   const [sub, grant] = await Promise.all([
     tx.subscription.findFirst({
       where: { workspaceId, status: { in: ['active', 'trialing'] } },
-      select: { planId: true, seats: true, stripePriceId: true, firstPaidAt: true },
+      select: { planId: true, seats: true, stripePriceId: true, firstPaidAt: true, status: true },
     }),
     getActiveGrantsForWorkspace(workspaceId, now),
   ])
@@ -2242,8 +2242,14 @@ async function resolveEffectivePlan(
   // Free tier keeps exactly one allowance; only a paid tier pools by seat.
   // A trial pools nothing (SHO-693): until the first paid invoice the workspace
   // gets the redeemer's one seat, so adding teammates to a trial workspace
-  // cannot buy extra rolling windows.
-  const trialing = sub != null && sub.firstPaidAt == null
+  // cannot buy extra rolling windows. The status decides, not `firstPaidAt`
+  // alone: an `active` subscription without it (a comp, a manually created
+  // Stripe sub, a missed `invoice.payment_succeeded`) is a paying workspace and
+  // keeps its per-seat pools (qa-sho343).
+  const trialing =
+    sub != null &&
+    sub.firstPaidAt == null &&
+    (sub.status === 'trialing' || sub.status === 'past_due')
   const seatCount = trialing
     ? 1
     : paidTier

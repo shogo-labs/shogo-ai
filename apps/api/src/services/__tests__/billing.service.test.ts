@@ -2627,4 +2627,29 @@ describe('trial seats (SHO-693)', () => {
       expect((await billing.checkUsageBalance('w1', 0.01, userId)).ok).toBe(true)
     }
   })
+
+  it('a trialing subscription pools one seat, not its seat count', async () => {
+    wallets.set('w1', freshWallet())
+    setPlan('business', 4)
+    const paid = await billing.getUsageWindows('w1')
+    setTrialPlan('business', 4)
+    const trialing = await billing.getUsageWindows('w1')
+
+    expect(trialing.weekly.limitUsd).toBeCloseTo(paid.weekly.limitUsd! / 4, 6)
+    expect(trialing.fiveHour.limitUsd).toBeCloseTo(paid.fiveHour.limitUsd! / 4, 6)
+  })
+
+  it('an active subscription with no first paid invoice keeps its per-seat pool (qa-sho343)', async () => {
+    // A comp, a manually created Stripe sub or a missed
+    // `invoice.payment_succeeded` leaves an `active` row with no `firstPaidAt`.
+    // Only `trialing` and never-paid `past_due` are trials: this workspace pays.
+    wallets.set('w1', freshWallet())
+    setPlan('business', 5)
+    const paid = await billing.getUsageWindows('w1')
+    subs.get('w1')![0].firstPaidAt = null
+    const comp = await billing.getUsageWindows('w1')
+
+    expect(comp.weekly.limitUsd).toBeCloseTo(paid.weekly.limitUsd!, 6)
+    expect(comp.fiveHour.limitUsd).toBeCloseTo(paid.fiveHour.limitUsd!, 6)
+  })
 })
