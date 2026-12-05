@@ -461,3 +461,54 @@ describe('SHO-692 a default trial verifies as trialing', () => {
     expect(json.amountPaid).toBe(0)
   })
 })
+
+// ============================================================================
+// AC2 — a guard that refuses the trial is a quiet paid checkout, never an error
+// ============================================================================
+
+describe('SHO-692 a guard that refuses the trial falls back to a paid checkout', () => {
+  test('a buyer who already redeemed a trial gets a paid session with 200 and no error', async () => {
+    const { user, workspace } = await buyer()
+    // The one-trial-per-user guard, which the default now runs on every
+    // seat-plan checkout: refusal is a sale, not a 4xx the buyer has to decode.
+    redemptions.push({ userId: user.id, workspaceId: 'ws-prior', status: 'converted' })
+
+    const { res, json } = await post(user.id, '/api/billing/checkout', {
+      workspaceId: workspace.id,
+      planId: 'business',
+      billingInterval: 'monthly',
+      seats: 2,
+    })
+
+    expect(res.status).toBe(200)
+    expect(json.error).toBeUndefined()
+    const params = lastSession()
+    expect(params.subscription_data?.trial_period_days).toBeUndefined()
+    expect(params.payment_method_collection).toBeUndefined()
+    // Still traceable as a default-mode checkout that the guard turned into a sale.
+    expect(params.metadata.trialOffer).toBe('default')
+  })
+})
+
+// ============================================================================
+// AC4 — "or pay now" on New workspace is a paid checkout that still creates it
+// ============================================================================
+
+describe('SHO-692 workspace-checkout `trial: false` still creates the workspace', () => {
+  test('declined trial creates the workspace on a paid session', async () => {
+    const { user } = await buyer()
+
+    const { res, json } = await post(user.id, '/api/billing/workspace-checkout', {
+      workspaceName: `Pay Now ${crypto.randomUUID().slice(0, 6)}`,
+      planId: 'business',
+      billingInterval: 'monthly',
+      seats: 2,
+      trial: false,
+    })
+
+    expect(res.status).toBe(200)
+    expect(json.workspaceId).toBeTruthy()
+    expect(lastSession().subscription_data?.trial_period_days).toBeUndefined()
+    expect(lastSession().metadata.trialOffer).toBe('declined')
+  })
+})
