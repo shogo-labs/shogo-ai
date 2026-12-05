@@ -38,7 +38,6 @@ function handlerBody(start: string): string {
 const ROUTES: Array<[label: string, start: string]> = [
   ['GET sandbox/url', "app.get('/api/projects/:projectId/sandbox/url'"],
   ['GET preview wake', "app.get('/api/preview/:projectId/wake'"],
-  ['preview render', 'const previewRenderHandler = async'],
   ['preview port render', 'const previewPortRenderHandler = async'],
   ['GET runtime/status', "app.get('/api/projects/:projectId/runtime/status'"],
   ['legacy preview proxy', "app.all('/api/projects/:projectId/preview/*'"],
@@ -57,6 +56,28 @@ describe('runtime-resolving routes pin to the home region first', () => {
       expect(pinAt).toBeLessThan(resolveAt)
     })
   }
+})
+
+// The preview render route resolves through createRenderTargetResolver (PERF-22),
+// which runs the request's pin before the resolve on every cache miss; a cached
+// target was pinned when it was stored. preview-render-target.test.ts checks that
+// a foreign-region pin never reaches the resolver.
+describe('the preview render route pins through its cached resolver', () => {
+  test('the handler hands the resolver its pin, and the resolver config owns the resolve', () => {
+    const body = handlerBody('const previewRenderHandler = async')
+    expect(body).toContain('previewRenderTargets.resolve(projectId, () => pinChatToHomeRegion(c, projectId))')
+    expect(body.search(RESOLVERS)).toBe(-1)
+    const config = src.slice(src.indexOf('createRenderTargetResolver<Response>({'), src.indexOf('const previewRenderHandler = async'))
+    expect(config.search(RESOLVERS)).toBeGreaterThan(-1)
+  })
+
+  test('the resolver pins before it resolves', () => {
+    const lib = readFileSync(join(import.meta.dir, '..', 'lib', 'preview-render-target.ts'), 'utf8')
+    const pinAt = lib.indexOf('await pin()')
+    const resolveAt = lib.indexOf('await deps.resolveUrl(')
+    expect(pinAt).toBeGreaterThan(-1)
+    expect(pinAt).toBeLessThan(resolveAt)
+  })
 })
 
 describe('published site routes pin to the home region first', () => {
