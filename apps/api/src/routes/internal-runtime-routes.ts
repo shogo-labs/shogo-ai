@@ -15,6 +15,7 @@
  */
 
 import { Hono } from 'hono'
+import { trace } from '@opentelemetry/api'
 import type { Context } from 'hono'
 import { join, resolve } from 'path'
 import {
@@ -3690,6 +3691,11 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     if (body.args !== undefined && (typeof body.args !== 'object' || body.args === null || Array.isArray(body.args))) {
       return c.json({ error: { code: 'bad_request', message: 'args must be an object' } }, 400)
     }
+    tagRemoteToolSpan({
+      tool: body.tool.trim(),
+      target: `device:${instanceId}`,
+      callerProjectId: identity.kind === 'project' ? identity.projectId : undefined,
+    })
 
     // A desktop's runtime calls this against the **local** API, which holds no
     // device rows — the pairings live in Shogo Cloud — and no tunnel registry:
@@ -3865,6 +3871,7 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       authz.identity.kind === 'project'
         ? authz.identity.projectId
         : typeof body.callerProjectId === 'string' ? body.callerProjectId : undefined
+    tagRemoteToolSpan({ tool, target: `project:${projectId}`, callerProjectId })
 
     let requesterTicket: string | undefined
     const callerTicket = callerProjectId ? verifyRequesterTicket(ticketHeader, callerProjectId) : null
@@ -4284,4 +4291,19 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
   })
 
   return app
+}
+
+/**
+ * Name the remote tool on the request span. Both remote-tool endpoints take the
+ * tool in the body, so their spans are all `POST …/remote-tool` and the largest
+ * cost line in production cannot be split by tool or caller (PERF-24). Tagging
+ * here also covers callers outside `callRemoteTool`, such as a script curling
+ * the route, which a client-side tag cannot.
+ */
+export function tagRemoteToolSpan(attrs: { tool: string; target: string; callerProjectId?: string }): void {
+  trace.getActiveSpan()?.setAttributes({
+    'remote_tool.name': attrs.tool,
+    'remote_tool.target': attrs.target,
+    ...(attrs.callerProjectId ? { 'remote_tool.caller_project_id': attrs.callerProjectId } : {}),
+  })
 }
