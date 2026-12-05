@@ -462,6 +462,62 @@ export const config = {
   hydrateTimeoutPerMiBMs: parseInt(env('METAL_HYDRATE_TIMEOUT_PER_MIB_MS', '400'), 10),
 
   /**
+   * Floor for pulling a VM's git history out of the guest (`/pool/export-repo`
+   * and the bundle routes), before the per-MiB term below is added.
+   *
+   * This used to be the hydrate timeout, and that is the wrong order of
+   * magnitude for this side of the pipe. A hydrate is one archive transfer; a
+   * repo export is that transfer *plus* the work the guest must do first, in
+   * order, before it can answer: a bounded pre-export git flush, a bounded wait
+   * on the LFS push, and a full `git bundle`/`pack` of the whole history. Those
+   * two guest-side allowances alone can consume 40 s of a 60 s deadline —
+   * leaving 20 s for the pack and the bytes.
+   *
+   * On 2026-12-04 that was 52 failed exports in 24 hours and zero successes for
+   * one `latitude-dal-1` workspace, which had therefore never had its git
+   * captured durably, while the same host shipped a 766 MB archive every 30
+   * minutes inside 60 s. So 60 s is not too small for bytes; it is too small for
+   * the extra work this route does. 10 minutes is ~1.5x the largest legal
+   * archive (`REPO_MAX_BYTES`, 4 GiB) at the 6.8 MB/s that fits in it, and
+   * stays well inside the backoff the sweep already applies to a failing repo.
+   *
+   * Unlike hydrate nothing here is fail-closed on a user's open — a longer
+   * deadline costs a sweep slot on a wedged guest, not a project that cannot
+   * load — so this can afford to be generous where hydrate has to be careful.
+   */
+  repoExportTimeoutMs: parseInt(env('METAL_REPO_EXPORT_TIMEOUT_MS', '600000'), 10),
+
+  /**
+   * Extra repo-export budget per MiB of the last archive this VM exported,
+   * on top of `repoExportTimeoutMs`.
+   *
+   * Only known once a VM has exported once, so a first export — and every
+   * export after a resume, which forgets the size — gets the floor. Same rate
+   * as `hydrateTimeoutPerMiBMs` and for the same reason: host and guest are on
+   * the same link, and the throughput there is bimodal rather than merely
+   * variable (measured 28.7, 3.0, 3.0 and 32 MB/s on one host). 400 ms/MiB
+   * assumes ~2.5 MiB/s. Unlike hydrate, the number being sized is an estimate
+   * from the previous export rather than the archive in hand, which is why the
+   * floor carries the bulk of the budget and this term only extends it.
+   */
+  repoExportTimeoutPerMiBMs: parseInt(env('METAL_REPO_EXPORT_TIMEOUT_PER_MIB_MS', '400'), 10),
+
+  /**
+   * Deadline for a plain guest archive — `/pool/export` (source),
+   * `/pool/export-data` (writable state), `/pool/export-home` — where the
+   * guest only packs a directory and streams it back.
+   *
+   * Deliberately its own knob rather than the repo budget or the hydrate one:
+   * these share the transfer cost but none of the git work, so a repo export
+   * growing must not silently move them, and vice versa. They survived the
+   * shared 60 s only because the largest one measured (766 MB) fits, which is
+   * a property of today's projects, not of the deadline. Writable state is
+   * capped at `DATA_MAX_BYTES` (4 GiB); 10 minutes covers that at
+   * 6.8 MB/s, ~19x the rate the measured archive achieved.
+   */
+  exportTimeoutMs: parseInt(env('METAL_EXPORT_TIMEOUT_MS', '600000'), 10),
+
+  /**
    * How long an open waits for the durable git history before it serves the
    * source's own `.git` and finishes the download in the background. The
    * history download is the long pole of a cold open: on 2026-10-25 one

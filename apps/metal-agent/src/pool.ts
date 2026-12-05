@@ -1078,6 +1078,14 @@ export interface AssignedVm {
    * quarantined). An export with the same bytes is skipped. Memory only.
    */
   repoExportSha?: string
+  /**
+   * Byte length of the last `.git` archive this VM exported, which is the only
+   * size the host has for a repo export before the guest answers. It sizes the
+   * next export's deadline (see `repoExportBudgetMs`); unset means no export
+   * has completed on this VM since it was assigned, so the floor applies.
+   * Memory only, like `repoExportSha` and cleared with it.
+   */
+  repoExportBytes?: number
   /** Periodic `.git` export failed; the sweep leaves it alone until then. */
   repoExportRetryAt?: number
   /** Consecutive periodic `.git` export failures, for backoff. */
@@ -1422,6 +1430,21 @@ const MAX_IDLE_RECLAIMS_PER_PASS = 8
  * attributable to the side that actually decided it.
  */
 const HYDRATE_BUDGET_CEILING_MS = 30 * 60_000
+
+/**
+ * Hard ceiling on a repo-export deadline, whatever the per-MiB budget works out
+ * to.
+ *
+ * There is no guest-side clamp to match here the way hydrate has one: the guest
+ * packs until the host hangs up. So this ceiling exists for the opposite reason
+ * — to bound how long a wedged `pack`/`bundle` can hold a slot. The sweep that
+ * drives these exports is a serial loop inside one guarded interval, so an
+ * unbounded deadline would delay every other VM's export behind it. 30 minutes
+ * is the largest legal archive (`REPO_MAX_BYTES`, 4 GiB) at ~2.3 MB/s, and
+ * comes out at the same value as the hydrate ceiling by intent rather than by
+ * coincidence: it is the longest any single guest transfer is worth waiting for.
+ */
+const REPO_EXPORT_BUDGET_CEILING_MS = 30 * 60_000
 
 /**
  * Extract the published subdomain from an assign env when the control plane
@@ -3289,6 +3312,7 @@ export class MetalWarmPool {
         a.repoHeadSha = undefined
         a.repoExportedHeadSha = undefined
         a.repoExportSha = undefined
+        a.repoExportBytes = undefined
         this.writeLive(a)
       }
     }
@@ -3516,12 +3540,33 @@ export class MetalWarmPool {
   }
 
   /**
+   * Deadline for pulling a VM's git history out of the guest: the flat floor
+   * plus a per-MiB term for `prevBytes`, the size of the last archive this VM
+   * exported.
+   *
+   * Same shape as {@link hydrateBudgetMs} and for the same reason — the export
+   * has to be sized by *something* other than one number for every project —
+   * but the size is an estimate, not the archive in hand: the host cannot know
+   * how big the history is until the guest answers, and by then the deadline
+   * has already decided whether to keep waiting. So a VM that has never
+   * exported (or has just resumed, which forgets the size) gets the floor, and
+   * only a VM with a measured export gets the extra.
+   */
+  protected repoExportBudgetMs(prevBytes?: number): number {
+    const perMiB = this.cfg.repoExportTimeoutPerMiBMs
+    const floor = this.cfg.repoExportTimeoutMs
+    if (!perMiB || !prevBytes || prevBytes <= 0) return Math.min(floor, REPO_EXPORT_BUDGET_CEILING_MS)
+    const want = floor + Math.ceil(prevBytes / (1024 * 1024)) * perMiB
+    return Math.min(want, REPO_EXPORT_BUDGET_CEILING_MS)
+  }
+
+  /**
    * Pull the guest's packed source archive over the control channel. A
    * `protected` seam so tests can inject bytes (or null) without a live guest.
    * Returns null when the guest reports nothing to back up (204, empty project).
    */
   protected async fetchExport(handle: FcVmHandle, token?: string, dir?: string): Promise<ArchiveBody | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.cfg.exportTimeoutMs)
     const mem = memProbe.begin('spool:source', handle.id)
     let bytes = 0
     try {
@@ -4054,7 +4099,7 @@ export class MetalWarmPool {
     knownTag?: string,
     dir?: string,
   ): Promise<DataExportResult> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.cfg.exportTimeoutMs)
     const mem = memProbe.begin('spool:data', handle.id)
     let bytes = 0
     try {
@@ -4204,9 +4249,9 @@ export class MetalWarmPool {
   protected async fetchRepoExport(
     handle: FcVmHandle,
     token?: string,
-    opts: { skipLfsPush?: boolean } = {},
+    opts: { skipLfsPush?: boolean; prevBytes?: number } = {},
   ): Promise<RepoExport | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.repoExportBudgetMs(opts.prevBytes))
     try {
       return await this.readRepoExport(handle, token, dl, opts)
     } catch (err) {
@@ -4343,7 +4388,10 @@ export class MetalWarmPool {
    */
   private async exportRepoOf(a: AssignedVm, opts: { skipLfsPush?: boolean } = {}): Promise<RepoExport | null> {
     try {
-      return await this.fetchRepoExport(a.handle, a.runtimeToken, opts)
+      return await this.fetchRepoExport(a.handle, a.runtimeToken, {
+        ...opts,
+        prevBytes: a.repoExportBytes,
+      })
     } catch (err) {
       if (err instanceof RepoCorruptError) this.noteRepoCorrupt(a, err.message)
       throw err
@@ -4387,6 +4435,10 @@ export class MetalWarmPool {
       throw err
     }
     if (!exported) return false
+    // How big this repo's export actually came back, for sizing the next one's
+    // deadline. Recorded before the body is disposed, and for an unchanged
+    // export too: the size is the same and it costs nothing to keep it fresh.
+    a.repoExportBytes = repoBodySize(exported.bytes)
     try {
       // A guest that reports no HEAD is exported every sweep, so the HEAD skip
       // never fires for it. The bytes it sends are already durable when they
@@ -4528,6 +4580,7 @@ export class MetalWarmPool {
       a.repoHeadSha = body.head ?? a.repoHeadSha
       a.repoExportedHeadSha = undefined
       a.repoExportSha = undefined
+      a.repoExportBytes = undefined
       this.writeLive(a)
       metrics.inc(M.repoHealed)
       console.log(
@@ -4831,7 +4884,7 @@ export class MetalWarmPool {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {}) },
       body: JSON.stringify(since ? { since } : { full: true }),
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+      signal: AbortSignal.timeout(this.repoExportBudgetMs(a.repoExportBytes)),
     })
     if (res.status === 404) return null
     // 202: the guest's LFS push is still running. The next sweep joins the same
@@ -4860,7 +4913,9 @@ export class MetalWarmPool {
    */
   private async publishRepoBundle(a: AssignedVm, entry: RepoManifestBundle): Promise<void> {
     const path = this.exportSpoolPath(a.handle.id, 'bundle')
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    // `entry.bytes` is the exact size the guest promised, so this leg is sized
+    // rather than estimated: the download cannot exceed what the export declared.
+    const dl = exportDeadline(this.repoExportBudgetMs(entry.bytes))
     try {
       const res = await fetch(`${a.handle.agentUrl}/pool/export-repo-bundle/${entry.sha256}`, {
         headers: a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {},
@@ -5236,6 +5291,7 @@ export class MetalWarmPool {
       a.repoHeadSha = undefined
       a.repoExportedHeadSha = undefined
       a.repoExportSha = undefined
+      a.repoExportBytes = undefined
       if (this.assigned.get(a.projectId) === a) this.writeLive(a)
       console.log(`[pool] deferred repo hydrate for ${a.projectId}: ${outcome} after ${ms}ms`)
     }
@@ -5801,7 +5857,7 @@ export class MetalWarmPool {
     const res = await fetch(`${handle.agentUrl}/agent/published-data-archive`, {
       method: 'GET',
       headers: { ...(token ? { 'x-runtime-token': token } : {}) },
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+      signal: AbortSignal.timeout(this.cfg.exportTimeoutMs),
     })
     if (res.status === 404 || res.status === 204) return null
     if (!res.ok) throw new Error(`/agent/published-data-archive failed (${res.status}): ${await res.text()}`)
@@ -6024,7 +6080,7 @@ export class MetalWarmPool {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...(knownTag ? { 'If-None-Match': knownTag } : {}),
         },
-        signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+        signal: AbortSignal.timeout(this.cfg.exportTimeoutMs),
       })
       if (res.status === 304) return 'unchanged'
       if (res.status === 204) return null
