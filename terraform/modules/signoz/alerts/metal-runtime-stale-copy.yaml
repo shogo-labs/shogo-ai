@@ -1,0 +1,90 @@
+# SigNoz alert: a metal runtime copy is cached on a host that is not its owner
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts --apply --only metal-runtime-stale-copy`.
+#
+# Why: `duplicate_stale_copy` is the milder half of the dual-host audit — a copy of
+# a workspace's runtime is still cached on a host whose assignment moved away. It
+# does not by itself mean two copies serve requests (that is
+# `MetalRuntimeSplitBrain`), but it means a stale copy can be resumed if the
+# routing table flaps, and it is the precondition for a split.
+#
+# ORIGIN: created by hand 2026-12-02T17:49Z with no file here; codified
+# 2026-12-03 (sweep #611). The hand-made version used `matchType: at_least_once`
+# with `evalWindow: 6h`, which made it a 6-hour ghost: the gauge flapped to 0 at
+# 2026-12-03T08:15 and the rule still read `firing` — a warning on the paging
+# channel, describing a condition that no longer existed, for another six hours.
+# `on_average` over 15m resolves within ~15 minutes of the copy going away, and
+# still needs the value to stay above zero long enough to be a real state rather
+# than one scrape.
+#
+# `sum` over `avg` instead of `max` so the value is the number of stale copies,
+# not a presence flag.
+#
+# Runbook: docs/runbooks/metal-fleet.md (duplicate runtime / stale copy).
+
+alert: MetalRuntimeStaleCopy
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    unit: none
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.runtime.invariant_violations
+              timeAggregation: avg
+              spaceAggregation: sum
+          filter:
+            expression: "kind = 'duplicate_stale_copy'"
+          legend: "stale runtime copies"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: warning
+        op: above
+        matchType: on_average
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 15m
+    frequency: 5m
+labels:
+  severity: warning
+  team: platform
+  incident_class: metal
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 12h
+    alertStates: [firing]
+annotations:
+  summary: "A metal runtime copy is cached on a host that no longer owns it"
+  description: |
+    `metal.runtime.invariant_violations{kind="duplicate_stale_copy"}` stayed above
+    zero for 15 minutes: at least one workspace has a runtime copy cached on a
+    host whose assignment has moved. The copy is not serving traffic (that would
+    raise `MetalRuntimeSplitBrain`), but it can be resumed if routing flaps, and
+    it is the precondition for a split.
+
+    Triage:
+
+    1. `grep 'duplicate_stale_copy'` in the api log (`[metal-audit] INVARIANT
+       VIOLATION`) for the host pair and workspace id.
+    2. `curl -s localhost:${METAL_AGENT_PORT}/vms` on the stale host, confirm the
+       copy is not `assigned`, and check its durable export before discarding it.
+    3. The reconciler discards stale copies on its own unless the durable repo is
+       behind (`repo backup ... timed out` / `repo quarantined`); in that case the
+       copy is deliberately kept and the backup plane is the thing to fix.
+
+    Runbook: docs/runbooks/metal-fleet.md (duplicate runtime / stale copy).

@@ -1,0 +1,125 @@
+# SigNoz alert: one workspace's metal runtime is held by two hosts at once
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts --apply --only metal-runtime-split-brain`.
+#
+# Why: `apps/api/src/lib/metal-runtime-audit.ts` audits the metal fleet every
+# minute per region and publishes `metal.runtime.invariant_violations{kind}`.
+# `duplicate_split` means the same `ws:proj:<id>` is assigned on two hosts in the
+# same region — both copies report ready, so both can write the same durable
+# objects and a user can flip between two divergent runtime states. The audit is
+# DETECT-ONLY: it publishes the metric and `console.error`s each violation
+# (`metal-fleet-reconciler.ts` calls it and nothing acts on the report), so this
+# rule is the only thing that turns a split into a signal.
+#
+# ORIGIN: this rule and `MetalRuntimeStaleCopy` were created by hand on
+# 2026-12-02T17:49Z and existed in SigNoz with NO file here — no ownership and no
+# reconcile path (found 2026-12-03, sweep #611, by a bare `signoz-apply-alerts`
+# dry run reporting them as orphans). This file codifies the live definition and
+# fixes the two things the hand-made version did wrong:
+#
+#  1. `matchType: at_least_once` made the page a PRESENCE FLAG, not a condition:
+#     one sample above 0 anywhere in the window pinned the rule to firing, and
+#     the notification's `$value` was literally `1` regardless of how many splits
+#     were live (two were: `dfa1c20c` on latitude-dal-1+dal-2, `83e8c12a` on
+#     latitude-fra-1+fra-2, 30 rows/30m each). `on_average` over a 15m window
+#     reports a value that falls back to 0 when the split is actually repaired,
+#     so the rule can resolve.
+#  2. `spaceAggregation: max` with no groupBy collapsed the per-region gauges to
+#     one, so the summary said "1 runtime(s)" over a fleet with 2. `sum` over
+#     `avg` gives the real count (each region audits only its own hosts, so the
+#     maxima do not double-count).
+#
+# RENOTIFY 6h, not 1h: the standing split is ~10 days old and its repair is
+# blocked on a human data-safety call, not on detection (the reconciler logs
+# `SPLIT NEEDS A PERSON` every ~10 min per split and `REPAIRED` is 0). At 1h this
+# re-delivered the same 10-day-old fact 24 times a day. Put it back to 1h once
+# the splits are cleared; the alert stays firing and visible in the meantime.
+#
+# RENOTIFY IS BOUND AT RULE-CREATE TIME on SigNoz v0.153 — the value above is
+# stored and IGNORED on a PUT. A PUT of `notificationSettings.renotify` (and a
+# `signoz-apply-alerts --apply` that PUTs it) rewrites the field but never
+# rebuilds the running notifier, so the deployed cadence stays whatever the rule
+# was created with: measured 48 deliveries at 3897-3902 s gaps across BOTH a 6h
+# PUT (12-03T09:21Z) and a re-apply, with one `startsAt` and a single timeline
+# event in 72h. To actually change it, RECREATE: POST the same body, confirm the
+# new rule evaluates (it reaches `firing` in ~45s on a live condition), then
+# DELETE the old id. Done 2026-12-04T21:33Z — old id 01a237e0… (created 12-02,
+# paging every 65 min) replaced by 01a242f9… built at 6h. A recreate costs ONE
+# page (the new episode's first firing) and no resolve page: deleting a firing
+# rule just retires its alertmanager instance silently.
+#
+# Runbook: docs/runbooks/metal-fleet.md (duplicate runtime / split brain).
+
+alert: MetalRuntimeSplitBrain
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    unit: none
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.runtime.invariant_violations
+              timeAggregation: avg
+              spaceAggregation: sum
+          filter:
+            expression: "kind = 'duplicate_split'"
+          legend: "split runtimes"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: critical
+        op: above
+        matchType: on_average
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 15m
+    frequency: 1m
+labels:
+  severity: critical
+  team: platform
+  incident_class: metal
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 6h
+    alertStates: [firing]
+annotations:
+  summary: "Metal runtime is split — one workspace is held by two hosts"
+  description: |
+    `metal.runtime.invariant_violations{kind="duplicate_split"}` is above zero for
+    15 minutes: at least one workspace's runtime is assigned on two hosts in the
+    same region, and both copies report ready. Both can write the same durable
+    objects, so the user can flip between divergent runtime states.
+
+    This is a standing condition, not a transient one — check the length before
+    paging anyone. Triage:
+
+    1. `[metal-audit] INVARIANT VIOLATION duplicate_host (split)` in the api log
+       names the two hosts per workspace (~60 rows/hour per split).
+    2. `[metal-audit] SPLIT NEEDS A PERSON ws:proj:<id>: ...` is the reconciler's
+       own report — it says which copy it refused to discard and why
+       (`durability=saving-failing`, `writable state changed since the last
+       durable export`). `REPAIRED` rows are the only proof it worked.
+    3. The repair is a DATA-SAFETY decision: the reconciler will not discard a
+       copy whose state is not in the durable repo. If one copy holds work the
+       backup plane does not, discard the OWNER instead of the empty copy —
+       `discardCopy(ws:proj:<id>, <emptyHost>, { keepHostId: '<ownerHost>' })`.
+       Do not force it to clear the page: that is how work is lost.
+
+    If the audit reports `durability=saving-failing`, treat the backup/export
+    plane as the root cause and the split as its symptom.
+
+    Runbook: docs/runbooks/metal-fleet.md (duplicate runtime / split brain).
