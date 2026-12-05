@@ -264,7 +264,7 @@ describe('spoolResponse', () => {
 describe('fetchRepoExport spools to disk', () => {
   let dir: string
   let server: ReturnType<typeof Bun.serve>
-  let reply: () => Response
+  let reply: () => Response | Promise<Response>
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'metal-repo-spool-'))
@@ -288,6 +288,23 @@ describe('fetchRepoExport spools to disk', () => {
     expect(pool.uploaded[0].size).toBe(10)
     expect(pool.uploaded[0].path!.startsWith(pool.spoolDir)).toBe(true)
     expect(readdirSync(pool.spoolDir)).toEqual([])
+  })
+
+  test('a slow export is measured against the repo-export clock, not the hydrate one', async () => {
+    // The repo route bills more than a transfer (git flush, LFS push, pack,
+    // then spooling here), so a repo that takes longer than a hydrate round
+    // trip must still export. Before the fix this aborted at hydrateTimeoutMs.
+    reply = async () => {
+      await Bun.sleep(250)
+      return new Response('repo-bytes')
+    }
+    const cfg = { ...makeCfg(dir), hydrateTimeoutMs: 50, repoExportTimeoutMs: 5_000 } as typeof config
+    const fakeMgr = { procCount: () => 0, isRunning: () => true } as unknown as FirecrackerVMManager
+    const pool = new SpoolPool(fakeMgr, cfg, { kind: 'none' } as unknown as SnapshotStore)
+    const a = pool.add('p1', { handle: handle(), repoParentEtag: '"old"' })
+
+    expect(await pool.saveRepoToStore(a)).toBe(true)
+    expect(pool.uploaded).toHaveLength(1)
   })
 
   test('an identical spooled export is not uploaded again', async () => {

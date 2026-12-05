@@ -462,6 +462,19 @@ export const config = {
   hydrateTimeoutPerMiBMs: parseInt(env('METAL_HYDRATE_TIMEOUT_PER_MIB_MS', '400'), 10),
 
   /**
+   * Host-side deadline for `/pool/export-repo`.
+   *
+   * This route is not a transfer: the guest flushes git, pushes every LFS
+   * object to the remote, packs the whole `.git`, and this side spools the
+   * body to disk. All of that was billed to `hydrateTimeoutMs` (60 s), which no
+   * large repo can meet — so its export always failed and the pod holding it
+   * could never be retired. A separate clock, not a share of the hydrate one.
+   */
+  repoExportTimeoutMs: parseInt(env('METAL_REPO_EXPORT_TIMEOUT_MS', '600000'), 10),
+  /** Extra repo-export budget per MiB of the previous export. 0 = flat only. */
+  repoExportTimeoutPerMiBMs: parseInt(env('METAL_REPO_EXPORT_TIMEOUT_PER_MIB_MS', '0'), 10),
+
+  /**
    * How long an open waits for the durable git history before it serves the
    * source's own `.git` and finishes the download in the background. The
    * history download is the long pole of a cold open: on 2026-10-25 one
