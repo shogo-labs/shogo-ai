@@ -29,6 +29,7 @@
 
 import { metrics } from '@opentelemetry/api'
 import { Hono } from 'hono'
+import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { prisma } from '../lib/prisma'
 import {
   generateProxyToken,
@@ -844,6 +845,49 @@ export async function fetchAnthropicWithRetry(
  */
 export function relayStatusForProviderError(status: number): number {
   return status === 401 ? 502 : status
+}
+
+/**
+ * The status to answer a caller with when a provider call throws.
+ *
+ * Every provider error here is raised as `<name> error (<status>): <body>`, but
+ * the catch that handles it used to look only for the strings "429" and "503"
+ * and answered 500 for everything else. 500 is retryable, so an SDK retried a
+ * request the provider will never accept: PERF-37 was one client at a 38.6%
+ * error rate, three calls per request, on a 404 the provider's guardrails
+ * returned for a model it will not serve.
+ *
+ * A provider 4xx is the caller's to fix, so it goes back as itself — including
+ * 429, so a rate-limited caller still backs off. 401 is the exception: it means
+ * our credential is wrong, which is a 502 to the caller rather than "your key
+ * is invalid". A 5xx, or an error carrying no status at all, is a gateway
+ * failure: 502.
+ */
+export function statusForThrownProviderError(error: unknown, fallback = 500): number {
+  const status = providerStatusOf(error)
+  if (status === null) return fallback
+  if (status === 401) return 502
+  if (status >= 400 && status < 500) return status
+  if (status >= 500) return 502
+  return fallback
+}
+
+/** The provider status on a thrown error, from the error or its message. */
+function providerStatusOf(error: unknown): number | null {
+  const candidate = error as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } }
+  for (const value of [candidate?.status, candidate?.statusCode, candidate?.response?.status]) {
+    if (typeof value === 'number' && value >= 400 && value <= 599) return value
+  }
+  const message = typeof (error as { message?: unknown })?.message === 'string' ? (error as Error).message : ''
+  // `(<status>)` is how the providers here raise it; the other two cover wrapped
+  // messages. A bare number in a body ("quota 503") is not a status and is not
+  // matched — that text search is what this replaces.
+  const match =
+    message.match(/\((\d{3})\)/) ??
+    message.match(/\bHTTP (\d{3})\b/) ??
+    message.match(/\bstatus[=: ]+(\d{3})\b/i)
+  const status = match ? Number(match[1]) : Number.NaN
+  return Number.isFinite(status) && status >= 400 && status <= 599 ? status : null
 }
 
 /**
@@ -6857,10 +6901,11 @@ export function aiProxyRoutes() {
       }
     } catch (error: any) {
       capture?.finish({ errorType: 'proxy_error' })
-      console.error('[AI Proxy] Error:', error.message)
-
-      // Return OpenAI-compatible error format
-      const statusCode = error.message?.includes('429') ? 429 : error.message?.includes('503') ? 503 : 500
+      // Return OpenAI-compatible error format. The provider's own status rides
+      // back to the caller (see statusForThrownProviderError), so a 404 is not
+      // dressed up as a retryable 500.
+      const statusCode = statusForThrownProviderError(error)
+      console.error(`[AI Proxy] Error (status=${statusCode}, model=${request?.model ?? 'unknown'}):`, error.message)
       return c.json(
         {
           error: {
@@ -6869,7 +6914,7 @@ export function aiProxyRoutes() {
             code: 'proxy_error',
           },
         },
-        statusCode
+        statusCode as ContentfulStatusCode
       )
     }
   })
@@ -10050,10 +10095,12 @@ export function aiProxyRoutes() {
     }
 
     let capture: Awaited<ReturnType<typeof beginCapture>> = null
+    let transcriptionModel: string | undefined
     try {
       const formData = await c.req.formData()
       const file = formData.get('file') as File | null
       const model = (formData.get('model') as string) || 'whisper-1'
+      transcriptionModel = model
       const language = formData.get('language') as string | null
       const prompt = formData.get('prompt') as string | null
 
@@ -10166,11 +10213,11 @@ export function aiProxyRoutes() {
       return c.json(result)
     } catch (error: any) {
       capture?.finish({ errorType: 'transcription_error' })
-      console.error('[AI Proxy] Transcription error:', error.message)
-      const statusCode = error.message?.includes('429') ? 429 : error.message?.includes('503') ? 503 : 500
+      const statusCode = statusForThrownProviderError(error)
+      console.error(`[AI Proxy] Transcription error (status=${statusCode}, model=${transcriptionModel ?? 'unknown'}):`, error.message)
       return c.json(
         { error: { message: error.message || 'Audio transcription failed', type: 'server_error', code: 'transcription_error' } },
-        statusCode
+        statusCode as ContentfulStatusCode
       )
     }
   })
