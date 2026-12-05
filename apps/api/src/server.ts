@@ -31,6 +31,7 @@ import { slidesViewerRoutes } from './routes/slides-viewer'
 import { documentViewerRoutes } from './routes/document-viewer'
 import { projectChatRoutes, trackUsageFromStream } from './routes/project-chat'
 import { pinChatToHomeRegion, pinProjectRoutesToHomeRegion } from './lib/chat-region-pin'
+import { createRenderTargetResolver } from './lib/preview-render-target'
 import {
   RuntimeNotInHomeRegionError,
   getWorkspaceHomeRegion,
@@ -2697,33 +2698,40 @@ app.get('/api/preview/:projectId/open/*', previewOpenHandler)
 // we proxy to `${url}${path}` at the ROOT — the runtime serves the built SPA
 // there, exactly as Kourier→ksvc did for the Knative subdomain. Anonymous by
 // design (previews are public, keyed only by a UUID); mirrors the wake endpoints.
+// See createRenderTargetResolver (PERF-22): the project lookup, home-region pin
+// and runtime resolve run once per project per 15 s per pod, not per request.
+const previewRenderTargets = createRenderTargetResolver<Response>({
+  projectExists: async (projectId) =>
+    !!(await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } })),
+  isKubernetes,
+  resolveUrl: async (projectId) => {
+    const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
+    const resolved = await resolveProjectPodUrl(projectId, {
+      logTag: 'preview/render',
+      metalWaitMs: 8000,
+      metalRetryDelayMs: 1000,
+    })
+    return resolved.url
+  },
+  notFound: () => Response.json({ error: { code: 'not_found' } }, { status: 404 }),
+  notSupportedLocally: () => Response.json({ error: { code: 'not_supported_locally' } }, { status: 404 }),
+  // Backend still resuming/booting — retryable 503 so the Worker keeps its
+  // loading interstitial polling rather than surfacing a hard error.
+  starting: (err: any, projectId) => {
+    console.warn(`[preview/render] ${projectId} not ready:`, err?.message || err)
+    return Response.json(
+      { error: { code: 'pod_starting', message: 'preview backend starting' } },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } },
+    )
+  },
+})
+
 const previewRenderHandler = async (c: any) => {
   const projectId = c.req.param('projectId')
   try {
-    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } })
-    if (!project) return c.json({ error: { code: 'not_found' } }, 404)
-    if (!isKubernetes()) return c.json({ error: { code: 'not_supported_locally' } }, 404)
-
-    const pinned = await pinChatToHomeRegion(c, projectId)
-    if (pinned) return pinned
-
-    const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
-    let target: string
-    try {
-      const resolved = await resolveProjectPodUrl(projectId, {
-        logTag: 'preview/render',
-        metalWaitMs: 8000,
-        metalRetryDelayMs: 1000,
-      })
-      target = resolved.url
-    } catch (err: any) {
-      // Backend still resuming/booting — retryable 503 so the Worker keeps its
-      // loading interstitial polling rather than surfacing a hard error.
-      console.warn(`[preview/render] ${projectId} not ready:`, err?.message || err)
-      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
-        'Cache-Control': 'no-store',
-      })
-    }
+    const outcome = await previewRenderTargets.resolve(projectId, () => pinChatToHomeRegion(c, projectId))
+    if (outcome.kind === 'response') return outcome.response
+    const target = outcome.url
 
     const prefix = `/api/preview/${projectId}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
@@ -2743,7 +2751,14 @@ const previewRenderHandler = async (c: any) => {
     const init: RequestInit = { method: c.req.method, headers, redirect: 'manual' }
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') init.body = await c.req.arrayBuffer()
 
-    const resp = await fetch(targetUrl, init)
+    let resp: Response
+    try {
+      resp = await fetch(targetUrl, init)
+    } catch (err) {
+      previewRenderTargets.invalidate(projectId)
+      throw err
+    }
+    if (resp.status >= 502 && resp.status <= 504) previewRenderTargets.invalidate(projectId)
 
     // Strip hop-by-hop + set-cookie (same-origin cookie stomp guard, see the
     // Studio preview proxy) and pass the runtime marker header through untouched
