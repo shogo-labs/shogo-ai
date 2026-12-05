@@ -149,6 +149,12 @@ export interface BillingDataState {
   /** The workspace can start the 7-day free trial (card required). */
   trialEligible: boolean
   /**
+   * A workspace created now would start on the 7-day trial (SHO-692), from the
+   * user-level eligibility check. The New workspace page labels its button with
+   * this. `false` until workspace-plan resolves.
+   */
+  newWorkspaceTrialEligible: boolean
+  /**
    * Why the trial is unavailable — `already_used`, `existing_subscription`,
    * `risk_review` or `plan_not_eligible` (SHO-662). Null while eligible.
    */
@@ -224,6 +230,9 @@ export function useBillingData(
   const [trialIneligibleReason, setTrialIneligibleReason] = useState<TrialIneligibleReason | null>(null)
   // Most seats a trial may hold (SHO-422). `undefined` until the plan resolves.
   const [trialMaxSeats, setTrialMaxSeats] = useState<number | undefined>(undefined)
+  // Whether a workspace created now would start on a trial (SHO-692), from the
+  // server's user-level check. `false` until the plan resolves.
+  const [newWorkspaceTrialEligible, setNewWorkspaceTrialEligible] = useState(false)
   // `null` = not yet loaded. Kept separate from `effectivePlan` so callers
   // can distinguish "still loading" from "definitely not paid" and avoid a
   // flash of "entitlement expired" before the first fetch resolves.
@@ -264,6 +273,7 @@ export function useBillingData(
           promoCredit?: PromoCreditView
           limits?: { chatAttachmentBytes?: number; trialMaxSeats?: number }
           trialEligible?: boolean
+          newWorkspaceTrialEligible?: boolean
           trialIneligibleReason?: TrialIneligibleReason | null
           trialEndsAt?: string | null
           paidTier?: boolean
@@ -293,6 +303,7 @@ export function useBillingData(
               setTrialMaxSeats(data.limits.trialMaxSeats)
             }
             setTrial({ eligible: !!data.trialEligible, endsAt: data.trialEndsAt ?? null })
+            setNewWorkspaceTrialEligible(!!data.newWorkspaceTrialEligible)
             setTrialIneligibleReason(data.trialEligible ? null : data.trialIneligibleReason ?? null)
             if (typeof data.paidTier === "boolean") setPaidTier(data.paidTier)
             setOveragePayment(
@@ -545,6 +556,7 @@ export function useBillingData(
     promoCredit: shogoCredit,
     chatAttachmentBytes: chatAttachmentBytes ?? DEFAULT_CHAT_ATTACHMENT_BYTES,
     trialEligible: trial.eligible,
+    newWorkspaceTrialEligible,
     trialIneligibleReason,
     trialEndsAt: trial.endsAt,
     trialMaxSeats,

@@ -890,7 +890,7 @@ describe('AC6: 3D Secure on trial checkout only', () => {
 
   it('buildCheckoutTrialFields passes it through for a trial', async () => {
     const fields = await trial.buildCheckoutTrialFields({
-      wantsTrial: true,
+      trialMode: 'requested',
       planId: 'business',
       workspaceId: 'w1',
       userId: 'u1',

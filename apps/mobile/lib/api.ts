@@ -375,7 +375,12 @@ export interface CheckoutParams {
   referralId?: string
   successUrl?: string
   cancelUrl?: string
-  /** Start the 7-day free trial (card required). Ignored when not eligible. */
+  /**
+   * Three-state (SHO-692): omit it and the server starts the 7-day trial when
+   * the buyer is eligible and the seats fit the trial cap, otherwise a paid
+   * checkout. `true` is an explicit request (above the cap that is a 400), and
+   * `false` is the explicit "or pay now".
+   */
   trial?: boolean
 }
 
@@ -433,6 +438,12 @@ export interface WorkspaceCheckoutParams {
   referralId?: string
   successUrl?: string
   cancelUrl?: string
+  /**
+   * Three-state (SHO-692): omit it and the new workspace starts on the 7-day
+   * trial when the buyer is eligible and the seats fit the trial cap. `true` is
+   * an explicit request, `false` the "or pay now".
+   */
+  trial?: boolean
 }
 
 export interface ChildWorkspaceSummary {
