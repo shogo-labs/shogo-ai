@@ -62,6 +62,7 @@ import { Type, type Static } from '@sinclair/typebox'
 import type { AgentTool, AgentToolResult } from '@mariozechner/pi-agent-core'
 import { sandboxExec, sandboxExecAsync, shouldSandbox, type CommandHandle, type ShellExitResult } from './sandbox-exec'
 import { resolveProjectCredentialEnv } from './project-process-env'
+import { HOST_OWNS_SCHEMA_NOTE } from './hosted-app-database'
 import { getHomeWatch, homeNotPersistedNote } from './home-state-watch'
 import { commandTargetsGateway, gatewayKillRefusal } from './gateway-self-protect'
 import { consumeExecCwdMarker, execCwdDirFor, newExecCwdMarker } from './exec-cwd'
@@ -4437,6 +4438,9 @@ async function maybeSchemaSync(
         phase: syncResult.phase,
         activeRoutes: activeRoutePaths,
         routesSource: routesResult.routesSource,
+        ...(syncResult.schemaPushed === false
+          ? { schemaPushed: false, schemaNote: syncResult.schemaNote }
+          : {}),
         ...(syncResult.error ? { error: syncResult.error } : {}),
       },
     }
@@ -4683,6 +4687,9 @@ function createServerSyncTool(ctx: ToolContext): AgentTool {
           schemaModels: models,
           buildError: status.buildError ?? undefined,
           url: pm.apiServerUrl,
+          ...(pm.hostOwnsSchema
+            ? { schemaPushed: false, schemaNote: HOST_OWNS_SCHEMA_NOTE }
+            : {}),
         })
       } catch (err: any) {
         return textResult({

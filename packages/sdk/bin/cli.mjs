@@ -244,7 +244,9 @@ if (existsSync(generateScript)) {
       'This project is missing part of its runtime-template scaffold; re-scaffold from the ' +
       'template or restore scripts/generate.ts to fix this.'
   )
-  if (process.env.DATABASE_URL) {
+  if (process.env.SHOGO_SKIP_DB_PUSH === '1') {
+    console.log('[shogo] Step 2/2: skipped prisma db push (the host manages this database schema)')
+  } else if (process.env.DATABASE_URL) {
     try {
       console.log('[shogo] Step 2/2: prisma db push (schema-only fallback)')
       execSync('bun x --bun prisma db push --accept-data-loss', { cwd, stdio: 'inherit' })
