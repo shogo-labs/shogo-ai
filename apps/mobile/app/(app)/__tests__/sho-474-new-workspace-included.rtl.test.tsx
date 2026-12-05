@@ -104,11 +104,22 @@ mock.module('../../../lib/billing-config', () => ({
   BUSINESS_FEATURES: [],
   ENTERPRISE_FEATURES: [],
   formatUsd: (n: number) => `$${n}`,
+  trialSeatsExceedCap: (seats: number, maxSeats: number | null | undefined) =>
+    maxSeats != null && Math.max(1, Math.floor(seats || 1)) > maxSeats,
   BASIC_FEATURES: [],
   ROLLING_WINDOW_LIMITS: {},
   getWindowDisplays: () => ({ windows: [], overageEnabled: false }),
   getUsageLimitNotice: () => null,
   buildCloudBillingUrls: () => ({}),
+}))
+/** What `/api/billing/workspace-plan` answered for this buyer (SHO-692). */
+let billingState: Record<string, any> = {
+  newWorkspaceTrialEligible: false,
+  trialMaxSeats: 5,
+}
+mock.module('@shogo/shared-app/hooks', () => ({
+  useBillingData: () => billingState,
+  useBillingSummary: () => ({ summary: null, isLoading: false, error: null, refetch: () => {} }),
 }))
 mock.module('../../../components/billing/SeatCounter', () => ({
   SeatCounter: () => null,
@@ -153,6 +164,7 @@ mock.module('../../../hooks/usePooledWorkspaceCreation', () => ({
 
 afterEach(() => {
   cleanup()
+  billingState = { newWorkspaceTrialEligible: false, trialMaxSeats: 5 }
   mockParent = basicParentWithRoom
   mockAtCapParent = null
   mockPlans = {
@@ -192,6 +204,29 @@ describe('new-workspace included workspace card (AC10)', () => {
       t.includes('workspace limit reached') || t.includes('3 of 3') || t.includes('Upgrade'),
     )
     expect(limitText.length).toBeGreaterThan(0)
+  })
+
+  test('an eligible buyer is offered the 7-day trial, and "or pay now" opts out (SHO-692)', async () => {
+    billingState = { newWorkspaceTrialEligible: true, trialMaxSeats: 5 }
+    render(createElement(NewWorkspacePage))
+    const trial = screen.queryAllByText((t) => t.includes('Start 7-day free trial & create'))
+    expect(trial.length).toBeGreaterThan(0)
+    expect(screen.queryAllByText((t) => t.includes('$0 today')).length).toBeGreaterThan(0)
+    expect(screen.queryByTestId('new-workspace-pay-now')).not.toBeNull()
+  })
+
+  test('an ineligible buyer, and an eligible one over the seat cap, get "Subscribe & Create"', async () => {
+    billingState = { newWorkspaceTrialEligible: false, trialMaxSeats: 5 }
+    const first = render(createElement(NewWorkspacePage))
+    expect(screen.queryAllByText((t) => t.includes('Subscribe & Create')).length).toBeGreaterThan(0)
+    expect(screen.queryByTestId('new-workspace-pay-now')).toBeNull()
+    first.unmount()
+
+    // Eligible, but the seat count is already above the trial cap: nobody is
+    // promised a trial the checkout would refuse (or silently turn into a sale).
+    billingState = { newWorkspaceTrialEligible: true, trialMaxSeats: 0 }
+    render(createElement(NewWorkspacePage))
+    expect(screen.queryAllByText((t) => t.includes('Subscribe & Create')).length).toBeGreaterThan(0)
   })
 
   test('shows unlimited label for Business plan parent', async () => {
