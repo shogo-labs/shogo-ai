@@ -1359,6 +1359,18 @@ export class TaskRegistry {
     }))
   }
 
+  /**
+   * A stable key for the running remote tasks matching `filter`. A caller that
+   * polls these backs off while the key is unchanged.
+   */
+  runningRemoteKey(filter: (entry: TaskEntry) => boolean = () => true): string {
+    const ids: string[] = []
+    for (const e of this.entries.values()) {
+      if (e.remote && !e.dormant && e.status === 'running' && filter(e)) ids.push(e.id)
+    }
+    return ids.sort().join('\u0000')
+  }
+
   hasRunningRemote(filter: (entry: TaskEntry) => boolean = () => true): boolean {
     for (const e of this.entries.values()) if (e.remote && !e.dormant && e.status === 'running' && filter(e)) return true
     return false
