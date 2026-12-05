@@ -165,7 +165,10 @@ async function loadIdentityKeys(
     }),
     prisma.user.findMany({
       where: { id: { in: userIds } },
-      select: { id: true, email: true, name: true, emailCanonical: true, nameCanonical: true },
+      // `emailCanonical`/`nameCanonical` are cloud-only columns here; computing
+      // the same normalisation from `email`/`name` keeps this path working on
+      // the desktop client too (and matches what signup wrote anyway).
+      select: { id: true, email: true, name: true },
     }),
     prisma.trialRedemption.findMany({
       where: { userId: { in: userIds } },
@@ -201,9 +204,9 @@ async function loadIdentityKeys(
   for (const user of users) {
     const entry = keys.get(user.id)
     if (!entry) continue
-    entry.emailCanonical = user.emailCanonical ?? canonicalizeEmail(user.email)
+    entry.emailCanonical = canonicalizeEmail(user.email)
     entry.emailStem = emailLocalPartStem(user.email)
-    entry.displayName = user.nameCanonical ?? normalizeDisplayName(user.name)
+    entry.displayName = normalizeDisplayName(user.name)
   }
 
   for (const redemption of redemptions as RedemptionRow[]) {
