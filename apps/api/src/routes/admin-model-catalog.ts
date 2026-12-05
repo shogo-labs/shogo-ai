@@ -46,7 +46,7 @@ import {
   getPricingRefreshedAt,
   isPricingStale,
 } from '../services/model-pricing-catalog.service'
-import { MODEL_FAMILIES as MODEL_FAMILIES_VALUES } from '@shogo/model-catalog'
+import { MODEL_FAMILIES as MODEL_FAMILIES_VALUES, isReasoningEffort } from '@shogo/model-catalog'
 
 const MODEL_PROVIDER_PROTOCOLS = new Set(['openai', 'anthropic'])
 const MODEL_PROVIDER_AUTH_STYLES = new Set(['bearer', 'api-key-header'])
@@ -57,7 +57,11 @@ const MODEL_TIERS = new Set(['economy', 'standard', 'premium'])
 // (SHO-558).
 const MODEL_FAMILIES = new Set<string>(MODEL_FAMILIES_VALUES)
 const MODEL_GENERATIONS = new Set(['current', 'legacy'])
-const MODEL_REASONING_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh'])
+function hasValidReasoningEffortCapabilities(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return true
+  const efforts = (raw as Record<string, unknown>).reasoningEfforts
+  return efforts === undefined || efforts === null || (Array.isArray(efforts) && efforts.every(isReasoningEffort))
+}
 
 /** Shape a ModelProvider row for read responses — never includes the key. */
 export function toProviderResponse(row: any) {
@@ -730,13 +734,16 @@ export function adminModelCatalogRoutes() {
         ? Math.floor(body.maxOutputTokens)
         : 64000
 
-      if (body?.reasoningEffort != null && !MODEL_REASONING_EFFORTS.has(body.reasoningEffort)) {
+      if (body?.reasoningEffort != null && !isReasoningEffort(body.reasoningEffort)) {
         return c.json({ error: 'invalid reasoningEffort' }, 400)
+      }
+      if (!hasValidReasoningEffortCapabilities(body?.capabilities)) {
+        return c.json({ error: 'invalid capabilities.reasoningEfforts' }, 400)
       }
       const description = typeof body?.description === 'string' && body.description.trim()
         ? body.description.trim()
         : null
-      const reasoningEffort = MODEL_REASONING_EFFORTS.has(body?.reasoningEffort) ? body.reasoningEffort : null
+      const reasoningEffort = isReasoningEffort(body?.reasoningEffort) ? body.reasoningEffort : null
 
       // Fill pricing + context window from the LiteLLM catalog (then per-family
       // bucket) for any field the admin didn't supply, so a manually-added
@@ -828,6 +835,9 @@ export function adminModelCatalogRoutes() {
       }
       if (Array.isArray(body?.aliases)) data.aliases = sanitizeAliases(body.aliases)
       if ('capabilities' in (body ?? {})) {
+        if (!hasValidReasoningEffortCapabilities(body.capabilities)) {
+          return c.json({ error: 'invalid capabilities.reasoningEfforts' }, 400)
+        }
         data.capabilities = body.capabilities && typeof body.capabilities === 'object' ? body.capabilities : null
       }
       if ('description' in (body ?? {})) {
@@ -837,10 +847,10 @@ export function adminModelCatalogRoutes() {
         data.contextWindow = sanitizeContextWindow(body.contextWindow)
       }
       if ('reasoningEffort' in (body ?? {})) {
-        if (body.reasoningEffort != null && !MODEL_REASONING_EFFORTS.has(body.reasoningEffort)) {
+        if (body.reasoningEffort != null && !isReasoningEffort(body.reasoningEffort)) {
           return c.json({ error: 'invalid reasoningEffort' }, 400)
         }
-        data.reasoningEffort = MODEL_REASONING_EFFORTS.has(body.reasoningEffort) ? body.reasoningEffort : null
+        data.reasoningEffort = isReasoningEffort(body.reasoningEffort) ? body.reasoningEffort : null
       }
       for (const key of ['inputPerMillion', 'cachedInputPerMillion', 'cacheWritePerMillion', 'outputPerMillion'] as const) {
         if (body?.[key] !== undefined) data[key] = sanitizePrice(body[key])

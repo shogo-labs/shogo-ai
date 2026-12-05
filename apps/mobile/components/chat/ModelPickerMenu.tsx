@@ -13,7 +13,7 @@
  * admin-configured catalog (sortOrder, description, contextWindow,
  * reasoningEffort) served by `/api/platform/visible-models`.
  */
-import React, { useCallback, useState } from "react"
+import React, { useCallback, useEffect, useRef, useState } from "react"
 import {
   View,
   Text,
@@ -46,21 +46,25 @@ import { Popover, PopoverBackdrop, PopoverContent } from "@/components/ui/popove
 /** Compact label shown on each row (right side). */
 const EFFORT_SHORT: Record<ReasoningEffort, string> = {
   off: "Instant",
+  none: "None",
   minimal: "Fast",
   low: "Fast",
   medium: "Medium",
   high: "High",
-  xhigh: "Max",
+  xhigh: "Xhigh",
+  max: "Max",
 }
 
 /** Word used in the info panel ("medium effort"). */
 const EFFORT_WORD: Record<ReasoningEffort, string> = {
   off: "no",
+  none: "no",
   minimal: "minimal",
   low: "low",
   medium: "medium",
   high: "high",
-  xhigh: "maximum",
+  xhigh: "extra high",
+  max: "maximum",
 }
 
 function formatContextWindow(tokens?: number): string | null {
@@ -79,16 +83,20 @@ export function getNativeModelMenuWidth(windowWidth: number): number {
   return Math.max(240, Math.min(WEB_MENU_WIDTH, Math.floor(windowWidth - NATIVE_PHONE_SECTION_INSET)))
 }
 
-function ModelInfoPanel({ model }: { model: PickerModel }) {
+function ModelInfoPanel({ model, selectedReasoningEffort }: {
+  model: PickerModel
+  selectedReasoningEffort?: ReasoningEffort
+}) {
   const context = formatContextWindow(model.contextWindow)
+  const effort = selectedReasoningEffort ?? model.reasoningEffort
   return (
     <View className="p-4 gap-3">
       <Text className="text-sm font-semibold text-foreground">{model.displayName}</Text>
       {model.description ? <Text className="text-xs text-muted-foreground leading-5">{model.description}</Text> : null}
       {context ? <Text className="text-xs text-muted-foreground">{context}</Text> : null}
-      {model.reasoningEffort ? (
+      {effort ? (
         <Text className="text-xs italic text-muted-foreground">
-          Reasoning: {EFFORT_WORD[model.reasoningEffort]} effort
+          Reasoning: {EFFORT_WORD[effort]} effort
         </Text>
       ) : null}
     </View>
@@ -97,6 +105,7 @@ function ModelInfoPanel({ model }: { model: PickerModel }) {
 
 interface ModelPickerMenuProps {
   currentModelId: string
+  selectedReasoningEffort?: ReasoningEffort
   /** When false, non-economy tiers render locked. */
   effectiveIsPro: boolean
   /** Called with the chosen model id (or AUTO_MODEL_ID). */
@@ -111,6 +120,7 @@ interface ModelPickerMenuProps {
 
 export function ModelPickerMenu({
   currentModelId,
+  selectedReasoningEffort,
   effectiveIsPro,
   onSelect,
   onDismiss,
@@ -131,6 +141,26 @@ export function ModelPickerMenu({
   // is expanded inline (tap the chevron to toggle).
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const hoverClearTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+    if (!isWeb) setExpandedId(currentModelId)
+  }, [currentModelId, isWeb])
+  useEffect(() => () => {
+    if (hoverClearTimer.current) clearTimeout(hoverClearTimer.current)
+  }, [])
+
+  const cancelHoverClear = useCallback(() => {
+    if (hoverClearTimer.current) clearTimeout(hoverClearTimer.current)
+    hoverClearTimer.current = null
+  }, [])
+
+  const scheduleHoverClear = useCallback((modelId: string) => {
+    cancelHoverClear()
+    hoverClearTimer.current = setTimeout(() => {
+      setHoveredId((current) => (current === modelId ? null : current))
+      hoverClearTimer.current = null
+    }, 120)
+  }, [cancelHoverClear])
 
   // Web hover card geometry, all measured rather than assumed: each row's
   // offset inside the scroll content, the list's scroll offset and viewport
@@ -178,10 +208,11 @@ export function ModelPickerMenu({
   const renderRow = (model: PickerModel) => {
     const isSelected = currentModelId === model.id
     const isLocked = !effectiveIsPro && model.tier !== "economy"
-    const effort = model.reasoningEffort
+    const effort = isSelected
+      ? selectedReasoningEffort ?? model.reasoningEffort
+      : model.reasoningEffort
     const isExpanded = expandedId === model.id
     const contextLabel = !isWeb && isExpanded ? formatContextWindow(model.contextWindow) : null
-
     return (
       <View
         key={model.id}
@@ -193,8 +224,11 @@ export function ModelPickerMenu({
           accessibilityRole="button"
           accessibilityLabel={`${model.shortDisplayName ?? model.displayName}${isLocked ? `, requires ${UPGRADE_PLAN_NAME}` : ""}`}
           aria-selected={isSelected}
-          onHoverIn={isWeb ? () => setHoveredId(model.id) : undefined}
-          onHoverOut={isWeb ? () => setHoveredId((id) => (id === model.id ? null : id)) : undefined}
+          onHoverIn={isWeb ? () => {
+            cancelHoverClear()
+            setHoveredId(model.id)
+          } : undefined}
+          onHoverOut={isWeb ? () => scheduleHoverClear(model.id) : undefined}
           className={cn(
             "flex-row items-center gap-2.5 px-3",
             isSheet ? NATIVE_MODEL_SHEET.rowClass : isWeb ? "py-2" : "min-h-12 py-2.5",
@@ -313,7 +347,10 @@ export function ModelPickerMenu({
                 : ("/(admin)/admin/settings" as any)
             )
           }}
-          onHoverIn={isWeb ? () => setHoveredId(null) : undefined}
+          onHoverIn={isWeb ? () => {
+            cancelHoverClear()
+            setHoveredId(null)
+          } : undefined}
           className="flex-row items-center gap-2 px-3 py-2.5 border-t border-border/50"
         >
           <Settings2
@@ -331,26 +368,35 @@ export function ModelPickerMenu({
   if (!isWeb) return list
 
   return (
-    // The list is the popover body; the info card is a separate floating piece
-    // anchored to the list's right edge, so it isn't clipped by the menu's
-    // width and only appears while a row is hovered. `userSelect: none` stops
-    // click-drag text highlighting; `outline-none` kills the focus ring.
+    // The list is the popover body; the info card floats to its left so it
+    // stays on-screen for the composer picker, which is anchored at the lower
+    // right edge of the viewport. `userSelect: none` stops click-drag text
+    // highlighting; `outline-none` kills the focus ring.
     <View className="relative web:outline-none no-focus-ring" style={{ userSelect: "none" } as any}>
       {list}
       {activeInfoModel && !namesOnly && activeInfoRowVisible ? (
         <View
           testID="model-info-card"
           onLayout={(event) => setWebCardHeight(event.nativeEvent.layout.height)}
+          {...(isWeb ? {
+            onMouseEnter: cancelHoverClear,
+            onMouseLeave: () => scheduleHoverClear(activeInfoModel.id),
+          } as any : {})}
           className="bg-card border border-border rounded-xl shadow-lg"
           style={{
             position: "absolute",
-            left: "100%",
+            right: "100%",
             top: activeInfoTop,
-            marginLeft: 8,
+            marginRight: 8,
             width: INFO_PANEL_WIDTH,
           }}
         >
-          <ModelInfoPanel model={activeInfoModel} />
+          <ModelInfoPanel
+            model={activeInfoModel}
+            selectedReasoningEffort={
+              activeInfoModel.id === currentModelId ? selectedReasoningEffort : undefined
+            }
+          />
         </View>
       ) : null}
     </View>
@@ -419,6 +465,7 @@ function ModelPickerTrigger({
 
 export function ComposerModelPicker({
   currentModelId,
+  selectedReasoningEffort,
   effectiveIsPro,
   disabled,
   nativeSheet,
@@ -439,6 +486,7 @@ export function ComposerModelPicker({
   hideCostLabels = false,
 }: {
   currentModelId: string
+  selectedReasoningEffort?: ReasoningEffort
   effectiveIsPro: boolean
   disabled?: boolean
   nativeSheet: boolean
@@ -473,6 +521,7 @@ export function ComposerModelPicker({
   const menu = (
     <ModelPickerMenu
       currentModelId={currentModelId}
+      selectedReasoningEffort={selectedReasoningEffort}
       effectiveIsPro={effectiveIsPro}
       presentation={nativeSheet ? "sheet" : "menu"}
       hideCostLabels={hideCostLabels}

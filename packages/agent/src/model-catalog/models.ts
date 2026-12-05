@@ -66,6 +66,8 @@ export type CapabilityReliability = 'reliable' | 'flaky' | 'unsupported'
 export interface ModelCapabilities {
   /** Optional upstream protocol identity used for provider-specific routing. */
   upstream?: string
+  /** Explicit reasoning effort variants supported by a custom provider. */
+  reasoningEfforts?: ReasoningEffort[]
   /**
    * How reliably the model orchestrates subagents (`agent_spawn`,
    * `agent_create`, `agent_result`). Multi-agent flows like canvas
@@ -109,12 +111,12 @@ export interface ModelCapabilities {
 }
 
 /**
- * Reasoning / thinking effort applied when the model runs. Mirrors the
- * agent loop's `ThinkingLevel`. `xhigh` is the deepest budget; `off`
- * disables extended thinking. Admin-configurable per model and surfaced
- * (as a label) in the user picker.
+ * Provider effort accepted by a model. `none` and `max` are distinct from
+ * Shogo's legacy `off` and `xhigh` values; model catalogs list only the
+ * provider's documented choices. `Default` is represented by no value.
  */
-export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+export const REASONING_EFFORTS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 /**
  * Per-token list prices for a Live session model, in USD per 1M tokens (raw
@@ -171,6 +173,8 @@ export interface ModelEntry {
   contextWindow?: number
   /** Reasoning effort applied when this model runs (drives `thinkingLevel`). */
   reasoningEffort?: ReasoningEffort
+  /** Optional explicit effort variants; provider defaults are resolved centrally. */
+  reasoningEfforts?: ReasoningEffort[]
   /**
    * Anthropic thinking API shape. `adaptive` models reject the legacy
    * budget-based `thinking.type: "enabled"` block with a 400. Required on
