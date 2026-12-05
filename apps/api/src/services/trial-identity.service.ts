@@ -248,7 +248,12 @@ function cardKeysOf(card: TrialCardIdentity | null | undefined): BuyerCardKeys {
  */
 export async function findTrialIdentityLink(params: {
   userId: string
-  workspaceId: string
+  /**
+   * The buyer's workspace, when there is one yet. `trialEligibility` is also
+   * called before a workspace exists, so its own redemption is excluded for
+   * the signup this buyer is about to create rather than for a row.
+   */
+  workspaceId?: string
   requests?: Array<SignupRequestInfo | null | undefined>
   card?: TrialCardIdentity | null
   windowDays?: number
@@ -268,7 +273,7 @@ export async function findTrialIdentityLink(params: {
     prisma.trialRedemption.findMany({
       where: {
         userId: { not: params.userId },
-        workspaceId: { not: params.workspaceId },
+        ...(params.workspaceId && { workspaceId: { not: params.workspaceId } }),
         status: { not: UNLINKABLE_STATUS },
         createdAt: { gte: since, lte: now },
       },

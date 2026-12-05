@@ -1162,7 +1162,7 @@ describe('trialEligibility: linked identity (SHO-693)', () => {
     sightings.push({ userId: 'u-buyer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
 
     const fields = await trial.buildCheckoutTrialFields({
-      wantsTrial: true,
+      trialMode: 'requested',
       userId: 'u-buyer',
       workspaceId: 'ws-buyer',
       planId: 'business',
