@@ -33,6 +33,7 @@ model User {
   // JSON text of the `__shogo_intent` cookie captured at sign-up (SHO-614).
   signupIntent        String?
   buddyLook           String?
+  nameCanonical       String?
   lifecycleEmailOptOutAt DateTime?
   bannedAt            DateTime?
   banReason           String?
@@ -1446,4 +1447,25 @@ model LifecycleEmailSend {
 
   @@index([userId])
   @@map("lifecycle_email_sends")
+}
+
+/// Every network an account has been seen on (SHO-693). Mirrors
+/// prisma/schema.local.prisma. Desktop never writes to it — local mode has no
+/// trials — but the model lives in every schema so the tracks never diverge.
+model AccountNetworkSighting {
+  id          String   @id @default(uuid())
+  userId      String
+  ip          String?
+  ipPrefix    String?
+  deviceId    String?
+  hosting     Boolean  @default(false)
+  /// signup | session | checkout
+  source      String
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  @@unique([userId, ipPrefix, deviceId])
+  @@index([ipPrefix])
+  @@index([deviceId])
+  @@map("account_network_sightings")
 }

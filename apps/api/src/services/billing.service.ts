@@ -968,6 +968,54 @@ export interface ShogoCreditOpts {
  *     any Shogo credit balance; each model call inside the turn is gated again
  *     with `'hoshi'`, so a non-Hoshi call in that turn is still refused.
  */
+/**
+ * Whether this caller is a teammate on a trial workspace that has not paid yet
+ * (SHO-693 §D). Only the account that redeemed the trial gets the trial's one
+ * seat; everyone else is refused with `trial_seat_pending` until the first
+ * paid invoice, when per-seat windows return.
+ *
+ * `system` and a request with no member are never refused: that is the
+ * workspace's own agent or unattributed usage, not a teammate spending a seat.
+ */
+async function isTrialSeatPending(
+  billingWorkspaceId: string,
+  memberId: string | null | undefined,
+): Promise<boolean> {
+  if (!memberId || memberId === 'system') return false
+  try {
+    const sub = await prisma.subscription.findFirst({
+      where: { workspaceId: billingWorkspaceId, status: 'trialing' },
+      select: { id: true, firstPaidAt: true },
+    })
+    if (!sub || sub.firstPaidAt != null) return false
+
+    const redemption = await prisma.trialRedemption.findFirst({
+      where: { workspaceId: billingWorkspaceId },
+      select: { userId: true },
+    })
+    const redeemerUserId =
+      redemption?.userId ??
+      (
+        await prisma.member.findFirst({
+          where: { workspaceId: billingWorkspaceId, role: 'owner', projectId: null },
+          select: { userId: true },
+          orderBy: { createdAt: 'asc' },
+        })
+      )?.userId
+    if (!redeemerUserId) return false
+    return memberId !== redeemerUserId
+  } catch (err) {
+    // This runs on every AI request. A lookup failure must not read as "this
+    // teammate is pending" and block a paying workspace's usage; the window
+    // check below is the authoritative gate.
+    console.warn(
+      `[billing] trial-seat check failed for workspace ${billingWorkspaceId}; allowing the request:`,
+      (err as any)?.message ?? err,
+    )
+    return false
+  }
+}
+
 export async function checkUsageBalance(
   workspaceId: string,
   minimumRequiredUsd = USAGE_GATE_MINIMUM_USD,
@@ -1025,7 +1073,7 @@ export async function checkUsageBalance(
   const { limits, paidTier, overageTrusted, counters, scope, seat } = meter;
 
   // Uncapped plan (enterprise): always has balance.
-  if (limits == null) return { ok: true };
+  if (limits == null) return { ok: true }
 
   const five = rollWindow(counters.fiveHourWindowStart, counters.fiveHourUsedUsd, now, FIVE_HOUR_MS);
   const week = rollWindow(counters.weeklyWindowStart, counters.weeklyUsedUsd, now, SEVEN_DAY_MS);
@@ -1049,6 +1097,11 @@ export async function checkUsageBalance(
     });
     return { ok: false, reason, ...(shogoCreditUsd != null ? { shogoCreditUsd } : {}) };
   };
+
+  // A teammate on a trial that has not paid yet gets nothing (SHO-693 §D).
+  if (await isTrialSeatPending(billingWorkspaceId, memberId)) {
+    return refuse('trial_seat_pending')
+  }
 
   // A held signup gets no free allowance at all (SHO-416): the included
   // windows and Shogo credit are for real users. Checked before the window
@@ -2159,7 +2212,7 @@ async function resolveEffectivePlan(
   const [sub, grant] = await Promise.all([
     tx.subscription.findFirst({
       where: { workspaceId, status: { in: ['active', 'trialing'] } },
-      select: { planId: true, seats: true, stripePriceId: true, firstPaidAt: true },
+      select: { planId: true, seats: true, stripePriceId: true, firstPaidAt: true, status: true },
     }),
     getActiveGrantsForWorkspace(workspaceId, now),
   ])
@@ -2187,9 +2240,21 @@ async function resolveEffectivePlan(
     (grantPlan != null && PLAN_RANK[grantPlan] >= PLAN_RANK.basic)
 
   // Free tier keeps exactly one allowance; only a paid tier pools by seat.
-  const seatCount = paidTier
-    ? Math.max(1, (sub?.seats ?? 0) + (grant.freeSeats ?? 0))
-    : 1
+  // A trial pools nothing (SHO-693): until the first paid invoice the workspace
+  // gets the redeemer's one seat, so adding teammates to a trial workspace
+  // cannot buy extra rolling windows. The status decides, not `firstPaidAt`
+  // alone: an `active` subscription without it (a comp, a manually created
+  // Stripe sub, a missed `invoice.payment_succeeded`) is a paying workspace and
+  // keeps its per-seat pools (qa-sho343).
+  const trialing =
+    sub != null &&
+    sub.firstPaidAt == null &&
+    (sub.status === 'trialing' || sub.status === 'past_due')
+  const seatCount = trialing
+    ? 1
+    : paidTier
+      ? Math.max(1, (sub?.seats ?? 0) + (grant.freeSeats ?? 0))
+      : 1
 
   // Overage is only trusted once the card has paid a real invoice. A trialing
   // subscription is a paid tier but has never been charged (its first invoice
