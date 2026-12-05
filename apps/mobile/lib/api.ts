@@ -64,6 +64,32 @@ export function isInvitationExpired(invitation: { status?: string; expiresAt?: s
 
 export type ProjectVisibility = 'workspace' | 'restricted'
 
+export interface WorkspaceDeletionBillingSubscription {
+  /** Which row it came from: the plan, a capacity add-on, a course, a pack. */
+  kind: 'plan' | 'instance' | 'course' | 'marketplace'
+  /** Human label, e.g. "Business plan" or "Instance add-on (large)". */
+  label: string
+  planId: string | null
+  seats: number | null
+  billingInterval: 'monthly' | 'annual' | null
+  status: string
+  /** ISO timestamp of the next renewal, when the row knows it. */
+  currentPeriodEnd: string | null
+  cancelAtPeriodEnd: boolean
+  stripeSubscriptionId: string
+}
+
+/**
+ * The paid plans a delete cancels (SHO-688). A workspace on a paid plan must be
+ * told, before it confirms, that deleting cancels the plan now and refunds
+ * nothing automatically.
+ */
+export interface WorkspaceDeletionBillingPreview {
+  subscriptions: WorkspaceDeletionBillingSubscription[]
+  /** False on a desktop with no Stripe key: the delete is refused (409). */
+  stripeConfigured: boolean
+}
+
 /**
  * `GET /api/workspaces/:id/deletion-preview` payload — exactly what a delete
  * removes, so the confirm dialog can list the directories instead of warning
@@ -89,6 +115,8 @@ export interface WorkspaceDeletionPreview {
   /** `totalBytes` includes this: media in the workspace's project buckets. */
   bucketBytes: number
   totalBytes: number | null
+  /** Live Stripe subscriptions a delete cancels. Empty on the free tier. */
+  billing: WorkspaceDeletionBillingPreview
 }
 
 /** `GET /api/workspaces/:id/permissions` payload. */

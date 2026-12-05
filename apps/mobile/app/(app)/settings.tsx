@@ -91,6 +91,10 @@ import {
 } from "../../lib/api";
 import { useUsageLogCsvUrl } from "../../lib/usage-log-csv";
 import {
+  WorkspaceDeletionBillingNotice,
+  workspaceDeletionConfirmLabel,
+} from "../../components/settings/workspace-deletion-billing";
+import {
   workspaceDeleteErrorMessage,
   workspaceErrorMessage,
 } from "../../lib/workspace-errors";
@@ -1026,6 +1030,7 @@ const WorkspaceSettingsTab = observer(function WorkspaceSettingsTab() {
               workspace "{currentWorkspace?.name}"
               {localMode ? " and the project files listed below." : "."}
             </Text>
+            <WorkspaceDeletionBillingNotice billing={deletePreview?.billing} />
             {isLoadingPreview && (
               <Text className="text-xs text-muted-foreground">
                 Checking what will be removed…
@@ -1105,7 +1110,7 @@ const WorkspaceSettingsTab = observer(function WorkspaceSettingsTab() {
                 onPress={handleDeleteWorkspace}
                 disabled={!isDeleteConfirmed || isDeleting}
               >
-                {isDeleting ? "Deleting..." : "Delete workspace"}
+                {isDeleting ? "Deleting..." : workspaceDeletionConfirmLabel(deletePreview?.billing)}
               </Button>
             </View>
           </Pressable>

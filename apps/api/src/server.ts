@@ -43,6 +43,7 @@ import { workspaceChatRoutes } from './routes/workspace-chat'
 import { workspaceRootRoutes } from './routes/workspace-root'
 import { workspaceAgentRoutes, sessionAuthorize } from './routes/workspace-agent'
 import { workspaceExportRoutes } from './routes/workspace-export'
+import { workspaceDeletionRoutes } from './routes/workspace-deletion'
 import { workspaceMoveRoutes } from './routes/workspace-moves'
 import { computeUsageRoutes } from './routes/compute-usage'
 import { workspaceMeetingRoutes, sharedMeetingRoutes } from './routes/workspace-meetings'
@@ -1934,6 +1935,10 @@ app.route('/api', workspaceAgentRoutes({
 // files). Mounted before the rest of the `/api/workspaces` routes so
 // `POST /api/workspaces/import` is never shadowed by a `:workspaceId` route.
 app.route('/api/workspaces', workspaceExportRoutes())
+// The delete dialog's "what disappears" payload (SHO-688). Same handler as the
+// desktop's; cloud's host has no workspace directories, so it reports the DB
+// counts and the live billing subscriptions, not paths.
+app.route('/api/workspaces', workspaceDeletionRoutes({ includeFiles: false }))
 // Desktop <-> cloud workspace move: the driver's own endpoints plus the
 // `/serve` and `/receive` halves the other side of the link calls. Mounted on
 // both composers so a move can never work in one direction only.
