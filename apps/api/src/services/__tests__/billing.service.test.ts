@@ -168,6 +168,16 @@ const prismaApi = {
       if (orderBy?.createdAt === 'desc') candidates = [...candidates].sort((a, b) => +b.createdAt - +a.createdAt)
       return candidates
     },
+    findUnique: async ({ where, select }: any) => {
+      const row = (subs.get(where.workspaceId) ?? [])[0]
+      if (!row) return null
+      if (!select) return row
+      const out: any = {}
+      for (const key of Object.keys(select)) {
+        if (select[key]) out[key] = (row as any)[key]
+      }
+      return out
+    },
     upsert: async ({ where, create, update }: any) => {
       const arr = subs.get(where.workspaceId) ?? []
       const existing = arr[0]
@@ -1529,6 +1539,49 @@ describe('syncFromStripe', () => {
   it('respects cancelAtPeriodEnd', async () => {
     await billing.syncFromStripe({ ...base, cancelAtPeriodEnd: true })
     expect(subs.get('w1')?.[0].cancelAtPeriodEnd).toBe(true)
+  })
+
+  // SHO-687 AC3: the row's `stripeSubscriptionId` is the only pointer to the
+  // subscription we bill against, so a *live* row is never swapped silently.
+  describe('a live row is never silently repointed', () => {
+    it('refuses a different subscription id without an explicit supersede', async () => {
+      await billing.syncFromStripe(base)
+      await expect(
+        billing.syncFromStripe({ ...base, stripeSubscriptionId: 'sub_other', planId: 'business' }),
+      ).rejects.toThrow(billing.DuplicateSubscriptionError)
+      expect(subs.get('w1')?.[0].stripeSubscriptionId).toBe('sub_x')
+      expect(subs.get('w1')?.[0].planId).toBe('pro')
+    })
+
+    it('replaces the row when the caller names the subscription it supersedes', async () => {
+      await billing.syncFromStripe(base)
+      await billing.syncFromStripe(
+        { ...base, stripeSubscriptionId: 'sub_other', planId: 'business' },
+        { supersedes: 'sub_x' },
+      )
+      expect(subs.get('w1')?.[0].stripeSubscriptionId).toBe('sub_other')
+      expect(subs.get('w1')?.[0].planId).toBe('business')
+    })
+
+    it('allows a swap over a canceled row — that is a normal re-subscribe', async () => {
+      await billing.syncFromStripe(base)
+      await billing.syncFromStripe({ ...base, status: 'canceled' })
+      await billing.syncFromStripe({ ...base, stripeSubscriptionId: 'sub_new' })
+      expect(subs.get('w1')?.[0].stripeSubscriptionId).toBe('sub_new')
+    })
+
+    it('a same-subscription write is always allowed', async () => {
+      await billing.syncFromStripe(base)
+      await billing.syncFromStripe({ ...base, seats: 4 })
+      expect(subs.get('w1')?.[0].seats).toBe(4)
+    })
+  })
+
+  // The enum cannot hold Stripe's `unpaid`, so writing it raw made the upsert
+  // throw and left the row on a stale status while Stripe billed the card.
+  it('stores Stripe `unpaid` as `past_due` rather than throwing', async () => {
+    await billing.syncFromStripe({ ...base, status: 'unpaid' as any })
+    expect(subs.get('w1')?.[0].status).toBe('past_due')
   })
 })
 

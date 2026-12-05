@@ -110,6 +110,17 @@ const subscriptionStore = {
     return { ...s, firstPaidAt }
   },
   findMany: async (args: any) => subsByWs.get(args.where.workspaceId) ?? [],
+  findUnique: async (args: any) => {
+    // `syncFromStripe` reads the row by workspaceId to refuse a silent swap of a
+    // live subscription (SHO-687); nothing else here calls `findUnique`.
+    const row = (subsByWs.get(args.where.workspaceId) ?? [])[0] ?? null
+    if (!row || !args.select) return row
+    const out: any = {}
+    for (const key of Object.keys(args.select)) {
+      if (args.select[key]) out[key] = row[key]
+    }
+    return out
+  },
   update: async (args: any) => {
     for (const [ws, subs] of subsByWs.entries()) {
       const idx = subs.findIndex((s: any) => s.id === args.where.id)
@@ -1816,7 +1827,10 @@ describe('syncFromStripe', () => {
     expect(sub.seats).toBe(1)
   })
 
-  test('updates an existing row by workspaceId', async () => {
+  // SHO-687: replacing a *live* row's `stripeSubscriptionId` is how a workspace
+  // ended up billed twice, so it needs an explicit `supersedes` naming the
+  // subscription the caller has already retired.
+  test('updates an existing row by workspaceId, given the supersede', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', stripeSubscriptionId: 'sub_old', planId: 'basic', seats: 1, status: 'active', cancelAtPeriodEnd: false }])
     const sub = await billing.syncFromStripe({
       stripeSubscriptionId: 'sub_new',
@@ -1829,10 +1843,26 @@ describe('syncFromStripe', () => {
       currentPeriodStart: new Date(),
       currentPeriodEnd: new Date(),
       cancelAtPeriodEnd: true,
-    })
+    }, { supersedes: 'sub_old' })
     expect(sub.planId).toBe('pro')
     expect(sub.seats).toBe(2)
     expect(sub.cancelAtPeriodEnd).toBe(true)
+  })
+
+  test('refuses to repoint a live row at a different subscription without one', async () => {
+    subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', stripeSubscriptionId: 'sub_old', planId: 'basic', seats: 1, status: 'active', cancelAtPeriodEnd: false }])
+    await expect(billing.syncFromStripe({
+      stripeSubscriptionId: 'sub_new',
+      stripeCustomerId: 'cus_1',
+      workspaceId: 'ws-1',
+      planId: 'pro',
+      seats: 2,
+      status: 'active' as any,
+      billingInterval: 'monthly' as any,
+      currentPeriodStart: new Date(),
+      currentPeriodEnd: new Date(),
+    })).rejects.toThrow(billing.DuplicateSubscriptionError)
+    expect(subsByWs.get('ws-1')?.[0]?.stripeSubscriptionId).toBe('sub_old')
   })
 })
 

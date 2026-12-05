@@ -769,6 +769,19 @@ export default observer(function BillingPage() {
         }
       }
     } catch (e) {
+      // A workspace that subscribed in another tab or via a recovery link is
+      // refused with `already_subscribed` (SHO-687): open Change plan for the
+      // plan they tapped instead of an error they cannot act on.
+      const code = (e as { details?: { error?: { code?: string } } })?.details?.error?.code
+      if (code === 'already_subscribed' && !opts?.trial) {
+        console.warn('[Billing] checkout refused: already subscribed — opening Change plan')
+        setPlanChangeTarget({
+          planId: planType,
+          billingInterval,
+          seats: planType === 'basic' ? 1 : Math.max(1, Math.floor(seats || 1)),
+        })
+        return
+      }
       // Never swallow: the API's refusal (e.g. `trial_seat_limit`) is the only
       // thing that tells the user why the checkout did not open.
       console.warn('[Billing] checkout failed:', e)

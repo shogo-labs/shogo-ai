@@ -8393,6 +8393,43 @@ function planDisplayName(planId: string): string {
 }
 
 /**
+ * The workspace's live subscription, if it has one (SHO-451, widened in SHO-687).
+ *
+ * The row answers the common case in one query. When it holds nothing live,
+ * Stripe is asked too, because two live statuses have nowhere to live in our
+ * row: `unpaid` is stored as `past_due` and `incomplete` is never written at
+ * all (the subscription is not provisioned until Stripe says it is paid). A
+ * liveness check that only read the row would let either start a second
+ * Checkout. A workspace that has never reached Stripe makes no API call.
+ */
+async function findLiveSubscription(
+  billingWorkspaceId: string,
+): Promise<{ planId: string | null } | null> {
+  const row = await prisma.subscription.findFirst({
+    where: {
+      workspaceId: billingWorkspaceId,
+      status: { in: billingService.LIVE_DB_SUBSCRIPTION_STATUSES },
+    },
+    select: { planId: true },
+  })
+  if (row) return row
+  if (!stripe) return null
+  try {
+    const live = await billingService.findLiveStripeSubscription({
+      stripe,
+      workspaceId: billingWorkspaceId,
+    })
+    return live ? { planId: live.planId } : null
+  } catch (err: any) {
+    // Stripe being unreachable must not block a purchase. The provisioning
+    // paths supersede a duplicate once the session completes, so a second
+    // Checkout that slips through here is still caught before it doubles a bill.
+    console.error('[Billing] live-subscription lookup at checkout failed, continuing:', err?.message ?? err)
+    return null
+  }
+}
+
+/**
  * Fire-and-forget: the trial checkout was cancelled (duplicate card/user, or a
  * prepaid card); tell the owner why.
  */
@@ -8464,19 +8501,13 @@ app.post('/api/billing/checkout', async (c) => {
     // so the new row overwrote the old one and the original kept billing.
     // Grant-only workspaces have no Stripe subscription and keep Checkout.
     const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId)
-    const existingSubscription = await prisma.subscription.findFirst({
-      where: {
-        workspaceId: billingWorkspaceId,
-        status: { in: ['active', 'trialing', 'past_due'] },
-      },
-      select: { planId: true },
-    })
+    const existingSubscription = await findLiveSubscription(billingWorkspaceId)
     if (existingSubscription) {
       return c.json({
         error: {
           code: 'already_subscribed',
           message: 'This workspace already has a subscription. Use Change plan to switch plans.',
-          planId: existingSubscription.planId,
+          planId: existingSubscription.planId ?? undefined,
         },
       }, 409)
     }
@@ -8568,6 +8599,22 @@ app.post('/api/billing/checkout', async (c) => {
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
 
+    // Reuse the workspace's Stripe customer (SHO-687). Every checkout used to
+    // send `customer_email`, which makes a *new* customer each time — including a
+    // re-subscribe after a cancel — so invoices, the billing portal and refunds
+    // were split across records for one workspace. Any customer we have billed
+    // it on works, a canceled subscription's included.
+    const reuseCustomerId = await billingService.findStripeCustomerId(billingWorkspaceId)
+    if (reuseCustomerId && affiliateOverrides.metadata) {
+      // Checkout cannot create or tag a customer it did not make, so an affiliate
+      // attribution is written onto the existing customer instead.
+      try {
+        await stripe.customers.update(reuseCustomerId, { metadata: affiliateOverrides.metadata })
+      } catch (err: any) {
+        console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+      }
+    }
+
     if (isSoloFounder) {
       // The course line and the first-year discount are provisioned objects,
       // resolved by lookup on every attempt. A missing one is a 503 — the offer
@@ -8611,6 +8658,7 @@ app.post('/api/billing/checkout', async (c) => {
           userEmail,
           referralId,
           customerCreation: affiliateOverrides.customer_creation ?? null,
+          customerId: reuseCustomerId,
         }),
       )
       return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
@@ -8631,13 +8679,20 @@ app.post('/api/billing/checkout', async (c) => {
       line_items: [{ price: priceId, quantity: seats }],
       success_url: successUrl,
       cancel_url: cancelUrl,
-      ...(userEmail && { customer_email: userEmail }),
+      // One customer per workspace (SHO-687). Stripe rejects `customer` together
+      // with `customer_email`/`customer_creation`, so those only apply when this
+      // workspace has never been billed and Checkout has to make the customer.
+      ...(reuseCustomerId
+        ? { customer: reuseCustomerId }
+        : {
+            ...(userEmail && { customer_email: userEmail }),
+            ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
+          }),
       // `referralId` was the Rewardful query parameter. Kept for one
       // release so in-flight mobile clients don't 500; ignored server-side
       // when the native affiliate flag is on (affiliateCheckoutOverrides
       // is authoritative).
       ...(referralId && { client_reference_id: referralId }),
-      ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
@@ -9225,6 +9280,35 @@ app.post('/api/billing/verify-checkout', async (c) => {
       }
     }
 
+    // A session paid after another one completed would add a second live
+    // subscription; retire the older one before it is written (SHO-687).
+    const supersede = await billingService.supersedeDuplicateSubscription({
+      stripe,
+      workspaceId,
+      incoming: {
+        id: stripeSubscription.id,
+        customer: (session.customer as string) ?? null,
+        created: Number(stripeSubscription.created) || Math.floor(Date.now() / 1000),
+        status: stripeSubscription.status,
+        planId,
+      },
+    })
+    if (supersede.action === 'kept-existing') {
+      // This session's subscription is the older one: the workspace already has
+      // the plan it should follow, so provision nothing and say so plainly.
+      return c.json({
+        ok: true,
+        workspaceId,
+        planId,
+        seats,
+        billingInterval,
+        amountPaid,
+        currency,
+        trialing: false,
+        alreadyProvisioned: true,
+      }, 200)
+    }
+
     await billingService.syncFromStripe({
       stripeSubscriptionId: stripeSubscription.id,
       stripeCustomerId: session.customer as string,
@@ -9236,7 +9320,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       currentPeriodStart: new Date(currentPeriodStart),
       currentPeriodEnd: new Date(currentPeriodEnd),
       cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
-    })
+    }, { supersedes: supersede.supersededSubscriptionId })
 
     await billingService.allocateMonthlyIncluded(workspaceId, planId, seats)
     console.log('[Billing] Verify-checkout: subscription provisioned for workspace:', workspaceId, 'plan:', planId, 'seats:', seats)
@@ -10167,6 +10251,25 @@ app.post('/api/webhooks/stripe', async (c) => {
               ? subscription.current_period_end * 1000
               : now + (30 * 24 * 60 * 60 * 1000)
 
+            // A late event for a subscription we already retired must never flip
+            // the row back (SHO-687): the newest live sub wins, and the older one
+            // is cancelled and refunded rather than written.
+            const supersede = await billingService.supersedeDuplicateSubscription({
+              stripe,
+              workspaceId: wsId,
+              incoming: {
+                id: subscription.id,
+                customer: (subscription.customer as string) ?? null,
+                created: Number(subscription.created) || Math.floor(now / 1000),
+                status: subscription.status,
+                planId: metaPlanId,
+              },
+            })
+            if (supersede.action === 'kept-existing') {
+              console.log('[Webhook] Subscription event is for a superseded subscription:', subscription.id)
+              break
+            }
+
             await billingService.syncFromStripe({
               stripeSubscriptionId: subscription.id,
               stripeCustomerId: subscription.customer as string,
@@ -10179,7 +10282,7 @@ app.post('/api/webhooks/stripe', async (c) => {
               currentPeriodStart: new Date(currentPeriodStart),
               currentPeriodEnd: new Date(currentPeriodEnd),
               cancelAtPeriodEnd: subscription.cancel_at_period_end ?? false,
-            })
+            }, { supersedes: supersede.supersededSubscriptionId })
 
             // Recompute the wallet's monthly included USD when seats / plan
             // changed mid-cycle. `allocateMonthlyIncluded` resets overage; for
@@ -10480,6 +10583,27 @@ app.post('/api/webhooks/stripe', async (c) => {
               if (cap.action === 'already_blocked') break
             }
 
+            // Two sessions completed for one workspace (two tabs, two checkout
+            // attempts, or a recovered abandoned session): the newest subscription
+            // wins and the older one is cancelled and refunded (SHO-687).
+            const supersede = await billingService.supersedeDuplicateSubscription({
+              stripe,
+              workspaceId,
+              incoming: {
+                id: stripeSubscription.id,
+                customer: (session.customer as string) ?? null,
+                created: Number(stripeSubscription.created)
+                  || Number(session.created)
+                  || Math.floor(Date.now() / 1000),
+                status: stripeSubscription.status,
+                planId,
+              },
+            })
+            if (supersede.action === 'kept-existing') {
+              console.log('[Webhook] Checkout completed for a superseded subscription:', stripeSubscription.id)
+              break
+            }
+
             await billingService.syncFromStripe({
               stripeSubscriptionId: stripeSubscription.id,
               stripeCustomerId: session.customer as string,
@@ -10492,7 +10616,7 @@ app.post('/api/webhooks/stripe', async (c) => {
               currentPeriodStart: new Date(currentPeriodStart),
               currentPeriodEnd: new Date(currentPeriodEnd),
               cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
-            })
+            }, { supersedes: supersede.supersededSubscriptionId })
 
             if (trialing) {
               // No paid invoice yet: keep the free allowance. The monthly
