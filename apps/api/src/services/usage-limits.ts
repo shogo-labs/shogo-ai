@@ -46,6 +46,7 @@ export type UsageBlockReason =
   | 'account_banned'
   | 'overage_requires_payment'
   | 'shogo_credit_hoshi_only'
+  | 'trial_seat_pending'
   | 'usage_limit_reached'
 
 export interface BalanceCheck {
@@ -122,6 +123,11 @@ export function usageLimitErrorPayload(
         code: 'overage_requires_payment',
         message:
           "On-demand usage starts after your first payment. Your trial includes your plan's usage limits and Shogo credit — add or verify a payment method to enable on-demand usage now.",
+      }
+    case 'trial_seat_pending':
+      return {
+        code: 'trial_seat_pending',
+        message: "Teammates' AI usage starts with your first payment.",
       }
     case 'shogo_credit_hoshi_only':
       return {

@@ -137,6 +137,8 @@ function flattenSubs() {
   return out
 }
 
+const trialRedemptions: Array<{ workspaceId: string; userId: string }> = []
+
 const prismaApi = {
   subscription: {
     findFirst: async ({ where, select, orderBy }: any) => {
@@ -295,6 +297,11 @@ const prismaApi = {
       billingAccounts.set(where.workspaceId, fresh)
       return fresh
     },
+  },
+  trialRedemption: {
+    // SHO-693: only the redeemer has a seat while a trial is unpaid.
+    findFirst: async ({ where }: any) =>
+      trialRedemptions.find((r: any) => r.workspaceId === where?.workspaceId) ?? null,
   },
   member: {
     findFirst: async ({ where, select }: any) => {
@@ -520,6 +527,7 @@ beforeEach(() => {
   usageEvents.length = 0
   billingAccounts.clear()
   members.length = 0
+  trialRedemptions.length = 0
   workspaces.clear()
   instances.clear()
   stripeCalls.length = 0
@@ -2564,5 +2572,59 @@ describe('the gate and the debit agree: an admitted call is debited (SHO-599)', 
     expect(r.success).toBe(true)
     expect(r.source).toBe('window')
     expect(wallets.get('w1')!.fiveHourUsedUsd).toBeCloseTo(0.5, 10)
+  })
+})
+
+// ============================================================================
+// A trial workspace pays for one seat until its first invoice (SHO-693 §D)
+// ============================================================================
+
+describe('trial seats (SHO-693)', () => {
+  function seedTrialWorkspace(): string[] {
+    setTrialPlan('business', 3, 'w1')
+    wallets.set('w1', freshWallet())
+    members.push({ workspaceId: 'w1', userId: 'w1_u1', projectId: null, role: 'owner', createdAt: new Date(0) })
+    members.push({ workspaceId: 'w1', userId: 'w1_u2', projectId: null, role: 'member', createdAt: new Date(1) })
+    members.push({ workspaceId: 'w1', userId: 'w1_u3', projectId: null, role: 'member', createdAt: new Date(2) })
+    trialRedemptions.push({ workspaceId: 'w1', userId: 'w1_u1' })
+    return ['w1_u1', 'w1_u2', 'w1_u3']
+  }
+
+  it('only the redeemer uses allowance; the other members are told why (AC9)', async () => {
+    seedTrialWorkspace()
+
+    expect((await billing.checkUsageBalance('w1', 0.01, 'w1_u1')).ok).toBe(true)
+    expect(await billing.checkUsageBalance('w1', 0.01, 'w1_u2')).toEqual({
+      ok: false,
+      reason: 'trial_seat_pending',
+    })
+    expect(await billing.checkUsageBalance('w1', 0.01, 'w1_u3')).toEqual({
+      ok: false,
+      reason: 'trial_seat_pending',
+    })
+  })
+
+  it('the client gets the written message, not a generic limit', async () => {
+    seedTrialWorkspace()
+    const payload = billing.usageLimitErrorPayload('trial_seat_pending')
+    expect(payload.code).toBe('trial_seat_pending')
+    expect(payload.message).toBe("Teammates' AI usage starts with your first payment.")
+  })
+
+  it('a seatless (`system`) request on a trial is never refused for a seat', async () => {
+    seedTrialWorkspace()
+    expect((await billing.checkUsageBalance('w1', 0.01)).ok).toBe(true)
+  })
+
+  it('after the first paid invoice every member gets their own seat back (AC9)', async () => {
+    const userIds = seedTrialWorkspace()
+    // invoice.payment_succeeded stamps `firstPaidAt` and the row goes active.
+    const sub = subs.get('w1')![0]
+    sub.firstPaidAt = new Date()
+    sub.status = 'active'
+
+    for (const userId of userIds) {
+      expect((await billing.checkUsageBalance('w1', 0.01, userId)).ok).toBe(true)
+    }
   })
 })

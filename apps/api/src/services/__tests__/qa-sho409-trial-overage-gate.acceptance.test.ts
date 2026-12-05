@@ -326,6 +326,19 @@ const prismaApi: any = {
     findUnique: async () => null,
     findFirst: async () => null,
   },
+  accountNetworkSighting: {
+    // SHO-693: no sightings in this fixture, so no identity link fires.
+    findFirst: async () => null,
+    findMany: async () => [],
+    create: async ({ data }: any) => data,
+    update: async ({ data }: any) => data,
+  },
+  user: {
+    findUnique: async () => null,
+    findMany: async () => [],
+    count: async () => 0,
+  },
+
   shogoCreditGrant: {
     findFirst: async ({ where }: any) => {
       const now = where?.OR?.[1]?.expiresAt?.gt ?? new Date()
