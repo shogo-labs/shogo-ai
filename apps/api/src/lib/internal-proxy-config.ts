@@ -25,22 +25,13 @@
  * Any pre-set env value (e.g. an externally-managed proxy) is always respected.
  */
 import { generateProxyToken } from './ai-proxy-token'
+import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from './system-proxy-ids'
 
-/**
- * Sentinel ids embedded in the server's own proxy token. Title generation is
- * tagged internal + non-billable, so these never debit a wallet or accumulate
- * into a billing session regardless of whether they map to real rows.
- *
- * They are also the proxy's test for "this call is the API server itself": only
- * a token carrying both may mark a completion non-billable with
- * `x-shogo-usage-tag` (`routes/ai-proxy.ts` `resolveInternalUsage`).
- */
-export const SYSTEM_PROJECT_ID = 'system'
-export const SYSTEM_WORKSPACE_ID = 'system'
+export { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID }
 
 /** Token lifetime and refresh cadence (refresh comfortably before expiry). */
-const TOKEN_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
-const REFRESH_INTERVAL_MS = 6 * 24 * 60 * 60 * 1000 // 6 days
+export const TOKEN_EXPIRY_MS = 60 * 60 * 1000 // 1 hour
+export const REFRESH_INTERVAL_MS = 30 * 60 * 1000 // 30 minutes
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 

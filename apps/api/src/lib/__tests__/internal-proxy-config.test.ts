@@ -58,6 +58,8 @@ describe('ensureInternalProxyConfig — sets vars when unset', () => {
     const payload = await verifyProxyToken(process.env.AI_PROXY_TOKEN!)
     expect(payload).not.toBeNull()
     expect(payload!.type).toBe('ai-proxy')
+    expect(payload!.projectId).toBe('system')
+    expect(payload!.exp - payload!.iat).toBeLessThanOrEqual(60 * 60)
   })
 
   test('honors API_HOST + API_PORT for the loopback base URL', async () => {
