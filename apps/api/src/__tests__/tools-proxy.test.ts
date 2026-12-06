@@ -21,6 +21,13 @@ import { Hono } from 'hono'
 
 const resolveApiKeyMock = mock(async (_key: string) => null as any)
 const findProjectMock = mock(async (_args: any) => null as any)
+const PROJECTS_BY_WORKSPACE: Record<string, string[]> = {
+  'workspace-1': ['project-1', 'project-2'],
+  'w-77': ['p-77'],
+}
+const findFirstProjectMock = mock(async (args: any) =>
+  PROJECTS_BY_WORKSPACE[args?.where?.workspaceId]?.includes(args?.where?.id) ? { id: args.where.id } : null,
+)
 const getSocialContentProviderMock = mock(async () => {
   throw new Error('social provider not stubbed')
 })
@@ -40,7 +47,10 @@ mock.module('../routes/api-keys', () => ({
 
 mock.module('../lib/prisma', () => ({
   prisma: {
-    project: { findUnique: (args: any) => findProjectMock(args) },
+    project: {
+      findUnique: (args: any) => findProjectMock(args),
+      findFirst: (args: any) => findFirstProjectMock(args),
+    },
   },
 }))
 
@@ -457,7 +467,7 @@ describe('Tools Proxy', () => {
       const res = await app.request('/tools/openai/v1/embeddings', {
         method: 'POST',
         headers: { authorization: 'Bearer shogo_sk_validkey' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ model: 'text-embedding-3-small', input: 'hi' }),
       })
       expect(res.status).toBe(200)
       expect(calls[0].url).toBe('https://api.openai.com/v1/embeddings')
@@ -477,7 +487,7 @@ describe('Tools Proxy', () => {
       expect(await res.json()).toEqual({ error: 'Invalid or expired proxy token' })
     })
 
-    test('OpenAI non-embedding path forwards with Authorization: Bearer header', async () => {
+    test('OpenAI embeddings forward with Authorization: Bearer header', async () => {
       process.env.OPENAI_API_KEY = 'sk-openai-real'
       const calls: any[] = []
       globalThis.fetch = (async (url: string, init: any) => {
@@ -487,14 +497,62 @@ describe('Tools Proxy', () => {
 
       const app = await makeApp()
       const token = await makeToken()
-      const res = await app.request('/tools/openai/v1/chat/completions', {
+      const res = await app.request('/tools/openai/v1/embeddings', {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify({ model: 'gpt-4o' }),
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'text-embedding-3-small', input: ['a', 'b'] }),
       })
       expect(res.status).toBe(200)
-      expect(calls[0].url).toBe('https://api.openai.com/v1/chat/completions')
+      expect(calls[0].url).toBe('https://api.openai.com/v1/embeddings')
       expect(calls[0].init.headers.get('Authorization')).toBe('Bearer sk-openai-real')
+      expect(JSON.parse(calls[0].init.body)).toEqual({ model: 'text-embedding-3-small', input: ['a', 'b'] })
+    })
+
+    test('the runtime SDK\'s base-URL form (/embeddings) is forwarded to OpenAI\'s /v1/embeddings', async () => {
+      process.env.OPENAI_API_KEY = 'sk-openai-real'
+      const calls: any[] = []
+      globalThis.fetch = (async (url: string, init: any) => {
+        calls.push({ url, init })
+        return Response.json({ ok: true })
+      }) as any
+      const app = await makeApp()
+      const token = await makeToken()
+      const res = await app.request('/tools/openai/embeddings', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: 'text-embedding-3-small', input: ['hi'], encoding_format: 'base64' }),
+      })
+      expect(res.status).toBe(200)
+      expect(calls[0].url).toBe('https://api.openai.com/v1/embeddings')
+    })
+
+    test('OpenAI endpoints other than embeddings are refused before the key is attached', async () => {
+      process.env.OPENAI_API_KEY = 'sk-openai-real'
+      const calls: any[] = []
+      globalThis.fetch = (async (url: string, init: any) => {
+        calls.push({ url, init })
+        return Response.json({ ok: true })
+      }) as any
+      const app = await makeApp()
+      const token = await makeToken()
+      const cases: Array<[string, string, unknown?]> = [
+        ['POST', '/tools/openai/v1/chat/completions', { model: 'gpt-4o' }],
+        ['POST', '/tools/openai/v1/responses', { model: 'gpt-4o' }],
+        ['POST', '/tools/openai/v1/images/generations', { prompt: 'x' }],
+        ['GET', '/tools/openai/v1/models'],
+        ['GET', '/tools/openai/v1/files'],
+        ['DELETE', '/tools/openai/v1/files/file-1'],
+        ['POST', '/tools/openai/v1/embeddings', { model: 'gpt-4o', input: 'x' }],
+      ]
+      for (const [method, path, body] of cases) {
+        const res = await app.request(path, {
+          method,
+          headers: { authorization: `Bearer ${token}` },
+          body: body ? JSON.stringify(body) : undefined,
+        })
+        expect([400, 403]).toContain(res.status)
+      }
+      expect(calls).toHaveLength(0)
     })
   })
 
@@ -780,6 +838,150 @@ describe('Tools Proxy', () => {
       expect(getSocialContentProviderMock).not.toHaveBeenCalled()
       expect(checkUsageBalanceMock).not.toHaveBeenCalled()
       expect(consumeUsageMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('Composio scoping', () => {
+    const ME = 'shogo_user-1_workspace-1'
+    const ME_PROJECT = 'shogo_user-1_workspace-1_project-1'
+    const OTHER_PROJECT_SAME_WS = 'shogo_user-1_workspace-1_project-2'
+    const OTHER_TENANT = 'shogo_user-9_workspace-9'
+    const OTHER_TENANT_PROJECT = 'shogo_user-9_workspace-9_project-9'
+
+    function recordUpstream(responses: Record<string, unknown> = {}) {
+      const calls: Array<{ url: string; init: any }> = []
+      globalThis.fetch = (async (url: string, init: any) => {
+        calls.push({ url, init })
+        for (const [needle, body] of Object.entries(responses)) {
+          if (url.includes(needle)) return Response.json(body)
+        }
+        return Response.json({ ok: true })
+      }) as any
+      return calls
+    }
+
+    async function send(token: string, method: string, path: string, body?: unknown) {
+      const app = await makeApp()
+      return app.request(path, {
+        method,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+    }
+
+    test('connected-account listing is limited to the caller\'s own Composio ids', async () => {
+      process.env.COMPOSIO_API_KEY = 'real-composio-key'
+      const calls = recordUpstream()
+      const token = await makeToken()
+
+      const mine = await send(token, 'GET', `/tools/composio/api/v3.1/connected_accounts?toolkit_slugs=gmail&user_ids=${ME}%2C${ME_PROJECT}`)
+      expect(mine.status).toBe(200)
+      const forwarded = new URL(calls[0].url)
+      expect(forwarded.searchParams.get('user_ids')).toBe(`${ME},${ME_PROJECT}`)
+      expect(forwarded.searchParams.get('toolkit_slugs')).toBe('gmail')
+
+      const unfiltered = await send(token, 'GET', '/tools/composio/api/v3/connected_accounts?limit=100')
+      expect(unfiltered.status).toBe(400)
+      const otherTenant = await send(token, 'GET', `/tools/composio/api/v3.1/connected_accounts?user_ids=${ME},${OTHER_TENANT}`)
+      expect(otherTenant.status).toBe(403)
+      const otherProject = await send(token, 'GET', `/tools/composio/api/v3.1/connected_accounts?user_ids=${OTHER_PROJECT_SAME_WS}`)
+      expect(otherProject.status).toBe(403)
+      const aliasFilter = await send(token, 'GET', `/tools/composio/api/v3.1/connected_accounts?user_ids=${ME}&entity_id=${OTHER_TENANT}`)
+      expect(aliasFilter.status).toBe(400)
+      expect(calls).toHaveLength(1)
+    })
+
+    test('tool execution only runs as the caller\'s own Composio id and connected accounts', async () => {
+      process.env.COMPOSIO_API_KEY = 'real-composio-key'
+      const calls = recordUpstream({
+        '/connected_accounts/ca_mine': { user_id: ME },
+        '/connected_accounts/ca_theirs': { user_id: OTHER_TENANT },
+      })
+      const token = await makeToken()
+      const path = '/tools/composio/api/v3.1/tools/execute/GMAIL_SEND_EMAIL'
+
+      expect((await send(token, 'POST', path, { user_id: ME, arguments: {}, version: 'latest' })).status).toBe(200)
+      expect(JSON.parse(calls[0].init.body)).toEqual({ user_id: ME, arguments: {}, version: 'latest' })
+      expect((await send(token, 'POST', path, { user_id: OTHER_TENANT, arguments: {} })).status).toBe(403)
+      expect((await send(token, 'POST', path, { user_id: OTHER_TENANT_PROJECT, arguments: {} })).status).toBe(403)
+      expect((await send(token, 'POST', path, { arguments: {} })).status).toBe(403)
+      expect((await send(token, 'POST', path, { user_id: ME, entity_id: OTHER_TENANT, arguments: {} })).status).toBe(400)
+
+      const before = calls.length
+      expect((await send(token, 'POST', path, { user_id: ME, connected_account_id: 'ca_theirs', arguments: {} })).status).toBe(403)
+      expect(calls.slice(before).every((c) => !c.url.includes('/tools/execute/'))).toBe(true)
+      expect((await send(token, 'POST', path, { user_id: ME, connected_account_id: 'ca_mine', arguments: {} })).status).toBe(200)
+    })
+
+    test('Tool Router sessions and connect links are tied to the caller\'s Composio id', async () => {
+      process.env.COMPOSIO_API_KEY = 'real-composio-key'
+      const calls = recordUpstream({
+        '/tool_router/session/trs_mine': { config: { user_id: ME } },
+        '/tool_router/session/trs_theirs': { config: { user_id: OTHER_TENANT } },
+      })
+      const token = await makeToken()
+
+      expect((await send(token, 'POST', '/tools/composio/api/v3.1/tool_router/session', { user_id: ME, manage_connections: true })).status).toBe(200)
+      expect((await send(token, 'POST', '/tools/composio/api/v3.1/tool_router/session', { user_id: OTHER_TENANT })).status).toBe(403)
+      expect((await send(token, 'POST', '/tools/composio/api/v3.1/tool_router/session/trs_mine/link', { toolkit: 'gmail', callback_url: 'https://cb' })).status).toBe(200)
+      expect((await send(token, 'POST', '/tools/composio/api/v3.1/tool_router/session/trs_theirs/link', { toolkit: 'gmail' })).status).toBe(403)
+      expect(calls.filter((c) => c.init.method === 'POST')).toHaveLength(2)
+    })
+
+    test('catalog reads pass; every other Composio endpoint is refused', async () => {
+      process.env.COMPOSIO_API_KEY = 'real-composio-key'
+      const calls = recordUpstream()
+      const token = await makeToken()
+
+      for (const path of [
+        '/tools/composio/api/v3.1/toolkits',
+        '/tools/composio/api/v3/tools?toolkit_slug=gmail&limit=100',
+        '/tools/composio/api/v3.1/tools/GMAIL_SEND_EMAIL?toolkit_versions=latest',
+      ]) {
+        expect((await send(token, 'GET', path)).status).toBe(200)
+      }
+      expect((await send(token, 'POST', '/tools/composio/api/v3.1/files/upload/request', { filename: 'a.txt' })).status).toBe(200)
+      const allowedCalls = calls.length
+
+      for (const [method, path] of [
+        ['GET', '/tools/composio/api/v3.1/connected_accounts/ca_theirs'],
+        ['DELETE', '/tools/composio/api/v3.1/connected_accounts/ca_theirs'],
+        ['PATCH', '/tools/composio/api/v3.1/connected_accounts/ca_theirs'],
+        ['POST', '/tools/composio/api/v3.1/connected_accounts'],
+        ['GET', '/tools/composio/api/v3.1/auth_configs'],
+        ['POST', '/tools/composio/api/v3.1/tool_router/session/trs_theirs/execute'],
+        ['POST', '/tools/composio/api/v3.1/tools/execute/proxy'],
+        ['GET', '/tools/composio/api/v1/connectedAccounts'],
+        ['GET', '/tools/composio/api/v3.1/triggers'],
+      ] as const) {
+        const res = await send(token, method, path, method === 'GET' ? undefined : {})
+        expect([400, 403]).toContain(res.status)
+      }
+      expect(calls).toHaveLength(allowedCalls)
+    })
+
+    test('workspace API keys may use any project in their own workspace, never another workspace', async () => {
+      resolveApiKeyMock.mockImplementation(async () => ({ workspaceId: 'w-77', userId: 'u-77' }) as any)
+      process.env.COMPOSIO_API_KEY = 'real-composio-key'
+      recordUpstream()
+      const path = '/tools/composio/api/v3.1/tools/execute/GMAIL_SEND_EMAIL'
+      const key = 'shogo_sk_validkey'
+
+      expect((await send(key, 'POST', path, { user_id: 'shogo_u-77_w-77', arguments: {} })).status).toBe(200)
+      expect((await send(key, 'POST', path, { user_id: 'shogo_u-77_w-77_p-77', arguments: {} })).status).toBe(200)
+      expect((await send(key, 'POST', path, { user_id: 'shogo_u-77_p-77', arguments: {} })).status).toBe(200)
+      expect((await send(key, 'POST', path, { user_id: 'shogo_u-77_w-77_project-1', arguments: {} })).status).toBe(403)
+      expect((await send(key, 'POST', path, { user_id: 'shogo_u-77_workspace-1', arguments: {} })).status).toBe(403)
+    })
+
+    test('Serper only forwards its search types', async () => {
+      process.env.SERPER_API_KEY = 'serper-key'
+      const calls = recordUpstream()
+      const token = await makeToken()
+      expect((await send(token, 'POST', '/tools/serper/news', { q: 'agents' })).status).toBe(200)
+      expect((await send(token, 'GET', '/tools/serper/account')).status).toBe(403)
+      expect([403, 404]).toContain((await send(token, 'POST', '/tools/serper/../account', {})).status)
+      expect(calls).toHaveLength(1)
     })
   })
 })
