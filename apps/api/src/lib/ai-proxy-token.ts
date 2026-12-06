@@ -22,6 +22,8 @@
  *   if (!payload) { // unauthorized }
  */
 
+import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from './system-proxy-ids'
+
 // =============================================================================
 // Configuration
 // =============================================================================
@@ -49,6 +51,48 @@ function getProxySecret(): string {
 
   console.warn('[AI Proxy Token] WARNING: No signing secret set, using development-only fallback')
   return 'shogo-dev-only-ai-proxy-secret'
+}
+
+/**
+ * Longest lifetime a server token may have. The API re-mints it well inside
+ * this window, so a copy that escapes the process stops working within hours
+ * instead of a week.
+ */
+export const MAX_SYSTEM_TOKEN_LIFETIME_SEC = 2 * 60 * 60
+
+/** Any token that names the system sentinel in either field is a server token. */
+function claimsSystemScope(payload: { projectId?: unknown; workspaceId?: unknown }): boolean {
+  return payload.projectId === SYSTEM_PROJECT_ID || payload.workspaceId === SYSTEM_WORKSPACE_ID
+}
+
+/**
+ * Key for server tokens, kept apart from the key that signs every project,
+ * workspace and pod token. `AI_PROXY_SYSTEM_SECRET` sets it; otherwise it is
+ * derived from the proxy secret under its own label. Either way a server token
+ * signed with the plain proxy secret (every one minted before this key
+ * existed) no longer verifies, and rotating `AI_PROXY_SYSTEM_SECRET` revokes
+ * server tokens without touching any pod's token.
+ */
+async function getSystemSigningKey(): Promise<string> {
+  const explicit = process.env.AI_PROXY_SYSTEM_SECRET
+  if (explicit) return explicit
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(getProxySecret()),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const derived = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode('shogo-ai-proxy:system-token:v2'),
+  )
+  return base64urlEncode(derived)
+}
+
+async function signingSecretFor(payload: { projectId?: unknown; workspaceId?: unknown }): Promise<string> {
+  return claimsSystemScope(payload) ? getSystemSigningKey() : getProxySecret()
 }
 
 // =============================================================================
@@ -117,6 +161,9 @@ function base64urlDecode(str: string): string {
   return atob(padded)
 }
 
+/** Every proxy token carries exactly this header; anything else is refused. */
+const ENCODED_HEADER = base64urlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
+
 // =============================================================================
 // Token Generation
 // =============================================================================
@@ -136,9 +183,8 @@ export async function generateProxyToken(
   userId?: string,
   expiryMs: number = DEFAULT_EXPIRY_MS
 ): Promise<string> {
-  const secret = getProxySecret()
+  const secret = await signingSecretFor({ projectId, workspaceId })
 
-  const header = { alg: 'HS256', typ: 'JWT' }
   const now = Date.now()
   const payload: ProxyTokenPayload = {
     projectId,
@@ -149,9 +195,8 @@ export async function generateProxyToken(
     exp: Math.floor((now + expiryMs) / 1000),
   }
 
-  const encodedHeader = base64urlEncode(JSON.stringify(header))
   const encodedPayload = base64urlEncode(JSON.stringify(payload))
-  const signingInput = `${encodedHeader}.${encodedPayload}`
+  const signingInput = `${ENCODED_HEADER}.${encodedPayload}`
 
   // Sign with HMAC-SHA256
   const key = await crypto.subtle.importKey(
@@ -185,8 +230,16 @@ export async function verifyProxyToken(token: string): Promise<ProxyTokenPayload
     }
 
     const [encodedHeader, encodedPayload, encodedSignature] = parts
+    if (encodedHeader !== ENCODED_HEADER) {
+      console.log('[AI Proxy Token] Invalid header')
+      return null
+    }
     const signingInput = `${encodedHeader}.${encodedPayload}`
-    const secret = getProxySecret()
+    // The claims pick the key, so they are read before the signature is
+    // checked; nothing else trusts them until it passes.
+    const claimed = JSON.parse(base64urlDecode(encodedPayload)) as Record<string, unknown>
+    if (!claimed || typeof claimed !== 'object') return null
+    const secret = await signingSecretFor(claimed)
 
     // Verify signature
     const key = await crypto.subtle.importKey(
@@ -228,6 +281,14 @@ export async function verifyProxyToken(token: string): Promise<ProxyTokenPayload
     const now = Math.floor(Date.now() / 1000)
     if (payload.exp < now) {
       console.log('[AI Proxy Token] Token expired')
+      return null
+    }
+
+    if (
+      claimsSystemScope(payload) &&
+      (typeof payload.iat !== 'number' || payload.exp - payload.iat > MAX_SYSTEM_TOKEN_LIFETIME_SEC)
+    ) {
+      console.log('[AI Proxy Token] Server token lifetime exceeds the limit')
       return null
     }
 
