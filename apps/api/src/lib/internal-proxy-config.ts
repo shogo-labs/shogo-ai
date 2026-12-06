@@ -33,7 +33,16 @@ export { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID }
 export const TOKEN_EXPIRY_MS = 60 * 60 * 1000 // 1 hour
 export const REFRESH_INTERVAL_MS = 30 * 60 * 1000 // 30 minutes
 
+/**
+ * Re-mint on use when the token has less than this left. Covers a process
+ * whose timer was paused (a desktop that slept through the refresh).
+ */
+export const REFRESH_BEFORE_EXPIRY_MS = 5 * 60 * 1000 // 5 minutes
+
 let refreshTimer: ReturnType<typeof setInterval> | null = null
+/** Expiry of the token this module minted; null when it does not own `AI_PROXY_TOKEN`. */
+let ownedTokenExpiresAt: number | null = null
+let inflightRefresh: Promise<void> | null = null
 
 /**
  * Derive the base URL of the in-process API (which hosts the AI proxy),
@@ -58,11 +67,42 @@ async function mintToken(): Promise<string> {
   )
 }
 
+/** Mint a fresh server token into `AI_PROXY_TOKEN`; concurrent callers share one mint. */
+function refreshOwnedToken(): Promise<void> {
+  if (!inflightRefresh) {
+    inflightRefresh = (async () => {
+      const expiresAt = Date.now() + TOKEN_EXPIRY_MS
+      process.env.AI_PROXY_TOKEN = await mintToken()
+      ownedTokenExpiresAt = expiresAt
+    })().finally(() => {
+      inflightRefresh = null
+    })
+  }
+  return inflightRefresh
+}
+
+/**
+ * The server's proxy token, re-minted first when it is about to expire.
+ * Read the token through this (not `process.env.AI_PROXY_TOKEN`) right before
+ * a request, so a missed timer tick never sends an expired token. A token set
+ * by an operator is returned unchanged.
+ */
+export async function getFreshInternalProxyToken(): Promise<string | undefined> {
+  if (ownedTokenExpiresAt !== null && Date.now() >= ownedTokenExpiresAt - REFRESH_BEFORE_EXPIRY_MS) {
+    try {
+      await refreshOwnedToken()
+    } catch (err: any) {
+      console.error('[InternalProxy] Failed to refresh server proxy token:', err?.message ?? err)
+    }
+  }
+  return process.env.AI_PROXY_TOKEN
+}
+
 function startRefreshTimer(): void {
   if (refreshTimer) return
   refreshTimer = setInterval(async () => {
     try {
-      process.env.AI_PROXY_TOKEN = await mintToken()
+      await refreshOwnedToken()
       console.log('[InternalProxy] Refreshed server proxy token')
     } catch (err: any) {
       console.error(
@@ -88,7 +128,7 @@ export async function ensureInternalProxyConfig(): Promise<void> {
 
   if (!process.env.AI_PROXY_TOKEN) {
     try {
-      process.env.AI_PROXY_TOKEN = await mintToken()
+      await refreshOwnedToken()
       console.log(
         '[InternalProxy] Minted server proxy token (proxy-jwt) for internal LLM surfaces',
       )
@@ -111,4 +151,6 @@ export function __stopInternalProxyRefreshForTests(): void {
     clearInterval(refreshTimer)
     refreshTimer = null
   }
+  ownedTokenExpiresAt = null
+  inflightRefresh = null
 }
