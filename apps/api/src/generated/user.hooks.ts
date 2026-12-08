@@ -64,7 +64,29 @@ async function isSuperAdmin(ctx: HookContext): Promise<boolean> {
 
 import { sendAccountDeletedEmail } from "../services/email.service"
 
+/** The only User columns a person may change on their own row through this route. */
+export const SELF_EDITABLE_USER_FIELDS: ReadonlySet<string> = new Set([
+  "name",
+  "image",
+  "onboardingCompleted",
+  "onboardingIntent",
+  "buddyLook",
+  "lastSeenAnnouncementVersion",
+  "lifecycleEmailOptOutAt",
+])
+
 export const userHooks: UserHooks = {
+  /** Accounts are created by sign-up; this route is for super admins only. */
+  beforeCreate: async (_input, ctx) => {
+    if (!ctx.userId) {
+      return { ok: false, error: { code: "unauthorized", message: "Authentication required" } }
+    }
+    if (!await isSuperAdmin(ctx)) {
+      return { ok: false, error: { code: "forbidden", message: "Users are created by sign-up" } }
+    }
+    return { ok: true }
+  },
+
   /**
    * Restrict listing users - only return users in shared workspaces.
    * Super admins can see all users.
@@ -163,10 +185,23 @@ export const userHooks: UserHooks = {
       }
     }
 
-    if (id !== userId && !await isSuperAdmin(ctx)) {
+    if (await isSuperAdmin(ctx)) return { ok: true }
+
+    if (id !== userId) {
       return {
         ok: false,
         error: { code: "forbidden", message: "Can only update your own profile" },
+      }
+    }
+
+    // Role, admin scopes, ban state, email and region are set by admin and
+    // auth routes only. Without this, any account could PATCH itself to
+    // super_admin (exploited in production on 2026-11-23).
+    const refused = Object.keys(input ?? {}).filter((key) => !SELF_EDITABLE_USER_FIELDS.has(key))
+    if (refused.length) {
+      return {
+        ok: false,
+        error: { code: "forbidden", message: `These fields cannot be changed here: ${refused.join(", ")}` },
       }
     }
 
