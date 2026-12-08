@@ -273,6 +273,7 @@ import {
 } from './services/project-machine.service'
 import {
   apiAuthGate,
+  allowOnInstanceTunnelHost,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
   isPublicChannelIngressPath,
@@ -820,6 +821,15 @@ const allowedOrigins = getAllowedOrigins()
 // Refused here, before any CORS or CSRF answer, so a request that is not
 // edge-authenticated gets exactly the body an unknown route does and learns
 // nothing about the route existing.
+// The desktop instance-tunnel host routes every path to these pods; it serves
+// the tunnel WebSocket only (SEC-36).
+app.use('*', async (c, next) => {
+  const path = new URL(c.req.url).pathname
+  if (!allowOnInstanceTunnelHost(path, c.req.header('host'))) {
+    return c.text('404 Not Found', 404)
+  }
+  return next()
+})
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname
   if (!allowUserAppProxyRequest(path, c.req.raw.headers)) {

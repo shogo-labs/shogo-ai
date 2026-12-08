@@ -195,9 +195,41 @@ export function isStudioOrApiHost(hostHeader: string | undefined): boolean {
   add(process.env.NEXT_PUBLIC_APP_URL)
   for (const origin of (process.env.ALLOWED_ORIGINS || '').split(',')) add(origin.trim())
   if (platformHosts.has(hostname)) return true
+  if (isInstanceTunnelHost(hostHeader)) return true
   // Sibling hostnames the platform serves from the same origins
   // (`api.shogo.ai`, `eu.studio.shogo.ai`, `studio.staging.shogo.ai`).
   return /^(?:api|studio|eu\.studio)\.[a-z0-9.-]+$/.test(hostname)
+}
+
+/** The only path the desktop instance-tunnel host exists to serve. */
+export const INSTANCE_TUNNEL_WS_PATH = '/api/instances/ws'
+
+/**
+ * True when a `Host` header names the desktop instance-tunnel host
+ * (`tunnel.shogo.ai`, `eu.tunnel.shogo.ai`, `tunnel.staging.shogo.ai`, or the
+ * host of `SHOGO_TUNNEL_WS_URL`). That ingress routes to the API pods with no
+ * path limit, and it is same-site with Studio, so it must serve the tunnel
+ * WebSocket and nothing else (SEC-36).
+ */
+export function isInstanceTunnelHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false
+  const hostname = hostHeader.trim().toLowerCase().replace(/:\d+$/, '')
+  if (!hostname) return false
+  const configured = (process.env.SHOGO_TUNNEL_WS_URL || '').trim()
+  if (configured) {
+    try {
+      if (new URL(configured).hostname.toLowerCase() === hostname) return true
+    } catch {
+      /* not a URL — ignore */
+    }
+  }
+  return /^(?:[a-z0-9-]+\.)?tunnel\.(?:staging\.)?shogo\.ai$/.test(hostname)
+}
+
+/** Whether a request may be served on the instance-tunnel host (SEC-36). */
+export function allowOnInstanceTunnelHost(path: string, hostHeader: string | undefined): boolean {
+  if (!isInstanceTunnelHost(hostHeader)) return true
+  return path === INSTANCE_TUNNEL_WS_PATH
 }
 
 /**
