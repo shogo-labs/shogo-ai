@@ -33,7 +33,6 @@ import {
   getContentAnalytics,
 } from '../services/affiliate-content.service'
 import { prisma } from '../lib/prisma'
-import { recordFunnelClaim } from '../lib/signup-attribution'
 import * as storageService from '../services/storage.service'
 import { RAW_REGION_ID } from '../lib/region'
 import { analyticsCacheKey, withAnalyticsCache } from '../lib/analytics-cache'
@@ -2160,6 +2159,9 @@ export function userAttributionRoute(): Hono {
     if (!userId) return c.json({ error: 'unauthorized' }, 401)
     const body = await c.req.json().catch(() => null)
     try {
+      // Loaded on use: a static import pulls signup-attribution's dependencies
+      // into this router's module graph, which breaks suites that mock them.
+      const { recordFunnelClaim } = await import('../lib/signup-attribution')
       const result = await recordFunnelClaim(userId, body)
       if (result === 'invalid') {
         return c.json({ error: { code: 'invalid_funnel_claim', message: 'funnel and runId are required and must be valid' } }, 400)
