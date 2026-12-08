@@ -60,6 +60,9 @@ function getProxySecret(): string {
  */
 export const MAX_SYSTEM_TOKEN_LIFETIME_SEC = 2 * 60 * 60
 
+/** Longest lifetime any proxy token may carry (runtime pod tokens: 7 days). */
+export const MAX_TOKEN_LIFETIME_SEC = 7 * 24 * 60 * 60
+
 /** Any token that names the system sentinel in either field is a server token. */
 function claimsSystemScope(payload: { projectId?: unknown; workspaceId?: unknown }): boolean {
   return payload.projectId === SYSTEM_PROJECT_ID || payload.workspaceId === SYSTEM_WORKSPACE_ID
@@ -281,6 +284,15 @@ export async function verifyProxyToken(token: string): Promise<ProxyTokenPayload
     const now = Math.floor(Date.now() / 1000)
     if (payload.exp < now) {
       console.log('[AI Proxy Token] Token expired')
+      return null
+    }
+
+    // No token the platform mints lives longer than a week (runtime pods get
+    // 7 days, a user-minted token 24 hours). Anything longer, or with no
+    // issue time, was minted by the pre-SHO-668 anonymous endpoint with a
+    // caller-chosen lifetime and must not keep verifying (SEC-40).
+    if (typeof payload.iat !== 'number' || payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SEC) {
+      console.log('[AI Proxy Token] Token lifetime exceeds the limit')
       return null
     }
 

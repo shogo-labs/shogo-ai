@@ -86,6 +86,27 @@ describe('verifyProxyToken — error paths', () => {
     expect(await verifyProxyToken(token)).toBeNull()
   })
 
+  it('accepts the 7-day runtime pod lifetime', async () => {
+    const token = await generateProxyToken('p', 'w', 'u', 7 * 24 * 60 * 60 * 1000)
+    expect(await verifyProxyToken(token)).not.toBeNull()
+  })
+
+  it('rejects a token whose lifetime is longer than a week (SEC-40)', async () => {
+    const token = await generateProxyToken('p', 'w', 'u', 30 * 24 * 60 * 60 * 1000)
+    expect(await verifyProxyToken(token)).toBeNull()
+  })
+
+  it('rejects a correctly signed token with no issue time (SEC-40)', async () => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+    const realHeader = (await generateProxyToken('p', 'w')).split('.')[0]
+    expect(realHeader).toBe(header)
+    const payload = Buffer.from(
+      JSON.stringify({ projectId: 'p', workspaceId: 'w', type: 'ai-proxy', exp: Math.floor(Date.now() / 1000) + 3600 }),
+    ).toString('base64url')
+    const sig = createHmac('sha256', 'wave2a-test-secret').update(`${header}.${payload}`).digest('base64url')
+    expect(await verifyProxyToken(`${header}.${payload}.${sig}`)).toBeNull()
+  })
+
   it('returns null when the whole token is malformed', async () => {
     expect(await verifyProxyToken('not-a-jwt.not-base64.gibberish')).toBeNull()
   })
