@@ -195,8 +195,7 @@ export const userHooks: UserHooks = {
     }
 
     // Role, admin scopes, ban state, email and region are set by admin and
-    // auth routes only. Without this, any account could PATCH itself to
-    // super_admin (exploited in production on 2026-11-23).
+    // auth routes only.
     const refused = Object.keys(input ?? {}).filter((key) => !SELF_EDITABLE_USER_FIELDS.has(key))
     if (refused.length) {
       return {
