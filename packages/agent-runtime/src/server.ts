@@ -4294,8 +4294,13 @@ app.post('/pool/checkpoint-commit', async (c) => {
   try {
     const result = await gitSyncInstance.checkpoint()
     console.log(
-      `[pool/checkpoint-commit] ${result.committed ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}` : 'working tree already committed'}` +
-        `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
+      `[pool/checkpoint-commit] ${
+        result.skipped
+          ? `skipped (${result.skipped})`
+          : result.committed
+            ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}`
+            : 'working tree already committed'
+      }` + `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
     )
     return c.json({ ok: true, ...result, ...(tmp ? { tmp } : {}) })
   } catch (err: any) {
