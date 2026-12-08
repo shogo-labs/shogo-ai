@@ -123,6 +123,15 @@ export function isPublicChannelIngressPath(path: string): boolean {
   return false
 }
 
+/**
+ * `PUT /api/projects/:projectId/heartbeat/sync`, which authenticates with the
+ * runtime token in-handler. Matched exactly: a suffix match let any route that
+ * ends in `/heartbeat/sync` skip the auth gate (SEC-25).
+ */
+export function isHeartbeatSyncPath(path: string): boolean {
+  return /^\/api\/projects\/[^/]+\/heartbeat\/sync$/.test(path)
+}
+
 // Proxies onto a user's own app server: the public preview
 // (`{id}.preview.<base>` and `{port}--{id}.preview.<base>`, routed here by the
 // preview-router Worker) and a metal published site's `/api/*`. The browser's
@@ -314,7 +323,7 @@ export function isGatePublicPath(path: string): boolean {
   if (isTokenGatedConversationFilePath(path)) return true
   if (isTokenGatedUserAvatarPath(path)) return true
   // Heartbeat sync is called by the runtime with x-runtime-token auth
-  if (path.endsWith('/heartbeat/sync')) return true
+  if (isHeartbeatSyncPath(path)) return true
   // Voice provider webhooks (signature-verified in-handler). These have
   // to bypass session-cookie / API-key auth entirely because the caller
   // is ElevenLabs or Twilio — no Shogo credentials are present.
