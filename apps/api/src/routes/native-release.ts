@@ -65,6 +65,24 @@ export function nativeReleaseRoutes(config: NativeReleaseRoutesConfig): Hono {
     return userId
   }
 
+  /**
+   * Store credentials (signing keystore, ASC/Play keys, Expo token) are the
+   * workspace's release identity: only an owner or admin may save, export or
+   * revoke them (SEC-26). Members still release through them.
+   */
+  async function requireCredentialAdmin(c: any, workspaceId: string): Promise<string | Response> {
+    const userId = await requireMember(c, workspaceId)
+    if (userId instanceof Response) return userId
+    const role = await getWorkspaceRole(workspaceId, userId)
+    if (role !== 'owner' && role !== 'admin') {
+      return c.json(
+        { error: { code: 'forbidden', message: 'Only a workspace owner or admin can manage app store credentials' } },
+        403,
+      )
+    }
+    return userId
+  }
+
   async function requireProject(c: any, projectId: string): Promise<{ workspaceId: string; userId: string } | Response> {
     const project = await db.project.findUnique({ where: { id: projectId }, select: { workspaceId: true } })
     if (!project) return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -82,7 +100,7 @@ export function nativeReleaseRoutes(config: NativeReleaseRoutesConfig): Hono {
 
   router.put('/workspaces/:workspaceId/native/credentials/:kind', async (c) => {
     const workspaceId = c.req.param('workspaceId')
-    const userId = await requireMember(c, workspaceId)
+    const userId = await requireCredentialAdmin(c, workspaceId)
     if (userId instanceof Response) return userId
 
     const kind = c.req.param('kind') as CredentialKind
@@ -116,7 +134,7 @@ export function nativeReleaseRoutes(config: NativeReleaseRoutesConfig): Hono {
 
   router.delete('/workspaces/:workspaceId/native/credentials/:kind', async (c) => {
     const workspaceId = c.req.param('workspaceId')
-    const userId = await requireMember(c, workspaceId)
+    const userId = await requireCredentialAdmin(c, workspaceId)
     if (userId instanceof Response) return userId
     await deleteCredential(workspaceId, c.req.param('kind') as CredentialKind)
     return c.json({ ok: true })
@@ -132,7 +150,7 @@ export function nativeReleaseRoutes(config: NativeReleaseRoutesConfig): Hono {
    */
   router.post('/workspaces/:workspaceId/native/credentials/android_keystore/export', async (c) => {
     const workspaceId = c.req.param('workspaceId')
-    const userId = await requireMember(c, workspaceId)
+    const userId = await requireCredentialAdmin(c, workspaceId)
     if (userId instanceof Response) return userId
 
     const keystore = await readAndroidKeystore(workspaceId)

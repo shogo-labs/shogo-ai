@@ -12,9 +12,11 @@ import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test'
 
 const upsert = mock(() => Promise.resolve({ id: 'attr-1' }))
 const findUnique = mock((): Promise<any> => Promise.resolve(null))
+const updateMany = mock((): Promise<any> => Promise.resolve({ count: 0 }))
+const create = mock((): Promise<any> => Promise.resolve({ id: 'attr-new' }))
 
 mock.module('../prisma', () => ({
-  prisma: { signupAttribution: { upsert, findUnique } },
+  prisma: { signupAttribution: { upsert, findUnique, updateMany, create } },
 }))
 
 const {
@@ -23,12 +25,17 @@ const {
   funnelAttributionFromCookieHeader,
   recordSignupAttribution,
   checkoutAttributionMetadata,
+  recordFunnelClaim,
 } = await import('../signup-attribution')
 
 beforeEach(() => {
   upsert.mockClear()
   findUnique.mockClear()
   findUnique.mockImplementation(() => Promise.resolve(null))
+  updateMany.mockClear()
+  updateMany.mockImplementation(() => Promise.resolve({ count: 0 }))
+  create.mockClear()
+  create.mockImplementation(() => Promise.resolve({ id: 'attr-new' }))
 })
 
 describe('parseUtmCookie', () => {
@@ -614,6 +621,7 @@ describe('checkoutAttributionMetadata', () => {
     posthogDistinctId: 'ph_did_1',
     utmSource: 'meta',
     utmCampaign: 'fun-b',
+    utmContent: 'adstudio_static_04',
     sourceTag: 'facebook-ads',
   }
 
@@ -626,9 +634,11 @@ describe('checkoutAttributionMetadata', () => {
       phDid: 'ph_did_1',
       utmSource: 'meta',
       utmCampaign: 'fun-b',
+      utmContent: 'adstudio_static_04',
       sourceTag: 'facebook-ads',
     })
     expect((findUnique.mock.calls[0]![0] as any).where).toEqual({ userId: 'user-1' })
+    expect((findUnique.mock.calls[0]![0] as any).select.utmContent).toBe(true)
   })
 
   test('a tag that is not a funnel has no `funnel` key', async () => {
@@ -669,5 +679,50 @@ describe('checkoutAttributionMetadata', () => {
 
     findUnique.mockImplementation(() => Promise.reject(new Error('db down')))
     expect(await checkoutAttributionMetadata('user-6')).toEqual({})
+  })
+})
+
+describe('recordFunnelClaim', () => {
+  const claim = { funnel: 'b', runId: 'cmx5tzhi100akohgl1bbtrhjc', phDid: 'ph_gp9ngeky7w' }
+  const saved = { funnel: 'B', funnelRunId: 'cmx5tzhi100akohgl1bbtrhjc', funnelPhDid: 'ph_gp9ngeky7w' }
+
+  test('credits an existing row that has no run yet', async () => {
+    updateMany.mockImplementation(() => Promise.resolve({ count: 1 }))
+
+    expect(await recordFunnelClaim('user-1', claim)).toBe('recorded')
+    expect(updateMany.mock.calls[0]![0]).toEqual({ where: { userId: 'user-1', funnelRunId: null }, data: saved })
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  test('keeps the first claim when the row already names a run', async () => {
+    findUnique.mockImplementation(() => Promise.resolve({ id: 'attr-1' }))
+
+    expect(await recordFunnelClaim('user-2', claim)).toBe('kept')
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  test('creates the row for an account that predates attribution', async () => {
+    expect(await recordFunnelClaim('user-3', { funnel: 'D', runId: 'cmx5tzk0l00apohgl1bxheffz' })).toBe('recorded')
+    expect(create.mock.calls[0]![0]).toEqual({
+      data: { userId: 'user-3', funnel: 'D', funnelRunId: 'cmx5tzk0l00apohgl1bxheffz', funnelPhDid: null },
+    })
+  })
+
+  test('a sign-up write that wins the race keeps its row', async () => {
+    create.mockImplementation(() => Promise.reject(Object.assign(new Error('unique'), { code: 'P2002' })))
+    expect(await recordFunnelClaim('user-4', claim)).toBe('kept')
+  })
+
+  test('other database errors are not swallowed', async () => {
+    create.mockImplementation(() => Promise.reject(new Error('db down')))
+    await expect(recordFunnelClaim('user-5', claim)).rejects.toThrow('db down')
+  })
+
+  test('an invalid claim writes nothing', async () => {
+    for (const bad of [null, {}, { funnel: 'Z', runId: claim.runId }, { funnel: 'B', runId: 'not-a-cuid' }, { funnel: 'B' }]) {
+      expect(await recordFunnelClaim('user-6', bad)).toBe('invalid')
+    }
+    expect(updateMany).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
   })
 })
