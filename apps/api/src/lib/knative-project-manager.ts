@@ -278,6 +278,38 @@ function getCoreApi(): k8s.CoreV1Api {
   return k8sCoreApi
 }
 
+/** Per-service Secret holding a published server's runtime credentials (SEC-2). */
+export function publishedRuntimeSecretName(serviceName: string): string {
+  return `${serviceName}-runtime`
+}
+
+/**
+ * Create or replace an Opaque Secret. Credentials go here and reach the pod
+ * through `secretKeyRef`, never as literal env values in the ksvc spec (where
+ * anyone who can read Deployments/ksvcs sees them).
+ */
+async function upsertOpaqueSecret(
+  namespace: string,
+  name: string,
+  data: Record<string, string>,
+  labels: Record<string, string>,
+): Promise<void> {
+  const api = getCoreApi()
+  const body: k8s.V1Secret = {
+    apiVersion: 'v1',
+    kind: 'Secret',
+    metadata: { name, namespace, labels },
+    type: 'Opaque',
+    stringData: data,
+  }
+  try {
+    await api.createNamespacedSecret({ namespace, body })
+  } catch (err: any) {
+    if (!isK8sAlreadyExists(err)) throw err
+    await api.replaceNamespacedSecret({ name, namespace, body })
+  }
+}
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -2225,6 +2257,7 @@ export class KnativeProjectManager {
     // (restoreRepoFromStore) and persists it — both need the in-cluster API
     // root. Without SHOGO_API_URL the git_only durable path is skipped.
     env.push({ name: "SHOGO_API_URL", value: apiUrl })
+    const runtimeSecrets: Record<string, string> = {}
     try {
       const { prisma } = await import('./prisma')
       const project = await prisma.project.findUnique({
@@ -2233,21 +2266,32 @@ export class KnativeProjectManager {
       }) as ({ workspaceId: string | null }) | null
       const { getProjectOwnerUserId } = await import('./project-user-context')
       const ownerUserId = await getProjectOwnerUserId(projectId)
-      const proxyToken = await generateProxyToken(
+      runtimeSecrets.AI_PROXY_TOKEN = await generateProxyToken(
         projectId,
         project?.workspaceId ?? 'local-dev',
         ownerUserId,
         7 * 24 * 60 * 60 * 1000,
       )
-      env.push({ name: "AI_PROXY_TOKEN", value: proxyToken })
     } catch (err: any) {
       console.warn(`[KnativeProjectManager] published-server: AI proxy token gen failed for ${projectId}:`, err.message)
     }
 
     // Per-project runtime capability tokens (the SDK in server.tsx auto-detects these).
     const { deriveRuntimeToken, deriveWebhookToken } = await import('./runtime-token')
-    env.push({ name: "RUNTIME_AUTH_SECRET", value: deriveRuntimeToken(projectId) })
-    env.push({ name: "WEBHOOK_TOKEN", value: deriveWebhookToken(projectId) })
+    runtimeSecrets.RUNTIME_AUTH_SECRET = deriveRuntimeToken(projectId)
+    runtimeSecrets.WEBHOOK_TOKEN = deriveWebhookToken(projectId)
+
+    // The credentials live in a per-service Secret and reach the pod through
+    // secretKeyRef, so the ksvc/Deployment spec carries no secret values (SEC-2).
+    const runtimeSecretName = publishedRuntimeSecretName(serviceName)
+    await upsertOpaqueSecret(this.namespace, runtimeSecretName, runtimeSecrets, {
+      'app.kubernetes.io/part-of': 'shogo',
+      'shogo.io/project': projectId,
+      'shogo.io/component': 'published-runtime-credentials',
+    })
+    for (const key of Object.keys(runtimeSecrets)) {
+      env.push({ name: key, valueFrom: { secretKeyRef: { name: runtimeSecretName, key } } })
+    }
 
     // S3 for source hydration (durable git repo lives in the workspaces bucket).
     if (this.s3WorkspacesBucket) {
@@ -2694,6 +2738,15 @@ export class KnativeProjectManager {
         name: serviceName,
       })
       console.log(`[KnativeProjectManager] Deleted published service ${serviceName}`)
+    } catch (err: any) {
+      if (!isK8sNotFound(err)) throw err
+    }
+
+    try {
+      await getCoreApi().deleteNamespacedSecret({
+        name: publishedRuntimeSecretName(serviceName),
+        namespace: this.namespace,
+      })
     } catch (err: any) {
       if (!isK8sNotFound(err)) throw err
     }
