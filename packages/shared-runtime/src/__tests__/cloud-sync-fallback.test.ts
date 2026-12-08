@@ -93,6 +93,10 @@ let TEST_DIR: string
 beforeEach(() => {
   TEST_DIR = join(tmpdir(), `cloud-sync-fallback-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
   mkdirSync(TEST_DIR, { recursive: true })
+  // A workspace root is a git repo in production; without one the sync has
+  // nothing to commit and skips before it stages anything, so a fake `spawnGit`
+  // that answers "push failed" would never be consulted.
+  mkdirSync(join(TEST_DIR, '.git'), { recursive: true })
   writeFileSync(join(TEST_DIR, 'main.ts'), 'export const main = 1\n')
   s3Store.clear()
 })
