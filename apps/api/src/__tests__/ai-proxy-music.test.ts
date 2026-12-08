@@ -283,6 +283,33 @@ describe('POST /ai/v1/music/generations — generation', () => {
     })
   })
 
+  test('drops undocumented Interactions fields such as tools (SEC-16)', async () => {
+    let wire: any
+    on(INTERACTIONS, (_url, init) => {
+      wire = JSON.parse(String(init?.body))
+      return json(interaction())
+    })
+
+    await generate({
+      prompt: 'a sea shanty',
+      model: 'lyria-3.5',
+      options: {
+        tools: [{ google_search: {} }],
+        previous_interaction_id: 'someone-elses',
+        store: true,
+        background: true,
+        agent: 'x',
+        generation_config: { temperature: 0.7 },
+      },
+    })
+
+    expect(wire).toEqual({
+      generation_config: { temperature: 0.7 },
+      model: 'lyria-3.5',
+      input: 'a sea shanty',
+    })
+  })
+
   test('custom lyrics and instrumental are written into the prompt Lyria reads', async () => {
     const wires: any[] = []
     on(INTERACTIONS, (_url, init) => {
