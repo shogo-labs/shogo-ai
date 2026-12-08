@@ -33,6 +33,7 @@ import {
   getContentAnalytics,
 } from '../services/affiliate-content.service'
 import { prisma } from '../lib/prisma'
+import { recordFunnelClaim } from '../lib/signup-attribution'
 import * as storageService from '../services/storage.service'
 import { RAW_REGION_ID } from '../lib/region'
 import { analyticsCacheKey, withAnalyticsCache } from '../lib/analytics-cache'
@@ -2148,6 +2149,25 @@ export function userAttributionRoute(): Hono {
     } catch (error: any) {
       console.error('[Attribution] Error:', error)
       return c.json({ error: { code: 'attribution_failed', message: error.message } }, 500)
+    }
+  })
+
+  // A funnel claim opened by someone who is already signed in (SHO-683
+  // follow-up). Sign-up reads the claim cookie only when an account is
+  // created, so existing accounts were never credited to the funnel.
+  router.post('/users/me/funnel-claim', async (c) => {
+    const userId = c.get('auth')?.userId
+    if (!userId) return c.json({ error: 'unauthorized' }, 401)
+    const body = await c.req.json().catch(() => null)
+    try {
+      const result = await recordFunnelClaim(userId, body)
+      if (result === 'invalid') {
+        return c.json({ error: { code: 'invalid_funnel_claim', message: 'funnel and runId are required and must be valid' } }, 400)
+      }
+      return c.json({ ok: true, result })
+    } catch (error: any) {
+      console.error('[Attribution] funnel claim failed:', error)
+      return c.json({ error: { code: 'funnel_claim_failed', message: error.message } }, 500)
     }
   })
 
