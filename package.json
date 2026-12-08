@@ -11,7 +11,8 @@
     "apps/shogo-ide"
   ],
   "overrides": {
-    "react-native-css-interop": "0.2.2"
+    "react-native-css-interop": "0.2.2",
+    "next": "^16.5.1"
   },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || exit 0",
