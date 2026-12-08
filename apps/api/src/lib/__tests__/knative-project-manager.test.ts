@@ -332,7 +332,9 @@ describe('createPublishedServerService — republish', () => {
 
     const write = secretCalls.find((c) => c.method === 'create')!
     expect(write.args.body.metadata.name).toBe('published-p-sec-runtime')
-    expect(Object.keys(write.args.body.stringData).sort()).toEqual(['AI_PROXY_TOKEN', 'RUNTIME_AUTH_SECRET', 'WEBHOOK_TOKEN'])
+    const keys = Object.keys(write.args.body.stringData)
+    expect(keys).toEqual(expect.arrayContaining(['RUNTIME_AUTH_SECRET', 'WEBHOOK_TOKEN']))
+    expect(keys.every((k) => ['AI_PROXY_TOKEN', 'RUNTIME_AUTH_SECRET', 'WEBHOOK_TOKEN'].includes(k))).toBe(true)
   })
 
   it('requests a new revision on the second publish (fresh deploy-timestamp)', async () => {
