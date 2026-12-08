@@ -267,6 +267,46 @@ export class SqliteSnapshotError extends Error {
   }
 }
 
+/**
+ * The HTTP answer for a failed data export: 422 when the guest knows the
+ * failure is permanent, 500 when it is anything else.
+ *
+ * The host needs no change for this — `exportError` reads `{ error, code }` out
+ * of any non-2xx reply and `fetchDataExport` only special-cases 304/204/404 —
+ * but a 500 said "transient" about the one failure that never heals. A database
+ * that cannot be `VACUUM INTO`d needs a fixed guest or a human, and saying so
+ * with a 4xx is what lets anything in front of it (a proxy, an operator reading
+ * the status page, a future caller) tell the two apart without parsing SQLite
+ * text (SHO-541).
+ *
+ * A pure function so the decision is testable without a server or a database.
+ */
+export function dataExportFailure(err: unknown): {
+  status: 422 | 500
+  body: { error: string; code: string; attempts?: Array<{ reader: string; message: string }> }
+} {
+  const e = err as { code?: unknown; message?: unknown; attempts?: unknown }
+  const message = String(e?.message ?? err ?? 'export failed')
+  if (e?.code === 'sqlite_snapshot_failed') {
+    // What each reader said, bounded: this body lands in the host's journal and
+    // on a VM status line, not in a log file with a rotator.
+    const attempts = Array.isArray(e.attempts)
+      ? (e.attempts as Array<{ reader?: unknown; message?: unknown }>).slice(0, 4).map((a) => ({
+          reader: String(a?.reader ?? '').slice(0, 200),
+          message: String(a?.message ?? '').slice(0, 200),
+        }))
+      : []
+    return {
+      status: 422,
+      body: { error: message, code: 'sqlite_snapshot_failed', ...(attempts.length ? { attempts } : {}) },
+    }
+  }
+  return {
+    status: 500,
+    body: { error: message, code: typeof e?.code === 'string' ? e.code : 'export_failed' },
+  }
+}
+
 /** `VACUUM INTO` `srcPath` → `destPath`. `destPath` must not exist. */
 function vacuumInto(srcPath: string, destPath: string): void {
   const src = openForSnapshot(srcPath)
