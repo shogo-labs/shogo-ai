@@ -22,7 +22,7 @@ import { join } from 'path'
 import { config } from './config'
 import { LiveRegistry, type LiveVmEntry } from './live-registry'
 import { memoryBody, quarantinedCopy, type QuarantineState } from './quarantine'
-import { MetalWarmPool, ROTATE_BLOCKED_RETRY_MS, RepoBundleLfsPendingError, RepoCorruptError, type AssignedVm, type RepoExport } from './pool'
+import { MetalWarmPool, ROTATE_BLOCKED_RETRY_MS, ROTATE_RETRY_MS, RepoBundleLfsPendingError, RepoCorruptError, type AssignedVm, type RepoExport } from './pool'
 import type { FirecrackerVMManager, FcVmHandle } from './firecracker-vm-manager'
 import type { SnapshotStore } from './snapshot-store'
 
@@ -263,6 +263,66 @@ describe('SHO-584 · a corrupt .git is permanent, not retryable', () => {
       guest.stop(true)
     }
   })
+  test('the identical-failure streak survives an agent restart (adopt keeps rotationFailure)', async () => {
+    // The streak is what escalates a rotation nobody can complete. Losing it on
+    // every deploy would restart the count at 1 — ~12 restarts a day is enough
+    // for a VM that never rotates to never reach the limit.
+    const cfg = makeCfg({ rolloutIdleMs: 60_000, rolloutDeadlineMs: 24 * 3_600_000 })
+    const reg = new LiveRegistry(cfg.runDir)
+    const child = Bun.spawn(['sleep', '30'])
+    const guest = Bun.serve({ port: 0, fetch: () => Response.json({}) })
+    const sock = join(cfg.runDir, 'p1.sock')
+    writeFileSync(sock, '')
+    reg.put({
+      projectId: 'p1',
+      vmId: 'fcvm-p1',
+      pid: child.pid,
+      guestIp: '127.0.0.1',
+      agentUrl: `http://localhost:${guest.port}`,
+      socketPath: sock,
+      serialLog: join(cfg.runDir, 'p1.serial'),
+      net: { tap: 'fctap0', guestIp: '127.0.0.1' } as any,
+      rootfs: join(cfg.runDir, 'p1.rootfs.ext4'),
+      vcpus: 2,
+      memoryMB: 4096,
+      assignedAt: 1000,
+      lastTouchedAt: 2000,
+      bootRootfsIdentity: 'a-superseded-image',
+      openState: 'ready',
+      rotationFailure: { step: 'source', detail: 'S3 503', since: 1, attempts: 4 },
+      v: 1,
+    } as LiveVmEntry)
+
+    const fakeMgr = {
+      adoptVM: () => {},
+      reapHostOrphans: () => 0,
+      procCount: () => 0,
+    } as unknown as FirecrackerVMManager
+    const pool = new TestPool(fakeMgr, cfg as any, { kind: 'none' } as unknown as SnapshotStore)
+    try {
+      await pool.adopt()
+      const adopted = pool.getAssigned('p1')
+      expect(adopted?.rotationFailure?.attempts).toBe(4)
+      expect(adopted?.rotationFailure?.step).toBe('source')
+
+      // Two more of the SAME failure finish the streak: 5, then 6 blocks.
+      pool.source = new Error('S3 503')
+      const t0 = Date.now() + 120_000
+      await pool.rotateStale(t0)
+      expect(adopted?.rotationFailure?.attempts).toBe(5)
+      expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+
+      const second = t0 + ROTATE_RETRY_MS
+      await pool.rotateStale(second)
+      expect(adopted?.rotationFailure?.attempts).toBe(6)
+      expect(pool.getProjectStatus('p1').rotationBlocked?.code).toBe('stale_rootfs_blocked')
+      expect(adopted?.rotateRetryAt).toBe(second + ROTATE_BLOCKED_RETRY_MS)
+    } finally {
+      child.kill('SIGKILL')
+      guest.stop(true)
+    }
+  })
+
   test('a corrupt .git reported on the tarball endpoint is classified there too', async () => {
     // The bundle endpoint is not the only export path: a project with no
     // manifest on a legacy guest still exports through `/pool/export-repo`, and
