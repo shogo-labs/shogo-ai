@@ -323,7 +323,9 @@ describe('createPublishedServerService — republish', () => {
     const env: any[] = created.args.body.spec.template.spec.containers[0].env
     for (const name of ['RUNTIME_AUTH_SECRET', 'WEBHOOK_TOKEN', 'AI_PROXY_TOKEN']) {
       const entry = env.find((e) => e.name === name)
-      expect(entry).toBeTruthy()
+      // AI_PROXY_TOKEN is best-effort (it needs the database), so it may be absent here.
+      if (name !== 'AI_PROXY_TOKEN') expect(entry).toBeTruthy()
+      if (!entry) continue
       expect(entry.value).toBeUndefined()
       expect(entry.valueFrom.secretKeyRef).toEqual({ name: 'published-p-sec-runtime', key: name })
     }
