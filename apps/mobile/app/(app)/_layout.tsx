@@ -36,6 +36,7 @@ import {
 import { api, API_URL, createHttpClient } from "../../lib/api";
 import {
   discardPendingSignupAttribution,
+  flushFunnelClaim,
   flushSignupAttribution,
   getPendingSignupAttribution,
   shouldRecordSignupAttribution,
@@ -474,6 +475,20 @@ function AppLayoutInner() {
       if (hasWindowEvents) window.removeEventListener("focus", onFocus);
     };
   }, [localMode, isAuthenticated, workspaces]);
+
+  // A funnel claim link opened while signed in, or a sign-up whose request
+  // did not carry the claim cookie: credit the account to that funnel run.
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) return;
+    const userId = user.id;
+    // Next tick: the root layout's effect writes the claim cookie, and a
+    // parent's effects run after this child's in the same commit.
+    const timer = setTimeout(() => {
+      const http = createHttpClient();
+      void flushFunnelClaim(userId, (body) => api.postFunnelClaim(http, body)).catch(() => {});
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, user?.id]);
 
   useEffect(() => {
     if (!isAuthenticated || !user) return;
