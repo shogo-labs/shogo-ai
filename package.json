@@ -15,8 +15,7 @@
     "axios": "^1.16.0",
     "basic-ftp": "^5.2.0",
     "protobufjs": "^7.5.5",
-    "proxy-addr": "^2.0.8",
-    "isomorphic-fetch/node-fetch": "^2.6.7"
+    "proxy-addr": "^2.0.8"
   },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || exit 0",
