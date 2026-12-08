@@ -432,6 +432,13 @@ async function sendDeferredSignupOnboarding(userId: string): Promise<void> {
   )
 }
 
+/** OTP password-reset routes the emailOTP plugin mounts; disabled (SEC-37). */
+export const EMAIL_OTP_RESET_PATHS = [
+  "/email-otp/request-password-reset",
+  "/forget-password/email-otp",
+  "/email-otp/reset-password",
+] as const
+
 /**
  * Passwordless email sign-in (SHO-613).
  *
@@ -748,6 +755,11 @@ export const auth = betterAuth({
   },
 
   plugins: [expo(), expoAuthorizationProxyGuard, projectAuthPlugin, signupRateLimitPlugin, deviceIdCookiePlugin, emailOtpPlugin],
+
+  // emailOTP also mounts an OTP password-reset flow. Shogo resets passwords
+  // through the emailed link only; these routes sat outside the SHO-416
+  // per-address limits and let anyone mail codes to any address (SEC-37).
+  disabledPaths: [...EMAIL_OTP_RESET_PATHS],
 
   rateLimit: {
     window: 60,
