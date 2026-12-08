@@ -71,12 +71,28 @@ const fakeCustomApi = {
 
 class FakeCustomObjectsApi {}
 class FakeCoreV1Api {}
+const secretCalls: Array<{ method: string; args: any }> = []
+const fakeCoreApi = {
+  async createNamespacedSecret(args: any) {
+    secretCalls.push({ method: 'create', args })
+    return args.body
+  },
+  async replaceNamespacedSecret(args: any) {
+    secretCalls.push({ method: 'replace', args })
+    return args.body
+  },
+  async deleteNamespacedSecret(args: any) {
+    secretCalls.push({ method: 'delete', args })
+    return {}
+  },
+}
 
 class FakeKubeConfig {
   loadFromDefault() {}
   loadFromOptions(_o: any) {}
   makeApiClient(cls: any) {
     if (cls === FakeCustomObjectsApi) return fakeCustomApi
+    if (cls === FakeCoreV1Api) return fakeCoreApi
     return new (class {})()
   }
   getCurrentCluster() { return { server: 'https://fake-cluster.example.com' } }
@@ -296,6 +312,25 @@ describe('createPublishedServerService — republish', () => {
 
     // The broken fallback PUT is gone.
     expect(apiCalls.some((c) => c.method === 'replace')).toBe(false)
+  })
+
+  it('keeps runtime credentials in a Secret, never as literal env values (SEC-2)', async () => {
+    secretCalls.length = 0
+    const m = km.getKnativeProjectManager()
+    await m.createPublishedServerService('p-sec', 'sec')
+
+    const created = apiCalls.find((c) => c.method === 'create' && c.args.body?.metadata?.name === 'published-p-sec')!
+    const env: any[] = created.args.body.spec.template.spec.containers[0].env
+    for (const name of ['RUNTIME_AUTH_SECRET', 'WEBHOOK_TOKEN', 'AI_PROXY_TOKEN']) {
+      const entry = env.find((e) => e.name === name)
+      expect(entry).toBeTruthy()
+      expect(entry.value).toBeUndefined()
+      expect(entry.valueFrom.secretKeyRef).toEqual({ name: 'published-p-sec-runtime', key: name })
+    }
+
+    const write = secretCalls.find((c) => c.method === 'create')!
+    expect(write.args.body.metadata.name).toBe('published-p-sec-runtime')
+    expect(Object.keys(write.args.body.stringData).sort()).toEqual(['AI_PROXY_TOKEN', 'RUNTIME_AUTH_SECRET', 'WEBHOOK_TOKEN'])
   })
 
   it('requests a new revision on the second publish (fresh deploy-timestamp)', async () => {
