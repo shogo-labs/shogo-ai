@@ -177,6 +177,28 @@ export function readFunnelAttributionCookie(): FunnelAttribution | null {
   return deserializeFunnelAttribution(readCookie(FUNNEL_ATTRIBUTION_COOKIE))
 }
 
+/** `<userId>:<runId>` of the funnel claim already sent for this browser. */
+const FUNNEL_CLAIM_SENT_KEY = 'shogo_funnel_claim_sent'
+
+/**
+ * Send this browser's funnel claim for the signed-in account, once per
+ * account and run. Sign-up only reads the claim cookie when an account is
+ * created, so someone who already had an account was never credited.
+ * The server keeps the first claim, so a repeat is harmless.
+ */
+export async function flushFunnelClaim(
+  userId: string,
+  post: (body: { funnel: string; runId: string; phDid?: string }) => Promise<void>,
+): Promise<boolean> {
+  const claim = readFunnelAttributionCookie()
+  if (!claim || !userId) return false
+  const marker = `${userId}:${claim.runId}`
+  if (safeGetItem(FUNNEL_CLAIM_SENT_KEY) === marker) return false
+  await post({ funnel: claim.funnel, runId: claim.runId, ...(claim.phDid ? { phDid: claim.phDid } : {}) })
+  safeSetItem(FUNNEL_CLAIM_SENT_KEY, marker)
+  return true
+}
+
 /** Preserve the first valid funnel claim; later navigation must not replace its run id. */
 export function writeFunnelAttributionCookie(data: FunnelAttribution | null, now = Date.now()): void {
   if (!isWeb() || !data || readFunnelAttributionCookie()) return

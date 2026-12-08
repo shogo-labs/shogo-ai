@@ -2536,8 +2536,10 @@ export class KnativeProjectManager {
   async syncPublishedCustomDomainMappings(subdomain: string, projectId: string): Promise<void> {
     try {
       const { prisma } = await import('./prisma')
+      // Only verified hostnames: a pending row is a claim nobody has proven
+      // yet, and mapping it would route that host to this app (SEC-23).
       const domains = await prisma.customDomain.findMany({
-        where: { projectId },
+        where: { projectId, status: 'active' },
         select: { hostname: true },
       })
       for (const d of domains) {
@@ -2553,41 +2555,64 @@ export class KnativeProjectManager {
 
   /** Map one custom hostname to the production published service. Idempotent. */
   async createPublishedCustomDomainMapping(hostname: string, subdomain: string, projectId: string): Promise<void> {
-    const api = getCustomApi()
     try {
-      await api.createNamespacedCustomObject({
-        group: KNATIVE_GROUP,
-        version: "v1beta1",
-        namespace: this.namespace,
-        plural: "domainmappings",
-        body: {
-          apiVersion: `${KNATIVE_GROUP}/v1beta1`,
-          kind: "DomainMapping",
-          metadata: {
-            name: hostname,
-            namespace: this.namespace,
-            labels: {
-              "app.kubernetes.io/part-of": "shogo",
-              "shogo.io/project": projectId,
-              // Distinct from `published-domain` so the orphan sweep, which
-              // derives a subdomain from those names, never sees these.
-              "shogo.io/component": "published-custom-domain",
-              "shogo.io/published-subdomain": subdomain,
-            },
-          },
-          spec: {
-            ref: {
-              name: publishedServiceName(projectId, 'production'),
-              kind: "Service",
-              apiVersion: `${KNATIVE_GROUP}/${KNATIVE_VERSION}`,
-            },
-          },
-        },
-      })
-      console.log(`[KnativeProjectManager] Created custom-domain DomainMapping: ${hostname} -> ${subdomain}`)
+      await this.createDomainMappingObject(hostname, subdomain, projectId)
     } catch (error: any) {
       if (!isK8sAlreadyExists(error)) throw error
+      // "Already exists" is only idempotent when the mapping is ours. A mapping
+      // left by another (or a deleted) project would keep routing this host to
+      // the wrong app, so replace it (SEC-23).
+      const existing: any = await getCustomApi()
+        .getNamespacedCustomObject({
+          group: KNATIVE_GROUP,
+          version: "v1beta1",
+          namespace: this.namespace,
+          plural: "domainmappings",
+          name: hostname,
+        })
+        .catch(() => null)
+      const ownedHere =
+        existing?.metadata?.labels?.["shogo.io/project"] === projectId &&
+        existing?.spec?.ref?.name === publishedServiceName(projectId, 'production')
+      if (ownedHere) return
+      await this.deletePublishedCustomDomainMapping(hostname)
+      await this.createDomainMappingObject(hostname, subdomain, projectId)
+      console.log(`[KnativeProjectManager] Replaced foreign custom-domain DomainMapping: ${hostname} -> ${subdomain}`)
     }
+  }
+
+  private async createDomainMappingObject(hostname: string, subdomain: string, projectId: string): Promise<void> {
+    const api = getCustomApi()
+    await api.createNamespacedCustomObject({
+      group: KNATIVE_GROUP,
+      version: "v1beta1",
+      namespace: this.namespace,
+      plural: "domainmappings",
+      body: {
+        apiVersion: `${KNATIVE_GROUP}/v1beta1`,
+        kind: "DomainMapping",
+        metadata: {
+          name: hostname,
+          namespace: this.namespace,
+          labels: {
+            "app.kubernetes.io/part-of": "shogo",
+            "shogo.io/project": projectId,
+            // Distinct from `published-domain` so the orphan sweep, which
+            // derives a subdomain from those names, never sees these.
+            "shogo.io/component": "published-custom-domain",
+            "shogo.io/published-subdomain": subdomain,
+          },
+        },
+        spec: {
+          ref: {
+            name: publishedServiceName(projectId, 'production'),
+            kind: "Service",
+            apiVersion: `${KNATIVE_GROUP}/${KNATIVE_VERSION}`,
+          },
+        },
+      },
+    })
+    console.log(`[KnativeProjectManager] Created custom-domain DomainMapping: ${hostname} -> ${subdomain}`)
   }
 
   /** Remove one custom hostname's DomainMapping. Missing is fine. */
