@@ -275,6 +275,7 @@ import {
   apiAuthGate,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
+  isHeartbeatSyncPath,
   isPublicChannelIngressPath,
   isNonEdgeUserAppProxyRequest,
   isPublicPreviewRenderPath,
@@ -952,7 +953,7 @@ app.use('/api/projects/:projectId/*', async (c, next) => {
     return next()
   }
   // Heartbeat sync uses runtime-token auth (called by the agent runtime)
-  if (path.endsWith('/heartbeat/sync')) {
+  if (isHeartbeatSyncPath(path)) {
     return next()
   }
   // Reserved top-level endpoints under /api/projects/* (e.g. /import) are
