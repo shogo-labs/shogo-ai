@@ -11,7 +11,9 @@
  * (~$370 unrecoverable).
  *
  * The fix has three parts, each covered here:
- *   1. overage is gated on `Subscription.firstPaidAt` (`overageTrusted`),
+ *   1. overage is gated on `Subscription.firstPaidAt` (now one of the checks in
+ *      `resolveOverageEligibility`, SHO-694: it must also be `active` and have a
+ *      payment method on file),
  *   2. `invoice.payment_succeeded` sets it for a real (amount_paid > 0) invoice,
  *   3. trial checkout asks for 3D Secure and refuses prepaid cards.
  *
