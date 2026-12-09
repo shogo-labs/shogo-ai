@@ -179,3 +179,49 @@ describe('DEFAULT_ASSISTANT_MODEL', () => {
     expect(DEFAULT_ASSISTANT_MODEL).toBe('hoshi-2-0')
   })
 })
+
+describe('resolveLanguageModel — server token freshness', () => {
+  const realFetch = globalThis.fetch
+  let sent: Headers[] = []
+  beforeEach(() => {
+    sent = []
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      sent.push(new Headers(init?.headers))
+      return new Response('{}')
+    }) as typeof fetch
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  test('anthropic requests carry the current server token, not the one baked in at resolve time', async () => {
+    process.env.AI_PROXY_URL = 'https://proxy.shogo.ai/ai/v1'
+    process.env.AI_PROXY_TOKEN = 'token-at-resolve'
+    resolveLanguageModel('claude-haiku-4-5')
+    process.env.AI_PROXY_TOKEN = 'token-after-refresh'
+    await anthropicCalls[0].fetch('https://proxy.shogo.ai/ai/anthropic/v1/messages', {
+      headers: { 'x-api-key': 'token-at-resolve', 'x-shogo-usage-tag': 'title_generation' },
+    })
+    expect(sent[0].get('x-api-key')).toBe('token-after-refresh')
+    expect(sent[0].get('x-shogo-usage-tag')).toBe('title_generation')
+  })
+
+  test('OpenAI-compatible requests carry the current server token in the bearer header', async () => {
+    process.env.AI_PROXY_URL = 'https://proxy.shogo.ai/ai/v1'
+    process.env.AI_PROXY_TOKEN = 'token-at-resolve'
+    ENTRIES['mimo-1'] = { provider: 'custom', apiModel: 'mimo-upstream' }
+    resolveLanguageModel('mimo-1')
+    process.env.AI_PROXY_TOKEN = 'token-after-refresh'
+    await openaiCalls[0].fetch('https://proxy.shogo.ai/ai/v1/chat/completions', {
+      headers: { Authorization: 'Bearer token-at-resolve' },
+    })
+    expect(sent[0].get('authorization')).toBe('Bearer token-after-refresh')
+  })
+
+  test('a caller-supplied proxy token is used as given', () => {
+    ENTRIES['mimo-1'] = { provider: 'custom', apiModel: 'mimo-upstream' }
+    resolveLanguageModel('mimo-1', { proxy: { url: 'https://proxy.shogo.ai/ai/v1', token: 'workspace-token' } })
+    expect(openaiCalls[0].fetch).toBeUndefined()
+    expect(openaiCalls[0].apiKey).toBe('workspace-token')
+  })
+})

@@ -17,6 +17,7 @@
 
 import type Stripe from 'stripe'
 import { prisma } from '../lib/prisma'
+import { checkoutAttributionMetadata } from '../lib/signup-attribution'
 import {
   TRIAL_ELIGIBLE_PLANS,
   TRIAL_MAX_SEATS,
@@ -137,6 +138,13 @@ function providerFromSignals(signals: unknown): SignupProvider {
  * the workspace-plan endpoint uses the plan-agnostic check to decide whether to
  * show the trial CTA at all.
  *
+ * `workspaceId` is optional too (SHO-692): the New workspace checkout has no
+ * workspace yet, so it passes none and only the user-level rules run — the
+ * person cannot start a second trial, but a workspace that does not exist
+ * cannot have used one or hold a subscription. Every rule tied to a specific
+ * workspace (its redemption, its prior subscription, its members) is skipped
+ * then; the checkout route re-checks the real id once it has created one.
+ *
  * `request` is the checkout's own request info. When it is passed, the trial is
  * re-scored with the checkout's IP and device, so a farmed account cannot pass
  * on a clean signup score and then start a trial from the same network
@@ -145,7 +153,7 @@ function providerFromSignals(signals: unknown): SignupProvider {
  */
 export async function trialEligibility(params: {
   userId: string | null | undefined
-  workspaceId: string
+  workspaceId?: string
   planId?: string
   request?: SignupRequestInfo
 }): Promise<TrialEligibility> {
@@ -153,28 +161,33 @@ export async function trialEligibility(params: {
     return { eligible: false, reason: 'plan_not_eligible' }
   }
 
-  const priorRedemption = await prisma.trialRedemption.findFirst({
-    where: {
-      OR: [
-        { workspaceId: params.workspaceId },
-        ...(params.userId ? [{ userId: params.userId }] : []),
-      ],
-      // A seat-limit block is not a used trial (SHO-422): the workspace never
-      // got a trial, it was refused for asking for more seats than a trial
-      // allows. The owner is told to retry with <= TRIAL_MAX_SEATS, so that row
-      // must not lock them out of doing exactly that.
-      status: { not: TRIAL_STATUS.blockedSeatLimit },
-    },
-    select: { id: true },
-  })
+  const redemptionScope = [
+    ...(params.workspaceId ? [{ workspaceId: params.workspaceId }] : []),
+    ...(params.userId ? [{ userId: params.userId }] : []),
+  ]
+  const priorRedemption = redemptionScope.length
+    ? await prisma.trialRedemption.findFirst({
+        where: {
+          OR: redemptionScope,
+          // A seat-limit block is not a used trial (SHO-422): the workspace
+          // never got a trial, it was refused for asking for more seats than a
+          // trial allows. The owner is told to retry with <= TRIAL_MAX_SEATS,
+          // so that row must not lock them out of doing exactly that.
+          status: { not: TRIAL_STATUS.blockedSeatLimit },
+        },
+        select: { id: true },
+      })
+    : null
   if (priorRedemption) return { eligible: false, reason: 'already_used' }
 
   // A workspace that already had a subscription (any status) has used its
   // paid entry. Trials are for first-time upgrades only.
-  const priorSubscription = await prisma.subscription.findFirst({
-    where: { workspaceId: params.workspaceId },
-    select: { id: true },
-  })
+  const priorSubscription = params.workspaceId
+    ? await prisma.subscription.findFirst({
+        where: { workspaceId: params.workspaceId },
+        select: { id: true },
+      })
+    : null
   if (priorSubscription) return { eligible: false, reason: 'existing_subscription' }
 
   if (!params.userId) return { eligible: true }
@@ -187,11 +200,14 @@ export async function trialEligibility(params: {
 
   // Anyone in the workspace being upgraded counts, not just the buyer: the
   // Nov 18 farm put its one high-risk account into another account's trial
-  // workspace (SHO-440). A manual `approved` review clears a member.
-  const members = await prisma.member.findMany({
-    where: { workspaceId: params.workspaceId, projectId: null, userId: { not: params.userId } },
-    select: { userId: true },
-  })
+  // workspace (SHO-440). A manual `approved` review clears a member. A
+  // workspace that does not exist yet has no members to check (SHO-692).
+  const members = params.workspaceId
+    ? await prisma.member.findMany({
+        where: { workspaceId: params.workspaceId, projectId: null, userId: { not: params.userId } },
+        select: { userId: true },
+      })
+    : []
   if (members.length > 0) {
     const riskyMember = await prisma.signupRiskAssessment.findFirst({
       where: {
@@ -302,14 +318,37 @@ export function trialCheckoutParams(
   }
 }
 
+/** How a seat-plan checkout asked for its trial (SHO-692). */
+export type CheckoutTrialMode = 'default' | 'requested' | 'declined'
+
+/**
+ * Read the three-state `trial` body field. Omitted (or anything that is not a
+ * boolean) is `default`: the server decides, and an eligible buyer gets the
+ * trial. `true` is an explicit request, `false` the explicit "or pay now".
+ *
+ * Both checkout routes parse it here so an old client that sends no field at
+ * all gets the same trial as the new buttons.
+ */
+export function checkoutTrialMode(trial: unknown): CheckoutTrialMode {
+  if (trial === true) return 'requested'
+  if (trial === false) return 'declined'
+  return 'default'
+}
+
 /**
  * Checkout session fields for a seat-plan checkout, with the trial applied when
- * the client asked for one and the account is eligible (otherwise a normal paid
- * checkout). Merges the affiliate overrides so both checkout routes build the
- * session the same way. Spread the result into `checkout.sessions.create`.
+ * the account is eligible (otherwise a normal paid checkout). Merges the
+ * affiliate overrides so both checkout routes build the session the same way.
+ * Spread the result into `checkout.sessions.create`.
+ *
+ * `trialMode` decides eligibility, and the seat cap follows it (SHO-692): a
+ * `requested` trial above the cap still throws (the buyer asked for a trial and
+ * a paid session is a different decision), while a `default` one quietly falls
+ * back to the paid checkout — nobody asked for a trial, so there is nothing to
+ * refuse.
  */
 export async function buildCheckoutTrialFields(params: {
-  wantsTrial: boolean
+  trialMode: CheckoutTrialMode
   userId: string | undefined
   workspaceId: string
   planId: string
@@ -329,34 +368,60 @@ export async function buildCheckoutTrialFields(params: {
   payment_method_options?: Stripe.Checkout.SessionCreateParams.PaymentMethodOptions
 }> {
   const { affiliate } = params
-  const eligibility = params.wantsTrial
-    ? await trialEligibility({
+  const eligibility: TrialEligibility = params.trialMode === 'declined'
+    ? { eligible: false }
+    : await trialEligibility({
         userId: params.userId,
         workspaceId: params.workspaceId,
         planId: params.planId,
         request: params.request,
       })
-    : { eligible: false }
-  const eligible = eligibility.eligible
   // Second check behind the routes' own gate (SHO-422): a trial may never be
   // opened above `TRIAL_MAX_SEATS`, so a future caller cannot skip it. A paid
   // checkout keeps any seat count.
-  if (eligible) {
-    const seats = Math.max(1, Math.floor(Number(params.metadata?.seats) || 1))
-    if (seats > TRIAL_MAX_SEATS) throw new TrialSeatLimitError(seats)
+  const seats = Math.max(1, Math.floor(Number(params.metadata?.seats) || 1))
+  let eligible = eligibility.eligible
+  if (eligible && seats > TRIAL_MAX_SEATS) {
+    if (params.trialMode === 'requested') throw new TrialSeatLimitError(seats)
+    eligible = false
   }
+  // Where the account came from (SHO-683): funnel letter, `ph_did` and the
+  // UTMs, so Stripe itself can say which funnel produced this trial or sale.
+  // Spread first everywhere below: attribution never overrides a key the
+  // checkout route, the trial or an affiliate already set.
+  const attribution = await checkoutAttributionMetadata(params.userId)
   const trial = trialCheckoutParams(eligible ? TRIAL_PERIOD_DAYS : 0, {
+    ...attribution,
     ...params.metadata,
     ...(affiliate.subscription_data?.metadata ?? {}),
   })
-  const subscriptionData = affiliate.subscription_data || trial.subscription_data
-    ? { ...(affiliate.subscription_data ?? {}), ...(trial.subscription_data ?? {}) }
+  const subscriptionMetadata = {
+    ...attribution,
+    // A paid checkout had no subscription metadata at all before this; when we
+    // create it, name the workspace and plan there too, because that is what a
+    // webhook reads — a trial's subscription metadata already carries them.
+    ...(Object.keys(attribution).length ? params.metadata : {}),
+    ...(affiliate.subscription_data?.metadata ?? {}),
+    ...(trial.subscription_data?.metadata ?? {}),
+  }
+  const subscriptionData = affiliate.subscription_data || trial.subscription_data || Object.keys(attribution).length
+    ? {
+        ...(affiliate.subscription_data ?? {}),
+        ...(trial.subscription_data ?? {}),
+        ...(Object.keys(subscriptionMetadata).length && { metadata: subscriptionMetadata }),
+      }
     : undefined
   return {
     metadata: {
+      ...attribution,
       ...params.metadata,
       ...(affiliate.metadata ?? {}),
       ...(trial.metadata ?? {}),
+      // How the trial was asked for (SHO-692): an omitted flag that defaulted
+      // into a trial reads `default`, the two Start-trial buttons `requested`,
+      // the "or pay now" link `declined` — on a paid session too, so a sale
+      // that should have been a trial is visible on the session itself.
+      trialOffer: params.trialMode,
       // Visible on the Stripe session so a refused or accepted trial can be
       // traced back to the score that decided it (SHO-440).
       ...(eligibility.checkoutRiskScore !== undefined && {

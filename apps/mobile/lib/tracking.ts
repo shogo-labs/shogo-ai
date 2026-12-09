@@ -46,6 +46,34 @@ export function trackSignUp(method: 'email' | 'google' | 'apple', userId: string
   gtag('event', 'sign_up', { method })
 }
 
+/** An account this young was created by the sign-in that just finished. */
+export const NEW_ACCOUNT_WINDOW_MS = 60_000
+
+export function isNewAccount(createdAt: string | Date | null | undefined, now = Date.now()): boolean {
+  if (!createdAt) return false
+  const created = new Date(createdAt).getTime()
+  return Number.isFinite(created) && now - created < NEW_ACCOUNT_WINDOW_MS
+}
+
+/**
+ * The email-code sign-in creates the account when the address is new, so the
+ * tab the person is on says nothing about whether they signed up. Ad traffic
+ * lands on the Sign up tab, and judging by the tab reported every returning
+ * user there as a CompleteRegistration — without a user id, so Meta could not
+ * dedupe it against the server's `signup_<userId>` either.
+ */
+export function trackEmailCodeAuth(
+  user: { id: string; createdAt?: string | Date | null } | null,
+  now = Date.now(),
+): 'signup' | 'login' {
+  if (user && isNewAccount(user.createdAt, now)) {
+    trackSignUp('email', user.id)
+    return 'signup'
+  }
+  trackLogin('email')
+  return 'login'
+}
+
 /**
  * A sign-in, not a sign-up. This used to report `Lead`, which made every
  * returning user look like a new ad lead and trained Meta on the wrong event

@@ -74,6 +74,12 @@ describe('checkReadOnlyCommand', () => {
     expect(reason('git show --textconv HEAD')).toContain('--textconv')
     expect(reason('git log --output=x')).toContain('--output')
     expect(reason('git grep -Ovim foo')).toContain('pager')
+    // SEC-17: -O inside a short cluster and abbreviated long forms run the pager too.
+    ok('git grep -n foo')
+    ok('git grep -e foo --or -e bar')
+    for (const cmd of ['git grep -nOecho foo', 'git grep -iO vim foo', 'git grep --op=echo foo', 'git grep --open=echo foo', 'git grep --open-files-in-pager=echo foo']) {
+      expect(reason(cmd)).toContain('pager')
+    }
     for (const action of ['-exec', '-execdir', '-ok', '-delete', '-fprint']) {
       expect(reason(`find . ${action} x`)).toContain(action)
     }

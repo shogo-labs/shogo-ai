@@ -64,6 +64,32 @@ export function isInvitationExpired(invitation: { status?: string; expiresAt?: s
 
 export type ProjectVisibility = 'workspace' | 'restricted'
 
+export interface WorkspaceDeletionBillingSubscription {
+  /** Which row it came from: the plan, a capacity add-on, a course, a pack. */
+  kind: 'plan' | 'instance' | 'course' | 'marketplace'
+  /** Human label, e.g. "Business plan" or "Instance add-on (large)". */
+  label: string
+  planId: string | null
+  seats: number | null
+  billingInterval: 'monthly' | 'annual' | null
+  status: string
+  /** ISO timestamp of the next renewal, when the row knows it. */
+  currentPeriodEnd: string | null
+  cancelAtPeriodEnd: boolean
+  stripeSubscriptionId: string
+}
+
+/**
+ * The paid plans a delete cancels (SHO-688). A workspace on a paid plan must be
+ * told, before it confirms, that deleting cancels the plan now and refunds
+ * nothing automatically.
+ */
+export interface WorkspaceDeletionBillingPreview {
+  subscriptions: WorkspaceDeletionBillingSubscription[]
+  /** False on a desktop with no Stripe key: the delete is refused (409). */
+  stripeConfigured: boolean
+}
+
 /**
  * `GET /api/workspaces/:id/deletion-preview` payload — exactly what a delete
  * removes, so the confirm dialog can list the directories instead of warning
@@ -89,6 +115,8 @@ export interface WorkspaceDeletionPreview {
   /** `totalBytes` includes this: media in the workspace's project buckets. */
   bucketBytes: number
   totalBytes: number | null
+  /** Live Stripe subscriptions a delete cancels. Empty on the free tier. */
+  billing: WorkspaceDeletionBillingPreview
 }
 
 /** `GET /api/workspaces/:id/permissions` payload. */
@@ -375,7 +403,12 @@ export interface CheckoutParams {
   referralId?: string
   successUrl?: string
   cancelUrl?: string
-  /** Start the 7-day free trial (card required). Ignored when not eligible. */
+  /**
+   * Three-state (SHO-692): omit it and the server starts the 7-day trial when
+   * the buyer is eligible and the seats fit the trial cap, otherwise a paid
+   * checkout. `true` is an explicit request (above the cap that is a 400), and
+   * `false` is the explicit "or pay now".
+   */
   trial?: boolean
 }
 
@@ -433,6 +466,12 @@ export interface WorkspaceCheckoutParams {
   referralId?: string
   successUrl?: string
   cancelUrl?: string
+  /**
+   * Three-state (SHO-692): omit it and the new workspace starts on the 7-day
+   * trial when the buyer is eligible and the seats fit the trial cap. `true` is
+   * an explicit request, `false` the "or pay now".
+   */
+  trial?: boolean
 }
 
 export interface ChildWorkspaceSummary {
@@ -972,6 +1011,11 @@ export const api = {
     await http.post('/api/users/me/attribution', body)
   },
 
+  /** POST /api/users/me/funnel-claim — credit a signed-in account to the funnel run it claimed. */
+  async postFunnelClaim(http: HttpClient, body: { funnel: string; runId: string; phDid?: string }) {
+    await http.post('/api/users/me/funnel-claim', body)
+  },
+
   /** Better Auth: POST .../api/auth/request-password-reset */
   async authRequestPasswordReset(http: HttpClient, params: { email: string; redirectTo: string }) {
     const res = await http.authRequest<unknown>('/request-password-reset', {
@@ -1372,6 +1416,12 @@ export const api = {
         limitBytes: number | null
         kind: string
       }>
+      /**
+       * Why `targets` is empty, when it is empty because the lookup failed —
+       * a desktop that is not signed in to Shogo Cloud, or a cloud that refused
+       * the list. Null when the lookup ran and simply found nothing (SHO-682).
+       */
+      targetsError: { code: string; message: string } | null
     }>(
       `/api/workspace-moves/options?workspaceId=${encodeURIComponent(workspaceId)}&direction=${direction}`,
     )

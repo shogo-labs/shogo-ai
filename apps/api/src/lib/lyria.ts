@@ -95,6 +95,23 @@ export function readLyriaOutput(interaction: LyriaInteraction): { audio?: LyriaA
   return { audio, text }
 }
 
+/**
+ * The Interactions fields a caller may set on a music request. Everything else
+ * is dropped: `tools` would run Google tools on Shogo's key, and
+ * `previous_interaction_id` / `store` / `background` / `agent` reach state
+ * shared by every tenant on that key (SEC-16).
+ */
+export const LYRIA_OPTION_FIELDS = ['generation_config', 'response_format', 'response_modalities'] as const
+
+export function pickLyriaOptions(options: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!options || typeof options !== 'object') return {}
+  const picked: Record<string, unknown> = {}
+  for (const field of LYRIA_OPTION_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(options, field)) picked[field] = options[field]
+  }
+  return picked
+}
+
 export interface LyriaRequest {
   apiKey: string
   /** Upstream model id, e.g. `lyria-3.5` — never the catalog id. */
@@ -102,7 +119,7 @@ export interface LyriaRequest {
   prompt: string
   lyrics?: string
   instrumental?: boolean
-  /** Documented Interactions fields, passed through untouched. */
+  /** Documented Interactions fields; only {@link LYRIA_OPTION_FIELDS} are forwarded. */
   options?: Record<string, unknown>
   signal?: AbortSignal
 }
@@ -121,7 +138,7 @@ export async function generateLyriaMusic(
     body: JSON.stringify({
       // Caller-supplied documented fields first, so model/input can't be
       // redirected to a different model than the one we bill for.
-      ...(request.options ?? {}),
+      ...pickLyriaOptions(request.options),
       model: request.apiModel,
       input: buildLyriaInput(request.prompt, {
         ...(request.lyrics ? { lyrics: request.lyrics } : {}),

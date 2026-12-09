@@ -278,6 +278,38 @@ function getCoreApi(): k8s.CoreV1Api {
   return k8sCoreApi
 }
 
+/** Per-service Secret holding a published server's runtime credentials (SEC-2). */
+export function publishedRuntimeSecretName(serviceName: string): string {
+  return `${serviceName}-runtime`
+}
+
+/**
+ * Create or replace an Opaque Secret. Credentials go here and reach the pod
+ * through `secretKeyRef`, never as literal env values in the ksvc spec (where
+ * anyone who can read Deployments/ksvcs sees them).
+ */
+async function upsertOpaqueSecret(
+  namespace: string,
+  name: string,
+  data: Record<string, string>,
+  labels: Record<string, string>,
+): Promise<void> {
+  const api = getCoreApi()
+  const body: k8s.V1Secret = {
+    apiVersion: 'v1',
+    kind: 'Secret',
+    metadata: { name, namespace, labels },
+    type: 'Opaque',
+    stringData: data,
+  }
+  try {
+    await api.createNamespacedSecret({ namespace, body })
+  } catch (err: any) {
+    if (!isK8sAlreadyExists(err)) throw err
+    await api.replaceNamespacedSecret({ name, namespace, body })
+  }
+}
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -2225,6 +2257,7 @@ export class KnativeProjectManager {
     // (restoreRepoFromStore) and persists it — both need the in-cluster API
     // root. Without SHOGO_API_URL the git_only durable path is skipped.
     env.push({ name: "SHOGO_API_URL", value: apiUrl })
+    const runtimeSecrets: Record<string, string> = {}
     try {
       const { prisma } = await import('./prisma')
       const project = await prisma.project.findUnique({
@@ -2233,21 +2266,32 @@ export class KnativeProjectManager {
       }) as ({ workspaceId: string | null }) | null
       const { getProjectOwnerUserId } = await import('./project-user-context')
       const ownerUserId = await getProjectOwnerUserId(projectId)
-      const proxyToken = await generateProxyToken(
+      runtimeSecrets.AI_PROXY_TOKEN = await generateProxyToken(
         projectId,
         project?.workspaceId ?? 'local-dev',
         ownerUserId,
         7 * 24 * 60 * 60 * 1000,
       )
-      env.push({ name: "AI_PROXY_TOKEN", value: proxyToken })
     } catch (err: any) {
       console.warn(`[KnativeProjectManager] published-server: AI proxy token gen failed for ${projectId}:`, err.message)
     }
 
     // Per-project runtime capability tokens (the SDK in server.tsx auto-detects these).
     const { deriveRuntimeToken, deriveWebhookToken } = await import('./runtime-token')
-    env.push({ name: "RUNTIME_AUTH_SECRET", value: deriveRuntimeToken(projectId) })
-    env.push({ name: "WEBHOOK_TOKEN", value: deriveWebhookToken(projectId) })
+    runtimeSecrets.RUNTIME_AUTH_SECRET = deriveRuntimeToken(projectId)
+    runtimeSecrets.WEBHOOK_TOKEN = deriveWebhookToken(projectId)
+
+    // The credentials live in a per-service Secret and reach the pod through
+    // secretKeyRef, so the ksvc/Deployment spec carries no secret values (SEC-2).
+    const runtimeSecretName = publishedRuntimeSecretName(serviceName)
+    await upsertOpaqueSecret(this.namespace, runtimeSecretName, runtimeSecrets, {
+      'app.kubernetes.io/part-of': 'shogo',
+      'shogo.io/project': projectId,
+      'shogo.io/component': 'published-runtime-credentials',
+    })
+    for (const key of Object.keys(runtimeSecrets)) {
+      env.push({ name: key, valueFrom: { secretKeyRef: { name: runtimeSecretName, key } } })
+    }
 
     // S3 for source hydration (durable git repo lives in the workspaces bucket).
     if (this.s3WorkspacesBucket) {
@@ -2492,8 +2536,10 @@ export class KnativeProjectManager {
   async syncPublishedCustomDomainMappings(subdomain: string, projectId: string): Promise<void> {
     try {
       const { prisma } = await import('./prisma')
+      // Only verified hostnames: a pending row is a claim nobody has proven
+      // yet, and mapping it would route that host to this app (SEC-23).
       const domains = await prisma.customDomain.findMany({
-        where: { projectId },
+        where: { projectId, status: 'active' },
         select: { hostname: true },
       })
       for (const d of domains) {
@@ -2509,41 +2555,64 @@ export class KnativeProjectManager {
 
   /** Map one custom hostname to the production published service. Idempotent. */
   async createPublishedCustomDomainMapping(hostname: string, subdomain: string, projectId: string): Promise<void> {
-    const api = getCustomApi()
     try {
-      await api.createNamespacedCustomObject({
-        group: KNATIVE_GROUP,
-        version: "v1beta1",
-        namespace: this.namespace,
-        plural: "domainmappings",
-        body: {
-          apiVersion: `${KNATIVE_GROUP}/v1beta1`,
-          kind: "DomainMapping",
-          metadata: {
-            name: hostname,
-            namespace: this.namespace,
-            labels: {
-              "app.kubernetes.io/part-of": "shogo",
-              "shogo.io/project": projectId,
-              // Distinct from `published-domain` so the orphan sweep, which
-              // derives a subdomain from those names, never sees these.
-              "shogo.io/component": "published-custom-domain",
-              "shogo.io/published-subdomain": subdomain,
-            },
-          },
-          spec: {
-            ref: {
-              name: publishedServiceName(projectId, 'production'),
-              kind: "Service",
-              apiVersion: `${KNATIVE_GROUP}/${KNATIVE_VERSION}`,
-            },
-          },
-        },
-      })
-      console.log(`[KnativeProjectManager] Created custom-domain DomainMapping: ${hostname} -> ${subdomain}`)
+      await this.createDomainMappingObject(hostname, subdomain, projectId)
     } catch (error: any) {
       if (!isK8sAlreadyExists(error)) throw error
+      // "Already exists" is only idempotent when the mapping is ours. A mapping
+      // left by another (or a deleted) project would keep routing this host to
+      // the wrong app, so replace it (SEC-23).
+      const existing: any = await getCustomApi()
+        .getNamespacedCustomObject({
+          group: KNATIVE_GROUP,
+          version: "v1beta1",
+          namespace: this.namespace,
+          plural: "domainmappings",
+          name: hostname,
+        })
+        .catch(() => null)
+      const ownedHere =
+        existing?.metadata?.labels?.["shogo.io/project"] === projectId &&
+        existing?.spec?.ref?.name === publishedServiceName(projectId, 'production')
+      if (ownedHere) return
+      await this.deletePublishedCustomDomainMapping(hostname)
+      await this.createDomainMappingObject(hostname, subdomain, projectId)
+      console.log(`[KnativeProjectManager] Replaced foreign custom-domain DomainMapping: ${hostname} -> ${subdomain}`)
     }
+  }
+
+  private async createDomainMappingObject(hostname: string, subdomain: string, projectId: string): Promise<void> {
+    const api = getCustomApi()
+    await api.createNamespacedCustomObject({
+      group: KNATIVE_GROUP,
+      version: "v1beta1",
+      namespace: this.namespace,
+      plural: "domainmappings",
+      body: {
+        apiVersion: `${KNATIVE_GROUP}/v1beta1`,
+        kind: "DomainMapping",
+        metadata: {
+          name: hostname,
+          namespace: this.namespace,
+          labels: {
+            "app.kubernetes.io/part-of": "shogo",
+            "shogo.io/project": projectId,
+            // Distinct from `published-domain` so the orphan sweep, which
+            // derives a subdomain from those names, never sees these.
+            "shogo.io/component": "published-custom-domain",
+            "shogo.io/published-subdomain": subdomain,
+          },
+        },
+        spec: {
+          ref: {
+            name: publishedServiceName(projectId, 'production'),
+            kind: "Service",
+            apiVersion: `${KNATIVE_GROUP}/${KNATIVE_VERSION}`,
+          },
+        },
+      },
+    })
+    console.log(`[KnativeProjectManager] Created custom-domain DomainMapping: ${hostname} -> ${subdomain}`)
   }
 
   /** Remove one custom hostname's DomainMapping. Missing is fine. */
@@ -2669,6 +2738,15 @@ export class KnativeProjectManager {
         name: serviceName,
       })
       console.log(`[KnativeProjectManager] Deleted published service ${serviceName}`)
+    } catch (err: any) {
+      if (!isK8sNotFound(err)) throw err
+    }
+
+    try {
+      await getCoreApi().deleteNamespacedSecret({
+        name: publishedRuntimeSecretName(serviceName),
+        namespace: this.namespace,
+      })
     } catch (err: any) {
       if (!isK8sNotFound(err)) throw err
     }

@@ -1671,9 +1671,9 @@ model Subscription {
   currentPeriodEnd     DateTime
   // When this subscription's card first paid a real (amount_paid > 0) invoice.
   // Null while trialing: a trial's first invoice is $0, so the card has never
-  // been charged. Overage is gated on this (`resolveEffectivePlan`'s
-  // `overageTrusted`) so the first real charge on a card is never our overage
-  // block invoice — the fraud trials of Nov 2026 all failed exactly there.
+  // been charged. Overage is gated on this (`resolveOverageEligibility`) so the
+  // first real charge on a card is never our overage block invoice — the fraud
+  // trials of Nov 2026 all failed exactly there.
   // Set from `invoice.payment_succeeded`; never cleared by `syncFromStripe`.
   firstPaidAt          DateTime?
   cancelAtPeriodEnd    Boolean            @default(false)
@@ -3277,8 +3277,18 @@ model SignupAttribution {
   gclid              String?
   fbc                String?
   fbp                String?
-  // The website's PostHog anonymous id, carried to studio links as `ph_did`.
+  // The website's PostHog anonymous id, carried to studio links as `ph_did`
+  // (`phDid` on a Stripe checkout, SHO-683).
   posthogDistinctId  String?
+  // The funnel the sign-up came from (`?intent=funnel_b` → `funnel_b`), stored
+  // here because `User.signupIntent` is cleared when onboarding completes.
+  // Never cleared; stamped on every Stripe checkout as `intentTag` / `funnel`.
+  signupIntentTag    String?
+  // The exact funnel claim the claim URL carried (`funnel`, `artifact` run id,
+  // the funnel's own `ph_did`), kept apart from first-touch UTM (SHO-683).
+  funnel             String?
+  funnelRunId        String?
+  funnelPhDid        String?
   // Ad consent (SHO-635). `country` is the edge country the sign-up came from
   // (ISO-3166 alpha-2) and `adConsent` the banner's answer: null = never asked,
   // true = accepted, false = declined. Together they decide whether a Meta
@@ -3294,6 +3304,9 @@ model SignupAttribution {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([sourceTag])
+  @@index([signupIntentTag])
+  @@index([funnel, createdAt])
+  @@index([funnelRunId])
   @@index([createdAt])
   @@map("signup_attributions")
 }

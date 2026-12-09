@@ -83,7 +83,8 @@ export interface AuthContextValue {
    */
   sendEmailCode: (email: string) => Promise<void>
   /** Exchange a mailed code for a session (creating the account if the email is new). */
-  signInWithEmailCode: (email: string, code: string) => Promise<void>
+  /** Resolves to the signed-in user, so the caller can tell a new account from a returning one. */
+  signInWithEmailCode: (email: string, code: string) => Promise<AuthUser | null>
   clearError: () => void
 }
 
@@ -527,9 +528,17 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
   }, [authClient])
 
   const handleRefreshSession = useCallback(async () => {
-    const { data } = await authClient.getSession()
-    if (data?.user) setUser(data.user as AuthUser)
-    else setUser(null)
+    // Same rule as the launch read above (SHO-430): only a definite answer may
+    // change who is signed in. This used to evict the user on any failed read —
+    // a dropped connection, a 5xx from a busy pod — which on the desktop reads
+    // as "I opened a page and it signed me out" (SHO-682).
+    try {
+      const { data, error: readError } = await authClient.getSession()
+      if (data?.user) setUser(data.user as AuthUser)
+      else if (saysSignedOut(readError)) setUser(null)
+    } catch {
+      // Unanswered read: keep the user we already have.
+    }
   }, [authClient])
 
   const handleSendVerificationEmail = useCallback(async (email: string, callbackURL?: string) => {
@@ -563,7 +572,9 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
     try {
       const { data, error: err } = await authClient.signIn.emailOtp({ email, otp: code })
       if (err) throw toAuthRequestError(err, 'That code did not work')
-      if (data?.user) setUser(data.user as AuthUser)
+      const signedIn = (data?.user as AuthUser | undefined) ?? null
+      if (signedIn) setUser(signedIn)
+      return signedIn
     } catch (e: any) {
       const msg = e.message || 'That code did not work'
       setError(msg)

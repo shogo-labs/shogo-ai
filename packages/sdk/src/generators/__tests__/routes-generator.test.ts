@@ -416,7 +416,9 @@ describe('Routes Generator', () => {
 
       expect(result.code).toContain('export interface HookResult<T = any>')
       expect(result.code).toContain('ok: boolean')
-      expect(result.code).toContain('error?: { code: string; message: string }')
+      // `status` lets a hook pick its own rejection status (SHO-688: a Stripe
+      // failure is a 502, not the generic 400).
+      expect(result.code).toContain('error?: { code: string; message: string; status?: number }')
       expect(result.code).toContain('data?: T')
     })
 
