@@ -496,6 +496,15 @@ spec:
                 secretKeyRef:
                   name: api-secrets
                   key: BETTER_AUTH_SECRET
+            # Signs the API's own system-scope proxy tokens. Kept in its own Secret
+            # (not api-secrets) so it can be rotated without touching anything else.
+            # Optional: without it the key is derived from the proxy secret.
+            - name: AI_PROXY_SYSTEM_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ai-proxy-system
+                  key: AI_PROXY_SYSTEM_SECRET
+                  optional: true
             - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:
