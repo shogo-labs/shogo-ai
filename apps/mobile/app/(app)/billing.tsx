@@ -61,6 +61,7 @@ import {
   getWindowDisplays,
   getUsageLimitNotice,
   overageBlockedMessage,
+  OVERAGE_PREPAY_MESSAGE,
   trialSeatsExceedCap,
 } from '../../lib/billing-config'
 import { SeatCounter } from '../../components/billing/SeatCounter'
@@ -262,6 +263,7 @@ export default observer(function BillingPage() {
           active: effectiveBalance.overageActive,
           reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
+          prepayRequired: effectiveBalance.overagePrepayRequired,
         }
       : undefined,
     countdown: usageWindowDisplays.weekly.atLimit
@@ -275,6 +277,9 @@ export default observer(function BillingPage() {
   const overageBlockedReason = effectiveBalance?.overageBlockedReason ?? null
   const overageBlockedText = overageBlockedReason ? overageBlockedMessage(overageBlockedReason) : null
   const canPayOverageInvoice = overageBlockedReason === 'unpaid_overage_invoice' && !!overagePayment?.invoiceUrl
+  // The first block is still prepaid (§E): say the $25 charge is coming before
+  // the user goes past their limits, not after it lands.
+  const overagePrepayRequired = !!effectiveBalance?.overagePrepayRequired && !overageBlockedText
 
   const [billingInterval, setBillingInterval] = useState<'monthly' | 'annual'>('monthly')
   const [businessSeats, setBusinessSeats] = useState(1)
@@ -1141,6 +1146,13 @@ export default observer(function BillingPage() {
                   <Text className="text-sm font-semibold text-foreground underline">Pay invoice</Text>
                 </Pressable>
               ) : null}
+            </View>
+          ) : !usageLimitNotice && overagePrepayRequired ? (
+            <View className="flex-row items-center gap-2 rounded-md p-3 bg-muted">
+              <Info size={16} className="text-muted-foreground" />
+              <Text className="flex-1 text-sm text-muted-foreground" testID="billing-overage-prepay">
+                {OVERAGE_PREPAY_MESSAGE}
+              </Text>
             </View>
           ) : null}
 

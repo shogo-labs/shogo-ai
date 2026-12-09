@@ -759,7 +759,9 @@ describe('AC2: a non-Hoshi call never spends Shogo credit', () => {
     process.env.STRIPE_SECRET_KEY = 'sk_test_572'
     cardOf['stripe_w1'] = { fingerprint: 'fp_credit', funding: 'credit' }
     setSub({ status: 'active', firstPaidAt: new Date() })
-    wallets.set('w1', freshWallet({ ...exhausted }))
+    // A block has already been paid, so this exercises credit-vs-overage
+    // ordering rather than the first-block prepay (§E).
+    wallets.set('w1', freshWallet({ ...exhausted, overagePaidBlocks: 1 }))
     const grant = seedCredit()
 
     const r = await consume({ billedUsd: 2, shogoCreditModel: 'claude-sonnet-4-6' })

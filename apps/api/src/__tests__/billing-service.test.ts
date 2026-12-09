@@ -871,6 +871,8 @@ describe('hasBalance', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, dailyUsedThisMonthUsd: 30, overageAccumulatedUsd: 5,
       overageEnabled: true, overageHardLimitUsd: 50,
+      // The first block is prepaid (§E); this is about the cap after it.
+      overagePaidBlocks: 1,
     })
     expect(await billing.hasBalance('ws-1', 20)).toBe(true)
   })
@@ -892,6 +894,7 @@ describe('hasBalance', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, dailyUsedThisMonthUsd: 30, overageAccumulatedUsd: 999, overageBilledUsd: 999,
       overageEnabled: true, overageHardLimitUsd: null,
+      overagePaidBlocks: 1,
     })
     expect(await billing.hasBalance('ws-1', 1000)).toBe(true)
   })
@@ -1007,6 +1010,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0.1, monthlyIncludedUsd: 1,
       overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       // Windows full so the charge has to fall through to overage.
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
@@ -1034,6 +1038,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 9.98,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
     })
@@ -1088,6 +1093,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 10,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       // Windows must be full for the overage branch to be reached at all.
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
@@ -1213,8 +1219,9 @@ describe('consumeUsage', () => {
     expect(res.success).toBe(true)
     expect(res.source).toBe('overage')
     const w = walletByWs.get('ws-1')
-    // Prior accumulation/billed zeroed on the boundary, then 0.1 charged.
-    expect(w.overageBilledUsd).toBe(0)
+    // $5 of the $100 billed was usage; the other $95 was paid ahead of use and
+    // rolls into the new period as credit (§E), then 0.1 accrues on top.
+    expect(w.overageBilledUsd).toBe(95)
     expect(w.overageAccumulatedUsd).toBeCloseTo(0.1)
   })
 
@@ -1374,7 +1381,10 @@ describe('consumeUsage Shogo credit', () => {
 
   test('spends Shogo credit after the windows are full and before overage', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    seedWallet('ws-1', {
+      ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
+    })
     const grant = seedCredit('ws-1', 2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
@@ -1391,7 +1401,10 @@ describe('consumeUsage Shogo credit', () => {
 
   test('splits a charge: the credit remainder pays first, overage meters the rest', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    seedWallet('ws-1', {
+      ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
+    })
     const grant = seedCredit('ws-1', 0.2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',

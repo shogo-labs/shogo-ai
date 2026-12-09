@@ -223,6 +223,13 @@ export interface UsageOverageContext {
    */
   active?: boolean
   accumulatedUsd?: number
+  /**
+   * Whether the next dollar of overage is still prepaid (SHO-694 §E): the
+   * workspace has never paid a block, so the first $25 is charged to the card
+   * before it is used. Omit/`undefined` is treated as "not prepaid" so an older
+   * API answer doesn't invent a charge.
+   */
+  prepayRequired?: boolean
 }
 
 /**
@@ -259,6 +266,14 @@ export function overageBlockedMessage(reason: OverageBlockedReason | null | unde
   }
 }
 
+/**
+ * What the on-demand control says while the first overage block is still
+ * prepaid (SHO-694 §E). Billing ahead of use is what stops the first block from
+ * being the one that never gets paid.
+ */
+export const OVERAGE_PREPAY_MESSAGE =
+  "On-demand usage starts with a $25 prepaid block, charged to your card the first time you go past your plan's limits."
+
 /** A user-facing notice shown when a usage window is exhausted. */
 export interface UsageLimitNotice {
   tone: 'overage' | 'paused' | 'expired'
@@ -293,9 +308,14 @@ export function getUsageLimitNotice(opts: {
   if (opts.overage?.enabled) {
     const accumulated = opts.overage.accumulatedUsd ?? 0
     const suffix = accumulated > 0 ? ` Overage this period: ${formatUsd(accumulated)}.` : ''
+    // The first block is prepaid (§E): say the charge is coming, not that
+    // overage has already started.
+    const lead = opts.overage.prepayRequired
+      ? 'Limit reached — additional usage is billed as overage. ' + OVERAGE_PREPAY_MESSAGE
+      : 'Limit reached — additional usage is now billed as overage.'
     return {
       tone: 'overage',
-      text: `Limit reached — additional usage is now billed as overage.${suffix}`,
+      text: `${lead}${suffix}`,
     }
   }
 

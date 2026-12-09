@@ -555,12 +555,15 @@ export const OVERAGE_MIN_INVOICE_USD = 0.5
 
 /**
  * Why an overage invoice is being raised:
- *   `block` — a full block of unbilled overage (the normal path).
- *   `cap`   — the spend cap was reached, so invoice whatever is unbilled
- *             (up to one block) instead of carrying it forward forever.
- *   `final` — the subscription ended, so invoice the sub-block remainder.
+ *   `block`  — a full block of unbilled overage (the normal path).
+ *   `cap`    — the spend cap was reached, so invoice whatever is unbilled
+ *              (up to one block) instead of carrying it forward forever.
+ *   `final`  — the subscription ended, so invoice the sub-block remainder.
+ *   `prepay` — the workspace's very first block, billed before it is used
+ *              (SHO-694 §E). Nothing has accrued yet; the invoice is the
+ *              credit the next dollars of overage spend.
  */
-export type OverageChargeReason = 'block' | 'cap' | 'final'
+export type OverageChargeReason = 'block' | 'cap' | 'final' | 'prepay'
 
 export function overageBlockUsd(paidBlocks: number): number {
   const paid = Math.max(0, Math.floor(paidBlocks || 0))
@@ -568,14 +571,61 @@ export function overageBlockUsd(paidBlocks: number): number {
   return Math.min(OVERAGE_BLOCK_MAX_USD, OVERAGE_BLOCK_STEP_USD * (paid - OVERAGE_STARTER_BLOCKS + 1))
 }
 
+function toCents(usd: number): number {
+  return Math.round(usd * 100)
+}
+
+/** Wallet fields the prepay decision reads. */
+interface OveragePrepayWallet {
+  overagePaidBlocks: number
+  overageHardLimitUsd: number | null
+  overageAccumulatedUsd: number
+  overageBilledUsd: number
+}
+
 /**
- * Overage bookkeeping carried into a new period: whatever was accumulated
- * but not yet invoiced rolls forward instead of being forgiven.
+ * Whether the workspace's first overage block is still prepaid (SHO-694 §E).
+ *
+ * `applies` is false once any block has been paid (`overagePaidBlocks > 0`) or
+ * while prepaid credit is left over (`overageBilledUsd > overageAccumulatedUsd`,
+ * i.e. billed ahead of use) — raising a second invoice for money already on
+ * account is the whole thing this avoids.
+ *
+ * `amountUsd` is the remaining spend-cap room when that is below one block, and
+ * `null` when there is nothing billable at all (cap at or near zero), in which
+ * case the cap — not a prepay — is the stop.
+ */
+function overagePrepay(
+  wallet: OveragePrepayWallet,
+  cardBacked: boolean,
+): { applies: boolean; amountUsd: number | null } {
+  // Grant-only overage (no subscription, no card) is post-paid and capped, as
+  // before §E: there is nothing to charge in advance.
+  if (!cardBacked) return { applies: false, amountUsd: null }
+  if (wallet.overagePaidBlocks > 0) return { applies: false, amountUsd: null }
+  if (toCents(wallet.overageBilledUsd) > toCents(wallet.overageAccumulatedUsd)) {
+    return { applies: false, amountUsd: null }
+  }
+  const blockUsd = overageBlockUsd(0)
+  const capRoom = wallet.overageHardLimitUsd == null
+    ? Number.POSITIVE_INFINITY
+    : Math.max(0, wallet.overageHardLimitUsd - wallet.overageAccumulatedUsd)
+  const amountUsd = Math.floor(Math.min(blockUsd, capRoom) * 100) / 100
+  return { applies: true, amountUsd: amountUsd >= OVERAGE_MIN_INVOICE_USD ? amountUsd : null }
+}
+
+/**
+ * Overage bookkeeping carried into a new period. Whatever was accumulated but
+ * not yet invoiced rolls forward instead of being forgiven, and — since the
+ * first block is prepaid (SHO-694 §E) — the reverse gap (billed ahead of use)
+ * rolls forward as credit. Dropping it would wipe a prepaid $25 block at every
+ * renewal and charge the customer for it twice.
  */
 function carryOverageIntoNewPeriod(wallet: { overageAccumulatedUsd: number; overageBilledUsd: number }) {
+  const net = wallet.overageAccumulatedUsd - wallet.overageBilledUsd
   return {
-    overageAccumulatedUsd: Math.max(0, wallet.overageAccumulatedUsd - wallet.overageBilledUsd),
-    overageBilledUsd: 0,
+    overageAccumulatedUsd: Math.max(0, net),
+    overageBilledUsd: Math.max(0, -net),
   }
 }
 
@@ -832,6 +882,13 @@ export function clearOverageEligibilityCache(): void {
 export interface OverageEligibility {
   eligible: boolean
   reason: OverageBlockedReason | null
+  /**
+   * Whether this workspace's overage is card-backed, i.e. the first block must
+   * be prepaid (SHO-694 §E). Only a Stripe subscription can be charged before
+   * use: a grant-only paid workspace (no subscription, no card) and desktop keep
+   * the old post-paid behaviour, so the prepay step must not fire for them.
+   */
+  prepayBlock: boolean
 }
 
 /**
@@ -890,25 +947,33 @@ async function evaluateOverageEligibility(
   wallet: { overageOutstandingInvoiceId: string | null } | null,
   now: Date,
 ): Promise<OverageEligibility> {
-  if (localModeNow()) return { eligible: true, reason: null }
+  if (localModeNow()) return { eligible: true, reason: null, prepayBlock: false }
 
   const sub = await prisma.subscription.findFirst({
     where: { workspaceId: billingWorkspaceId },
     orderBy: { createdAt: 'desc' },
     select: { status: true, firstPaidAt: true, stripeCustomerId: true, stripeSubscriptionId: true },
   })
-  if (!sub) return { eligible: true, reason: null }
+  // No subscription: a grant-only paid workspace. Exempt from the prepay too —
+  // there is no card to charge before use.
+  if (!sub) return { eligible: true, reason: null, prepayBlock: false }
   // An unpaid block is the user's most actionable refusal: pay it. Checked
   // first so a workspace that defaulted is told to pay, not to re-subscribe.
-  if (wallet?.overageOutstandingInvoiceId) return { eligible: false, reason: 'unpaid_overage_invoice' }
+  if (wallet?.overageOutstandingInvoiceId) {
+    return { eligible: false, reason: 'unpaid_overage_invoice', prepayBlock: false }
+  }
   if (sub.status !== 'active') {
-    return { eligible: false, reason: sub.status === 'trialing' ? 'trialing' : 'subscription_not_active' }
+    return {
+      eligible: false,
+      reason: sub.status === 'trialing' ? 'trialing' : 'subscription_not_active',
+      prepayBlock: false,
+    }
   }
-  if (sub.firstPaidAt == null) return { eligible: false, reason: 'no_paid_invoice' }
+  if (sub.firstPaidAt == null) return { eligible: false, reason: 'no_paid_invoice', prepayBlock: false }
   if (!await resolvePaymentMethodOnFile(billingWorkspaceId, sub, now)) {
-    return { eligible: false, reason: 'no_payment_method' }
+    return { eligible: false, reason: 'no_payment_method', prepayBlock: false }
   }
-  return { eligible: true, reason: null }
+  return { eligible: true, reason: null, prepayBlock: true }
 }
 
 /**
@@ -925,6 +990,83 @@ export async function resolveOverageEligibility(
     select: { overageOutstandingInvoiceId: true },
   })
   return evaluateOverageEligibility(billingWorkspaceId, wallet, now)
+}
+
+/**
+ * How long a request waits for the prepay invoice to be raised and paid before
+ * giving up. Long enough for one off-session Stripe charge, short enough that a
+ * stuck card processor cannot hold a chat turn open.
+ */
+const OVERAGE_PREPAY_TIMEOUT_MS = 5_000
+
+/**
+ * Raise and pay the workspace's first overage block before any overage accrues
+ * (SHO-694 §E), and report whether the request may now fall through to overage.
+ *
+ * Prepaid billing only works if the money is taken first: `chargeOverageBlocks`
+ * records the amount as `overageBilledUsd` when the invoice is raised and
+ * `markOverageInvoicePaidLocal` clears the hold once it is paid, so a paid
+ * invoice leaves the wallet with credit and no hold. Anything else — a decline,
+ * 3DS, a Stripe error, the timeout — leaves the hold set and the request is
+ * refused `overage_payment_pending`; the `invoice.payment_succeeded` webhook
+ * lets it through later without the user retrying.
+ *
+ * The wallet snapshot is read again rather than trusting the charge's return
+ * value: a concurrent request may have raised the same (idempotent) invoice.
+ */
+async function prepayFirstOverageBlock(
+  billingWorkspaceId: string,
+  before: { overageBilledUsd: number },
+): Promise<boolean> {
+  // Snapshot the amount before the charge: a caller's wallet object is not
+  // guaranteed to stay put across the await.
+  const billedBefore = toCents(before.overageBilledUsd)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), OVERAGE_PREPAY_TIMEOUT_MS)
+  })
+  try {
+    await Promise.race([chargeOverageBlocks(billingWorkspaceId, { reason: 'prepay' }), timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+
+  const after = await prisma.usageWallet.findUnique({
+    where: { workspaceId: billingWorkspaceId },
+    select: { overageOutstandingInvoiceId: true, overageBilledUsd: true },
+  })
+  if (!after || after.overageOutstandingInvoiceId) return false
+  // A partial prepay (the cap is below one block) pays without advancing the
+  // paid-block ladder, so the recorded amount is the proof, not `paidBlocks`.
+  return toCents(after.overageBilledUsd) > billedBefore
+}
+
+/**
+ * Make sure a workspace that is trying to spend overage has its first block on
+ * an invoice. `checkUsageBalance` raises and pays it inline; a path that never
+ * preflights would otherwise refuse overage forever with nothing for the user
+ * to pay, so the refusal arms it here instead. Never raises usage or accrues
+ * anything — only the invoice.
+ */
+function armOveragePrepay(billingWorkspaceId: string): void {
+  void (async () => {
+    const wallet = await prisma.usageWallet.findUnique({
+      where: { workspaceId: billingWorkspaceId },
+      select: {
+        overageAccumulatedUsd: true,
+        overageBilledUsd: true,
+        overagePaidBlocks: true,
+        overageHardLimitUsd: true,
+        overageOutstandingInvoiceId: true,
+      },
+    })
+    if (!wallet || wallet.overageOutstandingInvoiceId) return
+    const prepay = overagePrepay(wallet, true)
+    if (!prepay.applies || prepay.amountUsd == null) return
+    await chargeOverageBlocks(billingWorkspaceId, { reason: 'prepay' })
+  })().catch((err) => {
+    console.error('[billing] failed to arm overage prepay:', err)
+  })
 }
 
 /**
@@ -953,23 +1095,43 @@ export async function getOverageStatus(
   overageBlockedReason: OverageBlockedReason | null
   /** Stripe's hosted page for the unpaid block holding overage, if any. */
   overageOutstandingInvoiceUrl: string | null
+  /**
+   * Whether the next dollar of overage is still prepaid (SHO-694 §E): the
+   * workspace has never paid a block, so the first one is charged to the card
+   * before it is used. The UI says so instead of promising free overage.
+   */
+  overagePrepayRequired: boolean
 }> {
   const billingWorkspaceId = await resolveBillingWorkspaceId(workspaceId)
   const [wallet, { paidTier }] = await Promise.all([
     prisma.usageWallet.findUnique({
       where: { workspaceId: billingWorkspaceId },
-      select: { overageEnabled: true, overageOutstandingInvoiceId: true, overageOutstandingInvoiceUrl: true },
+      select: {
+        overageEnabled: true,
+        overageOutstandingInvoiceId: true,
+        overageOutstandingInvoiceUrl: true,
+        overagePaidBlocks: true,
+        overageHardLimitUsd: true,
+        overageAccumulatedUsd: true,
+        overageBilledUsd: true,
+      },
     }),
     resolveEffectivePlan(prisma, billingWorkspaceId, now),
   ])
   const overageEnabled = wallet?.overageEnabled ?? false
   const eligibility = await evaluateOverageEligibility(billingWorkspaceId, wallet, now)
+  const prepay = wallet
+    ? overagePrepay(wallet, eligibility.prepayBlock)
+    : { applies: false, amountUsd: null }
+  const prepayRequired =
+    overageEnabled && paidTier && eligibility.eligible && prepay.applies && prepay.amountUsd != null
   return {
     overageEnabled,
     paidTier,
     overageActive: overageEnabled && paidTier && eligibility.eligible,
     overageBlockedReason: paidTier ? eligibility.reason : null,
     overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
+    overagePrepayRequired: prepayRequired,
   }
 }
 
@@ -1225,6 +1387,20 @@ export async function checkUsageBalance(
       return refuse('overage_payment_pending');
     }
     return refuseSpend('overage_requires_paid_plan');
+  }
+  // The first block is prepaid (SHO-694 §E): a workspace that has never paid an
+  // overage block is charged for $25 (or the cap room, when smaller) *before*
+  // any overage accrues, and only a paid invoice lets this request through.
+  // `overagePaidBlocks === 0` is what makes it the first block; once it lands,
+  // the ladder below runs unchanged.
+  const prepay = overagePrepay(wallet, eligibility.prepayBlock)
+  if (prepay.applies) {
+    if (prepay.amountUsd == null) {
+      // Nothing billable (the cap is at or near zero): the cap is the stop.
+      return refuse('overage_cap_reached');
+    }
+    const prepaid = await prepayFirstOverageBlock(billingWorkspaceId, wallet);
+    if (!prepaid) return refuse('overage_payment_pending');
   }
   if (wallet.overageAccumulatedUsd - wallet.overageBilledUsd >= overageBlockUsd(wallet.overagePaidBlocks)) {
     // A full block is unbilled — normally the charge is already in flight
@@ -1583,6 +1759,12 @@ export async function consumeUsageLocal(
         evaluateUsageAlerts(billingWorkspaceId).catch((err) =>
           console.error('[billing] failed to evaluate usage alerts:', err),
         )
+      } else if (result.reason === 'overage_payment_pending') {
+        // Refused because overage is paused — normally an unpaid block, but on a
+        // path with no preflight (the AI proxy meters after the response) the
+        // first block may never have been raised. Arm it so the refusal always
+        // has an invoice behind it, outside the transaction.
+        armOveragePrepay(billingWorkspaceId)
       } else if (result.reason === 'overage_cap_reached') {
         // The debit that would cross the spend cap was refused. Invoice
         // whatever is unbilled (up to one block) so a cap at or below the
@@ -1788,9 +1970,11 @@ async function _consumeUsageTransaction(
     // pools are no longer drained — the rolling windows are the gate — so we
     // only roll overage accounting here (unbilled overage carries forward).
     const needsMonthlyReset = isNewMonth(now, wallet.lastMonthlyReset);
-    let overageAccumulatedUsd = needsMonthlyReset
-      ? carryOverageIntoNewPeriod(wallet).overageAccumulatedUsd
-      : wallet.overageAccumulatedUsd;
+    // Both halves of the carry matter now: the unbilled remainder rolls forward,
+    // and so does prepaid credit (`billed` ahead of `accumulated`, §E) — wiping
+    // the credit at the boundary would charge the customer for it twice.
+    const carried = needsMonthlyReset ? carryOverageIntoNewPeriod(wallet) : null;
+    let overageAccumulatedUsd = carried ? carried.overageAccumulatedUsd : wallet.overageAccumulatedUsd;
 
     let source: UsageSource;
     let balanceBefore: number;
@@ -1863,6 +2047,12 @@ async function _consumeUsageTransaction(
         let overageBlock: 'overage_payment_pending' | 'overage_cap_reached' | null = null;
         if (overageApplies && overageDue > 0) {
           if (wallet.overageOutstandingInvoiceId) {
+            overageBlock = 'overage_payment_pending';
+          } else if (overagePrepay(wallet, overageEligibility?.prepayBlock === true).applies) {
+            // The first block is prepaid before any overage accrues (§E). The
+            // preflight raises and pays it, so a debit that arrives here first
+            // must not accrue — and a debit must never invoice Stripe from
+            // inside this transaction.
             overageBlock = 'overage_payment_pending';
           } else {
             const overageRoom = wallet.overageHardLimitUsd == null
@@ -2038,7 +2228,9 @@ async function _consumeUsageTransaction(
               weeklyUsedUsd: week.used,
             }),
         overageAccumulatedUsd,
-        ...(needsMonthlyReset ? { lastMonthlyReset: now, overageBilledUsd: 0 } : {}),
+        ...(carried
+          ? { lastMonthlyReset: now, overageBilledUsd: carried.overageBilledUsd }
+          : {}),
       },
     });
 
@@ -2445,6 +2637,10 @@ function logUsageRefused(fields: {
  *
  * `opts.reason` decides how much is invoiced:
  *   `block` (default) — a full block, only once `unbilled >= block`.
+ *   `prepay`          — the workspace's first block, before any overage has
+ *                       accrued (SHO-694 §E). Paid immediately off-session;
+ *                       the amount becomes prepaid credit (`overageBilledUsd`
+ *                       ahead of `overageAccumulatedUsd`).
  *   `cap` / `final`   — whatever is unbilled, up to one block, floored to
  *                       cents. This is what stops a spend cap at or below the
  *                       block size (and a sub-block remainder at subscription
@@ -2479,6 +2675,7 @@ export async function chargeOverageBlocks(
       overageAccumulatedUsd: true,
       overageBilledUsd: true,
       overagePaidBlocks: true,
+      overageHardLimitUsd: true,
       overageOutstandingInvoiceId: true,
     },
   })
@@ -2488,7 +2685,16 @@ export async function chargeOverageBlocks(
   const unbilledUsd = wallet.overageAccumulatedUsd - wallet.overageBilledUsd
 
   let amountUsd: number
-  if (reason === 'block') {
+  if (reason === 'prepay') {
+    // The first block, billed ahead of use (§E). The shared helper is the one
+    // definition of "the first block is still prepaid", so the preflight and
+    // this charge can never disagree about whether to raise it.
+    // Reaching here needs a Stripe customer and a paid invoice below, which a
+    // grant-only workspace has neither of, so this is the card-backed path.
+    const prepay = overagePrepay(wallet, true)
+    if (!prepay.applies || prepay.amountUsd == null) return 0
+    amountUsd = prepay.amountUsd
+  } else if (reason === 'block') {
     if (unbilledUsd < blockUsd) return 0
     amountUsd = blockUsd
   } else {

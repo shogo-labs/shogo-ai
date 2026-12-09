@@ -457,13 +457,24 @@ let stripeInvoicesCreate = async (args: any, opts: any) => {
   stripeCalls.push({ method: 'invoices.create', args: [args], opts })
   return { id: 'in_1' }
 }
+/**
+ * What the finalize step reports as `total`, and whether `invoices.pay` settles.
+ * Unset by default, which is the "raised but not paid" state most tests want;
+ * the prepay tests (§E) pin them to model a card that goes through.
+ */
+let stripeFinalizeTotal: number | null = null
+let stripeInvoicePaySettles = false
 let stripeInvoicesFinalize = async (id: string) => {
   stripeCalls.push({ method: 'invoices.finalizeInvoice', args: [id] })
-  return { id }
+  return {
+    id,
+    ...(stripeFinalizeTotal != null ? { total: stripeFinalizeTotal } : {}),
+    hosted_invoice_url: `https://pay.stripe.test/${id}`,
+  }
 }
 let stripeInvoicesPay = async (id: string) => {
   stripeCalls.push({ method: 'invoices.pay', args: [id] })
-  return { id }
+  return { id, status: stripeInvoicePaySettles ? 'paid' : 'open' }
 }
 /** Stripe's view of an outstanding invoice, for `reconcileOutstandingOverage`. */
 let stripeInvoiceStatus = 'open'
@@ -505,6 +516,22 @@ class FakeStripe {
 }
 
 mock.module('stripe', () => ({ default: FakeStripe }))
+
+/**
+ * The Stripe fakes are `let` so a test can model a failure, which means a test
+ * that does not restore its own override leaks it into everything after it.
+ * Snapshot the defaults and put them back before each test.
+ */
+const stripeFakesDefault = {
+  stripeInvoiceItemsCreate,
+  stripeInvoicesCreate,
+  stripeInvoicesFinalize,
+  stripeInvoicesPay,
+  stripeInvoicesRetrieve,
+  stripeSubscriptionsRetrieve,
+  stripeCustomersRetrieve,
+  stripeSubscriptionItemsUpdate,
+}
 
 // Signup trust holds are a separate module that reads its own prisma calls;
 // pin the answer per test so the refusal branches (incl. the trust hold) are
@@ -569,6 +596,16 @@ beforeEach(() => {
   stripeSubDefaultPaymentMethod = 'pm_test'
   stripeCustomerDefaultPaymentMethod = null
   stripeInvoiceStatus = 'open'
+  stripeFinalizeTotal = null
+  stripeInvoicePaySettles = false
+  stripeInvoiceItemsCreate = stripeFakesDefault.stripeInvoiceItemsCreate
+  stripeInvoicesCreate = stripeFakesDefault.stripeInvoicesCreate
+  stripeInvoicesFinalize = stripeFakesDefault.stripeInvoicesFinalize
+  stripeInvoicesPay = stripeFakesDefault.stripeInvoicesPay
+  stripeInvoicesRetrieve = stripeFakesDefault.stripeInvoicesRetrieve
+  stripeSubscriptionsRetrieve = stripeFakesDefault.stripeSubscriptionsRetrieve
+  stripeCustomersRetrieve = stripeFakesDefault.stripeCustomersRetrieve
+  stripeSubscriptionItemsUpdate = stripeFakesDefault.stripeSubscriptionItemsUpdate
   billing?.clearOverageEligibilityCache?.()
 })
 
@@ -905,6 +942,8 @@ describe('hasBalance (rolling windows)', () => {
     setPlan('pro')
     wallets.set('w1', freshWallet({
       overageEnabled: true, overageHardLimitUsd: null,
+      // The first block is prepaid (§E); this test is about the ladder after it.
+      overagePaidBlocks: 1,
       fiveHourWindowStart: now0(), fiveHourUsedUsd: 50,
       weeklyWindowStart: now0(), weeklyUsedUsd: 50,
     }))
@@ -1024,6 +1063,7 @@ describe('checkUsageBalance', () => {
     setPlan('pro')
     wallets.set('w1', freshWallet({
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 9.98,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: now0(), fiveHourUsedUsd: 50,
       weeklyWindowStart: now0(), weeklyUsedUsd: 50,
     }))
@@ -1094,6 +1134,7 @@ describe('getOverageStatus', () => {
     expect(await billing.getOverageStatus('w1')).toEqual({
       overageEnabled: true, paidTier: true, overageActive: true,
       overageBlockedReason: null, overageOutstandingInvoiceUrl: null,
+      overagePrepayRequired: true,
     })
   })
 
@@ -1106,6 +1147,7 @@ describe('getOverageStatus', () => {
     expect(await billing.getOverageStatus('w1')).toEqual({
       overageEnabled: true, paidTier: false, overageActive: false,
       overageBlockedReason: null, overageOutstandingInvoiceUrl: null,
+      overagePrepayRequired: false,
     })
   })
 
@@ -1115,6 +1157,7 @@ describe('getOverageStatus', () => {
     expect(await billing.getOverageStatus('w1')).toEqual({
       overageEnabled: false, paidTier: true, overageActive: false,
       overageBlockedReason: null, overageOutstandingInvoiceUrl: null,
+      overagePrepayRequired: false,
     })
   })
 })
@@ -1160,7 +1203,9 @@ describe('overage requires a paid invoice (SHO-409)', () => {
 
   it('overage applies once firstPaidAt is set (the card has paid)', async () => {
     setPlan('pro') // active sub, backfilled firstPaidAt
-    wallets.set('w1', freshWallet(exhausted))
+    // A block has already been paid, so this exercises the ladder, not the
+    // first-block prepay (§E).
+    wallets.set('w1', freshWallet({ ...exhausted, overagePaidBlocks: 1 }))
     const r = await billing.consumeUsage({
       workspaceId: 'w1', projectId: null, memberId: 'u1',
       actionType: 'chat_message', billedUsd: 5,
@@ -1176,6 +1221,7 @@ describe('overage requires a paid invoice (SHO-409)', () => {
     expect(await billing.getOverageStatus('w1')).toEqual({
       overageEnabled: true, paidTier: true, overageActive: false,
       overageBlockedReason: 'trialing', overageOutstandingInvoiceUrl: null,
+      overagePrepayRequired: false,
     })
   })
 })
@@ -1262,6 +1308,7 @@ describe('consumeUsage (rolling windows)', () => {
     const start = now0()
     wallets.set('w1', freshWallet({
       overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: start, fiveHourUsedUsd: 50,
       weeklyWindowStart: start, weeklyUsedUsd: 50,
     }))
@@ -1281,6 +1328,7 @@ describe('consumeUsage (rolling windows)', () => {
     const start = now0()
     wallets.set('w1', freshWallet({
       overageEnabled: true, overageHardLimitUsd: 3, overageAccumulatedUsd: 0,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: start, fiveHourUsedUsd: 50,
       weeklyWindowStart: start, weeklyUsedUsd: 50,
     }))
@@ -1331,6 +1379,7 @@ describe('consumeUsage (rolling windows)', () => {
     const start = now0()
     wallets.set('w1', freshWallet({
       overageEnabled: true, overageHardLimitUsd: 3, overageAccumulatedUsd: 0,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: start, fiveHourUsedUsd: 50,
       weeklyWindowStart: start, weeklyUsedUsd: 50,
     }))
@@ -2092,6 +2141,7 @@ async function expectMonthRolloverZerosOverage() {
   wallets.set('w1', freshWallet({
     overageEnabled: true, overageHardLimitUsd: 1000,
     overageAccumulatedUsd: 25, overageBilledUsd: 100,
+    overagePaidBlocks: 1,
     lastMonthlyReset: lastMonth,
     fiveHourWindowStart: start, fiveHourUsedUsd: 50,
     weeklyWindowStart: start, weeklyUsedUsd: 50,
@@ -2103,9 +2153,11 @@ async function expectMonthRolloverZerosOverage() {
   expect(r.success).toBe(true)
   expect(r.source).toBe('overage')
   const w = wallets.get('w1')!
-  // Prior 25 was zeroed on the boundary, then 5 charged this period.
+  // Prior 25 of usage is settled by the $100 already billed; the $75 the
+  // customer paid ahead of use is prepaid credit and rolls into the new period
+  // (§E), so `billed` starts at 75 rather than 0 and 5 accrues on top.
   expect(w.overageAccumulatedUsd).toBe(5)
-  expect(w.overageBilledUsd).toBe(0)
+  expect(w.overageBilledUsd).toBe(75)
   expect(+w.lastMonthlyReset).toBeGreaterThan(+lastMonth)
 }
 
@@ -2486,6 +2538,7 @@ describe('a refused debit still records the provider spend (SHO-599)', () => {
       overageEnabled: true,
       overageHardLimitUsd: 25,
       overageAccumulatedUsd: 25,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
     }))
     const r = await billing.consumeUsage(debit())
     expect(r.reason).toBe('overage_cap_reached')
@@ -2622,51 +2675,52 @@ describe('resolveOverageEligibility (SHO-694)', () => {
 
   it('is eligible for an active subscription that paid and has a card on file', async () => {
     setSub({})
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null, prepayBlock: true })
   })
 
   it('blocks a trialing subscription even when its card has paid before', async () => {
     setSub({ status: 'trialing', firstPaidAt: today })
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'trialing' })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'trialing', prepayBlock: false })
   })
 
   it('blocks an active subscription that has never paid an invoice', async () => {
     setSub({ firstPaidAt: null })
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'no_paid_invoice' })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'no_paid_invoice', prepayBlock: false })
   })
 
   it('blocks an active, paid subscription with no payment method on sub or customer', async () => {
     setSub({})
     stripeSubDefaultPaymentMethod = null
     stripeCustomerDefaultPaymentMethod = null
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'no_payment_method' })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'no_payment_method', prepayBlock: false })
   })
 
   it('falls back to the customer default payment method', async () => {
     setSub({})
     stripeSubDefaultPaymentMethod = null
     stripeCustomerDefaultPaymentMethod = 'pm_customer'
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null, prepayBlock: true })
   })
 
   it('fails closed when Stripe cannot be read', async () => {
     setSub({})
     stripeSubscriptionsRetrieve = async () => { throw new Error('stripe down') }
     stripeCustomersRetrieve = async () => { throw new Error('stripe down') }
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'no_payment_method' })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'no_payment_method', prepayBlock: false })
   })
 
   it('blocks while an overage invoice is outstanding, before checking the card', async () => {
     setSub({})
     wallets.set('w1', freshWallet({ overageEnabled: true, overageOutstandingInvoiceId: 'in_open', overageOutstandingUsd: 25 }))
     const before = stripeCalls.length
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'unpaid_overage_invoice' })
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: false, reason: 'unpaid_overage_invoice', prepayBlock: false })
     expect(stripeCalls.length).toBe(before)
   })
 
   it('keeps a grant-only workspace eligible (it is capped separately)', async () => {
     grants.set('w1', [{ id: 'g', workspaceId: 'w1', freeSeats: 1, monthlyIncludedUsd: 0, planId: 'pro', startsAt: today, expiresAt: null }])
-    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null })
+    // No subscription, no card: eligible, but never prepaid — nothing to charge.
+    expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null, prepayBlock: false })
   })
 
   it('is eligible on desktop (local mode) and makes no Stripe call', async () => {
@@ -2674,7 +2728,7 @@ describe('resolveOverageEligibility (SHO-694)', () => {
     process.env.SHOGO_LOCAL_MODE = 'true'
     try {
       const before = stripeCalls.length
-      expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null })
+      expect(await billing.resolveOverageEligibility('w1')).toEqual({ eligible: true, reason: null, prepayBlock: false })
       expect(stripeCalls.length).toBe(before)
     } finally {
       delete process.env.SHOGO_LOCAL_MODE
@@ -2737,5 +2791,148 @@ describe('reconcileOutstandingOverage keeps the hold on a default (SHO-694)', ()
     stripeInvoiceStatus = 'paid'
     expect(await billing.reconcileOutstandingOverage('w3', 'in_paid')).toBe(true)
     expect(wallets.get('w3')?.overageOutstandingInvoiceId).toBeNull()
+  })
+})
+
+// ============================================================================
+// overage prepay — the first block is billed before it is used (SHO-694 §E)
+// ============================================================================
+describe('overage prepay (SHO-694)', () => {
+  const exhaustedWindows = {
+    overageEnabled: true,
+    overageHardLimitUsd: null,
+    overagePaidBlocks: 0,
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 50,
+    weeklyWindowStart: now0(), weeklyUsedUsd: 50,
+  }
+  const debit = {
+    workspaceId: 'w1', projectId: null, memberId: 'u1',
+    actionType: 'chat_message', billedUsd: 5,
+  }
+  /** A card that goes through: the invoice totals one block and settles. */
+  function cardSettles(totalCents = 2500) {
+    stripeFinalizeTotal = totalCents
+    stripeInvoicePaySettles = true
+  }
+
+  it('raises and pays the first $25 block, then admits the request', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet(exhaustedWindows))
+    cardSettles()
+
+    expect(await billing.checkUsageBalance('w1', 1)).toEqual({ ok: true })
+
+    const create = stripeCalls.find((c) => c.method === 'invoices.create')
+    expect(create?.args[0].metadata).toMatchObject({ kind: 'overage_block', reason: 'prepay' })
+    const item = stripeCalls.find((c) => c.method === 'invoiceItems.create')
+    expect(item?.args[0].amount).toBe(2500)
+
+    const w = wallets.get('w1')!
+    // Billed ahead of use, and the paid block advances the trust ladder.
+    expect(w.overageBilledUsd).toBe(25)
+    expect(w.overageAccumulatedUsd).toBe(0)
+    expect(w.overagePaidBlocks).toBe(1)
+    expect(w.overageOutstandingInvoiceId).toBeNull()
+  })
+
+  it('refuses with overage_payment_pending when the prepay is not paid, and accrues nothing', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet(exhaustedWindows))
+
+    expect(await billing.checkUsageBalance('w1', 1)).toEqual({
+      ok: false,
+      reason: 'overage_payment_pending',
+    })
+
+    const w = wallets.get('w1')!
+    expect(w.overageAccumulatedUsd).toBe(0)
+    expect(w.overageBilledUsd).toBe(25)
+    // The hold stays until the webhook sees the payment.
+    expect(w.overageOutstandingInvoiceId).toBe('in_1')
+    expect(w.overageOutstandingUsd).toBe(25)
+  })
+
+  it('prepays only the cap room when the cap is below one block', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({ ...exhaustedWindows, overageHardLimitUsd: 10 }))
+    cardSettles(1000)
+
+    expect(await billing.checkUsageBalance('w1', 1)).toEqual({ ok: true })
+
+    const item = stripeCalls.find((c) => c.method === 'invoiceItems.create')
+    expect(item?.args[0].amount).toBe(1000)
+    const w = wallets.get('w1')!
+    expect(w.overageBilledUsd).toBe(10)
+    // A partial prepay is not a full block, so the ladder does not advance.
+    expect(w.overagePaidBlocks).toBe(0)
+  })
+
+  it('refuses overage_cap_reached and raises no invoice when the cap is zero', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({ ...exhaustedWindows, overageHardLimitUsd: 0 }))
+
+    expect(await billing.checkUsageBalance('w1', 1)).toEqual({
+      ok: false,
+      reason: 'overage_cap_reached',
+    })
+    // Eligibility still asks Stripe for the card; nothing is invoiced.
+    expect(stripeCalls.some((c) => c.method === 'invoices.create')).toBe(false)
+    expect(wallets.get('w1')!.overageBilledUsd).toBe(0)
+  })
+
+  it('does not accrue overage from a debit while the prepay is outstanding', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet(exhaustedWindows))
+
+    const r = await billing.consumeUsage(debit)
+
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('overage_payment_pending')
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+    // The debit path never invoices: only the preflight does.
+    expect(stripeCalls.some((c) => c.method === 'invoices.create')).toBe(false)
+  })
+
+  it('leaves a grant-only workspace post-paid (no card to charge in advance)', async () => {
+    grants.set('w1', [{
+      id: 'g', workspaceId: 'w1', freeSeats: 1, monthlyIncludedUsd: 0,
+      planId: 'pro', startsAt: today, expiresAt: null,
+    }])
+    wallets.set('w1', freshWallet({ ...exhaustedWindows, overageHardLimitUsd: 100 }))
+    const before = stripeCalls.length
+
+    expect(await billing.checkUsageBalance('w1', 1)).toEqual({ ok: true })
+    expect(stripeCalls.length).toBe(before)
+    expect(wallets.get('w1')!.overageBilledUsd).toBe(0)
+
+    const r = await billing.consumeUsage(debit)
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('overage')
+  })
+
+  it('carries prepaid credit across a period and invoices nothing while it lasts', async () => {
+    // $25 prepaid, $10 of it used: the $15 left is credit, not a debt.
+    wallets.set('w1', freshWallet({
+      ...exhaustedWindows, overagePaidBlocks: 1,
+      overageBilledUsd: 25, overageAccumulatedUsd: 10,
+    }))
+    await billing.allocateMonthlyIncluded('w1', 'pro', 1)
+    expect(wallets.get('w1')!.overageBilledUsd).toBe(15)
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+
+    // The subscription ends with credit left: nothing is owed, so nothing is
+    // invoiced for the remainder.
+    const before = stripeCalls.length
+    expect(await billing.chargeOverageBlocks('w1', { reason: 'final' })).toBe(0)
+    expect(stripeCalls.length).toBe(before)
+  })
+
+  it('reports overagePrepayRequired only until the first block is paid', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({ ...exhaustedWindows }))
+    expect(await billing.getOverageStatus('w1')).toMatchObject({ overagePrepayRequired: true })
+
+    wallets.set('w1', freshWallet({ ...exhaustedWindows, overagePaidBlocks: 1 }))
+    expect(await billing.getOverageStatus('w1')).toMatchObject({ overagePrepayRequired: false })
   })
 })

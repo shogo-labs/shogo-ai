@@ -48,6 +48,11 @@ export interface EffectiveBalance {
    * can. Drives the one-line explanation shown next to the on-demand control.
    */
   overageBlockedReason: OverageBlockedReason | null
+  /**
+   * Whether the next dollar of overage is still prepaid (SHO-694 §E): no block
+   * has ever been paid, so the first one is charged before it is used.
+   */
+  overagePrepayRequired: boolean
   /** Whether a live paid entitlement (subscription or grant) backs the workspace right now. */
   paidTier: boolean
   overageHardLimitUsd: number | null
@@ -262,6 +267,9 @@ export function useBillingData(
   // "expired" state on load.
   const [overageActiveFromServer, setOverageActiveFromServer] = useState<boolean | null>(null)
   const [overageBlockedReason, setOverageBlockedReason] = useState<OverageBlockedReason | null>(null)
+  // The first overage block is prepaid (SHO-694 §E): the UI promises the
+  // charge before it happens instead of calling the first block free.
+  const [overagePrepayRequired, setOveragePrepayRequired] = useState(false)
   // workspace-plan failed or answered without a plan: the plan is unknown,
   // which is not the same as Free.
   const [planLookupFailed, setPlanLookupFailed] = useState(false)
@@ -300,6 +308,7 @@ export function useBillingData(
           paidTier?: boolean
           overageActive?: boolean
           overageBlockedReason?: OverageBlockedReason | null
+          overagePrepayRequired?: boolean
           overagePaymentPending?: boolean
           overageOutstandingUsd?: number
           overageOutstandingInvoiceUrl?: string | null
@@ -335,6 +344,9 @@ export function useBillingData(
                 ? (data.overageBlockedReason as OverageBlockedReason)
                 : null,
             )
+            if (typeof data.overagePrepayRequired === "boolean") {
+              setOveragePrepayRequired(data.overagePrepayRequired)
+            }
             setOveragePayment(
               data.overagePaymentPending
                 ? { amountUsd: data.overageOutstandingUsd ?? 0, invoiceUrl: data.overageOutstandingInvoiceUrl ?? null }
@@ -495,12 +507,13 @@ export function useBillingData(
         overageEnabled,
         overageActive,
         overageBlockedReason,
+        overagePrepayRequired,
         paidTier: paidTier ?? overageEnabled,
         overageHardLimitUsd: overageHardLimit,
         total: daily + monthly,
       }
     } catch { return undefined }
-  }, [usageWallet, effectivePlan, paidTier, overageActiveFromServer, overageBlockedReason, walletUpdatedAt, walletOverageHardLimitUsd, walletOverageEnabled, walletOverageAccumulatedUsd])
+  }, [usageWallet, effectivePlan, paidTier, overageActiveFromServer, overageBlockedReason, overagePrepayRequired, walletUpdatedAt, walletOverageHardLimitUsd, walletOverageEnabled, walletOverageAccumulatedUsd])
 
   // Live-derive the rolling windows so the usage bars refresh on every
   // `refetchUsageWallet()` (e.g. after each completed chat message) instead of

@@ -403,11 +403,12 @@ describe('AI proxy → billing (cloud-side, shogo_sk_ auth)', () => {
     expect(charged.billedUsd).toBeGreaterThan(calculateUsageCost(36, 5, 'gemini-3.5-flash-lite').billedUsd)
   })
 
-  test('overage caused by a forwarded request triggers a $25 starter block on the cloud workspace', async () => {
-    // Wallet set up so this single request will blow past included usage
-    // and accrue a large overage in one shot — proves the paid-trust ladder
-    // fires on the cloud side without any client-side trigger, and that only
-    // one starter block is invoiced regardless of how far past it usage went.
+  test('overage caused by a forwarded request arms the $25 prepaid block on the cloud workspace', async () => {
+    // Wallet set up so this single request blows past included usage in one
+    // shot. The proxy meters after the response, so there is no preflight to
+    // prepay inline: the refused debit must still raise the first block (§E),
+    // exactly once, however far past it usage went — and accrue nothing until
+    // that invoice is paid.
     wallet = {
       ...wallet,
       monthlyIncludedUsd: 0,
@@ -466,6 +467,9 @@ describe('AI proxy → billing (cloud-side, shogo_sk_ auth)', () => {
     expect(stripe.invoiceItemCreate.length).toBe(1)
     expect(stripe.invoiceItemCreate[0].amount).toBe(25 * 100)
     expect(stripe.invoiceCreate.length).toBe(1)
+    // Nothing accrues before the prepaid block is paid.
+    expect(wallet.overageAccumulatedUsd).toBe(0)
+    expect(wallet.overageBilledUsd).toBe(25)
   })
 })
 

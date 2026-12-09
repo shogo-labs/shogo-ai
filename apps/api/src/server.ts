@@ -8859,6 +8859,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Stripe's hosted invoice page for the pending block: pay it or confirm
       // a bank-required authentication there.
       overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
+      // The first block is prepaid (SHO-694 §E): overage is on and eligible but
+      // no block has ever been paid, so the next dollar past the limits is
+      // charged as a $25 block up front. The UI says so before it happens.
+      overagePrepayRequired: overageStatus.overagePrepayRequired,
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,

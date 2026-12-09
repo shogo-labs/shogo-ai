@@ -655,6 +655,8 @@ describe('AC1: a trial cannot run up overage', () => {
       overageActive: false,
       overageBlockedReason: 'trialing',
       overageOutstandingInvoiceUrl: null,
+      // A trial cannot be prepaid either: no card has ever been charged.
+      overagePrepayRequired: false,
     })
   })
 
@@ -778,7 +780,9 @@ describe('AC3: firstPaidAt comes from a real invoice', () => {
 
   it('overage works once the trial has ended and the card has paid', async () => {
     setTrialSub()
-    wallets.set('w1', freshWallet(exhausted))
+    // The first block is prepaid (§E); this test is about the trial gate, so the
+    // workspace already has one paid block behind it.
+    wallets.set('w1', freshWallet({ ...exhausted, overagePaidBlocks: 1 }))
     await billing.markSubscriptionFirstPaid('cus_w1', 2500)
 
     // Paid, but still trialing: the first real charge is still ours to make.
@@ -808,7 +812,7 @@ describe('AC3: firstPaidAt comes from a real invoice', () => {
 describe('AC4: existing payers behave exactly as today', () => {
   it('an active subscription with a backfilled firstPaidAt keeps overage', async () => {
     setSub({ status: 'active', firstPaidAt: today })
-    wallets.set('w1', freshWallet(exhausted))
+    wallets.set('w1', freshWallet({ ...exhausted, overagePaidBlocks: 1 }))
     expect(await billing.checkUsageBalance('w1', 1)).toEqual({ ok: true })
     const r = await billing.consumeUsage({
       workspaceId: 'w1',

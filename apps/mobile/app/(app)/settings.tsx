@@ -100,6 +100,7 @@ import {
   getWindowDisplays,
   getUsageLimitNotice,
   overageBlockedMessage,
+  OVERAGE_PREPAY_MESSAGE,
   PLAN_PRICING,
 } from "../../lib/billing-config";
 import { usePlatformConfig } from "../../lib/platform-config";
@@ -3254,6 +3255,7 @@ function BillingTab() {
           active: effectiveBalance.overageActive,
           reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
+          prepayRequired: effectiveBalance.overagePrepayRequired,
         }
       : undefined,
     countdown: billingWindowDisplays.weekly.atLimit
@@ -3270,6 +3272,10 @@ function BillingTab() {
   const overageBlockedText = effectiveBalance?.overageBlockedReason
     ? overageBlockedMessage(effectiveBalance.overageBlockedReason)
     : null;
+  // The first block is still prepaid (SHO-694 §E): say the $25 charge is
+  // coming before the user goes past their limits, not after it lands.
+  const overagePrepayRequired =
+    !!effectiveBalance?.overagePrepayRequired && !overageBlockedText;
 
   useEffect(() => {
     if (!workspace?.id) return;
@@ -3417,6 +3423,13 @@ function BillingTab() {
                   "Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage."}
               </Text>
             )}
+            {!billingUsageLimitNotice &&
+              !overageEntitlementExpired &&
+              overagePrepayRequired && (
+                <Text className="text-xs text-muted-foreground">
+                  {OVERAGE_PREPAY_MESSAGE}
+                </Text>
+              )}
             {Platform.OS !== "ios" &&
               !billingUsageLimitNotice &&
               effectiveBalance?.overageEnabled &&
