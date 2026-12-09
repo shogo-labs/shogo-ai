@@ -970,5 +970,144 @@ describe('Routes Generator', () => {
       expect(code).not.toContain('unknown_query_field')
     })
   })
+
+  describe('Int primary keys', () => {
+    const orderModel: PrismaModel = {
+      name: 'Order',
+      dbName: null,
+      fields: [
+        { name: 'id', kind: 'scalar', type: 'Int', isRequired: true, isList: false, isId: true, isUnique: true, hasDefaultValue: true },
+        { name: 'total', kind: 'scalar', type: 'Float', isRequired: true, isList: false, isId: false, isUnique: false, hasDefaultValue: false },
+        { name: 'customerId', kind: 'scalar', type: 'Int', isRequired: true, isList: false, isId: false, isUnique: false, hasDefaultValue: false },
+      ],
+    }
+
+    function extractParseId(source: string): (raw: string) => number | null {
+      const match = source.match(/function parseId\(raw: string\): number \| null \{[\s\S]*?\n\}/)
+      if (!match) throw new Error('parseId not found in generated source')
+      const js = match[0].replace('(raw: string): number | null', '(raw)')
+      return new Function(`${js}; return parseId`)() as (raw: string) => number | null
+    }
+
+    it('parses :id before every by-id route and answers 400 for a malformed one', () => {
+      const code = generateModelRoutes(orderModel)!.code
+      expect(code.match(/const id = parseId\(c\.req\.param\("id"\)\)/g)).toHaveLength(3)
+      expect(code.match(/code: "invalid_id"/g)).toHaveLength(3)
+      expect(code).not.toContain('const id = c.req.param("id")')
+    })
+
+    it('runtime: parseId accepts whole numbers only', () => {
+      const parseId = extractParseId(generateModelRoutes(orderModel)!.code)
+      expect(parseId('12')).toBe(12)
+      expect(parseId('0')).toBe(0)
+      for (const raw of ['abc', '1.5', '-1', '1e3', '', ' 1', '99999999999999999999']) {
+        expect(parseId(raw)).toBeNull()
+      }
+    })
+
+    it('types hook ids as numbers', () => {
+      expect(generateModelRoutes(orderModel)!.code).toContain('performDelete?: (id: number, ctx: any) => Promise<void>')
+      const hooks = generateModelHooks(orderModel).code
+      for (const hook of ['beforeGet', 'beforeUpdate', 'beforeDelete', 'performDelete', 'afterDelete']) {
+        expect(hooks).toContain(`${hook}?: (id: number, `)
+      }
+    })
+
+    it('leaves String-keyed models on the raw param', () => {
+      const code = generateModelRoutes(mockProjectModel)!.code
+      expect(code).toContain('const id = c.req.param("id")')
+      expect(code).not.toContain('parseId')
+      expect(generateModelHooks(mockProjectModel).code).toContain('beforeGet?: (id: string, ')
+    })
+  })
+
+  describe('BigInt primary keys', () => {
+    const beaconModel: PrismaModel = {
+      name: 'Beacon',
+      dbName: null,
+      fields: [
+        { name: 'id', kind: 'scalar', type: 'BigInt', isRequired: true, isList: false, isId: true, isUnique: true, hasDefaultValue: true },
+        { name: 'label', kind: 'scalar', type: 'String', isRequired: true, isList: false, isId: false, isUnique: false, hasDefaultValue: false },
+      ],
+    }
+
+    function extractParseBigIntId(source: string): (raw: string) => bigint | null {
+      const match = source.match(/function parseBigIntId\(raw: string\): bigint \| null \{[\s\S]*?\n\}/)
+      if (!match) throw new Error('parseBigIntId not found in generated source')
+      const js = match[0].replace('(raw: string): bigint | null', '(raw)')
+      return new Function(`${js}; return parseBigIntId`)() as (raw: string) => bigint | null
+    }
+
+    it('parses :id to a bigint before every by-id route', () => {
+      const code = generateModelRoutes(beaconModel)!.code
+      expect(code.match(/const id = parseBigIntId\(c\.req\.param\("id"\)\)/g)).toHaveLength(3)
+      expect(code.match(/code: "invalid_id"/g)).toHaveLength(3)
+      expect(code).not.toContain('const id = c.req.param("id")')
+    })
+
+    it('runtime: parseBigIntId accepts whole numbers only and returns a bigint', () => {
+      const parseBigIntId = extractParseBigIntId(generateModelRoutes(beaconModel)!.code)
+      expect(parseBigIntId('12')).toBe(12n)
+      expect(parseBigIntId('0')).toBe(0n)
+      expect(parseBigIntId('9007199254740993')).toBe(9007199254740993n)
+      for (const raw of ['abc', '1.5', '-1', '1e3', '', ' 1', '+1']) {
+        expect(parseBigIntId(raw)).toBeNull()
+      }
+    })
+
+    it('types hook ids as bigints (the value the route passes to Prisma)', () => {
+      expect(generateModelRoutes(beaconModel)!.code).toContain('performDelete?: (id: bigint, ctx: any) => Promise<void>')
+      const hooks = generateModelHooks(beaconModel).code
+      for (const hook of ['beforeGet', 'beforeUpdate', 'beforeDelete', 'performDelete', 'afterDelete']) {
+        expect(hooks).toContain(`${hook}?: (id: bigint, `)
+      }
+    })
+  })
+
+  describe('admin routes by-id keys', () => {
+    const intModel: PrismaModel = {
+      name: 'Order',
+      dbName: null,
+      fields: [
+        { name: 'id', kind: 'scalar', type: 'Int', isRequired: true, isList: false, isId: true, isUnique: true, hasDefaultValue: true },
+        { name: 'total', kind: 'scalar', type: 'Float', isRequired: true, isList: false, isId: false, isUnique: false, hasDefaultValue: false },
+      ],
+    }
+    const bigintModel: PrismaModel = {
+      name: 'Beacon',
+      dbName: null,
+      fields: [
+        { name: 'id', kind: 'scalar', type: 'BigInt', isRequired: true, isList: false, isId: true, isUnique: true, hasDefaultValue: true },
+        { name: 'label', kind: 'scalar', type: 'String', isRequired: true, isList: false, isId: false, isUnique: false, hasDefaultValue: false },
+      ],
+    }
+
+    it('Int keys parse with parseId on get, patch and delete', () => {
+      const code = generateAdminRoutes([intModel]).code
+      expect(code).toContain('function parseId(raw: string): number | null {')
+      expect(code.match(/const id = parseId\(c\.req\.param\("id"\)\)/g)).toHaveLength(3)
+      expect(code.match(/code: "invalid_id"/g)).toHaveLength(3)
+    })
+
+    it('BigInt keys parse with parseBigIntId on get, patch and delete', () => {
+      const code = generateAdminRoutes([bigintModel]).code
+      expect(code).toContain('function parseBigIntId(raw: string): bigint | null {')
+      expect(code).not.toContain('function parseId(')
+      expect(code.match(/const id = parseBigIntId\(c\.req\.param\("id"\)\)/g)).toHaveLength(3)
+    })
+
+    it('a mixed file emits both parsers, once each', () => {
+      const code = generateAdminRoutes([intModel, bigintModel]).code
+      expect(code.match(/function parseId\(/g)).toHaveLength(1)
+      expect(code.match(/function parseBigIntId\(/g)).toHaveLength(1)
+    })
+
+    it('String keys keep the raw param and no parse helper', () => {
+      const code = generateAdminRoutes([mockProjectModel]).code
+      expect(code).toContain('const id = c.req.param("id")')
+      expect(code).not.toContain('function parseId(')
+      expect(code).not.toContain('invalid_id')
+    })
+  })
 })
 

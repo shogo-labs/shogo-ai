@@ -17,6 +17,7 @@
 
 import type { PrismaModel, PrismaField } from './prisma-generator'
 import { toCamelCase, getIdField, getScalarFields, getRelationFields } from './prisma-generator'
+import { idParamLines, getIdParseKind, parseIdHelperLines } from './id-param'
 import { GENERATED_FILE_LICENSE_HEADER } from './generated-file-license-header'
 
 // ============================================================================
@@ -116,6 +117,7 @@ export function generateAdminRoutes(
     '  })',
     '}',
     '',
+    ...parseIdHelperLines(routeModels.map(getIdParseKind)),
     'export interface AdminRoutesConfig {',
     '  /** Prisma client instance */',
     '  prisma: any',
@@ -261,7 +263,7 @@ export function generateAdminRoutes(
     lines.push(`  // GET ${routePath}/:id`)
     lines.push(`  router.get("/${routePath}/:id", async (c) => {`)
     lines.push('    try {')
-    lines.push('      const id = c.req.param("id")')
+    lines.push(...idParamLines(modelName, getIdParseKind(model)))
 
     // Build include for single + list relations (limited)
     const hasRelations = singleRelations.length > 0 || listRelations.length > 0
@@ -300,7 +302,7 @@ export function generateAdminRoutes(
     lines.push(`  // PATCH ${routePath}/:id`)
     lines.push(`  router.patch("/${routePath}/:id", async (c) => {`)
     lines.push('    try {')
-    lines.push('      const id = c.req.param("id")')
+    lines.push(...idParamLines(modelName, getIdParseKind(model)))
     lines.push('      const body = await c.req.json()')
     lines.push('')
     lines.push(`      const item = await prisma.${modelLower}.update({`)
@@ -320,7 +322,7 @@ export function generateAdminRoutes(
     lines.push(`  // DELETE ${routePath}/:id`)
     lines.push(`  router.delete("/${routePath}/:id", async (c) => {`)
     lines.push('    try {')
-    lines.push('      const id = c.req.param("id")')
+    lines.push(...idParamLines(modelName, getIdParseKind(model)))
       lines.push(`      await prisma.${modelLower}.delete({ where: { id } })`)
     lines.push('      return sendJson(c, { ok: true })')
     lines.push('    } catch (error: any) {')
