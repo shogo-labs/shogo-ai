@@ -3,6 +3,8 @@
 export {
   useBillingData,
   type BillingDataState,
+  type EffectiveBalance,
+  type OverageBlockedReason,
   type TrialIneligibleReason,
   type UsageWindowView,
   type UsageWindows,
