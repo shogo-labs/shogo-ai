@@ -17,6 +17,8 @@ const cancelled: string[] = []
 /** `signupAttributions` rows by userId (SHO-683). */
 const attributions = new Map<string, Row>()
 let attributionReadFails = false
+/** How many times eligibility read `trial_redemptions` (SHO-692: 0 when declined). */
+let redemptionReads = 0
 let cardOf: Record<string, string | null> = {}
 let fundingOf: Record<string, string> = {}
 let failNextUpsertWithUniqueViolation = false
@@ -40,7 +42,10 @@ const assessmentRows = () => [...assessments.entries()].map(([userId, row]) => (
 
 const prismaDouble = {
   trialRedemption: {
-    findFirst: async ({ where }: { where: Row }) => redemptions.find((r) => matches(r, where)) ?? null,
+    findFirst: async ({ where }: { where: Row }) => {
+      redemptionReads++
+      return redemptions.find((r) => matches(r, where)) ?? null
+    },
     findUnique: async ({ where }: { where: Row }) => redemptions.find((r) => matches(r, where)) ?? null,
     findMany: async ({ where }: { where: Row }) => redemptions.filter((r) => matches(r, where)),
     upsert: async ({ where, create, update }: { where: Row; create: Row; update: Row }) => {
@@ -117,10 +122,24 @@ beforeEach(() => {
   cancelled.length = 0
   attributions.clear()
   attributionReadFails = false
+  redemptionReads = 0
   cardOf = {}
   fundingOf = {}
   failNextUpsertWithUniqueViolation = false
   members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
+})
+
+describe('checkoutTrialMode', () => {
+  // The `trial` body field is three-state (SHO-692). An old client that sends
+  // nothing, or a field of the wrong type, must land on the server default.
+  test('true is a request, false is declined, anything else is the default', () => {
+    expect(trial.checkoutTrialMode(true)).toBe('requested')
+    expect(trial.checkoutTrialMode(false)).toBe('declined')
+    expect(trial.checkoutTrialMode(undefined)).toBe('default')
+    expect(trial.checkoutTrialMode(null)).toBe('default')
+    expect(trial.checkoutTrialMode('true')).toBe('default')
+    expect(trial.checkoutTrialMode(1)).toBe('default')
+  })
 })
 
 describe('trialCheckoutParams', () => {
@@ -165,7 +184,7 @@ describe('buildCheckoutTrialFields', () => {
 
   test('eligible trial: merges affiliate and trial subscription data, card-only', async () => {
     const f = await trial.buildCheckoutTrialFields({
-      wantsTrial: true, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
     })
     expect(f.metadata).toMatchObject({ ...metadata, affiliateId: 'aff-1', trial: 'true' })
     expect(f.subscription_data).toMatchObject({
@@ -177,11 +196,11 @@ describe('buildCheckoutTrialFields', () => {
 
   test('ineligible or not requested: a normal checkout that keeps the affiliate tag', async () => {
     redemptions.push({ userId: 'u-1', workspaceId: 'ws-old', status: 'converted' })
-    for (const wantsTrial of [true, false]) {
+    for (const trialMode of ['requested', 'declined'] as const) {
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+        trialMode, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
       })
-      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1' })
+      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1', trialOffer: trialMode })
       expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
       expect(f.payment_method_collection).toBeUndefined()
       expect(f.payment_method_types).toBeUndefined()
@@ -192,7 +211,7 @@ describe('buildCheckoutTrialFields', () => {
   // forgets to gate still cannot open an over-cap trial.
   test('an eligible trial over the seat cap throws instead of opening the session', async () => {
     const err = await trial.buildCheckoutTrialFields({
-      wantsTrial: true, userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+      trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
       metadata: { ...metadata, seats: String(TRIAL_MAX_SEATS + 1) }, affiliate,
     }).then(() => null, (e: any) => e)
     expect(err).toBeInstanceOf(trial.TrialSeatLimitError)
@@ -203,7 +222,7 @@ describe('buildCheckoutTrialFields', () => {
 
   test('an eligible trial exactly at the seat cap is allowed', async () => {
     const f = await trial.buildCheckoutTrialFields({
-      wantsTrial: true, userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+      trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
       metadata: { ...metadata, seats: String(TRIAL_MAX_SEATS) }, affiliate,
     })
     expect(f.subscription_data).toMatchObject({ trial_period_days: 7 })
@@ -211,10 +230,74 @@ describe('buildCheckoutTrialFields', () => {
 
   test('a paid checkout keeps any seat count', async () => {
     const f = await trial.buildCheckoutTrialFields({
-      wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+      trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
       metadata: { ...metadata, seats: '50' }, affiliate,
     })
     expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+  })
+
+  /**
+   * The trial is the server's default (SHO-692): a client that sends no `trial`
+   * field at all — an old build, the `?checkout=` link, New workspace — gets a
+   * $0 trial when the account is eligible, and a quiet paid checkout when it is
+   * not.
+   */
+  describe('trial by default', () => {
+    test('the omitted flag starts a trial for an eligible account', async () => {
+      const f = await trial.buildCheckoutTrialFields({
+        trialMode: 'default', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+      expect(f.subscription_data).toMatchObject({
+        trial_period_days: 7,
+        trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
+      })
+      expect(f.payment_method_collection).toBe('always')
+      expect(f.payment_method_types).toEqual(['card'])
+      expect(f.metadata.trialOffer).toBe('default')
+    })
+
+    test('an ineligible account gets the paid checkout, not an error', async () => {
+      redemptions.push({ userId: 'u-1', workspaceId: 'ws-old', status: 'converted' })
+      const f = await trial.buildCheckoutTrialFields({
+        trialMode: 'default', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+      expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+      expect(f.payment_method_collection).toBeUndefined()
+      expect(f.metadata.trialOffer).toBe('default')
+    })
+
+    test('over the seat cap the default is a paid checkout, while an explicit request still throws', async () => {
+      const overCap = { ...metadata, seats: String(TRIAL_MAX_SEATS + 1) }
+      const paid = await trial.buildCheckoutTrialFields({
+        trialMode: 'default', userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+        metadata: overCap, affiliate,
+      })
+      expect(paid.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+      expect(paid.payment_method_types).toBeUndefined()
+
+      const err = await trial.buildCheckoutTrialFields({
+        trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+        metadata: overCap, affiliate,
+      }).then(() => null, (e: any) => e)
+      expect(err).toBeInstanceOf(trial.TrialSeatLimitError)
+    })
+
+    test('a declined checkout never asks eligibility, so it can never become a trial', async () => {
+      const f = await trial.buildCheckoutTrialFields({
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+      expect(redemptionReads).toBe(0)
+      expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
+      expect(f.metadata.trialOffer).toBe('declined')
+    })
+
+    test('the metadata says requested when a button asked, default when the server decided', async () => {
+      const asked = await trial.buildCheckoutTrialFields({
+        trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+      })
+      expect(asked.metadata.trialOffer).toBe('requested')
+      expect(asked.metadata.trial).toBe('true')
+    })
   })
 
   /**
@@ -243,7 +326,7 @@ describe('buildCheckoutTrialFields', () => {
       attributions.set('u-1', attributionRow)
 
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial: true, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+        trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
       })
 
       expect(f.metadata).toMatchObject({ ...metadata, affiliateId: 'aff-1', trial: 'true', ...expected })
@@ -257,10 +340,10 @@ describe('buildCheckoutTrialFields', () => {
       attributions.set('u-1', attributionRow)
 
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
       })
 
-      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1', ...expected })
+      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1', ...expected, trialOffer: 'declined' })
       expect(f.subscription_data).toEqual({ metadata: { ...metadata, ...expected, affiliateId: 'aff-1' } })
     })
 
@@ -268,10 +351,10 @@ describe('buildCheckoutTrialFields', () => {
       attributions.set('u-1', attributionRow)
 
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
       })
 
-      expect(f.metadata).toEqual({ ...metadata, ...expected })
+      expect(f.metadata).toEqual({ ...metadata, ...expected, trialOffer: 'declined' })
       // Named on the subscription too, so a webhook can still resolve the
       // workspace from it.
       expect(f.subscription_data).toEqual({ metadata: { ...metadata, ...expected } })
@@ -281,7 +364,7 @@ describe('buildCheckoutTrialFields', () => {
       attributions.set('u-1', attributionRow)
 
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business',
         metadata: { ...metadata, sourceTag: 'route-set' },
         affiliate: {},
       })
@@ -294,17 +377,17 @@ describe('buildCheckoutTrialFields', () => {
 
     test('with no attribution row the result is exactly what it was before', async () => {
       const baseline = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
       })
       expect(baseline).toEqual({
-        metadata: { ...metadata, affiliateId: 'aff-1' },
+        metadata: { ...metadata, affiliateId: 'aff-1', trialOffer: 'declined' },
         subscription_data: { metadata: { affiliateId: 'aff-1' } },
       })
 
       const plain = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
       })
-      expect(plain.metadata).toEqual(metadata)
+      expect(plain.metadata).toEqual({ ...metadata, trialOffer: 'declined' })
       expect(plain.subscription_data).toBeUndefined()
     })
 
@@ -312,10 +395,10 @@ describe('buildCheckoutTrialFields', () => {
       attributionReadFails = true
 
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
+        trialMode: 'declined', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
       })
 
-      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1' })
+      expect(f.metadata).toEqual({ ...metadata, affiliateId: 'aff-1', trialOffer: 'declined' })
       expect(f.subscription_data).toEqual({ metadata: { affiliateId: 'aff-1' } })
     })
 
@@ -323,10 +406,10 @@ describe('buildCheckoutTrialFields', () => {
       attributionReadFails = true
 
       const f = await trial.buildCheckoutTrialFields({
-        wantsTrial: false, userId: undefined, workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
+        trialMode: 'declined', userId: undefined, workspaceId: 'ws-1', planId: 'business', metadata, affiliate: {},
       })
 
-      expect(f.metadata).toEqual(metadata)
+      expect(f.metadata).toEqual({ ...metadata, trialOffer: 'declined' })
       expect(f.subscription_data).toBeUndefined()
     })
   })
@@ -368,6 +451,34 @@ describe('trialEligibility', () => {
     expect(await trial.trialEligibility({ userId: 'u-1', workspaceId: 'ws-1', planId: 'business' })).toEqual({
       eligible: false,
       reason: 'existing_subscription',
+    })
+  })
+
+  /**
+   * The New workspace checkout has no workspace yet (SHO-692): the user-level
+   * rules still apply, and the rules that need a workspace are skipped because
+   * there is nothing to look up.
+   */
+  describe('without a workspace (a workspace being created)', () => {
+    test('a user who already trialed anywhere is not eligible', async () => {
+      redemptions.push({ userId: 'u-1', workspaceId: 'ws-old', status: 'converted' })
+      expect(await trial.trialEligibility({ userId: 'u-1', planId: 'business' })).toEqual({
+        eligible: false,
+        reason: 'already_used',
+      })
+    })
+
+    test('an existing workspace subscription does not block a new one', async () => {
+      subscriptions.push({ workspaceId: 'ws-1', status: 'active' })
+      expect(await trial.trialEligibility({ userId: 'u-1', planId: 'business' })).toEqual({ eligible: true })
+    })
+
+    test('a high-risk signup is still refused', async () => {
+      assessments.set('u-1', { band: 'high', ipPrefix: '203.0.113.7', deviceId: 'dev-1', signals: {} })
+      expect(await trial.trialEligibility({ userId: 'u-1', planId: 'business' })).toEqual({
+        eligible: false,
+        reason: 'risk_review',
+      })
     })
   })
 

@@ -478,12 +478,13 @@ describe('AC5: two checkouts on one network, the second is blocked', () => {
 // ============================================================================
 
 describe('AC6: the trial button follows the same answer', () => {
-  it('all three trial-eligibility call sites pass the checkout request', async () => {
+  it('every trial-eligibility call site passes the checkout request', async () => {
     const source = await Bun.file(new URL('../../server.ts', import.meta.url)).text()
-    // `/api/billing/workspace-plan` calls it directly; the two checkout routes
-    // reach it through `buildCheckoutTrialFields`.
+    // `/api/billing/workspace-plan` calls it twice — the current workspace and,
+    // since SHO-692, a workspace that does not exist yet — and the two checkout
+    // routes reach it through `buildCheckoutTrialFields`.
     const calls = source.match(/trialEligibility\(\{[\s\S]*?\}\)/g) ?? []
-    expect(calls).toHaveLength(1)
+    expect(calls).toHaveLength(2)
     for (const call of calls) {
       expect(call).toContain('readSignupRequestInfo(c.req.raw.headers)')
     }

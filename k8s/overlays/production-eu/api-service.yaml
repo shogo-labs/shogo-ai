@@ -983,6 +983,12 @@ spec:
                   name: api-secrets
                   key: LOOPS_API_KEY
                   optional: true
+            - name: POSTHOG_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: POSTHOG_API_KEY
+                  optional: true
             - name: EMAIL_FROM
               value: "noreply@updates.shogo.ai"
             - name: SMTP_FROM_EMAIL

@@ -24,6 +24,7 @@ import { projectChatRoutes } from '../routes/project-chat'
 import { workspaceChatRoutes } from '../routes/workspace-chat'
 import { workspaceAgentRoutes, sessionAuthorize } from '../routes/workspace-agent'
 import { workspaceExportRoutes } from '../routes/workspace-export'
+import { workspaceDeletionRoutes } from '../routes/workspace-deletion'
 import { workspaceMoveRoutes } from '../routes/workspace-moves'
 import { workspaceMeetingRoutes, sharedMeetingRoutes } from '../routes/workspace-meetings'
 import { conversationRoutes } from '../routes/conversations'
@@ -189,6 +190,9 @@ export function createLocalApp(): LocalAppBundle {
   // Workspace-level export/import — the desktop must answer this too, or the
   // "Backup & export" tab works in the cloud and 404s locally.
   app.route('/api/workspaces', workspaceExportRoutes())
+  // The delete dialog's "what disappears" payload, files included (SHO-688):
+  // cloud mounts the same handler without the disk walk.
+  app.route('/api/workspaces', workspaceDeletionRoutes({ workspacesDir }))
   // A move is driven from the desktop in both directions, so the desktop needs
   // its own copy of the whole surface (`/plan`, `/serve/*`, `/receive/*`).
   app.route('/api/workspace-moves', workspaceMoveRoutes())

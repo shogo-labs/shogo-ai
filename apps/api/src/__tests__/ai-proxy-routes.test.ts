@@ -111,6 +111,27 @@ describe('AI Proxy Route Handlers', () => {
   // Models
   // ===========================================================================
 
+  test('a server (system) token signed the pre-fix way is refused at the proxy even with the title_generation usage tag', async () => {
+    const { createHmac } = await import('node:crypto')
+    const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
+    const iat = Math.floor(Date.now() / 1000)
+    const input = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ projectId: 'system', workspaceId: 'system', type: 'ai-proxy', iat, exp: iat + 7 * 24 * 3600 })}`
+    const leaked = `${input}.${createHmac('sha256', process.env.AI_PROXY_SECRET!).update(input).digest('base64url')}`
+    const send = (token: string) => app.fetch(new Request('http://localhost/api/ai/anthropic/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': token,
+        'anthropic-version': '2023-06-01',
+        'x-shogo-usage-tag': 'title_generation',
+      },
+      body: JSON.stringify({ model: 'claude-3-haiku-20240307', messages: [{ role: 'user', content: 'hi' }], max_tokens: 10 }),
+    }))
+    expect((await send(leaked)).status).toBe(401)
+    const current = await generateProxyToken('system', 'system', undefined, 60 * 60 * 1000)
+    expect((await send(current)).status).not.toBe(401)
+  })
+
   test('GET /api/ai/v1/models rejects without auth', async () => {
     const req = new Request('http://localhost/api/ai/v1/models')
     const res = await app.fetch(req)

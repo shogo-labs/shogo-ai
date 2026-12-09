@@ -2151,5 +2151,27 @@ export function userAttributionRoute(): Hono {
     }
   })
 
+  // A funnel claim opened by someone who is already signed in (SHO-683
+  // follow-up). Sign-up reads the claim cookie only when an account is
+  // created, so existing accounts were never credited to the funnel.
+  router.post('/users/me/funnel-claim', async (c) => {
+    const userId = c.get('auth')?.userId
+    if (!userId) return c.json({ error: 'unauthorized' }, 401)
+    const body = await c.req.json().catch(() => null)
+    try {
+      // Loaded on use: a static import pulls signup-attribution's dependencies
+      // into this router's module graph, which breaks suites that mock them.
+      const { recordFunnelClaim } = await import('../lib/signup-attribution')
+      const result = await recordFunnelClaim(userId, body)
+      if (result === 'invalid') {
+        return c.json({ error: { code: 'invalid_funnel_claim', message: 'funnel and runId are required and must be valid' } }, 400)
+      }
+      return c.json({ ok: true, result })
+    } catch (error: any) {
+      console.error('[Attribution] funnel claim failed:', error)
+      return c.json({ error: { code: 'funnel_claim_failed', message: error.message } }, 500)
+    }
+  })
+
   return router
 }

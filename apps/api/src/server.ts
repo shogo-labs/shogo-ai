@@ -49,6 +49,7 @@ import { workspaceChatRoutes } from './routes/workspace-chat'
 import { workspaceRootRoutes } from './routes/workspace-root'
 import { workspaceAgentRoutes, sessionAuthorize } from './routes/workspace-agent'
 import { workspaceExportRoutes } from './routes/workspace-export'
+import { workspaceDeletionRoutes } from './routes/workspace-deletion'
 import { workspaceMoveRoutes } from './routes/workspace-moves'
 import { computeUsageRoutes } from './routes/compute-usage'
 import { workspaceMeetingRoutes, sharedMeetingRoutes } from './routes/workspace-meetings'
@@ -279,8 +280,10 @@ import {
 } from './services/project-machine.service'
 import {
   apiAuthGate,
+  allowOnInstanceTunnelHost,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
+  isHeartbeatSyncPath,
   isPublicChannelIngressPath,
   isNonEdgeUserAppProxyRequest,
   isPublicPreviewRenderPath,
@@ -826,6 +829,15 @@ const allowedOrigins = getAllowedOrigins()
 // Refused here, before any CORS or CSRF answer, so a request that is not
 // edge-authenticated gets exactly the body an unknown route does and learns
 // nothing about the route existing.
+// The desktop instance-tunnel host routes every path to these pods; it serves
+// the tunnel WebSocket only (SEC-36).
+app.use('*', async (c, next) => {
+  const path = new URL(c.req.url).pathname
+  if (!allowOnInstanceTunnelHost(path, c.req.header('host'))) {
+    return c.text('404 Not Found', 404)
+  }
+  return next()
+})
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname
   if (!allowUserAppProxyRequest(path, c.req.raw.headers)) {
@@ -958,7 +970,7 @@ app.use('/api/projects/:projectId/*', async (c, next) => {
     return next()
   }
   // Heartbeat sync uses runtime-token auth (called by the agent runtime)
-  if (path.endsWith('/heartbeat/sync')) {
+  if (isHeartbeatSyncPath(path)) {
     return next()
   }
   // Reserved top-level endpoints under /api/projects/* (e.g. /import) are
@@ -1940,6 +1952,10 @@ app.route('/api', workspaceAgentRoutes({
 // files). Mounted before the rest of the `/api/workspaces` routes so
 // `POST /api/workspaces/import` is never shadowed by a `:workspaceId` route.
 app.route('/api/workspaces', workspaceExportRoutes())
+// The delete dialog's "what disappears" payload (SHO-688). Same handler as the
+// desktop's; cloud's host has no workspace directories, so it reports the DB
+// counts and the live billing subscriptions, not paths.
+app.route('/api/workspaces', workspaceDeletionRoutes({ includeFiles: false }))
 // Desktop <-> cloud workspace move: the driver's own endpoints plus the
 // `/serve` and `/receive` halves the other side of the link calls. Mounted on
 // both composers so a move can never work in one direction only.
@@ -8521,10 +8537,19 @@ app.post('/api/billing/checkout', async (c) => {
       }
     }
 
+    // The trial is the default for every seat-plan checkout (SHO-692): an
+    // omitted `trial` flag asks the server to decide, `true` is an explicit
+    // request and `false` is the "or pay now" opt-out.
+    const trialMode = trialService.checkoutTrialMode(wantsTrial)
+
     // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
     // rather than quietly charging them: they asked for a trial, and a paid
-    // checkout is a different decision. Paid checkouts keep any seat count.
-    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+    // checkout is a different decision. Paid checkouts keep any seat count —
+    // including the default trial an over-cap checkout silently falls back to
+    // (SHO-692).
+    if (trialMode === 'requested' && seats > TRIAL_MAX_SEATS) {
+      return trialSeatLimitResponse(c)
+    }
 
     // Resolved from the configured id, or by `lookup_key` when the v2.5.0
     // price's id has not been deployed as an env var yet (SHO-339). Never
@@ -8614,7 +8639,7 @@ app.post('/api/billing/checkout', async (c) => {
     }
 
     const trialFields = await trialService.buildCheckoutTrialFields({
-      wantsTrial: Boolean(wantsTrial),
+      trialMode,
       userId,
       workspaceId,
       planId: checkoutPlanId,
@@ -8735,7 +8760,7 @@ app.get('/api/billing/workspace-plan', async (c) => {
     // throwing trial check once 500'd this route and every grant workspace
     // looked Free (SHO-459).
     const cloudUserId = userId && !LOCAL_MODE ? userId : null
-    const [promoUser, promoRisk, trialCheck] = await Promise.all([
+    const [promoUser, promoRisk, trialCheck, newWorkspaceTrialCheck] = await Promise.all([
       planDecoration('promo user', cloudUserId
         ? prisma.user.findUnique({ where: { id: cloudUserId }, select: { emailVerified: true } })
         : null, null),
@@ -8746,6 +8771,16 @@ app.get('/api/billing/workspace-plan', async (c) => {
         ? trialService.trialEligibility({
             userId: cloudUserId,
             workspaceId,
+            request: readSignupRequestInfo(c.req.raw.headers),
+          })
+        : { eligible: false }, { eligible: false }),
+      // Whether a *brand-new* workspace would start on a trial (SHO-692): it
+      // has no redemption and no subscription of its own, so only the
+      // user-level rules apply. The New workspace page labels its button from
+      // this; the checkout route re-checks the real id it creates.
+      planDecoration('new workspace trial eligibility', cloudUserId
+        ? trialService.trialEligibility({
+            userId: cloudUserId,
             request: readSignupRequestInfo(c.req.raw.headers),
           })
         : { eligible: false }, { eligible: false }),
@@ -8819,10 +8854,12 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // has since expired — surface a reactivate prompt instead of "enable
       // usage-based pricing".
       paidTier: overageStatus.paidTier,
-      // Whether the card has paid a real invoice. A trialing workspace is a
-      // paid tier but has never been charged, so overage is not trusted yet —
-      // surface this so the UI can explain why on-demand usage is paused.
-      overageTrusted: overageStatus.overageTrusted,
+      // Why a paid workspace cannot spend overage right now (SHO-694):
+      // `trialing`, `subscription_not_active`, `no_paid_invoice`,
+      // `no_payment_method` or `unpaid_overage_invoice`. `null` means overage is
+      // eligible; the UI shows one line of copy per reason next to the
+      // on-demand control instead of letting it be switched on.
+      overageBlockedReason: overageStatus.overageBlockedReason,
       overageHardLimitUsd: wallet?.overageHardLimitUsd ?? null,
       overageAccumulatedUsd: wallet?.overageAccumulatedUsd ?? 0,
       // Current overage block: the most unpaid overage the workspace can
@@ -8833,6 +8870,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Stripe's hosted invoice page for the pending block: pay it or confirm
       // a bank-required authentication there.
       overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
+      // The first block is prepaid (SHO-694 §E): overage is on and eligible but
+      // no block has ever been paid, so the next dollar past the limits is
+      // charged as a $25 block up front. The UI says so before it happens.
+      overagePrepayRequired: overageStatus.overagePrepayRequired,
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,
@@ -8855,6 +8896,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Whether a workspace created now would start on a trial (SHO-692). The
+      // New workspace page labels its button from this, so it never promises a
+      // trial the checkout would turn into a sale.
+      newWorkspaceTrialEligible: newWorkspaceTrialCheck.eligible,
       // Why the trial is unavailable (`already_used`, `existing_subscription`,
       // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
       // ineligible account can say so instead of doing nothing (SHO-662). Never
@@ -8927,10 +8972,16 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     }
     const seats = checkoutPlanId === 'basic' ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
-    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Checked
-    // before `createPaidWorkspace` so a refused trial leaves no orphan
-    // workspace behind.
-    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+    // The trial is the default for every seat-plan checkout (SHO-692): an
+    // omitted `trial` flag asks the server to decide, `true` is an explicit
+    // request and `false` is the "or pay now" opt-out.
+    const trialMode = trialService.checkoutTrialMode(wantsTrial)
+
+    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
+    // an explicit request above the cap before `createPaidWorkspace` so the
+    // refusal leaves no orphan workspace behind. A default trial above the cap
+    // is simply a paid checkout, decided inside the builder (SHO-692).
+    if (trialMode === 'requested' && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
 
     const priceId = await resolveCheckoutPriceId(stripe, checkoutPlanId as 'basic' | 'pro' | 'business', billingInterval as 'monthly' | 'annual')
     if (!priceId) {
@@ -8971,7 +9022,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
     const trialFields = await trialService.buildCheckoutTrialFields({
-      wantsTrial: Boolean(wantsTrial),
+      trialMode,
       userId,
       workspaceId: newWorkspaceId,
       planId: checkoutPlanId,
@@ -9301,6 +9352,16 @@ app.post('/api/billing/usage-based-pricing', async (c) => {
       overageAccumulatedUsd: wallet.overageAccumulatedUsd,
     })
   } catch (error: any) {
+    if (error?.message === billingService.OVERAGE_REQUIRES_PAID_PLAN) {
+      const reason = error instanceof billingService.OverageRequiresPaidPlanError ? error.reason : null
+      return c.json({
+        error: {
+          code: billingService.OVERAGE_REQUIRES_PAID_PLAN,
+          reason,
+          message: billingService.overageBlockedReasonMessage(reason),
+        },
+      }, 409)
+    }
     if (error?.message === billingService.OVERAGE_REQUIRES_SUBSCRIPTION) {
       return c.json({
         error: {
@@ -10851,12 +10912,16 @@ app.post('/api/webhooks/stripe', async (c) => {
         const invoice = event.data.object as StripeTypes.Invoice
         const wsId = invoice.metadata?.kind === 'overage_block' ? invoice.metadata?.workspaceId : undefined
         if (wsId && invoice.id) {
-          try {
-            const released = await billingService.releaseOverageInvoice(wsId, invoice.id)
-            console.log('[Webhook] Overage invoice released:', { workspaceId: wsId, invoiceId: invoice.id, type: event.type, released })
-          } catch (err: any) {
-            console.error('[Webhook] Failed to release overage invoice:', err.message)
-          }
+          // The hold stays (SHO-694): a void or uncollectible block is a
+          // default, and releasing it would let the workspace run up another
+          // one. An `uncollectible` invoice paid later clears it through
+          // `invoice.payment_succeeded`; a voided one is released by a
+          // super-admin (`POST /api/admin/workspaces/:id/overage/release`).
+          console.warn('[Webhook] Overage invoice defaulted; hold kept, overage stays paused:', {
+            workspaceId: wsId,
+            invoiceId: invoice.id,
+            type: event.type,
+          })
         }
         break
       }
@@ -11043,6 +11108,55 @@ app.post(
       grantPlanId: grant.planId ?? null,
       monthlyIncludedUsd: wallet.monthlyIncludedUsd,
     })
+  },
+)
+
+// Release a paused overage hold without treating the block as paid (SHO-694).
+// A voided invoice can never be paid, so this is the only way overage resumes
+// for it; a defaulted (uncollectible) block clears itself if it is paid later.
+// Super-admin only, and deliberately not an agent tool.
+app.post(
+  '/api/admin/workspaces/:id/overage/release',
+  authMiddleware,
+  requireAuth,
+  requireSuperAdmin,
+  async (c) => {
+    const requestedWorkspaceId = c.req.param('id')
+    const body = (await c.req.json().catch(() => ({}))) as { invoiceId?: string }
+    const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(requestedWorkspaceId)
+    const wallet = await prisma.usageWallet.findUnique({
+      where: { workspaceId: billingWorkspaceId },
+      select: { overageOutstandingInvoiceId: true, overageOutstandingUsd: true },
+    })
+    if (!wallet) {
+      return c.json({ error: { code: 'not_found', message: 'No usage wallet for this workspace' } }, 404)
+    }
+    const invoiceId = typeof body?.invoiceId === 'string' && body.invoiceId
+      ? body.invoiceId
+      : wallet.overageOutstandingInvoiceId
+    if (!invoiceId) {
+      return c.json({ error: { code: 'no_hold', message: 'This workspace has no overage hold to release.' } }, 404)
+    }
+    if (wallet.overageOutstandingInvoiceId && wallet.overageOutstandingInvoiceId !== invoiceId) {
+      return c.json(
+        {
+          error: {
+            code: 'invoice_mismatch',
+            message: `The hold is on invoice ${wallet.overageOutstandingInvoiceId}.`,
+          },
+        },
+        409,
+      )
+    }
+    const released = await billingService.releaseOverageInvoice(billingWorkspaceId, invoiceId)
+    const auth = c.get('auth') as any
+    console.warn('[admin] overage hold released:', {
+      workspaceId: billingWorkspaceId,
+      invoiceId,
+      released,
+      actor: auth?.user?.id ?? auth?.userId ?? null,
+    })
+    return c.json({ ok: true, released, invoiceId, overageOutstandingUsd: wallet.overageOutstandingUsd })
   },
 )
 

@@ -118,6 +118,7 @@ const EXPECTED_PATTERNS = [
   /\boverage_payment_pending\b/i,
   /\bemail_verification_required\b/i,
   /\baccount_review_required\b/i,
+  /\boverage_requires_paid_plan\b/i,
   /\boverage_requires_payment\b/i,
   /\bshogo_credit_hoshi_only\b/i,
   /usage limit reached/i,
@@ -129,6 +130,7 @@ const EXPECTED_PATTERNS = [
   /verify your email to start using ai/i,
   /your account is under review/i,
   /on-demand usage starts after your first payment/i,
+  /on-demand usage needs an active paid plan/i,
 ]
 
 // Stream-decoding failures thrown by the AI SDK's SSE/JSON reader

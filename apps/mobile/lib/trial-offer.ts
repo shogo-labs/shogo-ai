@@ -26,7 +26,12 @@ export const TRIAL_OFFER_STORAGE_KEY = 'shogo_trial_offer'
 export interface TrialOffer {
   /** The plan tapped on the pricing page. */
   plan: SignupPlan
-  /** `?trial=1` next to the plan: offer the trial, not the paid checkout. */
+  /**
+   * Whether the pricing link asked for the trial (`?trial=1`). Kept for the
+   * analytics and the stored record; the card offers the trial whenever the
+   * account is still eligible (SHO-692), because the server starts one for
+   * every eligible seat-plan checkout anyway.
+   */
   trial: boolean
   /** The chat session onboarding created for the first build. */
   chatSessionId: string

@@ -290,6 +290,15 @@ export async function createMove(input: {
     db,
   })
   if (!plan.quota.ok) {
+    const refusal = plan.quota.storageRefusal
+    if (refusal) {
+      throw new WorkspaceMoveError(refusal.message, 402, 'bucket_payment_required', {
+        reason: refusal.reason,
+        usedBytes: plan.quota.usedBytes,
+        allowanceBytes: plan.quota.allowanceBytes ?? null,
+        billingUrl: refusal.billingUrl,
+      })
+    }
     throw new WorkspaceMoveError(
       'The target does not have room for this workspace. Free space at the target or pick a larger one.',
       413,
