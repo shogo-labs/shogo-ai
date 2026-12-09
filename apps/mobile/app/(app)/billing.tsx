@@ -62,6 +62,8 @@ import {
   getPlanDisplayName,
   getWindowDisplays,
   getUsageLimitNotice,
+  overageBlockedMessage,
+  OVERAGE_PREPAY_MESSAGE,
   trialSeatsExceedCap,
 } from '../../lib/billing-config'
 import { SeatCounter } from '../../components/billing/SeatCounter'
@@ -218,6 +220,7 @@ export default observer(function BillingPage() {
     trialEndsAt,
     trialMaxSeats,
     billingWorkspace,
+    overagePayment,
   } = useBillingData(currentWorkspace?.id)
   // A grant-conferred plan has no Stripe customer / portal, so hide
   // "Manage" / Stripe-only affordances and let "Free Plan"-style copy
@@ -265,15 +268,25 @@ export default observer(function BillingPage() {
       ? {
           enabled: effectiveBalance.overageEnabled,
           active: effectiveBalance.overageActive,
+          reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
+          prepayRequired: effectiveBalance.overagePrepayRequired,
         }
       : undefined,
     countdown: usageWindowDisplays.weekly.atLimit
       ? usageWindowDisplays.weekly.countdown
       : usageWindowDisplays.fiveHour.countdown,
   })
-  // Surface the expired-entitlement state even before a window is exhausted.
+  // Surface the expired-entitlement / not-yet-payable state even before a
+  // window is exhausted. A reported reason (SHO-694) means the plan is paid but
+  // cannot be billed for overage yet; no reason means the entitlement lapsed.
   const overageEntitlementExpired = !!effectiveBalance?.overageEnabled && effectiveBalance.overageActive === false
+  const overageBlockedReason = effectiveBalance?.overageBlockedReason ?? null
+  const overageBlockedText = overageBlockedReason ? overageBlockedMessage(overageBlockedReason) : null
+  const canPayOverageInvoice = overageBlockedReason === 'unpaid_overage_invoice' && !!overagePayment?.invoiceUrl
+  // The first block is still prepaid (§E): say the $25 charge is coming before
+  // the user goes past their limits, not after it lands.
+  const overagePrepayRequired = !!effectiveBalance?.overagePrepayRequired && !overageBlockedText
 
   const [billingInterval, setBillingInterval] = useState<'monthly' | 'annual'>('monthly')
   const [businessSeats, setBusinessSeats] = useState(1)
@@ -745,8 +758,10 @@ export default observer(function BillingPage() {
         billingInterval,
         userEmail: user?.email,
         referralId: getRewardfulReferral(),
-        // Server re-checks eligibility; ineligible accounts get the normal checkout.
-        ...(opts?.trial && { trial: true }),
+        // Three-state (SHO-692): the Start-trial button asks explicitly, "or pay
+        // now" declines, and everything else omits the field so the server
+        // starts the trial when the account is eligible and the seats fit.
+        ...(opts?.trial !== undefined && { trial: opts.trial }),
         ...(redirectBase && {
           successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled`,
@@ -786,8 +801,9 @@ export default observer(function BillingPage() {
   // The usage notice's "Start free trial" CTA lands here with `?trial=business`,
   // and onboarding hands over `?trial=basic|business` (SHO-614) from a pricing
   // link: take them straight to Stripe's trial checkout for the plan they
-  // tapped. `?checkout=basic|business` is the same shortcut without a trial —
-  // the normal paid checkout — so the pricing link's plan still starts itself.
+  // tapped. `?checkout=basic|business` is the same shortcut with no trial
+  // field, so the server decides — a trial when the account is eligible and
+  // the seats fit, a paid checkout otherwise (SHO-692).
   const autoCheckoutStartedRef = useRef(false)
 
   /**
@@ -1126,7 +1142,23 @@ export default observer(function BillingPage() {
             <View className="flex-row items-center gap-2 rounded-md p-3 bg-destructive/10">
               <Info size={16} className="text-destructive" />
               <Text className="flex-1 text-sm text-foreground font-medium">
-                Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage.
+                {overageBlockedText ?? 'Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage.'}
+              </Text>
+              {canPayOverageInvoice ? (
+                <Pressable
+                  onPress={() => openExternalLink(overagePayment!.invoiceUrl as string)}
+                  accessibilityRole="button"
+                  testID="billing-pay-overage-invoice"
+                >
+                  <Text className="text-sm font-semibold text-foreground underline">Pay invoice</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : !usageLimitNotice && overagePrepayRequired ? (
+            <View className="flex-row items-center gap-2 rounded-md p-3 bg-muted">
+              <Info size={16} className="text-muted-foreground" />
+              <Text className="flex-1 text-sm text-muted-foreground" testID="billing-overage-prepay">
+                {OVERAGE_PREPAY_MESSAGE}
               </Text>
             </View>
           ) : null}
@@ -1322,9 +1354,10 @@ export default observer(function BillingPage() {
                     disabled={isCheckoutLoading}
                   />
                   {/* One primary action per card (SHO-662): paying full price
-                      next to a $0 trial is what made 25 of 39 sessions paid. */}
+                      next to a $0 trial is what made 25 of 39 sessions paid.
+                      "or pay now" is the one explicit opt-out (SHO-692). */}
                   <Pressable
-                    onPress={() => handleCheckout('basic', 1)}
+                    onPress={() => handleCheckout('basic', 1, { trial: false })}
                     disabled={isCheckoutLoading}
                     accessibilityRole="button"
                     accessibilityLabel="Pay for Basic now, without the trial"
@@ -1404,15 +1437,14 @@ export default observer(function BillingPage() {
                 </View>
               )}
 
-              {trialEligible && !hasStripeSubscription ? (
+              {trialEligible && !hasStripeSubscription && !trialSeatLimitReached ? (
                 <>
                   <StartTrialButton
                     onPress={() => handleCheckout('business', businessSeats, { trial: true })}
-                    disabled={isCheckoutLoading || trialSeatLimitReached}
-                    hint={trialSeatLimitHint}
+                    disabled={isCheckoutLoading}
                   />
                   <Pressable
-                    onPress={() => handleCheckout('business', businessSeats)}
+                    onPress={() => handleCheckout('business', businessSeats, { trial: false })}
                     disabled={isCheckoutLoading}
                     accessibilityRole="button"
                     accessibilityLabel="Pay for Business now, without the trial"
@@ -1425,15 +1457,25 @@ export default observer(function BillingPage() {
                   </Pressable>
                 </>
               ) : (
-                <Pressable
-                  onPress={() => handleCheckout('business', businessSeats)}
-                  disabled={isCheckoutLoading}
-                  className="w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80"
-                >
-                  <Text className="text-sm font-medium text-primary-foreground">
-                    {subscription?.planId?.startsWith('business') ? 'Change Plan' : 'Upgrade to Business'}
-                  </Text>
-                </Pressable>
+                <>
+                  {/* Above the trial seat cap a trial is not on offer (SHO-422):
+                      the paid upgrade is the only action, and the hint says why
+                      the trial button is missing (SHO-692). */}
+                  <Pressable
+                    onPress={() => handleCheckout('business', businessSeats)}
+                    disabled={isCheckoutLoading}
+                    className="w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80"
+                  >
+                    <Text className="text-sm font-medium text-primary-foreground">
+                      {subscription?.planId?.startsWith('business') ? 'Change Plan' : 'Upgrade to Business'}
+                    </Text>
+                  </Pressable>
+                  {trialEligible && !hasStripeSubscription && trialSeatLimitHint ? (
+                    <Text className="text-xs text-center text-muted-foreground">
+                      {trialSeatLimitHint}
+                    </Text>
+                  ) : null}
+                </>
               )}
 
               <View className="lg:flex-1 gap-2">
@@ -1678,6 +1720,8 @@ export default observer(function BillingPage() {
     <SetSpendLimitDialog
       visible={spendLimitOpen}
       onClose={() => setSpendLimitOpen(false)}
+      blockedMessage={overageBlockedText}
+      prepayMessage={overagePrepayRequired ? OVERAGE_PREPAY_MESSAGE : null}
       workspaceId={currentWorkspace.id}
       currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
       accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd}

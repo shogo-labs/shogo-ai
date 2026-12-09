@@ -1051,6 +1051,17 @@ export async function completeBucketUpload(
   const head = await driver.head(project.id, token.v, token.k)
   if (!head) throw new BucketObjectMissingError(token.k)
 
+  // The ticket was gated on the size the client declared, and the presigned
+  // PUT does not bind it. Gate again on what actually landed, and drop it if
+  // the workspace cannot take it (SEC-35).
+  const existing = await findBucketObject(project.id, token.v, token.k)
+  const growth = Math.max(0, head.size - Number(existing?.size ?? 0))
+  const gate = await checkBucketUploadAllowed(project.workspaceId, growth)
+  if (!gate.ok) {
+    await deleteBucketObject(project.id, token.v, token.k)
+    throw new BucketUploadRejectedError(gate, project.workspaceId)
+  }
+
   const row = await prisma.projectBucketObject.upsert({
     where: { projectId_visibility_key: { projectId: project.id, visibility: token.v, key: token.k } },
     create: {

@@ -36,11 +36,12 @@ import {
 import { api, API_URL, createHttpClient } from "../../lib/api";
 import {
   discardPendingSignupAttribution,
+  flushFunnelClaim,
   flushSignupAttribution,
   getPendingSignupAttribution,
   shouldRecordSignupAttribution,
 } from "../../lib/attribution";
-import { trackSignUp, trackLogin } from "../../lib/tracking";
+import { trackSignUp, trackLogin, isNewAccount } from "../../lib/tracking";
 import { clearCometTokenCookie, consumeNewSignupEvent, markNewSignup } from "../../lib/cometly";
 import { usePostHogIdentify, usePostHogSafe } from "../../contexts/posthog";
 import { DomainProvider, useWorkspaceCollection } from "../../contexts/domain";
@@ -475,16 +476,27 @@ function AppLayoutInner() {
     };
   }, [localMode, isAuthenticated, workspaces]);
 
+  // A funnel claim link opened while signed in, or a sign-up whose request
+  // did not carry the claim cookie: credit the account to that funnel run.
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) return;
+    const userId = user.id;
+    // Next tick: the root layout's effect writes the claim cookie, and a
+    // parent's effects run after this child's in the same commit.
+    const timer = setTimeout(() => {
+      const http = createHttpClient();
+      void flushFunnelClaim(userId, (body) => api.postFunnelClaim(http, body)).catch(() => {});
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, user?.id]);
+
   useEffect(() => {
     if (!isAuthenticated || !user) return;
     try {
       const pending = sessionStorage.getItem("oauth_pending");
       if (pending) {
         sessionStorage.removeItem("oauth_pending");
-        const accountAge = user.createdAt
-          ? Date.now() - new Date(user.createdAt).getTime()
-          : Infinity;
-        if (accountAge < 60_000) {
+        if (isNewAccount(user.createdAt)) {
           trackSignUp(pending as "google", user.id);
           // A brand-new Google account: the Cometly `custom_event_2` below is
           // this page's.

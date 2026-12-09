@@ -384,7 +384,7 @@ describe('SHO-615 AC3 — one-click unsubscribe really opts the person out', () 
 describe('SHO-615 AC4 — Link stays on for paid checkouts (G10)', () => {
   test('a paid checkout sets no payment_method_types, so dynamic methods stay on', async () => {
     const paid = await trialService.buildCheckoutTrialFields({
-      wantsTrial: false,
+      trialMode: 'declined',
       userId: 'u-paid',
       workspaceId: 'ws-paid',
       planId: 'business',

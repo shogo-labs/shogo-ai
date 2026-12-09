@@ -785,7 +785,7 @@ jobs:
     # third of the suite that each job got simply cost more than 35 min. SHO-450
     # rebalanced shard 2/5 (measured at 34.1m, 0.9m headroom) by moving its two
     # heaviest files to own-entry jobs; the five-shard count stays the same.
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

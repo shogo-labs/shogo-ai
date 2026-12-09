@@ -375,7 +375,12 @@ export interface CheckoutParams {
   referralId?: string
   successUrl?: string
   cancelUrl?: string
-  /** Start the 7-day free trial (card required). Ignored when not eligible. */
+  /**
+   * Three-state (SHO-692): omit it and the server starts the 7-day trial when
+   * the buyer is eligible and the seats fit the trial cap, otherwise a paid
+   * checkout. `true` is an explicit request (above the cap that is a 400), and
+   * `false` is the explicit "or pay now".
+   */
   trial?: boolean
 }
 
@@ -433,6 +438,12 @@ export interface WorkspaceCheckoutParams {
   referralId?: string
   successUrl?: string
   cancelUrl?: string
+  /**
+   * Three-state (SHO-692): omit it and the new workspace starts on the 7-day
+   * trial when the buyer is eligible and the seats fit the trial cap. `true` is
+   * an explicit request, `false` the "or pay now".
+   */
+  trial?: boolean
 }
 
 export interface ChildWorkspaceSummary {
@@ -970,6 +981,11 @@ export const api = {
   /** POST /api/users/me/attribution (after signup; session cookie / token via HttpClient). */
   async postSignupAttribution(http: HttpClient, body: Record<string, unknown>) {
     await http.post('/api/users/me/attribution', body)
+  },
+
+  /** POST /api/users/me/funnel-claim — credit a signed-in account to the funnel run it claimed. */
+  async postFunnelClaim(http: HttpClient, body: { funnel: string; runId: string; phDid?: string }) {
+    await http.post('/api/users/me/funnel-claim', body)
   },
 
   /** Better Auth: POST .../api/auth/request-password-reset */

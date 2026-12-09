@@ -247,6 +247,9 @@ describe('SHO-683 the seat-plan checkout names its funnel', () => {
       planId: 'business',
       billingInterval: 'monthly',
       seats: 2,
+      // Declined explicitly: since SHO-692 an omitted `trial` starts one for an
+      // eligible account, and this suite asserts the paid/affiliate shape.
+      trial: false,
     })
 
     expect(res.status).toBe(200)
@@ -273,6 +276,7 @@ describe('SHO-683 the seat-plan checkout names its funnel', () => {
       planId: 'business',
       billingInterval: 'annual',
       seats: 3,
+      trial: false,
     })
 
     const metadata = lastSession().metadata
@@ -295,6 +299,7 @@ describe('SHO-683 the workspace checkout names its funnel', () => {
       planId: 'business',
       billingInterval: 'monthly',
       seats: 1,
+      trial: false,
     })
 
     expect(res.status).toBe(200)
@@ -361,6 +366,7 @@ describe('SHO-683 an account with no attribution is exactly what shipped before'
       planId: 'business',
       billingInterval: 'monthly',
       seats: 1,
+      trial: false,
     })
 
     expect(res.status).toBe(200)
@@ -369,7 +375,7 @@ describe('SHO-683 an account with no attribution is exactly what shipped before'
     expect(params.metadata).not.toHaveProperty('intentTag')
     expect(params.metadata).not.toHaveProperty('phDid')
     expect(params.metadata).not.toHaveProperty('utmSource')
-    // No trial, no affiliate, no attribution: the paid checkout had no
+    // Declined trial, no affiliate, no attribution: the paid checkout had no
     // `subscription_data` before this card and still has none.
     expect(params.subscription_data).toBeUndefined()
   })
@@ -382,6 +388,7 @@ describe('SHO-683 an account with no attribution is exactly what shipped before'
       planId: 'business',
       billingInterval: 'monthly',
       seats: 1,
+      trial: false,
     })
 
     const metadata = lastSession().metadata
