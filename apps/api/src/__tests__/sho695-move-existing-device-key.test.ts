@@ -447,6 +447,32 @@ describe('SHO-695 §B: the tier number is an allowance, not a wall', () => {
     expect(refused.status).toBe(402)
     expect(refused.json.error.code).toBe('bucket_payment_required')
   })
+
+  // QA addition (SHO-695): the third enforcement point the card claimed but the
+  // dev's suite did not cover. `/receive/files/flush` hands the staged bytes to
+  // the store the runtime reads, so a client that skipped the plan — or an older
+  // desktop whose plan predates this rule — must be refused here before a single
+  // byte reaches the bucket. Driven through the real `flushTargetProject` with
+  // Kubernetes mode on, so it is the path the cloud actually takes.
+  test('/receive/files/flush refuses a write the target cannot pay for, before it reaches the store', async () => {
+    const { flushTargetProject } = await import('../services/workspace-move/receive')
+    const projectId = 'p-sho695-flush'
+    const stagingDir = join(workspacesRoot, projectId)
+    mkdirSync(stagingDir, { recursive: true })
+    writeFileSync(join(stagingDir, 'payload.txt'), 'x'.repeat(4096))
+    const previous = process.env.KUBERNETES_SERVICE_HOST
+    process.env.KUBERNETES_SERVICE_HOST = '1'
+    try {
+      await expect(flushTargetProject(projectId, BROKE, workspacesRoot)).rejects.toMatchObject({
+        status: 402,
+        code: 'bucket_payment_required',
+      })
+    } finally {
+      if (previous === undefined) delete process.env.KUBERNETES_SERVICE_HOST
+      else process.env.KUBERNETES_SERVICE_HOST = previous
+      rmSync(stagingDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('SHO-695 §C: a managed project’s history travels', () => {
