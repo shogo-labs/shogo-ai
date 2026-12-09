@@ -1034,7 +1034,9 @@ app.post('/billing/provision', async (c) => {
         }
         break
       case 'chargeOverage': {
-        const reason = body.reason === 'cap' || body.reason === 'final' ? body.reason : 'block'
+        const reason = body.reason === 'cap' || body.reason === 'final' || body.reason === 'prepay'
+          ? body.reason
+          : 'block'
         wallet = { invoiced: await svc.chargeOverageBlocks(body.workspaceId, { reason }) }
         break
       }

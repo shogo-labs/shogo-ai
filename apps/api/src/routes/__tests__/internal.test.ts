@@ -234,11 +234,14 @@ mock.module('../publish', () => ({
 // so these tests never touch a wallet or Stripe.
 const billingProvision = {
   setUsageBasedPricingLocal: async (_workspaceId: string, _opts: any): Promise<any> => ({}),
+  chargeOverageBlocks: async (_workspaceId: string, _opts: any): Promise<number> => 1,
 }
 mock.module('../../services/billing.service', () => ({
   OVERAGE_REQUIRES_PAID_PLAN: 'overage_requires_paid_plan',
   setUsageBasedPricingLocal: (workspaceId: string, opts: any) =>
     billingProvision.setUsageBasedPricingLocal(workspaceId, opts),
+  chargeOverageBlocks: (workspaceId: string, opts: any) =>
+    billingProvision.chargeOverageBlocks(workspaceId, opts),
 }))
 
 const app = (await import('../internal')).default
@@ -1803,6 +1806,22 @@ describe('POST /billing/provision setUsageBasedPricing', () => {
     expect(res.status).toBe(409)
     const body = await res.json() as { error: { code: string; reason: string | null } }
     expect(body.error).toEqual({ code: 'overage_requires_paid_plan', reason: 'trialing' })
+  })
+
+  test('forwards the prepay reason instead of degrading it to a block', async () => {
+    const seen: string[] = []
+    billingProvision.chargeOverageBlocks = async (_workspaceId, opts) => {
+      seen.push(opts.reason)
+      return 0
+    }
+
+    for (const reason of ['prepay', 'cap', 'final', 'block']) {
+      await provision({ workspaceId: 'ws-1', op: 'chargeOverage', reason })
+    }
+    // Anything unrecognised stays a `block`, as before.
+    await provision({ workspaceId: 'ws-1', op: 'chargeOverage', reason: 'nonsense' })
+
+    expect(seen).toEqual(['prepay', 'cap', 'final', 'block', 'block'])
   })
 
   test('turning it off is not gated and returns the wallet', async () => {

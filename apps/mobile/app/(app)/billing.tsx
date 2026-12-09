@@ -1706,6 +1706,7 @@ export default observer(function BillingPage() {
       visible={spendLimitOpen}
       onClose={() => setSpendLimitOpen(false)}
       blockedMessage={overageBlockedText}
+      prepayMessage={overagePrepayRequired ? OVERAGE_PREPAY_MESSAGE : null}
       workspaceId={currentWorkspace.id}
       currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
       accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd}

@@ -35,6 +35,11 @@ interface SetSpendLimitDialogProps {
    * instead of disabling the control.
    */
   blockedMessage?: string | null
+  /**
+   * Set while the workspace's first block is still prepaid (SHO-694 §E): the
+   * cap below applies to overage that starts with a $25 charge up front.
+   */
+  prepayMessage?: string | null
   /** Optional alternate save handler for a cloud-linked local workspace. */
   onSave?: (limitUsd: number | null) => Promise<void>
   onSaved?: () => void
@@ -47,6 +52,7 @@ export function SetSpendLimitDialog({
   currentLimitUsd,
   accumulatedUsageUsd,
   blockedMessage,
+  prepayMessage,
   onSave,
   onSaved,
 }: SetSpendLimitDialogProps) {
@@ -149,6 +155,10 @@ export function SetSpendLimitDialog({
                   {blockedMessage}
                 </Text>
               </View>
+            ) : null}
+
+            {prepayMessage ? (
+              <Text className="text-xs text-muted-foreground">{prepayMessage}</Text>
             ) : null}
 
             {accumulatedUsageUsd != null && accumulatedUsageUsd > 0 && (

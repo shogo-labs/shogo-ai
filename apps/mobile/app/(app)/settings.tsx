@@ -3547,6 +3547,7 @@ function BillingTab() {
           visible={spendLimitOpen}
           onClose={() => setSpendLimitOpen(false)}
           blockedMessage={overageBlockedText}
+          prepayMessage={overagePrepayRequired ? OVERAGE_PREPAY_MESSAGE : null}
           workspaceId={workspace.id}
           currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
           accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd ?? 0}
