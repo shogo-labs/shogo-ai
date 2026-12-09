@@ -585,6 +585,9 @@ beforeEach(() => {
   usageEvents.length = 0
   stripeCalls.length = 0
   cardOf = {}
+  // The overage eligibility answer is memoised per workspace for 10 minutes
+  // (SHO-694), which outlives a single test's fixtures.
+  billing.clearOverageEligibilityCache()
   console.log = () => {}
   console.warn = () => {}
   console.error = () => {}
@@ -751,6 +754,10 @@ describe('AC2: a non-Hoshi call never spends Shogo credit', () => {
   }
 
   it('still meters overage when overage applies, without spending credit', async () => {
+    // SHO-694: overage applies only to an active subscription that has paid a
+    // real invoice and has a card on file, so the fixture must be billable.
+    process.env.STRIPE_SECRET_KEY = 'sk_test_572'
+    cardOf['stripe_w1'] = { fingerprint: 'fp_credit', funding: 'credit' }
     setSub({ status: 'active', firstPaidAt: new Date() })
     wallets.set('w1', freshWallet({ ...exhausted }))
     const grant = seedCredit()
