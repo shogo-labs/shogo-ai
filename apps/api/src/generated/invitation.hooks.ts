@@ -18,6 +18,7 @@ import { hookAccess, hookCan, hookRequire } from "../lib/authz/hooks"
 import { canGrantWorkspaceRole, canInviteToWorkspace } from "../lib/workspace-invite-policy"
 import { assertTrialSeatRoom } from "../services/billing.service"
 import { trialSeatLimitMessage } from "../config/usage-plans"
+import { INVITE_EVENTS, trackInviteEvent } from "../lib/product-events"
 
 /**
  * Result from a hook that can modify or reject the operation
@@ -369,6 +370,14 @@ export const invitationHooks: InvitationHooks = {
   },
 
   afterCreate: async (invitation, ctx) => {
+    void trackInviteEvent(invitation.invitedBy ?? ctx.userId, INVITE_EVENTS.SENT, {
+      method: 'email',
+      workspaceId: invitation.workspaceId,
+      projectId: invitation.projectId,
+      role: invitation.role,
+      invitationId: invitation.id,
+    })
+
     const [workspace, project, inviter] = await Promise.all([
       invitation.workspaceId
         ? ctx.prisma.workspace.findUnique({ where: { id: invitation.workspaceId }, select: { name: true } })
@@ -433,6 +442,17 @@ export const invitationHooks: InvitationHooks = {
       } catch (err) {
         console.error('[Notification] Failed to mark invitation read:', err)
       }
+    }
+
+    if (record.status === 'accepted') {
+      void trackInviteEvent(ctx.userId, INVITE_EVENTS.ACCEPTED, {
+        method: 'email',
+        workspaceId: record.workspaceId,
+        projectId: record.projectId,
+        role: record.role,
+        invitationId: record.id,
+        invitedBy: record.invitedBy,
+      })
     }
 
     if (record.status !== 'accepted' || !record.invitedBy) return

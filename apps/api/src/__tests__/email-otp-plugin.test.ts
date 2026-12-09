@@ -233,6 +233,22 @@ describe('the emailOTP plugin configuration', () => {
   })
 })
 
+describe('the OTP password-reset flow is switched off (SEC-37)', () => {
+  test('every reset route the plugin mounts is in disabledPaths', () => {
+    const disabled: string[] = capturedConfig.disabledPaths ?? []
+    for (const path of ['/email-otp/request-password-reset', '/forget-password/email-otp', '/email-otp/reset-password']) {
+      expect(disabled).toContain(path)
+    }
+  })
+
+  test('sign-in by code and the link-based reset stay enabled', () => {
+    const disabled: string[] = capturedConfig.disabledPaths ?? []
+    for (const path of ['/email-otp/send-verification-otp', '/sign-in/email-otp', '/request-password-reset', '/reset-password']) {
+      expect(disabled).not.toContain(path)
+    }
+  })
+})
+
 describe('the sign-up rate limiter covers the code request', () => {
   test('its matcher claims the send endpoint and nothing else OTP-shaped', () => {
     const hook = beforeHookFor(rateLimitPlugin, '/email-otp/send-verification-otp')

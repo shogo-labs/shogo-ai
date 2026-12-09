@@ -40,6 +40,19 @@ export interface Principal {
 
 export type AccessScope = { workspaceId: string; projectId?: undefined } | { projectId: string; workspaceId?: undefined }
 
+export interface AccessOptions {
+  /**
+   * The one action for which an `apiKey` principal may act on a workspace other
+   * than the one its key was minted in (SHO-695).
+   *
+   * A move is driven by the desktop's device key, but the workspace it lands in
+   * is the user's cloud workspace B, not the workspace A the key was minted in.
+   * Only this permission survives from the target's membership — everything else
+   * stays pinned to the key's own workspace, so this is not a general widening.
+   */
+  deviceKeyCrossWorkspaceAction?: Permission
+}
+
 export interface AccessContext extends EffectiveAccess {
   /** Workspace the scope resolves to (null when the project does not exist). */
   workspaceId: string | null
@@ -61,9 +74,10 @@ export type AccessCache = Map<string, Promise<AccessContext>>
 export const RUNTIME_TOKEN_PROJECT_PERMISSIONS: readonly Permission[] = ['project:read', 'project:update']
 export const RUNTIME_TOKEN_WORKSPACE_PERMISSIONS: readonly Permission[] = ['workspace:read', 'workspace.members:read']
 
-function cacheKey(principal: Principal, scope: AccessScope): string {
+function cacheKey(principal: Principal, scope: AccessScope, options?: AccessOptions): string {
   const who = `${principal.via ?? 'anon'}:${principal.userId ?? ''}:${principal.workspaceId ?? ''}:${principal.projectId ?? ''}`
-  return scope.projectId ? `${who}|p:${scope.projectId}` : `${who}|w:${scope.workspaceId}`
+  const cross = options?.deviceKeyCrossWorkspaceAction ? `|x:${options.deviceKeyCrossWorkspaceAction}` : ''
+  return scope.projectId ? `${who}|p:${scope.projectId}${cross}` : `${who}|w:${scope.workspaceId}${cross}`
 }
 
 /**
@@ -86,6 +100,30 @@ async function deviceKeyMayActOnHostedWorkspace(
     },
     workspaceId,
   )
+}
+
+/**
+ * May this `apiKey` principal reach `workspaceId` for the move routes only
+ * (SHO-695)?
+ *
+ * The driver of every move is a desktop, and its credential is the device key
+ * minted in whatever workspace it last signed in to — not the destination. The
+ * destination picker already offers the workspaces the key's user owns or
+ * administers (`listMoveTargets`), so without this every offer came back 403:
+ * the picker listed 21 cloud workspaces and no move could land in any of them.
+ *
+ * The bar is the picker's own rule — a workspace-scoped `owner`/`admin` row —
+ * and the caller keeps only the action it asked for (see `AccessOptions`), so a
+ * member, a stranger, or any other action is still refused exactly as before.
+ */
+async function deviceKeyMayMoveInto(principal: Principal, workspaceId: string): Promise<boolean> {
+  if (principal.apiKeyKind !== 'device' || !principal.userId) return false
+  if (!principal.workspaceId || principal.workspaceId === workspaceId) return false
+  const member = await prisma.member.findFirst({
+    where: { userId: principal.userId, workspaceId, projectId: null, role: { in: ['owner', 'admin'] } },
+    select: { id: true },
+  })
+  return !!member
 }
 
 function none(base: Partial<AccessContext>): AccessContext {
@@ -188,19 +226,24 @@ export function loadAccess(
   principal: Principal | null | undefined,
   scope: AccessScope,
   cache?: AccessCache,
+  options?: AccessOptions,
 ): Promise<AccessContext> {
   const p = principal ?? {}
-  if (!cache) return computeAccess(p, scope)
-  const key = cacheKey(p, scope)
+  if (!cache) return computeAccess(p, scope, options)
+  const key = cacheKey(p, scope, options)
   let hit = cache.get(key)
   if (!hit) {
-    hit = computeAccess(p, scope)
+    hit = computeAccess(p, scope, options)
     cache.set(key, hit)
   }
   return hit
 }
 
-async function computeAccess(principal: Principal, scope: AccessScope): Promise<AccessContext> {
+async function computeAccess(
+  principal: Principal,
+  scope: AccessScope,
+  options?: AccessOptions,
+): Promise<AccessContext> {
   let workspaceId: string | null = scope.workspaceId ?? null
   const projectId: string | null = scope.projectId ?? null
   let visibility: ProjectVisibility | null = null
@@ -237,6 +280,7 @@ async function computeAccess(principal: Principal, scope: AccessScope): Promise<
     }
   }
 
+  let crossWorkspaceAction: Permission | null = null
   if (principal.via === 'apiKey') {
     if (!principal.workspaceId || !workspaceId) return none(base)
     if (principal.workspaceId !== workspaceId) {
@@ -246,8 +290,15 @@ async function computeAccess(principal: Principal, scope: AccessScope): Promise<
       // machine provably hosts — `resolveHostedUsageAttribution` runs the same
       // binding the wallet already trusts. What the key's *user* may do there is
       // still decided by their membership below, so this is not a bypass.
-      const mayAct = await deviceKeyMayActOnHostedWorkspace(principal, workspaceId)
-      if (!mayAct) return none(base)
+      //
+      // A move is the one action a key may also reach for elsewhere (SHO-695):
+      // it lands in a workspace its user administers, on the same bar the
+      // destination picker uses. Only the requested action survives below.
+      if (!(await deviceKeyMayActOnHostedWorkspace(principal, workspaceId))) {
+        const crossAction = options?.deviceKeyCrossWorkspaceAction
+        if (!crossAction || !(await deviceKeyMayMoveInto(principal, workspaceId))) return none(base)
+        crossWorkspaceAction = crossAction
+      }
     }
   }
 
@@ -269,6 +320,11 @@ async function computeAccess(principal: Principal, scope: AccessScope): Promise<
 
   return {
     ...access,
+    // A key that reached another workspace for one action gets that action and
+    // nothing else: its owner role there must not turn into a general lease.
+    ...(crossWorkspaceAction
+      ? { permissions: new Set([...access.permissions].filter((p) => p === crossWorkspaceAction)) }
+      : {}),
     ...base,
     legacyAllowed: isSuperAdmin || !!wsRow,
   }

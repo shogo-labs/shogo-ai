@@ -12,6 +12,17 @@ import type { IDomainStore } from "@shogo/domain-stores"
 import { resolveUsageWindows } from "./usage-windows"
 import { subscribeAppActivity } from "../lib/app-activity"
 
+/**
+ * Why a paid workspace cannot spend overage right now (SHO-694), as reported by
+ * the server. Mirrors `OverageBlockedReason` in the API's `usage-limits.ts`.
+ */
+export type OverageBlockedReason =
+  | "trialing"
+  | "subscription_not_active"
+  | "no_paid_invoice"
+  | "no_payment_method"
+  | "unpaid_overage_invoice"
+
 export interface EffectiveBalance {
   dailyIncludedUsd: number
   monthlyIncludedUsd: number
@@ -27,11 +38,21 @@ export interface EffectiveBalance {
   overageEnabled: boolean
   /**
    * Whether on-demand usage will actually apply the next time a rolling
-   * window is exhausted (`overageEnabled && paidTier`). This mirrors the
-   * server's enforcement in `checkUsageBalance`, so the UI never shows
-   * on-demand as "on" while every request is actually getting blocked.
+   * window is exhausted. This is the server's own answer (SHO-694), so the UI
+   * never shows on-demand as "on" while every request is actually blocked —
+   * e.g. while the subscription is still trialing.
    */
   overageActive: boolean
+  /**
+   * Why a paid workspace cannot spend overage right now, or `null` when it
+   * can. Drives the one-line explanation shown next to the on-demand control.
+   */
+  overageBlockedReason: OverageBlockedReason | null
+  /**
+   * Whether the next dollar of overage is still prepaid (SHO-694 §E): no block
+   * has ever been paid, so the first one is charged before it is used.
+   */
+  overagePrepayRequired: boolean
   /** Whether a live paid entitlement (subscription or grant) backs the workspace right now. */
   paidTier: boolean
   overageHardLimitUsd: number | null
@@ -149,6 +170,12 @@ export interface BillingDataState {
   /** The workspace can start the 7-day free trial (card required). */
   trialEligible: boolean
   /**
+   * A workspace created now would start on the 7-day trial (SHO-692), from the
+   * user-level eligibility check. The New workspace page labels its button with
+   * this. `false` until workspace-plan resolves.
+   */
+  newWorkspaceTrialEligible: boolean
+  /**
    * Why the trial is unavailable — `already_used`, `existing_subscription`,
    * `risk_review` or `plan_not_eligible` (SHO-662). Null while eligible.
    */
@@ -224,6 +251,9 @@ export function useBillingData(
   const [trialIneligibleReason, setTrialIneligibleReason] = useState<TrialIneligibleReason | null>(null)
   // Most seats a trial may hold (SHO-422). `undefined` until the plan resolves.
   const [trialMaxSeats, setTrialMaxSeats] = useState<number | undefined>(undefined)
+  // Whether a workspace created now would start on a trial (SHO-692), from the
+  // server's user-level check. `false` until the plan resolves.
+  const [newWorkspaceTrialEligible, setNewWorkspaceTrialEligible] = useState(false)
   // `null` = not yet loaded. Kept separate from `effectivePlan` so callers
   // can distinguish "still loading" from "definitely not paid" and avoid a
   // flash of "entitlement expired" before the first fetch resolves.
@@ -232,6 +262,14 @@ export function useBillingData(
   // the customer pays (or confirms, for bank-required authentication) on
   // Stripe's hosted invoice page.
   const [overagePayment, setOveragePayment] = useState<OveragePaymentPending | null>(null)
+  // The server's overage verdict (SHO-694). `null` until the plan resolves, so
+  // the UI can fall back to the raw wallet flag instead of flashing a false
+  // "expired" state on load.
+  const [overageActiveFromServer, setOverageActiveFromServer] = useState<boolean | null>(null)
+  const [overageBlockedReason, setOverageBlockedReason] = useState<OverageBlockedReason | null>(null)
+  // The first overage block is prepaid (SHO-694 §E): the UI promises the
+  // charge before it happens instead of calling the first block free.
+  const [overagePrepayRequired, setOveragePrepayRequired] = useState(false)
   // workspace-plan failed or answered without a plan: the plan is unknown,
   // which is not the same as Free.
   const [planLookupFailed, setPlanLookupFailed] = useState(false)
@@ -264,9 +302,13 @@ export function useBillingData(
           promoCredit?: PromoCreditView
           limits?: { chatAttachmentBytes?: number; trialMaxSeats?: number }
           trialEligible?: boolean
+          newWorkspaceTrialEligible?: boolean
           trialIneligibleReason?: TrialIneligibleReason | null
           trialEndsAt?: string | null
           paidTier?: boolean
+          overageActive?: boolean
+          overageBlockedReason?: OverageBlockedReason | null
+          overagePrepayRequired?: boolean
           overagePaymentPending?: boolean
           overageOutstandingUsd?: number
           overageOutstandingInvoiceUrl?: string | null
@@ -293,8 +335,18 @@ export function useBillingData(
               setTrialMaxSeats(data.limits.trialMaxSeats)
             }
             setTrial({ eligible: !!data.trialEligible, endsAt: data.trialEndsAt ?? null })
+            setNewWorkspaceTrialEligible(!!data.newWorkspaceTrialEligible)
             setTrialIneligibleReason(data.trialEligible ? null : data.trialIneligibleReason ?? null)
             if (typeof data.paidTier === "boolean") setPaidTier(data.paidTier)
+            if (typeof data.overageActive === "boolean") setOverageActiveFromServer(data.overageActive)
+            setOverageBlockedReason(
+              typeof data.overageBlockedReason === "string"
+                ? (data.overageBlockedReason as OverageBlockedReason)
+                : null,
+            )
+            if (typeof data.overagePrepayRequired === "boolean") {
+              setOveragePrepayRequired(data.overagePrepayRequired)
+            }
             setOveragePayment(
               data.overagePaymentPending
                 ? { amountUsd: data.overageOutstandingUsd ?? 0, invoiceUrl: data.overageOutstandingInvoiceUrl ?? null }
@@ -444,9 +496,9 @@ export function useBillingData(
       const overageHardLimit = typeof usageWallet.overageHardLimitUsd === 'number' ? usageWallet.overageHardLimitUsd : null
       // While the workspace-plan fetch hasn't resolved yet, don't claim the
       // entitlement is gone — fall back to the raw flag so the UI doesn't
-      // flash a false "expired" state on load. Once resolved, this is the
-      // authoritative "is on-demand usage actually on" signal.
-      const overageActive = overageEnabled && (paidTier ?? true)
+      // flash a false "expired" state on load. Once resolved, the server's
+      // `overageActive` is the authoritative "is on-demand usage actually on".
+      const overageActive = overageActiveFromServer ?? (overageEnabled && (paidTier ?? true))
       return {
         dailyIncludedUsd: daily,
         monthlyIncludedUsd: monthly,
@@ -454,12 +506,14 @@ export function useBillingData(
         overageAccumulatedUsd: overageAccumulated,
         overageEnabled,
         overageActive,
+        overageBlockedReason,
+        overagePrepayRequired,
         paidTier: paidTier ?? overageEnabled,
         overageHardLimitUsd: overageHardLimit,
         total: daily + monthly,
       }
     } catch { return undefined }
-  }, [usageWallet, effectivePlan, paidTier, walletUpdatedAt, walletOverageHardLimitUsd, walletOverageEnabled, walletOverageAccumulatedUsd])
+  }, [usageWallet, effectivePlan, paidTier, overageActiveFromServer, overageBlockedReason, overagePrepayRequired, walletUpdatedAt, walletOverageHardLimitUsd, walletOverageEnabled, walletOverageAccumulatedUsd])
 
   // Live-derive the rolling windows so the usage bars refresh on every
   // `refetchUsageWallet()` (e.g. after each completed chat message) instead of
@@ -545,6 +599,7 @@ export function useBillingData(
     promoCredit: shogoCredit,
     chatAttachmentBytes: chatAttachmentBytes ?? DEFAULT_CHAT_ATTACHMENT_BYTES,
     trialEligible: trial.eligible,
+    newWorkspaceTrialEligible,
     trialIneligibleReason,
     trialEndsAt: trial.endsAt,
     trialMaxSeats,

@@ -117,24 +117,10 @@ export function localWorkspaceRoutes(options: LocalWorkspaceRouteOptions = {}): 
   })
 
   /**
-   * What a delete would destroy. Read-only — the confirm dialog renders this so
-   * the user sees the project directories and byte total before typing the name.
+   * What a delete would destroy. Moved to `workspace-deletion.ts` (SHO-688) so
+   * cloud mounts the same handler — it used to exist only here, and cloud's
+   * Settings dialog 404'd on it.
    */
-  router.get('/workspaces/:id/deletion-preview', async (c) => {
-    const userId = authUserId(c)
-    if (!userId) {
-      return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
-    }
-    const workspaceId = c.req.param('id')
-    if (!(await hasMembership(userId, workspaceId))) {
-      return c.json({ error: { code: 'forbidden', message: 'Access denied' } }, 403)
-    }
-    const inventory = await workspaceFileInventory(workspaceId, { workspacesDir, prisma })
-    if (!inventory) {
-      return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
-    }
-    return c.json({ ok: true, preview: inventory })
-  })
 
   router.post('/workspaces', async (c) => {
     const userId = authUserId(c)
@@ -301,8 +287,42 @@ export function localWorkspaceRoutes(options: LocalWorkspaceRouteOptions = {}): 
       )
     }
 
-    const inventory = await workspaceFileInventory(workspaceId, { workspacesDir, prisma })
+    // Billing before anything is removed (SHO-688). A live Stripe subscription
+    // behind this workspace must be cancelled while its row still resolves, and
+    // this step fails closed — a workspace billed through Shogo Cloud is not
+    // deleted if the cancel fails, or if there is no Stripe key here to cancel
+    // with. The Zernio teardown below only warns; money does not warn.
+    {
+      const {
+        cancelWorkspaceSubscriptionsForDeletion,
+        billingCancelFailedMessage,
+        blockedMessage,
+      } = await import('../services/workspace-billing-teardown.service')
+      const billingService = await import('../services/billing.service')
+      const teardown = await cancelWorkspaceSubscriptionsForDeletion(workspaceId, {
+        prisma,
+        chargeOverage: (id, reason) => billingService.chargeOverage(id, reason),
+      })
+      if (teardown.blocked.length > 0) {
+        return c.json(
+          { error: { code: 'billing_active', message: blockedMessage(teardown.blocked) } },
+          409,
+        )
+      }
+      if (teardown.failed.length > 0) {
+        return c.json(
+          {
+            error: {
+              code: 'billing_cancel_failed',
+              message: billingCancelFailedMessage(teardown.failed),
+            },
+          },
+          502,
+        )
+      }
+    }
 
+    const inventory = await workspaceFileInventory(workspaceId, { workspacesDir, prisma })
     const storageKeys: string[] = await prisma.conversationAttachment
       .findMany({
         where: { conversation: { workspaceId } },
