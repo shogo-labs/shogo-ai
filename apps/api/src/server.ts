@@ -273,8 +273,10 @@ import {
 } from './services/project-machine.service'
 import {
   apiAuthGate,
+  allowOnInstanceTunnelHost,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
+  isHeartbeatSyncPath,
   isPublicChannelIngressPath,
   isNonEdgeUserAppProxyRequest,
   isPublicPreviewRenderPath,
@@ -820,6 +822,15 @@ const allowedOrigins = getAllowedOrigins()
 // Refused here, before any CORS or CSRF answer, so a request that is not
 // edge-authenticated gets exactly the body an unknown route does and learns
 // nothing about the route existing.
+// The desktop instance-tunnel host routes every path to these pods; it serves
+// the tunnel WebSocket only (SEC-36).
+app.use('*', async (c, next) => {
+  const path = new URL(c.req.url).pathname
+  if (!allowOnInstanceTunnelHost(path, c.req.header('host'))) {
+    return c.text('404 Not Found', 404)
+  }
+  return next()
+})
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname
   if (!allowUserAppProxyRequest(path, c.req.raw.headers)) {
@@ -952,7 +963,7 @@ app.use('/api/projects/:projectId/*', async (c, next) => {
     return next()
   }
   // Heartbeat sync uses runtime-token auth (called by the agent runtime)
-  if (path.endsWith('/heartbeat/sync')) {
+  if (isHeartbeatSyncPath(path)) {
     return next()
   }
   // Reserved top-level endpoints under /api/projects/* (e.g. /import) are
@@ -8832,10 +8843,12 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // has since expired — surface a reactivate prompt instead of "enable
       // usage-based pricing".
       paidTier: overageStatus.paidTier,
-      // Whether the card has paid a real invoice. A trialing workspace is a
-      // paid tier but has never been charged, so overage is not trusted yet —
-      // surface this so the UI can explain why on-demand usage is paused.
-      overageTrusted: overageStatus.overageTrusted,
+      // Why a paid workspace cannot spend overage right now (SHO-694):
+      // `trialing`, `subscription_not_active`, `no_paid_invoice`,
+      // `no_payment_method` or `unpaid_overage_invoice`. `null` means overage is
+      // eligible; the UI shows one line of copy per reason next to the
+      // on-demand control instead of letting it be switched on.
+      overageBlockedReason: overageStatus.overageBlockedReason,
       overageHardLimitUsd: wallet?.overageHardLimitUsd ?? null,
       overageAccumulatedUsd: wallet?.overageAccumulatedUsd ?? 0,
       // Current overage block: the most unpaid overage the workspace can
@@ -8846,6 +8859,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Stripe's hosted invoice page for the pending block: pay it or confirm
       // a bank-required authentication there.
       overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
+      // The first block is prepaid (SHO-694 §E): overage is on and eligible but
+      // no block has ever been paid, so the next dollar past the limits is
+      // charged as a $25 block up front. The UI says so before it happens.
+      overagePrepayRequired: overageStatus.overagePrepayRequired,
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,
@@ -9330,6 +9347,16 @@ app.post('/api/billing/usage-based-pricing', async (c) => {
       overageAccumulatedUsd: wallet.overageAccumulatedUsd,
     })
   } catch (error: any) {
+    if (error?.message === billingService.OVERAGE_REQUIRES_PAID_PLAN) {
+      const reason = error instanceof billingService.OverageRequiresPaidPlanError ? error.reason : null
+      return c.json({
+        error: {
+          code: billingService.OVERAGE_REQUIRES_PAID_PLAN,
+          reason,
+          message: billingService.overageBlockedReasonMessage(reason),
+        },
+      }, 409)
+    }
     if (error?.message === billingService.OVERAGE_REQUIRES_SUBSCRIPTION) {
       return c.json({
         error: {
@@ -10893,12 +10920,16 @@ app.post('/api/webhooks/stripe', async (c) => {
         const invoice = event.data.object as StripeTypes.Invoice
         const wsId = invoice.metadata?.kind === 'overage_block' ? invoice.metadata?.workspaceId : undefined
         if (wsId && invoice.id) {
-          try {
-            const released = await billingService.releaseOverageInvoice(wsId, invoice.id)
-            console.log('[Webhook] Overage invoice released:', { workspaceId: wsId, invoiceId: invoice.id, type: event.type, released })
-          } catch (err: any) {
-            console.error('[Webhook] Failed to release overage invoice:', err.message)
-          }
+          // The hold stays (SHO-694): a void or uncollectible block is a
+          // default, and releasing it would let the workspace run up another
+          // one. An `uncollectible` invoice paid later clears it through
+          // `invoice.payment_succeeded`; a voided one is released by a
+          // super-admin (`POST /api/admin/workspaces/:id/overage/release`).
+          console.warn('[Webhook] Overage invoice defaulted; hold kept, overage stays paused:', {
+            workspaceId: wsId,
+            invoiceId: invoice.id,
+            type: event.type,
+          })
         }
         break
       }
@@ -11085,6 +11116,55 @@ app.post(
       grantPlanId: grant.planId ?? null,
       monthlyIncludedUsd: wallet.monthlyIncludedUsd,
     })
+  },
+)
+
+// Release a paused overage hold without treating the block as paid (SHO-694).
+// A voided invoice can never be paid, so this is the only way overage resumes
+// for it; a defaulted (uncollectible) block clears itself if it is paid later.
+// Super-admin only, and deliberately not an agent tool.
+app.post(
+  '/api/admin/workspaces/:id/overage/release',
+  authMiddleware,
+  requireAuth,
+  requireSuperAdmin,
+  async (c) => {
+    const requestedWorkspaceId = c.req.param('id')
+    const body = (await c.req.json().catch(() => ({}))) as { invoiceId?: string }
+    const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(requestedWorkspaceId)
+    const wallet = await prisma.usageWallet.findUnique({
+      where: { workspaceId: billingWorkspaceId },
+      select: { overageOutstandingInvoiceId: true, overageOutstandingUsd: true },
+    })
+    if (!wallet) {
+      return c.json({ error: { code: 'not_found', message: 'No usage wallet for this workspace' } }, 404)
+    }
+    const invoiceId = typeof body?.invoiceId === 'string' && body.invoiceId
+      ? body.invoiceId
+      : wallet.overageOutstandingInvoiceId
+    if (!invoiceId) {
+      return c.json({ error: { code: 'no_hold', message: 'This workspace has no overage hold to release.' } }, 404)
+    }
+    if (wallet.overageOutstandingInvoiceId && wallet.overageOutstandingInvoiceId !== invoiceId) {
+      return c.json(
+        {
+          error: {
+            code: 'invoice_mismatch',
+            message: `The hold is on invoice ${wallet.overageOutstandingInvoiceId}.`,
+          },
+        },
+        409,
+      )
+    }
+    const released = await billingService.releaseOverageInvoice(billingWorkspaceId, invoiceId)
+    const auth = c.get('auth') as any
+    console.warn('[admin] overage hold released:', {
+      workspaceId: billingWorkspaceId,
+      invoiceId,
+      released,
+      actor: auth?.user?.id ?? auth?.userId ?? null,
+    })
+    return c.json({ ok: true, released, invoiceId, overageOutstandingUsd: wallet.overageOutstandingUsd })
   },
 )
 

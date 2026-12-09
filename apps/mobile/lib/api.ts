@@ -983,6 +983,11 @@ export const api = {
     await http.post('/api/users/me/attribution', body)
   },
 
+  /** POST /api/users/me/funnel-claim — credit a signed-in account to the funnel run it claimed. */
+  async postFunnelClaim(http: HttpClient, body: { funnel: string; runId: string; phDid?: string }) {
+    await http.post('/api/users/me/funnel-claim', body)
+  },
+
   /** Better Auth: POST .../api/auth/request-password-reset */
   async authRequestPasswordReset(http: HttpClient, params: { email: string; redirectTo: string }) {
     const res = await http.authRequest<unknown>('/request-password-reset', {

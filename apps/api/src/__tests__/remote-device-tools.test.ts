@@ -21,6 +21,7 @@ process.env.BETTER_AUTH_SECRET ||= 'device-tools-secret'
 // first, then clear the flag so the routes below take their cloud branches
 // (tunnel registry) instead of the desktop relay.
 const { prisma: deviceDb } = await import('../lib/prisma')
+const { generateApiKey } = await import('../lib/api-keys-mint')
 delete process.env.SHOGO_LOCAL_MODE
 
 let tunnelUp = true
@@ -72,6 +73,7 @@ let w: World
 let personal: string
 let ownerDevice: string
 let memberDevice: string
+let deviceKeys: { owner: string; member: string }
 const realFetch = globalThis.fetch
 
 function ticketFor(userId: string, workspaceId: string): string {
@@ -164,6 +166,15 @@ beforeAll(async () => {
     data: { name: 'Personal', slug: `personal-${suffix}`, kind: 'personal', personalOwnerId: w.users.owner },
   })
   personal = personalRow.id
+  const mkDeviceKey = async (userId: string, workspaceId: string, deviceId: string) => {
+    const { fullKey, keyHash, keyPrefix } = await generateApiKey()
+    await db.apiKey.create({ data: { name: 'desktop', keyHash, keyPrefix, workspaceId, userId, kind: 'device', deviceId } })
+    return fullKey
+  }
+  deviceKeys = {
+    owner: await mkDeviceKey(w.users.owner, w.workspaceA, 'dev-owner'),
+    member: await mkDeviceKey(w.users.member, w.workspaceA, 'dev-member'),
+  }
   await db.member.create({ data: { userId: w.users.owner, workspaceId: personal, role: 'owner' } })
 
   // What the desktop persists when it signs in to the cloud: the key it holds
@@ -314,7 +325,7 @@ describe('POST /devices/:instanceId/remote-tool', () => {
   })
 
   test('a relayed call from the sign-in key runs on the key owner’s computer', async () => {
-    const res = await relayedRemoteTool(w.keys.owner, ownerDevice, { tool: 'read_file', args: { path: 'notes.md' } }, w.users.owner)
+    const res = await relayedRemoteTool(deviceKeys.owner, ownerDevice, { tool: 'read_file', args: { path: 'notes.md' } }, w.users.owner)
     expect(res.status).toBe(200)
     expect(tunneled).toHaveLength(1)
     expect(tunneled[0]!.url).toContain(`/api/workspaces/${personal}/agent-proxy/agent/remote/tool`)
@@ -322,14 +333,14 @@ describe('POST /devices/:instanceId/remote-tool', () => {
   })
 
   test('a relayed call that names somebody other than the key’s owner is refused', async () => {
-    const res = await relayedRemoteTool(w.keys.member, ownerDevice, { tool: 'read_file', args: { path: 'notes.md' } }, w.users.owner)
+    const res = await relayedRemoteTool(deviceKeys.member, ownerDevice, { tool: 'read_file', args: { path: 'notes.md' } }, w.users.owner)
     expect(res.status).toBe(401)
     expect(res.body.error.code).toBe('requester_required')
     expect(tunneled).toEqual([])
   })
 
   test('a relayed call with no requester named is refused', async () => {
-    const res = await relayedRemoteTool(w.keys.owner, ownerDevice, { tool: 'read_file', args: { path: 'notes.md' } }, '')
+    const res = await relayedRemoteTool(deviceKeys.owner, ownerDevice, { tool: 'read_file', args: { path: 'notes.md' } }, '')
     expect(res.status).toBe(401)
     expect(res.body.error.code).toBe('requester_required')
     expect(tunneled).toEqual([])
@@ -532,14 +543,23 @@ describe('relayedDeviceRequester', () => {
     const { relayedDeviceRequester } = await import('../lib/cross-workspace')
 
     const own = await relayedDeviceRequester(
-      ctx({ authorization: `Bearer ${w.keys.owner}`, 'X-Cross-Workspace-Requester': w.users.owner }),
+      ctx({ authorization: `Bearer ${deviceKeys.owner}`, 'X-Cross-Workspace-Requester': w.users.owner }),
     )
     expect(own).toBe(w.users.owner)
 
     // The same key cannot speak for somebody else.
     expect(
       await relayedDeviceRequester(
-        ctx({ authorization: `Bearer ${w.keys.owner}`, 'X-Cross-Workspace-Requester': w.users.member }),
+        ctx({ authorization: `Bearer ${deviceKeys.owner}`, 'X-Cross-Workspace-Requester': w.users.member }),
+      ),
+    ).toBeNull()
+  })
+
+  test('refuses a plain user API key even when it names its own owner (SEC-39)', async () => {
+    const { relayedDeviceRequester } = await import('../lib/cross-workspace')
+    expect(
+      await relayedDeviceRequester(
+        ctx({ authorization: `Bearer ${w.keys.owner}`, 'X-Cross-Workspace-Requester': w.users.owner }),
       ),
     ).toBeNull()
   })
@@ -552,7 +572,7 @@ describe('relayedDeviceRequester', () => {
         ctx({ authorization: 'Bearer not-a-shogo-key', 'X-Cross-Workspace-Requester': w.users.owner }),
       ),
     ).toBeNull()
-    expect(await relayedDeviceRequester(ctx({ authorization: `Bearer ${w.keys.owner}` }))).toBeNull()
+    expect(await relayedDeviceRequester(ctx({ authorization: `Bearer ${deviceKeys.owner}` }))).toBeNull()
     expect(await relayedDeviceRequester(ctx({ 'X-Cross-Workspace-Requester': w.users.owner }))).toBeNull()
   })
 })

@@ -496,6 +496,9 @@ let stripeSubRetrieveImpl: ((id: string) => any) | null = null
 let stripeInvoicesPayImpl: ((id: string) => any) | null = null
 let stripeInvoiceItemsCreateImpl: ((args: any) => any) | null = null
 let stripeInvoiceRetrieveStatus = 'open'
+/** Card on file as `resolveDefaultPaymentMethod` reads it (SHO-694). */
+let stripeSubPaymentMethod: string | null = 'pm_test'
+let stripeCustomerPaymentMethod: string | null = null
 
 class FakeStripe {
   constructor(public key: string, public opts?: any) {}
@@ -504,7 +507,17 @@ class FakeStripe {
       stripeCalls.push({ method: 'subscriptions.retrieve', args: [id] })
       return stripeSubRetrieveImpl
         ? stripeSubRetrieveImpl(id)
-        : { id, items: { data: [{ id: 'si_1', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] } }
+        : {
+            id,
+            default_payment_method: stripeSubPaymentMethod,
+            items: { data: [{ id: 'si_1', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] },
+          }
+    },
+  }
+  customers = {
+    retrieve: async (id: string) => {
+      stripeCalls.push({ method: 'customers.retrieve', args: [id] })
+      return { id, invoice_settings: { default_payment_method: stripeCustomerPaymentMethod } }
     },
   }
   subscriptionItems = {
@@ -564,7 +577,10 @@ beforeEach(() => {
   stripeSubRetrieveImpl = null
   stripeInvoicesPayImpl = null
   stripeInvoiceItemsCreateImpl = null
+  stripeSubPaymentMethod = 'pm_test'
+  stripeCustomerPaymentMethod = null
   process.env.STRIPE_SECRET_KEY = 'sk_test_mock'
+  billing?.clearOverageEligibilityCache?.()
 })
 
 // Helper to build a wallet row in the store.
@@ -855,6 +871,8 @@ describe('hasBalance', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, dailyUsedThisMonthUsd: 30, overageAccumulatedUsd: 5,
       overageEnabled: true, overageHardLimitUsd: 50,
+      // The first block is prepaid (§E); this is about the cap after it.
+      overagePaidBlocks: 1,
     })
     expect(await billing.hasBalance('ws-1', 20)).toBe(true)
   })
@@ -876,6 +894,7 @@ describe('hasBalance', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, dailyUsedThisMonthUsd: 30, overageAccumulatedUsd: 999, overageBilledUsd: 999,
       overageEnabled: true, overageHardLimitUsd: null,
+      overagePaidBlocks: 1,
     })
     expect(await billing.hasBalance('ws-1', 1000)).toBe(true)
   })
@@ -991,6 +1010,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0.1, monthlyIncludedUsd: 1,
       overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       // Windows full so the charge has to fall through to overage.
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
@@ -1018,6 +1038,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 9.98,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
     })
@@ -1072,6 +1093,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 10,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       // Windows must be full for the overage branch to be reached at all.
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
@@ -1197,8 +1219,9 @@ describe('consumeUsage', () => {
     expect(res.success).toBe(true)
     expect(res.source).toBe('overage')
     const w = walletByWs.get('ws-1')
-    // Prior accumulation/billed zeroed on the boundary, then 0.1 charged.
-    expect(w.overageBilledUsd).toBe(0)
+    // $5 of the $100 billed was usage; the other $95 was paid ahead of use and
+    // rolls into the new period as credit (§E), then 0.1 accrues on top.
+    expect(w.overageBilledUsd).toBe(95)
     expect(w.overageAccumulatedUsd).toBeCloseTo(0.1)
   })
 
@@ -1358,7 +1381,10 @@ describe('consumeUsage Shogo credit', () => {
 
   test('spends Shogo credit after the windows are full and before overage', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    seedWallet('ws-1', {
+      ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
+    })
     const grant = seedCredit('ws-1', 2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
@@ -1375,7 +1401,10 @@ describe('consumeUsage Shogo credit', () => {
 
   test('splits a charge: the credit remainder pays first, overage meters the rest', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    seedWallet('ws-1', {
+      ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
+    })
     const grant = seedCredit('ws-1', 0.2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
@@ -1756,16 +1785,17 @@ describe('reconcileOutstandingOverage', () => {
     expect(stripeCalls.find((c) => c.method === 'invoices.retrieve')).toBeUndefined()
   })
 
-  test('releases on void, leaves open invoices paused', async () => {
+  test('keeps the hold on a void invoice and leaves open invoices paused', async () => {
     seedWallet('ws-rc2', { overageOutstandingInvoiceId: 'in_8', overageOutstandingUsd: 25, overagePaidBlocks: 2 })
     stripeInvoiceRetrieveStatus = 'open'
     expect(await billing.reconcileOutstandingOverage('ws-rc2', 'in_8')).toBe(false)
     expect(walletByWs.get('ws-rc2').overageOutstandingInvoiceId).toBe('in_8')
 
+    // SHO-694: a default no longer lifts the hold — only a super-admin can.
     seedWallet('ws-rc3', { overageOutstandingInvoiceId: 'in_7', overageOutstandingUsd: 25, overagePaidBlocks: 2 })
     stripeInvoiceRetrieveStatus = 'void'
-    expect(await billing.reconcileOutstandingOverage('ws-rc3', 'in_7')).toBe(true)
-    expect(walletByWs.get('ws-rc3').overageOutstandingInvoiceId).toBeNull()
+    expect(await billing.reconcileOutstandingOverage('ws-rc3', 'in_7')).toBe(false)
+    expect(walletByWs.get('ws-rc3').overageOutstandingInvoiceId).toBe('in_7')
     expect(walletByWs.get('ws-rc3').overagePaidBlocks).toBe(2)
     stripeInvoiceRetrieveStatus = 'open'
   })

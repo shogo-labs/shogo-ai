@@ -111,7 +111,7 @@ async function runModel(
  * agent's reply), so without a cap one pasted file becomes a 240k-token call
  * on Shogo's account.
  */
-export const MAX_TITLE_PROMPT_CHARS = 32_000
+export const MAX_TITLE_PROMPT_CHARS = 10_000
 
 /** Keep the head and tail of an over-long prompt, with a marker between them. */
 export function capTitlePrompt(prompt: string, max: number = MAX_TITLE_PROMPT_CHARS): string {

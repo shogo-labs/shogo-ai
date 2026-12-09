@@ -36,6 +36,7 @@ import {
 import {
   FUNNEL_ATTRIBUTION_COOKIE,
   deserializeFunnelAttribution,
+  normalizeFunnelAttribution,
   type FunnelAttribution,
 } from '../../../../packages/shared-app/src/funnel-attribution'
 
@@ -339,6 +340,8 @@ export async function checkoutAttributionMetadata(
         posthogDistinctId: true,
         utmSource: true,
         utmCampaign: true,
+        utmContent: true,
+        utmTerm: true,
         sourceTag: true,
       },
     })
@@ -359,11 +362,49 @@ export async function checkoutAttributionMetadata(
     if (row.posthogDistinctId) out.phDid = clipMetadataValue(row.posthogDistinctId)
     if (row.utmSource) out.utmSource = clipMetadataValue(row.utmSource)
     if (row.utmCampaign) out.utmCampaign = clipMetadataValue(row.utmCampaign)
+    // utm_content is the ad; utm_term is the landing-page arm inside a campaign.
+    if (row.utmContent) out.utmContent = clipMetadataValue(row.utmContent)
+    if (row.utmTerm) out.utmTerm = clipMetadataValue(row.utmTerm)
     if (row.sourceTag) out.sourceTag = clipMetadataValue(row.sourceTag)
     return out
   } catch (error: any) {
     console.warn('[Attribution] checkout attribution metadata failed:', error?.message ?? error)
     return {}
+  }
+}
+
+export type FunnelClaimResult = 'recorded' | 'kept' | 'invalid'
+
+/**
+ * Record a funnel claim for an account that is already signed in.
+ *
+ * `recordSignupAttribution` reads the claim cookie only when the account is
+ * created, so anyone who opens a funnel claim link while they already have an
+ * account (or whose sign-up request did not carry the cookie) was never
+ * credited to the funnel. The client posts the claim once it is signed in.
+ *
+ * First claim wins, matching the cookie: a row that already names a run is
+ * left alone. The payload is validated with the same rules as the cookie and
+ * is analytics-only; it never grants a plan or a trial.
+ */
+export async function recordFunnelClaim(userId: string, value: unknown): Promise<FunnelClaimResult> {
+  const claim = normalizeFunnelAttribution(value)
+  if (!claim) return 'invalid'
+  const data = { funnel: claim.funnel, funnelRunId: claim.runId, funnelPhDid: claim.phDid ?? null }
+
+  const updated = await prisma.signupAttribution.updateMany({ where: { userId, funnelRunId: null }, data })
+  if (updated.count > 0) return 'recorded'
+
+  // Accounts created before attribution existed have no row at all.
+  const existing = await prisma.signupAttribution.findUnique({ where: { userId }, select: { id: true } })
+  if (existing) return 'kept'
+  try {
+    await prisma.signupAttribution.create({ data: { userId, ...data } })
+    return 'recorded'
+  } catch (error: any) {
+    // A concurrent sign-up write created the row first; it owns the claim now.
+    if (error?.code === 'P2002') return 'kept'
+    throw error
   }
 }
 
