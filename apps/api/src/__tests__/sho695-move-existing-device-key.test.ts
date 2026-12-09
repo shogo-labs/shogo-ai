@@ -287,6 +287,97 @@ describe('SHO-695 §A: a device key may land a move in a workspace its user admi
   })
 })
 
+describe('SHO-695 §A: the widening reaches the receiving side only', () => {
+  // Security review of the first cut: the exception sat in the single
+  // `authorize()` every route uses, and `workspace:move` is also what `/serve/*`
+  // and `/:moveId/*` ask for — so a device key taken from one laptop could
+  // stream, read and edit every workspace its user administers. A desktop →
+  // cloud move only calls the *destination* for `/targets/describe` and
+  // `/receive/*`; the source side runs on the desktop's own local API. These
+  // are the routes that must stay pinned.
+  test('/serve/* — the reading side — is closed to the key in B', async () => {
+    const records = await call('/api/workspace-moves/serve/records', deviceKey(), {
+      workspaceId: TARGET,
+      moveId: 'move-sho695',
+      targetWorkspaceId: KEY_WORKSPACE,
+      selection: { mode: 'all' },
+    })
+    expect(records.status).toBe(403)
+
+    const raw = await call(
+      `/api/workspace-moves/serve/files/raw?workspaceId=${TARGET}&projectId=p-sho695-existing&path=.env`,
+      deviceKey(),
+    )
+    expect(raw.status).toBe(403)
+
+    const manifest = await call('/api/workspace-moves/serve/files/manifest', deviceKey(), {
+      workspaceId: TARGET,
+      projectId: 'p-sho695-existing',
+    })
+    expect(manifest.status).toBe(403)
+
+    const servePlan = await call('/api/workspace-moves/serve/plan', deviceKey(), {
+      workspaceId: TARGET,
+      selection: { mode: 'all' },
+    })
+    expect(servePlan.status).toBe(403)
+  })
+
+  test('/serve/moved and /serve/enabled cannot change state in B', async () => {
+    const moved = await call('/api/workspace-moves/serve/moved', deviceKey(), {
+      workspaceId: TARGET,
+      targetWorkspaceId: KEY_WORKSPACE,
+      projectIds: ['p-sho695-existing'],
+    })
+    expect(moved.status).toBe(403)
+
+    const enabled = await call('/api/workspace-moves/serve/enabled', deviceKey(), {
+      workspaceId: TARGET,
+      kind: 'project',
+      ids: ['p-sho695-existing'],
+      enabled: false,
+    })
+    expect(enabled.status).toBe(403)
+
+    // The 403 is the assertion, but the effect it guards is the point.
+    const project = await prisma.project.findUnique({ where: { id: 'p-sho695-existing' } })
+    expect((project as any)?.movedToWorkspaceId ?? null).toBeNull()
+  })
+
+  test('the driver routes of B stay closed to it too', async () => {
+    expect((await call(`/api/workspace-moves/options?workspaceId=${TARGET}`, deviceKey())).status).toBe(403)
+    expect((await call(`/api/workspace-moves?workspaceId=${TARGET}`, deviceKey())).status).toBe(403)
+    expect(
+      (
+        await call('/api/workspace-moves/plan', deviceKey(), {
+          workspaceId: TARGET,
+          direction: 'desktop_to_cloud',
+          selection: { mode: 'all' },
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await call('/api/workspace-moves', deviceKey(), {
+          workspaceId: TARGET,
+          direction: 'desktop_to_cloud',
+          selection: { mode: 'all' },
+        })
+      ).status,
+    ).toBe(403)
+  })
+
+  test('and it still works on its own workspace — the exception did not turn into a lockout', async () => {
+    const options = await call(`/api/workspace-moves/options?workspaceId=${KEY_WORKSPACE}`, deviceKey())
+    expect(options.status).toBe(200)
+    const pinned = await call('/api/workspace-moves/serve/plan', deviceKey(), {
+      workspaceId: KEY_WORKSPACE,
+      selection: { mode: 'all' },
+    })
+    expect(pinned.status).toBe(200)
+  })
+})
+
 describe('SHO-695 §B: the tier number is an allowance, not a wall', () => {
   test('a target past its allowance but able to pay is described with no hard cap', async () => {
     const res = await call('/api/workspace-moves/targets/describe', deviceKey(), { workspaceId: TARGET, neededBytes: 36 * 1024 * 1024 })

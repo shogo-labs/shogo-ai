@@ -98,20 +98,36 @@ async function pinMoveToHomeRegion(c: any, workspaceId: string, body?: unknown) 
 export function workspaceMoveRoutes(): Hono {
   const app = new Hono()
 
-  const authorize = async (c: any, workspaceId: string) => {
+  const authorize = async (c: any, workspaceId: string, receiving = false) => {
     if (!workspaceId) return { ok: false as const, response: errorResponse(c, 400, 'workspace_required', 'A workspace id is required.') }
     const principal = principalOf(c)
-    // The driver is a desktop, and its credential is the device key minted in
-    // the workspace it last signed in to — not the destination. Every route here
-    // is the move surface and asks for `workspace:move` (SHO-695), so the key may
-    // reach a workspace its user owns or administers; nothing else widens.
-    const access = await loadAccess(principal, { workspaceId }, undefined, {
-      deviceKeyCrossWorkspaceAction: 'workspace:move',
-    })
+    const access = await loadAccess(
+      principal,
+      { workspaceId },
+      undefined,
+      // Only the receiving side widens (SHO-695). A desktop drives a move with
+      // the device key minted in the workspace it last signed in to, which is
+      // never the destination, so `deviceKeyMayMoveInto` has to apply where the
+      // other side answers. It must not apply anywhere else: `/serve/*` and
+      // `/:moveId/*` run at the source, which the driver reaches through its own
+      // local API, so widening them let one laptop's key read and change every
+      // workspace its user administers.
+      receiving ? { deviceKeyCrossWorkspaceAction: 'workspace:move' } : undefined,
+    )
     const decision = await decide(access, 'workspace:move', principal, `${c.req.method} ${c.req.path}`)
     if (!decision.ok) return { ok: false as const, response: denialResponse(c, decision) }
     return { ok: true as const, access: decision.access, principal }
   }
+
+  /**
+   * The receiving side only: `/targets/describe` and `/receive/*`.
+   *
+   * Those are the calls a move makes on the *destination's* instance. Everything
+   * else — the source's `/serve/*`, `/options`, `/plan`, `POST /`, `GET /` and
+   * `/:moveId/*` — keeps the plain `authorize`, so a device key stays pinned to
+   * the workspace it was minted in there.
+   */
+  const authorizeReceive = (c: any, workspaceId: string) => authorize(c, workspaceId, true)
 
   // ─── Driver ─────────────────────────────────────────────────────────
 
@@ -201,7 +217,7 @@ export function workspaceMoveRoutes(): Hono {
     const workspaceId = String(body.workspaceId ?? '')
     const pinned = await pinMoveToHomeRegion(c, workspaceId, body)
     if (pinned) return pinned
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     try {
       const snapshot = await describeTargetWorkspace(prisma, {
@@ -523,7 +539,7 @@ export function workspaceMoveRoutes(): Hono {
   app.post('/receive/records', async (c) => {
     const body = await c.req.json().catch(() => ({}))
     const workspaceId = String(body.workspaceId ?? '')
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     const model = String(body.model ?? '')
     const rows = Array.isArray(body.rows) ? body.rows : []
@@ -540,7 +556,7 @@ export function workspaceMoveRoutes(): Hono {
     const workspaceId = String(body.workspaceId ?? '')
     const pinned = await pinMoveToHomeRegion(c, workspaceId, body)
     if (pinned) return pinned
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     const projectId = String(body.projectId ?? '')
     try {
@@ -556,7 +572,7 @@ export function workspaceMoveRoutes(): Hono {
     const workspaceId = c.req.query('workspaceId') ?? ''
     const pinned = await pinMoveToHomeRegion(c, workspaceId)
     if (pinned) return pinned
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     const projectId = c.req.query('projectId') ?? ''
     const relPath = c.req.query('path') ?? ''
@@ -578,7 +594,7 @@ export function workspaceMoveRoutes(): Hono {
     const workspaceId = String(body.workspaceId ?? '')
     const pinned = await pinMoveToHomeRegion(c, workspaceId, body)
     if (pinned) return pinned
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     const projectId = String(body.projectId ?? '')
     try {
@@ -592,7 +608,7 @@ export function workspaceMoveRoutes(): Hono {
   app.post('/receive/enabled', async (c) => {
     const body = await c.req.json().catch(() => ({}))
     const workspaceId = String(body.workspaceId ?? '')
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     await setEnabledAtTarget(prisma, {
       workspaceId,
@@ -606,7 +622,7 @@ export function workspaceMoveRoutes(): Hono {
   app.post('/receive/relink', async (c) => {
     const body = await c.req.json().catch(() => ({}))
     const workspaceId = String(body.workspaceId ?? '')
-    const auth = await authorize(c, workspaceId)
+    const auth = await authorizeReceive(c, workspaceId)
     if (!auth.ok) return auth.response
     try {
       const projectId = String(body.projectId ?? '')
