@@ -84,7 +84,7 @@ beforeEach(() => {
       seats: 3,
       status: 'active',
       billingInterval: 'annual',
-      currentPeriodEnd: new Date('2027-12-03T00:00:00Z'),
+      currentPeriodEnd: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
     },
   ]
   events = []
