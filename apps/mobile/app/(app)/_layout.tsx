@@ -41,7 +41,7 @@ import {
   getPendingSignupAttribution,
   shouldRecordSignupAttribution,
 } from "../../lib/attribution";
-import { trackSignUp, trackLogin } from "../../lib/tracking";
+import { trackSignUp, trackLogin, isNewAccount } from "../../lib/tracking";
 import { clearCometTokenCookie, consumeNewSignupEvent, markNewSignup } from "../../lib/cometly";
 import { usePostHogIdentify, usePostHogSafe } from "../../contexts/posthog";
 import { DomainProvider, useWorkspaceCollection } from "../../contexts/domain";
@@ -496,10 +496,7 @@ function AppLayoutInner() {
       const pending = sessionStorage.getItem("oauth_pending");
       if (pending) {
         sessionStorage.removeItem("oauth_pending");
-        const accountAge = user.createdAt
-          ? Date.now() - new Date(user.createdAt).getTime()
-          : Infinity;
-        if (accountAge < 60_000) {
+        if (isNewAccount(user.createdAt)) {
           trackSignUp(pending as "google", user.id);
           // A brand-new Google account: the Cometly `custom_event_2` below is
           // this page's.
