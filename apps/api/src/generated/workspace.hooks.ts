@@ -91,7 +91,12 @@ async function validateChildWorkspaceCreation(
  */
 export interface HookResult<T = any> {
   ok: boolean
-  error?: { code: string; message: string }
+  /**
+   * `status` is the HTTP status the generated route answers with. Set it when
+   * the rejection is not the generic 400 — e.g. 409 for a conflict the hook
+   * owns, 502 for a dependency that refused.
+   */
+  error?: { code: string; message: string; status?: number }
   data?: T
 }
 
@@ -400,6 +405,57 @@ export const workspaceHooks: WorkspaceHooks = {
             ? "Only workspace owners can delete workspaces"
             : "Access denied to this workspace",
         },
+      }
+    }
+
+    // Billing first (SHO-688): the Stripe subscriptions behind this workspace's
+    // own `subscriptions` / `instance_subscriptions` / `course_enrollments` /
+    // marketplace-install rows keep renewing after the cascade drops them, with
+    // no workspace to bill. Cancel them while the rows still resolve, and bill
+    // the final overage the webhook can no longer see.
+    //
+    // Unlike the bucket purge below, this **fails closed**: if a cancel fails —
+    // or Stripe is not configured and a live subscription exists — nothing is
+    // deleted and the client gets the reason. Money is involved.
+    {
+      const {
+        cancelWorkspaceSubscriptionsForDeletion,
+        billingCancelFailedMessage,
+        blockedMessage,
+      } = await import('../services/workspace-billing-teardown.service')
+      const billingService = await import('../services/billing.service')
+      const teardown = await cancelWorkspaceSubscriptionsForDeletion(id, {
+        prisma: ctx.prisma,
+        chargeOverage: (workspaceId, reason) => billingService.chargeOverage(workspaceId, reason),
+      })
+      if (teardown.blocked.length > 0) {
+        return {
+          ok: false,
+          error: { code: 'billing_active', message: blockedMessage(teardown.blocked), status: 409 },
+        }
+      }
+      if (teardown.failed.length > 0) {
+        console.error('[workspace.beforeDelete] billing cancel failed', {
+          workspaceId: id,
+          failed: teardown.failed.map((failure) => ({
+            subscriptionId: failure.subscription.stripeSubscriptionId,
+            kind: failure.subscription.kind,
+            message: failure.message,
+          })),
+        })
+        return {
+          ok: false,
+          error: {
+            code: 'billing_cancel_failed',
+            message: billingCancelFailedMessage(teardown.failed),
+            status: 502,
+          },
+        }
+      }
+      if (teardown.canceled.length > 0) {
+        console.log(
+          `[workspace.beforeDelete] canceled ${teardown.canceled.length} Stripe subscription(s) for ${id}`,
+        )
       }
     }
 
