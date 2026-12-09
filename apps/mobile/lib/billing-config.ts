@@ -208,6 +208,12 @@ export function buildCloudBillingUrls(
 export interface UsageOverageContext {
   enabled: boolean
   /**
+   * Why overage is blocked (SHO-694), from the server's
+   * `overageBlockedReason` — `trialing`, `subscription_not_active`,
+   * `no_paid_invoice`, `no_payment_method` or `unpaid_overage_invoice`.
+   */
+  reason?: OverageBlockedReason | null
+  /**
    * Whether overage will actually apply right now (`enabled && paidTier`
    * server-side). Omit/`undefined` is treated as `true` (legacy callers that
    * haven't been updated to pass it yet). Pass `false` when the user turned
@@ -217,6 +223,40 @@ export interface UsageOverageContext {
    */
   active?: boolean
   accumulatedUsd?: number
+}
+
+/**
+ * Why a paid workspace cannot spend overage right now (SHO-694). Mirrors the
+ * API's `OverageBlockedReason`; the server is the source of truth for which one
+ * applies.
+ */
+export type OverageBlockedReason =
+  | 'trialing'
+  | 'subscription_not_active'
+  | 'no_paid_invoice'
+  | 'no_payment_method'
+  | 'unpaid_overage_invoice'
+
+/**
+ * One line explaining why on-demand usage is off. Shown next to the on-demand
+ * control whenever the server reports a blocked reason, and reused as the
+ * at-limit notice so both screens say the same thing.
+ */
+export function overageBlockedMessage(reason: OverageBlockedReason | null | undefined): string {
+  switch (reason) {
+    case 'trialing':
+      return 'On-demand usage starts once your trial ends and your first payment clears.'
+    case 'subscription_not_active':
+      return 'On-demand usage needs an active paid subscription. Reactivate your plan to switch it on.'
+    case 'no_paid_invoice':
+      return 'On-demand usage starts after your first payment. Add or verify a payment method to enable it now.'
+    case 'no_payment_method':
+      return 'Add a payment method in Billing to enable on-demand usage.'
+    case 'unpaid_overage_invoice':
+      return 'Your latest on-demand usage charge has not been paid. Pay the open invoice to keep using on-demand usage.'
+    default:
+      return 'On-demand usage needs an active paid plan with a payment method on file.'
+  }
 }
 
 /** A user-facing notice shown when a usage window is exhausted. */
@@ -240,9 +280,13 @@ export function getUsageLimitNotice(opts: {
   if (!opts.atLimit) return null
 
   if (opts.overage?.enabled && opts.overage.active === false) {
+    // A reported reason is a paid plan that cannot be billed yet (SHO-694); no
+    // reason means the entitlement itself lapsed.
     return {
       tone: 'expired',
-      text: 'Limit reached — your on-demand billing entitlement has expired. Reactivate your subscription or license to continue.',
+      text: opts.overage.reason
+        ? `Limit reached. ${overageBlockedMessage(opts.overage.reason)}`
+        : 'Limit reached — your on-demand billing entitlement has expired. Reactivate your subscription or license to continue.',
     }
   }
 

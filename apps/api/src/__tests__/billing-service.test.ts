@@ -496,6 +496,9 @@ let stripeSubRetrieveImpl: ((id: string) => any) | null = null
 let stripeInvoicesPayImpl: ((id: string) => any) | null = null
 let stripeInvoiceItemsCreateImpl: ((args: any) => any) | null = null
 let stripeInvoiceRetrieveStatus = 'open'
+/** Card on file as `resolveDefaultPaymentMethod` reads it (SHO-694). */
+let stripeSubPaymentMethod: string | null = 'pm_test'
+let stripeCustomerPaymentMethod: string | null = null
 
 class FakeStripe {
   constructor(public key: string, public opts?: any) {}
@@ -504,7 +507,17 @@ class FakeStripe {
       stripeCalls.push({ method: 'subscriptions.retrieve', args: [id] })
       return stripeSubRetrieveImpl
         ? stripeSubRetrieveImpl(id)
-        : { id, items: { data: [{ id: 'si_1', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] } }
+        : {
+            id,
+            default_payment_method: stripeSubPaymentMethod,
+            items: { data: [{ id: 'si_1', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] },
+          }
+    },
+  }
+  customers = {
+    retrieve: async (id: string) => {
+      stripeCalls.push({ method: 'customers.retrieve', args: [id] })
+      return { id, invoice_settings: { default_payment_method: stripeCustomerPaymentMethod } }
     },
   }
   subscriptionItems = {
@@ -564,7 +577,10 @@ beforeEach(() => {
   stripeSubRetrieveImpl = null
   stripeInvoicesPayImpl = null
   stripeInvoiceItemsCreateImpl = null
+  stripeSubPaymentMethod = 'pm_test'
+  stripeCustomerPaymentMethod = null
   process.env.STRIPE_SECRET_KEY = 'sk_test_mock'
+  billing?.clearOverageEligibilityCache?.()
 })
 
 // Helper to build a wallet row in the store.
@@ -1756,16 +1772,17 @@ describe('reconcileOutstandingOverage', () => {
     expect(stripeCalls.find((c) => c.method === 'invoices.retrieve')).toBeUndefined()
   })
 
-  test('releases on void, leaves open invoices paused', async () => {
+  test('keeps the hold on a void invoice and leaves open invoices paused', async () => {
     seedWallet('ws-rc2', { overageOutstandingInvoiceId: 'in_8', overageOutstandingUsd: 25, overagePaidBlocks: 2 })
     stripeInvoiceRetrieveStatus = 'open'
     expect(await billing.reconcileOutstandingOverage('ws-rc2', 'in_8')).toBe(false)
     expect(walletByWs.get('ws-rc2').overageOutstandingInvoiceId).toBe('in_8')
 
+    // SHO-694: a default no longer lifts the hold — only a super-admin can.
     seedWallet('ws-rc3', { overageOutstandingInvoiceId: 'in_7', overageOutstandingUsd: 25, overagePaidBlocks: 2 })
     stripeInvoiceRetrieveStatus = 'void'
-    expect(await billing.reconcileOutstandingOverage('ws-rc3', 'in_7')).toBe(true)
-    expect(walletByWs.get('ws-rc3').overageOutstandingInvoiceId).toBeNull()
+    expect(await billing.reconcileOutstandingOverage('ws-rc3', 'in_7')).toBe(false)
+    expect(walletByWs.get('ws-rc3').overageOutstandingInvoiceId).toBe('in_7')
     expect(walletByWs.get('ws-rc3').overagePaidBlocks).toBe(2)
     stripeInvoiceRetrieveStatus = 'open'
   })

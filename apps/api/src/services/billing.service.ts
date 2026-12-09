@@ -42,7 +42,13 @@ import { getOveragePriceConfig } from '../config/stripe-prices';
 import type { BilledUsageActionType } from '../config/usage-action-types';
 import { RAW_REGION_ID, PRIMARY_REGION, getPeer } from '../lib/region';
 import { callPeerInternal } from '../lib/region-peer-proxy';
-import { usageLimitErrorPayload, type BalanceCheck, type UsageBlockReason } from './usage-limits';
+import {
+  overageBlockedReasonMessage,
+  usageLimitErrorPayload,
+  type BalanceCheck,
+  type OverageBlockedReason,
+  type UsageBlockReason,
+} from './usage-limits';
 import { getBillingWorkspaceTrustHold, SIGNUP_TRUST_MESSAGES } from '../lib/signup-trust';
 import { recordLocalUsage } from './billing-local';
 import { invalidateAnalyticsCache } from '../lib/analytics-cache';
@@ -54,7 +60,7 @@ import {
   spendShogoCredit,
   type ShogoCreditSource,
 } from './shogo-credit.service';
-export { usageLimitErrorPayload, type BalanceCheck, type UsageBlockReason };
+export { usageLimitErrorPayload, overageBlockedReasonMessage, type BalanceCheck, type UsageBlockReason, type OverageBlockedReason };
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
 
 /**
@@ -813,13 +819,122 @@ export interface UsageWindowSnapshot {
   resetsAt: Date | null
 }
 
+/** How long a payment-method-on-file answer is trusted before asking Stripe again. */
+const OVERAGE_PAYMENT_METHOD_TTL_MS = 10 * 60 * 1000
+const overagePaymentMethodCache = new Map<string, { at: number; paymentMethodId: string | null }>()
+
+/** Test/ops seam: forget cached payment-method answers. */
+export function clearOverageEligibilityCache(): void {
+  overagePaymentMethodCache.clear()
+}
+
+/** Whether a workspace may spend overage right now, and why not when it may not. */
+export interface OverageEligibility {
+  eligible: boolean
+  reason: OverageBlockedReason | null
+}
+
+/**
+ * The card on file, asked of Stripe at most once per billing workspace per
+ * {@link OVERAGE_PAYMENT_METHOD_TTL_MS}. Only called from
+ * `evaluateOverageEligibility`, i.e. when a decision actually depends on it, so
+ * ordinary requests and windowed usage never make a Stripe call.
+ */
+async function resolvePaymentMethodOnFile(
+  billingWorkspaceId: string,
+  sub: { stripeCustomerId: string; stripeSubscriptionId: string },
+  now: Date,
+): Promise<string | null> {
+  const cached = overagePaymentMethodCache.get(billingWorkspaceId)
+  if (cached && now.getTime() - cached.at < OVERAGE_PAYMENT_METHOD_TTL_MS) {
+    return cached.paymentMethodId
+  }
+
+  const stripeKey = process.env.STRIPE_SECRET_KEY
+  if (!stripeKey) {
+    // Nothing to bill against, so overage stays off. Not cached: once Stripe is
+    // configured the very next check must be able to succeed.
+    console.warn(`[billing] STRIPE_SECRET_KEY unset; treating ${billingWorkspaceId} as having no payment method`)
+    return null
+  }
+
+  let paymentMethodId: string | null = null
+  try {
+    const { default: Stripe } = await import('stripe') as unknown as {
+      default: new (key: string, opts?: unknown) => any
+    }
+    paymentMethodId = await resolveDefaultPaymentMethod(new Stripe(stripeKey), sub)
+  } catch (err: any) {
+    // Fail closed: an unreachable Stripe is not a card on file.
+    console.warn('[billing] payment method lookup failed; overage stays off:', err?.message ?? err)
+    paymentMethodId = null
+  }
+  overagePaymentMethodCache.set(billingWorkspaceId, { at: now.getTime(), paymentMethodId })
+  return paymentMethodId
+}
+
+/**
+ * The single predicate behind every overage decision (SHO-694). A workspace
+ * with a Stripe subscription may spend overage only when the subscription is
+ * `active` (a trial's first invoice is $0 — it must not front a real charge),
+ * the card has paid a real invoice (`firstPaidAt`), a payment method is on
+ * file, and no overage block is invoiced but unpaid.
+ *
+ * No subscription at all (a grant-only paid workspace, or the free tier) keeps
+ * today's behaviour: grant-only overage is already capped at
+ * `GRANT_ONLY_OVERAGE_HARD_LIMIT_USD`, and the free tier never reaches overage
+ * because `paidTier` gates it first.
+ */
+async function evaluateOverageEligibility(
+  billingWorkspaceId: string,
+  wallet: { overageOutstandingInvoiceId: string | null } | null,
+  now: Date,
+): Promise<OverageEligibility> {
+  if (localModeNow()) return { eligible: true, reason: null }
+
+  const sub = await prisma.subscription.findFirst({
+    where: { workspaceId: billingWorkspaceId },
+    orderBy: { createdAt: 'desc' },
+    select: { status: true, firstPaidAt: true, stripeCustomerId: true, stripeSubscriptionId: true },
+  })
+  if (!sub) return { eligible: true, reason: null }
+  // An unpaid block is the user's most actionable refusal: pay it. Checked
+  // first so a workspace that defaulted is told to pay, not to re-subscribe.
+  if (wallet?.overageOutstandingInvoiceId) return { eligible: false, reason: 'unpaid_overage_invoice' }
+  if (sub.status !== 'active') {
+    return { eligible: false, reason: sub.status === 'trialing' ? 'trialing' : 'subscription_not_active' }
+  }
+  if (sub.firstPaidAt == null) return { eligible: false, reason: 'no_paid_invoice' }
+  if (!await resolvePaymentMethodOnFile(billingWorkspaceId, sub, now)) {
+    return { eligible: false, reason: 'no_payment_method' }
+  }
+  return { eligible: true, reason: null }
+}
+
+/**
+ * Public form of {@link evaluateOverageEligibility} for callers that hold only a
+ * workspace id (the usage gate, the toggle route, the plan payload).
+ */
+export async function resolveOverageEligibility(
+  workspaceId: string,
+  now: Date = new Date(),
+): Promise<OverageEligibility> {
+  const billingWorkspaceId = await resolveBillingWorkspaceId(workspaceId)
+  const wallet = await prisma.usageWallet.findUnique({
+    where: { workspaceId: billingWorkspaceId },
+    select: { overageOutstandingInvoiceId: true },
+  })
+  return evaluateOverageEligibility(billingWorkspaceId, wallet, now)
+}
+
 /**
  * On-demand ("overage") usage status for a workspace, resolved the same
  * way `checkUsageBalance` gates a request. Callers that only read
  * `usage_wallets.overageEnabled` directly (e.g. the workspace-plan API)
- * report a stale "on" state once the paid entitlement backing it lapses —
- * see `resolveEffectivePlan`'s `paidTier` doc comment. Use this instead so
- * the client shows the same on/off state the backend actually enforces.
+ * report a stale "on" state once the paid entitlement backing it lapses or
+ * the account cannot be billed — see `resolveEffectivePlan`'s `paidTier` doc
+ * comment. Use this instead so the client shows the same on/off state the
+ * backend actually enforces.
  */
 export async function getOverageStatus(
   workspaceId: string,
@@ -830,25 +945,31 @@ export async function getOverageStatus(
   /** Whether the workspace currently has a live paid entitlement (active
    * Stripe subscription or unexpired paid-tier grant) backing overage. */
   paidTier: boolean
-  /** Whether the card has paid a real invoice. A trialing subscription is a
-   * paid tier but has never been charged, so overage is not trusted yet. */
-  overageTrusted: boolean
-  /** `overageEnabled && paidTier && overageTrusted` — whether overage will
+  /** `overageEnabled && paidTier && eligible` — whether overage will
    * actually apply the next time a rolling window is exhausted. This is the
    * value the UI should treat as "is on-demand usage on". */
   overageActive: boolean
+  /** Why a paid workspace cannot spend overage right now, or `null`. */
+  overageBlockedReason: OverageBlockedReason | null
+  /** Stripe's hosted page for the unpaid block holding overage, if any. */
+  overageOutstandingInvoiceUrl: string | null
 }> {
   const billingWorkspaceId = await resolveBillingWorkspaceId(workspaceId)
-  const [wallet, { paidTier, overageTrusted }] = await Promise.all([
-    prisma.usageWallet.findUnique({ where: { workspaceId: billingWorkspaceId } }),
+  const [wallet, { paidTier }] = await Promise.all([
+    prisma.usageWallet.findUnique({
+      where: { workspaceId: billingWorkspaceId },
+      select: { overageEnabled: true, overageOutstandingInvoiceId: true, overageOutstandingInvoiceUrl: true },
+    }),
     resolveEffectivePlan(prisma, billingWorkspaceId, now),
   ])
   const overageEnabled = wallet?.overageEnabled ?? false
+  const eligibility = await evaluateOverageEligibility(billingWorkspaceId, wallet, now)
   return {
     overageEnabled,
     paidTier,
-    overageTrusted,
-    overageActive: overageEnabled && paidTier && overageTrusted,
+    overageActive: overageEnabled && paidTier && eligibility.eligible,
+    overageBlockedReason: paidTier ? eligibility.reason : null,
+    overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
   }
 }
 
@@ -1022,7 +1143,7 @@ export async function checkUsageBalance(
     now,
     wallet,
   });
-  const { limits, paidTier, overageTrusted, counters, scope, seat } = meter;
+  const { limits, paidTier, counters, scope, seat } = meter;
 
   // Uncapped plan (enterprise): always has balance.
   if (limits == null) return { ok: true };
@@ -1091,17 +1212,19 @@ export async function checkUsageBalance(
     healStaleOverageFlag(billingWorkspaceId);
     return refuseSpend('entitlement_expired');
   }
-  // A trialing subscription is a paid tier but its card has never been charged
-  // (a trial's first invoice is $0). Do not let overage become the first real
-  // charge on that card — the fraud trials of Nov 2026 all failed there. The
-  // user's `overageEnabled` setting is left alone: it switches on by itself
-  // once `firstPaidAt` is set by the first paid invoice.
-  if (!overageTrusted) return refuseSpend('overage_requires_payment');
-  if (wallet.overageOutstandingInvoiceId) {
-    reconcileOutstandingOverage(billingWorkspaceId, wallet.overageOutstandingInvoiceId).catch((err) =>
-      console.error('[billing] failed to reconcile outstanding overage invoice:', err),
-    )
-    return refuse('overage_payment_pending');
+  // Overage is a paid-account feature (SHO-694): an active subscription that
+  // has actually paid an invoice, a card on file, and no unpaid block. A trial
+  // must never front its first real charge. The user's `overageEnabled` setting
+  // is left alone: it switches on by itself once the account is eligible.
+  const eligibility = await evaluateOverageEligibility(billingWorkspaceId, wallet, now);
+  if (!eligibility.eligible) {
+    if (eligibility.reason === 'unpaid_overage_invoice') {
+      reconcileOutstandingOverage(billingWorkspaceId, wallet.overageOutstandingInvoiceId!).catch((err) =>
+        console.error('[billing] failed to reconcile outstanding overage invoice:', err),
+      )
+      return refuse('overage_payment_pending');
+    }
+    return refuseSpend('overage_requires_paid_plan');
   }
   if (wallet.overageAccumulatedUsd - wallet.overageBilledUsd >= overageBlockUsd(wallet.overagePaidBlocks)) {
     // A full block is unbilled — normally the charge is already in flight
@@ -1275,6 +1398,7 @@ type WalletProvisionOp =
   | { op: 'setUsageBasedPricing'; overageEnabled: boolean; overageHardLimitUsd: number | null }
   | { op: 'markOverageInvoicePaid'; invoiceId: string; invoiceUrl?: string }
   | { op: 'releaseOverageInvoice'; invoiceId: string }
+  | { op: 'setOverageHold'; invoiceId: string; amountUsd: number; invoiceUrl: string | null }
   | { op: 'chargeOverage'; reason: OverageChargeReason }
 
 /**
@@ -1622,7 +1746,7 @@ async function _consumeUsageTransaction(
       now,
       wallet,
     })
-    const { limits, paidTier, overageTrusted, seat, counters, scope } = meter
+    const { limits, paidTier, seat, counters, scope } = meter
 
     // A held signup gets no free allowance (SHO-416). Paid tiers are never
     // held, so this only ever refuses the free windows and Shogo credit.
@@ -1729,7 +1853,13 @@ async function _consumeUsageTransaction(
           params.shogoCreditMaxUsd ?? Number.POSITIVE_INFINITY,
         );
         const overageDue = Math.max(0, billedUsd - promoAvailableUsd);
-        const overageApplies = wallet.overageEnabled && paidTier && overageTrusted;
+        // Overage is a paid-account feature (SHO-694). Resolved only on the
+        // exhausted-window path, and cached inside the predicate, so ordinary
+        // debits never touch Stripe.
+        const overageEligibility = wallet.overageEnabled && paidTier
+          ? await evaluateOverageEligibility(billingWorkspaceId, wallet, now)
+          : null;
+        const overageApplies = overageEligibility?.eligible === true;
         let overageBlock: 'overage_payment_pending' | 'overage_cap_reached' | null = null;
         if (overageApplies && overageDue > 0) {
           if (wallet.overageOutstandingInvoiceId) {
@@ -1828,10 +1958,17 @@ async function _consumeUsageTransaction(
             // Prisma's own row cache both do), so reading `overageEnabled`
             // after the write would always see the just-cleared `false`.
             const isStaleOverageFlag = wallet.overageEnabled && !paidTier;
-            // Overage is on and the plan is paid, but the card has never been
-            // charged (a trial). Refuse without clearing the flag: the user's
-            // setting stays and switches on by itself after the first payment.
-            const requiresPayment = wallet.overageEnabled && paidTier && !overageTrusted;
+            // Overage is on and the plan is paid, but the account cannot be
+            // billed for it yet (still trialing, no paid invoice, no card on
+            // file, or an unpaid block). Refuse without clearing the flag: the
+            // user's setting stays and switches on by itself once the account
+            // becomes eligible (SHO-694).
+            const overageBlockedElsewhere: UsageBlockReason | null =
+              wallet.overageEnabled && paidTier && overageEligibility && !overageEligibility.eligible
+                ? (overageEligibility.reason === 'unpaid_overage_invoice'
+                    ? 'overage_payment_pending'
+                    : 'overage_requires_paid_plan')
+                : null;
             if (isStaleOverageFlag) {
               // When the flag is stale (entitlement lapsed) clear it in the
               // same transaction so the wallet snapshot returned to clients
@@ -1843,8 +1980,8 @@ async function _consumeUsageTransaction(
             }
             const reason: UsageBlockReason = isStaleOverageFlag
               ? (hoshiOnlyBlocked ? 'shogo_credit_hoshi_only' : 'entitlement_expired')
-              : requiresPayment
-                ? (hoshiOnlyBlocked ? 'shogo_credit_hoshi_only' : 'overage_requires_payment')
+              : overageBlockedElsewhere
+                ? (hoshiOnlyBlocked ? 'shogo_credit_hoshi_only' : overageBlockedElsewhere)
                 : hoshiOnlyBlocked
                   ? 'shogo_credit_hoshi_only'
                   : 'usage_limit_reached'
@@ -2098,19 +2235,6 @@ interface EffectivePlan {
    */
   paidTier: boolean
   /**
-   * Whether the card behind this workspace has ever paid a real invoice
-   * (`Subscription.firstPaidAt != null`). Overage is gated on this in addition
-   * to `paidTier`: a trialing subscription counts as a paid tier, but its first
-   * invoice is $0, so the card has never been charged. Without this gate the
-   * first real charge on a trial card is our overage block invoice — which is
-   * exactly what the fraud trials of Nov 2026 exploited (~$370 lost).
-   *
-   * `true` when there is no subscription at all: a grant-only paid workspace
-   * keeps today's behaviour (it is already capped at
-   * `GRANT_ONLY_OVERAGE_HARD_LIMIT_USD`).
-   */
-  overageTrusted: boolean
-  /**
    * Entitled seats: paid Stripe seats plus granted free seats, min 1. This is
    * the multiplier for the pooled allowance that seatless usage meters
    * against (SHO-343). Always 1 on the free tier, which keeps its single
@@ -2191,13 +2315,9 @@ async function resolveEffectivePlan(
     ? Math.max(1, (sub?.seats ?? 0) + (grant.freeSeats ?? 0))
     : 1
 
-  // Overage is only trusted once the card has paid a real invoice. A trialing
-  // subscription is a paid tier but has never been charged (its first invoice
-  // is $0), so it must not fall through to overage. No subscription at all
-  // (grant-only) keeps today's behaviour.
-  const overageTrusted = sub ? sub.firstPaidAt != null : true
-
-  return { limits, paidTier, overageTrusted, seatCount }
+  // Whether overage may apply is decided once, by `resolveOverageEligibility`
+  // (SHO-694): this resolver only answers *which tier and allowance* applies.
+  return { limits, paidTier, seatCount }
 }
 
 /** Which counters a request is metered against. */
@@ -2215,8 +2335,6 @@ interface Meter {
   /** Limits for the counters in `counters`; `null` = uncapped. */
   limits: WindowLimits | null
   paidTier: boolean
-  /** Whether the card has paid a real invoice — see `EffectivePlan`. */
-  overageTrusted: boolean
   /** The member row the debit writes to, when the request has a seat. */
   seat: SeatWindowCounters | null
   counters: MeterCounters
@@ -2256,7 +2374,7 @@ async function resolveMeter(
     weeklyWindowStart: null,
     weeklyUsedUsd: 0,
   }
-  const { limits: perSeatLimits, paidTier, overageTrusted, seatCount } = await resolveEffectivePlan(
+  const { limits: perSeatLimits, paidTier, seatCount } = await resolveEffectivePlan(
     client,
     opts.billingWorkspaceId,
     opts.now,
@@ -2266,10 +2384,10 @@ async function resolveMeter(
     : null
 
   if (seat) {
-    return { limits: perSeatLimits, paidTier, overageTrusted, seat, counters: seat, scope: 'seat' }
+    return { limits: perSeatLimits, paidTier, seat, counters: seat, scope: 'seat' }
   }
   if (!paidTier) {
-    return { limits: perSeatLimits, paidTier, overageTrusted, seat: null, counters: wallet, scope: 'free' }
+    return { limits: perSeatLimits, paidTier, seat: null, counters: wallet, scope: 'free' }
   }
   return {
     limits:
@@ -2280,7 +2398,6 @@ async function resolveMeter(
             weeklyUsd: perSeatLimits.weeklyUsd * seatCount,
           },
     paidTier,
-    overageTrusted,
     seat: null,
     counters: wallet,
     scope: 'pooled',
@@ -2392,7 +2509,7 @@ export async function chargeOverageBlocks(
     console.warn(`[billing] no Stripe customer for workspace ${workspaceId}; deferring overage charge (${reason})`)
     return 0
   }
-  // Belt-and-braces with the `overageTrusted` gate: never let an overage block
+  // Belt-and-braces with `resolveOverageEligibility`: never let an overage block
   // be the first real charge on a card. A trialing subscription has never been
   // charged (its first invoice is $0), so an overage invoice here would be the
   // first thing the card sees — and for the fraud trials of Nov 2026 it failed.
@@ -2636,6 +2753,37 @@ export async function releaseOverageInvoiceLocal(workspaceId: string, invoiceId:
   return released.count > 0
 }
 
+/**
+ * Put an overage hold back on a wallet that has none (SHO-694). Used by
+ * `scripts/restore-overage-holds.ts` to retroactively pause workspaces whose
+ * block was voided or marked uncollectible before the hold survived a default,
+ * and by any future repair. Idempotent: a wallet that already holds an invoice
+ * is left alone. Routed to the wallet's home region.
+ */
+export async function setOverageHold(
+  workspaceId: string,
+  hold: { invoiceId: string; amountUsd: number; invoiceUrl: string | null },
+): Promise<boolean> {
+  const routed = await routeWalletProvision(workspaceId, { op: 'setOverageHold', ...hold })
+  if (routed.handled) return Boolean(routed.wallet?.held)
+  return setOverageHoldLocal(workspaceId, hold)
+}
+
+export async function setOverageHoldLocal(
+  workspaceId: string,
+  hold: { invoiceId: string; amountUsd: number; invoiceUrl: string | null },
+): Promise<boolean> {
+  const held = await prisma.usageWallet.updateMany({
+    where: { workspaceId, overageOutstandingInvoiceId: null },
+    data: {
+      overageOutstandingInvoiceId: hold.invoiceId,
+      overageOutstandingUsd: hold.amountUsd,
+      overageOutstandingInvoiceUrl: hold.invoiceUrl,
+    },
+  })
+  return held.count > 0
+}
+
 const OVERAGE_RECONCILE_INTERVAL_MS = 60_000
 const overageReconcileLastCheck = new Map<string, number>()
 
@@ -2644,6 +2792,10 @@ const overageReconcileLastCheck = new Map<string, number>()
  * invoice. Webhooks only reach the region that serves them, so without this a
  * wallet in another region would stay paused after the customer pays.
  * Throttled per workspace; called from the balance preflight.
+ *
+ * A `void` or `uncollectible` invoice keeps the hold (SHO-694): releasing it
+ * would let a defaulted workspace run up another block. Only payment clears it
+ * here; a voided invoice is released by a super-admin.
  */
 export async function reconcileOutstandingOverage(workspaceId: string, invoiceId: string): Promise<boolean> {
   const stripeKey = process.env.STRIPE_SECRET_KEY
@@ -2660,7 +2812,12 @@ export async function reconcileOutstandingOverage(workspaceId: string, invoiceId
     return markOverageInvoicePaidLocal(workspaceId, invoiceId, invoice.hosted_invoice_url ?? undefined)
   }
   if (invoice?.status === 'void' || invoice?.status === 'uncollectible') {
-    return releaseOverageInvoiceLocal(workspaceId, invoiceId)
+    console.warn('[billing] overage invoice defaulted; hold kept, overage stays paused:', {
+      workspaceId,
+      invoiceId,
+      status: invoice.status,
+    })
+    return false
   }
   return false
 }
@@ -3049,6 +3206,23 @@ export async function setUsageBasedPricing(
 /** Thrown when a workspace without a payment method tries to enable overage. */
 export const OVERAGE_REQUIRES_SUBSCRIPTION = 'overage_requires_subscription'
 
+/** Thrown when an otherwise-paid workspace cannot be billed for overage yet (SHO-694). */
+export const OVERAGE_REQUIRES_PAID_PLAN = 'overage_requires_paid_plan'
+
+/**
+ * The refusal for turning overage on before the account can pay for it. Carries
+ * the specific `reason` so the route can send the matching one-line message.
+ */
+export class OverageRequiresPaidPlanError extends Error {
+  readonly reason: OverageBlockedReason
+
+  constructor(reason: OverageBlockedReason) {
+    super(OVERAGE_REQUIRES_PAID_PLAN)
+    this.name = 'OverageRequiresPaidPlanError'
+    this.reason = reason
+  }
+}
+
 export async function setUsageBasedPricingLocal(
   workspaceId: string,
   options: { overageEnabled: boolean; overageHardLimitUsd?: number | null },
@@ -3063,12 +3237,16 @@ export async function setUsageBasedPricingLocal(
   // caller (incident 2026-08-06).
   let hardLimitUsd = options.overageHardLimitUsd ?? null
   if (options.overageEnabled) {
-    const [activeSub, grant] = await Promise.all([
+    const [activeSub, grant, current] = await Promise.all([
       prisma.subscription.findFirst({
         where: { workspaceId, status: { in: ['active', 'trialing'] } },
         select: { id: true },
       }),
       getActiveGrantsForWorkspace(workspaceId, now),
+      prisma.usageWallet.findUnique({
+        where: { workspaceId },
+        select: { overageEnabled: true, overageOutstandingInvoiceId: true },
+      }),
     ])
     if (!activeSub) {
       const grantPlan = normalizePlanId(grant.planId)
@@ -3080,6 +3258,12 @@ export async function setUsageBasedPricingLocal(
         hardLimitUsd ?? GRANT_ONLY_OVERAGE_HARD_LIMIT_USD,
         GRANT_ONLY_OVERAGE_HARD_LIMIT_USD,
       )
+    } else if (!current?.overageEnabled) {
+      // Turning it on (not editing the cap of an already-on setting): the
+      // subscription must be active, have paid an invoice, have a card on file
+      // and have no unpaid block (SHO-694).
+      const eligibility = await evaluateOverageEligibility(workspaceId, current ?? null, now)
+      if (!eligibility.eligible) throw new OverageRequiresPaidPlanError(eligibility.reason ?? 'no_payment_method')
     }
   }
 

@@ -440,6 +440,12 @@ mock.module('../../config/stripe-prices', () => ({
 
 const stripeCalls: Array<{ method: string; args: any[] }> = []
 let cardOf: Record<string, { fingerprint: string | null; funding: string }> = {}
+/**
+ * Default payment method per subscription. By default every subscription has a
+ * card on file (`pm_default`) because overage eligibility now requires one
+ * (SHO-694); a test that needs the cardless state sets `null` here.
+ */
+let defaultPmBySub: Record<string, string | null> = {}
 
 class FakeStripe {
   constructor(public key: string) {}
@@ -467,11 +473,14 @@ class FakeStripe {
     retrieve: async (id: string) => {
       stripeCalls.push({ method: 'subscriptions.retrieve', args: [id] })
       const card = cardOf[id]
+      const fallbackPm = id in defaultPmBySub ? defaultPmBySub[id] : 'pm_default'
       return {
         id,
         default_payment_method: card
           ? { id: `pm_${id}`, type: 'card', card: { fingerprint: card.fingerprint, funding: card.funding } }
-          : null,
+          : fallbackPm
+            ? { id: fallbackPm, type: 'card', card: { fingerprint: null, funding: 'credit' } }
+            : null,
         items: { data: [{ id: 'si_seat', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] },
       }
     },
@@ -578,10 +587,12 @@ beforeEach(() => {
   usageEvents.length = 0
   stripeCalls.length = 0
   cardOf = {}
+  defaultPmBySub = {}
+  process.env.STRIPE_SECRET_KEY = 'sk_test_409'
+  billing?.clearOverageEligibilityCache?.()
   console.log = () => {}
   console.warn = () => {}
   console.error = () => {}
-  delete (process.env as any).STRIPE_SECRET_KEY
 })
 
 afterEach(() => {
@@ -596,12 +607,12 @@ afterEach(() => {
 // ============================================================================
 
 describe('AC1: a trial cannot run up overage', () => {
-  it('checkUsageBalance refuses with overage_requires_payment', async () => {
+  it('checkUsageBalance refuses with overage_requires_paid_plan', async () => {
     setTrialSub()
     wallets.set('w1', freshWallet(exhausted))
     expect(await billing.checkUsageBalance('w1', 1)).toEqual({
       ok: false,
-      reason: 'overage_requires_payment',
+      reason: 'overage_requires_paid_plan',
     })
   })
 
@@ -616,7 +627,7 @@ describe('AC1: a trial cannot run up overage', () => {
       billedUsd: 5,
     })
     expect(r.success).toBe(false)
-    expect(r.reason).toBe('overage_requires_payment')
+    expect(r.reason).toBe('overage_requires_paid_plan')
     const w = wallets.get('w1')!
     expect(w.overageAccumulatedUsd).toBe(0)
     // The user's setting is not healed away: it switches on after the first payment.
@@ -639,15 +650,22 @@ describe('AC1: a trial cannot run up overage', () => {
     expect(await billing.getOverageStatus('w1')).toEqual({
       overageEnabled: true,
       paidTier: true,
-      overageTrusted: false,
       overageActive: false,
+      overageBlockedReason: 'trialing',
+      overageOutstandingInvoiceUrl: null,
     })
   })
 
   it('the refusal carries a message the client can show', () => {
-    const payload = billing.usageLimitErrorPayload('overage_requires_payment')
-    expect(payload.code).toBe('overage_requires_payment')
-    expect(payload.message).toContain('On-demand usage starts after your first payment')
+    const payload = billing.usageLimitErrorPayload('overage_requires_paid_plan')
+    expect(payload.code).toBe('overage_requires_paid_plan')
+    expect(payload.message).toMatch(/active paid plan with a payment method on file/i)
+  })
+
+  it('still recognises the legacy pre-SHO-694 code with the same copy', () => {
+    expect(billing.usageLimitErrorPayload('overage_requires_payment')).toEqual(
+      billing.usageLimitErrorPayload('overage_requires_paid_plan'),
+    )
   })
 })
 
@@ -756,19 +774,27 @@ describe('AC3: firstPaidAt comes from a real invoice', () => {
     expect(subs.get('w1')![0].firstPaidAt).toBe(first)
   })
 
-  it('overage works once the card has paid', async () => {
+  it('overage works once the trial has ended and the card has paid', async () => {
     setTrialSub()
     wallets.set('w1', freshWallet(exhausted))
     await billing.markSubscriptionFirstPaid('cus_w1', 2500)
-    const r = await billing.consumeUsage({
-      workspaceId: 'w1',
-      projectId: null,
-      memberId: 'u1',
-      actionType: 'chat_message',
-      billedUsd: 5,
+
+    // Paid, but still trialing: the first real charge is still ours to make.
+    const during = await billing.consumeUsage({
+      workspaceId: 'w1', projectId: null, memberId: 'u1', actionType: 'chat_message', billedUsd: 5,
     })
-    expect(r.success).toBe(true)
-    expect(r.source).toBe('overage')
+    expect(during.success).toBe(false)
+    expect(during.reason).toBe('overage_requires_paid_plan')
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+
+    // Trial ends → active: overage applies with no user action.
+    subs.get('w1')![0].status = 'active'
+    billing.clearOverageEligibilityCache()
+    const after = await billing.consumeUsage({
+      workspaceId: 'w1', projectId: null, memberId: 'u1', actionType: 'chat_message', billedUsd: 5,
+    })
+    expect(after.success).toBe(true)
+    expect(after.source).toBe('overage')
     expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(5)
   })
 })
@@ -806,7 +832,9 @@ describe('AC4: existing payers behave exactly as today', () => {
       },
     ])
     wallets.set('w1', freshWallet(exhausted))
-    expect(await billing.getOverageStatus('w1')).toMatchObject({ paidTier: true, overageTrusted: true })
+    expect(await billing.getOverageStatus('w1')).toMatchObject({
+      paidTier: true, overageActive: true, overageBlockedReason: null,
+    })
     const r = await billing.consumeUsage({
       workspaceId: 'w1',
       projectId: null,

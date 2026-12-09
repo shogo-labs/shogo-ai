@@ -60,6 +60,7 @@ import {
   getPlanDisplayName,
   getWindowDisplays,
   getUsageLimitNotice,
+  overageBlockedMessage,
   trialSeatsExceedCap,
 } from '../../lib/billing-config'
 import { SeatCounter } from '../../components/billing/SeatCounter'
@@ -211,6 +212,7 @@ export default observer(function BillingPage() {
     trialIneligibleReason,
     trialEndsAt,
     trialMaxSeats,
+    overagePayment,
   } = useBillingData(currentWorkspace?.id)
   // A grant-conferred plan has no Stripe customer / portal, so hide
   // "Manage" / Stripe-only affordances and let "Free Plan"-style copy
@@ -258,6 +260,7 @@ export default observer(function BillingPage() {
       ? {
           enabled: effectiveBalance.overageEnabled,
           active: effectiveBalance.overageActive,
+          reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
         }
       : undefined,
@@ -265,8 +268,13 @@ export default observer(function BillingPage() {
       ? usageWindowDisplays.weekly.countdown
       : usageWindowDisplays.fiveHour.countdown,
   })
-  // Surface the expired-entitlement state even before a window is exhausted.
+  // Surface the expired-entitlement / not-yet-payable state even before a
+  // window is exhausted. A reported reason (SHO-694) means the plan is paid but
+  // cannot be billed for overage yet; no reason means the entitlement lapsed.
   const overageEntitlementExpired = !!effectiveBalance?.overageEnabled && effectiveBalance.overageActive === false
+  const overageBlockedReason = effectiveBalance?.overageBlockedReason ?? null
+  const overageBlockedText = overageBlockedReason ? overageBlockedMessage(overageBlockedReason) : null
+  const canPayOverageInvoice = overageBlockedReason === 'unpaid_overage_invoice' && !!overagePayment?.invoiceUrl
 
   const [billingInterval, setBillingInterval] = useState<'monthly' | 'annual'>('monthly')
   const [businessSeats, setBusinessSeats] = useState(1)
@@ -1122,8 +1130,17 @@ export default observer(function BillingPage() {
             <View className="flex-row items-center gap-2 rounded-md p-3 bg-destructive/10">
               <Info size={16} className="text-destructive" />
               <Text className="flex-1 text-sm text-foreground font-medium">
-                Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage.
+                {overageBlockedText ?? 'Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage.'}
               </Text>
+              {canPayOverageInvoice ? (
+                <Pressable
+                  onPress={() => openExternalLink(overagePayment!.invoiceUrl as string)}
+                  accessibilityRole="button"
+                  testID="billing-pay-overage-invoice"
+                >
+                  <Text className="text-sm font-semibold text-foreground underline">Pay invoice</Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
 
@@ -1676,6 +1693,7 @@ export default observer(function BillingPage() {
     <SetSpendLimitDialog
       visible={spendLimitOpen}
       onClose={() => setSpendLimitOpen(false)}
+      blockedMessage={overageBlockedText}
       workspaceId={currentWorkspace.id}
       currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
       accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd}

@@ -995,10 +995,19 @@ app.post('/billing/provision', async (c) => {
         if (typeof body.overageEnabled !== 'boolean') {
           return c.json({ error: 'overageEnabled required' }, 400)
         }
-        wallet = await svc.setUsageBasedPricingLocal(body.workspaceId, {
-          overageEnabled: body.overageEnabled,
-          overageHardLimitUsd: body.overageHardLimitUsd ?? null,
-        })
+        try {
+          wallet = await svc.setUsageBasedPricingLocal(body.workspaceId, {
+            overageEnabled: body.overageEnabled,
+            overageHardLimitUsd: body.overageHardLimitUsd ?? null,
+          })
+        } catch (err: any) {
+          // Surface the eligibility refusal to the routed caller instead of a
+          // generic 500, so it can answer with the same 409 the local route does.
+          if (err?.message === svc.OVERAGE_REQUIRES_PAID_PLAN) {
+            return c.json({ error: { code: svc.OVERAGE_REQUIRES_PAID_PLAN, reason: err.reason ?? null } }, 409)
+          }
+          throw err
+        }
         break
       case 'markOverageInvoicePaid':
         if (typeof body.invoiceId !== 'string') return c.json({ error: 'invoiceId required' }, 400)
@@ -1013,6 +1022,16 @@ app.post('/billing/provision', async (c) => {
       case 'releaseOverageInvoice':
         if (typeof body.invoiceId !== 'string') return c.json({ error: 'invoiceId required' }, 400)
         wallet = { released: await svc.releaseOverageInvoiceLocal(body.workspaceId, body.invoiceId) }
+        break
+      case 'setOverageHold':
+        if (typeof body.invoiceId !== 'string') return c.json({ error: 'invoiceId required' }, 400)
+        wallet = {
+          held: await svc.setOverageHoldLocal(body.workspaceId, {
+            invoiceId: body.invoiceId,
+            amountUsd: typeof body.amountUsd === 'number' ? body.amountUsd : 0,
+            invoiceUrl: typeof body.invoiceUrl === 'string' ? body.invoiceUrl : null,
+          }),
+        }
         break
       case 'chargeOverage': {
         const reason = body.reason === 'cap' || body.reason === 'final' ? body.reason : 'block'

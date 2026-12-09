@@ -224,7 +224,11 @@ class MockStripe {
     pay: async (id: string) => ({ id, status: 'paid' }),
   }
   subscriptions = {
-    retrieve: async () => ({ items: { data: [] } }),
+    // The card on file overage eligibility reads (SHO-694).
+    retrieve: async () => ({ items: { data: [] }, default_payment_method: 'pm_cloud' }),
+  }
+  customers = {
+    retrieve: async () => ({ invoice_settings: { default_payment_method: null } }),
   }
   subscriptionItems = {
     create: async (args: any) => ({ id: 'si_new', ...args }),
@@ -285,6 +289,7 @@ beforeEach(() => {
   consumeCalls = []
   stripe.invoiceItemCreate = []
   stripe.invoiceCreate = []
+  realBilling.clearOverageEligibilityCache?.()
   wallet = {
     workspaceId: 'ws-cloud',
     monthlyIncludedUsd: 20,

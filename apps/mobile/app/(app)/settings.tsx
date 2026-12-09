@@ -99,6 +99,7 @@ import {
   formatUsd,
   getWindowDisplays,
   getUsageLimitNotice,
+  overageBlockedMessage,
   PLAN_PRICING,
 } from "../../lib/billing-config";
 import { usePlatformConfig } from "../../lib/platform-config";
@@ -3251,6 +3252,7 @@ function BillingTab() {
       ? {
           enabled: effectiveBalance.overageEnabled,
           active: effectiveBalance.overageActive,
+          reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
         }
       : undefined,
@@ -3259,10 +3261,15 @@ function BillingTab() {
       : billingWindowDisplays.fiveHour.countdown,
   });
   // Surface the expired-entitlement state even before a window is exhausted,
-  // so the user isn't only told about it once they hit the wall.
+  // so the user isn't only told about it once they hit the wall. A reported
+  // reason (SHO-694) means the plan is paid but cannot be billed for overage
+  // yet; no reason means the entitlement itself lapsed.
   const overageEntitlementExpired =
     !!effectiveBalance?.overageEnabled &&
     effectiveBalance.overageActive === false;
+  const overageBlockedText = effectiveBalance?.overageBlockedReason
+    ? overageBlockedMessage(effectiveBalance.overageBlockedReason)
+    : null;
 
   useEffect(() => {
     if (!workspace?.id) return;
@@ -3406,8 +3413,8 @@ function BillingTab() {
             ) : null}
             {!billingUsageLimitNotice && overageEntitlementExpired && (
               <Text className="text-xs text-foreground font-medium">
-                Your on-demand billing entitlement has expired. Reactivate your
-                subscription or license to keep using on-demand usage.
+                {overageBlockedText ??
+                  "Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage."}
               </Text>
             )}
             {Platform.OS !== "ios" &&
@@ -3526,6 +3533,7 @@ function BillingTab() {
         <SetSpendLimitDialog
           visible={spendLimitOpen}
           onClose={() => setSpendLimitOpen(false)}
+          blockedMessage={overageBlockedText}
           workspaceId={workspace.id}
           currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
           accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd ?? 0}

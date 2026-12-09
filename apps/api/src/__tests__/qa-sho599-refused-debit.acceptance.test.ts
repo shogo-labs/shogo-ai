@@ -12,7 +12,7 @@
  *   1. **Rule B** — ЄВГЕН's exact state (paid, `firstPaidAt` null, overage on,
  *      $0.40 of window room left): the gate admits, the $3 call is debited to
  *      the last of the room (past the limit), and the *next* gate call is
- *      refused with `overage_requires_payment`. Before the fix the call was
+ *      refused with `overage_requires_paid_plan`. Before the fix the call was
  *      admitted, refused, and the room never moved — forever.
  *   2. A refused debit writes exactly one `usage_events` row with the real
  *      provider cost, `billedUsd` 0, `source: 'refused'` and the reason, while
@@ -76,9 +76,10 @@ async function seedWorkspace(opts: {
         seats: 1,
         status: 'active',
         billingInterval: 'monthly',
-        // A trial that has never paid: `overageTrusted` is false, exactly like
-        // ЄВГЕН's workspace, so an exhausted window refuses with
-        // `overage_requires_payment` instead of metering overage.
+        // `firstPaidAt` stays null here, so the account cannot be billed for
+        // overage (SHO-409/SHO-694) — the same state as ЄВГЕН's workspace. An
+        // exhausted window refuses with `overage_requires_paid_plan` instead of
+        // metering overage.
         currentPeriodStart: new Date(now.getTime() - 24 * 60 * 60 * 1000),
         currentPeriodEnd: new Date(now.getTime() + 29 * 24 * 60 * 60 * 1000),
       },
@@ -124,7 +125,7 @@ function expectRefusedRow(row: any, reason: string, rawUsd: number) {
 }
 
 describe('SHO-599 AC3: the gate and the debit agree (real database)', () => {
-  test('the last window room absorbs the call, then the gate refuses with overage_requires_payment', async () => {
+  test('the last window room absorbs the call, then the gate refuses with overage_requires_paid_plan', async () => {
     const { workspaceId } = await seedWorkspace({
       paid: true,
       overageEnabled: true,
@@ -159,7 +160,7 @@ describe('SHO-599 AC3: the gate and the debit agree (real database)', () => {
     // The loop is closed: no room left, and the gate says why.
     expect(await billing.checkUsageBalance(workspaceId)).toEqual({
       ok: false,
-      reason: 'overage_requires_payment',
+      reason: 'overage_requires_paid_plan',
     })
 
     // The next call is refused by the gate's own rule — and leaves its spend.
@@ -172,11 +173,11 @@ describe('SHO-599 AC3: the gate and the debit agree (real database)', () => {
       billedUsd: 3,
     })
     expect(second.success).toBe(false)
-    expect(second.reason).toBe('overage_requires_payment')
+    expect(second.reason).toBe('overage_requires_paid_plan')
 
     rows = await rowsFor(workspaceId)
     expect(rows).toHaveLength(2)
-    expectRefusedRow(rows[1], 'overage_requires_payment', 2.75)
+    expectRefusedRow(rows[1], 'overage_requires_paid_plan', 2.75)
 
     // A refusal is not a debit: nothing moved.
     const afterSecond = await walletFor(workspaceId)
