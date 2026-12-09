@@ -65,7 +65,7 @@ function errorResponse(c: any, status: number, code: string, message: string, ex
 
 function failure(c: any, err: unknown) {
   if (err instanceof WorkspaceMoveError) {
-    return errorResponse(c, err.status, err.code, err.message)
+    return errorResponse(c, err.status, err.code, err.message, err.extra ?? {})
   }
   // Anything else is a bug on this side: log it where an operator can see it and
   // tell the caller only that it failed. Echoing `err.message` leaked absolute
@@ -101,7 +101,13 @@ export function workspaceMoveRoutes(): Hono {
   const authorize = async (c: any, workspaceId: string) => {
     if (!workspaceId) return { ok: false as const, response: errorResponse(c, 400, 'workspace_required', 'A workspace id is required.') }
     const principal = principalOf(c)
-    const access = await loadAccess(principal, { workspaceId })
+    // The driver is a desktop, and its credential is the device key minted in
+    // the workspace it last signed in to — not the destination. Every route here
+    // is the move surface and asks for `workspace:move` (SHO-695), so the key may
+    // reach a workspace its user owns or administers; nothing else widens.
+    const access = await loadAccess(principal, { workspaceId }, undefined, {
+      deviceKeyCrossWorkspaceAction: 'workspace:move',
+    })
     const decision = await decide(access, 'workspace:move', principal, `${c.req.method} ${c.req.path}`)
     if (!decision.ok) return { ok: false as const, response: denialResponse(c, decision) }
     return { ok: true as const, access: decision.access, principal }
@@ -201,6 +207,7 @@ export function workspaceMoveRoutes(): Hono {
       const snapshot = await describeTargetWorkspace(prisma, {
         workspaceId,
         userId: String(auth.principal.userId ?? ''),
+        neededBytes: Number(body.neededBytes ?? 0) || 0,
       })
       return c.json(snapshot)
     } catch (err) {
@@ -505,6 +512,7 @@ export function workspaceMoveRoutes(): Hono {
         ownerUserId,
         targetWorkspaceId:
           typeof body.targetWorkspaceId === 'string' && body.targetWorkspaceId ? body.targetWorkspaceId : undefined,
+        neededBytes: Number(body.neededBytes ?? 0) || 0,
       })
       return c.json(created, 201)
     } catch (err) {
