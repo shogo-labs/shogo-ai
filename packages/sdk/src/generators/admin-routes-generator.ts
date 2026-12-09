@@ -9,7 +9,10 @@
  *   - POST:  create a new record from raw JSON body
  *   - GET:   full record with relations included
  *   - PATCH: update any scalar field
- *   - DELETE: hard delete
+ *   - DELETE: hard delete — no model hooks run, so an app that needs teardown
+ *             (billing, storage, dependent rows) must register its own route
+ *             before mounting `createAdminRoutes`; Hono's first match wins.
+ *             Shogo's own example: `apps/api/src/routes/admin-workspace-delete.ts`.
  *
  * Middleware is injected via config at mount time, keeping the generated code
  * decoupled from any specific auth strategy.
