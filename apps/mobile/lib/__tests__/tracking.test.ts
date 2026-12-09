@@ -184,10 +184,11 @@ describe('trackSignUp', () => {
 })
 
 describe('trackEmailCodeAuth — the email-code sign-in ad traffic lands on', () => {
-  const NOW = Date.parse('2026-12-09T10:00:00Z')
+  const NOW = Date.now()
+  const DAY = 86_400_000
 
   test('a returning user is a Login, not a CompleteRegistration', () => {
-    const kind = trackEmailCodeAuth({ id: 'old-user', createdAt: '2026-11-02T08:00:00Z' }, NOW)
+    const kind = trackEmailCodeAuth({ id: 'old-user', createdAt: new Date(NOW - 37 * DAY).toISOString() }, NOW)
 
     expect(kind).toBe('login')
     expect(fbqCallFor('CompleteRegistration')).toBeUndefined()
