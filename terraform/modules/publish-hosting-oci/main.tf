@@ -549,11 +549,56 @@ resource "cloudflare_worker_script" "subdomain_router" {
     // Path prefixes that must hit the project's live backend (server.tsx)
     // for SERVER-BACKED published apps, rather than Object Storage. Anything
     // not matched here keeps serving as a static asset (with SPA fallback).
+    // A site that declares its own routes (`routes:<subdomain>`) replaces this
+    // list for the paths it names; see isServerPath below.
     const DYNAMIC_PREFIXES = ['/api/'];
     function isDynamicPath(p) {
       return DYNAMIC_PREFIXES.some(function (pre) {
         return p === pre.slice(0, -1) || p.indexOf(pre) === 0;
       });
+    }
+
+    // A `custom`-stack project runs its OWN server beside the static build and
+    // declares the paths that reach it. The API writes them on a server-backed
+    // publish as `routes:<subdomain>` = { routes: ["/signin", "/share/*", …],
+    // notFound: "/404.html" } and clears the key with the flag, so:
+    //   - no key  → the fixed `['/api/']` above, i.e. every existing site is
+    //                routed exactly as before;
+    //   - a key   → exactly those paths reach the backend and nothing else.
+    // One extra KV get, and only for a subdomain already flagged server-backed.
+    async function publishedRoutes(env, subdomain) {
+      if (!env.SERVER_BACKED) return null;
+      let raw = null;
+      try { raw = await env.SERVER_BACKED.get('routes:' + subdomain); } catch (e) { return null; }
+      if (!raw) return null;
+      try {
+        const o = JSON.parse(raw);
+        const routes = (o && Array.isArray(o.routes) ? o.routes : []).filter(function (r) {
+          return typeof r === 'string' && r.charAt(0) === '/';
+        });
+        if (routes.length === 0) return null;
+        const notFound = o && typeof o.notFound === 'string' && o.notFound.charAt(0) === '/' ? o.notFound : null;
+        return { routes: routes, notFound: notFound };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    // Does this path belong to the site's own server? Mirrors the runtime's
+    // matchServerRoute: an exact path, or a `/prefix/*` that matches the prefix
+    // itself and anything below it.
+    function isServerPath(p, declared) {
+      if (!declared) return isDynamicPath(p);
+      for (let i = 0; i < declared.routes.length; i++) {
+        const route = declared.routes[i];
+        if (route.slice(-2) === '/*') {
+          const base = route.slice(0, -2);
+          if (p === base || p.indexOf(base + '/') === 0) return true;
+        } else if (p === route || p === route + '/') {
+          return true;
+        }
+      }
+      return false;
     }
 
     // -----------------------------------------------------------------------
@@ -1143,6 +1188,8 @@ resource "cloudflare_worker_script" "subdomain_router" {
         // reuse it across wake, /api/* proxy, and the cold-navigation check.
         const flag = await serverBackedFlag(env, subdomain);
         const isMetal = !!flag && flag.backend === 'metal';
+        // The site's OWN declared routes, if it has any (see publishedRoutes).
+        const declared = flag ? await publishedRoutes(env, subdomain) : null;
 
         // Wake control endpoint, polled by the loading page below. For
         // server-backed apps this wakes the backend (metal: API /wake; knative:
@@ -1167,7 +1214,7 @@ resource "cloudflare_worker_script" "subdomain_router" {
         // Static assets keep serving from OCI below. Falls through to static when
         // the app isn't server-backed, the origin is unconfigured, or the path
         // isn't dynamic.
-        if (flag && isDynamicPath(url.pathname)) {
+        if (flag && isServerPath(url.pathname, declared)) {
           if (isMetal) {
             const API = (env.API_PUBLISHED_ORIGIN || '').replace(/\/+$/, '');
             if (API) {
@@ -1213,8 +1260,20 @@ resource "cloudflare_worker_script" "subdomain_router" {
         if (
           (response.status === 404 || response.status === 403) &&
           isDocumentRequest(request, url) &&
-          !isDynamicPath(url.pathname)
+          !isServerPath(url.pathname, declared)
         ) {
+          // A site whose build ships its own 404 page answers a real miss with
+          // that page and a 404 status. That is what a static build (Astro,
+          // Eleventy) means by "not found"; the SPA index would claim every URL
+          // exists.
+          if (declared && declared.notFound) {
+            const page = await fetch(buildOriginUrl(subdomain, declared.notFound), {
+              headers: { 'User-Agent': 'Cloudflare-Worker' },
+            });
+            if (page.ok) {
+              return new Response(page.body, { status: 404, headers: page.headers });
+            }
+          }
           // SPA client-side routing fallback.
           const fallbackUrl = buildOriginUrl(subdomain, '/');
           const fallback = await fetch(fallbackUrl);

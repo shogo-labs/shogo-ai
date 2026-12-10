@@ -236,8 +236,8 @@ async function buildBundle(
       status: 400,
       code: 'server_backed_requires_cloud_project',
       message:
-        'This app has a server (server.tsx / custom-routes.ts), which the desktop cannot host on a subdomain. ' +
-        'Sync the project to Shogo Cloud and publish it from there.',
+        'This app has a server (server.tsx, custom-routes.ts, or a "server" block in shogo.preview.json), ' +
+        'which the desktop cannot host on a subdomain. Sync the project to Shogo Cloud and publish it from there.',
     }
   }
 

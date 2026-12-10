@@ -13,6 +13,13 @@
  * else runs its `build` script into `dist/`. A command build gets the preview's
  * base path (`/p/<projectId>/` inside a workspace runtime, `/` otherwise) as
  * `$SHOGO_BASE_PATH`.
+ *
+ * An optional `server` block runs the project's OWN HTTP server next to the
+ * static build (a Pages-Functions app, an Astro SSR route, …). Only the routes
+ * it declares reach it; every other path stays static:
+ *
+ *   { "server": { "command": "bun server/serve.ts",
+ *                 "routes": ["/api/*", "/signin", "/share/*"] } }
  */
 
 import { spawn, type ChildProcess } from '@shogo/shared-runtime/child-process'
@@ -24,9 +31,17 @@ export const STATIC_BUILD_CONFIG_FILE = 'shogo.preview.json'
 
 const BUILD_TIMEOUT_MS = 15 * 60_000
 
+export interface StaticServerConfig {
+  /** Shell command that starts the project's server; it must listen on `$PORT`. */
+  command: string
+  /** Absolute paths that belong to the server: `/exact` or a `/prefix/*`. */
+  routes: string[]
+}
+
 export interface StaticBuildConfig {
   build?: string
   outDir?: string
+  server?: StaticServerConfig
 }
 
 export type StaticBuildPlan =
@@ -47,14 +62,80 @@ export function readStaticBuildConfig(cwd: string): StaticBuildConfig | { error:
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: `${STATIC_BUILD_CONFIG_FILE} must be a JSON object` }
   }
-  const { build, outDir } = raw as Record<string, unknown>
+  const { build, outDir, server } = raw as Record<string, unknown>
   if (build !== undefined && (typeof build !== 'string' || !build.trim())) {
     return { error: `${STATIC_BUILD_CONFIG_FILE}: "build" must be a non-empty string` }
   }
   if (outDir !== undefined && !isSafeRelativeDir(outDir)) {
     return { error: `${STATIC_BUILD_CONFIG_FILE}: "outDir" must be a relative folder inside the project` }
   }
-  return { build: build as string | undefined, outDir: outDir as string | undefined }
+  const parsedServer = parseServerConfig(server)
+  if (parsedServer && 'error' in parsedServer) return parsedServer
+  return {
+    build: build as string | undefined,
+    outDir: outDir as string | undefined,
+    ...(parsedServer ? { server: parsedServer } : {}),
+  }
+}
+
+/**
+ * Validate the optional `server` block. Returns `null` when absent, an
+ * `{ error }` for a bad one, and the config otherwise.
+ */
+export function parseServerConfig(value: unknown): StaticServerConfig | { error: string } | null {
+  if (value === undefined) return null
+  const prefix = `${STATIC_BUILD_CONFIG_FILE}: "server"`
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { error: `${prefix} must be an object with "command" and "routes"` }
+  }
+  const { command, routes } = value as Record<string, unknown>
+  if (typeof command !== 'string' || !command.trim()) {
+    return { error: `${prefix}.command must be a non-empty string` }
+  }
+  if (!Array.isArray(routes) || routes.length === 0) {
+    return { error: `${prefix}.routes must be a non-empty array of paths` }
+  }
+  const parsed: string[] = []
+  for (const route of routes) {
+    if (typeof route !== 'string' || !isServerRoute(route)) {
+      return {
+        error:
+          `${prefix}.routes: ${JSON.stringify(route)} is not a path — use an absolute path ` +
+          `("/signin") or a prefix ending in "/*" ("/share/*")`,
+      }
+    }
+    if (!parsed.includes(route)) parsed.push(route)
+  }
+  return { command, routes: parsed }
+}
+
+/** `/signin` or `/share/*` — absolute, no other globs, no whitespace or dot segments. */
+function isServerRoute(route: string): boolean {
+  if (!route.startsWith('/')) return false
+  if (/\s/.test(route)) return false
+  if (route.includes('**') || route.includes('?') || route.includes('..')) return false
+  const star = route.indexOf('*')
+  if (star === -1) return route.length > 1 && !route.endsWith('/')
+  return star === route.length - 1 && route.endsWith('/*')
+}
+
+/**
+ * Does `pathname` belong to the project's server? One matcher for the runtime,
+ * mirrored by the published edge Worker (`publish-hosting-oci/main.tf`):
+ *   - `/signin`  matches exactly that path (and its trailing-slash form),
+ *   - `/share/*` matches `/share` and anything below it (`/share/c/123`).
+ */
+export function matchServerRoute(routes: string[], pathname: string): boolean {
+  const path = pathname.split('?')[0].split('#')[0]
+  for (const route of routes) {
+    if (route.endsWith('/*')) {
+      const base = route.slice(0, -2)
+      if (path === base || path.startsWith(`${base}/`)) return true
+    } else if (path === route || path === `${route}/`) {
+      return true
+    }
+  }
+  return false
 }
 
 function isSafeRelativeDir(value: unknown): value is string {
@@ -215,20 +296,24 @@ const ALWAYS_IGNORED = [
 export function watchStaticSources(
   cwd: string,
   opts: { ignore?: string[]; debounceMs?: number },
-  onChange: () => void,
+  onChange: (filename?: string) => void,
 ): () => void {
   const ignored = new Set([...ALWAYS_IGNORED, ...(opts.ignore ?? [])])
   let timer: ReturnType<typeof setTimeout> | null = null
+  let pending: string | undefined
   let watcher: FSWatcher
   try {
     watcher = watch(cwd, { recursive: true }, (_event, filename) => {
       if (!filename) return
       const top = String(filename).split(/[\\/]/)[0]
       if (ignored.has(top) || top.startsWith('dist.') || top.startsWith('.memory-index.db')) return
+      pending = String(filename)
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
-        onChange()
+        const changed = pending
+        pending = undefined
+        onChange(changed)
       }, opts.debounceMs ?? 800)
     })
   } catch (err: any) {
@@ -240,4 +325,14 @@ export function watchStaticSources(
     if (timer) clearTimeout(timer)
     try { watcher.close() } catch {}
   }
+}
+
+/**
+ * Does this changed path belong to the project's own server — a file under
+ * `server/`, or the `shogo.preview.json` that declares the command and routes?
+ * Only these restart the sidecar; any other edit is just a rebuild.
+ */
+export function touchesStaticServerSource(filename: string): boolean {
+  const path = filename.replace(/\\/g, '/')
+  return path === STATIC_BUILD_CONFIG_FILE || path === 'server' || path.startsWith('server/')
 }

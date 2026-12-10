@@ -271,6 +271,8 @@ import { maxRequestBodyBytes } from './request-body-limit'
 import { buildIdeContext, buildReferencedContext } from './reference-context'
 import { maybeRunInteractive } from './interactive/entry'
 import { evaluateServerBacked } from './published-detect'
+import { readStaticBuildConfig } from './static-build'
+import { proxyCustomServer } from './custom-server-proxy'
 
 // Interactive CLI mode. When this binary is invoked as `agent-runtime
 // interactive` (or with SHOGO_INTERACTIVE=1) it runs the in-process REPL and
@@ -6215,15 +6217,62 @@ async function resolveApiProxyTarget(pm: PreviewManager): Promise<ApiProxyTarget
   return { ok: false, status: noServer ? 404 : 503, body }
 }
 
+/**
+ * Bring `pm`'s own server up and forward this request to it — the one path for
+ * every route a `custom` project declares (`/signin`, `/share/*`, `/api/*`).
+ * Redirects are not followed and the project's response headers go through
+ * untouched, so an SSO `Location` and a sign-in `Set-Cookie` reach the browser.
+ */
+async function proxyDeclaredCustomServerRoute(c: Context, pm: PreviewManager, path: string): Promise<Response> {
+  const target = await resolveApiProxyTarget(pm)
+  if (!target.ok) return c.json(target.body, target.status)
+  const url = new URL(c.req.url)
+  return proxyCustomServer({
+    port: target.port,
+    path,
+    search: url.search,
+    method: c.req.method,
+    headers: c.req.raw.headers,
+    body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : null,
+  })
+}
+
+/**
+ * The project whose own server owns `pathname`, or null when the path is
+ * static. `/p/<id>/…` strips the prefix and matches the member project; any
+ * other path is the root (anchor) project's.
+ */
+function customServerRouteTarget(pathname: string): { pm: PreviewManager; path: string } | null {
+  const parsed = parseWorkspacePreviewPath(pathname)
+  if (parsed) {
+    const pm = getWorkspacePreviewManager(parsed.projectId)
+    if (!pm) return null
+    return pm.matchesCustomServerRoute(parsed.rest) ? { pm, path: parsed.rest } : null
+  }
+  const pm = getRootPreviewManager()
+  return pm.matchesCustomServerRoute(pathname) ? { pm, path: pathname } : null
+}
+
 app.all('/api/*', async (c) => {
   // Must match `/preview/status` and the root static serve: in workspace mode
   // the anchor's manager owns the sidecar; the root-rooted one never starts.
   const pm = getRootPreviewManager()
+  const url = new URL(c.req.url)
+
+  // A `custom`-stack project runs its OWN server, and only the routes it
+  // declares reach it (`shogo.preview.json`). `/api/*` it did not declare is
+  // the same 404 a static project gets, not a proxy to a server whose router
+  // has never heard of it.
+  if (pm.hasCustomServer) {
+    if (!pm.matchesCustomServerRoute(url.pathname)) {
+      return c.json({ error: 'No API server for this project', phase: 'none' }, 404)
+    }
+    return proxyDeclaredCustomServerRoute(c, pm, url.pathname)
+  }
 
   const target = await resolveApiProxyTarget(pm)
   if (!target.ok) return c.json(target.body, target.status)
 
-  const url = new URL(c.req.url)
   const { port } = target
   const upstream = `http://127.0.0.1:${port}${url.pathname}${url.search}`
 
@@ -6356,13 +6405,23 @@ app.get('/agent/ports/listening', async (c) => {
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
 
+    const url = new URL(c.req.url)
+    const parsed = parseWorkspacePreviewPath(url.pathname)
+    const sidecarPath = parsed ? parsed.rest : '/'
+
+    // Same rule as the root proxy: a custom project's own server only answers
+    // the routes it declared.
+    if (pm.hasCustomServer) {
+      if (!pm.matchesCustomServerRoute(sidecarPath)) {
+        return c.json({ error: 'No API server for this project', phase: 'none' }, 404)
+      }
+      return proxyDeclaredCustomServerRoute(c, pm, sidecarPath)
+    }
+
     const target = await resolveApiProxyTarget(pm)
     if (!target.ok) return c.json(target.body, target.status)
 
-    const url = new URL(c.req.url)
     const { port } = target
-    const parsed = parseWorkspacePreviewPath(url.pathname)
-    const sidecarPath = parsed ? parsed.rest : '/'
     const upstream = `http://127.0.0.1:${port}${sidecarPath}${url.search}`
     try {
       const res = await fetch(upstream, {
@@ -6379,6 +6438,17 @@ app.get('/agent/ports/listening', async (c) => {
     }
   })
 
+  // A `custom` project's OWN server answers the routes it declares, on any
+  // method and any path (`/signin`, `/signout`, `/share/*`, `/ingest/*`) — for
+  // the root project and, with the `/p/<id>` prefix stripped, a member one.
+  // Everything else falls through to the static serve below, so a path that is
+  // not declared never costs a sidecar round-trip.
+  app.all('*', async (c, next) => {
+    const target = customServerRouteTarget(new URL(c.req.url).pathname)
+    if (!target) return next()
+    return proxyDeclaredCustomServerRoute(c, target.pm, target.path)
+  })
+
   // Canonicalise the bare project root to the trailing-slash form so the
   // browser resolves relative URLs against `/p/<id>/` (and `/p/:projectId/*`
   // matches). Vite builds use absolute `--base` asset URLs regardless, but
@@ -6391,7 +6461,7 @@ app.get('/agent/ports/listening', async (c) => {
     const projectId = c.req.param('projectId')
     if (!IS_WORKSPACE_RUNTIME) {
       const urlPath = new URL(c.req.url).pathname
-      return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
+      return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight(), undefined, getRootPreviewManager().staticNotFoundDocument)) ?? markedNotFound()
     }
     if (!getWorkspacePreviewManager(projectId)) return projectNotAttached(c, projectId)
     return c.redirect(`/p/${projectId}/`)
@@ -6409,7 +6479,7 @@ app.get('/agent/ports/listening', async (c) => {
     if (!pm) return projectNotAttached(c, parsed.projectId)
     const distDir = join(WORKSPACE_DIR, parsed.projectId, 'dist')
     const inFlight = BUILDING_PHASES.has(pm.phase)
-    return (await serveDist(c, distDir, parsed.rest, inFlight, parsed.projectId)) ?? markedNotFound()
+    return (await serveDist(c, distDir, parsed.rest, inFlight, parsed.projectId, pm.staticNotFoundDocument)) ?? markedNotFound()
   })
 }
 
@@ -6825,10 +6895,13 @@ app.get('/agent/schema-fingerprint', (c) => {
  * between a static publish (Object Storage only) and a server-backed publish
  * (a running `server.tsx` pod fronting `/api/*`).
  *
- * Heuristic — an app is server-backed when EITHER:
+ * Heuristic — an app is server-backed when ANY of:
  *   - `prisma/schema.prisma` declares at least one `model` (it has a DB the
  *     app reads/writes at runtime), OR
- *   - `custom-routes.ts` registers any route (`app.get/post/put/...`).
+ *   - `custom-routes.ts` registers any route (`app.get/post/put/...`), OR
+ *   - a `custom`-stack project declares its own `server` in
+ *     `shogo.preview.json` (it answers the routes it lists next to the static
+ *     build, in the preview and when published).
  *
  * `server.tsx` alone is NOT a signal: the template always ships one, so a
  * purely-static app (no models, no custom routes) stays on the static path.
@@ -6846,10 +6919,14 @@ app.get('/agent/server-info', (c) => {
       return null
     }
   }
+  const previewConfig = readStaticBuildConfig(projectDir)
+  const staticServer = previewConfig && !('error' in previewConfig) ? previewConfig.server ?? null : null
   const result = evaluateServerBacked({
     schemaSource: readIfExists(join('prisma', 'schema.prisma')),
     customRoutesSource: readIfExists('custom-routes.ts'),
     hasServerFile: existsSync(join(projectDir, 'server.tsx')),
+    staticServer,
+    hasNotFoundPage: existsSync(join(projectDir, 'dist', '404.html')),
   })
   return c.json(result)
 })
@@ -7205,12 +7282,14 @@ function serveDist(
   requestPath: string,
   buildInFlight: boolean,
   projectId?: string,
+  notFoundDocument?: string | null,
 ): Promise<Response | null> {
   return serveDistResponse(
     {
       distDir,
       requestPath,
       buildInFlight,
+      notFoundDocument: notFoundDocument ?? null,
       method: c.req.method,
       range: c.req.header('range'),
       ifNoneMatch: c.req.header('if-none-match'),
@@ -7287,7 +7366,9 @@ app.get('*', async (c) => {
     return markedNotFound()
   }
 
-  return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
+  return (
+    await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight(), undefined, getRootPreviewManager().staticNotFoundDocument)
+  ) ?? markedNotFound()
 })
 
 // =============================================================================

@@ -296,3 +296,137 @@ describe('subdomain-router worker: refused-wallet pause', () => {
     expect(calls).toHaveLength(1)
   })
 })
+
+/**
+ * SHO-696 §E: a `custom` project runs its OWN server and declares the paths that
+ * reach it (`routes:<subdomain>` = { routes, notFound }). The Worker must proxy
+ * exactly those paths, keep every other path static, and answer a real miss with
+ * the build's 404 page — while a site with no `routes:` key keeps routing only
+ * `/api/*`.
+ */
+describe('subdomain-router worker: declared routes of a custom project', () => {
+  const API = 'https://studio.shogo.ai'
+
+  /** Like mockFetch(), but the test decides each url's status and body. */
+  function mockFetchWith(handler: (url: string) => { status: number; body?: string }) {
+    mockFetch()
+    const record = globalThis.fetch as unknown as (req: Request | string, init?: Call['init']) => Promise<Response>
+    calls = []
+    globalThis.fetch = (async (req: Request | string, init?: Call['init']) => {
+      const url = typeof req === 'string' ? req : req.url
+      calls.push({ url, init })
+      // A server-backed document request probes the wake endpoint first; answer
+      // it ready so the request falls through to what this test is about.
+      if (url.includes('/wake')) return new Response('{"ready":true}', { status: 200 })
+      const { status, body } = handler(url)
+      return new Response(body ?? '', { status })
+    }) as unknown as typeof fetch
+    return record
+  }
+
+  const customEnv = (kvMap: Record<string, string | null>, extra: Record<string, unknown> = {}) => ({
+    KOURIER_ORIGIN: 'http://kourier-us.shogo.one',
+    API_PUBLISHED_ORIGIN: API,
+    SERVER_BACKED: kv(kvMap as Record<string, string>),
+    CUSTOM_DOMAINS: undefined,
+    ...extra,
+  })
+
+  const routesValue = JSON.stringify({
+    routes: ['/signin', '/share/*', '/ingest/*'],
+    notFound: '/404.html',
+  })
+
+  test('a declared non-/api route is proxied to the metal published endpoint', async () => {
+    const worker = await loadWorker()
+    mockFetchWith(() => ({ status: 302, body: 'redirect' }))
+    const env = customEnv({ acme: 'metal', 'routes:acme': routesValue })
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/signin'), env)
+    expect(res.status).toBe(302)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toBe(`${API}/api/published/acme/signin`)
+  })
+
+  test('a declared /* prefix covers the path itself and everything below it', async () => {
+    const worker = await loadWorker()
+    mockFetchWith(() => ({ status: 200, body: 'share page' }))
+    const env = customEnv({ acme: 'metal', 'routes:acme': routesValue })
+
+    for (const path of ['/share', '/share/c/123']) {
+      calls = []
+      const res = await worker.fetch(new Request(`https://acme.shogo.one${path}`), env)
+      expect(res.status).toBe(200)
+      expect(calls[0].url).toBe(`${API}/api/published/acme${path}`)
+    }
+  })
+
+  test('a path the project did not declare stays static, even under /api', async () => {
+    const worker = await loadWorker()
+    mockFetchWith((url) => (url.endsWith('/api/me') ? { status: 404 } : { status: 200, body: '<html>page</html>' }))
+    const env = customEnv({ acme: 'metal', 'routes:acme': routesValue })
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/api/me'), env)
+    expect(res.status).toBe(404)
+    expect(calls.some((c) => c.url.includes('/api/published/') && !c.url.includes('/wake'))).toBe(false)
+
+    calls = []
+    const page = await worker.fetch(new Request('https://acme.shogo.one/about', { headers: { accept: 'text/html' } }), env)
+    expect(page.status).toBe(200)
+    // Only the wake probe is allowed to reach the API; the page comes from OCI.
+    expect(calls.filter((c) => !c.url.includes('/wake')).every((c) => !c.url.includes('/api/published/'))).toBe(true)
+  })
+
+  test('an unknown document is answered with the build\u2019s 404 page and status 404, not the SPA index', async () => {
+    const worker = await loadWorker()
+    mockFetchWith((url) => {
+      if (url.endsWith('/nope')) return { status: 404 }
+      if (url.endsWith('/404.html')) return { status: 200, body: '<html>missing page</html>' }
+      return { status: 200, body: '<html>spa</html>' }
+    })
+    const env = customEnv({ acme: 'metal', 'routes:acme': routesValue })
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/nope', { headers: { accept: 'text/html' } }), env)
+    expect(res.status).toBe(404)
+    expect(await res.text()).toBe('<html>missing page</html>')
+    expect(calls.some((c) => c.url.endsWith('/index.html'))).toBe(false)
+  })
+
+  test('a declared route is never woken-and-served as a document: the proxy wins', async () => {
+    const worker = await loadWorker()
+    mockFetchWith((url) => {
+      if (url.includes('/wake')) return { status: 200, body: '{"ready":false}' }
+      return { status: 200, body: 'from the server' }
+    })
+    const env = customEnv({ acme: 'metal', 'routes:acme': routesValue })
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/signin', { headers: { accept: 'text/html' } }), env)
+    expect(await res.text()).toBe('from the server')
+    expect(calls[0].url).toBe(`${API}/api/published/acme/signin`)
+  })
+
+  test('a declared route on a knative site keeps the published host and overrides DNS', async () => {
+    const worker = await loadWorker()
+    mockFetchWith(() => ({ status: 200, body: 'knative' }))
+    const env = customEnv({ acme: 'knative', 'routes:acme': routesValue })
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/signin'), env)
+    expect(res.status).toBe(200)
+    expect(calls[0].url).toBe('https://acme.shogo.one/signin')
+    expect(calls[0].init?.cf?.resolveOverride).toBe('kourier-us.shogo.one')
+  })
+
+  test('no routes key: only /api/* is dynamic, exactly as before', async () => {
+    const worker = await loadWorker()
+    mockFetchWith(() => ({ status: 200, body: 'ok' }))
+    const env = customEnv({ acme: 'metal' })
+
+    await worker.fetch(new Request('https://acme.shogo.one/api/me'), env)
+    expect(calls[0].url).toBe(`${API}/api/published/acme/api/me`)
+
+    calls = []
+    const res = await worker.fetch(new Request('https://acme.shogo.one/signin', { headers: { accept: 'text/html' } }), env)
+    expect(res.status).toBe(200)
+    expect(calls.some((c) => c.url.includes('/api/published/') && !c.url.includes('/wake'))).toBe(false)
+  })
+})
