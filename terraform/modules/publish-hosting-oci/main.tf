@@ -584,10 +584,22 @@ resource "cloudflare_worker_script" "subdomain_router" {
       }
     }
 
+    // Paths the runtime answers itself (mirrors RESERVED_RUNTIME_PREFIXES in
+    // packages/agent-runtime/src/static-build.ts): the control plane must never
+    // be reachable through a published site's subdomain, even when the site
+    // declares `/*`.
+    const RESERVED_RUNTIME_PREFIXES = ['/agent', '/diagnostics'];
+    function isReservedRuntimePath(p) {
+      return RESERVED_RUNTIME_PREFIXES.some(function (pre) {
+        return p === pre || p.indexOf(pre + '/') === 0;
+      });
+    }
+
     // Does this path belong to the site's own server? Mirrors the runtime's
     // matchServerRoute: an exact path, or a `/prefix/*` that matches the prefix
     // itself and anything below it.
     function isServerPath(p, declared) {
+      if (isReservedRuntimePath(p)) return false;
       if (!declared) return isDynamicPath(p);
       for (let i = 0; i < declared.routes.length; i++) {
         const route = declared.routes[i];

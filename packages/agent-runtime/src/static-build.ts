@@ -120,13 +120,37 @@ function isServerRoute(route: string): boolean {
 }
 
 /**
+ * Path prefixes the runtime answers itself, whatever a project declares.
+ *
+ * `/agent/*` is the runtime's control plane — canvas SSE, `dist-files`,
+ * `publish-artifact`, `publish-build`, `server-info`, the LSP and the agent
+ * endpoints — and `/diagnostics` is its health/admin surface. `server.ts`
+ * registers a project's declared routes as an `app.all('*')` *before* both, and
+ * Hono resolves in registration order, so a declared `/*` (the natural
+ * declaration for a fully-SSR site) would proxy publishing and the canvas into
+ * the project's server and 404 them. The same shadowing is why `dist-files`
+ * lives under `/agent/` rather than `/api/` (`apps/api/src/routes/publish.ts`).
+ * It also keeps the control plane off a published site's public subdomain.
+ */
+const RESERVED_RUNTIME_PREFIXES = ['/agent', '/diagnostics'] as const
+
+/** Does the runtime own this path? See {@link RESERVED_RUNTIME_PREFIXES}. */
+export function isReservedRuntimePath(pathname: string): boolean {
+  return RESERVED_RUNTIME_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  )
+}
+
+/**
  * Does `pathname` belong to the project's server? One matcher for the runtime,
  * mirrored by the published edge Worker (`publish-hosting-oci/main.tf`):
  *   - `/signin`  matches exactly that path (and its trailing-slash form),
- *   - `/share/*` matches `/share` and anything below it (`/share/c/123`).
+ *   - `/share/*` matches `/share` and anything below it (`/share/c/123`),
+ *   - nothing under a {@link RESERVED_RUNTIME_PREFIXES} path, ever.
  */
 export function matchServerRoute(routes: string[], pathname: string): boolean {
   const path = pathname.split('?')[0].split('#')[0]
+  if (isReservedRuntimePath(path)) return false
   for (const route of routes) {
     if (route.endsWith('/*')) {
       const base = route.slice(0, -2)

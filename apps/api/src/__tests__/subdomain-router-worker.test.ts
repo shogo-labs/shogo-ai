@@ -429,4 +429,26 @@ describe('subdomain-router worker: declared routes of a custom project', () => {
     expect(res.status).toBe(200)
     expect(calls.some((c) => c.url.includes('/api/published/') && !c.url.includes('/wake'))).toBe(false)
   })
+
+  test('a site that declares /* still never exposes the runtime control plane', async () => {
+    const worker = await loadWorker()
+    mockFetchWith(() => ({ status: 200, body: 'ok' }))
+    const env = customEnv({
+      acme: 'metal',
+      'routes:acme': JSON.stringify({ routes: ['/*'], notFound: '/404.html' }),
+    })
+
+    for (const path of ['/agent/dist-files', '/agent/publish-artifact', '/agent/server-info', '/diagnostics']) {
+      calls = []
+      const res = await worker.fetch(new Request(`https://acme.shogo.one${path}`), env)
+      expect(res.status).toBe(200)
+      // Answered from the static site, not from the pod's runtime.
+      expect(calls.some((c) => c.url.includes('/api/published/') && !c.url.includes('/wake'))).toBe(false)
+    }
+
+    // Everything outside the reserved prefix is still the site's own server.
+    calls = []
+    await worker.fetch(new Request('https://acme.shogo.one/signin'), env)
+    expect(calls[0].url).toBe(`${API}/api/published/acme/signin`)
+  })
 })

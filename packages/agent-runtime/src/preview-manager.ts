@@ -3084,16 +3084,30 @@ export class PreviewManager {
   }
 
   private async backgroundSetupStaticBuild(timings: Record<string, number>, cwd: string): Promise<void> {
-    const built = await this.runStaticBuildCycle(timings)
-    this.staticWatchStop?.()
-    this.staticWatchStop = watchStaticSources(cwd, { ignore: [DEFAULT_STAGING_DIR] }, (filename) => {
-      if (this.watchersPaused || !this.started) return
-      // The project's own server reads `dist/` and its own source: a change
-      // under `server/` or to the config that declares it makes the running
-      // process stale, while an ordinary source edit only needs the rebuild.
-      if (filename && touchesStaticServerSource(filename)) this.staticServerStale = true
-      void this.runStaticBuildCycle().then(() => this.syncStaticServerAfterChange())
-    })
+    // A published image bakes `node_modules` and the built `dist/` in at build
+    // time (SHO-308 §2, {@link publishedBootPlan}), so boot there is a process
+    // start: no install, no rebuild, no watcher. Rebuilding would also replace
+    // the artifact the publish uploaded and served from the CDN. A pod whose
+    // image carries no `dist/` (an image older than the build it is meant to
+    // serve) still builds, exactly like a preview.
+    const serveBakedArtifact =
+      publishedBootPlan().fromImage && existsSync(join(cwd, 'dist', 'index.html'))
+    const built = serveBakedArtifact ? true : await this.runStaticBuildCycle(timings)
+    if (serveBakedArtifact) {
+      console.log(`[${LOG_PREFIX}] Published image carries dist/ — starting the project server without rebuilding`)
+      this._phase = 'ready'
+      this.refreshStaticServerConfig()
+    } else {
+      this.staticWatchStop?.()
+      this.staticWatchStop = watchStaticSources(cwd, { ignore: [DEFAULT_STAGING_DIR] }, (filename) => {
+        if (this.watchersPaused || !this.started) return
+        // The project's own server reads `dist/` and its own source: a change
+        // under `server/` or to the config that declares it makes the running
+        // process stale, while an ordinary source edit only needs the rebuild.
+        if (filename && touchesStaticServerSource(filename)) this.staticServerStale = true
+        void this.runStaticBuildCycle().then(() => this.syncStaticServerAfterChange())
+      })
+    }
     if (built) {
       // The learn server serves `dist/` itself, so it starts after the artifact
       // it is meant to serve exists.
