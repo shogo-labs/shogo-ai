@@ -52,6 +52,7 @@ export {
   OptimisticStore,
   type OptimisticStoreConfig,
   type StoreState,
+  type StoreId,
 } from './stores/index.js'
 
 // Storage adapters

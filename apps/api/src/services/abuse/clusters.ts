@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto'
 import { Prisma } from '../../generated/prisma-pg/client'
 import { ABUSE_CLUSTER_MIN_SIZE, ABUSE_CLUSTER_WINDOW_HOURS } from '../../config/abuse-config'
+import { PAYING_SUBSCRIPTION_SQL } from './candidates'
 
 /** sha256 of the normalised text. */
 function messageHash(text: string): string {
@@ -63,7 +64,7 @@ export async function detectClusters(
         SELECT 1 FROM members m
         JOIN subscriptions s ON s."workspaceId" = m."workspaceId"
         WHERE m."userId" = sra."userId"
-          AND s.status IN ('active','trialing','past_due')
+          AND ${PAYING_SUBSCRIPTION_SQL}
       )
   `
 

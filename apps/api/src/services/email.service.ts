@@ -280,8 +280,9 @@ export async function sendTrialUnavailableEmail(params: {
   dashboardUrl: string
   /**
    * `blocked_duplicate_card` | `blocked_duplicate_user` |
-   * `blocked_duplicate_network` | `blocked_prepaid_card` | `blocked_seat_limit`
-   * for a trial, `solo_founder_prepaid` for a refunded Solo Founder purchase.
+   * `blocked_duplicate_network` | `blocked_prepaid_card` | `blocked_seat_limit` |
+   * `blocked_linked_identity` for a trial, `solo_founder_prepaid` for a
+   * refunded Solo Founder purchase.
    */
   reason?: string | null
   /** Override the subject/heading (the Solo Founder refund reuses this template). */
@@ -302,7 +303,9 @@ export async function sendTrialUnavailableEmail(params: {
           ? `Free trials include up to ${TRIAL_MAX_SEATS} seats. Start a paid plan to add more, or start the trial again with ${TRIAL_MAX_SEATS} seats or fewer.`
           : params.reason === 'blocked_duplicate_network'
             ? "A free trial has already been started from this network. You can still subscribe without a trial."
-            : 'This card or account has already used a free trial. You can still subscribe without a trial.')
+            : params.reason === 'blocked_linked_identity'
+              ? 'A free trial has already been used by an account linked to this one. You can still subscribe without a trial.'
+              : 'This card or account has already used a free trial. You can still subscribe without a trial.')
   return sendTemplateEmail('trial-unavailable', params.to, {
     workspaceName: params.workspaceName,
     planName: params.planName,

@@ -215,3 +215,49 @@ describe('trusted OAuth provider', () => {
     expect(r.decision).toBe('credit_full')
   })
 })
+
+// ===========================================================================
+// SHO-693: a rented address and a repeated display name
+// ===========================================================================
+
+describe('scoreSignupRisk: hosting and shared display name (SHO-693)', () => {
+  test('a hosting signup address adds hostingIp', () => {
+    const result = scoreSignupRisk(features({ hostingIp: true }))
+    expect(result.signals).toContainEqual({ name: 'hosting_ip', weight: SIGNUP_RISK_WEIGHTS.hostingIp })
+  })
+
+  test('a Google sign-up from a hosting address does not get the −15 (AC6)', () => {
+    const result = scoreSignupRisk(features({ provider: 'social', emailVerified: true, hostingIp: true }))
+    expect(result.signals.map((s) => s.name)).toContain('hosting_ip')
+    expect(result.signals.map((s) => s.name)).not.toContain('trusted_oauth_provider')
+    expect(result.score).toBe(SIGNUP_RISK_WEIGHTS.hostingIp)
+  })
+
+  test('a clean Google sign-up still gets the −15', () => {
+    const result = scoreSignupRisk(features({ provider: 'social', emailVerified: true }))
+    expect(result.signals.map((s) => s.name)).toContain('trusted_oauth_provider')
+    expect(result.score).toBe(0)
+  })
+
+  test('two accounts with one name is shared_display_name_2plus, and it cancels the −15', () => {
+    const result = scoreSignupRisk(features({ provider: 'social', emailVerified: true, sharedDisplayNameAccounts: 1 }))
+    expect(result.signals).toContainEqual({
+      name: 'shared_display_name_2plus',
+      weight: SIGNUP_RISK_WEIGHTS.sharedDisplayName2,
+    })
+    expect(result.signals.map((s) => s.name)).not.toContain('trusted_oauth_provider')
+  })
+
+  test('four accounts with one name is the higher tier, not added on top', () => {
+    const result = scoreSignupRisk(features({ sharedDisplayNameAccounts: 3 }))
+    expect(result.signals).toContainEqual({
+      name: 'shared_display_name_4plus',
+      weight: SIGNUP_RISK_WEIGHTS.sharedDisplayName4,
+    })
+    expect(result.signals.map((s) => s.name)).not.toContain('shared_display_name_2plus')
+  })
+
+  test('no shared name and no hosting address adds nothing', () => {
+    expect(scoreSignupRisk(features()).signals).toEqual([])
+  })
+})

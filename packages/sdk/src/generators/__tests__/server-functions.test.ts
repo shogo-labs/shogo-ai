@@ -58,3 +58,16 @@ describe('generateServerFunctions', () => {
     expect(out).toContain('/api/users')
   })
 })
+
+describe('generateServerFunctions with Int ids', () => {
+  test('types the id argument as a number', () => {
+    const model: PrismaModel = {
+      name: 'Invoice',
+      fields: [{ ...idField(), type: 'Int' }, scalarField('total', 'Float')],
+    }
+    const out = generateServerFunctions([model])
+    expect(out).toContain('getInvoiceById(args: { data: { id: number; userId?: string } })')
+    expect(out).toContain('updateInvoice(args: { data: { id: number; input: InvoiceUpdateInput; userId?: string } })')
+    expect(out).toContain('deleteInvoice(args: { data: { id: number; userId?: string } })')
+  })
+})

@@ -28,6 +28,22 @@ export interface StoreState {
   error: string | null
 }
 
+/**
+ * An ID the store can key by.
+ *
+ * The API serialises a `BigInt` key as a string and an `Int` key as a number,
+ * and a store can also hold a native `bigint` straight from Prisma. They all
+ * resolve to the same map entry, because the store keys by `String(id)`.
+ */
+export type StoreId = string | number | bigint
+
+/** A usable React/MobX key: non-empty, and finite when it is a number. */
+function isValidId(id: StoreId | null | undefined): id is StoreId {
+  if (typeof id === 'number') return Number.isFinite(id)
+  if (typeof id === 'bigint') return true
+  return typeof id === 'string' && id !== ''
+}
+
 // ============================================================================
 // OptimisticStore
 // ============================================================================
@@ -55,7 +71,7 @@ export interface StoreState {
  * await workspaceStore.delete(workspace.id)
  * ```
  */
-export class OptimisticStore<T extends { id: string }> {
+export class OptimisticStore<T extends { id: StoreId }> {
   /** All items in the store */
   items = new Map<string, T>()
 
@@ -100,32 +116,32 @@ export class OptimisticStore<T extends { id: string }> {
   }
 
   /** Get item by ID */
-  get(id: string): T | undefined {
-    return this.items.get(id)
+  get(id: StoreId): T | undefined {
+    return this.items.get(String(id))
   }
 
   /** Check if an item has a pending operation */
-  isPending(id: string): boolean {
+  isPending(id: StoreId): boolean {
     return (
-      this.pendingCreates.has(id) ||
-      this.pendingUpdates.has(id) ||
-      this.pendingDeletes.has(id)
+      this.pendingCreates.has(String(id)) ||
+      this.pendingUpdates.has(String(id)) ||
+      this.pendingDeletes.has(String(id))
     )
   }
 
   /** Check if item is being created */
-  isCreating(id: string): boolean {
-    return this.pendingCreates.has(id)
+  isCreating(id: StoreId): boolean {
+    return this.pendingCreates.has(String(id))
   }
 
   /** Check if item is being updated */
-  isUpdating(id: string): boolean {
-    return this.pendingUpdates.has(id)
+  isUpdating(id: StoreId): boolean {
+    return this.pendingUpdates.has(String(id))
   }
 
   /** Check if item is being deleted */
-  isDeleting(id: string): boolean {
-    return this.pendingDeletes.has(id)
+  isDeleting(id: StoreId): boolean {
+    return this.pendingDeletes.has(String(id))
   }
 
   // ==========================================================================
@@ -156,7 +172,7 @@ export class OptimisticStore<T extends { id: string }> {
       runInAction(() => {
         this.items.clear()
         for (const item of items) {
-          this.items.set(item.id, item)
+          this.items.set(String(item.id), item)
         }
         this.isLoading = false
       })
@@ -174,7 +190,7 @@ export class OptimisticStore<T extends { id: string }> {
   /**
    * Load a single item by ID
    */
-  async loadById(id: string): Promise<T> {
+  async loadById(id: StoreId): Promise<T> {
     try {
       const { data } = await this.http.get<{ ok: boolean; data?: any }>(
         `${this.endpoint}/${id}`
@@ -187,7 +203,7 @@ export class OptimisticStore<T extends { id: string }> {
       const item = this.transform(data.data)
 
       runInAction(() => {
-        this.items.set(item.id, item)
+        this.items.set(String(item.id), item)
       })
 
       return item
@@ -242,7 +258,7 @@ export class OptimisticStore<T extends { id: string }> {
       runInAction(() => {
         this.pendingCreates.delete(tempId)
         this.items.delete(tempId)
-        this.items.set(item.id, item)
+        this.items.set(String(item.id), item)
       })
 
       return item
@@ -265,20 +281,20 @@ export class OptimisticStore<T extends { id: string }> {
    * Update an item with optimistic update.
    * Changes appear immediately, roll back on failure.
    */
-  async update(id: string, changes: Partial<T>): Promise<T> {
+  async update(id: StoreId, changes: Partial<T>): Promise<T> {
     // Validate ID
-    if (!id || typeof id !== 'string') {
+    if (!isValidId(id)) {
       console.error('[OptimisticStore] update called with invalid id:', id)
       throw new Error('Invalid ID')
     }
 
-    const existing = this.items.get(id)
+    const existing = this.items.get(String(id))
     if (!existing) {
       throw new Error('Item not found')
     }
 
     // Don't allow concurrent updates to same item
-    if (this.pendingUpdates.has(id)) {
+    if (this.pendingUpdates.has(String(id))) {
       throw new Error('Update already in progress')
     }
 
@@ -286,8 +302,8 @@ export class OptimisticStore<T extends { id: string }> {
 
     // Optimistic: update immediately
     runInAction(() => {
-      this.pendingUpdates.set(id, previousState)
-      this.items.set(id, {
+      this.pendingUpdates.set(String(id), previousState)
+      this.items.set(String(id), {
         ...existing,
         ...changes,
         updatedAt: new Date(),
@@ -309,16 +325,16 @@ export class OptimisticStore<T extends { id: string }> {
 
       // Success: apply server response
       runInAction(() => {
-        this.pendingUpdates.delete(id)
-        this.items.set(id, item)
+        this.pendingUpdates.delete(String(id))
+        this.items.set(String(id), item)
       })
 
       return item
     } catch (error) {
       // Rollback: restore previous state
       runInAction(() => {
-        this.pendingUpdates.delete(id)
-        this.items.set(id, previousState)
+        this.pendingUpdates.delete(String(id))
+        this.items.set(String(id), previousState)
         this.error = error instanceof Error ? error.message : 'Update failed'
       })
       throw error
@@ -333,27 +349,27 @@ export class OptimisticStore<T extends { id: string }> {
    * Delete an item with optimistic update.
    * Item disappears immediately, reappears on failure.
    */
-  async delete(id: string): Promise<void> {
+  async delete(id: StoreId): Promise<void> {
     // Validate ID
-    if (!id || typeof id !== 'string') {
+    if (!isValidId(id)) {
       console.error('[OptimisticStore] delete called with invalid id:', id)
       throw new Error('Invalid ID')
     }
 
-    const existing = this.items.get(id)
+    const existing = this.items.get(String(id))
     if (!existing) {
       return // Already deleted
     }
 
     // Don't allow concurrent deletes
-    if (this.pendingDeletes.has(id)) {
+    if (this.pendingDeletes.has(String(id))) {
       return
     }
 
     // Optimistic: remove immediately
     runInAction(() => {
-      this.pendingDeletes.add(id)
-      this.items.delete(id)
+      this.pendingDeletes.add(String(id))
+      this.items.delete(String(id))
       this.error = null
     })
 
@@ -362,13 +378,13 @@ export class OptimisticStore<T extends { id: string }> {
 
       // Success: confirm deletion
       runInAction(() => {
-        this.pendingDeletes.delete(id)
+        this.pendingDeletes.delete(String(id))
       })
     } catch (error) {
       // Rollback: restore item
       runInAction(() => {
-        this.pendingDeletes.delete(id)
-        this.items.set(id, existing)
+        this.pendingDeletes.delete(String(id))
+        this.items.set(String(id), existing)
         this.error = error instanceof Error ? error.message : 'Delete failed'
       })
       throw error
@@ -398,23 +414,23 @@ export class OptimisticStore<T extends { id: string }> {
    * Add an item directly to the store (for external updates like WebSocket)
    */
   addItem(item: T): void {
-    this.items.set(item.id, item)
+    this.items.set(String(item.id), item)
   }
 
   /**
    * Remove an item directly from the store (for external updates like WebSocket)
    */
-  removeItem(id: string): void {
-    this.items.delete(id)
+  removeItem(id: StoreId): void {
+    this.items.delete(String(id))
   }
 
   /**
    * Update an item directly in the store (for external updates like WebSocket)
    */
-  updateItem(id: string, changes: Partial<T>): void {
-    const existing = this.items.get(id)
+  updateItem(id: StoreId, changes: Partial<T>): void {
+    const existing = this.items.get(String(id))
     if (existing) {
-      this.items.set(id, { ...existing, ...changes } as T)
+      this.items.set(String(id), { ...existing, ...changes } as T)
     }
   }
 }
