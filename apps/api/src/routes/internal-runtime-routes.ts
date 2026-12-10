@@ -4356,12 +4356,26 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       }
     }
 
-    const { autoGrowDisk } = await import('../services/disk-auto-grow.service')
-    const result = await autoGrowDisk(scope, {
-      usedBytes,
-      totalBytes,
-      enospc: body.enospc === true,
-    })
+    // Desktop has no wallet, no billing job and no separate drive. The cloud
+    // service is imported inside a constant guard so the packaging build folds
+    // the branch away and the metal warm-pool controller it reaches never lands
+    // in `resources/bundle/api.js`; the opaque specifier keeps a `.ts` path from
+    // surviving into that bundle. See
+    // `lib/runtime/__tests__/local-bundle-integrity.test.ts`.
+    type AutoGrowResult = { grew: boolean; fromGiB: number; toGiB: number; reason?: string }
+    let result: AutoGrowResult
+    if (process.env.SHOGO_LOCAL_MODE !== 'true') {
+      const { autoGrowDisk } = (await import(
+        new URL('../services/disk-auto-grow.service.ts', import.meta.url).href
+      )) as typeof import('../services/disk-auto-grow.service')
+      result = await autoGrowDisk(scope, {
+        usedBytes,
+        totalBytes,
+        enospc: body.enospc === true,
+      })
+    } else {
+      result = { grew: false, fromGiB: 0, toGiB: 0, reason: 'disabled' }
+    }
     return c.json(result)
   })
 
