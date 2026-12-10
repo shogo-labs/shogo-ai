@@ -113,6 +113,8 @@ interface Family {
   projectId: string
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000
+
 /**
  * The reported shape: an Enterprise parent holds the subscription and the
  * wallet; the child (`Nada`) has neither and pools the parent's.
@@ -157,10 +159,12 @@ async function seedFamily(opts: {
       seats: 1,
       status: 'active',
       billingInterval: 'monthly',
-      currentPeriodStart: new Date('2026-03-01T00:00:00Z'),
-      currentPeriodEnd: new Date('2027-04-01T00:00:00Z'),
+      // Relative to the clock the route reads: a seeded 2026-03-01 period ages
+      // out and turns a green suite red once the period end passes.
+      currentPeriodStart: new Date(Date.now() - 10 * DAY_MS),
+      currentPeriodEnd: new Date(Date.now() + 20 * DAY_MS),
       cancelAtPeriodEnd: false,
-      firstPaidAt: new Date('2026-03-01T00:00:00Z'),
+      firstPaidAt: new Date(Date.now() - 10 * DAY_MS),
     },
   })
 
@@ -174,7 +178,7 @@ async function seedFamily(opts: {
         monthlyIncludedAllocationUsd: 1000,
         anniversaryDay: 1,
         lastDailyReset: new Date(),
-        lastMonthlyReset: new Date('2026-12-01T00:00:00Z'),
+        lastMonthlyReset: new Date(Date.now() - DAY_MS),
         ...(opts.wallet ?? {}),
       },
     })
@@ -235,8 +239,9 @@ describe('SHO-697 AC1 — a sub-team of an Enterprise workspace can buy disk', (
     expect(res.status).toBe(200)
 
     const { runDiskAddonDaily } = await import('../jobs/disk-addon-daily')
-    // A day the boot cron has not already claimed.
-    const summary = await runDiskAddonDaily(new Date('2026-12-20T12:00:00Z'))
+    // Today: the seeded period is active around the real clock, and a fresh
+    // database has not claimed this day yet.
+    const summary = await runDiskAddonDaily(new Date())
     expect(summary.charged).toBeGreaterThan(0)
 
     // The debit lands on the family's payer: the parent.
