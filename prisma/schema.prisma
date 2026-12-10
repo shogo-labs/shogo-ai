@@ -64,6 +64,10 @@ model User {
   // Normalized email (lowercased; Gmail dots and plus tags removed) used by the
   // signup risk scorer to detect duplicate accounts. Cloud-only.
   emailCanonical              String?
+  // Normalized display name (SHO-693): NFKC, lowercased, whitespace collapsed.
+  // Two accounts with no shared network but the same name are the same person.
+  // Kept as text so both tracks share one read/write path.
+  nameCanonical               String?
   // Activation funnel timestamps (SHO-258 §§2,7). `firstCapHitAt` is the first
   // time a usage gate answered 402 for this user; `firstPreviewSeenAt` is the
   // first time they opened one of their own project previews. Both are written
@@ -119,6 +123,7 @@ model User {
   @@index([createdAt])
   @@index([homeRegion])
   @@index([emailCanonical])
+  @@index([nameCanonical])
   @@index([bannedAt])
   @@map("users")
 }
@@ -1894,6 +1899,36 @@ model SignupRiskAssessment {
   @@map("signup_risk_assessments")
 }
 
+/// Every network an account has been seen on (SHO-693). `sessions.ipAddress`
+/// is not enough on its own — signing out deletes the session row — and
+/// `signup_risk_assessments` only holds the network at signup, which a farm
+/// rotates for each account while reusing the same later-login IPs.
+///
+/// Written best-effort at sign-up, at every session creation and at checkout.
+/// One row per (user, ipPrefix, deviceId), so a repeat sighting only moves
+/// `lastSeenAt`.
+model AccountNetworkSighting {
+  id          String   @id @default(uuid())
+  userId      String
+  /// The exact address as seen. Informational; matching uses `ipPrefix`.
+  ip          String?
+  /// `ipPrefixFor(ip)` — the IPv4 address, or the IPv6 /64. Indexed: the
+  /// linked-identity check looks accounts up by it.
+  ipPrefix    String?
+  deviceId    String?
+  /// The address belongs to a hosting/VPS provider (config/hosting-ip.ts).
+  hosting     Boolean  @default(false)
+  /// signup | session | checkout
+  source      String
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  @@unique([userId, ipPrefix, deviceId])
+  @@index([ipPrefix])
+  @@index([deviceId])
+  @@map("account_network_sightings")
+}
+
 /// Records each workspace (and card fingerprint) that has used its one free
 /// trial. Rows are written from the checkout webhook, not at checkout time, so
 /// an abandoned checkout does not consume the trial.
@@ -1906,11 +1941,21 @@ model TrialRedemption {
   /// Stripe `card.fingerprint`. Unique so one physical card can only fund one
   /// free trial, across all accounts.
   cardFingerprint      String?  @unique
+  /// The card's `billing_details.name`, normalised (SHO-693). Two accounts
+  /// paying with cards in the same cardholder name at the same postal code are
+  /// the same person even when the fingerprints differ.
+  cardholderName       String?
+  billingCountry       String?
+  billingPostal        String?
   planId               String
   /// trialing | converted | ended | blocked_duplicate_card | blocked_duplicate_user
   /// | blocked_duplicate_network | blocked_prepaid_card | blocked_seat_limit
+  /// | blocked_linked_identity
   /// (see `TRIAL_STATUS` in services/trial.service.ts)
   status               String
+  /// Why a `blocked_linked_identity` row was blocked: the link kinds that
+  /// fired and the account/workspace each one matched (SHO-693).
+  linkEvidence         Json?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 

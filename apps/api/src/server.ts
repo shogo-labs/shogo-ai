@@ -382,6 +382,7 @@ const metalRoutes: any = cloud.metalRoutes ?? emptyRouter
 const metalE2eRoutes: any = cloud.metalE2eRoutes ?? emptyRouter
 const externalPreviewRoutes: any = cloud.externalPreviewRoutes ?? emptyRouter
 const createAdminRoutes: any = cloud.createAdminRoutes ?? emptyRouter
+const adminWorkspaceDeleteRoutes: any = cloud.adminWorkspaceDeleteRoutes ?? emptyRouter
 const adminModelCatalogRoutes: any = cloud.adminModelCatalogRoutes ?? emptyRouter
 const checkRedisHealth: any = cloud.checkRedisHealth ?? (async () => ({ healthy: true, latencyMs: 0 }))
 const isTunnelRedisDegraded: any = cloud.isTunnelRedisDegraded ?? (() => false)
@@ -11159,6 +11160,14 @@ app.post(
     return c.json({ ok: true, released, invoiceId, overageOutstandingUsd: wallet.overageOutstandingUsd })
   },
 )
+
+// Ops workspace delete: the same teardown as the user delete (SHO-690). The
+// generated router below runs no model hooks, so its bare `prisma.workspace.delete`
+// skipped the child guard, the Stripe cancel and the bucket purge. Mounted
+// FIRST — Hono's first match wins — so a regenerate cannot take it back.
+// Desktop keeps no admin surface: `adminWorkspaceDeleteRoutes` is an empty
+// router in local mode (its delete is `local-workspaces.ts`, which cancels first).
+app.route('/api/admin', adminWorkspaceDeleteRoutes())
 
 // Generated admin CRUD routes - full model CRUD with pagination/search/sorting.
 // Protected by auth + super_admin. NOTE: createAdminRoutes applies these as

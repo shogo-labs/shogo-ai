@@ -52,6 +52,7 @@ export type UsageBlockReason =
   /** @deprecated Pre-SHO-694 string for `overage_requires_paid_plan`; never emitted now. */
   | 'overage_requires_payment'
   | 'shogo_credit_hoshi_only'
+  | 'trial_seat_pending'
   | 'usage_limit_reached'
 
 /**
@@ -168,6 +169,11 @@ export function usageLimitErrorPayload(
         code: 'overage_requires_paid_plan',
         message:
           "On-demand usage needs an active paid plan with a payment method on file. It starts once your trial ends and your first payment clears — add or verify a payment method in Billing to enable it now.",
+      }
+    case 'trial_seat_pending':
+      return {
+        code: 'trial_seat_pending',
+        message: "Teammates' AI usage starts with your first payment.",
       }
     case 'shogo_credit_hoshi_only':
       return {
