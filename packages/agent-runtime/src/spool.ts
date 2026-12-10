@@ -155,6 +155,66 @@ export function spoolPath(name: string, workspaceDir?: string): string {
 }
 
 /**
+ * Delete spool entries whose name starts with `prefix`.
+ *
+ * A `mkdtemp` scratch directory is not a file that expires on its own: a publish
+ * build context is a whole copy of the project, and a pack killed before its
+ * `finally` — an OOM, a guest recycle, a host reboot — leaves gigabytes behind
+ * that nothing ever reclaims. Nada App's `/data` went 4.84 GiB → 17.9 GiB of
+ * 20.96 GiB that way across three quarantines, and every later pack then failed
+ * on a disk that was nearly full instead of on anything the project did.
+ *
+ * `keep` is the set of directories a request in flight owns. Only this process
+ * creates entries under `prefix` in the spool dir, so anything not in the set is
+ * abandoned; `maxAgeMs` is a grace for a sibling process (or a request that just
+ * started) rather than a lifetime, and is deliberately far below the age of a
+ * leaked context.
+ */
+export function sweepSpoolPrefix(
+  prefix: string,
+  maxAgeMs: number,
+  keep: ReadonlySet<string> = new Set(),
+): { removed: number; bytes: number } {
+  const dir = spoolDir()
+  let removed = 0
+  let bytes = 0
+  try {
+    const cutoff = Date.now() - maxAgeMs
+    for (const entry of readdirSync(dir)) {
+      if (!entry.startsWith(prefix)) continue
+      const full = join(dir, entry)
+      if (keep.has(full)) continue
+      try {
+        if (statSync(full).mtimeMs >= cutoff) continue
+        bytes += subtreeBytes(full)
+        rmSync(full, { recursive: true, force: true })
+        removed++
+      } catch {}
+    }
+  } catch {}
+  if (removed) {
+    console.log(
+      `[spool] reclaimed ${removed} abandoned ${prefix}* entr${removed === 1 ? 'y' : 'ies'} ` +
+        `(${(bytes / (1024 * 1024)).toFixed(0)} MB) from ${dir}`,
+    )
+  }
+  return { removed, bytes }
+}
+
+/** Apparent size of everything under `path`. Best effort: unreadable entries count 0. */
+function subtreeBytes(path: string): number {
+  let total = 0
+  try {
+    const stat = statSync(path)
+    if (!stat.isDirectory()) return stat.size
+    for (const entry of readdirSync(path)) {
+      total += subtreeBytes(join(path, entry))
+    }
+  } catch {}
+  return total
+}
+
+/**
  * Delete spool entries older than `maxAgeMs`.
  *
  * A request killed between writing the spool and its `finally` leaves a
