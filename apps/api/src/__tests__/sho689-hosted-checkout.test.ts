@@ -170,6 +170,16 @@ async function post(userId: string, path: string, body: unknown) {
   return { res, json }
 }
 
+/**
+ * A checkout that declines the free trial, for the reason
+ * `qa-sho683-checkout-attribution.e2e.test.ts` gives: trial eligibility reads
+ * `SignupRiskAssessment` and `User.emailCanonical`, both Postgres-only and in
+ * the schema-parity allow list, so this SQLite fixture cannot serve them (the
+ * trial path has its own suite). Which workspace the Checkout targets — the
+ * thing this card changed — is decided before the trial fields are built.
+ */
+const PAID_CHECKOUT = { trial: false } as const
+
 async function get(userId: string, path: string) {
   const res = await server.fetch(asUser(userId, path))
   const json = await res.json().catch(() => ({}))
@@ -200,6 +210,7 @@ describe('SHO-689 a checkout from a hosted workspace targets the paying workspac
     const { user, payer, hosted } = await hostedOwner()
 
     const { res } = await post(user.id, '/api/billing/checkout', {
+      ...PAID_CHECKOUT,
       workspaceId: hosted.id,
       planId: 'business',
       billingInterval: 'monthly',
@@ -220,6 +231,7 @@ describe('SHO-689 a checkout from a hosted workspace targets the paying workspac
     const { user, payer, hosted } = await hostedOwner()
 
     await post(user.id, '/api/billing/checkout', {
+      ...PAID_CHECKOUT,
       workspaceId: hosted.id,
       planId: 'business',
       billingInterval: 'monthly',
@@ -252,6 +264,7 @@ describe('SHO-689 a checkout from a hosted workspace targets the paying workspac
     const { user, payer } = await hostedOwner()
 
     const { res } = await post(user.id, '/api/billing/checkout', {
+      ...PAID_CHECKOUT,
       workspaceId: payer.id,
       planId: 'business',
       billingInterval: 'annual',
