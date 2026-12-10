@@ -196,6 +196,26 @@ function bestEffortReclaimDiskSpace(cwd: string): string[] {
   return removed
 }
 
+/**
+ * Ask the API to grow the workspace drive after a build failed with ENOSPC
+ * (SHO-697). Best-effort and bounded: it waits at most 20 s, and any failure
+ * falls back to the reclaim + "free space" message. `null` means nothing
+ * happened (off metal, no drive, or a refused grow).
+ */
+async function tryAutoGrowOnEnospc(): Promise<{ grew: boolean; fromGiB: number; toGiB: number } | null> {
+  try {
+    const [{ requestDiskAutoGrow }, { readWorkspaceDriveUsage }] = await Promise.all([
+      import('./disk-auto-grow-client'),
+      import('./workspace-drive'),
+    ])
+    const usage = await readWorkspaceDriveUsage()
+    if (!usage) return null
+    return await requestDiskAutoGrow({ usage, enospc: true, waitMs: 20_000 })
+  } catch {
+    return null
+  }
+}
+
 /** Derive the project id from a `<root>/.shogo/logs/build.log` path (best-effort). */
 function projectIdFromLogPath(logPath: string): string | undefined {
   const m = logPath.replace(/\\/g, '/').match(/([^/]+)\/\.shogo\/logs\/[^/]+$/)
@@ -4162,9 +4182,16 @@ export class PreviewManager {
       let message = `Build failed (vite exited with code ${exitCode}).${stderrTail ? ` ${stderrTail.trim().slice(-500)}` : ''}`
       if (ENOSPC_PATTERN.test(stderrTail)) {
         const reclaimed = bestEffortReclaimDiskSpace(cwd)
-        message = reclaimed.length
-          ? `Workspace disk is full (build failed with ENOSPC). Freed cache space at: ${reclaimed.join(', ')}. Run \`du -sh\` to find large files, delete what you don't need, then rebuild.`
-          : `Workspace disk is full (build failed with ENOSPC). Could not free any cache automatically. Run \`du -sh\` to find large files, delete what you don't need, then rebuild.`
+        // Auto-grow first (SHO-697): a full disk that grows itself is the fix
+        // that needs nobody to click anything.
+        const grown = await tryAutoGrowOnEnospc()
+        if (grown?.grew) {
+          message = `Workspace disk was full (build failed with ENOSPC) and grew from ${grown.fromGiB} to ${grown.toGiB} GiB. Rebuild the preview.`
+        } else {
+          message = reclaimed.length
+            ? `Workspace disk is full (build failed with ENOSPC). Freed cache space at: ${reclaimed.join(', ')}. Run \`du -sh\` to find large files, delete what you don't need, then rebuild.`
+            : `Workspace disk is full (build failed with ENOSPC). Could not free any cache automatically. Run \`du -sh\` to find large files, delete what you don't need, then rebuild.`
+        }
       }
       // A prebuilt dist/ (template seed) already marked `_phase = 'ready'`
       // before this — the first REAL — build ran (see start()'s fast-path

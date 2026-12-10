@@ -26,8 +26,11 @@ import { refreshStorageHealthInBackground, storageHealth } from './services/stor
 import { buildHealthPayload } from './lib/health-payload'
 // processInterleavedStream no longer needed — V2 SDK handles streaming natively
 import type { InstanceSizeName } from './config/instance-sizes'
-import { resolveWorkspaceDiskMiB, workspaceDiskIncludedGiB } from './config/instance-sizes'
-import { diskAddonMonthlyUsd } from './config/disk-pricing'
+import {
+  resolveWorkspaceDiskMiB,
+  workspaceDiskCeilingGiB,
+  workspaceDiskIncludedGiB,
+} from './config/instance-sizes'
 import * as workspaceService from './services/workspace.service'
 import * as workspaceModelsService from './services/workspace-models.service'
 import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer, RAW_REGION_ID } from './lib/region'
@@ -267,12 +270,14 @@ import { decide, getAccess, loadAccess } from './lib/authz'
 import { whatsappEmbeddedSignupFeatureFlag } from './lib/whatsapp-platform'
 import {
   describeProjectDisk,
-  instanceMinScale,
+  diskBilledTo,
+  diskSpendPreflight,
   planDiskChange,
   readRuntimeDiskUsage,
   readWorkspaceRuntimeDiskUsage,
   resolveDiskAddonEligibility,
 } from './services/project-disk.service'
+import { applyDiskSize, diskSubstrateFor } from './services/disk-auto-grow.service'
 import {
   describeProjectMachine,
   planMachineChange,
@@ -4520,15 +4525,7 @@ app.delete('/api/projects/:projectId/preferred-instance', async (c) => {
 
 /** Which substrate owns this project's runtime, for the Disk panel. */
 async function projectDiskSubstrate(projectId: string): Promise<'local' | 'metal' | 'knative'> {
-  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
-  try {
-    const { getProjectSubstrate } = await import('./lib/substrate/router')
-    const substrate = await getProjectSubstrate(projectId)
-    return substrate.kind === 'metal' ? 'metal' : 'knative'
-  } catch (err: any) {
-    console.warn(`[ProjectDisk] substrate probe failed for ${projectId}:`, err?.message ?? err)
-    return 'knative'
-  }
+  return diskSubstrateFor({ kind: 'project', id: projectId })
 }
 
 app.get('/api/projects/:projectId/disk', async (c) => {
@@ -4544,7 +4541,13 @@ app.get('/api/projects/:projectId/disk', async (c) => {
 
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { workspaceDiskGiB: true, workspace: { select: { instanceSize: true } } },
+    select: {
+      workspaceDiskGiB: true,
+      diskAutoGrewAt: true,
+      workspace: {
+        select: { instanceSize: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+      },
+    },
   })
   if (!project) {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -4564,6 +4567,11 @@ app.get('/api/projects/:projectId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: project.workspace?.diskAutoGrow !== false,
+      autoGrowMaxGiB: project.workspace?.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: project.diskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
   )
 })
@@ -4599,7 +4607,13 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     .catch(() => ({}) as { sizeGiB?: number | string })
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { workspaceDiskGiB: true, workspace: { select: { instanceSize: true } } },
+    select: {
+      workspaceDiskGiB: true,
+      diskAutoGrewAt: true,
+      workspace: {
+        select: { instanceSize: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+      },
+    },
   })
   if (!project) {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -4615,62 +4629,33 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
   }
 
-  // Wallet pre-flight: growing the add-on must be affordable for a month. A
-  // shrink is refused above, so the delta is never negative. Local mode has no
-  // wallet and no charge.
-  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
-    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
-    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
-    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
-    if (deltaMonthlyUsd > 0) {
-      const { getUsdBalance } = await import('./lib/voice-cost')
-      const balance = await getUsdBalance(workspaceId).catch(() => 0)
-      if (balance < deltaMonthlyUsd) {
-        return c.json(
-          {
-            error: {
-              code: 'usage_limit_reached',
-              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
-              requiredUsd: deltaMonthlyUsd,
-              availableUsd: balance,
-            },
-          },
-          402,
-        )
-      }
-    }
-  }
-
-  await prisma.project.update({
-    where: { id: projectId },
-    data: { workspaceDiskGiB: plan.sizeGiB },
+  // Spend pre-flight: the workspace that PAYS must be able to afford the delta
+  // (SHO-697). It gates on one day's accrual, because the add-on is billed
+  // daily to the family wallet — an Enterprise child is uncapped, and a purchase
+  // beyond a spend cap is refused with the fix that applies.
+  const spend = await diskSpendPreflight(workspaceId, {
+    fromGiB: currentEffectiveGiB,
+    toGiB: plan.sizeGiB,
+    instanceSize,
   })
-
-  // Grow a running VM right away. A project that isn't running picks the size
-  // up on its next open (the assign env carries it). `minScale` is passed
-  // through so this never downgrades an always-on project.
-  const substrate = await projectDiskSubstrate(projectId)
-  let growError: string | undefined
-  if (substrate === 'metal') {
-    try {
-      const { resizeProjectRuntime } = await import('./lib/substrate/router')
-      const outcomes = await resizeProjectRuntime(projectId, {
-        disk: `${plan.sizeGiB}Gi`,
-        minScale: instanceMinScale(instanceSize),
-      })
-      // A live runtime that answered 'unsupported' (or whose host call failed)
-      // never saw the new size — report it instead of a silent 200 (SHO-401).
-      const failed = (outcomes ?? []).find((o) => o.error || o.disk === 'unsupported')
-      if (failed) {
-        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
-        console.warn(`[ProjectDisk] live grow for ${projectId} did not apply:`, growError)
-      }
-    } catch (err: any) {
-      growError = err?.message ?? String(err)
-      console.warn(`[ProjectDisk] live grow for ${projectId} failed:`, growError)
-    }
+  if (!spend.ok) {
+    return c.json(
+      {
+        error: {
+          code: spend.code,
+          message: spend.message,
+          requiredUsd: spend.requiredUsd,
+        },
+      },
+      spend.status,
+    )
   }
+
+  const substrate = await projectDiskSubstrate(projectId)
+  const { growError } = await applyDiskSize(
+    { kind: 'project', id: projectId },
+    { sizeGiB: plan.sizeGiB, instanceSize, substrate },
+  )
 
   const usage = substrate === 'metal' ? await readRuntimeDiskUsage(projectId, workspaceId) : null
   return c.json({
@@ -4681,6 +4666,11 @@ app.put('/api/projects/:projectId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: project.workspace?.diskAutoGrow !== false,
+      autoGrowMaxGiB: project.workspace?.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: project.diskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
     // The column is saved either way; a failed live grow retries on next open.
     ...(growError ? { growError } : {}),
@@ -4696,14 +4686,8 @@ app.put('/api/projects/:projectId/disk', async (c) => {
 // (see generated/workspace.hooks.ts). Owner/admin only, like the project route.
 // =============================================================================
 
-async function workspaceDiskSubstrate(): Promise<'local' | 'metal' | 'knative'> {
-  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
-  try {
-    const { isMetalEnabled } = await import('./lib/metal-eligibility')
-    return isMetalEnabled() ? 'metal' : 'knative'
-  } catch {
-    return 'knative'
-  }
+async function workspaceDiskSubstrate(workspaceId: string): Promise<'local' | 'metal' | 'knative'> {
+  return diskSubstrateFor({ kind: 'workspace', id: workspaceId })
 }
 
 app.get('/api/workspaces/:workspaceId/disk', async (c) => {
@@ -4721,13 +4705,19 @@ app.get('/api/workspaces/:workspaceId/disk', async (c) => {
   }
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { runtimeDiskGiB: true, instanceSize: true },
+    select: {
+      runtimeDiskGiB: true,
+      runtimeDiskAutoGrewAt: true,
+      instanceSize: true,
+      diskAutoGrow: true,
+      diskAutoGrowMaxGiB: true,
+    },
   })
   if (!workspace) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
   }
   const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
-  const substrate = await workspaceDiskSubstrate()
+  const substrate = await workspaceDiskSubstrate(workspaceId)
   const eligibility = await resolveDiskAddonEligibility(workspaceId)
   const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
   return c.json(
@@ -4738,6 +4728,11 @@ app.get('/api/workspaces/:workspaceId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: workspace.diskAutoGrow !== false,
+      autoGrowMaxGiB: workspace.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: workspace.runtimeDiskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
   )
 })
@@ -4752,7 +4747,8 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
   if (!access.exists) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
   }
-  // Raising disk is a spend decision: workspace owners/admins only.
+  // Raising disk is a spend decision: workspace owners/admins only. So is
+  // turning auto-grow off — it is the same bill.
   if (!governsAllProjects(access.workspaceRole)) {
     return c.json(
       { error: { code: 'forbidden', message: 'Only workspace owners and admins can change disk size' } },
@@ -4760,11 +4756,17 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     )
   }
   const body = await c.req
-    .json<{ sizeGiB?: number | string }>()
-    .catch(() => ({}) as { sizeGiB?: number | string })
+    .json<{ sizeGiB?: number | string; autoGrow?: boolean; autoGrowMaxGiB?: number | string | null }>()
+    .catch(() => ({}) as { sizeGiB?: number | string; autoGrow?: boolean; autoGrowMaxGiB?: number | string | null })
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { runtimeDiskGiB: true, instanceSize: true },
+    select: {
+      runtimeDiskGiB: true,
+      runtimeDiskAutoGrewAt: true,
+      instanceSize: true,
+      diskAutoGrow: true,
+      diskAutoGrowMaxGiB: true,
+    },
   })
   if (!workspace) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
@@ -4772,6 +4774,85 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
   const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
   const eligibility = await resolveDiskAddonEligibility(workspaceId)
   const currentEffectiveGiB = resolveWorkspaceDiskMiB(workspace.runtimeDiskGiB, instanceSize) / 1024
+
+  // Auto-grow settings (§D). Validated here like the size is: a cap below the
+  // size already in force would be a shrink, and one above the ceiling can
+  // never be reached.
+  let settings: { diskAutoGrow?: boolean; diskAutoGrowMaxGiB?: number | null } = {}
+  if (body.autoGrow !== undefined) {
+    if (typeof body.autoGrow !== 'boolean') {
+      return c.json({ error: { code: 'invalid_request', message: 'autoGrow must be true or false' } }, 400)
+    }
+    settings.diskAutoGrow = body.autoGrow
+  }
+  if ('autoGrowMaxGiB' in body) {
+    const raw = body.autoGrowMaxGiB
+    if (raw === null) {
+      settings.diskAutoGrowMaxGiB = null
+    } else {
+      const value = typeof raw === 'string' ? Number(raw) : raw
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return c.json({ error: { code: 'invalid_request', message: 'autoGrowMaxGiB must be a number' } }, 400)
+      }
+      const whole = Math.floor(value)
+      if (whole < currentEffectiveGiB) {
+        return c.json(
+          {
+            error: {
+              code: 'cannot_shrink',
+              message: `The auto-grow limit can't be below the current size (${currentEffectiveGiB} GiB).`,
+            },
+          },
+          422,
+        )
+      }
+      const ceilingGiB = workspaceDiskCeilingGiB(instanceSize, {
+        canBuyAddon: eligibility.canBuyAddon,
+      })
+      if (whole > ceilingGiB) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.canBuyAddon ? 'plan_ceiling' : 'plan_required',
+              message: eligibility.canBuyAddon
+                ? `Workspace disks can be at most ${ceilingGiB} GiB.`
+                : `This workspace's plan includes ${workspaceDiskIncludedGiB(instanceSize)} GiB. Upgrade to grow past it.`,
+            },
+          },
+          eligibility.canBuyAddon ? 422 : 402,
+        )
+      }
+      settings.diskAutoGrowMaxGiB = whole
+    }
+  }
+
+  const hasSettings = Object.keys(settings).length > 0
+  if (body.sizeGiB === undefined) {
+    if (!hasSettings) {
+      return c.json({ error: { code: 'invalid_request', message: 'sizeGiB or autoGrow is required' } }, 400)
+    }
+    const updated = await prisma.workspace.update({
+      where: { id: workspaceId },
+      data: settings,
+      select: { runtimeDiskGiB: true, runtimeDiskAutoGrewAt: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+    })
+    return c.json(
+      describeProjectDisk({
+        requestedGiB: updated.runtimeDiskGiB,
+        instanceSize,
+        substrate: await workspaceDiskSubstrate(workspaceId),
+        canBuyAddon: eligibility.canBuyAddon,
+        buyBlockedReason: eligibility.buyBlockedReason,
+        usage: null,
+        autoGrow: updated.diskAutoGrow !== false,
+        autoGrowMaxGiB: updated.diskAutoGrowMaxGiB ?? null,
+        lastGrewAt: updated.runtimeDiskAutoGrewAt,
+        billedTo: await diskBilledTo(workspaceId),
+        workspaceId,
+      }),
+    )
+  }
+
   const plan = planDiskChange(body.sizeGiB, instanceSize, {
     canBuyAddon: eligibility.canBuyAddon,
     currentEffectiveGiB,
@@ -4780,51 +4861,28 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
   }
 
-  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
-    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
-    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
-    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
-    if (deltaMonthlyUsd > 0) {
-      const { getUsdBalance } = await import('./lib/voice-cost')
-      const balance = await getUsdBalance(workspaceId).catch(() => 0)
-      if (balance < deltaMonthlyUsd) {
-        return c.json(
-          {
-            error: {
-              code: 'usage_limit_reached',
-              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
-              requiredUsd: deltaMonthlyUsd,
-              availableUsd: balance,
-            },
-          },
-          402,
-        )
-      }
-    }
-  }
-
-  await prisma.workspace.update({
-    where: { id: workspaceId },
-    data: { runtimeDiskGiB: plan.sizeGiB },
+  // Spend pre-flight: the workspace that pays, not the one that owns the drive
+  // (SHO-697). One day's accrual, because the add-on is billed daily.
+  const spend = await diskSpendPreflight(workspaceId, {
+    fromGiB: currentEffectiveGiB,
+    toGiB: plan.sizeGiB,
+    instanceSize,
   })
-
-  const substrate = await workspaceDiskSubstrate()
-  let growError: string | undefined
-  if (substrate === 'metal') {
-    try {
-      const { resizeWorkspaceRuntime } = await import('./lib/substrate/router')
-      const outcomes = await resizeWorkspaceRuntime(workspaceId, { disk: `${plan.sizeGiB}Gi` })
-      const failed = outcomes.find((o) => o.error || o.disk === 'unsupported')
-      if (failed) {
-        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
-        console.warn(`[WorkspaceDisk] live grow for ${workspaceId} did not apply:`, growError)
-      }
-    } catch (err: any) {
-      growError = err?.message ?? String(err)
-      console.warn(`[WorkspaceDisk] live grow for ${workspaceId} failed:`, growError)
-    }
+  if (!spend.ok) {
+    return c.json(
+      { error: { code: spend.code, message: spend.message, requiredUsd: spend.requiredUsd } },
+      spend.status,
+    )
   }
+
+  if (hasSettings) {
+    await prisma.workspace.update({ where: { id: workspaceId }, data: settings })
+  }
+  const substrate = await workspaceDiskSubstrate(workspaceId)
+  const { growError } = await applyDiskSize(
+    { kind: 'workspace', id: workspaceId },
+    { sizeGiB: plan.sizeGiB, instanceSize, substrate },
+  )
 
   const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
   return c.json({
@@ -4835,6 +4893,14 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: (settings.diskAutoGrow ?? workspace.diskAutoGrow) !== false,
+      autoGrowMaxGiB:
+        settings.diskAutoGrowMaxGiB !== undefined
+          ? settings.diskAutoGrowMaxGiB
+          : (workspace.diskAutoGrowMaxGiB ?? null),
+      lastGrewAt: workspace.runtimeDiskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
     ...(growError ? { growError } : {}),
   })

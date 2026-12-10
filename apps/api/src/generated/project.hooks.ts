@@ -94,7 +94,13 @@ const IMMUTABLE_FIELDS = ['workspaceId', 'createdBy', 'createdAt'] as const
  * (and may be billed), so it goes through PUT /api/projects/:id/disk, which
  * validates the workspace role and the tier ceiling (SHO-349).
  */
-const ROUTE_ONLY_FIELDS = ['workspaceDiskGiB', 'vmMemoryMiB', 'vmVcpus'] as const
+const ROUTE_ONLY_FIELDS = [
+  'workspaceDiskGiB',
+  'vmMemoryMiB',
+  'vmVcpus',
+  // Auto-grow state (SHO-697): written only by the auto-grow service.
+  'diskAutoGrewAt',
+] as const
 
 /**
  * Default Project hooks (customize as needed)

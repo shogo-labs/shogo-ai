@@ -283,6 +283,17 @@ model Workspace {
   // daily `disk_addon` job advances it in the same transaction as the debit, so
   // a rerun the same day charges nothing.
   diskAddonBilledThrough DateTime?
+  // Auto-grow (SHO-697): a drive at 90% full grows itself and the workspace is
+  // charged, the way Supabase does. Off means every drive in this workspace
+  // stays put until someone clicks Settings → Disk. Route-only, like the disk
+  // sizes: written by PUT /api/workspaces/:id/disk.
+  diskAutoGrow Boolean @default(true)
+  // Optional cap on auto-grow, in GiB. Null = the tier ceiling. Never below the
+  // size already in force.
+  diskAutoGrowMaxGiB Int?
+  // When auto-grow last grew this workspace's runtime drive (SHO-697). The 1 h
+  // cooldown reads it, and Settings shows "Last grew …".
+  runtimeDiskAutoGrewAt DateTime?
   // Who may invite people to this workspace (SHO-454). "members" (the default
   // when null) lets any Editor invite as Editor or Viewer, like Slack and
   // Linear; "admins" restricts inviting to owners and admins. Viewers can
@@ -767,6 +778,9 @@ model Project {
   // the workspace role and the tier ceiling (apps/api/src/config/instance-sizes.ts)
   // — the generic project PATCH drops the field.
   workspaceDiskGiB Int?
+  // When auto-grow last grew THIS project's drive (SHO-697). The 1 h cooldown
+  // reads it, and Settings → Disk shows "Last grew …".
+  diskAutoGrewAt DateTime?
   // Guest memory (MiB) for this project's metal microVM; null = the fleet's
   // standard VM size (METAL_MEM_MIB). Operator-set only (no route writes it;
   // the generic project PATCH drops the field). A workspace runtime takes the

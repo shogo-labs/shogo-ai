@@ -64,7 +64,12 @@ import {
   writePoolPreseedManifest,
 } from './workspace-pool-adopt'
 import { LiveTurnGate } from './live-turn-wait'
-import { handleWorkspaceDriveOp, readWorkspaceDriveUsage, type DriveOp } from './workspace-drive'
+import {
+  handleWorkspaceDriveOp,
+  readWorkspaceDriveUsage,
+  startWorkspaceDriveAutoGrowSampler,
+  type DriveOp,
+} from './workspace-drive'
 import type { TurnOrigin } from './gateway'
 import type { Context } from 'hono'
 import {
@@ -8635,6 +8640,11 @@ if (process.env.SHOGO_PERF_LOG === '1') {
 // `.tmp` hygiene (SHO-607): prune stale agent worktrees off the readiness
 // path — first sweep 10 min after boot, then every 6 h, only while idle.
 if (!IS_PUBLISHED_MODE) scheduleTmpHygiene()
+
+// Disk auto-grow (SHO-697): a workspace drive at 90% full asks the API to grow
+// it. Metal guests only — every other substrate has no separate drive and the
+// sampler returns without sampling.
+if (!IS_PUBLISHED_MODE) startWorkspaceDriveAutoGrowSampler()
 
 export default {
   port: PORT,
