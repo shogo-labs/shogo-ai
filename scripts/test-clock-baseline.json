@@ -190,6 +190,7 @@
   "allow": {
     "apps/api/src/__tests__/sho-688-workspace-delete-billing.acceptance.test.ts": "format-only",
     "apps/api/src/services/__tests__/workspace-billing-teardown.service.test.ts": "format-only",
+    "apps/mobile/lib/__tests__/host-presence.test.ts": "format-only",
     "scripts/__tests__/check-test-clock.test.ts": "format-only"
   }
 }

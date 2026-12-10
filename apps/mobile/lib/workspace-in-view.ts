@@ -16,6 +16,17 @@ export interface WorkspaceInView {
   host: 'cloud' | 'machine'
   /** Set for `host: 'machine'`: the paired computer its agent runs on. */
   instanceId?: string
+  /**
+   * Where that computer is, learned from `request-connect` (SHO-689). Null
+   * until the first answer. Only set for a hosted workspace.
+   */
+  hostPresence?: 'online' | 'heartbeat' | 'offline' | null
+  /** The computer's name, e.g. "DrPathak". */
+  hostName?: string | null
+  /** ISO timestamp of its last heartbeat. */
+  hostLastSeenAt?: string | null
+  /** True when the viewer owns that computer, so only they can act on it. */
+  hostIsOwner?: boolean
 }
 
 /** The cloud workspace a shape-compatible record needs, e.g. `useActiveWorkspace()`. */

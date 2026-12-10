@@ -47,6 +47,8 @@ import { nativeActivePill } from '../../lib/native-active-shadow'
 import { trackInitiateCheckout, trackPurchase, trackTrialStart, trackBillingView, trackPlanClick, trackPlanChange, trackCancel } from '../../lib/tracking'
 import { resolveActiveWorkspaceId, setActiveWorkspaceId } from '../../lib/workspace-store'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
+import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
+import { HostedWorkspaceBillingNotice } from '../../components/settings/HostedWorkspaceBillingNotice'
 import { usePlatformConfig } from '../../lib/platform-config'
 import { useBillingData, useBillingSummary, type TrialIneligibleReason } from '@shogo/shared-app/hooks'
 import {
@@ -199,6 +201,10 @@ export default observer(function BillingPage() {
 
   const http = useDomainHttp()
   const currentWorkspace = useActiveWorkspace()
+  // Where this workspace's agents actually run (SHO-689). A plan bought here
+  // changes limits and models, not the machine.
+  const workspaceInView = useWorkspaceInView()
+  const hostedOn = workspaceInView?.host === 'machine' ? workspaceInView.hostName || 'that computer' : null
 
   const {
     subscription,
@@ -213,6 +219,7 @@ export default observer(function BillingPage() {
     trialIneligibleReason,
     trialEndsAt,
     trialMaxSeats,
+    billingWorkspace,
     overagePayment,
   } = useBillingData(currentWorkspace?.id)
   // A grant-conferred plan has no Stripe customer / portal, so hide
@@ -1181,6 +1188,14 @@ export default observer(function BillingPage() {
           </View>
         </CardContent>
       </Card>
+
+      {hostedOn ? (
+        <HostedWorkspaceBillingNotice
+          hostName={hostedOn}
+          presence={workspaceInView?.hostPresence}
+          payerName={billingWorkspace?.name ?? null}
+        />
+      ) : null}
 
       {/* Plans. A Free workspace gets the sales layout (Solo Founder + the three
           cards); a paid one gets a comparison with its current plan marked. */}

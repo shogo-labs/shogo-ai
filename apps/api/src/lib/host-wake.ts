@@ -71,9 +71,11 @@ export function wakeRefusal(
     message: `${subject} is offline${iso ? ` (last seen ${iso})` : ''}`,
     instanceId: wake.instanceId,
     lastSeenAt: iso,
-    // The internal runtime URL keeps its long-standing `retryable` flag (a hosted
-    // workspace's client asks again on the next turn); the agent-facing surface
-    // stays "do not retry", which is what its guidance says.
-    retryable: prefix === 'host',
+    // Neither surface is retried (SHO-689). A machine whose heartbeat is stale
+    // cannot answer however long the caller waits, so marking this retryable is
+    // what made `agent-retry` re-send every runtime GET for 60 s — 887 of them
+    // over one ten-hour outage — before the panel showed a generic error. The
+    // case the retry was built for is `*_connecting`, above.
+    retryable: false,
   }
 }

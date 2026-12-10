@@ -8595,7 +8595,7 @@ app.post('/api/billing/checkout', async (c) => {
     const seats = checkoutPlanId === 'basic' || isSoloFounder ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
     if (isSoloFounder) {
-      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId })
+      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
       if (!eligibility.eligible) {
         const status = soloFounderService.SOLO_FOUNDER_ERROR_STATUS[eligibility.reason]
         return c.json(
@@ -8636,7 +8636,11 @@ app.post('/api/billing/checkout', async (c) => {
     }
 
     const metadata: Record<string, string> = {
-      workspaceId,
+      // The workspace that actually pays (SHO-689). A hosted workspace's
+      // entitlements come from `resolveBillingWorkspaceId`, so a subscription
+      // written to the hosted workspace id was charged to the buyer and then
+      // ignored — his desktop's workspace never saw the plan.
+      workspaceId: billingWorkspaceId,
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
@@ -8657,10 +8661,10 @@ app.post('/api/billing/checkout', async (c) => {
     const successUrl = clientSuccessUrl
       || (isSoloFounder
         // Land the buyer in #course, not on a generic billing page.
-        ? `${frontendUrl}/?workspace=${workspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
-        : `${frontendUrl}/?workspace=${workspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
+        ? `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
+        : `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
     const cancelUrl = clientCancelUrl
-      || `${frontendUrl}/?workspace=${workspaceId}&checkout=canceled`
+      || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled`
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
 
@@ -8715,7 +8719,9 @@ app.post('/api/billing/checkout', async (c) => {
     const trialFields = await trialService.buildCheckoutTrialFields({
       trialMode,
       userId,
-      workspaceId,
+      // The subscription lands on the paying workspace, so trial eligibility is
+      // its history — not the hosted workspace's, which can never have any.
+      workspaceId: billingWorkspaceId,
       planId: checkoutPlanId,
       metadata,
       request: readSignupRequestInfo(c.req.raw.headers),
@@ -8872,6 +8878,15 @@ app.get('/api/billing/workspace-plan', async (c) => {
     // owner's team workspace, because that is the credit it spends.
     const now = new Date()
     const creditBillingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId).catch(() => workspaceId)
+    // A hosted workspace is billed through the workspace that pays for it, and
+    // the billing page says which one that is (SHO-689). Null for the common
+    // case, where the workspace pays for itself.
+    const payer = creditBillingWorkspaceId !== workspaceId
+      ? await prisma.workspace.findUnique({
+          where: { id: creditBillingWorkspaceId },
+          select: { name: true },
+        }).catch(() => null)
+      : null
     const ownShogoCreditUsd = await shogoCreditService.availableShogoCredit(prisma, creditBillingWorkspaceId, now).catch(() => 0)
     const creditSource = await shogoCreditService.resolveShogoCreditSource(
       prisma,
@@ -8907,6 +8922,9 @@ app.get('/api/billing/workspace-plan', async (c) => {
       status: sub?.status ?? (source === 'grant' ? 'active' : null),
       billingInterval: sub?.billingInterval ?? null,
       seats: (sub as any)?.seats ?? 1,
+      // The workspace this one's plan and wallet come from, when it is not
+      // itself (a hosted workspace under its host owner's paid workspace).
+      billingWorkspace: payer?.name ? { id: creditBillingWorkspaceId, name: payer.name } : null,
       monthlyIncludedUsd: wallet?.monthlyIncludedUsd ?? 0,
       dailyIncludedUsd: wallet?.dailyIncludedUsd ?? 0,
       monthlyIncludedAllocationUsd: wallet?.monthlyIncludedAllocationUsd ?? 0,
