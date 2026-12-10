@@ -48,6 +48,7 @@ import { publicApiRoutes } from './routes/public-api'
 import { voiceRoutes } from './routes/voice'
 import { adminRoutes, userAttributionRoute } from './routes/admin'
 import { adminMarketplaceRoutes } from './routes/admin-marketplace'
+import { adminWorkspaceDeleteRoutes } from './routes/admin-workspace-delete'
 import { licenseKeyAdminRoutes, licenseKeyRoutes } from './routes/license-keys'
 import { affiliateRoutes } from './routes/affiliates'
 import { marketplaceRoutes } from './routes/marketplace'
@@ -123,6 +124,7 @@ export {
   adminRoutes,
   userAttributionRoute,
   adminMarketplaceRoutes,
+  adminWorkspaceDeleteRoutes,
   licenseKeyAdminRoutes,
   licenseKeyRoutes,
   affiliateRoutes,

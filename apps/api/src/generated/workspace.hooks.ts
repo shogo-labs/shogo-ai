@@ -371,27 +371,13 @@ export const workspaceHooks: WorkspaceHooks = {
 
     const workspace = await ctx.prisma.workspace.findUnique({
       where: { id },
-      include: { children: { select: { id: true } } },
+      select: { id: true },
     })
 
     if (!workspace) {
       return {
         ok: false,
         error: { code: "not_found", message: "Workspace not found" },
-      }
-    }
-
-    // A parent workspace can't be deleted while it still has child workspaces
-    // pooling its plan — those children would be orphaned onto the free tier.
-    // This guard applies to super admins too (deletion would silently downgrade
-    // every child); detach or delete the children first.
-    if (workspace.children && workspace.children.length > 0) {
-      return {
-        ok: false,
-        error: {
-          code: "has_child_workspaces",
-          message: "This workspace has child workspaces. Delete or detach them before deleting it.",
-        },
       }
     }
 
@@ -408,72 +394,21 @@ export const workspaceHooks: WorkspaceHooks = {
       }
     }
 
-    // Billing first (SHO-688): the Stripe subscriptions behind this workspace's
-    // own `subscriptions` / `instance_subscriptions` / `course_enrollments` /
-    // marketplace-install rows keep renewing after the cascade drops them, with
-    // no workspace to bill. Cancel them while the rows still resolve, and bill
-    // the final overage the webhook can no longer see.
-    //
-    // Unlike the bucket purge below, this **fails closed**: if a cancel fails —
-    // or Stripe is not configured and a live subscription exists — nothing is
-    // deleted and the client gets the reason. Money is involved.
-    {
-      const {
-        cancelWorkspaceSubscriptionsForDeletion,
-        billingCancelFailedMessage,
-        blockedMessage,
-      } = await import('../services/workspace-billing-teardown.service')
-      const billingService = await import('../services/billing.service')
-      const teardown = await cancelWorkspaceSubscriptionsForDeletion(id, {
-        prisma: ctx.prisma,
-        chargeOverage: (workspaceId, reason) => billingService.chargeOverage(workspaceId, reason),
-      })
-      if (teardown.blocked.length > 0) {
-        return {
-          ok: false,
-          error: { code: 'billing_active', message: blockedMessage(teardown.blocked), status: 409 },
-        }
+    // Everything a delete owes the rest of the system happens here, in one
+    // place shared with the ops route (`DELETE /api/admin/workspaces/:id`):
+    // the child-workspace guard, the fail-closed Stripe cancel (SHO-688) and
+    // the bucket purge (SHO-491). Money fails closed; the purge only warns.
+    const { prepareWorkspaceDeletion } = await import('../services/workspace-deletion.service')
+    const teardown = await prepareWorkspaceDeletion(id, { prisma: ctx.prisma })
+    if (!teardown.ok) {
+      return {
+        ok: false,
+        error: {
+          code: teardown.error.code,
+          message: teardown.error.message,
+          status: teardown.error.status,
+        },
       }
-      if (teardown.failed.length > 0) {
-        console.error('[workspace.beforeDelete] billing cancel failed', {
-          workspaceId: id,
-          failed: teardown.failed.map((failure) => ({
-            subscriptionId: failure.subscription.stripeSubscriptionId,
-            kind: failure.subscription.kind,
-            message: failure.message,
-          })),
-        })
-        return {
-          ok: false,
-          error: {
-            code: 'billing_cancel_failed',
-            message: billingCancelFailedMessage(teardown.failed),
-            status: 502,
-          },
-        }
-      }
-      if (teardown.canceled.length > 0) {
-        console.log(
-          `[workspace.beforeDelete] canceled ${teardown.canceled.length} Stripe subscription(s) for ${id}`,
-        )
-      }
-    }
-
-    // Project buckets (SHO-491): every object of every project in this
-    // workspace, plus the index rows. Runs here because the project rows the
-    // purge walks are still present — a cascade would take them first. A
-    // failure is logged, not fatal: the workspace delete must still happen, and
-    // an orphaned prefix is recoverable (the operator runbook sweeps it).
-    try {
-      const { purgeWorkspaceBuckets } = await import('../services/project-bucket.service')
-      const purged = await purgeWorkspaceBuckets(id)
-      if (purged.deleted > 0) {
-        console.log(
-          `[workspace.beforeDelete] purged ${purged.deleted} bucket object(s) across ${purged.projects} project(s)`,
-        )
-      }
-    } catch (err: any) {
-      console.warn(`[workspace.beforeDelete] bucket purge for ${id} failed:`, err?.message ?? err)
     }
 
     return { ok: true }
