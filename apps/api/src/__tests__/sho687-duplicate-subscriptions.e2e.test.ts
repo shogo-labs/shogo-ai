@@ -78,6 +78,42 @@ mock.module('../services/solo-founder.service', () => ({
   checkEligibility: async () => ({ eligible: true }),
 }))
 
+// The seat-plan checkout builds its trial fields first, and that reads the
+// cloud track's `TrialRedemption`, `SignupRiskAssessment` and
+// `AccountNetworkSighting` — none of which exist on the SQLite client this
+// suite runs against (they are in the schema-parity allow-list), so the real
+// builder throws and the route answers 500. A trial is not what this suite is
+// about: every case here is a paid session, so the builder is doubled with a
+// paid, trial-free answer that still carries the session metadata the route
+// passes in (workspaceId, planId, seats) and the `trialOffer` marker.
+const realTrialService = await import('../services/trial.service')
+
+/**
+ * What a paid, trial-free checkout returns, keeping the parts the real builder
+ * derives without a database: the session metadata the route passed in, the
+ * affiliate block, and the `trialOffer` marker.
+ */
+function paidTrialFields(params: any) {
+  const affiliate = params.affiliate ?? {}
+  const affiliateData = affiliate.subscription_data
+  return {
+    metadata: { ...params.metadata, ...(affiliate.metadata ?? {}), trialOffer: params.trialMode },
+    ...(affiliateData
+      ? {
+          subscription_data: {
+            ...affiliateData,
+            metadata: { ...params.metadata, ...(affiliateData.metadata ?? {}) },
+          },
+        }
+      : {}),
+  }
+}
+
+mock.module('../services/trial.service', () => ({
+  ...realTrialService,
+  buildCheckoutTrialFields: async (params: any) => paidTrialFields(params),
+}))
+
 // ============================================================================
 // Stripe stub — the real SDK for signatures, a recording fake for the API
 // ============================================================================
