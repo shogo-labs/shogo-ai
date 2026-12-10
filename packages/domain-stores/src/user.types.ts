@@ -23,6 +23,7 @@ export interface UserType {
   buddyLook?: string
   homeRegion?: string
   emailCanonical?: string
+  nameCanonical?: string
   firstCapHitAt?: Date
   firstPreviewSeenAt?: Date
   lifecycleEmailOptOutAt?: Date
@@ -47,6 +48,7 @@ export interface UserCreateInput {
   buddyLook?: string
   homeRegion?: string
   emailCanonical?: string
+  nameCanonical?: string
   firstCapHitAt?: Date
   firstPreviewSeenAt?: Date
   lifecycleEmailOptOutAt?: Date
@@ -69,6 +71,7 @@ export interface UserUpdateInput {
   buddyLook?: string
   homeRegion?: string
   emailCanonical?: string
+  nameCanonical?: string
   firstCapHitAt?: Date
   firstPreviewSeenAt?: Date
   lifecycleEmailOptOutAt?: Date

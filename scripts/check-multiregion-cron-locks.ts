@@ -341,6 +341,13 @@ interface UniqueKeyRule {
 }
 
 const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
+  // --- trial linked identity (SHO-693) ------------------------------------
+  {
+    key: 'AccountNetworkSighting.(deviceId,ipPrefix,userId)',
+    category: 'single_tenant_upsert',
+    reason:
+      'One sighting per network per account, written by the sign-up / sign-in / checkout request that saw it (and by the primary-region-only replay backfill). Each write is a find-then-create/update for a single user on their own request path, so the two regions never write the same row; the unique key only stops that path recording the same network twice.',
+  },
   // --- project object storage (SHO-491) -----------------------------------
   {
     key: 'ProjectBucketObject.(key,projectId,visibility)',
