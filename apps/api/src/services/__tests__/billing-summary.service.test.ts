@@ -654,6 +654,70 @@ describe('applyPlanChange', () => {
     expect(stripeCalls.length).toBeGreaterThan(before)
   })
 
+  it('keeps the item’s real renewal date when Stripe sends the period on the items only', async () => {
+    // clover shape: the update response has no top-level period (SHO-686).
+    stripeUpdateResult = {
+      id: 'sub_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: {
+        data: [
+          {
+            id: 'si_seat',
+            quantity: 4,
+            current_period_start: 1_796_265_600,
+            current_period_end: 1_827_801_600,
+            price: { id: 'price_business_annual', recurring: { usage_type: 'licensed', interval: 'year' } },
+          },
+        ],
+      },
+    }
+
+    await summary.applyPlanChange({
+      workspaceId: 'w1',
+      stripe: fakeStripe,
+      planId: 'business',
+      billingInterval: 'annual',
+      seats: 4,
+    })
+
+    expect(syncCalls[0].currentPeriodStart).toEqual(new Date(1_796_265_600 * 1000))
+    expect(syncCalls[0].currentPeriodEnd).toEqual(new Date(1_827_801_600 * 1000))
+  })
+
+  it('a monthly seat change mid-cycle keeps the real renewal date, not now + 30d', async () => {
+    // Nov 15 -> Dec 15 is a month but not 30 days from Dec 3, so a `now + 30d`
+    // fallback cannot accidentally satisfy this (SHO-686).
+    setSystemTime(new Date('2026-12-03T02:40:00Z'))
+    stripeUpdateResult = {
+      id: 'sub_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: {
+        data: [
+          {
+            id: 'si_seat',
+            quantity: 5,
+            current_period_start: Math.floor(Date.parse('2026-11-15T09:00:00Z') / 1000),
+            current_period_end: Math.floor(Date.parse('2026-12-15T09:00:00Z') / 1000),
+            price: { id: 'price_business_monthly', recurring: { usage_type: 'licensed', interval: 'month' } },
+          },
+        ],
+      },
+    }
+
+    await summary.applyPlanChange({
+      workspaceId: 'w1',
+      stripe: fakeStripe,
+      planId: 'business',
+      billingInterval: 'monthly',
+      seats: 5,
+    })
+
+    expect(syncCalls[0].currentPeriodStart).toEqual(new Date('2026-11-15T09:00:00Z'))
+    expect(syncCalls[0].currentPeriodEnd).toEqual(new Date('2026-12-15T09:00:00Z'))
+  })
+
   it('defaults the proration date to now when the client sends none', async () => {
     setSystemTime(new Date('2026-03-15T12:00:00Z'))
 

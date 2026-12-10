@@ -14,7 +14,13 @@ import { fileURLToPath } from 'url'
 import { readdir, stat, mkdir, appendFile } from 'fs/promises'
 import { existsSync, mkdirSync, cpSync, rmSync, writeFileSync, readFileSync, realpathSync } from 'fs'
 import { auth } from './auth'
-import { resolveSubscriptionContext, selectPlanItem } from './services/stripe-subscription-sync.service'
+import {
+  billingIntervalOf,
+  resolveSubscriptionContext,
+  selectPlanItem,
+  subscriptionPeriodOf,
+  warnIfUnresolvedSubscription,
+} from './services/stripe-subscription-sync.service'
 import { resolveCheckoutPriceId, normalizeCheckoutPlanId } from './services/stripe-price-lookup.service'
 import { refreshStorageHealthInBackground, storageHealth } from './services/storage-health.service'
 import { buildHealthPayload } from './lib/health-payload'
@@ -9196,10 +9202,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       }, 200)
     }
 
-    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-      current_period_start?: number
-      current_period_end?: number
-    }
+    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
 
     // Trial seat cap (SHO-422): a session opened before the deploy, or one made
     // in the Stripe dashboard, can arrive here with more seats than a trial may
@@ -9222,13 +9225,10 @@ app.post('/api/billing/verify-checkout', async (c) => {
       if (cap.action !== 'none') return trialSeatLimitResponse(c)
     }
 
-    const now = Date.now()
-    const currentPeriodStart = stripeSubscription.current_period_start
-      ? stripeSubscription.current_period_start * 1000
-      : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-    const currentPeriodEnd = stripeSubscription.current_period_end
-      ? stripeSubscription.current_period_end * 1000
-      : now + (30 * 24 * 60 * 60 * 1000)
+    // Stripe puts the real period on the subscription's items since
+    // 2025-03-31.basil, so read it through the shared helper (SHO-686).
+    const { start: currentPeriodStart, end: currentPeriodEnd } =
+      subscriptionPeriodOf(stripeSubscription as any)
 
     // The buyer's return trip provisions the same subscription the webhooks do,
     // so the prepaid refusal has to hold here too (SHO-428) — otherwise landing
@@ -10106,10 +10106,7 @@ app.post('/api/webhooks/stripe', async (c) => {
     switch (event.type) {
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
-        const subscription = event.data.object as StripeTypes.Subscription & {
-          current_period_start?: number
-          current_period_end?: number
-        }
+        const subscription = event.data.object as StripeTypes.Subscription
         console.log('[Webhook] Subscription event:', {
           type: event.type,
           subscriptionId: subscription.id,
@@ -10123,15 +10120,25 @@ app.post('/api/webhooks/stripe', async (c) => {
         // Shogo plan. Resolution is price-first (see
         // `resolveSubscriptionContext`) so a scheduled price flip reaches a
         // subscription whose metadata is stale or missing.
+        const existingRowRef: {
+          value: { workspaceId: string; planId: string | null; billingInterval: string | null } | null
+        } = { value: null }
         const resolved = await resolveSubscriptionContext(subscription, async (stripeSubscriptionId) => {
           const row = await prisma.subscription.findUnique({
             where: { stripeSubscriptionId },
-            select: { workspaceId: true, planId: true },
+            select: { workspaceId: true, planId: true, billingInterval: true },
           })
+          existingRowRef.value = row
           return row
         })
         const wsId = resolved?.workspaceId
         const metaPlanId = resolved?.planId
+        if (!resolved) {
+          await warnIfUnresolvedSubscription(subscription as any, {
+            hadDbRow: existingRowRef.value !== null,
+            findInstanceSubscription: (id) => instanceService.findInstanceSubscriptionByStripeId(id),
+          })
+        }
         // Solo Founder (SHO-428): a prepaid card is refused here as well as in
         // `checkout.session.completed`, because Stripe may deliver this event
         // first. Without this the plan and its allowance would be provisioned
@@ -10153,7 +10160,13 @@ app.post('/api/webhooks/stripe', async (c) => {
         if (wsId && metaPlanId) {
           try {
             let quantity = resolved.seats
-            const billingInterval = (subscription.metadata?.billingInterval as 'monthly' | 'annual') || 'monthly'
+            // The price's own `recurring.interval` is the truth; metadata is only
+            // a fallback (an annual sub without `metadata.billingInterval` used to
+            // be saved as monthly), then the row we already have, then monthly.
+            const billingInterval = billingIntervalOf(
+              subscription as any,
+              existingRowRef.value?.billingInterval ?? 'monthly',
+            )
 
             // Free trial: enforce one trial per card/user before provisioning.
             // A blocked card's subscription is cancelled inside recordTrialStart.
@@ -10199,13 +10212,8 @@ app.post('/api/webhooks/stripe', async (c) => {
               if (cap.action === 'clamped') quantity = cap.seats
             }
 
-            const now = Date.now()
-            const currentPeriodStart = subscription.current_period_start
-              ? subscription.current_period_start * 1000
-              : (subscription.billing_cycle_anchor || subscription.start_date) * 1000 || now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(subscription as any)
 
             await billingService.syncFromStripe({
               stripeSubscriptionId: subscription.id,
@@ -10267,13 +10275,8 @@ app.post('/api/webhooks/stripe', async (c) => {
         try {
           const instanceSub = await instanceService.findInstanceSubscriptionByStripeId(subscription.id)
           if (instanceSub) {
-            const now = Date.now()
-            const currentPeriodStart = subscription.current_period_start
-              ? subscription.current_period_start * 1000
-              : now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(subscription as any)
             await instanceService.syncInstanceSubscriptionStatus(
               subscription.id,
               subscription.status as any,
@@ -10395,17 +10398,9 @@ app.post('/api/webhooks/stripe', async (c) => {
           const { workspaceId, billingInterval } = session.metadata
           if (workspaceId && normalizedSize && billingInterval && session.subscription && session.customer) {
             try {
-              const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-                current_period_start?: number
-                current_period_end?: number
-              }
-              const now = Date.now()
-              const currentPeriodStart = stripeSubscription.current_period_start
-                ? stripeSubscription.current_period_start * 1000
-                : now
-              const currentPeriodEnd = stripeSubscription.current_period_end
-                ? stripeSubscription.current_period_end * 1000
-                : now + (30 * 24 * 60 * 60 * 1000)
+              const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
+              const { start: currentPeriodStart, end: currentPeriodEnd } =
+                subscriptionPeriodOf(stripeSubscription as any)
 
               await instanceService.syncInstanceFromStripe(
                 workspaceId,
@@ -10434,10 +10429,7 @@ app.post('/api/webhooks/stripe', async (c) => {
         const { workspaceId, planId, billingInterval, seats: seatsRaw } = session.metadata || {}
         if (workspaceId && planId && billingInterval && session.subscription && session.customer) {
           try {
-            const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-              current_period_start?: number
-              current_period_end?: number
-            }
+            const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
             // The licensed (plan) item's price — never the metered overage
             // item. Stored on the Subscription row so `getPlanAllowance`
             // knows whether this seat was sold before or after v2.5.0.
@@ -10447,13 +10439,8 @@ app.post('/api/webhooks/stripe', async (c) => {
               : (typeof planItem?.price === 'string' ? planItem.price : null)
             const checkoutSeats = Math.max(1, Math.floor(Number(seatsRaw) || planItem?.quantity || 1))
 
-            const now = Date.now()
-            const currentPeriodStart = stripeSubscription.current_period_start
-              ? stripeSubscription.current_period_start * 1000
-              : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-            const currentPeriodEnd = stripeSubscription.current_period_end
-              ? stripeSubscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(stripeSubscription as any)
 
             // Solo Founder (SHO-428): the cheap year of Business must not be a
             // prepaid card. Checkout cannot filter by funding type, so the card
