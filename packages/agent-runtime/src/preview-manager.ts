@@ -258,9 +258,13 @@ import {
 } from './runtime-log-paths'
 import {
   STATIC_BUILD_CONFIG_FILE,
+  matchServerRoute,
+  readStaticBuildConfig,
   resolveStaticBuildPlan,
   runStaticBuild,
+  touchesStaticServerSource,
   watchStaticSources,
+  type StaticServerConfig,
 } from './static-build'
 import {
   loadTechStackMeta,
@@ -1368,6 +1372,17 @@ export class PreviewManager {
   private staticWatchStop: (() => void) | null = null
   private staticBuildInFlight: Promise<boolean> | null = null
   private staticBuildDirty = false
+  // The `server` block of a static-build project's `shogo.preview.json`: it
+  // runs the project's own HTTP server beside the static build. `null` means
+  // the project is static-only (every stack but `custom`, or no `server` key).
+  // Cached and refreshed by `start()` and the source watcher — the runtime's
+  // route matching reads it on the request path.
+  private staticServer: StaticServerConfig | null = null
+  private staticServerLoaded = false
+  private staticNotFoundDoc: string | null = null
+  // A watched change touched `shogo.preview.json` or `server/**`, so the
+  // running server is stale even though the static build already finished.
+  private staticServerStale = false
   // Set by `quiesceApiServer()` so `rehydrateApiServer()` restarts only what
   // quiesce stopped and resumes only watchers quiesce (not `shogo push`) paused.
   private quiescedApi = false
@@ -1718,6 +1733,53 @@ export class PreviewManager {
   }
 
   /**
+   * Re-read `shogo.preview.json`'s `server` block and the build's `404.html`.
+   * Cheap enough to run at start and after each build; the request path reads
+   * the cached values instead.
+   */
+  private refreshStaticServerConfig(): StaticServerConfig | null {
+    const staticBuild = this.resolveDevServer() === 'static-build'
+    const cwd = this.staticBuildCwd()
+    const config = staticBuild ? readStaticBuildConfig(cwd) : null
+    this.staticServer = config && !('error' in config) ? config.server ?? null : null
+    this.staticNotFoundDoc =
+      staticBuild && existsSync(join(cwd, 'dist', '404.html')) ? '404.html' : null
+    this.staticServerLoaded = true
+    return this.staticServer
+  }
+
+  /**
+   * The project's own HTTP server, when its `shogo.preview.json` declares one.
+   * `null` for every other project — including a static build without a
+   * `server` block, which stays byte-for-byte today's behaviour.
+   */
+  get customServer(): StaticServerConfig | null {
+    if (!this.staticServerLoaded) this.refreshStaticServerConfig()
+    return this.staticServer
+  }
+
+  /** Whether the project's declared routes reach its own server (not the CDN/static). */
+  get hasCustomServer(): boolean {
+    return this.customServer !== null
+  }
+
+  /** Does this path belong to the project's own server? */
+  matchesCustomServerRoute(pathname: string): boolean {
+    const server = this.customServer
+    return !!server && matchServerRoute(server.routes, pathname)
+  }
+
+  /**
+   * The build's own 404 page (`404.html`) for a static-build project that ships
+   * one. The static serve answers a missing document with it instead of the SPA
+   * index fallback, which an Astro/Eleventy site does not have.
+   */
+  get staticNotFoundDocument(): string | null {
+    if (!this.staticServerLoaded) this.refreshStaticServerConfig()
+    return this.staticNotFoundDoc
+  }
+
+  /**
    * Would codegen in this project write `server.tsx`? When it would not, this
    * folder is not a Shogo app project: the monorepo root, an agent checkout of
    * it, any repo whose `shogo.config.json` generates no server. Nothing here
@@ -1867,13 +1929,9 @@ export class PreviewManager {
 
   /** Quick health check against `<apiServerUrl>/health`. */
   async isApiHealthy(): Promise<boolean> {
-    if (!this.apiServerPort) return false
-    try {
-      const resp = await fetch(`${this.apiServerUrl}/health`, { signal: AbortSignal.timeout(2000) })
-      return resp.ok
-    } catch {
-      return false
-    }
+    const port = this.apiServerPort
+    if (!port) return false
+    return (await this.probeApiServer(port)) !== 'down'
   }
 
   /**
@@ -1928,6 +1986,8 @@ export class PreviewManager {
    * API base path, no leading slash (`api/users` → `users`).
    */
   async fetchActiveRoutes(timeoutMs = 2000): Promise<{ routes: string[]; routesSource: ApiRoutesSource }> {
+    const customServer = this.customServer
+    if (customServer) return { routes: [...customServer.routes], routesSource: 'server' }
     const port = this.apiServerPort
     if (port != null) {
       try {
@@ -2780,13 +2840,22 @@ export class PreviewManager {
       const staticCwd = this.staticBuildCwd()
       this._phase = existsSync(join(staticCwd, 'dist', 'index.html')) ? 'ready' : 'building'
       this.started = true
-      // Static-build stacks never spawn the API sidecar (see compose note above).
-      this.hasApiServer = false
+      // A `server` block means the project runs its own HTTP server beside the
+      // build, for the routes it declares — so this project DOES have a sidecar.
+      // The sidecar starts once the first build has produced `dist/` (the learn
+      // server serves `dist/` itself), see `backgroundSetupStaticBuild`.
+      const customServer = this.refreshStaticServerConfig()
+      this.hasApiServer = customServer !== null
+      if (customServer) {
+        console.log(
+          `[${LOG_PREFIX}] Static build with its own server: \`${customServer.command}\` for ${customServer.routes.join(', ')}`,
+        )
+      }
       this.backgroundSetupStaticBuild(timings, staticCwd).catch((err: any) => {
         console.error(`[${LOG_PREFIX}] Background static build setup failed:`, err?.message ?? err)
         this.markSetupFailed(err, { force: true })
       })
-      return { mode: 'static-build (background)', port: this.runtimePort, timings }
+      return { mode: customServer ? 'static-build+server (background)' : 'static-build (background)', port: this.runtimePort, timings }
     }
 
     if (!existsSync(join(bundlerCwd, 'package.json'))) {
@@ -3015,13 +3084,60 @@ export class PreviewManager {
   }
 
   private async backgroundSetupStaticBuild(timings: Record<string, number>, cwd: string): Promise<void> {
-    await this.runStaticBuildCycle(timings)
-    this.staticWatchStop?.()
-    this.staticWatchStop = watchStaticSources(cwd, { ignore: [DEFAULT_STAGING_DIR] }, () => {
-      if (this.watchersPaused || !this.started) return
-      void this.runStaticBuildCycle()
-    })
+    // A published image bakes `node_modules` and the built `dist/` in at build
+    // time (SHO-308 §2, {@link publishedBootPlan}), so boot there is a process
+    // start: no install, no rebuild, no watcher. Rebuilding would also replace
+    // the artifact the publish uploaded and served from the CDN. A pod whose
+    // image carries no `dist/` (an image older than the build it is meant to
+    // serve) still builds, exactly like a preview.
+    const serveBakedArtifact =
+      publishedBootPlan().fromImage && existsSync(join(cwd, 'dist', 'index.html'))
+    const built = serveBakedArtifact ? true : await this.runStaticBuildCycle(timings)
+    if (serveBakedArtifact) {
+      console.log(`[${LOG_PREFIX}] Published image carries dist/ — starting the project server without rebuilding`)
+      this._phase = 'ready'
+      this.refreshStaticServerConfig()
+    } else {
+      this.staticWatchStop?.()
+      this.staticWatchStop = watchStaticSources(cwd, { ignore: [DEFAULT_STAGING_DIR] }, (filename) => {
+        if (this.watchersPaused || !this.started) return
+        // The project's own server reads `dist/` and its own source: a change
+        // under `server/` or to the config that declares it makes the running
+        // process stale, while an ordinary source edit only needs the rebuild.
+        if (filename && touchesStaticServerSource(filename)) this.staticServerStale = true
+        void this.runStaticBuildCycle().then(() => this.syncStaticServerAfterChange())
+      })
+    }
+    if (built) {
+      // The learn server serves `dist/` itself, so it starts after the artifact
+      // it is meant to serve exists.
+      await this.startApiServer().catch((err: any) => {
+        console.error(`[${LOG_PREFIX}] Project server start failed:`, err?.message ?? err)
+      })
+    }
     console.log(`[${LOG_PREFIX}] Static build setup complete:`, JSON.stringify(timings))
+  }
+
+  /**
+   * After a watched change: restart the project's own server when the change
+   * touched it or the config that declares it, or retire it when the `server`
+   * block was removed. A plain rebuild leaves it running.
+   */
+  private async syncStaticServerAfterChange(): Promise<void> {
+    if (!this.staticServerStale || !this.started) return
+    this.staticServerStale = false
+    const wasRunning = this.apiServerProcess !== null || this.staticServer !== null
+    const server = this.refreshStaticServerConfig()
+    this.hasApiServer = server !== null
+    if (!server && !wasRunning) return
+    console.log(
+      server
+        ? `[${LOG_PREFIX}] Project server source changed — restarting \`${server.command}\``
+        : `[${LOG_PREFIX}] shogo.preview.json no longer declares a server — stopping it`,
+    )
+    await this.restartApiServerOnly().catch((err: any) => {
+      console.error(`[${LOG_PREFIX}] Project server restart failed:`, err?.message ?? err)
+    })
   }
 
   /** Build now; a trigger during a build joins it and runs one more pass. */
@@ -3086,6 +3202,9 @@ export class PreviewManager {
     }
     this.lastSetupError = null
     this._phase = 'ready'
+    // The build may have added or dropped `404.html`; the static serve reads the
+    // cached name.
+    if (this.staticServerLoaded) this.refreshStaticServerConfig()
     try {
       // A static build re-runs on any watched change, and Remotion/custom
       // output embeds render-time data, so ask the inputs instead of
@@ -3773,7 +3892,10 @@ export class PreviewManager {
       devServer: this.resolveDevServer(),
       metroUrl: running ? this.metroUrl : null,
       apiServerPhase: this.apiPhase,
-      apiReady: this.hasApiServer === false || this.apiPhase === 'healthy',
+      // A project that runs its own server still has static pages: the build is
+      // the app, the declared routes are extras, so the canvas must not wait on
+      // the sidecar (and must not stay blank if it crashes).
+      apiReady: this.hasApiServer === false || this.apiPhase === 'healthy' || this.hasCustomServer,
       errors: {
         install: this.lastInstallError,
         generate: this.lastGenerateError,
@@ -4250,14 +4372,18 @@ export class PreviewManager {
     // or clobbering the state of whichever fresh attempt superseded it.
     const generation = this.apiServerGeneration
     const isStaleAttempt = () => generation !== this.apiServerGeneration
-    const cwd = this.bundlerCwd
+    // A static-build project that declares its own server (`shogo.preview.json`
+    // `server`) runs that command instead of the generated `server.tsx`: no
+    // codegen, no Prisma, no drift heal — just the project's process.
+    const customServer = this.resolveDevServer() === 'static-build' ? this.customServer : null
+    const cwd = customServer ? this.staticBuildCwd() : this.bundlerCwd
 
     // Not a Shogo app project (monorepo root, an agent checkout of it): codegen
     // here emits no `server.tsx`, so there is no sidecar to spawn and no reason
     // to generate. Gate first so every caller — first boot, drift heal, crash
     // recovery, `sync()`/`server_sync` — short-circuits here rather than leaving
     // `crashed` for `maybeRecoverApiServer()` to retry on every request.
-    if (!this.isShogoAppProject()) {
+    if (!customServer && !this.isShogoAppProject()) {
       this.skipApiSidecar()
       return
     }
@@ -4281,101 +4407,105 @@ export class PreviewManager {
       return
     }
 
-    // The runtime template no longer ships a hand-written `server.tsx`
-    // — it's generated by the SDK from `shogo.config.json` (see
-    // `templates/runtime-template/shogo.config.json`). We treat both
-    // `server.tsx` AND the per-model routes index as required artifacts:
-    // missing either means we need to run code generation before
-    // spawning. Generate-on-first-boot is cheap (~1s) and idempotent;
-    // after that the schema watcher / `sync()` handle subsequent runs.
-    const serverFile = join(cwd, 'server.tsx')
-    const routesIndexTsx = join(cwd, 'src', 'generated', 'index.tsx')
-    const routesIndexTs = join(cwd, 'src', 'generated', 'index.ts')
-    const hasGeneratedIndex = existsSync(routesIndexTsx) || existsSync(routesIndexTs)
-    const hasServerEntry = existsSync(serverFile)
+    // A project that runs its own server skips the generated-`server.tsx`
+    // pipeline entirely: no `shogo generate`, no drift heal, no Prisma.
+    if (!customServer) {
+      // The runtime template no longer ships a hand-written `server.tsx`
+      // — it's generated by the SDK from `shogo.config.json` (see
+      // `templates/runtime-template/shogo.config.json`). We treat both
+      // `server.tsx` AND the per-model routes index as required artifacts:
+      // missing either means we need to run code generation before
+      // spawning. Generate-on-first-boot is cheap (~1s) and idempotent;
+      // after that the schema watcher / `sync()` handle subsequent runs.
+      const serverFile = join(cwd, 'server.tsx')
+      const routesIndexTsx = join(cwd, 'src', 'generated', 'index.tsx')
+      const routesIndexTs = join(cwd, 'src', 'generated', 'index.ts')
+      const hasGeneratedIndex = existsSync(routesIndexTsx) || existsSync(routesIndexTs)
+      const hasServerEntry = existsSync(serverFile)
 
-    if (!hasServerEntry || !hasGeneratedIndex) {
-      // Skip the call when there's nothing to generate from. A workspace
-      // with neither `package.json` nor `prisma/schema.prisma` yet is
-      // simply pre-bootstrap — leave apiPhase=idle so the gateway
-      // surfaces the "available, edit prisma/schema.prisma to begin"
-      // message rather than "crashed".
-      const schemaPath = join(cwd, 'prisma', 'schema.prisma')
-      if (!existsSync(join(cwd, 'package.json')) || !existsSync(schemaPath)) {
-        this.apiPhase = 'idle'
-        // No sidecar for this project — nothing for the UI to wait on.
-        this.hasApiServer = false
-        return
-      }
+      if (!hasServerEntry || !hasGeneratedIndex) {
+        // Skip the call when there's nothing to generate from. A workspace
+        // with neither `package.json` nor `prisma/schema.prisma` yet is
+        // simply pre-bootstrap — leave apiPhase=idle so the gateway
+        // surfaces the "available, edit prisma/schema.prisma to begin"
+        // message rather than "crashed".
+        const schemaPath = join(cwd, 'prisma', 'schema.prisma')
+        if (!existsSync(join(cwd, 'package.json')) || !existsSync(schemaPath)) {
+          this.apiPhase = 'idle'
+          // No sidecar for this project — nothing for the UI to wait on.
+          this.hasApiServer = false
+          return
+        }
 
-      // A fresh pod reaches here from the gateway's boot-time ensure (or an
-      // `/api/*` proxy, an agent turn) while `start()`'s background install is
-      // still writing `node_modules`. Wait for it: generating first fails in
-      // 0.0s with "Module not found …/cli.mjs" and leaves a sticky
-      // `errors.generate` (SHO-617). `runShogoGenerate()` is gated too, so
-      // `sync()` and the schema watcher get the same protection.
-      await this.awaitDepsBeforeGenerate()
-      const ok = await this.runShogoGenerate()
-      if (isStaleAttempt()) {
-        console.log(`[${LOG_PREFIX}] Abandoning stale API server start attempt (superseded by a stop()/restart())`)
-        return
-      }
-      if (!ok) {
-        console.warn(
-          `[${LOG_PREFIX}] Initial shogo generate failed — server.tsx will likely crash. ` +
-            `Last error: ${this.lastGenerateError ?? 'unknown'}`,
-        )
-      }
-
-      // Re-check after generation. If `server.tsx` still isn't on disk,
-      // bail before spawn — the SDK CLI failed silently or
-      // `shogo.config.json` isn't configured to emit it.
-      if (!existsSync(serverFile)) {
-        this.apiPhase = ok ? 'idle' : 'crashed'
-        // Generation produced no `server.tsx` (idle) or failed (crashed);
-        // either way there's no sidecar process to come up, so don't make
-        // the client wait on one.
-        this.hasApiServer = false
-        return
-      }
-    } else {
-      // Both outputs are already on disk, so this attempt skips codegen —
-      // nothing would ever clear a `lastGenerateError` left by an earlier,
-      // raced-too-early run, and `/preview/status` kept reporting a failure
-      // for outputs that are demonstrably present (Odin, SHO-617). Clearing it
-      // here covers every caller that reaches the sidecar without generating:
-      // `restart()`, a rehydrate, a bundled workspace that ships `src/generated`.
-      this.lastGenerateError = null
-    }
-
-    // Drift check: a `server.tsx` that exists on disk but predates the
-    // current `shogo.config.json#customRoutesPath` won't import
-    // `custom-routes.ts`. The SPA's static catch-all then serves
-    // `index.html` (HTTP 200) for `/api/*` requests, silently masking
-    // the missing mount. Detect that here and self-heal — regenerate
-    // when the file looks SDK-generated (safe to overwrite), patch in
-    // place otherwise (preserves hand edits). See `server-tsx-drift.ts`.
-    if (existsSync(serverFile)) {
-      const drift = checkServerTsxDrift(cwd)
-      if (drift.drifted) {
-        const heal = healServerTsxDrift(cwd, drift)
-        if (heal.mode === 'regenerate') {
+        // A fresh pod reaches here from the gateway's boot-time ensure (or an
+        // `/api/*` proxy, an agent turn) while `start()`'s background install is
+        // still writing `node_modules`. Wait for it: generating first fails in
+        // 0.0s with "Module not found …/cli.mjs" and leaves a sticky
+        // `errors.generate` (SHO-617). `runShogoGenerate()` is gated too, so
+        // `sync()` and the schema watcher get the same protection.
+        await this.awaitDepsBeforeGenerate()
+        const ok = await this.runShogoGenerate()
+        if (isStaleAttempt()) {
+          console.log(`[${LOG_PREFIX}] Abandoning stale API server start attempt (superseded by a stop()/restart())`)
+          return
+        }
+        if (!ok) {
           console.warn(
-            `[${LOG_PREFIX}] server.tsx (SDK-generated) is missing the custom-routes mount ` +
-              `(${drift.reason}). Regenerating before spawn...`,
+            `[${LOG_PREFIX}] Initial shogo generate failed — server.tsx will likely crash. ` +
+              `Last error: ${this.lastGenerateError ?? 'unknown'}`,
           )
-          await this.runShogoGenerate()
-        } else if (heal.mode === 'patched') {
-          console.warn(
-            `[${LOG_PREFIX}] server.tsx (hand-edited) was missing the custom-routes mount. ` +
-              `Inserted import + app.route in place; other edits preserved.`,
-          )
-        } else if (heal.mode === 'failed') {
-          console.error(
-            `[${LOG_PREFIX}] Could not heal server.tsx drift: ${heal.reason}. ` +
-              `Custom routes will not be mounted at ${drift.apiBasePath}. ` +
-              `Edit server.tsx by hand or run \`bun run generate\`.`,
-          )
+        }
+
+        // Re-check after generation. If `server.tsx` still isn't on disk,
+        // bail before spawn — the SDK CLI failed silently or
+        // `shogo.config.json` isn't configured to emit it.
+        if (!existsSync(serverFile)) {
+          this.apiPhase = ok ? 'idle' : 'crashed'
+          // Generation produced no `server.tsx` (idle) or failed (crashed);
+          // either way there's no sidecar process to come up, so don't make
+          // the client wait on one.
+          this.hasApiServer = false
+          return
+        }
+      } else {
+        // Both outputs are already on disk, so this attempt skips codegen —
+        // nothing would ever clear a `lastGenerateError` left by an earlier,
+        // raced-too-early run, and `/preview/status` kept reporting a failure
+        // for outputs that are demonstrably present (Odin, SHO-617). Clearing it
+        // here covers every caller that reaches the sidecar without generating:
+        // `restart()`, a rehydrate, a bundled workspace that ships `src/generated`.
+        this.lastGenerateError = null
+      }
+
+      // Drift check: a `server.tsx` that exists on disk but predates the
+      // current `shogo.config.json#customRoutesPath` won't import
+      // `custom-routes.ts`. The SPA's static catch-all then serves
+      // `index.html` (HTTP 200) for `/api/*` requests, silently masking
+      // the missing mount. Detect that here and self-heal — regenerate
+      // when the file looks SDK-generated (safe to overwrite), patch in
+      // place otherwise (preserves hand edits). See `server-tsx-drift.ts`.
+      if (existsSync(serverFile)) {
+        const drift = checkServerTsxDrift(cwd)
+        if (drift.drifted) {
+          const heal = healServerTsxDrift(cwd, drift)
+          if (heal.mode === 'regenerate') {
+            console.warn(
+              `[${LOG_PREFIX}] server.tsx (SDK-generated) is missing the custom-routes mount ` +
+                `(${drift.reason}). Regenerating before spawn...`,
+            )
+            await this.runShogoGenerate()
+          } else if (heal.mode === 'patched') {
+            console.warn(
+              `[${LOG_PREFIX}] server.tsx (hand-edited) was missing the custom-routes mount. ` +
+                `Inserted import + app.route in place; other edits preserved.`,
+            )
+          } else if (heal.mode === 'failed') {
+            console.error(
+              `[${LOG_PREFIX}] Could not heal server.tsx drift: ${heal.reason}. ` +
+                `Custom routes will not be mounted at ${drift.apiBasePath}. ` +
+                `Edit server.tsx by hand or run \`bun run generate\`.`,
+            )
+          }
         }
       }
     }
@@ -4456,7 +4586,7 @@ export class PreviewManager {
       return
     }
 
-    const appRuntimeToken = await this.fetchAppRuntimeToken()
+    const appRuntimeToken = customServer ? null : await this.fetchAppRuntimeToken()
 
     // Last chance before we actually spawn a process bound to the port —
     // if a stop()/restart() superseded this attempt while we were awaiting
@@ -4482,18 +4612,34 @@ export class PreviewManager {
     // detach for vite. Windows has no PGID concept (and `detached` there opens
     // a separate console window), so keep the attached default on win32.
     const useProcessGroup = process.platform !== 'win32'
-    const proc = spawn(pkg.bunBinary, ['run', 'server.tsx'], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: useProcessGroup,
-      env: resolveApiServerEnv({
-        parentEnv: process.env,
-        portStr,
-        cwd,
-        projectId: this.workspaceProjectId,
-        appRuntimeToken,
-      }),
-    })
+    const proc = customServer
+      ? spawn(
+          process.platform === 'win32' ? 'cmd' : 'sh',
+          [process.platform === 'win32' ? '/c' : '-c', customServer.command],
+          {
+            cwd,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            detached: useProcessGroup,
+            env: await this.projectProcessEnv({
+              PORT: portStr,
+              API_SERVER_PORT: portStr,
+              SHOGO_BASE_PATH: this.basePath || '/',
+              NODE_ENV: 'production',
+            }),
+          },
+        )
+      : spawn(pkg.bunBinary, ['run', 'server.tsx'], {
+          cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: useProcessGroup,
+          env: resolveApiServerEnv({
+            parentEnv: process.env,
+            portStr,
+            cwd,
+            projectId: this.workspaceProjectId,
+            appRuntimeToken,
+          }),
+        })
 
     this.apiServerProcess = proc
     this.apiContainment?.dispose()
@@ -4549,13 +4695,17 @@ export class PreviewManager {
     // Poll /health up to HEALTH_CHECK_RETRIES * HEALTH_CHECK_INTERVAL_MS
     // before declaring the server healthy. Falls back to a fixed delay
     // (matches old behaviour) when the health endpoint never appears.
+    //
+    // A project's OWN server has no `/__shogo/health`: it is someone else's
+    // app (a Pages-Functions host, an Astro SSR entry), so any HTTP response on
+    // the port — even a 404 — proves it is listening and serving.
     let healthy = false
     for (let i = 0; i < HEALTH_CHECK_RETRIES; i++) {
       await new Promise((r) => setTimeout(r, HEALTH_CHECK_INTERVAL_MS))
       if (proc.killed || this.apiServerProcess !== proc) break
       try {
         const resp = await fetch(`${this.apiServerUrl}/health`, { signal: AbortSignal.timeout(2000) })
-        if (resp.ok) {
+        if (resp.ok || customServer) {
           healthy = true
           break
         }
@@ -4593,8 +4743,12 @@ export class PreviewManager {
       console.warn(`[${LOG_PREFIX}] API server started but /health never returned 2xx — proceeding anyway`)
     }
 
-    this.startSchemaWatcher()
-    this.startCustomRoutesWatcher()
+    // The generated-server watchers belong to `server.tsx`/Prisma; a project's
+    // own server is restarted by the static source watcher instead.
+    if (!customServer) {
+      this.startSchemaWatcher()
+      this.startCustomRoutesWatcher()
+    }
   }
 
   /**
@@ -4980,6 +5134,16 @@ export class PreviewManager {
    */
   private async probeApiServer(port: number): Promise<'ok' | 'legacy' | 'down'> {
     const base = `http://127.0.0.1:${port}`
+    // A project's own server has no `/__shogo/health` — any answer at all
+    // (even a 404) means it is listening.
+    if (this.hasCustomServer) {
+      try {
+        await fetch(`${base}/`, { signal: AbortSignal.timeout(2000), redirect: 'manual' })
+        return 'ok'
+      } catch {
+        return 'down'
+      }
+    }
     try {
       const resp = await fetch(`${base}${API_HEALTH_PATH}`, { signal: AbortSignal.timeout(2000) })
       if (resp.ok) return 'ok'

@@ -2968,6 +2968,13 @@ const publishedApiHandler = async (c: any) => {
 }
 app.all('/api/published/:subdomain/api', publishedApiHandler)
 app.all('/api/published/:subdomain/api/*', publishedApiHandler)
+// A `custom` project's own server can declare any route (`/signin`, `/signout`,
+// `/share/*`, `/ingest/*`), and the edge forwards exactly those paths here. The
+// handler strips the prefix and proxies them like `/api/*` — with
+// `redirect: 'manual'`, so an SSO hand-off keeps its own `Location`. Registered
+// after `/wake` and the `/api/*` handlers, which win for their own paths.
+app.all('/api/published/:subdomain', publishedApiHandler)
+app.all('/api/published/:subdomain/*', publishedApiHandler)
 
 // =============================================================================
 // Thumbnail routes
