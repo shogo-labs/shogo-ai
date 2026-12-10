@@ -24,7 +24,9 @@ const {
 } = await import('../disk-auto-grow.service')
 
 const GiB = 1024 ** 3
-const now = new Date('2026-12-11T12:00:00Z')
+// The planner never reads the live clock — `now` is an input — so the tests
+// drive it from the real clock and only ever assert relative ages.
+const now = new Date()
 
 /** A drive of `currentGiB` that is `percent` full. */
 function at(percent: number, currentGiB = 20, over: Record<string, unknown> = {}) {

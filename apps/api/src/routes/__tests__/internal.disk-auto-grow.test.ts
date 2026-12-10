@@ -36,6 +36,7 @@ type World = Awaited<ReturnType<typeof seedRbacWorld>>
 const app = runtimeInternalRoutes({ authenticate: authenticateRuntimeToken })
 
 const GiB = 1024 ** 3
+const DAY_MS = 24 * 60 * 60 * 1000
 
 let w: World
 
@@ -65,9 +66,11 @@ beforeAll(async () => {
       seats: 1,
       status: 'active',
       billingInterval: 'monthly',
-      currentPeriodStart: new Date('2026-12-01T00:00:00Z'),
-      currentPeriodEnd: new Date('2027-01-01T00:00:00Z'),
-      firstPaidAt: new Date('2026-12-01T00:00:00Z'),
+      // Relative to the clock the route reads, never a frozen literal: a seeded
+      // date that ages out is how a green suite turns red three days later.
+      currentPeriodStart: new Date(Date.now() - 10 * DAY_MS),
+      currentPeriodEnd: new Date(Date.now() + 20 * DAY_MS),
+      firstPaidAt: new Date(Date.now() - 10 * DAY_MS),
     },
   })
 })
