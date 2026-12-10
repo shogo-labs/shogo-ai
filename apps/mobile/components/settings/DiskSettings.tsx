@@ -21,7 +21,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react'
-import { View, Text, Pressable, ScrollView } from 'react-native'
+import { View, Text, Pressable, ScrollView, Switch } from 'react-native'
 import { useRouter } from 'expo-router'
 import { HardDrive, Minus, Plus } from 'lucide-react-native'
 import type { HttpClient } from '@shogo-ai/sdk'
@@ -52,6 +52,17 @@ function usd(n: number): string {
   return `$${n.toFixed(2)}`
 }
 
+function timeAgo(iso: string): string {
+  const ms = Date.now() - new Date(iso).getTime()
+  if (!Number.isFinite(ms) || ms < 0) return 'just now'
+  const min = Math.floor(ms / 60_000)
+  if (min < 1) return 'just now'
+  if (min < 60) return `${min}m ago`
+  const hours = Math.floor(min / 60)
+  if (hours < 24) return `${hours}h ago`
+  return `${Math.floor(hours / 24)}d ago`
+}
+
 export function DiskSettings({ scope, projectId, workspaceId, http }: DiskSettingsProps) {
   const router = useRouter()
   const [state, setState] = useState<ProjectDiskState | null>(null)
@@ -60,6 +71,7 @@ export function DiskSettings({ scope, projectId, workspaceId, http }: DiskSettin
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [draftGiB, setDraftGiB] = useState<number>(20)
+  const [settingsSaving, setSettingsSaving] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -101,6 +113,26 @@ export function DiskSettings({ scope, projectId, workspaceId, http }: DiskSettin
       setError(err?.message || 'Could not change the disk size')
     } finally {
       setSaving(false)
+    }
+  }
+
+  /**
+   * Auto-grow is one setting per workspace (SHO-697), so both panels write the
+   * same PUT. A size is never resent with it.
+   */
+  const saveSettings = async (settings: { autoGrow?: boolean; autoGrowMaxGiB?: number | null }) => {
+    const ownerWorkspaceId = state?.workspaceId ?? workspaceId
+    if (!ownerWorkspaceId || settingsSaving) return
+    setSettingsSaving(true)
+    setError(null)
+    try {
+      const data = await api.updateWorkspaceDiskSettings(http, ownerWorkspaceId, settings)
+      // A settings-only PUT carries no live usage; keep the last reading.
+      setState((prev) => ({ ...data, usage: data.usage ?? prev?.usage ?? null }))
+    } catch (err: any) {
+      setError(err?.message || 'Could not change auto-grow')
+    } finally {
+      setSettingsSaving(false)
     }
   }
 
@@ -184,6 +216,78 @@ export function DiskSettings({ scope, projectId, workspaceId, http }: DiskSettin
               {(state?.addonMonthlyUsd ?? 0) > 0 ? ` · ${usd(state!.addonMonthlyUsd)}/mo` : ''}
             </Text>
           </View>
+        </View>
+      )}
+
+      {/* Auto-grow (SHO-697) */}
+      {!readOnly && state?.workspaceId && (
+        <View className="mt-3 rounded-lg border border-border p-3 gap-2">
+          <View className="flex-row items-center justify-between">
+            <View className="flex-1 min-w-0 pr-3">
+              <Text className="text-sm text-foreground">Auto-grow disk</Text>
+              <Text className="text-[11px] text-muted-foreground mt-0.5">
+                {state.autoGrow
+                  ? `Grows 50% when 90% full, up to ${state.autoGrowMaxGiB ?? maxGiB} GiB.`
+                  : 'Off — this drive stays put until you raise it.'}{' '}
+                Extra disk is {usd(state.pricePerGiBMonthUsd)}/GiB-month, billed daily
+                {state.billedTo?.name ? ` to ${state.billedTo.name}` : ''}.
+              </Text>
+            </View>
+            <Switch
+              value={state.autoGrow}
+              disabled={settingsSaving}
+              onValueChange={(next) => saveSettings({ autoGrow: next })}
+            />
+          </View>
+          {state.autoGrow && (
+            <View className="flex-row items-center justify-between">
+              <Text className="text-[11px] text-muted-foreground">Largest it may grow</Text>
+              <View className="flex-row items-center gap-2">
+                <Pressable
+                  accessibilityLabel="Lower the auto-grow limit"
+                  onPress={() =>
+                    saveSettings({
+                      autoGrowMaxGiB: Math.max(
+                        Math.ceil(currentGiB),
+                        (state.autoGrowMaxGiB ?? maxGiB) - 5,
+                      ),
+                    })
+                  }
+                  disabled={settingsSaving || (state.autoGrowMaxGiB ?? maxGiB) <= Math.ceil(currentGiB)}
+                  className={cn(
+                    'h-7 w-7 items-center justify-center rounded-md border border-border',
+                    (settingsSaving || (state.autoGrowMaxGiB ?? maxGiB) <= Math.ceil(currentGiB)) &&
+                      'opacity-40',
+                  )}
+                >
+                  <Minus size={12} className="text-foreground" />
+                </Pressable>
+                <Text className="text-[12px] text-foreground w-14 text-center">
+                  {state.autoGrowMaxGiB ?? maxGiB} GiB
+                </Text>
+                <Pressable
+                  accessibilityLabel="Raise the auto-grow limit"
+                  onPress={() =>
+                    saveSettings({
+                      autoGrowMaxGiB: Math.min(maxGiB, (state.autoGrowMaxGiB ?? maxGiB) + 5),
+                    })
+                  }
+                  disabled={settingsSaving || (state.autoGrowMaxGiB ?? maxGiB) >= maxGiB}
+                  className={cn(
+                    'h-7 w-7 items-center justify-center rounded-md border border-border',
+                    (settingsSaving || (state.autoGrowMaxGiB ?? maxGiB) >= maxGiB) && 'opacity-40',
+                  )}
+                >
+                  <Plus size={12} className="text-foreground" />
+                </Pressable>
+              </View>
+            </View>
+          )}
+          {state.lastGrewAt && (
+            <Text className="text-[11px] text-muted-foreground">
+              Last grew {timeAgo(state.lastGrewAt)}.
+            </Text>
+          )}
         </View>
       )}
 

@@ -180,3 +180,30 @@ describe('serveDistResponse — LFS pointers', () => {
     expect(Buffer.from(await res!.arrayBuffer())).toEqual(readFileSync(join(distDir, 'assets', 'logo.png')))
   })
 })
+
+/**
+ * SHO-696 §C: a static build that ships `404.html` (Astro/Eleventy) answers a
+ * miss with that page and a 404 status, instead of the SPA index fallback that
+ * claims every URL exists. An SPA (no `notFoundDocument`) keeps the fallback.
+ */
+describe('serveDistResponse — the build\u2019s own 404 page', () => {
+  it('serves 404.html with status 404 for an unknown document', async () => {
+    writeFileSync(join(distDir, '404.html'), '<!doctype html><title>missing</title>')
+    const res = await serve('/lessons/does-not-exist', { notFoundDocument: '404.html' })
+    expect(res?.status).toBe(404)
+    expect(res?.headers.get('content-type')).toContain('text/html')
+    expect(await res!.text()).toContain('missing')
+  })
+
+  it('keeps the SPA index fallback when the project has no 404 page', async () => {
+    const res = await serve('/lessons/does-not-exist')
+    expect(res?.status).toBe(200)
+    expect(await res!.text()).toContain('app')
+  })
+
+  it('still 404s a missing asset instead of answering with a page', async () => {
+    writeFileSync(join(distDir, '404.html'), '<!doctype html><title>missing</title>')
+    const res = await serve('/assets/missing.js', { notFoundDocument: '404.html' })
+    expect(res).toBeNull()
+  })
+})

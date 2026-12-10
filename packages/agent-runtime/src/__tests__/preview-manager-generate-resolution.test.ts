@@ -23,7 +23,7 @@
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { join, dirname } from 'path'
 
 /** The binary `runShogoGenerate()` spawns. Swapped per test for a fake. */
 let bunBinary = 'bun'
@@ -80,7 +80,9 @@ function project(files: Record<string, string> = {}): string {
   writeFileSync(join(p, 'prisma/schema.prisma'), 'model User {\n  id Int @id\n}\n')
   for (const [name, body] of Object.entries(files)) {
     if (name === 'package.json') continue
-    writeFileSync(join(p, name), body)
+    const target = join(p, name)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, body)
   }
   return p
 }
@@ -182,6 +184,84 @@ describe('runShogoGenerate resolution', () => {
     expect(ok).toBe(true)
     expect(m.apiLastGenerateError).toBeNull()
     expect(readFileSync(marker, 'utf-8').trim().split('\n')).toEqual(['run', 'generate'])
+  })
+
+  it('hands generate the host-supplied app database and tells it not to push', async () => {
+    project({ 'package.json': JSON.stringify({ scripts: { generate: 'bun scripts/generate.ts' } }) })
+    const envFile = join(dir, 'generate-env.txt')
+    fakeBun(`printf '%s\\n' "$DATABASE_URL" "\${SHOGO_SKIP_DB_PUSH:-unset}" > '${envFile}'`)
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    try {
+      process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+      expect(await mk().runShogoGenerate()).toBe(true)
+      expect(readFileSync(envFile, 'utf-8').trim().split('\n')).toEqual(['postgres://app_rt@pg/odin?schema=app_42', '1'])
+
+      delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      expect(await mk().runShogoGenerate()).toBe(true)
+      expect(readFileSync(envFile, 'utf-8').trim().split('\n')).toEqual([`file:${join(dir, 'project', 'prisma', 'dev.db')}`, 'unset'])
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
+  })
+
+  // SHO-684: a pre-#2415 `scripts/generate.ts` ignores SHOGO_SKIP_DB_PUSH and
+  // runs `bun run db:push` (then `prisma migrate dev`) unconditionally. Handing
+  // it the host URL would push the App's schema onto the host-owned database, so
+  // it must get the throwaway local sqlite instead. main's script has no flag.
+  it('never hands a pre-#2415 generate script the host database URL', async () => {
+    const oldScript = [
+      "const push = Bun.spawn(['bun', 'run', 'db:push'], { cwd: process.cwd() })",
+      'await push.exited',
+      "console.log('legacy codegen without the skip flag')",
+    ].join('\n')
+    project({
+      'package.json': JSON.stringify({ scripts: { generate: 'bun scripts/generate.ts' } }),
+      'scripts/generate.ts': oldScript,
+    })
+    const envFile = join(dir, 'generate-env.txt')
+    fakeBun(`printf '%s\\n' "$DATABASE_URL" "\${SHOGO_SKIP_DB_PUSH:-unset}" > '${envFile}'`)
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    try {
+      process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+      expect(await mk().runShogoGenerate()).toBe(true)
+      // Local sqlite, NOT the host URL — the runtime owns the no-push guarantee.
+      expect(readFileSync(envFile, 'utf-8').trim().split('\n')).toEqual([
+        `file:${join(dir, 'project', 'prisma', 'dev.db')}`,
+        '1',
+      ])
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
+  })
+
+  it('still hands a current generate script (honours the flag) the host database URL', async () => {
+    const newScript = [
+      "if (process.env.SHOGO_SKIP_DB_PUSH === '1') {",
+      "  console.log('Skipping db push: the host manages this database schema')",
+      '} else {',
+      "  await Bun.spawn(['bun', 'run', 'db:push'], { cwd: process.cwd() }).exited",
+      '}',
+    ].join('\n')
+    project({
+      'package.json': JSON.stringify({ scripts: { generate: 'bun scripts/generate.ts' } }),
+      'scripts/generate.ts': newScript,
+    })
+    const envFile = join(dir, 'generate-env.txt')
+    fakeBun(`printf '%s\\n' "$DATABASE_URL" "\${SHOGO_SKIP_DB_PUSH:-unset}" > '${envFile}'`)
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    try {
+      process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+      expect(await mk().runShogoGenerate()).toBe(true)
+      expect(readFileSync(envFile, 'utf-8').trim().split('\n')).toEqual([
+        'postgres://app_rt@pg/odin?schema=app_42',
+        '1',
+      ])
+    } finally {
+      if (saved === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
   })
 
   it('prefers the project-local SDK CLI over anything on PATH', async () => {

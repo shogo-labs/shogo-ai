@@ -67,6 +67,7 @@ export const ProjectModel = types
     preferredInstancePolicy: types.optional(types.string, "pinned"),
     cloudSyncMode: types.optional(types.enumeration("CloudSyncMode", ["s3", "dual_shadow", "git_only"]), "git_only"),
     workspaceDiskGiB: types.optional(types.number, 0),
+    diskAutoGrewAt: types.optional(types.number, 0),
     vmMemoryMiB: types.optional(types.number, 0),
     vmVcpus: types.optional(types.number, 0),
     myPermissions: types.maybe(types.array(types.string)),
