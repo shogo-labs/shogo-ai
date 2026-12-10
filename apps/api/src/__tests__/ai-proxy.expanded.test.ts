@@ -51,7 +51,9 @@ mock.module('../lib/prisma', () => withPrismaExports({
       update: async (a: any) => a.data,
     },
     usageEvent: { create: async () => ({}) },
-    subscription: { findFirst: async () => null },
+    // The debug `PUT /ai/v1/subscription` reads the row first so it can name the
+    // live subscription it replaces (SHO-687); nothing here has one.
+    subscription: { findFirst: async () => null, findUnique: async () => null },
   },
 }))
 

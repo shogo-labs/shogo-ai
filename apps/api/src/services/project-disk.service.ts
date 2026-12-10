@@ -24,7 +24,12 @@ import {
   workspaceDiskIncludedGiB,
   type InstanceSizeName,
 } from '../config/instance-sizes'
-import { DISK_ADDON_USD_PER_GIB_MONTH, diskAddonMonthlyUsd } from '../config/disk-pricing'
+import {
+  DISK_ADDON_USD_PER_GIB_MONTH,
+  diskAddonDailyUsd,
+  diskAddonMonthlyUsd,
+} from '../config/disk-pricing'
+import type { UsageBlockReason } from './usage-limits'
 
 export type DiskSubstrate = 'metal' | 'knative' | 'local'
 
@@ -60,6 +65,16 @@ export interface ProjectDiskDescription {
   /** Live usage from the guest; null when the runtime is down (never wakes it). */
   usage: (RuntimeDiskUsage & { measuredAt: string }) | null
   substrate: DiskSubstrate
+  /** Auto-grow (SHO-697): drives grow themselves at 90% full. */
+  autoGrow: boolean
+  /** Optional per-drive cap on auto-grow, in GiB; null = no extra cap. */
+  autoGrowMaxGiB: number | null
+  /** Last time auto-grow raised this drive; null when it never has. */
+  lastGrewAt: string | null
+  /** The workspace whose wallet pays for the add-on, when it differs. */
+  billedTo: { workspaceId: string; name: string | null } | null
+  /** The workspace that owns this drive (auto-grow is set per workspace). */
+  workspaceId: string | null
 }
 
 /** Trim a byte count to a whole GiB, for the numbers shown in the UI. */
@@ -77,6 +92,11 @@ export function describeProjectDisk(args: {
   buyBlockedReason?: 'plan_required' | 'usage_limit_reached'
   usage?: RuntimeDiskUsage | null
   measuredAt?: Date
+  autoGrow?: boolean
+  autoGrowMaxGiB?: number | null
+  lastGrewAt?: Date | null
+  billedTo?: { workspaceId: string; name: string | null } | null
+  workspaceId?: string | null
 }): ProjectDiskDescription {
   const requested = typeof args.requestedGiB === 'number' ? args.requestedGiB : null
   const canBuyAddon = args.canBuyAddon ?? false
@@ -103,6 +123,11 @@ export function describeProjectDisk(args: {
     ...(canBuyAddon ? {} : { buyBlockedReason: args.buyBlockedReason ?? ('plan_required' as const) }),
     usage,
     substrate: args.substrate,
+    autoGrow: args.autoGrow ?? true,
+    autoGrowMaxGiB: typeof args.autoGrowMaxGiB === 'number' ? args.autoGrowMaxGiB : null,
+    lastGrewAt: args.lastGrewAt ? args.lastGrewAt.toISOString() : null,
+    billedTo: args.billedTo ?? null,
+    workspaceId: args.workspaceId ?? null,
   }
 }
 
@@ -169,12 +194,161 @@ export function instanceMinScale(instanceSize: InstanceSizeName): number {
 }
 
 /**
+ * Who pays for this workspace's disk, and what the next size would cost.
+ *
+ * A child workspace has no wallet of its own — it pools its parent's
+ * (`resolveBillingWorkspaceId`) — so every spend decision about a drive has to
+ * name the workspace that pays, not the one that owns the drive (SHO-697).
+ */
+export interface DiskSpendTicket {
+  /** The workspace whose wallet is charged (the parent for a sub-team). */
+  billingWorkspaceId: string
+  /** The paying workspace's name, when it differs from the drive's owner. */
+  billingWorkspaceName: string | null
+  /** Monthly USD the add-on delta costs — what the panel shows. */
+  requiredUsd: number
+  /** One day's accrual of the delta — the amount the pre-flight gates on. */
+  dailyUsd: number
+}
+
+export type DiskSpendPreflight =
+  | ({ ok: true } & DiskSpendTicket)
+  | ({ ok: false; status: 402; code: string; message: string } & DiskSpendTicket)
+
+async function resolveDiskBillingTarget(
+  workspaceId: string,
+): Promise<{ billingWorkspaceId: string; billingWorkspaceName: string | null }> {
+  try {
+    const { resolveBillingWorkspaceId } = await import('./billing.service')
+    const { prisma } = await import('../lib/prisma')
+    const billingWorkspaceId = await resolveBillingWorkspaceId(workspaceId)
+    if (billingWorkspaceId === workspaceId) return { billingWorkspaceId, billingWorkspaceName: null }
+    const payer = await prisma.workspace.findUnique({
+      where: { id: billingWorkspaceId },
+      select: { name: true },
+    })
+    return { billingWorkspaceId, billingWorkspaceName: payer?.name ?? null }
+  } catch (err: any) {
+    console.warn(`[ProjectDisk] billing lookup failed for ${workspaceId}:`, err?.message ?? err)
+    return { billingWorkspaceId: workspaceId, billingWorkspaceName: null }
+  }
+}
+
+/**
+ * The workspace whose wallet pays for `workspaceId`'s disk, when that is not
+ * the workspace itself (a sub-team's parent). Used by the Settings panel to say
+ * who gets the bill.
+ */
+export async function diskBilledTo(
+  workspaceId: string,
+): Promise<{ workspaceId: string; name: string | null } | null> {
+  const target = await resolveDiskBillingTarget(workspaceId)
+  if (target.billingWorkspaceId === workspaceId) return null
+  return { workspaceId: target.billingWorkspaceId, name: target.billingWorkspaceName }
+}
+
+/**
+ * The one-line reason a disk purchase is refused, with the fix that actually
+ * applies. Never "add funds or upgrade": a sub-team on Enterprise is uncapped,
+ * and the workspace that has a spend cap or has never paid is the parent.
+ */
+function diskSpendRefusal(reason: UsageBlockReason | undefined): { code: string; message: string } {
+  switch (reason) {
+    case 'overage_cap_reached':
+      return {
+        code: 'overage_cap_reached',
+        message: "Your spend limit is reached. Raise it in Billing to buy more disk.",
+      }
+    case 'overage_payment_pending':
+      return {
+        code: 'overage_payment_pending',
+        message: "Your latest on-demand charge hasn't been paid. Pay the open invoice in Billing to buy more disk.",
+      }
+    case 'entitlement_expired':
+    case 'overage_requires_paid_plan':
+    case 'overage_requires_payment':
+    case 'usage_limit_reached':
+      return {
+        code: 'usage_limit_reached',
+        message: 'Turn on usage-based pricing in Billing to buy more disk.',
+      }
+    default:
+      return {
+        code: reason ?? 'usage_limit_reached',
+        message: 'Turn on usage-based pricing in Billing to buy more disk.',
+      }
+  }
+}
+
+/**
+ * Can the workspace that actually pays for this drive afford the size change?
+ * (SHO-697)
+ *
+ * The old pre-flight read `getUsdBalance(workspaceId)` — the *drive's* owner's
+ * wallet — which is always $0 for a sub-team, so an Enterprise child could
+ * never buy disk. This asks the same question `checkUsageBalance` answers for
+ * every other spend: the billing workspace's wallet, an uncapped Enterprise
+ * plan passing outright, usage-based pricing allowed to cover it, and the
+ * overage hard limit respected.
+ *
+ * It gates on **one day's accrual**, not a month: the add-on is charged daily
+ * by `jobs/disk-addon-daily.ts`, so a month of free balance is not required.
+ * `requiredUsd` still carries the monthly delta for the Settings panel.
+ */
+export async function diskSpendPreflight(
+  workspaceId: string,
+  args: { fromGiB: number; toGiB: number; instanceSize: InstanceSizeName },
+): Promise<DiskSpendPreflight> {
+  const billed = await resolveDiskBillingTarget(workspaceId)
+  const includedGiB = workspaceDiskIncludedGiB(args.instanceSize)
+  const deltaAddonGiB = Math.max(
+    0,
+    Math.max(0, args.toGiB - includedGiB) - Math.max(0, args.fromGiB - includedGiB),
+  )
+  const requiredUsd = diskAddonMonthlyUsd(deltaAddonGiB)
+  const dailyUsd = diskAddonDailyUsd(deltaAddonGiB)
+  const ticket: DiskSpendTicket = { ...billed, requiredUsd, dailyUsd }
+
+  // Free growth (inside the tier's included GiB), or a desktop install with no
+  // wallet and no charge.
+  if (!(deltaAddonGiB > 0)) return { ok: true, ...ticket }
+  if (process.env.SHOGO_LOCAL_MODE === 'true') return { ok: true, ...ticket }
+
+  let reason: UsageBlockReason | undefined
+  try {
+    const { checkUsageBalance } = await import('./billing.service')
+    const check = await checkUsageBalance(workspaceId, Math.max(dailyUsd, 0.001))
+    if (check.ok) return { ok: true, ...ticket }
+    reason = check.reason
+  } catch (err: any) {
+    // A lookup failure must not read as "you cannot pay" — the daily job and
+    // the overage gate still hold the line on an unaffordable drive.
+    console.warn(`[ProjectDisk] spend pre-flight failed for ${workspaceId}:`, err?.message ?? err)
+    return { ok: true, ...ticket }
+  }
+
+  const refusal = diskSpendRefusal(reason)
+  const payer = billed.billingWorkspaceName
+  return {
+    ok: false,
+    status: 402,
+    ...ticket,
+    code: refusal.code,
+    message: payer ? `${refusal.message} (Billed to ${payer}.)` : refusal.message,
+  }
+}
+
+/**
  * Whether a workspace may buy disk above what its tier includes (SHO-401).
  *
  * Paid plans only (the default Russell was asked about): a `free` workspace is
  * capped at its included GiB. Local/desktop is unlimited — no charge, no job —
- * so it may always grow. The wallet pre-flight (does the wallet cover a month
- * of the new add-on?) is a separate check the PUT route does.
+ * so it may always grow.
+ *
+ * The wallet half of the answer is `diskSpendPreflight` (SHO-697): it asks the
+ * workspace that actually pays, so a sub-team whose parent is Enterprise reads
+ * as able to buy, and one whose parent is out of room reads as blocked before
+ * the click.
  */
 export async function resolveDiskAddonEligibility(
   workspaceId: string,
@@ -184,6 +358,13 @@ export async function resolveDiskAddonEligibility(
     const { getEffectivePlanId } = await import('./billing.service')
     const plan = await getEffectivePlanId(workspaceId)
     if (plan === 'free') return { canBuyAddon: false, buyBlockedReason: 'plan_required' }
+    // One GiB of add-on, i.e. the smallest purchase the panel can offer.
+    const spend = await diskSpendPreflight(workspaceId, {
+      fromGiB: workspaceDiskIncludedGiB('micro'),
+      toGiB: workspaceDiskIncludedGiB('micro') + 1,
+      instanceSize: 'micro',
+    })
+    if (!spend.ok) return { canBuyAddon: true, buyBlockedReason: 'usage_limit_reached' }
     return { canBuyAddon: true }
   } catch (err: any) {
     console.warn(`[ProjectDisk] plan lookup failed for ${workspaceId}:`, err?.message ?? err)

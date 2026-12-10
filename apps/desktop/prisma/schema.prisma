@@ -150,6 +150,11 @@ model Workspace {
   // UTC day through which the disk add-on has been billed. Unused on desktop
   // (local mode has no billing job); kept for schema parity.
   diskAddonBilledThrough DateTime?
+  // Auto-grow (SHO-697). Unused on desktop (local mode has no auto-grow and no
+  // charge); kept for schema parity with the cloud track.
+  diskAutoGrow Boolean @default(true)
+  diskAutoGrowMaxGiB Int?
+  runtimeDiskAutoGrewAt DateTime?
   // Who may invite people to this workspace (SHO-454). "members" (the default
   // when null) lets any Editor invite as Editor or Viewer; "admins" restricts
   // inviting to owners and admins. Viewers can never invite.
@@ -352,6 +357,11 @@ model Project {
   workingMode    String  @default("managed")
   runtimeEnabled Boolean @default(true)
   trustLevel     String  @default("trusted")
+  // Requested size (GiB) of this project's runtime workspace drive. See
+  // prisma/schema.prisma. Kept for schema parity with the cloud track.
+  workspaceDiskGiB Int?
+  // When auto-grow last grew this project's drive (SHO-697). Unused on desktop.
+  diskAutoGrewAt DateTime?
 
   workspace        Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   folder           Folder?            @relation(fields: [folderId], references: [id], onDelete: SetNull)

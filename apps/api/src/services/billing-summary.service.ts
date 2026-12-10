@@ -23,6 +23,7 @@ import { prisma } from '../lib/prisma'
 import * as billingService from './billing.service'
 import { getOveragePriceConfig } from '../config/stripe-prices'
 import { normalizeCheckoutPlanId, resolveCheckoutPriceId } from './stripe-price-lookup.service'
+import { subscriptionPeriodOf } from './stripe-subscription-sync.service'
 import {
   TRIAL_MAX_SEATS,
   TRIAL_SEAT_LIMIT_CODE,
@@ -484,12 +485,11 @@ export async function applyPlanChange(params: {
     proration_date: prorationDate,
   })
 
-  const periodStart = updated?.current_period_start
-    ? new Date(Number(updated.current_period_start) * 1000)
-    : subscription.currentPeriodStart
-  const periodEnd = updated?.current_period_end
-    ? new Date(Number(updated.current_period_end) * 1000)
-    : subscription.currentPeriodEnd
+  // The real period lives on the subscription's items since 2025-03-31.basil
+  // (SHO-686). Keep the stored DB value when Stripe sends none at all.
+  const period = subscriptionPeriodOf(updated as any)
+  const periodStart = period.source === 'derived' ? subscription.currentPeriodStart : new Date(period.start)
+  const periodEnd = period.source === 'derived' ? subscription.currentPeriodEnd : new Date(period.end)
 
   await billingService.syncFromStripe({
     stripeSubscriptionId: subscription.stripeSubscriptionId,
@@ -555,9 +555,8 @@ export async function setCancelAtPeriodEnd(params: {
     cancel_at_period_end: params.cancel,
   })
 
-  const periodEnd = updated?.current_period_end
-    ? new Date(Number(updated.current_period_end) * 1000)
-    : subscription.currentPeriodEnd
+  const period = subscriptionPeriodOf(updated as any)
+  const periodEnd = period.source === 'derived' ? subscription.currentPeriodEnd : new Date(period.end)
 
   await billingService.syncFromStripe({
     stripeSubscriptionId: subscription.stripeSubscriptionId,

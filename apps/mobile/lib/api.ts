@@ -970,6 +970,16 @@ export interface ProjectDiskState {
   /** Live usage from the guest; null while the project isn't running. */
   usage: { usedBytes: number; totalBytes: number; measuredAt: string } | null
   substrate: 'metal' | 'knative' | 'local'
+  /** Auto-grow a drive at 90% full (SHO-697), set per workspace. */
+  autoGrow: boolean
+  /** Optional cap on auto-grow, in GiB; null = the tier ceiling. */
+  autoGrowMaxGiB: number | null
+  /** When auto-grow last raised this drive; null when it never has. */
+  lastGrewAt: string | null
+  /** The workspace whose wallet pays, when it is not the drive's owner. */
+  billedTo: { workspaceId: string; name: string | null } | null
+  /** The workspace that owns this drive. */
+  workspaceId: string | null
 }
 
 /** `GET/PUT /api/projects/:id/machine` (Settings → Machine). */
@@ -1806,6 +1816,22 @@ export const api = {
     const res = await http.put<ProjectDiskState & { growError?: string }>(
       `/api/workspaces/${workspaceId}/disk`,
       { sizeGiB },
+    )
+    return res.data
+  },
+
+  /**
+   * Auto-grow settings for every drive in a workspace (SHO-697). Separate from
+   * the size PUT so switching it never resends a size.
+   */
+  async updateWorkspaceDiskSettings(
+    http: HttpClient,
+    workspaceId: string,
+    settings: { autoGrow?: boolean; autoGrowMaxGiB?: number | null },
+  ) {
+    const res = await http.put<ProjectDiskState & { growError?: string }>(
+      `/api/workspaces/${workspaceId}/disk`,
+      settings,
     )
     return res.data
   },

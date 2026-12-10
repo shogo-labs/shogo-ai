@@ -170,6 +170,16 @@ const prismaApi = {
       if (orderBy?.createdAt === 'desc') candidates = [...candidates].sort((a, b) => +b.createdAt - +a.createdAt)
       return candidates
     },
+    findUnique: async ({ where, select }: any) => {
+      const row = (subs.get(where.workspaceId) ?? [])[0]
+      if (!row) return null
+      if (!select) return row
+      const out: any = {}
+      for (const key of Object.keys(select)) {
+        if (select[key]) out[key] = (row as any)[key]
+      }
+      return out
+    },
     upsert: async ({ where, create, update }: any) => {
       const arr = subs.get(where.workspaceId) ?? []
       const existing = arr[0]
@@ -554,6 +564,9 @@ mock.module('../../lib/signup-trust', () => ({
 }))
 
 const billing = await import('../billing.service')
+const { diskSpendPreflight } = await import('../project-disk.service')
+const { diskAddonDailyUsd } = await import('../../config/disk-pricing')
+const { getWindowLimitsForPlan } = await import('../../config/usage-plans')
 
 // ============================================================================
 // Lifecycle
@@ -1620,6 +1633,49 @@ describe('syncFromStripe', () => {
   it('respects cancelAtPeriodEnd', async () => {
     await billing.syncFromStripe({ ...base, cancelAtPeriodEnd: true })
     expect(subs.get('w1')?.[0].cancelAtPeriodEnd).toBe(true)
+  })
+
+  // SHO-687 AC3: the row's `stripeSubscriptionId` is the only pointer to the
+  // subscription we bill against, so a *live* row is never swapped silently.
+  describe('a live row is never silently repointed', () => {
+    it('refuses a different subscription id without an explicit supersede', async () => {
+      await billing.syncFromStripe(base)
+      await expect(
+        billing.syncFromStripe({ ...base, stripeSubscriptionId: 'sub_other', planId: 'business' }),
+      ).rejects.toThrow(billing.DuplicateSubscriptionError)
+      expect(subs.get('w1')?.[0].stripeSubscriptionId).toBe('sub_x')
+      expect(subs.get('w1')?.[0].planId).toBe('pro')
+    })
+
+    it('replaces the row when the caller names the subscription it supersedes', async () => {
+      await billing.syncFromStripe(base)
+      await billing.syncFromStripe(
+        { ...base, stripeSubscriptionId: 'sub_other', planId: 'business' },
+        { supersedes: 'sub_x' },
+      )
+      expect(subs.get('w1')?.[0].stripeSubscriptionId).toBe('sub_other')
+      expect(subs.get('w1')?.[0].planId).toBe('business')
+    })
+
+    it('allows a swap over a canceled row — that is a normal re-subscribe', async () => {
+      await billing.syncFromStripe(base)
+      await billing.syncFromStripe({ ...base, status: 'canceled' })
+      await billing.syncFromStripe({ ...base, stripeSubscriptionId: 'sub_new' })
+      expect(subs.get('w1')?.[0].stripeSubscriptionId).toBe('sub_new')
+    })
+
+    it('a same-subscription write is always allowed', async () => {
+      await billing.syncFromStripe(base)
+      await billing.syncFromStripe({ ...base, seats: 4 })
+      expect(subs.get('w1')?.[0].seats).toBe(4)
+    })
+  })
+
+  // The enum cannot hold Stripe's `unpaid`, so writing it raw made the upsert
+  // throw and left the row on a stale status while Stripe billed the card.
+  it('stores Stripe `unpaid` as `past_due` rather than throwing', async () => {
+    await billing.syncFromStripe({ ...base, status: 'unpaid' as any })
+    expect(subs.get('w1')?.[0].status).toBe('past_due')
   })
 })
 
@@ -3021,5 +3077,95 @@ describe('trial seats (SHO-693)', () => {
 
     expect(comp.weekly.limitUsd).toBeCloseTo(paid.weekly.limitUsd!, 6)
     expect(comp.fiveHour.limitUsd).toBeCloseTo(paid.fiveHour.limitUsd!, 6)
+  })
+})
+// ============================================================================
+// SHO-697 — the disk spend pre-flight asks the workspace that actually pays
+//
+// A sub-team has no wallet of its own; it pools its parent's. The old pre-flight
+// read `getUsdBalance(child)` — always $0 — so a child of an Enterprise workspace
+// was refused extra disk with 402 `usage_limit_reached`. These tests pin the two
+// facts that fix it: the balance is resolved through the billing workspace, and
+// the gate is one day's accrual, not a month's.
+// ============================================================================
+describe('diskSpendPreflight (SHO-697)', () => {
+
+  /** A parent workspace and a child that pools its billing. */
+  function seedFamily(parentPlan: string | null, walletOver: Partial<Wallet> = {}) {
+    workspaces.set('parent', { id: 'parent', name: 'Acme Enterprises', slug: 'acme-ent' })
+    workspaces.set('child', { id: 'child', name: 'Nada', slug: 'nada', parentWorkspaceId: 'parent' })
+    if (parentPlan) setPlan(parentPlan, 1, 'parent')
+    // The wallet lives on the parent. The child has none — that was the bug.
+    wallets.set('parent', { ...freshWallet(walletOver), workspaceId: 'parent' })
+  }
+
+  it('lets a child of an uncapped Enterprise workspace buy 80 GiB of disk', async () => {
+    seedFamily('enterprise')
+    const check = await diskSpendPreflight('child', { fromGiB: 20, toGiB: 100, instanceSize: 'micro' })
+    expect(check.ok).toBe(true)
+    expect(check.billingWorkspaceId).toBe('parent')
+    expect(check.billingWorkspaceName).toBe('Acme Enterprises')
+    // The monthly delta is still reported for the panel ($0.15 × 80).
+    expect(check.requiredUsd).toBe(12)
+  })
+
+  it('lets a child of a paid plan with usage-based pricing on spend past included usage', async () => {
+    seedFamily('pro', {
+      overageEnabled: true,
+      overageHardLimitUsd: null,
+      overagePaidBlocks: 1,
+      fiveHourWindowStart: now0(),
+      fiveHourUsedUsd: 50,
+      weeklyWindowStart: now0(),
+      weeklyUsedUsd: 500,
+    })
+    const check = await diskSpendPreflight('child', { fromGiB: 20, toGiB: 100, instanceSize: 'micro' })
+    expect(check.ok).toBe(true)
+  })
+
+  it('refuses at the spend cap with the cap message, never "add funds or upgrade"', async () => {
+    seedFamily('pro', {
+      overageEnabled: true,
+      overageHardLimitUsd: 10,
+      overageAccumulatedUsd: 10,
+      overagePaidBlocks: 1,
+      fiveHourWindowStart: now0(),
+      fiveHourUsedUsd: 50,
+      weeklyWindowStart: now0(),
+      weeklyUsedUsd: 500,
+    })
+    const check = await diskSpendPreflight('child', { fromGiB: 20, toGiB: 100, instanceSize: 'micro' })
+    expect(check.ok).toBe(false)
+    if (check.ok) return
+    expect(check.code).toBe('overage_cap_reached')
+    expect(check.message).toMatch(/spend limit/i)
+    expect(check.message).not.toMatch(/add funds|upgrade/i)
+    // The paying workspace is named, so nobody hunts for the right Billing page.
+    expect(check.message).toContain('Acme Enterprises')
+    expect(check.requiredUsd).toBe(12)
+  })
+
+  it('gates on one day of accrual, not a month', async () => {
+    const limits = getWindowLimitsForPlan('pro')!
+    // $0.50 of room in the 5-hour window: more than one day of the 80 GiB delta
+    // (~$0.39), far less than a month of it ($12).
+    seedFamily('pro', {
+      overageEnabled: false,
+      fiveHourWindowStart: now0(),
+      fiveHourUsedUsd: limits.fiveHourUsd - 0.5,
+      weeklyWindowStart: now0(),
+      weeklyUsedUsd: 0,
+    })
+    expect(diskAddonDailyUsd(80)).toBeLessThan(0.5)
+    const check = await diskSpendPreflight('child', { fromGiB: 20, toGiB: 100, instanceSize: 'micro' })
+    expect(check.ok).toBe(true)
+  })
+
+  it('is free (no wallet at all) inside the tier included GiB', async () => {
+    seedFamily(null)
+    wallets.delete('parent')
+    const check = await diskSpendPreflight('child', { fromGiB: 20, toGiB: 40, instanceSize: 'medium' })
+    expect(check.ok).toBe(true)
+    expect(check.requiredUsd).toBe(0)
   })
 })

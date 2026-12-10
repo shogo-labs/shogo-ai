@@ -878,10 +878,16 @@ async function downloadDistFiles(projectId: string, opts?: { keep?: boolean }): 
 /**
  * Ask the runtime pod whether this project needs a SERVER-BACKED publish (its
  * server.tsx does real work a static export can't reproduce — DB models or
- * custom routes). Defaults to false (static) on any error so a flaky probe can
- * never silently switch a working static app onto the heavier server path.
+ * custom routes), and WHICH routes its own server answers when it declares
+ * them (`custom` stack, `shogo.preview.json` `server`). Defaults to a static
+ * app on any error so a flaky probe can never silently switch a working static
+ * app onto the heavier server path.
  */
-async function detectServerBacked(projectId: string): Promise<boolean> {
+async function detectServerInfo(projectId: string): Promise<{
+  serverBacked: boolean
+  routes?: string[]
+  notFound?: string
+}> {
   try {
     const { getProjectPodUrl } = await import("../lib/knative-project-manager")
     const podUrl = await getProjectPodUrl(projectId)
@@ -891,15 +897,26 @@ async function detectServerBacked(projectId: string): Promise<boolean> {
     })
     if (!response.ok) {
       console.warn(`[Publish] server-info returned ${response.status} for ${projectId} — treating as static`)
-      return false
+      return { serverBacked: false }
     }
-    const info = (await response.json()) as { serverBacked?: boolean }
+    const info = (await response.json()) as { serverBacked?: boolean; routes?: unknown; notFound?: unknown }
     console.log(`[Publish] server-info for ${projectId}:`, info)
-    return info.serverBacked === true
+    const routes = Array.isArray(info.routes)
+      ? info.routes.filter((r): r is string => typeof r === 'string' && r.startsWith('/'))
+      : []
+    return {
+      serverBacked: info.serverBacked === true,
+      ...(routes.length > 0 ? { routes } : {}),
+      ...(typeof info.notFound === 'string' && info.notFound.startsWith('/') ? { notFound: info.notFound } : {}),
+    }
   } catch (err: any) {
     console.warn(`[Publish] server-info detection failed for ${projectId} (treating as static):`, err?.message ?? err)
-    return false
+    return { serverBacked: false }
   }
+}
+
+async function detectServerBacked(projectId: string): Promise<boolean> {
+  return (await detectServerInfo(projectId)).serverBacked
 }
 
 /**
@@ -1183,6 +1200,10 @@ async function configurePublishedService(
   opts?: {
     alwaysOn?: boolean
     serverBacked?: boolean
+    /** Routes the project's own server answers (see detectServerInfo). */
+    routes?: string[]
+    /** The build's own 404 page, when it ships one. */
+    notFound?: string
     environment?: "production" | "staging"
     allowDataLoss?: boolean
     /** §G4: start this environment's first Postgres database with no rows. */
@@ -1194,7 +1215,11 @@ async function configurePublishedService(
   // An uploaded bundle (desktop publish) is static by construction: there is no
   // project pod to probe, and the caller already refused server-backed
   // projects. Trust the caller instead of probing a runtime that isn't there.
-  const serverBacked = opts?.serverBacked ?? (await detectServerBacked(projectId))
+  const serverInfo =
+    opts?.serverBacked !== undefined
+      ? { serverBacked: opts.serverBacked, routes: opts.routes, notFound: opts.notFound }
+      : await detectServerInfo(projectId)
+  const serverBacked = serverInfo.serverBacked
 
   // Seed writable state before provisioning so a server-backed runtime boots
   // with the builder's data. Substrate-independent (API-side S3 write); the
@@ -1448,6 +1473,8 @@ async function configurePublishedService(
       environment: environmentName,
       scale,
       image: publishedImageRef,
+      ...(serverInfo.routes?.length ? { routes: serverInfo.routes } : {}),
+      ...(serverInfo.notFound ? { notFound: serverInfo.notFound } : {}),
     })
     publishedServerBacked = result.serverBacked
     console.log(
@@ -2201,6 +2228,10 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
         // Probed once, before the download: whether an image build follows decides
         // whether the download may delete the staging dir it shares with it.
         let serverBacked: boolean
+        // The routes a `custom` project's own server answers, when it declares
+        // them — written to the edge so those paths reach the runtime.
+        let serverRoutes: string[] | undefined
+        let serverNotFound: string | undefined
 
         if (fileSource.kind === 'uploaded') {
           // The caller already built the bundle; there is nothing to build or
@@ -2230,7 +2261,10 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
           // download below: a server-backed publish reads the runtime's publish
           // staging dir twice — once for the static bundle, once for the image
           // build context — so the first read must not delete it.
-          serverBacked = await detectServerBacked(projectId)
+          const serverInfo = await detectServerInfo(projectId)
+          serverBacked = serverInfo.serverBacked
+          serverRoutes = serverInfo.routes
+          serverNotFound = serverInfo.notFound
           const imageBuildFollows = serverBacked && (await willBuildPublishedImage(projectId))
 
           // Step 2: Download dist files
@@ -2264,6 +2298,8 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
                 allowDataLoss: prepared.allowDataLoss,
                 data: prepared.data,
                 serverBacked,
+                routes: serverRoutes,
+                notFound: serverNotFound,
                 // The publish flow built the app in step 1, so the image build
                 // must not build it a second time.
                 artifactAlreadyBuilt: fileSource.kind !== 'uploaded',

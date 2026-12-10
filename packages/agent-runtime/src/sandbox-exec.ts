@@ -19,6 +19,7 @@ import type { SandboxConfig } from './types'
 import { prependRgToPath } from './rg-resolve'
 import { trackExecProcess } from './exec-memory-guard'
 import { containChild, type Containment, type ProcessMember } from './process-tree'
+import { runtimeHostedAppDatabaseUrl } from './hosted-app-database'
 
 // ---------------------------------------------------------------------------
 // Windows shell resolution — use Git Bash when available so Unix commands
@@ -438,9 +439,11 @@ export function getCapturedSecret(key: string): string | undefined {
 
 // Database connection strings that must NEVER be inherited by an agent shell,
 // regardless of scheme. The agent only ever sees a project-scoped DATABASE_URL
-// injected explicitly by buildExecEnv() — pinned to the project's own sqlite —
-// so a `prisma migrate reset` / `db push` it runs can't reach the desktop app
-// database (SHOGO_APP_DATABASE_URL), a provisioned project DB
+// injected explicitly by buildExecEnv() — pinned to the project's own sqlite
+// (or, in a hosted App runtime, the host-supplied app database) — so a
+// `prisma migrate reset` / `db push` it runs can't reach the desktop app
+// database (SHOGO_APP_DATABASE_URL), a host-supplied app database in raw form
+// (SHOGO_HOSTED_APP_DATABASE_URL), a provisioned project DB
 // (PROJECTS_DATABASE_URL), or whatever the parent process happened to carry as
 // DATABASE_URL. This closes the env-bleed that let an agent re-schema the main
 // Shogo DB. The old "pass file: URLs through because they're not secret"
@@ -449,6 +452,7 @@ const INHERITED_DB_ENV_KEYS = new Set([
   'DATABASE_URL',
   'PROJECTS_DATABASE_URL',
   'SHOGO_APP_DATABASE_URL',
+  'SHOGO_HOSTED_APP_DATABASE_URL',
 ])
 
 export function getSanitizedEnv(): NodeJS.ProcessEnv {
@@ -475,14 +479,20 @@ export function getSanitizedEnv(): NodeJS.ProcessEnv {
  *
  * `containerWorkspace` (e.g. `/workspace`) re-bases the path for docker-sandbox
  * runs where the host workspace dir is bind-mounted at a fixed container path.
+ *
+ * `hostedUrl` is a host-supplied App database (see {@link runtimeHostedAppDatabaseUrl}).
+ * When set it wins: the agent works against the same database as the App it is
+ * building. It is a remote URL, so `containerWorkspace` rebasing does not apply.
  */
 export function projectScopedDatabaseUrl(
   workspaceDir: string,
   workspaceEnvUrl: string | undefined,
   containerWorkspace?: string,
+  hostedUrl?: string | null,
 ): string {
   const rootForDefault = containerWorkspace ?? resolve(workspaceDir)
   const projectDefault = `file:${join(rootForDefault, 'prisma', 'dev.db')}`
+  if (hostedUrl) return hostedUrl
   const raw = workspaceEnvUrl?.trim()
   if (!raw) return projectDefault
   // A non-file scheme (postgres://, mysql://, libsql://, …) is a remote DB the
@@ -525,6 +535,10 @@ export function buildExecEnv(
   const workspaceEnv = loadWorkspaceEnv(workspaceDir)
   const merged: NodeJS.ProcessEnv = { ...base, ...workspaceEnv }
   delete merged.PROJECTS_DATABASE_URL
+  // The host-supplied URL is injected below (in a single-project runtime) as
+  // DATABASE_URL; its raw credential must never reach the child under its own
+  // name, not even via a stray workspace .env line.
+  delete merged.SHOGO_HOSTED_APP_DATABASE_URL
   // A workspace token is valid for every project in the workspace, so no child
   // process may hold one. Callers that know their project overlay its own
   // token below; this catches every path that does not.
@@ -540,6 +554,7 @@ export function buildExecEnv(
     workspaceDir,
     workspaceEnv.DATABASE_URL,
     opts.containerWorkspace,
+    runtimeHostedAppDatabaseUrl(),
   )
   if (opts.extraEnv) {
     for (const [key, value] of Object.entries(opts.extraEnv)) {
@@ -773,7 +788,12 @@ export function sandboxExec(opts: SandboxExecOptions): SandboxExecResult {
   }
   dockerArgs.push(
     '-e',
-    `DATABASE_URL=${projectScopedDatabaseUrl(opts.workspaceDir, workspaceEnv.DATABASE_URL, '/workspace')}`,
+    `DATABASE_URL=${projectScopedDatabaseUrl(
+      opts.workspaceDir,
+      workspaceEnv.DATABASE_URL,
+      '/workspace',
+      runtimeHostedAppDatabaseUrl(),
+    )}`,
   )
   appendDockerEnv(dockerArgs, opts.extraEnv)
 
@@ -1009,7 +1029,12 @@ export function sandboxExecAsync(opts: SandboxExecAsyncOptions): CommandHandle {
     }
     dockerArgs.push(
       '-e',
-      `DATABASE_URL=${projectScopedDatabaseUrl(opts.workspaceDir, workspaceEnv.DATABASE_URL, '/workspace')}`,
+      `DATABASE_URL=${projectScopedDatabaseUrl(
+        opts.workspaceDir,
+        workspaceEnv.DATABASE_URL,
+        '/workspace',
+        runtimeHostedAppDatabaseUrl(),
+      )}`,
     )
     appendDockerEnv(dockerArgs, opts.extraEnv)
     dockerArgs.push(config.image, 'bash', '-c', sandboxShellCommand(opts.command))

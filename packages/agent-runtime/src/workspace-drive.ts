@@ -24,6 +24,7 @@
 
 import { execFile } from '@shogo/shared-runtime/child-process'
 import { statfs } from 'node:fs/promises'
+import { diskAutoGrowAvailable } from './disk-auto-grow-client'
 
 /** Where fc-init mounts the workspace drive (`build-runtime-rootfs.sh`). */
 export const WORKSPACE_DRIVE_MOUNT = '/data'
@@ -206,4 +207,84 @@ export async function handleWorkspaceDriveOp(
     default:
       return { status: 400, body: { error: 'invalid_op', message: `op must be freeze|thaw|resize` } }
   }
+}
+
+/** How often the auto-grow sampler measures the drive (SHO-697). */
+export const DISK_AUTO_GROW_SAMPLE_MS = 60_000
+
+/** A drive at or above this fullness asks for a grow. Mirrors the API's rule. */
+export const DISK_AUTO_GROW_PERCENT = 90
+
+export interface DriveAutoGrowSamplerDeps {
+  intervalMs?: number
+  usage?: () => Promise<WorkspaceDriveUsage | null>
+  /** Ask the API to grow. Defaults to the real internal-route client. */
+  grow?: (request: { usage: WorkspaceDriveUsage; enospc?: boolean }) => Promise<{ grew: boolean } | null>
+  /** Off on knative/desktop: no drive to grow and no wallet. Defaults from env. */
+  enabled?: boolean
+  thresholdPercent?: number
+  /** Startup grace so the first sample is not part of the boot burst. */
+  firstDelayMs?: number
+}
+
+/**
+ * The guest side of auto-grow (SHO-697): measure the drive every minute while
+ * the runtime is up, and ask the API to grow it once it is 90% full.
+ *
+ * Returns a stop function. Nothing is sampled where there is no separate drive
+ * (Knative, desktop, or a host booted with the drive disabled), and a failed
+ * request only logs — a full disk must never crash the runtime that is
+ * supposed to report it.
+ */
+export function startWorkspaceDriveAutoGrowSampler(deps: DriveAutoGrowSamplerDeps = {}): () => void {
+  const enabled = deps.enabled ?? isAutoGrowEnabled()
+  if (!enabled) return () => {}
+  const intervalMs = deps.intervalMs ?? DISK_AUTO_GROW_SAMPLE_MS
+  const threshold = deps.thresholdPercent ?? DISK_AUTO_GROW_PERCENT
+  const usageFn = deps.usage ?? (() => readWorkspaceDriveUsage())
+  const growFn =
+    deps.grow ??
+    (async (request: { usage: WorkspaceDriveUsage; enospc?: boolean }) => {
+      const { requestDiskAutoGrow } = await import('./disk-auto-grow-client')
+      return requestDiskAutoGrow({ usage: request.usage, enospc: request.enospc })
+    })
+
+  let stopped = false
+  let timer: ReturnType<typeof setInterval> | undefined
+
+  const tick = async (): Promise<void> => {
+    if (stopped) return
+    try {
+      const usage = await usageFn()
+      if (!usage || !(usage.totalBytes > 0)) return
+      const percent = (usage.usedBytes / usage.totalBytes) * 100
+      if (percent < threshold) return
+      const result = await growFn({ usage })
+      if (result?.grew) {
+        console.log(`[workspace-drive] auto-grow applied at ${Math.round(percent)}% full`)
+      }
+    } catch (err: any) {
+      console.error('[workspace-drive] auto-grow sample failed:', err?.message ?? err)
+    }
+  }
+
+  // Never keep the process alive just to sample the drive.
+  const unref = (handle: unknown) => (handle as { unref?: () => void }).unref?.()
+  const first = setTimeout(() => {
+    void tick()
+    timer = setInterval(() => void tick(), intervalMs)
+    unref(timer)
+  }, deps.firstDelayMs ?? 15_000)
+  unref(first)
+
+  return () => {
+    stopped = true
+    clearTimeout(first)
+    if (timer !== undefined) clearInterval(timer)
+  }
+}
+
+/** Metal guests are the only ones with a growable workspace drive. */
+function isAutoGrowEnabled(): boolean {
+  return diskAutoGrowAvailable()
 }

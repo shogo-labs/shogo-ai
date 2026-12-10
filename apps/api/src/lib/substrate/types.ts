@@ -116,6 +116,14 @@ export interface PublishOpts {
   subdomain: string
   serverBacked: boolean
   alwaysOn?: boolean
+  /**
+   * The routes this project's OWN server answers, when it declares them
+   * (`shogo.preview.json` `server.routes`). Written to the edge so the Worker
+   * proxies those paths instead of only `/api/*`; absent for a Shogo app.
+   */
+  routes?: string[]
+  /** The build's own 404 page (`/404.html`), served on a published miss. */
+  notFound?: string
   /** Which environment this publish targets. Defaults to production. */
   environment?: 'production' | 'staging'
   /** Knative autoscale settings for the environment (min/max replicas + size). */

@@ -28,7 +28,14 @@ function isLocalMode(): boolean {
  * validates the workspace role and the ceiling (SHO-401). `diskAddonBilledThrough`
  * is the billing job's watermark and must never be set by a client.
  */
-const ROUTE_ONLY_FIELDS = ['runtimeDiskGiB', 'diskAddonBilledThrough'] as const
+const ROUTE_ONLY_FIELDS = [
+  'runtimeDiskGiB',
+  'diskAddonBilledThrough',
+  // Auto-grow settings/state (SHO-697): written only by PUT /api/workspaces/:id/disk.
+  'diskAutoGrow',
+  'diskAutoGrowMaxGiB',
+  'runtimeDiskAutoGrewAt',
+] as const
 
 /**
  * Validate a request to create a "child" workspace under `parentWorkspaceId`.
