@@ -252,6 +252,10 @@ import { pkg, resolveBinInvocation } from '@shogo/shared-runtime'
 import { fetchAppRuntimeToken } from './app-runtime-token'
 import { resolveProjectProcessEnv } from './project-process-env'
 import {
+  hostedAppDatabaseUrl,
+  HOST_OWNS_SCHEMA_NOTE,
+} from './hosted-app-database'
+import {
   previewBuildLogPath,
   previewConsoleLogPath,
   ensureRuntimeLogDir,
@@ -1016,7 +1020,8 @@ export function detectLocalMode(): boolean {
  *      the parent had.
  *   2. `DATABASE_URL` — pinned to the workspace's local sqlite file so
  *      Prisma in the sidecar talks to the same db the runtime's other
- *      tools (db studio, generate, etc.) do.
+ *      tools (db studio, generate, etc.) do, unless the host supplies the
+ *      app's database (see {@link hostAppDatabaseUrl}).
  *   3. `SHOGO_API_URL` (local-mode default only) — when the parent
  *      process declared `SHOGO_LOCAL_MODE=true` but didn't itself
  *      export `SHOGO_API_URL`, inject `http://localhost:8002` so the
@@ -1060,10 +1065,45 @@ export function resolveApiServerEnv(input: {
 }
 
 /**
+ * The app database a host supplies to a single-project runtime
+ * (`SHOGO_HOSTED_APP_DATABASE_URL`), or null.
+ *
+ * The host owns that database's schema: the runtime hands the URL to the API
+ * sidecar and to `shogo generate`, and never pushes a schema to it. The
+ * pod's own `DATABASE_URL` is not used for this because in the agent
+ * sandbox it is a platform secret, not the app's database, and the desktop's
+ * `SHOGO_APP_DATABASE_URL` is its own `shogo.db`.
+ */
+export function hostAppDatabaseUrl(env: NodeJS.ProcessEnv): string | null {
+  return hostedAppDatabaseUrl(env)
+}
+
+/**
+ * True when the codegen a project runs can be trusted not to push when a
+ * host-owned database is set.
+ *
+ * A `scripts/generate.ts` copied from the current template honours
+ * `SHOGO_SKIP_DB_PUSH`, and so does the SDK CLI's own schema-only fallback. A
+ * script from before the flag existed runs `bun run db:push` (and a
+ * `prisma migrate dev` fallback) unconditionally — it is the only case that
+ * cannot be handed the host URL.
+ */
+function generateScriptHonoursSkipDbPush(cwd: string): boolean {
+  const scriptPath = join(cwd, 'scripts', 'generate.ts')
+  if (!existsSync(scriptPath)) return true
+  try {
+    return readFileSync(scriptPath, 'utf-8').includes('SHOGO_SKIP_DB_PUSH')
+  } catch {
+    return false
+  }
+}
+
+/**
  * Resolve the `DATABASE_URL` for a project's API sidecar. Prefers a
  * per-project entry in the `WORKSPACE_DATABASE_URLS` env map (cloud
- * provisioned DBs in workspace mode); otherwise pins the local sqlite file
- * inside the project's own working directory (per-subfolder isolation).
+ * provisioned DBs in workspace mode), or the host-supplied app database in
+ * a single-project runtime; otherwise pins the local sqlite file inside the
+ * project's own working directory (per-subfolder isolation).
  */
 function resolveSidecarDatabaseUrl(
   parentEnv: NodeJS.ProcessEnv,
@@ -1071,7 +1111,7 @@ function resolveSidecarDatabaseUrl(
   projectId?: string,
 ): string {
   const sqliteDefault = `file:${join(cwd, 'prisma', 'dev.db')}`
-  if (!projectId) return sqliteDefault
+  if (!projectId) return hostAppDatabaseUrl(parentEnv) ?? sqliteDefault
   const raw = parentEnv.WORKSPACE_DATABASE_URLS
   if (!raw) return sqliteDefault
   try {
@@ -2048,7 +2088,14 @@ export class PreviewManager {
    * harness and the agent's `server_sync` tool to eliminate timing
    * races with the file watcher.
    */
-  async sync(): Promise<{ ok: boolean; phase: ApiServerPhase; error?: string }> {
+  async sync(): Promise<{
+    ok: boolean
+    phase: ApiServerPhase
+    error?: string
+    /** Set only when a host owns the database: the schema was regenerated but NOT pushed. */
+    schemaPushed?: boolean
+    schemaNote?: string
+  }> {
     const cwd = this.bundlerCwd
     if (!this.isShogoAppProject()) {
       this.skipApiSidecar()
@@ -2092,9 +2139,15 @@ export class PreviewManager {
       this.startSchemaWatcher()
     }
 
+    const hostedSchema = this.hostOwnsSchema ? { schemaPushed: false, schemaNote: HOST_OWNS_SCHEMA_NOTE } : {}
     return ok
-      ? { ok: this.apiPhase === 'healthy', phase: this.apiPhase }
-      : { ok: false, phase: this.apiPhase, error: this.lastGenerateError ?? 'generation failed' }
+      ? { ok: this.apiPhase === 'healthy', phase: this.apiPhase, ...hostedSchema }
+      : {
+          ok: false,
+          phase: this.apiPhase,
+          error: this.lastGenerateError ?? 'generation failed',
+          ...hostedSchema,
+        }
   }
 
   /**
@@ -2309,8 +2362,21 @@ export class PreviewManager {
     // middleware) across this regeneration. Captured before the overwrite,
     // re-applied after a successful generate. No-op when there are none.
     const preservedRegions = captureServerCustomRegions(cwd)
+    const hostDatabaseUrl = this.hostDatabaseUrl()
+    // A host-supplied database is never pushed to by the runtime. A
+    // `scripts/generate.ts` that honours SHOGO_SKIP_DB_PUSH can safely be
+    // handed the host URL; one copied from before the flag existed ignores it
+    // and runs `bun run db:push` (with a `prisma migrate dev` fallback)
+    // unconditionally, so it gets the throwaway local sqlite instead. Codegen
+    // reads `prisma/schema.prisma`, not the database, so the generated output
+    // is identical either way — only the push target differs.
+    const generateDatabaseUrl =
+      hostDatabaseUrl && generateScriptHonoursSkipDbPush(cwd)
+        ? hostDatabaseUrl
+        : `file:${join(cwd, 'prisma', 'dev.db')}`
     const generateEnv = await this.projectProcessEnv({
-      DATABASE_URL: `file:${join(cwd, 'prisma', 'dev.db')}`,
+      DATABASE_URL: generateDatabaseUrl,
+      ...(hostDatabaseUrl ? { SHOGO_SKIP_DB_PUSH: '1' } : {}),
       // Hint to non-TTY child processes (Prisma's spinner library,
       // chalk, etc.) so they don't waste cycles on TTY queries.
       CI: '1',
@@ -3665,6 +3731,11 @@ export class PreviewManager {
       timings.dbPush = 0
       return
     }
+    if (this.hostDatabaseUrl()) {
+      console.log(`[${LOG_PREFIX}] A host-supplied app database is set — the host owns this schema, skipping db push`)
+      timings.dbPush = 0
+      return
+    }
 
     // SHO-551 D: in a published pod, always run an additive db push even when
     // dev.db already exists — a republish may add new nullable columns that the
@@ -4338,6 +4409,24 @@ export class PreviewManager {
   private async fetchAppRuntimeToken(): Promise<string | null | undefined> {
     if (process.env.WORKSPACE_RUNTIME !== 'true' || !this.workspaceProjectId) return undefined
     return fetchAppRuntimeToken(this.workspaceProjectId)
+  }
+
+  /** The host-supplied app database; workspace projects use `WORKSPACE_DATABASE_URLS` instead. */
+  private hostDatabaseUrl(): string | null {
+    // `workspaceProjectId` is the precise single-project signal here: a
+    // workspace runtime's PreviewManagers are always created with it set, so
+    // this never adopts a host DB in workspace mode regardless of the ambient
+    // WORKSPACE_RUNTIME flag.
+    return this.workspaceProjectId ? null : hostedAppDatabaseUrl(process.env)
+  }
+
+  /**
+   * True when a host supplies this runtime's App database, so the runtime never
+   * pushes a schema to it. Read by the sync result, `server_sync` and the
+   * project-server prompt section.
+   */
+  get hostOwnsSchema(): boolean {
+    return this.hostDatabaseUrl() !== null
   }
 
   /** {@link resolveProjectProcessEnv} for this project, plus `extra`. */
