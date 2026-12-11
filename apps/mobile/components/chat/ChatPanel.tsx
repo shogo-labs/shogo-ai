@@ -266,6 +266,7 @@ import {
   buildChatSendBody,
   generateClientTurnId,
   normalizePlanData,
+  type MessageOrigin,
 } from "../../lib/chat-send-body"
 import { chatColumnStyle } from "../../lib/chat-column"
 import { NATIVE_COMPOSER_KEYBOARD_GAP } from "../../lib/native-composer-keyboard"
@@ -497,6 +498,8 @@ export type QueuedMessage = {
   files?: FileAttachment[]
   selectedModel?: string
   references?: ChatReference[]
+  /** Who produced this message (SHO-708); absent means the person typed it. */
+  messageOrigin?: MessageOrigin
   status?: string
   error?: string
   /**
@@ -610,6 +613,13 @@ export interface ChatPanelProps {
   isCollapsed?: boolean
   onCollapsedChange?: (collapsed: boolean) => void
   initialMessage?: string
+  /**
+   * Who wrote `initialMessage` (SHO-708). `'auto'` means the app composed it
+   * for the person — the onboarding build brief, the marketplace install
+   * message — and it must not count as their first typed turn. Omitted means
+   * the person typed it.
+   */
+  initialMessageOrigin?: MessageOrigin
   initialFiles?: FileAttachment[]
   /** Personal-shell composer prefill; stages text without sending it. */
   prefillRequest?: RestoreDraftRequest | null
@@ -1245,6 +1255,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
   isCollapsed: controlledIsCollapsed,
   onCollapsedChange,
   initialMessage,
+  initialMessageOrigin,
   initialFiles,
   prefillRequest,
   onPrefillConsumed,
@@ -8420,7 +8431,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
           nextMessage.content,
           nextMessage.files,
           nextMessage.selectedModel,
-          undefined,
+          nextMessage.messageOrigin
+            ? { messageOrigin: nextMessage.messageOrigin }
+            : undefined,
           nextMessage.references,
         )
       }
@@ -9281,6 +9294,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       trimmedContent: string,
       perMsgModel: string | undefined,
       references: ChatReference[] | undefined,
+      messageOrigin?: MessageOrigin,
     ) => {
       const planToSend = confirmedPlanRef.current
       confirmedPlanRef.current = null
@@ -9296,6 +9310,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         focusedProjectId,
         agentMode: perMsgModel || selectedModel,
         dualPlan: dualPlanRef.current,
+        messageOrigin,
         viewer: canvasViewerPayload({
           isPhoneViewport,
           platform: Platform.OS,
@@ -9355,6 +9370,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      messageOrigin?: MessageOrigin,
     ) => {
       const trimmedContent = content.trim()
       if (!(await ensureAiConsentForMessage())) {
@@ -9364,7 +9380,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         return
       }
 
-      const body = buildQueuedBody(trimmedContent, perMsgModel, references)
+      const body = buildQueuedBody(trimmedContent, perMsgModel, references, messageOrigin)
 
       // The dock row is the create's own optimistic insert, so it has to be
       // the first thing that happens: the message is queued, not sent, and it
@@ -9416,9 +9432,10 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      messageOrigin?: MessageOrigin,
     ) => {
       const trimmedContent = content.trim()
-      const body = buildQueuedBody(trimmedContent, perMsgModel, references)
+      const body = buildQueuedBody(trimmedContent, perMsgModel, references, messageOrigin)
       try {
         await serverQueue.edit(id, {
           content: trimmedContent,
@@ -9459,7 +9476,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           "[ChatPanel] The queued message could not be edited in place:",
           error,
         )
-        await enqueueServerMessage(trimmedContent, files, perMsgModel, references)
+        await enqueueServerMessage(trimmedContent, files, perMsgModel, references, messageOrigin)
       }
     },
     [
@@ -9482,6 +9499,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      /**
+       * Who wrote this message (SHO-708). Omitted means the person; `'auto'`
+       * is the app sending for them, and the API's ad conversions skip it.
+       */
+      messageOrigin?: MessageOrigin,
     ) => {
       if (!currentSessionId) {
         console.warn("[ChatPanel] No session ID - message will be lost!")
@@ -9516,6 +9538,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               files,
               selectedModel: perMsgModel,
               references,
+              messageOrigin,
             }),
           )
           setEditingQueuedId(null)
@@ -9528,6 +9551,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             perMsgModel,
             references,
+            messageOrigin,
           )
           return
         }
@@ -9553,6 +9577,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             selectedModel: perMsgModel,
             references,
+            messageOrigin,
             waitingForRuntime: true,
           },
         ])
@@ -9575,6 +9600,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               files,
               selectedModel: perMsgModel,
               references,
+              messageOrigin,
             },
           ])
         }
@@ -9588,6 +9614,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             perMsgModel,
             references,
+            messageOrigin,
           )
         } catch (error) {
           console.warn(
@@ -9644,7 +9671,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         trimmedContent,
         files,
         perMsgModel,
-        undefined,
+        messageOrigin ? { messageOrigin } : undefined,
         references,
       )
     },
@@ -9761,11 +9788,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
     hasInjectedInitialMessageRef.current = true
     setPendingInitialMessage(initialMessage)
-    handleSendMessage(initialMessage, initialFiles)
+    handleSendMessage(initialMessage, initialFiles, undefined, undefined, initialMessageOrigin)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     initialMessage,
     initialFiles,
+    initialMessageOrigin,
     currentSessionId,
     isInitialLoadComplete,
     handleSendMessage,

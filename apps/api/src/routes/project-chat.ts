@@ -62,6 +62,7 @@ import {
 import { historySeedForTurn, lastUserPromptText } from "../services/chat-history-seed.service"
 import { deleteTurnFrames, TurnJournalWriter } from "../services/chat-turn-journal"
 import { persistUserMessageForTurn } from "../services/chat-user-message"
+import { resolveConversionSourceUrl } from "../lib/conversion-source-url"
 import { readClientIp } from "../services/signup-risk.service"
 import { createJournalledForwarder } from "../lib/journalled-forwarder"
 import { compactChatSession } from "../services/chat-compact.service"
@@ -2249,6 +2250,12 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           userId: requesterUserId ?? null,
           clientIp: readClientIp(c.req.raw.headers),
           userAgent: c.req.header('user-agent') ?? null,
+          // The page this turn came from, for the Meta conversions below
+          // (SHO-708). Resolved here because only the route has the request.
+          sourceUrl: resolveConversionSourceUrl({
+            pageUrl: (parsedBody as Record<string, unknown>).pageUrl,
+            referer: c.req.header('referer') ?? null,
+          }),
         },
       )
 

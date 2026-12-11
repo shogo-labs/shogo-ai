@@ -74,6 +74,28 @@ export function activatedEventId(userId: string): string {
 }
 
 /**
+ * The server-only `Engaged` custom event's id (SHO-708): one per user, ever.
+ *
+ * `Engaged` is the 5th typed message inside the first 24 hours — the point where
+ * a sign-up has actually started a conversation rather than answered one
+ * message. Anchoring on the user means a retried send, or two turns racing each
+ * other, still dedupe in Meta.
+ */
+export function engagedEventId(userId: string): string {
+  return `engaged_${userId}`
+}
+
+/**
+ * The server-only `Returned` custom event's id (SHO-708): one per user, ever.
+ *
+ * `Returned` is a typed message 20h–7d after sign-up — someone who came back on
+ * their own the next day, which on the ad account converts ~6× the base rate.
+ */
+export function returnedEventId(userId: string): string {
+  return `returned_${userId}`
+}
+
+/**
  * A trial→paid conversion's id, anchored to the *subscription* (SHO-618).
  *
  * A free trial's checkout reports no purchase (`amount_total` is 0), and the

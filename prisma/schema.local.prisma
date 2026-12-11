@@ -1346,6 +1346,15 @@ model SignupAttribution {
   // user (first chat turn within 72h of sign-up), so concurrency cannot send
   // it twice.
   activatedAt  DateTime?
+  // Early engagement signals for Meta (SHO-708), on the same rules as
+  // `activatedAt`. `typedMessages24h` counts the person's own messages inside
+  // the first 24h — incremented atomically, so two turns arriving at once read
+  // 5 and 6 and only the one that lands on 5 sends `Engaged`. `engagedAt` and
+  // `returnedAt` are the claims, taken before the send so a retried POST or a
+  // racing pair cannot send twice.
+  typedMessages24h Int       @default(0)
+  engagedAt        DateTime?
+  returnedAt       DateTime?
   createdAt    DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
