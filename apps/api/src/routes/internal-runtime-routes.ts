@@ -1201,7 +1201,17 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     const headers = new Headers(init.headers)
     headers.set('Content-Type', 'application/json')
     headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
-    const response = await fetch(`${resolved.url}${path}`, { ...init, headers, ...(requestBody ? { body: requestBody } : {}) })
+    // Guarded (SHO-699): every workspace-member call names the runtime it is
+    // meant for; `retryOnMisroute` is off because POST/PUT/DELETE member calls
+    // are not idempotent — the caller sees the refusal instead.
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const response = await runtimeFetch({
+      runtimeKey: resolved.runtimeKey,
+      logTag: 'WorkspaceMembers',
+      retryOnMisroute: false,
+      init: { ...init, headers, ...(requestBody ? { body: requestBody } : {}) },
+      resolve: async () => `${resolved.url}${path}`,
+    })
     const responseBody = await response.json().catch(() => ({}))
     if (!response.ok) {
       throw new Error(responseBody?.error?.message || responseBody?.error || `workspace runtime HTTP ${response.status}`)

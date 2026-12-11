@@ -123,6 +123,7 @@ mock.module('../published-schema-push', () => ({
 
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.internal',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.internal', runtimeKey: `ws:proj:${projectId}` }),
 }))
 
 mock.module('../../lib/project-runtime-token', () => ({

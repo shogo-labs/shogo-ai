@@ -21,6 +21,9 @@ import { PutObjectCommand, CopyObjectCommand, HeadObjectCommand } from "@aws-sdk
 import { prisma } from "../lib/prisma"
 import { removePublishedCustomDomainMapping } from "../lib/published-custom-domain-mapping"
 import { deriveProjectRuntimeToken } from "../lib/project-runtime-token"
+import { runtimeFetch } from "../lib/runtime-fetch"
+import { publishedRuntimeKey } from "../lib/runtime-key"
+import type { ProjectPodTarget } from "../lib/knative-project-manager"
 import { resolvePublishCommitSha as resolvePublishCommitFromHead } from "../lib/publish-commit"
 import { seedNoticeWrite } from "../lib/publish-notice"
 import {
@@ -705,17 +708,29 @@ async function triggerBuild(
   timeoutMs = PUBLISH_BUILD_TIMEOUT_MS,
 ): Promise<{ success: boolean; error?: string; code?: string }> {
   try {
-    const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-    const podUrl = await getProjectPodUrl(projectId)
-    console.log(`[Publish] Triggering root-based publish build for project ${projectId} at ${podUrl}`)
+    const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+    const target = await getProjectPodTarget(projectId)
+    console.log(`[Publish] Triggering root-based publish build for project ${projectId} at ${target.url}`)
 
-    const response = await fetch(`${podUrl}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+    const response = await runtimeFetch({
+      logTag: 'publish/build',
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      // Re-resolve per attempt, and name the runtime from that same resolution so
+      // the header can never describe a different box than the URL (SHO-699).
+      resolve: async () => {
+        const resolved = await getProjectPodTarget(projectId)
+        return {
+          url: `${resolved.url}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`,
+          runtimeKey: resolved.runtimeKey,
+        }
+      },
     })
 
     // The runtime answers a failed build with 500 *and* JSON
@@ -840,11 +855,11 @@ export async function willBuildPublishedImage(projectId: string): Promise<boolea
  * will read it.
  */
 async function downloadDistFiles(projectId: string, opts?: { keep?: boolean }): Promise<Map<string, Buffer>> {
-  const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-  const podUrl = await getProjectPodUrl(projectId)
+  const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+  const target = await getProjectPodTarget(projectId)
   const files = new Map<string, Buffer>()
 
-  console.log(`[Publish] Downloading dist files from ${podUrl}${opts?.keep ? ' (keeping the staging dir)' : ''}`)
+  console.log(`[Publish] Downloading dist files from ${target.url}${opts?.keep ? ' (keeping the staging dir)' : ''}`)
 
   // Endpoint lives under the runtime-owned `/agent/*` namespace (auth-gated
   // via `x-runtime-token`). The previous `/api/dist-files` placement was
@@ -852,13 +867,20 @@ async function downloadDistFiles(projectId: string, opts?: { keep?: boolean }): 
   // publish before this fix either got a bare 404 (proxy's no-port branch)
   // or the user app's SPA fallback HTML (which then failed JSON parsing).
   const keepQuery = opts?.keep ? '&keep=true' : ''
-  const response = await fetch(
-    `${podUrl}/agent/dist-files?projectId=${encodeURIComponent(projectId)}&publish=true${keepQuery}`,
-    {
-    headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-    signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+  const response = await runtimeFetch({
+    logTag: 'publish/dist-files',
+    init: {
+      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
     },
-  )
+    resolve: async () => {
+      const resolved = await getProjectPodTarget(projectId)
+      return {
+        url: `${resolved.url}/agent/dist-files?projectId=${encodeURIComponent(projectId)}&publish=true${keepQuery}`,
+        runtimeKey: resolved.runtimeKey,
+      }
+    },
+  })
 
   if (!response.ok) {
     throw new Error(`Failed to get dist files: ${response.status}`)
@@ -889,11 +911,20 @@ async function detectServerInfo(projectId: string): Promise<{
   notFound?: string
 }> {
   try {
-    const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-    const podUrl = await getProjectPodUrl(projectId)
-    const response = await fetch(`${podUrl}/agent/server-info?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+    const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+    const response = await runtimeFetch({
+      logTag: 'publish/server-info',
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+      },
+      resolve: async () => {
+        const resolved = await getProjectPodTarget(projectId)
+        return {
+          url: `${resolved.url}/agent/server-info?projectId=${encodeURIComponent(projectId)}`,
+          runtimeKey: resolved.runtimeKey,
+        }
+      },
     })
     if (!response.ok) {
       console.warn(`[Publish] server-info returned ${response.status} for ${projectId} — treating as static`)
@@ -959,15 +990,21 @@ async function seedPublishedData(subdomain: string, projectId: string): Promise<
  * manual dev->live data push.
  */
 async function fetchDevWritableArchive(projectId: string): Promise<Buffer | null> {
-  const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-  const podUrl = await getProjectPodUrl(projectId)
-  const response = await fetch(
-    `${podUrl}/agent/published-data-archive?projectId=${encodeURIComponent(projectId)}`,
-    {
-    headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-    signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+  const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+  const response = await runtimeFetch({
+    logTag: 'publish/dev-archive',
+    init: {
+      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
     },
-  )
+    resolve: async () => {
+      const target = await getProjectPodTarget(projectId)
+      return {
+        url: `${target.url}/agent/published-data-archive?projectId=${encodeURIComponent(projectId)}`,
+        runtimeKey: target.runtimeKey ?? null,
+      }
+    },
+  })
   if (response.status === 404) return null
   if (!response.ok) {
     throw new Error(`published-data-archive returned ${response.status}`)
@@ -1011,11 +1048,18 @@ async function backupPublishedArchive(subdomain: string): Promise<string | null>
 }
 
 /** Best-effort read of a pod's normalized `prisma/schema.prisma` fingerprint. */
-async function fetchSchemaFingerprint(podUrl: string, projectId: string): Promise<string | null> {
+async function fetchSchemaFingerprint(target: ProjectPodTarget, projectId: string): Promise<string | null> {
   try {
-    const res = await fetch(`${podUrl}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: AbortSignal.timeout(10_000),
+    const res = await runtimeFetch({
+      logTag: 'publish/schema-fingerprint',
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: AbortSignal.timeout(10_000),
+      },
+      resolve: async () => ({
+        url: `${target.url}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`,
+        runtimeKey: target.runtimeKey ?? null,
+      }),
     })
     if (!res.ok) return null
     const { hash } = (await res.json()) as { hash?: string | null }
@@ -1093,9 +1137,16 @@ async function pushPublishedData(
   let schemaMismatch = false
   if (publishedWarm) {
     try {
+      const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+      const devTarget = await getProjectPodTarget(projectId)
       const [devHash, pubHash] = await Promise.all([
-        fetchSchemaFingerprint(await getProjectPodUrl(projectId), projectId),
-        fetchSchemaFingerprint(manager.publishedServiceUrl(projectId), projectId),
+        fetchSchemaFingerprint(devTarget, projectId),
+        // The published site runs its own identity — a separate microVM from the
+        // editing one — so it answers to `published:<projectId>` (SHO-699).
+        fetchSchemaFingerprint(
+          { url: manager.publishedServiceUrl(projectId), runtimeKey: publishedRuntimeKey(projectId) },
+          projectId,
+        ),
       ])
       schemaMismatch = !!(devHash && pubHash && devHash !== pubHash)
     } catch (err: any) {
@@ -1115,10 +1166,15 @@ async function pushPublishedData(
   // 3. Disarm the running writer so it can't overwrite the fresh push.
   if (publishedWarm) {
     try {
-      const res = await fetch(`${manager.publishedServiceUrl(projectId)}/agent/published-data/suspend`, {
-        method: "POST",
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: AbortSignal.timeout(10_000),
+      const res = await runtimeFetch({
+        logTag: 'publish/published-suspend',
+        runtimeKey: publishedRuntimeKey(projectId),
+        init: {
+          method: "POST",
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: AbortSignal.timeout(10_000),
+        },
+        resolve: async () => `${manager.publishedServiceUrl(projectId)}/agent/published-data/suspend`,
       })
       if (!res.ok) console.warn(`[Publish] suspend published writer returned ${res.status} for ${projectId}`)
     } catch (err: any) {

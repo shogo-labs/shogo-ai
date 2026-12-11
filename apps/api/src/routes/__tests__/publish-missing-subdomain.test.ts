@@ -123,6 +123,7 @@ mock.module('../../services/billing.service', () => ({
 }))
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.local', runtimeKey: `ws:proj:${projectId}` }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))

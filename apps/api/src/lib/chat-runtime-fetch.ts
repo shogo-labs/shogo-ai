@@ -11,6 +11,7 @@ import type { IRuntimeManager } from './runtime'
 import { isMetalEnabled } from './metal-eligibility'
 import { resolveWorkspaceRuntimeUrl } from './resolve-workspace-runtime-url'
 import { deriveWorkspaceRuntimeToken } from './workspace-runtime-token'
+import { runtimeFetch } from './runtime-fetch'
 
 const isKubernetes = () => !!process.env.KUBERNETES_SERVICE_HOST
 
@@ -74,25 +75,34 @@ export async function fetchFromProjectRuntime(
     background?: boolean
   } = {},
 ): Promise<Response> {
-  let baseUrl: string
-  if (opts.resolveUrl) {
-    baseUrl = await opts.resolveUrl(projectId)
-  } else {
+  // The key comes from the resolution that produced the URL. A `resolveUrl` seam
+  // (a caller's own wake handling) answers with a URL only, and a desktop-hosted
+  // runtime has no key — both simply leave the guard off.
+  const resolveBase = async (): Promise<{ url: string; runtimeKey?: string }> => {
+    if (opts.resolveUrl) return { url: await opts.resolveUrl(projectId) }
     const { resolveProjectPodUrl } = await import('./resolve-pod-url')
     const runtimeManager = await runtimeManagerFor(opts)
-    baseUrl = (
-      await resolveProjectPodUrl(projectId, {
-        logTag: 'ChatRuntimeFetch',
-        runtimeManager,
-        ...(opts.background ? { background: true } : {}),
-      })
-    ).url
+    const resolved = await resolveProjectPodUrl(projectId, {
+      logTag: 'ChatRuntimeFetch',
+      runtimeManager,
+      ...(opts.background ? { background: true } : {}),
+    })
+    return { url: resolved.url, runtimeKey: resolved.runtimeKey }
   }
   const { deriveProjectRuntimeToken } = await import('./project-runtime-token')
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   headers.set('x-runtime-token', await deriveProjectRuntimeToken(projectId))
-  return fetch(`${baseUrl}${path}`, { ...init, headers })
+  return runtimeFetch({
+    logTag: 'ChatRuntimeFetch',
+    init: { ...init, headers },
+    // Re-resolve on a misroute: the runtime that answered was not this project's.
+    // The key rides along from that same resolution — or `null` when it has none.
+    resolve: async () => {
+      const base = await resolveBase()
+      return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey ?? null }
+    },
+  })
 }
 
 /**
@@ -108,14 +118,17 @@ export async function fetchFromWorkspaceRuntime(
   extra?: WorkspaceRuntimeExtra,
   opts: { runtimeManager?: IRuntimeManager; alwaysEnabled?: boolean } = {},
 ): Promise<Response> {
-  const runtimeManager = await runtimeManagerFor(opts)
-  const resolved = await resolveWorkspaceRuntimeUrl(workspaceId, {
-    attachedProjectIds: runtimeMembers(attachedProjectIds),
-    logTag: 'WorkspaceRuntime',
-    runtimeManager,
-    alwaysEnabled: opts.alwaysEnabled,
-    ...extra,
-  })
+  const resolveBase = async (): Promise<{ url: string; runtimeKey?: string }> => {
+    const runtimeManager = await runtimeManagerFor(opts)
+    const resolved = await resolveWorkspaceRuntimeUrl(workspaceId, {
+      attachedProjectIds: runtimeMembers(attachedProjectIds),
+      logTag: 'WorkspaceRuntime',
+      runtimeManager,
+      alwaysEnabled: opts.alwaysEnabled,
+      ...extra,
+    })
+    return { url: resolved.url, runtimeKey: resolved.runtimeKey }
+  }
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
@@ -123,7 +136,14 @@ export async function fetchFromWorkspaceRuntime(
   const retryable = method === 'GET' || method === 'HEAD'
   const deadline = Date.now() + RUNTIME_NOT_READY_MAX_WAIT_MS
   for (;;) {
-    const response = await fetch(`${resolved.url}${path}`, { ...init, headers })
+    const response = await runtimeFetch({
+      logTag: 'WorkspaceRuntime',
+      init: { ...init, headers },
+      resolve: async () => {
+        const base = await resolveBase()
+        return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey ?? null }
+      },
+    })
     if (!retryable || Date.now() >= deadline || !(await isRuntimeNotReady(response))) return response
     await response.body?.cancel().catch(() => {})
     const retryAfterSec = Number(response.headers.get('retry-after'))

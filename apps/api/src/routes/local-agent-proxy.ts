@@ -75,8 +75,8 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
         logTag: 'LocalAgentProxy',
         runtimeManager: config.runtimeManager,
       })
+      const { runtimeFetch } = await import('../lib/runtime-fetch')
       const path = c.req.path.replace(`/api/projects/${projectId}/agent-proxy`, '') || '/'
-      const target = `${resolved.url.replace(/\/$/, '')}${path}${new URL(c.req.url).search}`
       const headers = new Headers()
       // Conditional reads and media playback: the IDE asks "is this still the
       // version I have?" with `If-None-Match`, and a player asks for a byte
@@ -108,13 +108,30 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
         : c.req.method === 'GET' || c.req.method === 'HEAD'
           ? undefined
           : await c.req.arrayBuffer()
-      const upstream = await fetch(target, {
-        method: c.req.method,
-        headers,
-        body,
-        signal: c.req.raw.signal,
-        ...(streamUpload ? { duplex: 'half' } : {}),
-      } as RequestInit)
+      const upstream = await runtimeFetch({
+        logTag: 'local-agent-proxy',
+        runtimeKey: resolved.runtimeKey ?? null,
+        // A streamed upload cannot be replayed; a buffered body can, and the
+        // runtime refused it before any handler ran.
+        retryOnMisroute: !streamUpload,
+        init: {
+          method: c.req.method,
+          headers,
+          body,
+          signal: c.req.raw.signal,
+          ...(streamUpload ? { duplex: 'half' } : {}),
+        } as RequestInit,
+        resolve: async () => {
+          const fresh = await resolveProjectPodUrl(projectId, {
+            logTag: 'LocalAgentProxy',
+            runtimeManager: config.runtimeManager,
+          })
+          return {
+            url: `${fresh.url.replace(/\/$/, '')}${path}${new URL(c.req.url).search}`,
+            runtimeKey: fresh.runtimeKey,
+          }
+        },
+      })
 
       return new Response(upstream.status === 304 ? null : upstream.body, {
         status: upstream.status,

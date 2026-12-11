@@ -280,6 +280,16 @@ export const config = {
   fwdAllowCidr: env('METAL_FWD_ALLOW_CIDR', ''),
 
   /**
+   * How long a just-freed forward port stays out of the allocator before it can
+   * be handed to another project (SHO-699). Removing the iptables rule does not
+   * drop existing conntrack entries, and the API holds a resolved runtime URL
+   * for `METAL_URL_CACHE_TTL_MS` (15s by default) — so an immediately reused
+   * port can keep delivering a previous tenant's traffic to the new one. 120s is
+   * comfortably longer than both. `0` disables the quarantine (not advised).
+   */
+  fwdPortQuarantineMs: parseInt(env('METAL_FWD_PORT_QUARANTINE_MS', '120000'), 10),
+
+  /**
    * Source CIDR(s) allowed to reach the agent's OWN control port, comma-sep.
    * Empty = no packet filter (the METAL_AUTH_MODE bearer still applies).
    *

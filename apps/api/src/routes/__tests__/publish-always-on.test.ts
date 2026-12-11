@@ -83,6 +83,7 @@ mock.module('../../lib/knative-project-manager', () => ({
   }),
   // Used by the route's internal detectServerBacked() in k8s mode.
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async () => ({ url: 'http://pod.local', runtimeKey: 'ws:proj:test' }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'tok',

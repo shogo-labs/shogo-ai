@@ -222,6 +222,7 @@ mock.module('../lib/substrate/router', () => ({
 }))
 mock.module('../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.invalid',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.invalid', runtimeKey: `ws:proj:${projectId}` }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))
