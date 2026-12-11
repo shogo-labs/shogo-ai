@@ -145,6 +145,14 @@ export interface LiveVmEntry {
   dataHostCaptureAt?: number
   /** Backoff for further host captures of this VM. */
   dataHostCaptureRetryAt?: number
+  /** Last time this VM's durable HOME archive was known current. */
+  homeLastCoveredAt?: number
+  /**
+   * Per-kind uncovered bookkeeping (SHO-710). Survives a restart for the same
+   * reason `dataBackupFailure` does: a redeploy must not restart the clock on a
+   * backup that has been missing for three days.
+   */
+  backupUncovered?: Record<string, { firstSeenAt: number; lastTickAt?: number }>
   /** Last recycle refused because the durable archive was stale or absent. */
   staleDataRefused?: { since: number; archiveAt: number | null; etag: string | null }
   /** Mounted member ids for a workspace runtime. See AssignedVm.workspaceMemberIds. */

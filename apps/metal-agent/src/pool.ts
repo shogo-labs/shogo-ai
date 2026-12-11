@@ -642,6 +642,35 @@ export const DATA_BACKUP_FAILURE_REASONS: DataBackupFailureReason[] = [
 ]
 
 /**
+ * Which durable artifact a "covered" question is about (SHO-710, QA scope).
+ *
+ * Coverage is per KIND, not per VM: `92caf1cd`'s writable state was landing
+ * every cycle while its home directory and its `.git` had not been written for
+ * a week. One `lastCoveredAt` for the VM would have reported it healthy — and
+ * member and repo failures were 788 of the 1,683 failure rows in the 24 h
+ * recount, so the majority of the trouble is invisible to a data-only signal.
+ */
+export type BackupKind = 'data' | 'member_data' | 'repo' | 'home'
+
+/** Every kind, in report order. */
+export const BACKUP_KINDS: BackupKind[] = ['data', 'member_data', 'repo', 'home']
+
+/**
+ * How long one kind has been uncovered, and the last time it ticked.
+ *
+ * `firstSeenAt` is when the current uncovered streak started, so `/status` can
+ * say "uncovered for 3 h" without re-deriving it from a dozen timestamps;
+ * `lastTickAt` gates the counter that the alert reads.
+ */
+export interface BackupUncoveredState {
+  firstSeenAt: number
+  lastTickAt?: number
+}
+
+/** Why one kind is uncovered, as the alert's label — never dropped for being unknown. */
+export type BackupUncoveredReason = DataBackupFailureReason | 'untrusted' | 'unsupported' | 'unknown'
+
+/**
  * A writable-state backup that is not landing right now.
  *
  * `lastCoveredAt` is the important field and it is deliberately NOT the failure
@@ -1130,6 +1159,19 @@ export interface AssignedVm {
   dataHostCaptureAt?: number
   /** Don't attempt another host capture for this VM before this wall-clock. */
   dataHostCaptureRetryAt?: number
+  /**
+   * When this VM's durable HOME archive (`home-state.enc`) was last known
+   * current. Without it a VM whose `~/.ssh`/`~/.oci`/`~/.kube` credentials
+   * stopped being backed up looked healthy, because its database was fine.
+   */
+  homeLastCoveredAt?: number
+  /**
+   * Per-kind uncovered bookkeeping (SHO-710). Keyed by `BackupKind`, because
+   * coverage is tracked — and alerted on — for each durable artifact
+   * separately: a project can be saving its database every cycle while its
+   * `.git` and home have not been written for a week.
+   */
+  backupUncovered?: Partial<Record<BackupKind, BackupUncoveredState>>
   /**
    * The last recycle that refused because the durable writable-state archive
    * was older than retention (or absent) and no capture could replace it. What
@@ -2468,6 +2510,8 @@ export class MetalWarmPool {
         dataLastCoveredAt: e.dataLastCoveredAt,
         dataHostCaptureAt: e.dataHostCaptureAt,
         dataHostCaptureRetryAt: e.dataHostCaptureRetryAt,
+        homeLastCoveredAt: e.homeLastCoveredAt,
+        backupUncovered: e.backupUncovered,
         staleDataRefused: e.staleDataRefused,
         homeParentEtag: e.homeParentEtag,
         homeUntrustedReason: e.homeUntrustedReason,
@@ -2631,6 +2675,8 @@ export class MetalWarmPool {
       dataLastCoveredAt: a.dataLastCoveredAt,
       dataHostCaptureAt: a.dataHostCaptureAt,
       dataHostCaptureRetryAt: a.dataHostCaptureRetryAt,
+      homeLastCoveredAt: a.homeLastCoveredAt,
+      backupUncovered: a.backupUncovered,
       staleDataRefused: a.staleDataRefused,
       homeParentEtag: a.homeParentEtag,
       homeUntrustedReason: a.homeUntrustedReason,
@@ -4820,16 +4866,32 @@ export class MetalWarmPool {
   }
 
   /**
-   * Refuse to stop a VM whose current HEAD is not in the durable repo. The VM
-   * keeps running (on the old image if needed) and the next sweep retries —
-   * never a cold start over unsaved work.
+   * A stop was refused because the VM's work is not durable yet.
+   *
+   * `why` names the actual cause. It used to be hard-coded to "its current HEAD
+   * is not in the durable repo" for BOTH call sites, so a refusal raised by a
+   * failed writable-state backup printed `head=9f7294c15607
+   * exported=9f7294c15607` — a line that contradicts itself and sent people
+   * looking at git (QA, SHO-710). The one for the repo keeps the triple because
+   * that is what distinguishes the two repo refusal sites.
    */
-  private refuseUndurable(a: AssignedVm, action: string): void {
+  private refuseUndurable(a: AssignedVm, action: string, why: 'repo' | 'data' = 'repo'): void {
     metrics.inc(M.repoDurabilityRefused)
+    const head = a.repoHeadSha?.slice(0, 12) ?? 'unknown'
+    const exported = a.repoExportedHeadSha?.slice(0, 12) ?? 'none'
+    if (why === 'repo') {
+      console.error(
+        `[pool] REFUSED to ${action} ${a.projectId}: its current HEAD is not in the durable repo ` +
+          `(untrusted=${a.repoUntrustedReason ?? 'no'}, head=${head}, exported=${exported}). ` +
+          `Keeping it running; the next sweep retries.`,
+      )
+      return
+    }
     console.error(
-      `[pool] REFUSED to ${action} ${a.projectId}: its current HEAD is not in the durable repo ` +
-        `(untrusted=${a.repoUntrustedReason ?? 'no'}, head=${a.repoHeadSha?.slice(0, 12) ?? 'unknown'}, ` +
-        `exported=${a.repoExportedHeadSha?.slice(0, 12) ?? 'none'}). Keeping it running; the next sweep retries.`,
+      `[pool] REFUSED to ${action} ${a.projectId}: a final backup failed, so stopping it would drop ` +
+        `writes it still holds (HEAD ${head} IS in the durable repo — the backup that failed was ` +
+        `writable state: ${a.dataBackupFailure?.reason ?? a.dataSnapshotFailure?.code ?? 'unknown'}). ` +
+        `Keeping it running; the next sweep retries.`,
     )
   }
 
@@ -5715,9 +5777,178 @@ export class MetalWarmPool {
    * still covered, which is the whole reason a 304 counts.
    */
   private noteDataCovered(a: AssignedVm, at = Date.now()): void {
-    a.dataLastCoveredAt = at
-    if (a.dataBackupFailure) a.dataBackupFailure = undefined
+    this.noteBackupCovered(a, 'data', at)
+  }
+
+  /**
+   * One durable artifact for this VM is current again.
+   *
+   * Also ends the uncovered streak for that kind, INCLUDING its tick gate, so
+   * the next streak is reported as soon as it crosses the threshold instead of
+   * inheriting the previous streak's interval. `writeLive` is what makes the
+   * streak survive an agent restart (SHO-710).
+   */
+  private noteBackupCovered(a: AssignedVm, kind: BackupKind, at = Date.now()): void {
+    if (kind === 'data') {
+      a.dataLastCoveredAt = at
+      if (a.dataBackupFailure) a.dataBackupFailure = undefined
+    } else if (kind === 'home') {
+      a.homeLastCoveredAt = at
+    } else if (kind === 'member_data') {
+      a.dataLastUploadAt = at
+    }
+    if (a.backupUncovered?.[kind]) delete a.backupUncovered[kind]
     this.writeLive(a)
+  }
+
+  /**
+   * A data slot's archive is current: written, or confirmed unchanged (304) /
+   * empty (204). The runtime's own database is `data`; a workspace member's is
+   * `member_data`, which is a separate coverage question — a workspace whose
+   * member database has not been written for a week is not a backed-up
+   * workspace even if the root one is fine.
+   */
+  private noteSlotCovered(a: AssignedVm, slot: DataSlot, at = Date.now()): void {
+    slot.state.lastUploadAt = at
+    this.noteBackupCovered(a, slot.dir ? 'member_data' : 'data', at)
+  }
+
+  /**
+   * When each durable artifact for this VM last held its state, or undefined
+   * when the kind does not apply to it (no repo, no durable home, not a
+   * workspace). Undefined must be distinguishable from "never": a project with
+   * no commits has no repo to back up, and ticking an alert for it forever is
+   * how a signal gets ignored.
+   */
+  private backupCoveredAt(a: AssignedVm, kind: BackupKind): number | undefined {
+    switch (kind) {
+      case 'data':
+        return a.dataLastCoveredAt ?? a.assignedAt
+      case 'member_data': {
+        if (!a.projectId.startsWith('ws:')) return undefined
+        const own = ownMemberIds(a.projectId).filter((id) => (a.workspaceMemberIds ?? []).includes(id))
+        if (!own.length) return undefined
+        // Covered means EVERY member is: one member that cannot be backed up
+        // is not a backed-up workspace.
+        return Math.min(...own.map((id) => a.memberData?.[id]?.lastUploadAt ?? a.assignedAt))
+      }
+      case 'repo':
+        // No archive and no HEAD ever reported: nothing to back up yet.
+        if (!a.repoLastSavedAt && !a.repoParentEtag && !a.repoHeadSha) return undefined
+        return a.repoLastSavedAt ?? a.assignedAt
+      case 'home':
+        if (!homeStateEligible(a.publishedSubdomain) || a.homeExportUnsupported) return undefined
+        return a.homeLastCoveredAt ?? a.assignedAt
+    }
+  }
+
+  /** Best-known reason a kind is uncovered, for the alert's label. */
+  private backupUncoveredReason(a: AssignedVm, kind: BackupKind): BackupUncoveredReason {
+    switch (kind) {
+      case 'data':
+        if (a.dataBackupFailure) return a.dataBackupFailure.reason
+        if (a.dataSnapshotFailure) return 'sqlite_snapshot_failed'
+        if (a.dataExportUnsupported) return 'unsupported'
+        return 'unknown'
+      case 'member_data':
+        return a.dataBackupFailure?.reason ?? 'unknown'
+      case 'repo':
+        if (a.repoUntrustedReason) return 'untrusted'
+        return a.repoExportFailures ? 'export_failed' : 'unknown'
+      case 'home':
+        if (a.homeUntrustedReason) return 'untrusted'
+        return a.homeExportFailures ? 'export_failed' : 'unknown'
+    }
+  }
+
+  /**
+   * Publish how long each backup kind has been uncovered, and tick a COUNTER
+   * for the alert (SHO-710, QA scope note).
+   *
+   * Why a counter and not the obvious gauge: `metal.host.gauge` is the metric
+   * the durability gauges ride on, and SigNoz has NEVER received it —
+   * `metal_host_gauge` returns zero rows while `metal_host_counter` scans
+   * millions for the same window (#2470 measured the same on 2026-12-08). A
+   * gauge rule here would be born dead, which is how four workspaces went a
+   * full retention window with no backup and no alert. So:
+   *
+   *   - `metal_backup_uncovered_total{kind,reason}` ticks once per
+   *     `backupUncoveredTickMs` while a kind has been uncovered for longer than
+   *     `backupUncoveredAfterMs`. `increase(...[15m]) > 0` fires while it stays
+   *     uncovered and clears by itself within one tick of the backup landing —
+   *     coverage age, not a failure count, so transient 60 s timeouts do not
+   *     page.
+   *   - `metal_backup_uncovered_oldest_seconds{kind}` stays a gauge: it is the
+   *     number a human wants on `/metrics` and `/status`, and nothing alerts on
+   *     it.
+   */
+  private publishBackupCoverage(now: number): void {
+    const afterMs = this.cfg.backupUncoveredAfterMs
+    const tickMs = this.cfg.backupUncoveredTickMs
+    const oldestByKind = new Map<BackupKind, number>()
+    for (const a of this.assigned.values()) {
+      let dirty = false
+      for (const kind of BACKUP_KINDS) {
+        const coveredAt = this.backupCoveredAt(a, kind)
+        if (coveredAt === undefined) {
+          if (a.backupUncovered?.[kind]) {
+            delete a.backupUncovered[kind]
+            dirty = true
+          }
+          continue
+        }
+        const uncoveredMs = Math.max(0, now - coveredAt)
+        // The gauge is a human-facing number, so it reports every applicable
+        // kind from the moment it lapses — a 40-minute gap is worth seeing on a
+        // graph. Only the COUNTER TICK is threshold-gated, because that is what
+        // decides whether a person is woken up.
+        oldestByKind.set(kind, Math.max(oldestByKind.get(kind) ?? 0, Math.round(uncoveredMs / 1000)))
+        if (uncoveredMs < afterMs) {
+          // Below the threshold this is a normal export cycle, not an incident.
+          if (a.backupUncovered?.[kind]) {
+            delete a.backupUncovered[kind]
+            dirty = true
+          }
+          continue
+        }
+        a.backupUncovered ??= {}
+        const state = (a.backupUncovered[kind] ??= { firstSeenAt: now })
+        if (state.lastTickAt === undefined || now - state.lastTickAt >= tickMs) {
+          state.lastTickAt = now
+          dirty = true
+          metrics.inc(M.backupUncovered, 1, { kind, reason: this.backupUncoveredReason(a, kind) })
+        }
+      }
+      if (dirty) this.writeLive(a)
+    }
+    for (const kind of BACKUP_KINDS) {
+      metrics.gauge(M.backupUncoveredOldestSec, oldestByKind.get(kind) ?? 0, { kind })
+    }
+  }
+
+  /**
+   * What `/status` reports about coverage: the last time each applicable kind
+   * was written, and — when it is over the threshold — how long it has been
+   * uncovered and why. Per kind, because "the database is fine" is not "this
+   * workspace is backed up" (`92caf1cd`: data yes, home and repo no).
+   */
+  private backupCoverageReport(
+    a: AssignedVm,
+  ): Record<string, { coveredAt?: number; uncoveredMs?: number; reason?: BackupUncoveredReason }> | undefined {
+    const now = Date.now()
+    const out: Record<string, { coveredAt?: number; uncoveredMs?: number; reason?: BackupUncoveredReason }> = {}
+    for (const kind of BACKUP_KINDS) {
+      const coveredAt = this.backupCoveredAt(a, kind)
+      if (coveredAt === undefined) continue
+      const uncoveredMs = Math.max(0, now - coveredAt)
+      out[kind] = {
+        coveredAt,
+        ...(uncoveredMs >= this.cfg.backupUncoveredAfterMs
+          ? { uncoveredMs, reason: this.backupUncoveredReason(a, kind) }
+          : {}),
+      }
+    }
+    return Object.keys(out).length ? out : undefined
   }
 
   // --- host-side writable-state capture (SHO-710) --------------------------
@@ -6060,8 +6291,10 @@ export class MetalWarmPool {
       if (a.dataExportUnsupported) break
     }
     // Covered means EVERY member of this runtime is: a workspace with one
-    // member that cannot be backed up is not a backed-up workspace.
-    if (!firstError) this.noteDataCovered(a)
+    // member that cannot be backed up is not a backed-up workspace. That is
+    // `member_data` coverage, which is a different question from the runtime's
+    // own database (`data`) — and the one this method answers.
+    if (!firstError) this.noteBackupCovered(a, 'member_data')
     if (firstError) throw firstError
     return wrote
   }
@@ -6136,7 +6369,7 @@ export class MetalWarmPool {
     if (exported === 'unchanged') {
       metrics.inc(M.dataUnchanged)
       // A 304 is a covered backup: the archive already holds this state.
-      if (!slot.dir) this.noteDataCovered(a, now)
+      this.noteSlotCovered(a, slot, now)
       return false
     }
     if (exported === 'unsupported') {
@@ -6152,7 +6385,7 @@ export class MetalWarmPool {
     }
     if (!exported) {
       // 204: nothing writable to persist, which is a covered state too.
-      if (!slot.dir) this.noteDataCovered(a, now)
+      this.noteSlotCovered(a, slot, now)
       return false
     }
     const { body, tag } = exported
@@ -6206,7 +6439,7 @@ export class MetalWarmPool {
           `[pool] saved writable state for ${slot.label} ` +
             `(${archiveBodySize(body)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
         )
-        if (!slot.dir) this.noteDataCovered(a, now)
+        this.noteSlotCovered(a, slot, now)
         return true
       }
       case 'conflict': {
@@ -6656,7 +6889,10 @@ export class MetalWarmPool {
 
     const exported = await this.fetchHomeExport(a.handle, a.runtimeToken, this.homeTags.get(a.projectId))
     if (exported === 'unchanged') {
+      // A 304 is coverage, like the writable-state export's: an idle home that
+      // has not changed is still in the durable archive.
       metrics.inc(M.homeUnchanged)
+      this.noteBackupCovered(a, 'home')
       return false
     }
     if (exported === 'unsupported') {
@@ -6673,7 +6909,13 @@ export class MetalWarmPool {
       if (opts.final) throw new Error("home directory is over the guest's export limit")
       return false
     }
-    if (!exported) return false
+    if (!exported) {
+      // 204: nothing in the home to persist, which is a covered state too —
+      // otherwise every VM that has never had credentials would read as an
+      // uncovered home an hour after it was assigned.
+      this.noteBackupCovered(a, 'home')
+      return false
+    }
 
     let outcome
     try {
@@ -6691,6 +6933,7 @@ export class MetalWarmPool {
       case 'written':
         a.homeParentEtag = outcome.etag ?? a.homeParentEtag
         a.homeUntrustedReason = undefined
+        this.noteBackupCovered(a, 'home')
         this.writeLive(a)
         if (exported.tag) this.homeTags.set(a.projectId, exported.tag)
         metrics.inc(opts.final ? M.homeUploadFinal : M.homeUploadPeriodic)
@@ -6877,7 +7120,7 @@ export class MetalWarmPool {
       // backups are the only copy. If any of them failed, stopping would drop
       // the work — refuse instead of "skipping the durable push".
       if (!untouchedPrewarm && finalBackupFailed && this.bootSnapshotIsStale(a)) {
-        this.refuseUndurable(a, 'suspend (stale rootfs, a final backup failed)')
+        this.refuseUndurable(a, 'suspend (stale rootfs, a final backup failed)', 'data')
         throw new RepoNotDurableError(
           `refusing to suspend ${a.projectId}: a final backup failed and its snapshot is from a superseded rootfs`,
         )
@@ -9777,29 +10020,22 @@ export class MetalWarmPool {
     metrics.gauge(M.dataSnapshotFailedOldestSec, oldestSnapshotFailingSec)
     metrics.gauge(M.rotationBlockedVms, [...this.assigned.values()].filter((v) => v.rotationBlocked).length)
 
-    // Every backup failure, by reason, and how long the oldest has been
-    // UNCOVERED (SHO-710). An ENOSPC or a full spool fails the backup exactly as
-    // completely as a malformed database and used to be invisible; the alert
-    // reads these, and every reason is emitted each pass so a cleared one drops
+    // Every backup failure, by reason (SHO-710). An ENOSPC or a full spool
+    // fails the backup exactly as completely as a malformed database and used
+    // to be invisible; every reason is emitted each pass so a cleared one drops
     // back to zero instead of leaving a stale count on the graph.
     const failingByReason = new Map<DataBackupFailureReason, number>()
-    let oldestUncoveredSec = 0
     for (const a of this.assigned.values()) {
       const f = a.dataBackupFailure
       if (f) failingByReason.set(f.reason, (failingByReason.get(f.reason) ?? 0) + 1)
-      // Uncovered is measured from the last archive that was known to hold this
-      // VM's state, NOT from when the failure started: a fresh failure on a
-      // project backed up a minute ago is not yet an incident. A VM that has
-      // never been covered counts from when it was assigned — including one
-      // whose guest predates `/pool/export-data`, because that VM genuinely has
-      // no writable-state backup at all until it is rotated.
-      const coveredAt = a.dataLastCoveredAt ?? a.assignedAt
-      oldestUncoveredSec = Math.max(oldestUncoveredSec, Math.round((now - coveredAt) / 1000))
     }
     for (const reason of DATA_BACKUP_FAILURE_REASONS) {
       metrics.gauge(M.dataBackupFailingVms, failingByReason.get(reason) ?? 0, { reason })
     }
-    metrics.gauge(M.dataBackupUncoveredOldestSec, oldestUncoveredSec)
+    // Coverage per backup KIND — the signal the alert reads. It ticks a counter,
+    // not a gauge, because `metal.host.gauge` has never reached SigNoz
+    // (measured 2026-12-08, #2470); see `publishBackupCoverage`.
+    this.publishBackupCoverage(now)
 
     // Idle reclaim + host memory (SHO-534). Emitted BEFORE the dm-only early
     // return below, because a reflink host (every prod host today) is exactly
@@ -10740,6 +10976,7 @@ export class MetalWarmPool {
         ...(a.dataBackupFailure ? { dataBackup: a.dataBackupFailure } : {}),
         ...(a.dataLastCoveredAt ? { dataLastCoveredAt: a.dataLastCoveredAt } : {}),
         ...(a.dataHostCaptureAt ? { dataHostCaptureAt: a.dataHostCaptureAt } : {}),
+        ...(this.backupCoverageReport(a) ? { backupCoverage: this.backupCoverageReport(a) } : {}),
         ...(a.staleDataRefused ? { staleDataRefused: a.staleDataRefused } : {}),
         ...(this.rotationBlockedOf(a.projectId) ? { rotationBlocked: this.rotationBlockedOf(a.projectId) } : {}),
       }

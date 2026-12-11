@@ -199,12 +199,23 @@ export const M = {
   // one an alert should use, because ENOSPC and a full spool fail the backup
   // just as completely and used to leave no trace at all.
   dataBackupFailed: 'metal_data_backup_failed_total',
-  // VMs currently failing, by reason — and how long the oldest has been
-  // UNCOVERED (no durable archive holding its state), which is the number that
-  // matters to a person: a freshly broken export on a project backed up a
-  // minute ago is not yet an incident.
+  // VMs currently failing, by reason. A GAUGE — so it is useful on the agent's
+  // own `/metrics` and in `/status`, and NOT usable by a SigNoz alert: nothing
+  // on the `metal.host.gauge` path has ever reached SigNoz (measured
+  // 2026-12-08, #2470). Alerts live on `backupUncovered` below.
   dataBackupFailingVms: 'metal_data_backup_failing_vms',
-  dataBackupUncoveredOldestSec: 'metal_data_backup_uncovered_oldest_seconds',
+  // COVERAGE, per durable artifact, as a COUNTER (SHO-710).
+  //   `metal_backup_uncovered_total{kind,reason}` ticks once per
+  //   `METAL_BACKUP_UNCOVERED_TICK_MS` while a kind (data | member_data | repo |
+  //   home) has had no successful save for longer than
+  //   `METAL_BACKUP_UNCOVERED_AFTER_MS`. This is the alert's signal: it is
+  //   coverage age, so a 60 s export timeout that recovers does not page, and a
+  //   database that has not been written for a week does — whatever the reason.
+  //   A counter, not a gauge, because `metal.host.gauge` has never arrived.
+  backupUncovered: 'metal_backup_uncovered_total',
+  // How long the worst runtime for each kind has been uncovered, seconds. Gauge,
+  // for humans on `/metrics` and `/status` only.
+  backupUncoveredOldestSec: 'metal_backup_uncovered_oldest_seconds',
   // Recycles refused because the durable writable-state archive was older than
   // retention (or absent) and no capture could replace it. Escalates instead of
   // silently restoring stale data.

@@ -664,7 +664,7 @@ describe('pool writable-state durability', () => {
         attempts: 1,
       }
       ;(pool as any).publishGauges()
-      const first = metrics.getGauge(M.dataBackupUncoveredOldestSec)
+      const first = metrics.getGauge(M.backupUncoveredOldestSec, { kind: 'data' })
       expect(first).toBeGreaterThanOrEqual(600)
       expect(first).toBeLessThan(700)
 
@@ -672,7 +672,7 @@ describe('pool writable-state durability', () => {
       a.dataLastCoveredAt = Date.now()
       a.dataBackupFailure = undefined
       ;(pool as any).publishGauges()
-      expect(metrics.getGauge(M.dataBackupUncoveredOldestSec)).toBeLessThanOrEqual(1)
+      expect(metrics.getGauge(M.backupUncoveredOldestSec, { kind: 'data' })).toBeLessThanOrEqual(1)
     })
 
     test('a VM the guest cannot export counts as uncovered from its assign time', async () => {
@@ -681,7 +681,7 @@ describe('pool writable-state durability', () => {
       a.assignedAt = Date.now() - 7200_000
       a.dataExportUnsupported = true
       ;(pool as any).publishGauges()
-      expect(metrics.getGauge(M.dataBackupUncoveredOldestSec)).toBeGreaterThanOrEqual(7200)
+      expect(metrics.getGauge(M.backupUncoveredOldestSec, { kind: 'data' })).toBeGreaterThanOrEqual(7200)
     })
   })
 })

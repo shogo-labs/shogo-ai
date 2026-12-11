@@ -42,12 +42,18 @@ Two things changed (SHO-710):
    exports have been failing for over an hour, during a recycle, and when a dead
    VM is rescued from disk. That breaks the deadlock: a VM can now reach fixed
    guest code without first having working guest code.
-2. **Every failure reason counts.** `metal_data_backup_failed_total{reason}`,
-   `metal_data_backup_failing_vms{reason}` and
-   `metal_data_backup_uncovered_oldest_seconds` (alert:
-   `MetalDataBackupUncovered`, warn 6 h / critical 24 h), with
-   `dataBackup {reason, message, since, lastCoveredAt}` on the VM's `/status`.
-   `lastCoveredAt` advances on a 304/204 too, so an idle project does not page.
+2. **Every failure reason counts, and coverage is measured per artifact.**
+   `metal_data_backup_failed_total{reason}` and
+   `metal_data_backup_failing_vms{reason}` classify every export failure, and
+   `metal_backup_uncovered_total{kind,reason}` is the alert's signal: it ticks
+   while a durable artifact (`data`, `member_data`, `repo` or `home`) has had no
+   successful save for `METAL_BACKUP_UNCOVERED_AFTER_MS` (default 1 h), once per
+   `METAL_BACKUP_UNCOVERED_TICK_MS` (default 10 min). `lastCoveredAt` advances
+   on a 304/204 too, so an idle project does not page.
+
+   Why per kind: a runtime can be half-backed-up. `92caf1cd` was writing its
+   database every cycle while its home and its `.git` had not been written for
+   a week, and a data-only signal called that healthy.
 
 ## Reading a VM's state
 
@@ -63,6 +69,7 @@ Per VM, look at:
 
 | field | meaning |
 |---|---|
+| `backupCoverage` | per kind (`data` \| `member_data` \| `repo` \| `home`): `coveredAt`, plus `uncoveredMs` + `reason` once it is over the threshold — this is what the alert ticks on |
 | `dataBackup.reason` | `sqlite_snapshot_failed` \| `disk_full` \| `export_too_large` \| `timeout` \| `guest_unreachable` \| `upload_failed` \| `export_failed` |
 | `dataBackup.since` | when this streak (of this reason) began |
 | `dataLastCoveredAt` | last time the durable archive was known to hold this state |
@@ -219,21 +226,50 @@ Its writable state is current, so there is nothing to recover. What to do:
    `{reason: "disk_full"}` if it is still failing, with `spoolFreeBytes` in the
    journal line.
 2. The guest now sweeps the spool (5-minute grace), asks for a disk grow
-   (`requestDiskAutoGrow({enospc:true})`) and retries once. If it keeps failing,
-   the drive is genuinely full of the project's own files: grow the instance
-   tier (`POST /resize {workspaceDriveMiB}`) or clean the workspace with the
-   owner. Nothing on the host needs to change.
+   (`requestDiskAutoGrow({enospc:true})`) and retries once — on `/pool/export`
+   and `/pool/export-repo` as well as `/pool/export-data`, because those two
+   were the ones failing here. If it keeps failing, the drive is genuinely full
+   of the project's own files: grow the instance tier
+   (`POST /resize {workspaceDriveMiB}`) or clean the workspace with the owner.
+   Nothing on the host needs to change.
+
+### 4. `dfa1c20c` (dal) — 48 guest `ENOSPC` + 23 operation timeouts
+
+The dal split-brain case from the 24 h recount. Two separate problems, and only
+one of them is this runbook's:
+
+1. **Rotation can never finish while the guest is out of space.** 48 of its 73
+   failures were `ENOSPC` on `/pool/export`, which fails the data step of every
+   rotation. The `/pool/export` → sweep → grow → retry path added here is what
+   unblocks it: watch for a `disk_full` 500 *followed by* a successful export on
+   the same host, then let rotation take the VM.
+2. **The operation timeouts (23) are the split-brain symptom**, not a backup
+   bug: a proxied call landing on the wrong runtime. That is SHO-699/#2483's
+   territory — do not "fix" it by forcing a recycle here.
+3. **Russell's `discardCopy` decision is still needed** and cannot be taken
+   until the guest has space, because the two copies cannot be compared while
+   one of them cannot be exported. Order: unblock the disk → dry-run capture on
+   both copies → post the row counts → his call.
 
 ## After the rollout
 
 * `MetalPoolDbUnsnapshottable` (SigNoz id `01a2565b-e386-7ef3-bc2d-1846c82195e5`)
-  is the old logs-based rule that matched the word `malformed`. It is the ONLY
-  signal that covered these VMs today, and the new metric alert has no series
-  until every host reports the gauge — so **retire it only after
-  `metal_data_backup_uncovered_oldest_seconds` is present from every production
-  host** (check `metal.host.gauge{counter="metal_data_backup_uncovered_oldest_seconds"}`
-  on the metal fleet dashboard). Retiring it earlier opens a blind window on
-  exactly the guests this card is about.
+  is the old logs-based rule that matched the word `malformed`. It is removed in
+  this change (`terraform/modules/signoz/alerts/` no longer carries it) because
+  it can only ever see ONE of the seven failure reasons and cannot see a repo,
+  member or home backup at all.
+
+  **The live rule is deleted as a deploy step, not by this merge.** Order:
+  1. deploy the metal-agent to every production host;
+  2. confirm the new signal arrives —
+     `metal.host.counter{counter="metal_backup_uncovered_total"}` has series from
+     every host (a covered fleet ticks nothing, so check the *series exist* on
+     `/metrics` per host first: `curl -s $HOST:9900/metrics | grep backup_uncovered`);
+  3. then `DELETE /api/v2/rules/01a2565b-e386-7ef3-bc2d-1846c82195e5`.
+
+  Deleting it earlier opens a blind window on exactly the guests this card is
+  about. (The sync script never deletes a rule SigNoz has and the directory does
+  not — it reports it — so this has to be the explicit step above.)
 * The lossy-capture keys have their own 30-day lifecycle rule
   (`cleanup-project-data-lossy-captures`) and count as `backups` storage.
   Deleting one early needs Russell's OK like any other data.

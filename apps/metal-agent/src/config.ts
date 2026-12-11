@@ -643,6 +643,26 @@ export const config = {
   hostDataCaptureQuiesceMs: parseInt(env('METAL_HOST_DATA_CAPTURE_QUIESCE_MS', '5000'), 10),
   /** `sqlite3` binary used for the `.recover` rebuild of a damaged database. */
   sqlite3Path: env('METAL_SQLITE3_PATH', 'sqlite3'),
+  /**
+   * How long one durable artifact (database, member database, `.git`, home) may
+   * go without a successful save before it counts as UNCOVERED (SHO-710).
+   *
+   * One hour is the window #2470 measured for this fleet: a 15-minute window
+   * resolved and re-fired on a metronomic 30-minute cycle (17 episodes in 8 h,
+   * ~300 notifications/day) because the stale-rootfs rotation sweep bursts on
+   * :20 and :50, while a 1 h window flapped 0.7% of evaluations. Transient 60 s
+   * export timeouts recover well inside it, so they never raise the signal.
+   */
+  backupUncoveredAfterMs: parseInt(env('METAL_BACKUP_UNCOVERED_AFTER_MS', String(60 * 60 * 1000)), 10),
+  /**
+   * How often an uncovered kind re-ticks `metal_backup_uncovered_total`.
+   *
+   * The alert reads `increase(...[15m]) > 0`, so the tick has to be comfortably
+   * shorter than that window and longer than a rotation sweep: 10 minutes fires
+   * within one window of the threshold crossing and stops within one window of
+   * the backup landing.
+   */
+  backupUncoveredTickMs: parseInt(env('METAL_BACKUP_UNCOVERED_TICK_MS', String(10 * 60 * 1000)), 10),
 
   /**
    * Parallel ranged GET for large durable artifacts (the ~400 MiB compressed
