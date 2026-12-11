@@ -58,6 +58,9 @@ import { BoardKanban } from '../../../components/boards/BoardKanban'
 import { CardPane } from '../../../components/boards/CardPane'
 import { NewBoardSheet } from '../../../components/boards/NewBoardSheet'
 import { useChannelBoards } from '../../../hooks/useWorkBoards'
+import { prefetchTimeline } from '../../../lib/team-chat-prefetch'
+import { useActiveInstance } from '../../../contexts/active-instance'
+import { API_URL } from '../../../lib/api-url'
 import { usePlatformConfig } from '../../../lib/platform-config'
 import type { WorkItem } from '../../../lib/work-boards-api'
 import { usePhoneChromeOverlay } from '../../../components/layout/PhoneChromeOverlay'
@@ -250,6 +253,16 @@ export default function ConversationScreen() {
       cancelled = true
     }
   }, [load, me, conversationId])
+
+  // The timeline cannot mount until the header knows the conversation, but the
+  // page itself only needs the id from the URL — ask for it now so its download
+  // overlaps the conversation detail and the rest of the boot (SHO-705 AC5).
+  const { instance: prefetchInstance } = useActiveInstance()
+  const prefetchOrigin = String(prefetchInstance?.instanceId ?? API_URL ?? 'local')
+  useEffect(() => {
+    if (!conversationId) return
+    prefetchTimeline(conversationId, threadRootId, { userId: me, origin: prefetchOrigin })
+  }, [conversationId, threadRootId, me, prefetchOrigin])
 
   useFocusEffect(
     useCallback(() => {

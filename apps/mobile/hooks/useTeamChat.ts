@@ -21,6 +21,7 @@ import { useTeamChatEvents, useTeamChatSelfUserId } from '../lib/team-chat-conne
 import { invalidateSharedRead } from '../lib/shared-read'
 import { setActiveChannelNotificationContext } from '../lib/notifications/chat-notifier'
 import { cacheList, readCachedList } from '../lib/team-chat-cache'
+import { takePrefetchedTimeline } from '../lib/team-chat-prefetch'
 import { API_URL } from '../lib/api-url'
 import { useActiveInstance } from '../contexts/active-instance'
 import {
@@ -436,7 +437,10 @@ export function useConversationTimeline(
     if (!conversationId) return
     setLoading(true)
     try {
-      const page = await api.messages(conversationId, { threadRootId: threadRootId ?? undefined, limit: PAGE_SIZE })
+      // The route asked for this page as soon as it knew the id (SHO-705 AC5),
+      // so on a cold `/c/<id>` open it is already on the wire or answered.
+      const page = await (takePrefetchedTimeline(conversationId, threadRootId) ??
+        api.messages(conversationId, { threadRootId: threadRootId ?? undefined, limit: PAGE_SIZE }))
       setState((s) => mergePage(s, page, 'initial'))
       // A plain page carries its own cursor (SHO-260); the row scan is the
       // floor if an older server answers without one, so a cold open still
