@@ -14,8 +14,8 @@ import { API_URL, createHttpClient } from './api'
 import { authClient } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
-import type { UploadPart } from './upload-part'
-import { clientUploadLimit } from './upload-limits'
+import { isStreamPart, type StreamPart, type UploadPart } from './upload-part'
+import { putFileFromDisk } from './native-file-upload'
 import { routeUrl } from './workspace-route'
 import { sharedRead } from './shared-read'
 
@@ -1520,28 +1520,45 @@ export function teamChatApi() {
     },
     async upload(
       id: string,
-      file: UploadPart | File,
+      file: StreamPart | UploadPart | File,
       /** Voice-note metadata: the server can't decode audio, so it comes from the recorder. */
       audio?: { durationMs?: number | null; peaks?: string | null },
-      /** The conversation's workspace, so a cloud workspace keeps the cloud cap. */
-      opts?: { workspaceId?: string | null },
     ): Promise<MessageAttachment> {
-      // Local mode has no upload ceiling (SHO-627), and a multipart part is
-      // buffered by the request parser — so a large file goes up as the raw
-      // request body, which the route pipes straight to disk. A cloud
-      // workspace keeps the multipart path and its cloud cap.
-      const localStream =
-        clientUploadLimit('team-chat', opts?.workspaceId) === undefined && file instanceof File
-      if (localStream) {
-        const params = new URLSearchParams({
-          name: (file as File).name || 'file',
-          type: (file as File).type || 'application/octet-stream',
-        })
-        if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
-        if (audio?.peaks) params.set('peaks', audio.peaks)
+      // A file that still lives on disk goes up through the upload task, which
+      // streams it from the path: the route pipes the body straight to storage,
+      // so a 400 MB video never reaches the JS heap. `bytes()` and a `File` body
+      // both do — the native global `fetch` is `expo/fetch`, which normalises
+      // every Blob-like into a `Uint8Array` before sending (SHO-702). Only
+      // inline bytes (a small image, a voice note) take the buffered multipart
+      // route.
+      const params = new URLSearchParams()
+      if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
+      if (audio?.peaks) params.set('peaks', audio.peaks)
+
+      if (isStreamPart(file)) {
+        params.set('name', file.name || 'file')
+        params.set('type', file.type || 'application/octet-stream')
+        const result = await putFileFromDisk(
+          `${API_URL}${conv(id)}/attachments?${params.toString()}`,
+          file.uri,
+          file.type || 'application/octet-stream',
+          nativeCookieHeader(),
+        )
+        if (!result) throw new Error(`Could not upload "${file.name}" (upload cancelled).`)
+        if (result.status < 200 || result.status >= 300) {
+          const body = parseJson(result.body)
+          throw new Error(body?.error?.message ?? `Upload failed (${result.status})`)
+        }
+        return parseJson(result.body).attachment
+      }
+
+      const browserFile = asBlob(file)
+      if (browserFile) {
+        params.set('name', browserFile.name || 'file')
+        params.set('type', browserFile.type || 'application/octet-stream')
         const res = await fetch(`${API_URL}${conv(id)}/attachments?${params.toString()}`, {
           method: 'PUT',
-          body: file as File,
+          body: browserFile,
           credentials: Platform.OS === 'web' ? 'include' : 'omit',
           headers: nativeCookieHeader(),
         })
@@ -1551,6 +1568,7 @@ export function teamChatApi() {
         }
         return (await res.json()).attachment
       }
+
       const form = new FormData()
       form.append('file', file as any)
       if (audio?.durationMs) form.append('durationMs', String(Math.round(audio.durationMs)))
@@ -1583,6 +1601,30 @@ export function nativeCookieHeader(): Record<string, string> {
   if (Platform.OS === 'web') return {}
   const cookie = (authClient as { getCookie?: () => string | null }).getCookie?.()
   return cookie ? { Cookie: cookie } : {}
+}
+
+/**
+ * The browser `File` for a source, or null when the source is in-memory bytes.
+ *
+ * A `File` is a Blob the browser reads from disk as the request goes out, so it
+ * streams; the bytes never enter this process. A `StreamPart` (a file on disk
+ * on a phone) is handled by the upload task, not here (SHO-702).
+ */
+function asBlob(source: StreamPart | UploadPart | File): File | null {
+  if (isStreamPart(source)) return null
+  if (typeof (source as UploadPart).bytes === 'function') return null
+  const file = source as File
+  return typeof (file as Blob).arrayBuffer === 'function' ? file : null
+}
+
+/** The JSON body of an upload response, or null when it is not JSON. */
+function parseJson(raw: string | undefined | null): any {
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
 }
 
 export class HuddleNotesError extends Error {

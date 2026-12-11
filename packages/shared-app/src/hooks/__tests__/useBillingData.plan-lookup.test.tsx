@@ -76,3 +76,41 @@ describe('useBillingData — model access vs. the plan lookup', () => {
     expect(latest?.hasAdvancedModelAccess).toBe(false)
   })
 })
+
+/**
+ * SHO-702: the attachment cap is a plan entitlement, so the client must report
+ * the API's number — never a 500 MB default that a free workspace's runtime
+ * then refuses at upload time.
+ */
+describe('useBillingData — chat attachment cap (SHO-370/SHO-702)', () => {
+  const MB = 1024 * 1024
+
+  beforeEach(() => {
+    installHappyDom()
+    latest = null
+    subscriptions = []
+  })
+  afterEach(() => cleanup())
+  afterAll(() => restoreHappyDom())
+
+  it('a free workspace gets the API\'s 100 MB, not the paid 500 MB', async () => {
+    planResponse = () =>
+      Promise.resolve({ ok: true, planId: 'free', source: 'free', limits: { chatAttachmentBytes: 100 * MB } })
+    render(<Probe workspaceId="ws-free" />)
+    await waitFor(() => expect(latest?.chatAttachmentBytes).toBe(100 * MB))
+  })
+
+  it('a paid workspace gets the API\'s 500 MB', async () => {
+    planResponse = () =>
+      Promise.resolve({ ok: true, planId: 'business', source: 'subscription', limits: { chatAttachmentBytes: 500 * MB } })
+    render(<Probe workspaceId="ws-business" />)
+    await waitFor(() => expect(latest?.chatAttachmentBytes).toBe(500 * MB))
+  })
+
+  it('an unanswered plan claims no cap at all', async () => {
+    planResponse = () => Promise.reject(new Error('HTTP 500'))
+    render(<Probe workspaceId="ws-unknown" />)
+    await waitFor(() => expect(latest?.planLookupFailed).toBe(true))
+    expect(latest?.chatAttachmentBytes).toBeNull()
+  })
+})

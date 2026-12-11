@@ -15,7 +15,7 @@
  * decodes in memory, so its bound holds in every mode.
  */
 import { isLocalMode } from './federated-upstream'
-import { MAX_CONVERSATION_FILE_BYTES } from './conversation-files'
+import { MAX_ATTACHMENT_BYTES } from './conversation-files'
 
 /**
  * Which stored file the check guards. The number is the same for all of them
@@ -25,9 +25,9 @@ import { MAX_CONVERSATION_FILE_BYTES } from './conversation-files'
 export type UploadKind = 'conversation-file' | 'agent-attachment' | 'agent-reply-media'
 
 const CLOUD_LIMITS: Record<UploadKind, number> = {
-  'conversation-file': MAX_CONVERSATION_FILE_BYTES,
-  'agent-attachment': MAX_CONVERSATION_FILE_BYTES,
-  'agent-reply-media': MAX_CONVERSATION_FILE_BYTES,
+  'conversation-file': MAX_ATTACHMENT_BYTES,
+  'agent-attachment': MAX_ATTACHMENT_BYTES,
+  'agent-reply-media': MAX_ATTACHMENT_BYTES,
 }
 
 /** The ceiling in bytes, or `null` when this deployment has none. */

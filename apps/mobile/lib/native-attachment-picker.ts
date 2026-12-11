@@ -72,6 +72,22 @@ async function uriToDataUrl(uri: string, mime: string): Promise<string> {
 }
 
 /**
+ * What to tell the person when a pick throws. The raw error is an Expo bridge
+ * string ("Calling the 'launchImageLibraryAsync' function has failed…"), which
+ * says nothing about what to try next; on iOS the usual cause of a video that
+ * cannot be picked is an asset the phone has offloaded to iCloud and cannot
+ * read (SHO-702).
+ */
+export function describePickFailure(err: unknown): string {
+  const raw = err instanceof Error ? err.message : ""
+  const missingPermission = /permission/i.test(raw)
+  if (missingPermission) {
+    return "Allow photo access in Settings to attach a photo or video."
+  }
+  return "Could not read that file. If it is a video, open it once in Photos so it downloads from iCloud, then try again."
+}
+
+/**
  * Runs one attach flow (library, camera, or document picker).
  *
  * **Native only.** On web both pickers go through a shim that clicks a
@@ -97,7 +113,7 @@ export function executeNativeAttachAction(
   const run = (fn: () => Promise<void>) => {
     fn().catch((err: unknown) => {
       console.warn("[NativeAttachPicker] Error:", err)
-      onError(err instanceof Error ? err.message : "Something went wrong")
+      onError(describePickFailure(err))
     })
   }
 

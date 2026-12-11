@@ -197,15 +197,13 @@ export interface BillingDataState {
   billingWorkspace: { id: string; name: string } | null
   /**
    * Per-attachment cap for agent-chat uploads, in bytes (SHO-370). Free is a
-   * hard 100 MB; paid tiers get 500 MB. Falls back to the paid cap while the
-   * plan is still loading (or when billing is off / local mode), so a desktop
-   * user is never blocked by a slow fetch — the server is the real gate.
+   * hard 100 MB; paid tiers get 500 MB. `null` until `/api/billing/workspace-plan`
+   * answers (or when billing is off / local mode): the client never claims a
+   * cap the API has not confirmed, so a composer that sees `null` lets the pick
+   * through and the server refuses it with its own limit message (SHO-702).
    */
-  chatAttachmentBytes: number
+  chatAttachmentBytes: number | null
 }
-
-/** Paid per-attachment cap, used as the client fallback (SHO-370). */
-export const DEFAULT_CHAT_ATTACHMENT_BYTES = 500 * 1024 * 1024
 
 /** Usage events are fetched one page at a time via the collection's offset/limit. */
 const USAGE_EVENTS_PAGE_SIZE = 50
@@ -607,7 +605,7 @@ export function useBillingData(
     usageWindows: liveUsageWindows,
     shogoCredit,
     promoCredit: shogoCredit,
-    chatAttachmentBytes: chatAttachmentBytes ?? DEFAULT_CHAT_ATTACHMENT_BYTES,
+    chatAttachmentBytes: chatAttachmentBytes ?? null,
     trialEligible: trial.eligible,
     newWorkspaceTrialEligible,
     trialIneligibleReason,

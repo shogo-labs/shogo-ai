@@ -232,7 +232,6 @@ import {
   type OutgoingFilePart,
 } from "../../lib/chat-attachment-upload"
 import { decideContentSizeChange } from "../../lib/chat-scroll-follow"
-import { clientUploadLimit } from "../../lib/upload-limits"
 import { releasePreviewUrl } from "../../lib/composer-attachments"
 import { transcriptKeyboardDismissMode } from "../../lib/composer-keyboard-dismiss"
 import { usePlatformConfig } from "../../lib/platform-config"
@@ -1441,14 +1440,13 @@ const ChatPanelContent = observer(function ChatPanelContent({
       : (usageWindows?.fiveHour?.utilization ?? 0) >= 1
         ? "five_hour"
         : null
-  // Per-attachment upload cap (SHO-370). With billing off there is no plan to
-  // read: a local-mode workspace has no cap at all (SHO-627), and a cloud
-  // workspace opened from the desktop keeps the cloud number.
+  // Per-attachment upload cap (SHO-370): the plan's number, from the API. With
+  // billing off there is no plan to read (a local-mode workspace has no cap at
+  // all, SHO-627), and `null` means "not resolved yet" — never the paid cap, or
+  // a free workspace would accept a pick the runtime then refuses (SHO-702).
   const chatAttachmentBytes: number | null = billingData
-    ? billingData.chatAttachmentBytes
-    : platformFeatureFlags.billing
-      ? ownBillingData.chatAttachmentBytes
-      : (clientUploadLimit("agent-chat", workspaceId) ?? null)
+    ? billingData.chatAttachmentBytes ?? null
+    : ownBillingData.chatAttachmentBytes
 
   const handleUpgradeClick = useCallback(() => {
     router.push("/(app)/billing" as any)

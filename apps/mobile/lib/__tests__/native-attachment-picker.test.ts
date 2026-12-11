@@ -40,6 +40,7 @@ const {
   mimeFromName,
 } = await import("../native-media-attachment")
 
+
 type Asset = Parameters<typeof attachmentFromAsset>[0]
 
 const VIDEO: Asset = {
@@ -83,6 +84,30 @@ describe("SHO-386 — pickers ask for photos and videos", () => {
 
   test("the camera options carry both media types", () => {
     expect(cameraPickerOptions().mediaTypes).toEqual(["images", "videos"])
+  })
+})
+
+describe("SHO-702 — a phone video can be picked at all", () => {
+  test("both pickers ask iOS to download an asset it has offloaded to iCloud", () => {
+    // The default "Optimize iPhone Storage" keeps the original in iCloud; with
+    // this off, choosing such a video fails inside the picker and the person
+    // sees nothing happen.
+    expect(libraryPickerOptions(2).shouldDownloadFromNetwork).toBe(true)
+    expect(cameraPickerOptions().shouldDownloadFromNetwork).toBe(true)
+  })
+
+  test("no resolution is forced on the file: it goes up as recorded", () => {
+    expect(libraryPickerOptions(1).videoExportPreset).toBeUndefined()
+    expect(cameraPickerOptions().videoExportPreset).toBeUndefined()
+  })
+
+  test("agent chat has no client constant: its cap is the workspace plan's", async () => {
+    const { CLIENT_ATTACHMENT_LIMIT, clientUploadLimit } = await import("../upload-limits")
+    expect(CLIENT_ATTACHMENT_LIMIT).toBe(500 * 1024 * 1024)
+    expect(clientUploadLimit("team-chat")).toBe(CLIENT_ATTACHMENT_LIMIT)
+    // The API resolves 100 MB (free) / 500 MB (paid); a 500 here would promise
+    // a free workspace a size its runtime refuses (SHO-370, SHO-702).
+    expect(clientUploadLimit("agent-chat")).toBeUndefined()
   })
 })
 
@@ -157,7 +182,12 @@ describe("SHO-386 — a picked video becomes a disk-streamed attachment", () => 
 
   test("a video with no mime type takes one from its name, not octet-stream", async () => {
     const built = await attachmentFromAsset(
-      { ...VIDEO, mimeType: undefined, fileName: "clip.mp4" },
+      {
+        ...VIDEO,
+        mimeType: undefined,
+        fileName: "clip.mp4",
+        uri: "file:///var/mobile/DCIM/clip.mp4",
+      },
       CAP,
       "library",
     )

@@ -8,6 +8,7 @@
  */
 
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import type { Permission } from '@shogo/authz'
 import { AudioTranscodeError, getTranscodedAudio } from '../lib/audio-transcode'
 import { forwardToShogoCloud } from '../lib/cloud-request-forward'
@@ -116,6 +117,13 @@ import { REQUESTER_TICKET_HEADER, verifyRequesterTicketInWorkspace } from '../li
 import type { ConversationSocketData } from '../realtime/conversation-socket'
 
 const db = prisma as any
+
+/**
+ * What the buffered multipart attachment route will accept. The parser hands
+ * the handler a complete `File`, so this number is a memory ceiling, not an
+ * upload ceiling: big files go up the streamed PUT instead (SHO-702).
+ */
+const MULTIPART_ATTACHMENT_MAX_BYTES = 40 * 1024 * 1024
 
 setAttachmentUrlBuilder(conversationFileUrl)
 
@@ -956,7 +964,26 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
     }
   }
 
-  router.post('/conversations/:conversationId/attachments', async (c) => {
+  router.post(
+    '/conversations/:conversationId/attachments',
+    // The multipart parser hands us a `File`, which means the whole part is in
+    // memory before this handler runs — so this route is only for small inline
+    // parts (a ≤8 MB base64 image, a voice note). A real video goes up the
+    // streamed PUT below, which pipes straight to storage (SHO-702).
+    bodyLimit({
+      maxSize: MULTIPART_ATTACHMENT_MAX_BYTES,
+      onError: (c) =>
+        c.json(
+          {
+            error: {
+              code: 'too_large',
+              message: `Send files over ${formatUploadLimit(MULTIPART_ATTACHMENT_MAX_BYTES)} as a streamed upload`,
+            },
+          },
+          413,
+        ),
+    }),
+    async (c) => {
     const userId = await requireUser(c)
     if (userId instanceof Response) return userId
     try {
@@ -1008,14 +1035,13 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
   })
 
   /**
-   * Streamed attachment write (SHO-627).
+   * Streamed attachment write (SHO-627, SHO-702).
    *
-   * Local mode has no upload ceiling, so the multipart POST above cannot carry
-   * the file: `formData()` reads the whole part before this process sees a
-   * `File`. Here the raw body is piped to storage instead, with the metadata
-   * the form would have carried in the query string. Cloud keeps the multipart
-   * route — its plan cap bounds the body — so the client only takes this path
-   * when `clientUploadLimit()` says there is no ceiling.
+   * The bytes are the raw request body, so no parser ever holds the file:
+   * local mode pipes it to a temp file and renames, cloud pipes it to the
+   * object store. The metadata the multipart form would have carried comes in
+   * the query string. This is the path for anything bigger than the buffered
+   * multipart route above — which is every real video.
    */
   router.put('/conversations/:conversationId/attachments', async (c) => {
     const userId = await requireUser(c)
@@ -1031,7 +1057,7 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
         return c.json({ error: { code: 'too_large', message: `Files are limited to ${formatUploadLimit(limit)}` } }, 413)
       }
       const key = buildConversationFileKey(access.conversation.workspaceId, access.conversation.id, name)
-      const size = await putConversationFileStream(key, c.req.raw.body, mimeType)
+      const size = await putConversationFileStream(key, c.req.raw.body, mimeType, declared)
       if (size === 0) {
         await deleteConversationFile(key)
         console.warn('[ConversationFiles] refused empty upload', {
