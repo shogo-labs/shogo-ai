@@ -93,23 +93,38 @@ async function invalidateRuntimeUrl(runtimeKey: string): Promise<void> {
 
 export interface RuntimeFetchOptions {
   /**
-   * The key this call is addressed to: a bare `projectId`, `ws:<workspaceId>`,
-   * `ws:proj:<anchorProjectId>` or `published:<projectId>`. It is both the
-   * header value and the key the answer is checked against.
+   * The key this call is addressed to: `ws:<workspaceId>`,
+   * `ws:proj:<anchorProjectId>` or `published:<projectId>`. It is both the header
+   * value and the key the answer is checked against.
+   *
+   * Omit it when the resolver cannot say which runtime identity is behind the
+   * URL — a desktop-hosted runtime the API did not boot (possibly an older
+   * release), or a test seam that only answers with a URL. The call then goes
+   * out exactly as it did before the guard existed: no header, no judgement. A
+   * runtime that DOES carry the guard still refuses a request addressed
+   * elsewhere, so this is only a fallback for targets we cannot name.
    */
-  runtimeKey: string
+  runtimeKey?: string
   /**
-   * Resolves the FULL target URL. Called once; called again after a misroute,
-   * once the cache entry has been dropped. A failed resolve is the caller's
-   * error to handle (the preview paths turn it into a retryable 503).
+   * Resolves the FULL target URL, and — when the resolver knows it — the
+   * runtime identity behind it. Called once; called again after a misroute, once
+   * the cache entry has been dropped. A failed resolve is the caller's error to
+   * handle (the preview paths turn it into a retryable 503).
+   *
+   * Returning the key from the same resolution that produced the URL is the
+   * preferred form: the header can then never name a runtime other than the one
+   * the caller just resolved.
    */
-  resolve: () => Promise<string>
+  resolve: () => Promise<string | RuntimeTarget>
   init?: RequestInit
   /** Log/metric tag, e.g. 'preview/render'. */
   logTag?: string
   /** Retry a misroute once. Defaults to idempotent methods only (GET/HEAD). */
   retryOnMisroute?: boolean
 }
+
+/** What a resolver hands back: a bare URL, or the URL plus the runtime's key. */
+export type RuntimeTarget = { url: string; runtimeKey?: string }
 
 export type RuntimeRouteVerdict =
   | { misrouted: false }
@@ -185,28 +200,36 @@ export async function runtimeFetch(
   const attempts = mayRetry ? 2 : 1
 
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const targetUrl = await opts.resolve()
+    const target = await opts.resolve()
+    const targetUrl = typeof target === 'string' ? target : target.url
+    const runtimeKey = (typeof target === 'string' ? undefined : target.runtimeKey) ?? opts.runtimeKey
+    if (!runtimeKey) {
+      // We cannot name the runtime behind this URL (a desktop runtime the API
+      // did not boot, or a resolver that only answers with a URL), so we neither
+      // assert an identity nor judge the answer — exactly the pre-guard call.
+      return fetch(targetUrl, opts.init)
+    }
     const response = await fetch(targetUrl, {
       ...opts.init,
-      headers: withRuntimeKey(opts.init?.headers, opts.runtimeKey),
+      headers: withRuntimeKey(opts.init?.headers, runtimeKey),
     })
-    const verdict = await judgeRuntimeResponse(response, opts.runtimeKey)
+    const verdict = await judgeRuntimeResponse(response, runtimeKey)
     if (!verdict.misrouted) return response
 
     // Never let a foreign body reach the caller — not even a partially read one.
     await response.body?.cancel().catch(() => {})
-    misrouteCounter.add(1, { runtime_key: opts.runtimeKey, reason: verdict.reason })
+    misrouteCounter.add(1, { runtime_key: runtimeKey, reason: verdict.reason })
     console.error(
-      `[${logTag}] runtime misroute refused: meant for ${opts.runtimeKey}, answered by ` +
+      `[${logTag}] runtime misroute refused: meant for ${runtimeKey}, answered by ` +
         `${verdict.servedKey ?? 'an unidentified runtime'} (${verdict.reason}, ${method} ${targetUrl})`,
     )
-    await invalidateRuntimeUrl(opts.runtimeKey)
+    await invalidateRuntimeUrl(runtimeKey)
 
     if (attempt + 1 >= attempts) {
-      throw new RuntimeMisroutedError(opts.runtimeKey, verdict.servedKey, logTag)
+      throw new RuntimeMisroutedError(runtimeKey, verdict.servedKey, logTag)
     }
   }
 
-  // Unreachable: the loop either returns or throws.
-  throw new RuntimeMisroutedError(opts.runtimeKey, undefined, logTag)
+  // Unreachable: every pass returns, retries or throws.
+  throw new Error(`[${logTag}] runtimeFetch exhausted its attempts`)
 }

@@ -2294,9 +2294,9 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
               // transient/connection error, so a misroute is surfaced as a
               // throw and handled there — never as a foreign body.
               const { runtimeFetch } = await import('../lib/runtime-fetch')
-              const { projectRuntimeKey } = await import('../lib/runtime-key')
+              // `podUrl` may be a desktop tunnel this API did not boot, so no
+              // identity is asserted here; the runtime's own guard still applies.
               const r = await runtimeFetch({
-                runtimeKey: projectRuntimeKey(projectId),
                 logTag: 'project-chat',
                 retryOnMisroute: false,
                 init: { method: "POST", headers, body, signal: fetchSignal },

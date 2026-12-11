@@ -28,6 +28,7 @@ import { workspaceRuntimeMembers } from './runtime/workspace-runtime-members'
 import { isMetalEnabled as defaultIsMetalEnabled } from './metal-eligibility'
 import { metrics } from '@opentelemetry/api'
 import { getBillingWorkspaceTrustHold } from './signup-trust'
+import { workspaceRuntimeKey } from './runtime-key'
 
 const spawnLeaseWait = metrics.getMeter('shogo-metal-pool').createHistogram('metal.wake_phase_ms', {
   description: 'Per-phase wall time of a runtime wake; api.* phases run in the API, host.* phases on the metal host',
@@ -37,11 +38,19 @@ const spawnLeaseWait = metrics.getMeter('shogo-metal-pool').createHistogram('met
 export type WorkspacePodMode = 'k8s' | 'metal' | 'host' | 'host-tunnel'
 
 export type ResolvedWorkspacePod =
-  | { mode: 'k8s'; url: string }
-  | { mode: 'metal'; url: string }
+  /**
+   * `runtimeKey` is the identity the runtime this URL serves was assigned as —
+   * the key the API sends as `x-shogo-runtime-for` (SHO-699). Present only where
+   * the answer is certain: a cloud runtime this API started. A `host`/
+   * `host-tunnel` runtime belongs to a desktop the API did not boot, possibly on
+   * an older release, so it has no key and the API sends none (the runtime's own
+   * guard still applies if that desktop has it).
+   */
+  | { mode: 'k8s'; url: string; runtimeKey?: string }
+  | { mode: 'metal'; url: string; runtimeKey?: string }
   /** A workspace hosted on a paired desktop (SHO-285): its runtime is there. */
-  | { mode: 'host-tunnel'; url: string; instanceId: string }
-  | { mode: 'host'; url: string; runtime: IProjectRuntime }
+  | { mode: 'host-tunnel'; url: string; instanceId: string; runtimeKey?: string }
+  | { mode: 'host'; url: string; runtime: IProjectRuntime; runtimeKey?: string }
 
 /**
  * Retained as a compatibility export for callers that imported the old
@@ -361,7 +370,7 @@ export async function resolveWorkspaceRuntimeUrl(
           .catch(() => {})
       }
     }
-    return { mode: 'metal', url }
+    return { mode: 'metal', url, runtimeKey: workspaceRuntimeKey(workspaceId, opts.anchorProjectId) }
   }
 
   if (process.env.SHOGO_LOCAL_MODE !== 'true' && isKubernetes()) {
@@ -396,7 +405,7 @@ export async function resolveWorkspaceRuntimeUrl(
         // keep-warm is an optimization; never fail resolution on it.
       }
     }
-    return { mode: 'k8s', url }
+    return { mode: 'k8s', url, runtimeKey: workspaceRuntimeKey(workspaceId, opts.anchorProjectId) }
   }
 
   // Host mode.

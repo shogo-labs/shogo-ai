@@ -185,6 +185,33 @@ describe('runtimeFetch', () => {
     expect(await res.text()).toBe('A')
   })
 
+  test('a target that names its runtime is guarded, and corrected on a swap', async () => {
+    runtimes.set('http://shared/', { key: 'ws:proj:b', body: 'B' })
+    runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A' })
+    let resolved = 0
+    const res = await runtimeFetch({
+      // The key comes from the same resolution that produced the URL.
+      resolve: async () => {
+        resolved++
+        return resolved === 1
+          ? { url: 'http://shared/', runtimeKey: 'ws:proj:a' }
+          : { url: 'http://runtime-a/', runtimeKey: 'ws:proj:a' }
+      },
+    })
+    expect(await res.text()).toBe('A')
+    expect(calls[0].header).toBe('ws:proj:a')
+  })
+
+  test('with no key it sends no header and returns what answers (pre-guard target)', async () => {
+    // A desktop-hosted runtime the API did not boot, or a resolver that only
+    // knows a URL: the call must behave exactly as it did before the guard.
+    runtimes.set('http://unknown/', { key: 'ws:proj:b', body: 'B' })
+    const res = await runtimeFetch({ resolve: async () => 'http://unknown/' })
+    expect(await res.text()).toBe('B')
+    expect(calls[0].header).toBeNull()
+    expect(invalidated).toEqual([])
+  })
+
   test('a caller-supplied header cannot override the identity we send', async () => {
     runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A' })
     await runtimeFetch({

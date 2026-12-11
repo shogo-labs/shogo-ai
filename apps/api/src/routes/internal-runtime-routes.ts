@@ -1205,9 +1205,8 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     // meant for; `retryOnMisroute` is off because POST/PUT/DELETE member calls
     // are not idempotent — the caller sees the refusal instead.
     const { runtimeFetch } = await import('../lib/runtime-fetch')
-    const { workspaceSessionRuntimeKey } = await import('../lib/runtime-key')
     const response = await runtimeFetch({
-      runtimeKey: workspaceSessionRuntimeKey(workspaceId),
+      runtimeKey: resolved.runtimeKey,
       logTag: 'WorkspaceMembers',
       retryOnMisroute: false,
       init: { ...init, headers, ...(requestBody ? { body: requestBody } : {}) },

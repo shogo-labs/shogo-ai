@@ -134,9 +134,7 @@ export function runtimeGitHubWorkspace(
 ): GitHubWorkspace {
   const send = async (input: GitHubWorkspaceOpInput) => {
     const { runtimeFetch } = await import('../lib/runtime-fetch');
-    const { projectRuntimeKey } = await import('../lib/runtime-key');
     const response = await runtimeFetch({
-      runtimeKey: projectRuntimeKey(projectId),
       logTag: 'github-workspace',
       retryOnMisroute: false,
       init: {

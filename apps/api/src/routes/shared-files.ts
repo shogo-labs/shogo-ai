@@ -13,7 +13,6 @@ import { isInlinePreviewContentType } from '../lib/shared-file-disposition'
 import { importCloudModule } from '../lib/cloud-import'
 import { isMetalEnabled } from '../lib/metal-eligibility'
 import { runtimeFetch } from '../lib/runtime-fetch'
-import { projectRuntimeKey, workspaceSessionRuntimeKey } from '../lib/runtime-key'
 
 // Kept short: a long in-request retry holds an API slot per download, and a
 // pileup of those under cold starts is what OOM-killed API pods before (see
@@ -249,9 +248,8 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
     for (const shape of shapes) {
       const agentPath = `/agent/workspace/download/${encodeRuntimePath(shape.path)}`
       const agentUrlPath = shape.scope ? `${agentPath}?scope=${shape.scope}` : agentPath
-      const fetchRuntime = (url: string, runtimeToken: string, runtimeKey: string) =>
+      const fetchRuntime = (url: string, runtimeToken: string) =>
         runtimeFetch({
-          runtimeKey,
           logTag: 'shared-files',
           init: {
             method: 'GET',
@@ -274,7 +272,7 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
           if (!projectId) {
             const url = await resolveWorkspaceRuntimeUrl(workspaceId)
             runtimeLabel = url
-            upstream = await fetchRuntime(url, deriveWorkspaceToken(workspaceId), workspaceSessionRuntimeKey(workspaceId))
+            upstream = await fetchRuntime(url, deriveWorkspaceToken(workspaceId))
           } else {
             const resolution = await resolveRuntime(projectId)
             if (!resolution.ok) {
@@ -295,7 +293,7 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
                   method: 'GET',
                   headers: { 'x-runtime-token': runtimeToken, ...rangeHeaders },
                 })
-              : await fetchRuntime(resolution.url, runtimeToken, projectRuntimeKey(projectId))
+              : await fetchRuntime(resolution.url, runtimeToken)
           }
 
           if (upstream.ok) {

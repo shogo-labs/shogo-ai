@@ -166,13 +166,11 @@ export class HeartbeatScheduler extends BaseHeartbeatScheduler {
 
   protected async triggerAgent(projectId: string): Promise<void> {
     try {
-      const { getProjectPodUrl } = await import('./knative-project-manager')
+      const { getProjectPodTarget } = await import('./knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./project-runtime-token')
       const { runtimeFetch } = await import('./runtime-fetch')
-      const { projectRuntimeKey } = await import('./runtime-key')
 
       const response = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'heartbeat/trigger',
         init: {
           method: 'POST',
@@ -184,7 +182,10 @@ export class HeartbeatScheduler extends BaseHeartbeatScheduler {
           body: JSON.stringify({ projectId }),
           signal: AbortSignal.timeout(TRIGGER_TIMEOUT_MS),
         },
-        resolve: async () => `${await getProjectPodUrl(projectId)}/agent/heartbeat/trigger`,
+        resolve: async () => {
+          const resolved = await getProjectPodTarget(projectId)
+          return { url: `${resolved.url}/agent/heartbeat/trigger`, runtimeKey: resolved.runtimeKey }
+        },
       })
 
       if (!response.ok) {

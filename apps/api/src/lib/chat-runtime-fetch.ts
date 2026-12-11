@@ -12,7 +12,6 @@ import { isMetalEnabled } from './metal-eligibility'
 import { resolveWorkspaceRuntimeUrl } from './resolve-workspace-runtime-url'
 import { deriveWorkspaceRuntimeToken } from './workspace-runtime-token'
 import { runtimeFetch } from './runtime-fetch'
-import { projectRuntimeKey, workspaceSessionRuntimeKey } from './runtime-key'
 
 const isKubernetes = () => !!process.env.KUBERNETES_SERVICE_HOST
 
@@ -76,28 +75,32 @@ export async function fetchFromProjectRuntime(
     background?: boolean
   } = {},
 ): Promise<Response> {
-  const resolveBase = async (): Promise<string> => {
-    if (opts.resolveUrl) return opts.resolveUrl(projectId)
+  // The key comes from the resolution that produced the URL. A `resolveUrl` seam
+  // (a caller's own wake handling) answers with a URL only, and a desktop-hosted
+  // runtime has no key — both simply leave the guard off.
+  const resolveBase = async (): Promise<{ url: string; runtimeKey?: string }> => {
+    if (opts.resolveUrl) return { url: await opts.resolveUrl(projectId) }
     const { resolveProjectPodUrl } = await import('./resolve-pod-url')
     const runtimeManager = await runtimeManagerFor(opts)
-    return (
-      await resolveProjectPodUrl(projectId, {
-        logTag: 'ChatRuntimeFetch',
-        runtimeManager,
-        ...(opts.background ? { background: true } : {}),
-      })
-    ).url
+    const resolved = await resolveProjectPodUrl(projectId, {
+      logTag: 'ChatRuntimeFetch',
+      runtimeManager,
+      ...(opts.background ? { background: true } : {}),
+    })
+    return { url: resolved.url, runtimeKey: resolved.runtimeKey }
   }
   const { deriveProjectRuntimeToken } = await import('./project-runtime-token')
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   headers.set('x-runtime-token', await deriveProjectRuntimeToken(projectId))
   return runtimeFetch({
-    runtimeKey: projectRuntimeKey(projectId),
     logTag: 'ChatRuntimeFetch',
     init: { ...init, headers },
     // Re-resolve on a misroute: the runtime that answered was not this project's.
-    resolve: async () => `${await resolveBase()}${path}`,
+    resolve: async () => {
+      const base = await resolveBase()
+      return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey }
+    },
   })
 }
 
@@ -114,7 +117,7 @@ export async function fetchFromWorkspaceRuntime(
   extra?: WorkspaceRuntimeExtra,
   opts: { runtimeManager?: IRuntimeManager; alwaysEnabled?: boolean } = {},
 ): Promise<Response> {
-  const resolveBase = async (): Promise<string> => {
+  const resolveBase = async (): Promise<{ url: string; runtimeKey?: string }> => {
     const runtimeManager = await runtimeManagerFor(opts)
     const resolved = await resolveWorkspaceRuntimeUrl(workspaceId, {
       attachedProjectIds: runtimeMembers(attachedProjectIds),
@@ -123,7 +126,7 @@ export async function fetchFromWorkspaceRuntime(
       alwaysEnabled: opts.alwaysEnabled,
       ...extra,
     })
-    return resolved.url
+    return { url: resolved.url, runtimeKey: resolved.runtimeKey }
   }
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
@@ -133,10 +136,12 @@ export async function fetchFromWorkspaceRuntime(
   const deadline = Date.now() + RUNTIME_NOT_READY_MAX_WAIT_MS
   for (;;) {
     const response = await runtimeFetch({
-      runtimeKey: workspaceSessionRuntimeKey(workspaceId),
       logTag: 'WorkspaceRuntime',
       init: { ...init, headers },
-      resolve: async () => `${await resolveBase()}${path}`,
+      resolve: async () => {
+        const base = await resolveBase()
+        return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey }
+      },
     })
     if (!retryable || Date.now() >= deadline || !(await isRuntimeNotReady(response))) return response
     await response.body?.cancel().catch(() => {})

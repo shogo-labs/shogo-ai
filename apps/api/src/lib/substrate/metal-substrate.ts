@@ -14,16 +14,16 @@
 
 import type { ProjectSubstrate, PublishOpts, PublishResult, ResizeOutcome, Resources, RuntimeStatus, RuntimeSummary, WakeOpts } from './types'
 import { SubstrateUnsupportedError as OpUnsupportedError } from './types'
-import { getMetalWarmPoolController, workspaceRuntimeKey, type StopResult } from '../metal-warm-pool-controller'
+import { getMetalWarmPoolController, type StopResult } from '../metal-warm-pool-controller'
+import { projectRuntimeKey as projectKey } from '../runtime-key'
 
 /**
  * A project's live runtime on metal is its anchored workspace runtime
  * (`ws:proj:<id>`), not the bare project id. Lifecycle calls must address that
- * key or the host treats the project as absent.
+ * key or the host treats the project as absent. Re-exported from the one
+ * definition in `../runtime-key`.
  */
-export function projectRuntimeKey(projectId: string): string {
-  return workspaceRuntimeKey('', projectId)
-}
+export { projectRuntimeKey } from '../runtime-key'
 
 /** The slice of MetalWarmPoolController this substrate needs (DI seam for tests). */
 export interface MetalBackend {
@@ -90,7 +90,7 @@ export class MetalSubstrate implements ProjectSubstrate {
   }
 
   async getStatus(projectId: string): Promise<RuntimeStatus> {
-    return this.backend.getProjectStatus(projectRuntimeKey(projectId))
+    return this.backend.getProjectStatus(projectKey(projectId))
   }
 
   async wake(projectId: string): Promise<{ ready: boolean; url?: string }> {
@@ -110,13 +110,13 @@ export class MetalSubstrate implements ProjectSubstrate {
 
   /** `stop`, reporting whether the host suspended it or refused (busy turn). */
   async suspend(projectId: string): Promise<StopResult> {
-    return this.backend.stopProject(projectRuntimeKey(projectId))
+    return this.backend.stopProject(projectKey(projectId))
   }
 
   async destroy(projectId: string): Promise<void> {
     // The bare key covers runtimes booted before the workspace-runtime cutover.
     await Promise.all([
-      this.backend.destroyProject(projectRuntimeKey(projectId)),
+      this.backend.destroyProject(projectKey(projectId)),
       this.backend.destroyProject(projectId),
     ])
   }
@@ -129,7 +129,7 @@ export class MetalSubstrate implements ProjectSubstrate {
     // Firecracker can't hot-change vCPU/RAM: the controller pushes the always-on
     // flag live to the owning host and the new size lands on the next cold
     // boot/resume (the assign env, derived from the tier, is re-read then).
-    return this.backend.resizeProject(projectRuntimeKey(projectId), {
+    return this.backend.resizeProject(projectKey(projectId), {
       cpu: resources.cpu,
       memory: resources.memory,
       disk: resources.disk,

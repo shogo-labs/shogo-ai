@@ -133,10 +133,8 @@ export async function pushExposedPorts(projectId: string, ports: number[]): Prom
     const { resolveProjectPodUrl } = await import('./resolve-pod-url')
     const { deriveProjectRuntimeToken } = await import('./project-runtime-token')
     const { runtimeFetch } = await import('./runtime-fetch')
-    const { projectRuntimeKey } = await import('./runtime-key')
     const token = await deriveProjectRuntimeToken(projectId)
     await runtimeFetch({
-      runtimeKey: projectRuntimeKey(projectId),
       logTag: 'ports/allowlist',
       retryOnMisroute: false,
       init: {
@@ -145,14 +143,17 @@ export async function pushExposedPorts(projectId: string, ports: number[]): Prom
         body: JSON.stringify({ ports }),
         signal: AbortSignal.timeout(3000),
       },
-      resolve: async () =>
-        `${(
-          await resolveProjectPodUrl(projectId, {
-            logTag: 'ports/allowlist',
-            metalWaitMs: 1500,
-            metalRetryDelayMs: 400,
-          })
-        ).url.replace(/\/+$/, '')}/agent/ports/allowlist`,
+      resolve: async () => {
+        const resolved = await resolveProjectPodUrl(projectId, {
+          logTag: 'ports/allowlist',
+          metalWaitMs: 1500,
+          metalRetryDelayMs: 400,
+        })
+        return {
+          url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/allowlist`,
+          runtimeKey: resolved.runtimeKey,
+        }
+      },
     })
   } catch (err: any) {
     console.warn(`[ports] allowlist push for ${projectId} skipped:`, err?.message ?? err)

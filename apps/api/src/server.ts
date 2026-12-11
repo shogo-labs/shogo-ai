@@ -2433,7 +2433,12 @@ const WAKE_RESPONSE_HEADERS = {
 // preview-router Worker proxy straight to the box" instead of holding its own
 // loading interstitial. The api pod reaches this url the same way it does for
 // assign/agent-proxy (metal's public DNAT port), so the probe path is proven.
-async function probeMetalPreviewReady(projectId: string, baseUrl: string, timeoutMs: number): Promise<boolean> {
+async function probeMetalPreviewReady(
+  projectId: string,
+  baseUrl: string,
+  timeoutMs: number,
+  runtimeKey?: string,
+): Promise<boolean> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
@@ -2441,9 +2446,8 @@ async function probeMetalPreviewReady(projectId: string, baseUrl: string, timeou
     // WRONG runtime is what tells the preview Worker it may proxy a visitor
     // straight to that box, so a misrouted probe must read as "not ready".
     const { runtimeFetch } = await import('./lib/runtime-fetch')
-    const { projectRuntimeKey } = await import('./lib/runtime-key')
     const resp = await runtimeFetch({
-      runtimeKey: projectRuntimeKey(projectId),
+      runtimeKey,
       logTag: 'preview/status',
       retryOnMisroute: false,
       init: {
@@ -2606,7 +2610,7 @@ app.get('/api/preview/:projectId/wake', async (c) => {
         })
         if (resolved.mode === 'metal') {
           rememberMetalPreviewRegion(projectId)
-          const ready = await probeMetalPreviewReady(projectId, resolved.url, 4000)
+          const ready = await probeMetalPreviewReady(projectId, resolved.url, 4000, resolved.runtimeKey)
           return c.json({ ready, url: resolved.url }, 200, WAKE_RESPONSE_HEADERS)
         }
         // Drain cutover yielded a LIVE Knative pod — Kourier can serve it, so
@@ -2720,7 +2724,6 @@ const previewRenderHandler = async (c: any) => {
 
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     const { runtimeFetch } = await import('./lib/runtime-fetch')
-    const { projectRuntimeKey } = await import('./lib/runtime-key')
 
     const prefix = `/api/preview/${projectId}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
@@ -2746,7 +2749,6 @@ const previewRenderHandler = async (c: any) => {
     let resp: Response
     try {
       resp = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'preview/render',
         resolve: async () => {
           const resolved = await resolveProjectPodUrl(projectId, {
@@ -2754,7 +2756,10 @@ const previewRenderHandler = async (c: any) => {
             metalWaitMs: 8000,
             metalRetryDelayMs: 1000,
           })
-          return `${resolved.url.replace(/\/+$/, '')}${path}${search}`
+          return {
+            url: `${resolved.url.replace(/\/+$/, '')}${path}${search}`,
+            runtimeKey: resolved.runtimeKey,
+          }
         },
         init,
       })
@@ -2836,7 +2841,6 @@ const previewPortRenderHandler = async (c: any) => {
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
     const { runtimeFetch } = await import('./lib/runtime-fetch')
-    const { projectRuntimeKey } = await import('./lib/runtime-key')
 
     const prefix = `/api/preview/${projectId}/ports/${port}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
@@ -2856,7 +2860,6 @@ const previewPortRenderHandler = async (c: any) => {
     let resp: Response
     try {
       resp = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'preview/port-render',
         resolve: async () => {
           const resolved = await resolveProjectPodUrl(projectId, {
@@ -2864,7 +2867,10 @@ const previewPortRenderHandler = async (c: any) => {
             metalWaitMs: 8000,
             metalRetryDelayMs: 1000,
           })
-          return `${resolved.url.replace(/\/+$/, '')}/agent/ports/${port}/http${path}${search}`
+          return {
+            url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/${port}/http${path}${search}`,
+            runtimeKey: resolved.runtimeKey,
+          }
         },
         init,
       })
@@ -3226,9 +3232,7 @@ app.get('/api/projects/:projectId/preview/metro', async (c) => {
     try {
       const { getProjectPodUrl } = await import('./lib/knative-project-manager')
       const { runtimeFetch } = await import('./lib/runtime-fetch')
-      const { projectRuntimeKey } = await import('./lib/runtime-key')
       const response = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'preview/metro',
         init: { method: 'GET' },
         resolve: async () => `${await getProjectPodUrl(projectId)}/preview/metro`,
@@ -3298,9 +3302,7 @@ app.post('/api/projects/:projectId/runtime/restart', async (c) => {
       console.log(`[Runtime Restart] Proxying to runtime pod: ${podUrl}/preview/restart`)
       
       const { runtimeFetch } = await import('./lib/runtime-fetch')
-      const { projectRuntimeKey } = await import('./lib/runtime-key')
       const response = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'preview/restart',
         init: {
           method: 'POST',
@@ -5113,13 +5115,13 @@ app.get('/api/projects/:projectId/ports/listening', async (c) => {
     const resolved = await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })
     const token = await deriveProjectRuntimeToken(projectId, { workspaceId })
     const { runtimeFetch } = await import('./lib/runtime-fetch')
-    const { projectRuntimeKey } = await import('./lib/runtime-key')
     const resp = await runtimeFetch({
-      runtimeKey: projectRuntimeKey(projectId),
       logTag: 'ports/listening',
       init: { headers: { 'x-runtime-token': token }, signal: AbortSignal.timeout(4000) },
-      resolve: async () =>
-        `${(await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })).url.replace(/\/+$/, '')}/agent/ports/listening`,
+      resolve: async () => {
+        const resolved = await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })
+        return { url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/listening`, runtimeKey: resolved.runtimeKey }
+      },
     })
     if (!resp.ok) return c.json({ ports: [] })
     return c.json(await resp.json())
@@ -5156,14 +5158,12 @@ app.get('/api/projects/:projectId/files', async (c) => {
     try {
       const { getProjectPodUrl } = await import('./lib/knative-project-manager')
       const { runtimeFetch } = await import('./lib/runtime-fetch')
-      const { projectRuntimeKey } = await import('./lib/runtime-key')
       const podUrl = await getProjectPodUrl(projectId)
       const targetUrl = `${podUrl}/files`
       
       console.log(`[FilesProxy] Proxying file list to ${targetUrl}`)
       
       const response = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'files/list',
         resolve: async () => `${await getProjectPodUrl(projectId)}/files`,
       })
@@ -5205,14 +5205,12 @@ app.get('/api/projects/:projectId/files/*', async (c) => {
     try {
       const { getProjectPodUrl } = await import('./lib/knative-project-manager')
       const { runtimeFetch } = await import('./lib/runtime-fetch')
-      const { projectRuntimeKey } = await import('./lib/runtime-key')
       const podUrl = await getProjectPodUrl(projectId)
       const targetUrl = `${podUrl}/files/${filePath}`
       
       console.log(`[FilesProxy] Proxying file read to ${targetUrl}`)
       
       const response = await runtimeFetch({
-        runtimeKey: projectRuntimeKey(projectId),
         logTag: 'files/read',
         resolve: async () => `${await getProjectPodUrl(projectId)}/files/${filePath}`,
       })
@@ -6967,9 +6965,7 @@ app.post('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   try {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
     const { runtimeFetch } = await import('./lib/runtime-fetch')
-    const { projectRuntimeKey } = await import('./lib/runtime-key')
     const resp = await runtimeFetch({
-      runtimeKey: projectRuntimeKey(projectId),
       logTag: 'tool-mocks',
       init: {
         method: 'POST',
@@ -7005,9 +7001,7 @@ app.delete('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   try {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
     const { runtimeFetch } = await import('./lib/runtime-fetch')
-    const { projectRuntimeKey } = await import('./lib/runtime-key')
     const resp = await runtimeFetch({
-      runtimeKey: projectRuntimeKey(projectId),
       logTag: 'tool-mocks',
       init: {
         method: 'DELETE',
