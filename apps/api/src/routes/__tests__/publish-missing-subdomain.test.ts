@@ -207,6 +207,7 @@ mock.module('../../services/published-ops.service', () => ({
 mock.module('../../services/publish-git.service', () => ({
   flushGitSync: async () => ({}),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({
   recordCheckpointForCommit: async () => {},

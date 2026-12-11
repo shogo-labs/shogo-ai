@@ -804,6 +804,33 @@ describe('suppressProjectArchive', () => {
     await sync.flushAndShutdown({ timeoutMs: 5000, forceProjectArchive: true })
     expect(s3Store.has('test-bucket/test-prefix/project-src.tar.gz')).toBe(true)
   })
+
+  // SHO-707 §A: the publish asks for this before the revision rolls. The archive
+  // is the published pod's fallback hydrate path, so it has to be writable
+  // mid-session — and it must leave the periodic sync/watcher running, unlike
+  // flushAndShutdown.
+  test('uploadProjectArchiveNow() writes Layer 2 from a suppressed git_only session and reports it', async () => {
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+
+    const result = await sync.uploadProjectArchiveNow()
+
+    expect(result.written).toBe(true)
+    expect(result.bytes).toBeGreaterThan(0)
+    expect(s3Store.has('test-bucket/test-prefix/project-src.tar.gz')).toBe(true)
+    expect(sync.isProjectArchiveSuppressed()).toBe(true)
+  })
+
+  test('uploadProjectArchiveNow() is a no-op while an upload is in flight', async () => {
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+    ;(sync as any).isUploading = true
+
+    const result = await sync.uploadProjectArchiveNow()
+
+    expect(result).toEqual({ written: false, bytes: 0, reason: 'upload-in-flight' })
+    expect(s3Store.has('test-bucket/test-prefix/project-src.tar.gz')).toBe(false)
+  })
 })
 
 // ---------------------------------------------------------------------------

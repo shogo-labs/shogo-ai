@@ -508,13 +508,23 @@ resource "cloudflare_worker_script" "subdomain_router" {
     const ORIGIN_BASE = '${local.par_base_url}'.replace(/\/+$/, '');
 
     function buildOriginUrl(subdomain, requestPath) {
-      // Ensure path starts with exactly one '/' (no leading-slash
-      // duplication, no missing slash if the URL is malformed).
-      const cleanPath =
-        requestPath === '' || requestPath === '/'
-          ? '/' + subdomain + '/index.html'
-          : '/' + subdomain + (requestPath.startsWith('/') ? '' : '/') + requestPath;
-      return ORIGIN_BASE + cleanPath;
+      const path = requestPath === '' || requestPath.charAt(0) !== '/' ? '/' + requestPath : requestPath;
+      // A folder URL is served by the `index.html` OBJECT inside it: Object
+      // Storage has no directory index, so `/library/` used to fetch the object
+      // `library/` (which does not exist) and 404 (SHO-707 §B). `/` and `''`
+      // already resolved to `index.html`; every other folder now does too.
+      const objectPath = path.charAt(path.length - 1) === '/' ? path + 'index.html' : path;
+      return ORIGIN_BASE + '/' + subdomain + objectPath;
+    }
+
+    // `/library` (no trailing slash, no file extension) is a folder: the object
+    // that answers it is `/library/index.html`. Cloudflare Pages redirects such a
+    // URL to `/library/` so relative links and canonical URLs keep working; we do
+    // the same (308 keeps the method and the query string).
+    function isFolderRequestPath(p) {
+      if (p === '/' || p.charAt(p.length - 1) === '/') return false;
+      const lastSegment = p.slice(p.lastIndexOf('/') + 1);
+      return lastSegment.indexOf('.') === -1;
     }
 
     const PUBLISH_DOMAIN = '${var.publish_domain}';
@@ -1234,7 +1244,11 @@ resource "cloudflare_worker_script" "subdomain_router" {
               const backendReq = new Request(backendUrl, request);
               // Drop any copy the visitor sent, then stamp this Worker's own.
               applyApiHeaders(env, backendReq.headers);
-              backendReq.headers.set('X-Forwarded-Host', subdomain + '.' + PUBLISH_DOMAIN);
+              // The host the VISITOR used, not always the platform subdomain: a
+              // site on a custom domain signs users in through its own origin, so
+              // stamping `<sub>.shogo.one` bounced them off the domain they came
+              // from (SHO-707 §B). The Knative branch below already does this.
+              backendReq.headers.set('X-Forwarded-Host', customHost || (subdomain + '.' + PUBLISH_DOMAIN));
               backendReq.headers.set('X-Forwarded-Proto', 'https');
               return fetch(backendReq);
             }
@@ -1274,6 +1288,22 @@ resource "cloudflare_worker_script" "subdomain_router" {
           isDocumentRequest(request, url) &&
           !isServerPath(url.pathname, declared)
         ) {
+          // `/library` with no trailing slash: if the folder's index exists, send
+          // the visitor to `/library/` (what Cloudflare Pages does), so the same
+          // site keeps one canonical URL per page and this Worker keeps serving
+          // the same bytes it would for `/library/` (SHO-707 §B).
+          if (isFolderRequestPath(url.pathname)) {
+            const folderProbe = await fetch(buildOriginUrl(subdomain, url.pathname + '/'), {
+              headers: { 'User-Agent': 'Cloudflare-Worker' },
+            });
+            await folderProbe.body?.cancel();
+            if (folderProbe.ok) {
+              return new Response(null, {
+                status: 308,
+                headers: { Location: url.pathname + '/' + url.search },
+              });
+            }
+          }
           // A site whose build ships its own 404 page answers a real miss with
           // that page and a 404 status. That is what a static build (Astro,
           // Eleventy) means by "not found"; the SPA index would claim every URL

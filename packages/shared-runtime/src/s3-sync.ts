@@ -1438,12 +1438,14 @@ export class S3Sync {
     )
   }
 
-  private async uploadProjectArchive(forceWriteWhenSuppressed: boolean = false): Promise<void> {
+  private async uploadProjectArchive(
+    forceWriteWhenSuppressed: boolean = false,
+  ): Promise<{ written: boolean; bytes: number; reason?: string }> {
     if (this.suppressProjectArchive && !forceWriteWhenSuppressed) {
       // Honor the suppress flag: agent-runtime is in git_only mode and
       // owns Layer 2 via GitWorkspaceSync. No-op on every path that
       // would otherwise re-tar + PUT.
-      return
+      return { written: false, bytes: 0, reason: 'suppressed' }
     }
     const startTime = Date.now()
     const tempArchive = join('/tmp', `project-${this.config.prefix}-src-upload.tar.gz`)
@@ -1462,7 +1464,7 @@ export class S3Sync {
 
     if (filesToInclude.length === 0) {
       console.log(`[S3Sync] No project files to include after filtering`)
-      return
+      return { written: false, bytes: 0, reason: 'no-files' }
     }
 
     // Clear pending uploads before archiving
@@ -1480,7 +1482,9 @@ export class S3Sync {
     if (archiveHash === this.lastUploadHash) {
       console.log(`[S3Sync] Project archive unchanged (hash=${archiveHash.slice(0, 12)}), skipping upload`)
       await unlink(tempArchive).catch(() => {})
-      return
+      // "Unchanged" is only reachable after this instance uploaded these exact
+      // bytes, so the store already holds this content.
+      return { written: true, bytes: archiveSize, reason: 'unchanged' }
     }
 
     // Check storage quota before uploading
@@ -1488,7 +1492,7 @@ export class S3Sync {
     if (quotaBytes > 0 && archiveSize > quotaBytes) {
       console.warn(`[S3Sync] Archive size (${this.formatBytes(archiveSize)}) exceeds storage quota (${this.formatBytes(quotaBytes)}), skipping upload`)
       await unlink(tempArchive).catch(() => {})
-      return
+      return { written: false, bytes: archiveSize, reason: 'quota' }
     }
 
     // Upload to S3
@@ -1499,7 +1503,7 @@ export class S3Sync {
       // Refused or lost a race: the stored archive is untouched, and we must not
       // remember this content as uploaded or the next tick would skip retrying.
       await unlink(tempArchive).catch(() => {})
-      return
+      return { written: false, bytes: archiveSize, reason: outcome }
     }
 
     const uploadTime = Date.now() - uploadStart
@@ -1511,6 +1515,37 @@ export class S3Sync {
 
     this.stats.uploaded = filesToInclude.length
     this.stats.archiveSize = archiveSize
+    return { written: true, bytes: archiveSize }
+  }
+
+  /**
+   * Force a fresh Layer 2 (`project-src.tar.gz`) write from the live workspace,
+   * even when the session suppresses it (`git_only`).
+   *
+   * The publish flow calls this through `/agent/git-flush` before the revision
+   * rolls: the archive is the published pod's *fallback* hydrate path, so if it
+   * is older than the commit being published, a pod that falls back serves the
+   * source of the previous publish — silently (SHO-707 §A). Unlike
+   * `flushAndShutdown` this leaves the watcher and the periodic sync running.
+   *
+   * Returns what happened so the caller can report (and fail loudly on) an
+   * archive it did not write.
+   */
+  async uploadProjectArchiveNow(): Promise<{ written: boolean; bytes: number; reason?: string }> {
+    if (this.isUploading) {
+      return { written: false, bytes: 0, reason: 'upload-in-flight' }
+    }
+    this.isUploading = true
+    try {
+      return await this.uploadProjectArchive(true)
+    } catch (error: any) {
+      const msg = `project archive upload failed: ${error?.message ?? error}`
+      console.error(`[S3Sync] ${msg}`)
+      this.stats.errors.push(msg)
+      return { written: false, bytes: 0, reason: 'error' }
+    } finally {
+      this.isUploading = false
+    }
   }
 
   /**
