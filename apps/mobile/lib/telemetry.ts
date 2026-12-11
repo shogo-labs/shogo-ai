@@ -6,7 +6,7 @@
  * Importing `@sentry/react-native` used to put its whole module graph in the
  * eager bundle — core, browser, conventions, replay and feedback, ~1.5 MB of a
  * 9.3 MB `__common` — even though nothing on the first screen reports to it.
- * The SDK is imported on demand instead, one idle window into the boot, and a
+ * The SDK is imported on demand instead, once the first screen has painted, and a
  * call made before it arrives is buffered and replayed, so an early failure is
  * still reported rather than lost.
  *
@@ -15,6 +15,7 @@
 import { Platform } from 'react-native'
 import { getActiveEnvKey, telemetryEnvFor } from './env-override'
 import { getRuntimeAppEnv } from './runtime-env'
+import { afterFirstPaint } from './first-paint'
 import {
   currentDeviceProfile,
   isDeliberateTelemetry,
@@ -93,9 +94,55 @@ function run(task: Deferred): void {
 }
 
 /**
- * Starts the SDK. Called from the root layout one idle window into the boot, so
- * it never competes with the message list for the connection or the main
- * thread — and a screen that is not the chat (sign-in) still gets it.
+ * How long a screen that never marks first paint (sign-in, onboarding, an
+ * error page) waits before the SDK loads anyway.
+ */
+export const TELEMETRY_BACKSTOP_MS = 10_000
+
+/**
+ * Loads the SDK behind the first screen (SHO-717).
+ *
+ * An idle callback scheduled at module scope is not "behind the boot": the
+ * browser's first idle window opens the moment `__common` has run, before the
+ * session is known and before the router asks for the screen's own chunk. The
+ * ~1.6 MB SDK chunk went out first and the 25 KB `[conversationId]` chunk
+ * queued behind it, so a cold channel open sat blank for seconds longer. It
+ * now waits for the first painted screen (then one idle window), with a
+ * backstop for screens that never mark one. Returns a cancel function.
+ */
+export function loadTelemetryAfterFirstPaint(
+  backstopMs: number = TELEMETRY_BACKSTOP_MS,
+  idle: (cb: () => void) => void = whenIdle,
+): () => void {
+  let settled = false
+  let cancelPaint: () => void = () => {}
+  const start = () => {
+    if (settled) return
+    settled = true
+    clearTimeout(backstop)
+    cancelPaint()
+    idle(() => void loadTelemetry())
+  }
+  const backstop = setTimeout(start, backstopMs)
+  cancelPaint = afterFirstPaint(start)
+  return () => {
+    settled = true
+    clearTimeout(backstop)
+    cancelPaint()
+  }
+}
+
+function whenIdle(cb: () => void): void {
+  const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void })
+    .requestIdleCallback
+  if (typeof ric === 'function') ric(cb, { timeout: 2_000 })
+  else setTimeout(cb, 0)
+}
+
+/**
+ * Starts the SDK. The root layout calls it through
+ * `loadTelemetryAfterFirstPaint`, so it never competes with the screen a
+ * person is waiting for; calling it directly loads at once.
  */
 export function loadTelemetry(): Promise<void> {
   if (loading) return loading

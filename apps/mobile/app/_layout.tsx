@@ -34,7 +34,7 @@ import { AccentThemeProvider } from "../contexts/accent-theme";
 import { AppearanceProvider } from "../contexts/appearance";
 import { BuddyLookProvider } from "../contexts/buddy-look";
 import { RootErrorBoundary } from "../components/RootErrorBoundary";
-import { loadTelemetry } from "../lib/telemetry";
+import { loadTelemetryAfterFirstPaint } from "../lib/telemetry";
 import { ShareFileHost } from "../components/chat/share-file-context";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { LocalApiStatusBanner } from "../components/LocalApiStatusBanner";
@@ -222,18 +222,11 @@ function RootLayoutInner() {
   );
 }
 
-// The error reporter is ~1.5 MB and nothing on the first screen writes to it,
-// so it loads in the boot's first idle window instead of ahead of the message
-// list (SHO-705 §D). Whatever fails before then is buffered and replayed.
-const idle: (cb: () => void) => void =
-  typeof (globalThis as { requestIdleCallback?: (cb: () => void) => void }).requestIdleCallback === "function"
-    ? (cb) => (globalThis as { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(cb)
-    : (cb) => {
-        setTimeout(cb, 2000);
-      };
-idle(() => {
-  void loadTelemetry();
-});
+// The error reporter is ~1.6 MB and nothing on the first screen writes to it,
+// so it loads once that screen has painted, not in the boot's first idle window
+// (where it went out ahead of the screen's own route chunk — SHO-717).
+// Whatever fails before then is buffered and replayed.
+loadTelemetryAfterFirstPaint();
 
 function RootLayout() {
   return (
