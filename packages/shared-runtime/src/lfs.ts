@@ -1028,6 +1028,7 @@ export async function lfsPushAll(cfg: LfsRemoteConfig): Promise<boolean> {
 /** Why an LFS push failed. Carried in the export's 503 body and in the logs. */
 export type LfsFailureReason =
   | 'auth'
+  | 'gone'
   | 'timeout'
   | 'missing-objects'
   | 'network'
@@ -1072,6 +1073,14 @@ export function classifyLfsFailure(stderr: string, status?: number): LfsFailureR
   ) {
     return 'repo-corrupt'
   }
+  // The project (or workspace) this runtime was issued for is deleted: the API
+  // answers 410 `project deleted` for a verified runtime token with no row. It
+  // is NOT an auth failure — the credential is fine and the project is gone —
+  // and retrying cannot fix it. Classifying it as `auth` is what made a deleted
+  // project's hourly LFS push read as a credential problem for 14 days
+  // (SHO-554). Checked before the generic auth match, which also matches
+  // "Authentication required" in a session-auth 401.
+  if (status === 410 || /project[_ ]gone|project deleted/i.test(s)) return 'gone'
   if (/Unable to (find source for object|stat local media path)|missing object|object does not exist|No such file or directory/i.test(s)) {
     return 'missing-objects'
   }

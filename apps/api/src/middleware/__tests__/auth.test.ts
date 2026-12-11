@@ -282,12 +282,27 @@ describe('authMiddleware — runtime-token path', () => {
     expect(c.get('auth').isAuthenticated).toBe(false)
   })
 
-  it('falls through when project is not found', async () => {
+  it('answers 410 project_gone when the token verifies but its project row is gone (SHO-554)', async () => {
     verifyRuntimeTokenImpl = () => ({ ok: true, projectId: 'nope' })
     projectFindUniqueImpl = async () => null
     const c = makeContext({ headers: { 'x-runtime-token': 'rt_v1_a' } })
-    await authMiddleware(c, next)
-    expect(c.get('auth').isAuthenticated).toBe(false)
+    const res: any = await authMiddleware(c, next)
+    expect(nextCalled).toBe(0)
+    // Never falls through to session auth: the HMAC proves the id was issued.
+    expect(c.get('auth')).toBeUndefined()
+    expect(res.status).toBe(410)
+    expect(res.body.error.code).toBe('project_gone')
+  })
+
+  it('a ws:/published: scope is a runtime key, not a projects.id — still falls through', async () => {
+    // These can never be a `projects.id`, so a miss says nothing about deletion.
+    for (const projectId of ['ws:workspace-1', 'published:proj-1']) {
+      verifyRuntimeTokenImpl = () => ({ ok: true, projectId })
+      projectFindUniqueImpl = async () => null
+      const c = makeContext({ headers: { 'x-runtime-token': 'rt_v1_ws' } })
+      await authMiddleware(c, next)
+      expect(c.get('auth').isAuthenticated).toBe(false)
+    }
   })
 
   it('warns and falls through when project has no resolvable owner', async () => {
