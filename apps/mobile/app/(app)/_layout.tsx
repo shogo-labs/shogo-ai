@@ -34,6 +34,7 @@ import {
   usePlatformConfig,
 } from "../../lib/platform-config";
 import { api, API_URL, createHttpClient } from "../../lib/api";
+import { afterFirstPaint } from "../../lib/first-paint";
 import {
   discardPendingSignupAttribution,
   flushFunnelClaim,
@@ -463,13 +464,16 @@ function AppLayoutInner() {
       known = ids;
     });
     const refresh = (sync = false) => refreshCloudWorkspaces(API_URL!, { sync });
-    void refresh();
+    // The cloud workspace list feeds the switcher, not the message list: ask
+    // for it once the first screen has painted (SHO-705).
+    const stopFirstRefresh = afterFirstPaint(() => void refresh());
     const timer = setInterval(() => void refresh(), 5 * 60_000);
     const onFocus = () => void refresh(true);
     // `window` exists on native but has no `addEventListener`.
     const hasWindowEvents = typeof window !== "undefined" && typeof window.addEventListener === "function";
     if (hasWindowEvents) window.addEventListener("focus", onFocus);
     return () => {
+      stopFirstRefresh();
       unsubscribe();
       clearInterval(timer);
       if (hasWindowEvents) window.removeEventListener("focus", onFocus);
