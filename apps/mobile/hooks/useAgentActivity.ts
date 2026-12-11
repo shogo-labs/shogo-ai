@@ -24,6 +24,7 @@ import { useDomainHttp, useNotificationCollection, useProjectCollection } from '
 import { api, type ActiveChatTurn, type AgentTask } from '../lib/api'
 import { activityPollMs, ACTIVITY_WATCHING_POLL_MS } from '../lib/activity-cadence'
 import { workspaceActivity } from '../lib/workspace-activity'
+import { useFirstPaint } from '../lib/first-paint'
 import { agentTaskEvents } from '../lib/agent-task-events'
 import { notificationEvents } from '../lib/notification-events'
 import { useChatTurnEvents } from './useChatTurnEvents'
@@ -67,6 +68,13 @@ export interface AgentActivityOptions {
    * off screen, and 60 s plus the realtime edge is enough (SHO-602).
    */
   watchRunning?: boolean
+  /**
+   * A surface that decorates the screen (a badge, a banner, the glance
+   * publisher) instead of being it. Its first read waits for first paint, so a
+   * cold boot's connection budget goes to the message list rather than to a
+   * badge nobody is looking at yet (SHO-705 AC3).
+   */
+  afterFirstPaint?: boolean
 }
 
 export interface AgentActivity {
@@ -90,7 +98,11 @@ export function isTaskFailed(task: Pick<AgentTask, 'status'>): boolean {
   return task.status === 'failed' || task.status === 'cancelled'
 }
 
-export function useAgentActivity({ polling = false, light = false, watchRunning = false }: AgentActivityOptions = {}): AgentActivity {
+export function useAgentActivity({ polling = false, light = false, watchRunning = false, afterFirstPaint: defer = false }: AgentActivityOptions = {}): AgentActivity {
+  // A decorating surface's first read is not part of the screen a person is
+  // waiting for (SHO-705 AC3).
+  const painted = useFirstPaint()
+  const waitingForPaint = defer && !painted
   // The domain client, so the task list and the workspace's activity follow the
   // workspace in view — including a paired computer's own workspace (SHO-108).
   const http = useDomainHttp()
@@ -183,6 +195,9 @@ export function useAgentActivity({ polling = false, light = false, watchRunning 
   const failed = useMemo(() => tasks.filter(isTaskFailed), [tasks])
 
   useEffect(() => {
+    // A surface that only decorates the screen does not compete with the
+    // message list for the boot's connections (SHO-705 AC3).
+    if (waitingForPaint) return
     let live = true
     let appState = AppState.currentState
     let pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -255,7 +270,7 @@ export function useAgentActivity({ polling = false, light = false, watchRunning 
       unsubscribeNotifications()
       appStateSubscription.remove()
     }
-  }, [load, light, notifications, polling])
+  }, [load, light, notifications, polling, waitingForPaint])
 
   // A turn edge off the realtime connection is what makes a run appear and
   // clear on this screen between two slow polls (SHO-602).

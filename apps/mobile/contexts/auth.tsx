@@ -20,10 +20,14 @@ import { clearWorkspaceChatsCache } from '../lib/workspace-chats-cache'
 import { clearChatPanelMessageCache } from '../lib/chat-panel-message-cache'
 import { clearAuthSessionCache, readCachedAuthUser, rememberAuthUser } from '../lib/auth-session-cache'
 import { clearProjectsCache } from '../lib/projects-cache'
+import { invalidateMe } from '../lib/me-cache'
 
 export { useAuth, useAuthOptional, getAuthUserSnapshot, type AuthUser, type AuthContextValue } from '@shogo/shared-app/auth'
 
 function onSignOut(): void {
+  // The shared `/api/me` answer belongs to the session that just ended; the
+  // next account on this device must not inherit its role (SHO-705).
+  invalidateMe()
   clearActiveWorkspaceId()
   void clearTeamChatCache()
   // Chat history on the device and the in-memory transcript cache outlive a
@@ -59,6 +63,9 @@ function reportAuthError(error: unknown, context: AuthErrorContext): void {
   Sentry.captureException(error, { tags })
 }
 
+/** The account the mirrored `/api/me` answer belongs to, once one is known. */
+let knownUserId: string | null = null
+
 /**
  * Every path that ends with a session passes through here — email, emailed
  * code, Google, Apple, a restored one — so this is where the device records
@@ -69,6 +76,12 @@ function reportAuthError(error: unknown, context: AuthErrorContext): void {
  * cookie jar answers synchronously, so web passes no `cachedUser` at all.
  */
 function handleUserChanged(user: AuthUser | null): void {
+  // A sign-out, or a different account taking over the device, makes the
+  // mirrored `/api/me` the previous session's answer. A first resolution at
+  // boot is not a change (SHO-705).
+  const id = user?.id ?? null
+  if (knownUserId !== null && id !== knownUserId) invalidateMe()
+  knownUserId = id
   if (user) markHadSession()
   if (Platform.OS !== 'web') rememberAuthUser(user)
 }

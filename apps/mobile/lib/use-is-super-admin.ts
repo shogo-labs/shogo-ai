@@ -10,36 +10,53 @@
  * a compact chat input on a non-project screen).
  */
 import { useEffect, useState } from 'react'
+import { getAuthUserSnapshot } from '@shogo/shared-app/auth'
 import { loadMe } from './me-cache'
 
-let cached: boolean | null = null
-let inflight: Promise<boolean> | null = null
+/**
+ * The mirrored answer belongs to one account: keeping only a bare boolean let
+ * a switch to a different account read the previous one's role for up to the
+ * cache's 5 minutes (SHO-705).
+ */
+let entry: { userId: string | null; value: boolean } | null = null
+let inflight: { userId: string | null; promise: Promise<boolean> } | null = null
+
+/** Asking with no id is the pre-session case; the cache treats it as this session. */
+function askingUserId(): string | null {
+  return getAuthUserSnapshot()?.id ?? null
+}
 
 /** Returns true once `/api/me` confirms the user is a super admin. */
 export function useIsSuperAdmin(): boolean {
-  const [isAdmin, setIsAdmin] = useState<boolean>(cached ?? false)
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => {
+    const current = askingUserId()
+    return entry && entry.userId === current ? entry.value : false
+  })
 
   useEffect(() => {
-    if (cached !== null) {
-      setIsAdmin(cached)
+    const current = askingUserId()
+    if (entry && entry.userId === current) {
+      setIsAdmin(entry.value)
       return
     }
     let cancelled = false
-    if (!inflight) {
-      inflight = loadMe()
+    if (!inflight || inflight.userId !== current) {
+      const promise = loadMe(current)
         .then((data) => {
-          cached = !!(data?.ok && data.data?.role === 'super_admin')
-          return cached
+          const value = !!(data?.ok && data.data?.role === 'super_admin')
+          entry = { userId: current, value }
+          return value
         })
         .catch(() => {
-          cached = false
+          entry = { userId: current, value: false }
           return false
         })
         .finally(() => {
-          inflight = null
+          if (inflight?.promise === promise) inflight = null
         })
+      inflight = { userId: current, promise }
     }
-    inflight.then((v) => {
+    inflight.promise.then((v) => {
       if (!cancelled) setIsAdmin(v)
     })
     return () => {
