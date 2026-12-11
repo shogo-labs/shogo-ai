@@ -41,10 +41,13 @@ export type ResolvedWorkspacePod =
   /**
    * `runtimeKey` is the identity the runtime this URL serves was assigned as —
    * the key the API sends as `x-shogo-runtime-for` (SHO-699). Present only where
-   * the answer is certain: a cloud runtime this API started. A `host`/
-   * `host-tunnel` runtime belongs to a desktop the API did not boot, possibly on
-   * an older release, so it has no key and the API sends none (the runtime's own
-   * guard still applies if that desktop has it).
+   * this API can name the runtime with certainty: one it started itself (cloud
+   * metal/k8s, or the `host` runtime this process booted in local mode, whose key
+   * it derives from the very values it passed when starting it). A
+   * `host-tunnel` runtime belongs to a desktop on the far side of a device
+   * tunnel — this API did not boot it, does not set its env and may not know
+   * which of its identity keys it answers for, so it carries no key and the call
+   * goes unnamed; the desktop's own API→runtime call is guarded instead.
    */
   | { mode: 'k8s'; url: string; runtimeKey?: string }
   | { mode: 'metal'; url: string; runtimeKey?: string }
@@ -295,7 +298,6 @@ export async function resolveWorkspaceRuntimeUrl(
           workspaceId,
           anchorProjectId: opts.anchorProjectId,
         }),
-        runtimeKey: workspaceRuntimeKey(workspaceId, opts.anchorProjectId),
       }
     }
   }
