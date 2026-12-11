@@ -857,6 +857,192 @@ export function logUpstreamError(upstream: string, status: number, model: string
 }
 
 /**
+ * A provider answered a non-2xx response before any stream bytes flowed.
+ *
+ * Carries the upstream status so the route's catch block can relay it instead
+ * of collapsing every provider failure to a 500. A 400 that reaches the client
+ * as a 500 tells it "the server is broken, retry the same request" — which can
+ * never succeed for a prompt over the context window — and counts user error
+ * as platform 5xx in every SLO that reads this endpoint.
+ *
+ * `upstreamBody` is kept for the log only. It is never echoed to the caller:
+ * providers nest their full request echo under `metadata.raw`, and production
+ * served 2 MB error pages because of it.
+ */
+export class UpstreamProviderError extends Error {
+  readonly status: number
+  readonly provider: string
+  readonly upstreamBody: string
+
+  constructor(provider: string, status: number, upstreamBody: string) {
+    super(`${provider} API error (${status}): ${upstreamBody}`)
+    this.name = 'UpstreamProviderError'
+    this.status = status
+    this.provider = provider
+    this.upstreamBody = upstreamBody
+  }
+}
+
+/** Largest error body we will send back to a client (acceptance: < 4 KB). */
+export const MAX_PROXY_ERROR_BODY_BYTES = 3072
+/** Longest single human-readable message kept from an upstream error. */
+const MAX_PROXY_ERROR_MESSAGE_CHARS = 400
+/** How much of the upstream body the server log keeps. */
+const MAX_LOGGED_UPSTREAM_BODY_CHARS = 600
+
+/**
+ * Provider status carried by a caught error, when it carries one. Handles our
+ * own {@link UpstreamProviderError} and the AI SDK's `APICallError`, which
+ * exposes the same number as `statusCode`.
+ */
+export function getUpstreamStatusFromError(error: any): number | null {
+  const candidates = [error?.status, error?.statusCode, error?.response?.status]
+  for (const value of candidates) {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599) return value
+  }
+  return null
+}
+
+/** Pull the provider's own one-line reason out of its error body, if any. */
+function extractUpstreamMessage(raw: string): string | null {
+  const text = raw.trim()
+  if (!text) return null
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text)
+      const message = parsed?.error?.message ?? parsed?.message ?? parsed?.error?.error?.message
+      if (typeof message === 'string' && message.trim()) return message.trim()
+    } catch {
+      // Not JSON after all (an HTML gateway page) — fall through to the raw text.
+    }
+  }
+  return text
+}
+
+/**
+ * Client-facing `error.type` for a relayed upstream failure.
+ *
+ * The status is what fixes the defect; the type is a label on top of it. A
+ * context-length rejection is the one case where the caller can act differently
+ * from "my request is malformed" (shorten instead of correct), so it gets its
+ * own type when the provider names it. A bare 400 without that signal stays
+ * `invalid_request`.
+ */
+function classifyUpstreamErrorType(status: number, message: string): string {
+  // A 401 is the platform's own provider key being rejected (relayed as a 502);
+  // a 403 is the provider refusing this model or account, e.g. an OpenRouter
+  // moderation block or a workspace guardrail flagging the input.
+  if (status === 401) return 'authentication_error'
+  if (status === 403) return 'permission_denied'
+  if (status === 408) return 'request_timeout'
+  if (status === 429) return 'rate_limit_exceeded'
+  if (status === 413) return 'payload_too_large'
+  if (status === 402) return 'billing_error'
+  if (status === 404) return 'model_not_found'
+  if (status === 409) return 'conflict'
+  if (status === 415) return 'unsupported_media_type'
+  if (status === 422) return 'unprocessable_request'
+  if (
+    /context[_ ]length[_ ]exceeded|maximum context length|context (window|length) (is )?(exceeded|too)|prompt is too long/i.test(message)
+  ) {
+    return 'context_length_exceeded'
+  }
+  return 'invalid_request'
+}
+
+export interface ProxyErrorResponse {
+  status: number
+  body: { error: { message: string; type: string; code: string; provider?: string } }
+}
+
+/**
+ * Turn any error caught by a proxy route into the status and body to answer with.
+ *
+ * Relays a provider 4xx as that 4xx with a normalised, size-capped body; keeps
+ * 500 for real upstream 5xx, network failures and anything unclassified.
+ */
+export function buildProxyErrorResponse(error: any): ProxyErrorResponse {
+  const upstreamStatus = getUpstreamStatusFromError(error)
+  const upstreamBody = String(
+    error instanceof UpstreamProviderError ? error.upstreamBody : error?.message ?? '',
+  )
+  const provider = error instanceof UpstreamProviderError ? error.provider : undefined
+
+  // Every upstream 4xx means "this request, as sent, cannot succeed" — the
+  // caller has to see the real status or it retries a config error forever.
+  // An allow-list missed statuses the providers actually use (403 for an
+  // OpenRouter moderation block, 408, a guardrail 404 on a BYOK slug), so the
+  // whole 4xx range is relayed. 5xx, network failures and errors with no
+  // status stay a 500: those are ours, and a retry may work.
+  const isRelayed = upstreamStatus !== null && upstreamStatus >= 400 && upstreamStatus < 500
+
+  if (!isRelayed) {
+    console.error(
+      `[AI Proxy] Error (${upstreamStatus ?? 'unclassified'}, provider=${provider ?? 'n/a'}): ` +
+        upstreamBody.slice(0, MAX_LOGGED_UPSTREAM_BODY_CHARS),
+    )
+    return {
+      status: 500,
+      body: {
+        error: {
+          message: error?.message
+            ? truncateMessage(error.message)
+            : 'Internal proxy error',
+          type: 'server_error',
+          code: 'proxy_error',
+          ...(provider ? { provider } : {}),
+        },
+      },
+    }
+  }
+
+  const detail = extractUpstreamMessage(upstreamBody) ?? ''
+  const type = classifyUpstreamErrorType(upstreamStatus, detail)
+  const body: ProxyErrorResponse['body'] = {
+    error: {
+      // Never the echoed body: a provider's `metadata.raw` is its own request,
+      // and production answered one rejected call with 2 MB of it.
+      //
+      // A 401 is the deployment's provider key being rejected, not the caller's
+      // (it is relayed as a 502, see relayStatusForProviderError), so the
+      // provider's "invalid api key" text names a credential the caller never
+      // sent and would read as its own key having been revoked.
+      message: truncateMessage(
+        upstreamStatus === 401
+          ? 'Upstream provider rejected the credentials used for this request.'
+          : detail || `Upstream provider rejected the request (${upstreamStatus}).`,
+      ),
+      type,
+      code: 'proxy_error',
+      ...(provider ? { provider } : {}),
+    },
+  }
+
+  if (Buffer.byteLength(JSON.stringify(body)) > MAX_PROXY_ERROR_BODY_BYTES) {
+    body.error.message = `Upstream provider rejected the request (${upstreamStatus}).`
+  }
+
+  console.error(
+    `[AI Proxy] Upstream rejected request (${upstreamStatus}, type=${type}, provider=${provider ?? 'n/a'}): ` +
+      upstreamBody.slice(0, MAX_LOGGED_UPSTREAM_BODY_CHARS),
+  )
+
+  return { status: relayStatusForProviderError(upstreamStatus), body }
+}
+
+/** Keep an echoed message under the cap. */
+function truncateMessage(message: string): string {
+  // Slice before collapsing: a provider body can be megabytes and the regex
+  // does not need to walk all of it to produce 400 characters.
+  const head = message.length > MAX_PROXY_ERROR_MESSAGE_CHARS * 4
+    ? message.slice(0, MAX_PROXY_ERROR_MESSAGE_CHARS * 4)
+    : message
+  const collapsed = head.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= MAX_PROXY_ERROR_MESSAGE_CHARS) return collapsed
+  return `${collapsed.slice(0, MAX_PROXY_ERROR_MESSAGE_CHARS - 1)}…`
+}
+
+/**
  * Classify a stream error into a typed code for downstream consumers.
  * The code lets the UI decide whether to auto-retry (retryable) or surface
  * a fatal message (non-retryable).
@@ -2370,7 +2556,7 @@ export async function proxyAnthropicStream(
       onStreamEnd: (outcome) => meter.settle(outcome),
       onUpstreamError: async (response) => {
         const errorText = await response.text()
-        throw new Error(`Anthropic API error (${response.status}): ${errorText}`)
+        throw new UpstreamProviderError('anthropic', response.status, errorText)
       },
     },
   )
@@ -2570,7 +2756,7 @@ export async function proxyAnthropicNonStream(
 
   if (!response.ok) {
     const errorText = await response.text()
-    throw new Error(`Anthropic API error (${response.status}): ${errorText}`)
+    throw new UpstreamProviderError('anthropic', response.status, errorText)
   }
 
   const anthropicResponse = await response.json()
@@ -3658,7 +3844,7 @@ async function fetchGeminiNative(
   })
   if (!response.ok) {
     const errorText = await response.text().catch(() => '')
-    throw new Error(`${modelConfig.provider} API error (${response.status}): ${errorText}`)
+    throw new UpstreamProviderError(modelConfig.provider, response.status, errorText)
   }
   return response
 }
@@ -3952,7 +4138,7 @@ export async function proxyOpenAIStream(
       onStreamEnd: (outcome) => meter.settle(outcome),
       onUpstreamError: async (response) => {
         const errorText = await response.text()
-        throw new Error(`${served.provider} API error (${response.status}): ${errorText}`)
+        throw new UpstreamProviderError(served.provider, response.status, errorText)
       },
     },
   )
@@ -3982,7 +4168,7 @@ export async function proxyOpenAINonStream(
 
   if (!response.ok) {
     const errorText = await response.text()
-    throw new Error(`${served.provider} API error (${response.status}): ${errorText}`)
+    throw new UpstreamProviderError(served.provider, response.status, errorText)
   }
 
   const result = await response.json()
@@ -6857,20 +7043,11 @@ export function aiProxyRoutes() {
       }
     } catch (error: any) {
       capture?.finish({ errorType: 'proxy_error' })
-      console.error('[AI Proxy] Error:', error.message)
 
-      // Return OpenAI-compatible error format
-      const statusCode = error.message?.includes('429') ? 429 : error.message?.includes('503') ? 503 : 500
-      return c.json(
-        {
-          error: {
-            message: error.message || 'Internal proxy error',
-            type: 'server_error',
-            code: 'proxy_error',
-          },
-        },
-        statusCode
-      )
+      // Relay a provider 4xx as that 4xx, capped and normalised; 500 only for
+      // what really is a server fault. See buildProxyErrorResponse.
+      const failure = buildProxyErrorResponse(error)
+      return c.json(failure.body, failure.status as any)
     }
   })
 
