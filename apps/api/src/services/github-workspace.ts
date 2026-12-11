@@ -133,15 +133,22 @@ export function runtimeGitHubWorkspace(
   deps: RuntimeGitHubWorkspaceDeps = defaultRuntimeDeps,
 ): GitHubWorkspace {
   const send = async (input: GitHubWorkspaceOpInput) => {
-    const podUrl = await deps.resolveUrl(projectId);
-    const response = await fetch(`${podUrl}/agent/github/git`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-runtime-token': await deps.runtimeToken(projectId),
+    const { runtimeFetch } = await import('../lib/runtime-fetch');
+    const { projectRuntimeKey } = await import('../lib/runtime-key');
+    const response = await runtimeFetch({
+      runtimeKey: projectRuntimeKey(projectId),
+      logTag: 'github-workspace',
+      retryOnMisroute: false,
+      init: {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-runtime-token': await deps.runtimeToken(projectId),
+        },
+        body: JSON.stringify({ projectId, ...input }),
+        signal: AbortSignal.timeout(RUNTIME_GIT_TIMEOUT_MS),
       },
-      body: JSON.stringify({ projectId, ...input }),
-      signal: AbortSignal.timeout(RUNTIME_GIT_TIMEOUT_MS),
+      resolve: async () => `${await deps.resolveUrl(projectId)}/agent/github/git`,
     });
     const body = (await response.json().catch(() => null)) as GitHubWorkspaceOpResult | null;
     return { status: response.status, body };

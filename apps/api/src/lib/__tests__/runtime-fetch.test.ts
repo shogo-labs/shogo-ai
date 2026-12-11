@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Shogo Technologies, Inc.
+
+/**
+ * The API half of the identity guard (SHO-699): two fake runtimes that swap
+ * behind one URL.
+ *
+ * The contract under test: the caller gets bytes from the runtime it addressed,
+ * or a retryable failure — never the foreign runtime's body. A misroute drops
+ * the body, invalidates the cached URL, re-resolves once and retries once for an
+ * idempotent method.
+ */
+
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
+import {
+  RUNTIME_FOR_HEADER,
+  RUNTIME_MISROUTED_CODE,
+  RUNTIME_MISROUTED_STATUS,
+} from '@shogo/shared-runtime'
+import {
+  RuntimeMisroutedError,
+  judgeRuntimeResponse,
+  runtimeFetch,
+  setRuntimeUrlInvalidator,
+} from '../runtime-fetch'
+
+interface FakeRuntime {
+  key: string
+  body: string
+  /** Answer 421 to every request, like an image that carries the guard. */
+  refuse?: boolean
+  /** Stamp this key on the response instead of the one asked for. */
+  stampAs?: string
+  /** Omit the stamp entirely (an image older than the guard). */
+  unstamped?: boolean
+}
+
+let urls: string[] = []
+let calls: Array<{ url: string; header: string | null }> = []
+let invalidated: string[] = []
+let runtimes = new Map<string, FakeRuntime>()
+const originalFetch = global.fetch
+
+/** Serve each URL from whichever fake runtime currently "owns" it. */
+function installFakeNetwork(): void {
+  global.fetch = (async (input: any, init?: any) => {
+    const url = String(input)
+    const header = new Headers(init?.headers).get(RUNTIME_FOR_HEADER)
+    calls.push({ url, header })
+    const rt = runtimes.get(url)
+    if (!rt) return new Response('no such runtime', { status: 502 })
+    if (rt.refuse) {
+      return new Response(JSON.stringify({ error: { code: RUNTIME_MISROUTED_CODE } }), {
+        status: RUNTIME_MISROUTED_STATUS,
+        headers: { 'content-type': 'application/json', [RUNTIME_FOR_HEADER]: rt.key },
+      })
+    }
+    const headers: Record<string, string> = {}
+    if (!rt.unstamped) headers[RUNTIME_FOR_HEADER] = rt.stampAs ?? rt.key
+    return new Response(rt.body, { status: 200, headers })
+  }) as any
+}
+
+beforeEach(() => {
+  urls = []
+  calls = []
+  invalidated = []
+  runtimes = new Map()
+  setRuntimeUrlInvalidator((key) => {
+    invalidated.push(key)
+  })
+  installFakeNetwork()
+})
+
+afterEach(() => {
+  global.fetch = originalFetch
+  setRuntimeUrlInvalidator(null)
+})
+
+describe('judgeRuntimeResponse', () => {
+  test('accepts a response stamped with the key we asked for', async () => {
+    const res = new Response('ok', { headers: { [RUNTIME_FOR_HEADER]: 'ws:proj:a' } })
+    expect(await judgeRuntimeResponse(res, 'ws:proj:a')).toEqual({ misrouted: false })
+  })
+
+  test('accepts a response with no stamp (pre-guard runtime image)', async () => {
+    const res = new Response('ok')
+    expect(await judgeRuntimeResponse(res, 'ws:proj:a')).toEqual({ misrouted: false })
+  })
+
+  test('flags a 421 runtime_misrouted', async () => {
+    const res = new Response(JSON.stringify({ error: { code: RUNTIME_MISROUTED_CODE } }), {
+      status: RUNTIME_MISROUTED_STATUS,
+      headers: { [RUNTIME_FOR_HEADER]: 'ws:proj:b' },
+    })
+    expect(await judgeRuntimeResponse(res, 'ws:proj:a')).toEqual({
+      misrouted: true,
+      servedKey: 'ws:proj:b',
+      reason: 'status',
+    })
+  })
+
+  test('flags a 200 answered by a different runtime', async () => {
+    const res = new Response('<html>someone else</html>', {
+      headers: { [RUNTIME_FOR_HEADER]: 'ws:proj:b' },
+    })
+    expect(await judgeRuntimeResponse(res, 'ws:proj:a')).toEqual({
+      misrouted: true,
+      servedKey: 'ws:proj:b',
+      reason: 'stamp',
+    })
+  })
+})
+
+describe('runtimeFetch', () => {
+  test('sends the identity header and returns our own runtime body', async () => {
+    runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A' })
+    const res = await runtimeFetch({
+      runtimeKey: 'ws:proj:a',
+      resolve: async () => 'http://runtime-a/',
+    })
+    expect(await res.text()).toBe('A')
+    expect(calls[0].header).toBe('ws:proj:a')
+    expect(invalidated).toEqual([])
+  })
+
+  test('two runtimes swap behind one URL: the caller gets its own, after one re-resolve', async () => {
+    // The URL the API holds was re-used by project B (the incident's shape).
+    runtimes.set('http://shared/', { key: 'ws:proj:b', body: 'B', refuse: true })
+    runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A' })
+    let resolved = 0
+    const res = await runtimeFetch({
+      runtimeKey: 'ws:proj:a',
+      resolve: async () => {
+        resolved++
+        // The second resolution finds A's real runtime.
+        return resolved === 1 ? 'http://shared/' : 'http://runtime-a/'
+      },
+    })
+    expect(await res.text()).toBe('A')
+    expect(resolved).toBe(2)
+    expect(invalidated).toEqual(['ws:proj:a'])
+  })
+
+  test('a 200 stamped by a different runtime is refused, never returned', async () => {
+    runtimes.set('http://shared/', { key: 'ws:proj:b', body: 'B' })
+    runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A' })
+    let resolved = 0
+    const res = await runtimeFetch({
+      runtimeKey: 'ws:proj:a',
+      resolve: async () => (++resolved === 1 ? 'http://shared/' : 'http://runtime-a/'),
+    })
+    expect(await res.text()).toBe('A')
+    expect(invalidated).toEqual(['ws:proj:a'])
+  })
+
+  test('still misrouted after the re-resolve → throws, and the foreign body is dropped', async () => {
+    runtimes.set('http://shared/', { key: 'ws:proj:b', body: 'B' })
+    await expect(
+      runtimeFetch({ runtimeKey: 'ws:proj:a', resolve: async () => 'http://shared/' }),
+    ).rejects.toBeInstanceOf(RuntimeMisroutedError)
+    // Two attempts (first + one retry after invalidation), then it gives up.
+    expect(calls.length).toBe(2)
+    expect(invalidated).toEqual(['ws:proj:a', 'ws:proj:a'])
+  })
+
+  test('a non-idempotent method is not retried: the caller gets the refusal', async () => {
+    runtimes.set('http://shared/', { key: 'ws:proj:b', body: 'B', refuse: true })
+    await expect(
+      runtimeFetch({
+        runtimeKey: 'ws:proj:a',
+        init: { method: 'POST', body: '{}' },
+        resolve: async () => 'http://shared/',
+      }),
+    ).rejects.toBeInstanceOf(RuntimeMisroutedError)
+    expect(calls.length).toBe(1)
+  })
+
+  test('an unstamped answer is accepted (older runtime images)', async () => {
+    runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A', unstamped: true })
+    const res = await runtimeFetch({
+      runtimeKey: 'ws:proj:a',
+      resolve: async () => 'http://runtime-a/',
+    })
+    expect(await res.text()).toBe('A')
+  })
+
+  test('a caller-supplied header cannot override the identity we send', async () => {
+    runtimes.set('http://runtime-a/', { key: 'ws:proj:a', body: 'A' })
+    await runtimeFetch({
+      runtimeKey: 'ws:proj:a',
+      init: { headers: { [RUNTIME_FOR_HEADER]: 'ws:proj:b' } },
+      resolve: async () => 'http://runtime-a/',
+    })
+    expect(calls[0].header).toBe('ws:proj:a')
+  })
+})

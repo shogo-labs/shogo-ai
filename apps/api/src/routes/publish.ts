@@ -21,6 +21,8 @@ import { PutObjectCommand, CopyObjectCommand, HeadObjectCommand } from "@aws-sdk
 import { prisma } from "../lib/prisma"
 import { removePublishedCustomDomainMapping } from "../lib/published-custom-domain-mapping"
 import { deriveProjectRuntimeToken } from "../lib/project-runtime-token"
+import { runtimeFetch } from "../lib/runtime-fetch"
+import { projectRuntimeKey } from "../lib/runtime-key"
 import { resolvePublishCommitSha as resolvePublishCommitFromHead } from "../lib/publish-commit"
 import { seedNoticeWrite } from "../lib/publish-notice"
 import {
@@ -709,13 +711,19 @@ async function triggerBuild(
     const podUrl = await getProjectPodUrl(projectId)
     console.log(`[Publish] Triggering root-based publish build for project ${projectId} at ${podUrl}`)
 
-    const response = await fetch(`${podUrl}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+    const response = await runtimeFetch({
+      runtimeKey: projectRuntimeKey(projectId),
+      logTag: 'publish/build',
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      resolve: async () =>
+        `${await getProjectPodUrl(projectId)}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`,
     })
 
     // The runtime answers a failed build with 500 *and* JSON
@@ -885,9 +893,15 @@ async function detectServerBacked(projectId: string): Promise<boolean> {
   try {
     const { getProjectPodUrl } = await import("../lib/knative-project-manager")
     const podUrl = await getProjectPodUrl(projectId)
-    const response = await fetch(`${podUrl}/agent/server-info?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+    const response = await runtimeFetch({
+      runtimeKey: projectRuntimeKey(projectId),
+      logTag: 'publish/server-info',
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+      },
+      resolve: async () =>
+        `${await getProjectPodUrl(projectId)}/agent/server-info?projectId=${encodeURIComponent(projectId)}`,
     })
     if (!response.ok) {
       console.warn(`[Publish] server-info returned ${response.status} for ${projectId} — treating as static`)
@@ -996,9 +1010,15 @@ async function backupPublishedArchive(subdomain: string): Promise<string | null>
 /** Best-effort read of a pod's normalized `prisma/schema.prisma` fingerprint. */
 async function fetchSchemaFingerprint(podUrl: string, projectId: string): Promise<string | null> {
   try {
-    const res = await fetch(`${podUrl}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: AbortSignal.timeout(10_000),
+    const res = await runtimeFetch({
+      runtimeKey: projectRuntimeKey(projectId),
+      logTag: 'publish/schema-fingerprint',
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: AbortSignal.timeout(10_000),
+      },
+      resolve: async () =>
+        `${podUrl}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`,
     })
     if (!res.ok) return null
     const { hash } = (await res.json()) as { hash?: string | null }

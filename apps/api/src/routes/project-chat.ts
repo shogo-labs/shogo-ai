@@ -2290,11 +2290,17 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           }, async (connectSpan) => {
             try {
               propagation.inject(context.active(), headers)
-              const r = await fetch(`${podUrl}${chatEndpoint}`, {
-                method: "POST",
-                headers,
-                body,
-                signal: fetchSignal,
+              // Guarded (SHO-699): the loop below already re-resolves after a
+              // transient/connection error, so a misroute is surfaced as a
+              // throw and handled there — never as a foreign body.
+              const { runtimeFetch } = await import('../lib/runtime-fetch')
+              const { projectRuntimeKey } = await import('../lib/runtime-key')
+              const r = await runtimeFetch({
+                runtimeKey: projectRuntimeKey(projectId),
+                logTag: 'project-chat',
+                retryOnMisroute: false,
+                init: { method: "POST", headers, body, signal: fetchSignal },
+                resolve: async () => `${podUrl}${chatEndpoint}`,
               })
               connectSpan.setAttribute("http.status_code", r.status)
               return r

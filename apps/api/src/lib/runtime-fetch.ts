@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Shogo Technologies, Inc.
+
+/**
+ * The ONE door from the API to a runtime (SHO-699).
+ *
+ * Every proxied call — preview render, per-port preview, websocket/upgrade
+ * proxies, shared-file downloads, workspace export, chat and agent calls — goes
+ * through `runtimeFetch`. It does three things a bare `fetch(resolvedUrl)` does
+ * not:
+ *
+ *   1. It names the runtime the call is meant for (`x-shogo-runtime-for`), so a
+ *      runtime that is not that one refuses the call (`421 runtime_misrouted`)
+ *      instead of answering with its own project's bytes.
+ *   2. It checks what actually answered. A 421, or a response stamped with a
+ *      different key, is a MISROUTE: the body is dropped unread, the URL cache
+ *      entry is invalidated, and the call is re-resolved once and retried once
+ *      for an idempotent method. If it misroutes again the caller gets
+ *      `RuntimeMisroutedError` — never the foreign body.
+ *   3. It counts `runtime.misroute_refused` and logs both keys, so a routing
+ *      fault is visible as a number instead of as a customer seeing another
+ *      customer's page.
+ *
+ * A response with NO stamp is accepted for now: runtime images built before
+ * SHO-699 do not set it, and the rollout ships the API first. That fallback can
+ * be deleted once every metal host and every Knative runtime image is on a
+ * release that carries the guard (the 421 check keeps working in the meantime,
+ * because a current runtime refuses a misaddressed call outright).
+ */
+
+import { metrics } from '@opentelemetry/api'
+import {
+  RUNTIME_FOR_HEADER,
+  RUNTIME_MISROUTED_CODE,
+  RUNTIME_MISROUTED_STATUS,
+} from '@shogo/shared-runtime'
+
+const meter = metrics.getMeter('shogo-api')
+
+/** A call the API refused to answer from the wrong runtime. */
+const misrouteCounter = meter.createCounter('runtime.misroute_refused', {
+  description:
+    'API→runtime calls refused because the runtime that answered was not the one addressed (SHO-699)',
+})
+
+export class RuntimeMisroutedError extends Error {
+  readonly code = RUNTIME_MISROUTED_CODE
+  constructor(
+    /** The runtime the call was meant for. */
+    readonly runtimeKey: string,
+    /** What answered instead (its stamp), when it said. */
+    readonly servedKey: string | undefined,
+    readonly logTag: string,
+  ) {
+    super(
+      `runtime ${runtimeKey} answered by ${servedKey ?? 'an unidentified runtime'} — refusing to serve its bytes`,
+    )
+    this.name = 'RuntimeMisroutedError'
+  }
+}
+
+/** How the next resolve must behave after a misroute. Set by `setRuntimeUrlInvalidator`. */
+type RuntimeUrlInvalidator = (runtimeKey: string) => void | Promise<void>
+
+let invalidateOverride: RuntimeUrlInvalidator | null = null
+let defaultInvalidator: RuntimeUrlInvalidator | null = null
+
+/**
+ * Test seam. Pass `null` to restore the production invalidator (the metal warm
+ * pool controller's URL cache).
+ */
+export function setRuntimeUrlInvalidator(fn: RuntimeUrlInvalidator | null): void {
+  invalidateOverride = fn
+}
+
+async function invalidateRuntimeUrl(runtimeKey: string): Promise<void> {
+  const fn =
+    invalidateOverride ??
+    (defaultInvalidator ??= async (key: string) => {
+      // Lazily imported: this module is load-bearing for every proxy route and
+      // must not drag Prisma/the controller in at import time.
+      const { getMetalWarmPoolController } = await import('./metal-warm-pool-controller')
+      getMetalWarmPoolController().invalidateUrlCache(key)
+    })
+  try {
+    await fn(runtimeKey)
+  } catch (err: any) {
+    console.warn(`[runtime-fetch] could not invalidate the cached URL for ${runtimeKey}:`, err?.message ?? err)
+  }
+}
+
+export interface RuntimeFetchOptions {
+  /**
+   * The key this call is addressed to: a bare `projectId`, `ws:<workspaceId>`,
+   * `ws:proj:<anchorProjectId>` or `published:<projectId>`. It is both the
+   * header value and the key the answer is checked against.
+   */
+  runtimeKey: string
+  /**
+   * Resolves the FULL target URL. Called once; called again after a misroute,
+   * once the cache entry has been dropped. A failed resolve is the caller's
+   * error to handle (the preview paths turn it into a retryable 503).
+   */
+  resolve: () => Promise<string>
+  init?: RequestInit
+  /** Log/metric tag, e.g. 'preview/render'. */
+  logTag?: string
+  /** Retry a misroute once. Defaults to idempotent methods only (GET/HEAD). */
+  retryOnMisroute?: boolean
+}
+
+export type RuntimeRouteVerdict =
+  | { misrouted: false }
+  | { misrouted: true; servedKey: string | undefined; reason: 'status' | 'stamp' }
+
+/**
+ * Decide whether a runtime's answer came from the runtime we addressed. Split
+ * out so the rule is unit-testable without a live runtime.
+ */
+export async function judgeRuntimeResponse(
+  response: Response,
+  runtimeKey: string,
+): Promise<RuntimeRouteVerdict> {
+  const stamped = response.headers.get(RUNTIME_FOR_HEADER) ?? undefined
+  if (response.status === RUNTIME_MISROUTED_STATUS) {
+    // The runtime names itself in the stamp and, on a well-behaved image, in the
+    // body's `error.code`. Either form is conclusive: something answered that
+    // was not asked for this call.
+    let code: string | undefined
+    try {
+      const body = (await response.clone().json()) as { error?: { code?: string } }
+      code = body?.error?.code
+    } catch {
+      /* not JSON — the status alone is enough */
+    }
+    if (code === undefined || code === RUNTIME_MISROUTED_CODE) {
+      return { misrouted: true, servedKey: stamped, reason: 'status' }
+    }
+  }
+  if (stamped && stamped !== runtimeKey) {
+    return { misrouted: true, servedKey: stamped, reason: 'stamp' }
+  }
+  return { misrouted: false }
+}
+
+/**
+ * Fetch a URL on a runtime, guarded. See the module comment: the returned
+ * response is always one the addressed runtime answered for. Throws
+ * `RuntimeMisroutedError` rather than return a foreign body.
+ */
+export async function runtimeFetch(
+  opts: RuntimeFetchOptions,
+): Promise<Response> {
+  const logTag = opts.logTag ?? 'runtime-fetch'
+  const method = (opts.init?.method ?? 'GET').toUpperCase()
+  const idempotent = method === 'GET' || method === 'HEAD'
+  const mayRetry = opts.retryOnMisroute ?? idempotent
+  const attempts = mayRetry ? 2 : 1
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const targetUrl = await opts.resolve()
+    const headers = new Headers(opts.init?.headers)
+    headers.set(RUNTIME_FOR_HEADER, opts.runtimeKey)
+
+    const response = await fetch(targetUrl, { ...opts.init, headers })
+    const verdict = await judgeRuntimeResponse(response, opts.runtimeKey)
+    if (!verdict.misrouted) return response
+
+    // Never let a foreign body reach the caller — not even a partially read one.
+    await response.body?.cancel().catch(() => {})
+    misrouteCounter.add(1, { runtime_key: opts.runtimeKey, reason: verdict.reason })
+    console.error(
+      `[${logTag}] runtime misroute refused: meant for ${opts.runtimeKey}, answered by ` +
+        `${verdict.servedKey ?? 'an unidentified runtime'} (${verdict.reason}, ${method} ${targetUrl})`,
+    )
+    await invalidateRuntimeUrl(opts.runtimeKey)
+
+    if (attempt + 1 >= attempts) {
+      throw new RuntimeMisroutedError(opts.runtimeKey, verdict.servedKey, logTag)
+    }
+  }
+
+  // Unreachable: the loop either returns or throws.
+  throw new RuntimeMisroutedError(opts.runtimeKey, undefined, logTag)
+}

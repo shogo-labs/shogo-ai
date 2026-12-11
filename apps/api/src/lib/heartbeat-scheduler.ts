@@ -168,17 +168,23 @@ export class HeartbeatScheduler extends BaseHeartbeatScheduler {
     try {
       const { getProjectPodUrl } = await import('./knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./project-runtime-token')
-      const podUrl = await getProjectPodUrl(projectId)
+      const { runtimeFetch } = await import('./runtime-fetch')
+      const { projectRuntimeKey } = await import('./runtime-key')
 
-      const response = await fetch(`${podUrl}/agent/heartbeat/trigger`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+      const response = await runtimeFetch({
+        runtimeKey: projectRuntimeKey(projectId),
+        logTag: 'heartbeat/trigger',
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+          },
+          // A workspace runtime serves many projects; say which one is due.
+          body: JSON.stringify({ projectId }),
+          signal: AbortSignal.timeout(TRIGGER_TIMEOUT_MS),
         },
-        // A workspace runtime serves many projects; say which one is due.
-        body: JSON.stringify({ projectId }),
-        signal: AbortSignal.timeout(TRIGGER_TIMEOUT_MS),
+        resolve: async () => `${await getProjectPodUrl(projectId)}/agent/heartbeat/trigger`,
       })
 
       if (!response.ok) {

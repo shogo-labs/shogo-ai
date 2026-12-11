@@ -11,6 +11,8 @@ import type { IRuntimeManager } from './runtime'
 import { isMetalEnabled } from './metal-eligibility'
 import { resolveWorkspaceRuntimeUrl } from './resolve-workspace-runtime-url'
 import { deriveWorkspaceRuntimeToken } from './workspace-runtime-token'
+import { runtimeFetch } from './runtime-fetch'
+import { projectRuntimeKey, workspaceSessionRuntimeKey } from './runtime-key'
 
 const isKubernetes = () => !!process.env.KUBERNETES_SERVICE_HOST
 
@@ -74,13 +76,11 @@ export async function fetchFromProjectRuntime(
     background?: boolean
   } = {},
 ): Promise<Response> {
-  let baseUrl: string
-  if (opts.resolveUrl) {
-    baseUrl = await opts.resolveUrl(projectId)
-  } else {
+  const resolveBase = async (): Promise<string> => {
+    if (opts.resolveUrl) return opts.resolveUrl(projectId)
     const { resolveProjectPodUrl } = await import('./resolve-pod-url')
     const runtimeManager = await runtimeManagerFor(opts)
-    baseUrl = (
+    return (
       await resolveProjectPodUrl(projectId, {
         logTag: 'ChatRuntimeFetch',
         runtimeManager,
@@ -92,7 +92,13 @@ export async function fetchFromProjectRuntime(
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   headers.set('x-runtime-token', await deriveProjectRuntimeToken(projectId))
-  return fetch(`${baseUrl}${path}`, { ...init, headers })
+  return runtimeFetch({
+    runtimeKey: projectRuntimeKey(projectId),
+    logTag: 'ChatRuntimeFetch',
+    init: { ...init, headers },
+    // Re-resolve on a misroute: the runtime that answered was not this project's.
+    resolve: async () => `${await resolveBase()}${path}`,
+  })
 }
 
 /**
@@ -108,14 +114,17 @@ export async function fetchFromWorkspaceRuntime(
   extra?: WorkspaceRuntimeExtra,
   opts: { runtimeManager?: IRuntimeManager; alwaysEnabled?: boolean } = {},
 ): Promise<Response> {
-  const runtimeManager = await runtimeManagerFor(opts)
-  const resolved = await resolveWorkspaceRuntimeUrl(workspaceId, {
-    attachedProjectIds: runtimeMembers(attachedProjectIds),
-    logTag: 'WorkspaceRuntime',
-    runtimeManager,
-    alwaysEnabled: opts.alwaysEnabled,
-    ...extra,
-  })
+  const resolveBase = async (): Promise<string> => {
+    const runtimeManager = await runtimeManagerFor(opts)
+    const resolved = await resolveWorkspaceRuntimeUrl(workspaceId, {
+      attachedProjectIds: runtimeMembers(attachedProjectIds),
+      logTag: 'WorkspaceRuntime',
+      runtimeManager,
+      alwaysEnabled: opts.alwaysEnabled,
+      ...extra,
+    })
+    return resolved.url
+  }
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
@@ -123,7 +132,12 @@ export async function fetchFromWorkspaceRuntime(
   const retryable = method === 'GET' || method === 'HEAD'
   const deadline = Date.now() + RUNTIME_NOT_READY_MAX_WAIT_MS
   for (;;) {
-    const response = await fetch(`${resolved.url}${path}`, { ...init, headers })
+    const response = await runtimeFetch({
+      runtimeKey: workspaceSessionRuntimeKey(workspaceId),
+      logTag: 'WorkspaceRuntime',
+      init: { ...init, headers },
+      resolve: async () => `${await resolveBase()}${path}`,
+    })
     if (!retryable || Date.now() >= deadline || !(await isRuntimeNotReady(response))) return response
     await response.body?.cancel().catch(() => {})
     const retryAfterSec = Number(response.headers.get('retry-after'))

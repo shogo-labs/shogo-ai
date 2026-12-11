@@ -7761,6 +7761,12 @@ export class MetalWarmPool {
           // passes every OTHER idle VM needed (SHO-533).
           this.noteSuspendRefused(a, outcome.reason, now)
           continue
+        } else if (this.assigned.has(a.projectId)) {
+          // Suspended, then re-assigned before we got here (a `/resume` won the
+          // race). The VM is RUNNING again, so reporting it as suspended would
+          // tell the control plane to drop its URL and make the caller free a
+          // forward that is now live (SHO-699).
+          console.warn(`[pool] ${a.projectId} was suspended and re-assigned during the reap pass — not reporting it as suspended`)
         } else done.push(a.projectId)
         this.clearSuspendRefusal(a)
         metrics.inc(`${M.idleSuspendedByTier}{tier="${opts.tier ?? 'static'}"}`)
@@ -8289,6 +8295,17 @@ export class MetalWarmPool {
 
   getAssigned(projectId: string): AssignedVm | undefined {
     return this.assigned.get(projectId)
+  }
+
+  /**
+   * Every VM currently assigned on this host, as runtimeKey → guest IP. Used by
+   * the forward reconciler (SHO-699): a forward is only legitimate while its VM
+   * is assigned, and every assigned VM must have exactly one.
+   */
+  assignedGuestIps(): Map<string, string> {
+    const out = new Map<string, string>()
+    for (const a of this.assigned.values()) out.set(a.projectId, a.handle.guestIp)
+    return out
   }
 
   /**

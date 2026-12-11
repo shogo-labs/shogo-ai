@@ -31,6 +31,8 @@ import {
   publishedImageTagRef,
 } from '@shogo/shared-runtime/published-image-ref'
 import { prisma } from '../lib/prisma'
+import { runtimeFetch } from '../lib/runtime-fetch'
+import { projectRuntimeKey } from '../lib/runtime-key'
 import {
   publishedBuildPollIntervalMs,
   publishedBuildSetup,
@@ -518,9 +520,14 @@ export async function uploadPublishedArtifact(input: {
     const requestArtifact = async (projectId: string) => {
       const query = new URLSearchParams({ projectId, bucket, key, putUrl })
       if (input.dbProvider === 'postgres') query.set('db', 'postgres')
-      const res = await fetch(`${podUrl}/agent/publish-artifact?${query.toString()}`, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: AbortSignal.timeout(publishArtifactUploadTimeoutMs()),
+      const res = await runtimeFetch({
+        runtimeKey: projectRuntimeKey(projectId),
+        logTag: 'publish/artifact',
+        init: {
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: AbortSignal.timeout(publishArtifactUploadTimeoutMs()),
+        },
+        resolve: async () => `${podUrl}/agent/publish-artifact?${query.toString()}`,
       })
       if (!res.ok) {
         const body = await res.text().catch(() => '')

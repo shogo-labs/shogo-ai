@@ -1127,11 +1127,16 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
             async (connectSpan) => {
               try {
                 propagation.inject(context.active(), headers)
-                const r = await fetch(`${podUrl}/agent/chat`, {
-                  method: 'POST',
-                  headers,
-                  body,
-                  signal: fetchSignal,
+                // Guarded (SHO-699) — a misroute throws into the retry loop,
+                // which re-resolves `podUrl` and tries again.
+                const { runtimeFetch } = await import('../lib/runtime-fetch')
+                const { workspaceSessionRuntimeKey } = await import('../lib/runtime-key')
+                const r = await runtimeFetch({
+                  runtimeKey: workspaceSessionRuntimeKey(workspaceId),
+                  logTag: 'workspace-chat',
+                  retryOnMisroute: false,
+                  init: { method: 'POST', headers, body, signal: fetchSignal },
+                  resolve: async () => `${podUrl}/agent/chat`,
                 })
                 connectSpan.setAttribute('http.status_code', r.status)
                 return r

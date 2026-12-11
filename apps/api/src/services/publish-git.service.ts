@@ -33,15 +33,21 @@ export async function flushGitSync(
   const { gitFlushMs } = publishStepTimeouts()
   try {
     const { getProjectPodUrl } = await import('../lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    const response = await fetch(`${podUrl}/agent/git-flush`, {
-      method: 'POST',
-      headers: {
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
-        'content-type': 'application/json',
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const { projectRuntimeKey } = await import('../lib/runtime-key')
+    const response = await runtimeFetch({
+      runtimeKey: projectRuntimeKey(projectId),
+      logTag: 'publish/git-flush',
+      init: {
+        method: 'POST',
+        headers: {
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ tags: opts.tags, deleteTags: opts.deleteTags }),
+        signal: AbortSignal.timeout(gitFlushMs),
       },
-      body: JSON.stringify({ tags: opts.tags, deleteTags: opts.deleteTags }),
-      signal: AbortSignal.timeout(gitFlushMs),
+      resolve: async () => `${await getProjectPodUrl(projectId)}/agent/git-flush`,
     })
     if (!response.ok) {
       console.warn(`[Publish] git-flush returned ${response.status} for ${projectId} (continuing)`)
