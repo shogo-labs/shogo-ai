@@ -8920,7 +8920,7 @@ app.post('/api/billing/checkout', async (c) => {
       // is authoritative).
       ...(referralId && { client_reference_id: referralId }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
-      // trial, card-only payment collection.
+      // trial, card-or-Link payment collection with risk-based 3DS (SHO-709).
       ...trialFields,
       // Keep the abandoned-checkout recovery link on the expired session so
       // `checkout.session.expired` can offer a working resume URL (SHO-615).
@@ -9322,7 +9322,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       ...(referralId && { client_reference_id: referralId }),
       ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
-      // trial, card-only payment collection.
+      // trial, card-or-Link payment collection with risk-based 3DS (SHO-709).
       ...trialFields,
       // Keep the abandoned-checkout recovery link on the expired session so
       // `checkout.session.expired` can offer a working resume URL (SHO-615).
