@@ -168,11 +168,48 @@ this is where native launch cost actually lives.
 ## What could not leave, and why
 
 - **`livekit-client` (508 KB) and `@mediapipe/tasks-vision` (134 KB) on web** —
-  both are reached through `lib/huddle-media.ts`, which every screen imports (it
-  backs `HuddleDock`), and Metro promotes the static dependencies of that dynamic
-  target into `__common`. Moving them needs the huddle media factory to hang off
-  a module that is only reachable from a lazy chunk — a change to the huddle
-  wiring, not a build tweak, so it belongs on its own card.
+  reached through `lib/huddle-media.ts`, whose `import('./huddle-room')` is folded
+  into whichever chunk `huddle-media` itself lands in (the rule above: the hop has
+  to be one module away, in a module that is already async). The eager entry is a
+  **value** import of the whole call module:
+
+      app/(app)/projects/[id]/_layout.tsx
+        → components/team-chat/TeamChatSidebarProvider.tsx
+        → components/team-chat/NewConversationModal.tsx
+        → components/team-chat/NewMessagePicker.tsx      (imports huddleMediaSupported + joinHuddleCall)
+        → lib/huddle-call.ts
+        → lib/huddle-media.ts  →  import('./huddle-room') → livekit-client, @livekit/track-processors
+
+  Not “every screen imports it for `HuddleDock`” (an earlier draft of this note
+  said that; the chunk attribution below disproves it). Two levers, both on that
+  chain rather than on the build: move the three support flags to a
+  livekit-free module, and load `joinHuddleCall` lazily in the picker instead of
+  importing the call module for its value.
+
+  **Measured 2026-12-11 on `2e3898ad7`** (fresh `expo export`, chunk → route via
+  its `.js.map` sources, `livekit` case-insensitive hits in the chunk body):
+
+  | chunk | route | bytes | livekit hits |
+  |---|---|---:|---:|
+  | `__common` | shared (1,115 app sources) | 9,303,016 | **0** |
+  | `_layout-209ed4c…` | `app/(app)/projects/[id]/_layout.tsx` | 1,375,150 | **193** |
+  | `index-e8e4ce…` | entry | 1,125,796 | 0 |
+  | `_layout-bbbdb3…` | `app/(app)/_layout.tsx` | 187,790 | 0 |
+  | `[conversationId]-…` | `app/(app)/c/[conversationId].tsx` | 100,730 | 0 |
+
+  Two consequences. **The chat channel boot carries no livekit at all** — cold
+  opening `/c/<id>` fetches `__common`, the entry, `(app)/_layout` and the
+  conversation chunk, and every one of them is clean; livekit is eager only when
+  the boot route is a project workspace (the local-mode home). And all livekit
+  bytes sit in one route chunk, so trimming them moves ~0.5–1.3 MB off the
+  project-home boot, not off every boot.
+
+  A `huddle-capabilities` split plus a dynamic `connectHuddleMedia` at the two
+  join sites was written and reverted: it cut the static edge from `huddle-call`
+  to `huddle-media` but left the payload where it was, because `huddle-media` was
+  still reachable *synchronously* from the eager graph, so its `huddle-room` hop
+  stayed folded in. Both levers above have to land together, which is why this is
+  its own card rather than a line in this one.
 - **Sentry (~1.0 MB)** — `Sentry.init()` runs in the root layout before the first
   frame, and `@sentry/react-native` pulls `@sentry/conventions`,
   `@sentry/replay` and `@sentry/feedback` as one graph. Splitting it means losing
