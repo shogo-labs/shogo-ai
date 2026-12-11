@@ -97,16 +97,18 @@ export function localGitHubWorkspace(workspacePath: string): GitHubWorkspace {
 }
 
 export interface RuntimeGitHubWorkspaceDeps {
-  resolveUrl: (projectId: string) => Promise<string>;
+  /** The runtime URL plus the identity behind it (SHO-699). */
+  resolveTarget: (projectId: string) => Promise<{ url: string; runtimeKey?: string }>;
   runtimeToken: (projectId: string) => Promise<string>;
   /** Forget the cached route to the project's runtime so the next resolve asks the host again. */
   dropCachedUrl: (projectId: string) => Promise<void>;
 }
 
 const defaultRuntimeDeps: RuntimeGitHubWorkspaceDeps = {
-  async resolveUrl(projectId) {
+  async resolveTarget(projectId) {
     const { resolveProjectPodUrl } = await import('../lib/resolve-pod-url');
-    return (await resolveProjectPodUrl(projectId, { logTag: 'GitHubWorkspace' })).url;
+    const resolved = await resolveProjectPodUrl(projectId, { logTag: 'GitHubWorkspace' });
+    return { url: resolved.url, runtimeKey: resolved.runtimeKey };
   },
   async runtimeToken(projectId) {
     const { deriveProjectRuntimeToken } = await import('../lib/project-runtime-token');
@@ -146,7 +148,10 @@ export function runtimeGitHubWorkspace(
         body: JSON.stringify({ projectId, ...input }),
         signal: AbortSignal.timeout(RUNTIME_GIT_TIMEOUT_MS),
       },
-      resolve: async () => `${await deps.resolveUrl(projectId)}/agent/github/git`,
+      resolve: async () => {
+        const target = await deps.resolveTarget(projectId);
+        return { url: `${target.url}/agent/github/git`, runtimeKey: target.runtimeKey ?? null };
+      },
     });
     const body = (await response.json().catch(() => null)) as GitHubWorkspaceOpResult | null;
     return { status: response.status, body };

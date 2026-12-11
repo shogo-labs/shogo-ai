@@ -527,7 +527,7 @@ export async function uploadPublishedArtifact(input: {
         },
         resolve: async () => ({
           url: `${target.url}/agent/publish-artifact?${query.toString()}`,
-          runtimeKey: target.runtimeKey,
+          runtimeKey: target.runtimeKey ?? null,
         }),
       })
       if (!res.ok) {

@@ -70,6 +70,7 @@ describe('resolveProjectPodUrl', () => {
       mode: 'host',
       url: 'http://127.0.0.1:39300',
       runtime,
+      runtimeKey: 'ws:proj:proj-3',
     })
   })
 

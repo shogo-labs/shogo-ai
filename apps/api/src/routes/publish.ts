@@ -973,15 +973,21 @@ async function seedPublishedData(subdomain: string, projectId: string): Promise<
  * manual dev->live data push.
  */
 async function fetchDevWritableArchive(projectId: string): Promise<Buffer | null> {
-  const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-  const podUrl = await getProjectPodUrl(projectId)
-  const response = await fetch(
-    `${podUrl}/agent/published-data-archive?projectId=${encodeURIComponent(projectId)}`,
-    {
-    headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-    signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+  const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+  const response = await runtimeFetch({
+    logTag: 'publish/dev-archive',
+    init: {
+      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
     },
-  )
+    resolve: async () => {
+      const target = await getProjectPodTarget(projectId)
+      return {
+        url: `${target.url}/agent/published-data-archive?projectId=${encodeURIComponent(projectId)}`,
+        runtimeKey: target.runtimeKey ?? null,
+      }
+    },
+  })
   if (response.status === 404) return null
   if (!response.ok) {
     throw new Error(`published-data-archive returned ${response.status}`)
@@ -1035,7 +1041,7 @@ async function fetchSchemaFingerprint(target: ProjectPodTarget, projectId: strin
       },
       resolve: async () => ({
         url: `${target.url}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`,
-        runtimeKey: target.runtimeKey,
+        runtimeKey: target.runtimeKey ?? null,
       }),
     })
     if (!res.ok) return null
@@ -1143,10 +1149,15 @@ async function pushPublishedData(
   // 3. Disarm the running writer so it can't overwrite the fresh push.
   if (publishedWarm) {
     try {
-      const res = await fetch(`${manager.publishedServiceUrl(projectId)}/agent/published-data/suspend`, {
-        method: "POST",
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: AbortSignal.timeout(10_000),
+      const res = await runtimeFetch({
+        logTag: 'publish/published-suspend',
+        runtimeKey: publishedRuntimeKey(projectId),
+        init: {
+          method: "POST",
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: AbortSignal.timeout(10_000),
+        },
+        resolve: async () => `${manager.publishedServiceUrl(projectId)}/agent/published-data/suspend`,
       })
       if (!res.ok) console.warn(`[Publish] suspend published writer returned ${res.status} for ${projectId}`)
     } catch (err: any) {

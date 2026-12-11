@@ -39,6 +39,8 @@ const RUNTIME_TIMEOUT_MS = 120_000
 interface ResolvedRuntime {
   url: string
   token: string
+  /** The runtime identity behind `url`, when the resolver knows it (SHO-699). */
+  runtimeKey?: string
 }
 
 async function resolveRuntime(
@@ -69,7 +71,10 @@ async function resolveRuntime(
   }
   try {
     const token = await deriveProjectRuntimeToken(projectId, { workspaceId })
-    return { ok: true, value: { url: resolution.url.replace(/\/+$/, ''), token } }
+    return {
+      ok: true,
+      value: { url: resolution.url.replace(/\/+$/, ''), token, runtimeKey: resolution.runtimeKey },
+    }
   } catch (err: any) {
     return {
       ok: false,
@@ -90,13 +95,27 @@ async function callRuntime(
   const target = await resolveRuntime(projectId, workspaceId, deps)
   if (!target.ok) return target
   try {
-    const res = await fetch(`${target.value.url}${path}`, {
-      ...init,
-      headers: { 'x-runtime-token': target.value.token, ...(init.headers as Record<string, string>) },
-      signal: AbortSignal.timeout(RUNTIME_TIMEOUT_MS),
+    const { runtimeFetch } = await import('./runtime-fetch')
+    const res = await runtimeFetch({
+      logTag: 'project-runtime-files',
+      runtimeKey: target.value.runtimeKey ?? null,
+      init: {
+        ...init,
+        headers: { 'x-runtime-token': target.value.token, ...(init.headers as Record<string, string>) },
+        signal: AbortSignal.timeout(RUNTIME_TIMEOUT_MS),
+      },
+      resolve: async () => `${target.value.url}${path}`,
     })
     return { ok: true, value: res }
   } catch (err: any) {
+    if (err?.name === 'RuntimeMisroutedError') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'runtime_misrouted',
+        message: 'The project runtime that answered was not this project\'s; retry shortly',
+      }
+    }
     return {
       ok: false,
       status: 503,

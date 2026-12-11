@@ -121,10 +121,13 @@ export class LocalHeartbeatScheduler extends BaseHeartbeatScheduler {
       const token = await deriveProjectRuntimeToken(projectId)
 
       // Desktop goes through the same guard as cloud (no cloud-only branch):
-      // the local runtime checks the identity header too.
+      // the local runtime checks the identity header too, and it is the anchored
+      // merged-root runtime this API started for the project.
       const { runtimeFetch } = await import('./runtime-fetch')
+      const { projectRuntimeKey } = await import('./runtime-key')
       const response = await runtimeFetch({
         logTag: 'heartbeat/trigger',
+        runtimeKey: projectRuntimeKey(projectId),
         init: {
           method: 'POST',
           headers: {

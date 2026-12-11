@@ -97,14 +97,19 @@ export interface RuntimeFetchOptions {
    * `ws:proj:<anchorProjectId>` or `published:<projectId>`. It is both the header
    * value and the key the answer is checked against.
    *
-   * Omit it when the resolver cannot say which runtime identity is behind the
-   * URL — a desktop-hosted runtime the API did not boot (possibly an older
-   * release), or a test seam that only answers with a URL. The call then goes
-   * out exactly as it did before the guard existed: no header, no judgement. A
-   * runtime that DOES carry the guard still refuses a request addressed
-   * elsewhere, so this is only a fallback for targets we cannot name.
+   * Every caller must give one — the enumerator in
+   * `runtime-fetch-call-sites.test.ts` fails any `runtimeFetch` call whose
+   * arguments do not name a runtime, so this is a hard requirement that also
+   * covers the resolver form (`resolve` returning `{ url, runtimeKey }`). An
+   * omitted key throws at runtime rather than silently going unguarded.
+   *
+   * `null` is the ONE explicit escape: it says the API genuinely cannot name the
+   * runtime behind the URL (a desktop-hosted runtime it did not boot, or a test
+   * seam that only answers with a URL). The call then goes out exactly as it did
+   * before the guard existed — no header, no judgement — and the enumerator
+   * pins the exact set of call sites allowed to do it.
    */
-  runtimeKey?: string
+  runtimeKey?: string | null
   /**
    * Resolves the FULL target URL, and — when the resolver knows it — the
    * runtime identity behind it. Called once; called again after a misroute, once
@@ -121,10 +126,16 @@ export interface RuntimeFetchOptions {
   logTag?: string
   /** Retry a misroute once. Defaults to idempotent methods only (GET/HEAD). */
   retryOnMisroute?: boolean
+  /**
+   * Transport seam. Production always uses the global `fetch`; a caller that
+   * already injects a fetch for tests (the local publish service) passes it here
+   * so its calls still get the identity header and the response judgement.
+   */
+  fetchImpl?: typeof fetch
 }
 
 /** What a resolver hands back: a bare URL, or the URL plus the runtime's key. */
-export type RuntimeTarget = { url: string; runtimeKey?: string }
+export type RuntimeTarget = { url: string; runtimeKey?: string | null }
 
 export type RuntimeRouteVerdict =
   | { misrouted: false }
@@ -202,14 +213,27 @@ export async function runtimeFetch(
   for (let attempt = 0; attempt < attempts; attempt++) {
     const target = await opts.resolve()
     const targetUrl = typeof target === 'string' ? target : target.url
-    const runtimeKey = (typeof target === 'string' ? undefined : target.runtimeKey) ?? opts.runtimeKey
-    if (!runtimeKey) {
-      // We cannot name the runtime behind this URL (a desktop runtime the API
-      // did not boot, or a resolver that only answers with a URL), so we neither
-      // assert an identity nor judge the answer — exactly the pre-guard call.
-      return fetch(targetUrl, opts.init)
+    // The resolver's word wins, including an explicit null ("this URL cannot be
+    // named"); an options-level key is the fallback for a resolver that only
+    // knows the URL.
+    const resolvedKey = typeof target === 'string' ? undefined : target.runtimeKey
+    const runtimeKey = resolvedKey === undefined ? opts.runtimeKey : resolvedKey
+    if (runtimeKey === undefined) {
+      // Compile-enforced for TypeScript callers; this catches a JS caller or a
+      // cast that slipped one through.
+      throw new Error(
+        `[${logTag}] runtimeFetch needs a runtimeKey — name the runtime this call is for, ` +
+          `or pass null deliberately when it cannot be named`,
+      )
     }
-    const response = await fetch(targetUrl, {
+    if (runtimeKey === null) {
+      // The API cannot say which runtime identity is behind this URL (a desktop
+      // runtime it did not boot, or a test seam that only answers with a URL), so
+      // it neither asserts an identity nor judges the answer — the pre-guard
+      // call. `runtime-fetch-call-sites.test.ts` pins who is allowed to do this.
+      return (opts.fetchImpl ?? fetch)(targetUrl, opts.init)
+    }
+    const response = await (opts.fetchImpl ?? fetch)(targetUrl, {
       ...opts.init,
       headers: withRuntimeKey(opts.init?.headers, runtimeKey),
     })

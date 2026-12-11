@@ -202,14 +202,25 @@ describe('runtimeFetch', () => {
     expect(calls[0].header).toBe('ws:proj:a')
   })
 
-  test('with no key it sends no header and returns what answers (pre-guard target)', async () => {
+  test('with an explicit null key it sends no header and returns what answers (pre-guard target)', async () => {
     // A desktop-hosted runtime the API did not boot, or a resolver that only
-    // knows a URL: the call must behave exactly as it did before the guard.
+    // knows a URL: the caller says so with `runtimeKey: null` and the call must
+    // behave exactly as it did before the guard.
     runtimes.set('http://unknown/', { key: 'ws:proj:b', body: 'B' })
-    const res = await runtimeFetch({ resolve: async () => 'http://unknown/' })
+    const res = await runtimeFetch({ runtimeKey: null, resolve: async () => 'http://unknown/' })
     expect(await res.text()).toBe('B')
     expect(calls[0].header).toBeNull()
     expect(invalidated).toEqual([])
+  })
+
+  test('a call that names no runtime at all is refused before it goes out', async () => {
+    // The one thing that must never happen silently: an unguarded runtime call
+    // nobody declared. TypeScript catches it; this is the JS/cast path.
+    runtimes.set('http://unknown/', { key: 'ws:proj:b', body: 'B' })
+    await expect(
+      runtimeFetch({ resolve: async () => 'http://unknown/' } as any),
+    ).rejects.toThrow(/needs a runtimeKey/)
+    expect(calls.length).toBe(0)
   })
 
   test('a caller-supplied header cannot override the identity we send', async () => {

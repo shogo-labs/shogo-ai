@@ -1687,6 +1687,16 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
    * - Waiting if runtime is already starting from another request
    */
   async function getProjectUrl(projectId: string): Promise<string> {
+    return (await getProjectTarget(projectId)).url
+  }
+
+  /**
+   * `getProjectUrl` plus the runtime identity behind it (SHO-699), so every
+   * proxied chat call can name the runtime it is addressed to.
+   */
+  async function getProjectTarget(
+    projectId: string,
+  ): Promise<{ url: string; runtimeKey?: string }> {
     if (!isKubernetes() && !runtimeManager) {
       throw new Error("No runtime manager available for local development")
     }
@@ -1715,7 +1725,7 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
       metalRetryDelayMs: 1000,
       runtimeManager: runtimeManager ?? undefined,
     })
-    return res.url
+    return { url: res.url, runtimeKey: res.runtimeKey }
   }
 
   /**
@@ -1823,19 +1833,21 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
       }
 
       let podUrl: string
+      let podRuntimeKey: string | null = null
       try {
         const podStartTime = Date.now()
         podUrl = await chatTracer.startActiveSpan("chat.get_pod_url", {
           attributes: { "project.id": projectId },
         }, async (podSpan) => {
           try {
-            const { value: url, wake } = await captureWake(() => getProjectUrl(projectId))
+            const { value: target, wake } = await captureWake(() => getProjectTarget(projectId))
             latency.resolved(wake)
+            podRuntimeKey = target.runtimeKey ?? null
             podSpan.setAttribute("wake.mode", wake?.mode ?? "none")
-            podSpan.setAttribute("pod.url", url)
+            podSpan.setAttribute("pod.url", target.url)
             podSpan.setAttribute("pod.resolve_ms", Date.now() - podStartTime)
             podSpan.setStatus({ code: SpanStatusCode.OK })
-            return url
+            return target.url
           } catch (err: any) {
             podSpan.setStatus({ code: SpanStatusCode.ERROR, message: err.message })
             podSpan.recordException(err)
@@ -2294,11 +2306,10 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
               // transient/connection error, so a misroute is surfaced as a
               // throw and handled there — never as a foreign body.
               const { runtimeFetch } = await import('../lib/runtime-fetch')
-              // `podUrl` may be a desktop tunnel this API did not boot, so no
-              // identity is asserted here; the runtime's own guard still applies.
               const r = await runtimeFetch({
                 logTag: 'project-chat',
                 retryOnMisroute: false,
+                runtimeKey: podRuntimeKey,
                 init: { method: "POST", headers, body, signal: fetchSignal },
                 resolve: async () => `${podUrl}${chatEndpoint}`,
               })
@@ -2684,10 +2695,11 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
                   podUrl = `http://${runtimeHost}:${agentPort}`
                   consecutiveConnectionErrors = 0
                 } else {
-                  const refreshed = await getProjectUrl(projectId)
-                  if (refreshed && refreshed !== podUrl) {
-                    console.log(`[ProjectChat] Runtime URL changed mid-retry: ${podUrl} -> ${refreshed}`)
-                    podUrl = refreshed
+                  const refreshed = await getProjectTarget(projectId)
+                  if (refreshed.url && refreshed.url !== podUrl) {
+                    console.log(`[ProjectChat] Runtime URL changed mid-retry: ${podUrl} -> ${refreshed.url}`)
+                    podUrl = refreshed.url
+                    podRuntimeKey = refreshed.runtimeKey ?? null
                     consecutiveConnectionErrors = 0
                   }
                 }

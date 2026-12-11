@@ -3230,12 +3230,15 @@ app.get('/api/projects/:projectId/preview/metro', async (c) => {
   // shape verbatim — we just forward it.
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { runtimeFetch } = await import('./lib/runtime-fetch')
       const response = await runtimeFetch({
         logTag: 'preview/metro',
         init: { method: 'GET' },
-        resolve: async () => `${await getProjectPodUrl(projectId)}/preview/metro`,
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/preview/metro`, runtimeKey: target.runtimeKey ?? null }
+        },
       })
       if (!response.ok) {
         return c.json({ error: 'Metro metadata fetch failed' }, response.status as any)
@@ -3296,21 +3299,23 @@ app.post('/api/projects/:projectId/runtime/restart', async (c) => {
     // In Kubernetes: Proxy to runtime pod's /preview/restart endpoint
     // This triggers a rebuild (vite build) and restarts the preview server
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const podTarget = await getProjectPodTarget(projectId)
+      const podUrl = podTarget.url
+
       console.log(`[Runtime Restart] Proxying to runtime pod: ${podUrl}/preview/restart`)
-      
+
       const { runtimeFetch } = await import('./lib/runtime-fetch')
       const response = await runtimeFetch({
         logTag: 'preview/restart',
+        runtimeKey: podTarget.runtimeKey ?? null,
         init: {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
           },
         },
-        resolve: async () => `${await getProjectPodUrl(projectId)}/preview/restart`,
+        resolve: async () => `${(await getProjectPodTarget(projectId)).url}/preview/restart`,
       })
       
       if (!response.ok) {
@@ -5156,16 +5161,19 @@ app.get('/api/projects/:projectId/files', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { runtimeFetch } = await import('./lib/runtime-fetch')
-      const podUrl = await getProjectPodUrl(projectId)
+      const podUrl = (await getProjectPodTarget(projectId)).url
       const targetUrl = `${podUrl}/files`
-      
+
       console.log(`[FilesProxy] Proxying file list to ${targetUrl}`)
-      
+
       const response = await runtimeFetch({
         logTag: 'files/list',
-        resolve: async () => `${await getProjectPodUrl(projectId)}/files`,
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/files`, runtimeKey: target.runtimeKey ?? null }
+        },
       })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
@@ -5203,16 +5211,19 @@ app.get('/api/projects/:projectId/files/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { runtimeFetch } = await import('./lib/runtime-fetch')
-      const podUrl = await getProjectPodUrl(projectId)
+      const podUrl = (await getProjectPodTarget(projectId)).url
       const targetUrl = `${podUrl}/files/${filePath}`
-      
+
       console.log(`[FilesProxy] Proxying file read to ${targetUrl}`)
-      
+
       const response = await runtimeFetch({
         logTag: 'files/read',
-        resolve: async () => `${await getProjectPodUrl(projectId)}/files/${filePath}`,
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/files/${filePath}`, runtimeKey: target.runtimeKey ?? null }
+        },
       })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
@@ -6927,6 +6938,13 @@ app.get('/api/projects/:projectId/chat/status', async (c) => {
 // installing mocks has no externally visible side effects beyond the project
 // pod itself.
 async function resolveAgentRuntimeUrl(projectId: string): Promise<string | null> {
+  return (await resolveAgentRuntimeTarget(projectId))?.url ?? null
+}
+
+/** `resolveAgentRuntimeUrl` plus the runtime identity behind the URL (SHO-699). */
+async function resolveAgentRuntimeTarget(
+  projectId: string,
+): Promise<{ url: string; runtimeKey?: string } | null> {
   try {
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     // Tool-mocks installer is best-effort: if K8s/host resolution
@@ -6935,7 +6953,7 @@ async function resolveAgentRuntimeUrl(projectId: string): Promise<string | null>
     const res = await resolveProjectPodUrl(projectId, {
       logTag: 'ToolMocks',
     })
-    return res.url
+    return { url: res.url, runtimeKey: res.runtimeKey }
   } catch (err: any) {
     console.warn(`[ToolMocks] Failed to resolve runtime URL for ${projectId}: ${err?.message ?? err}`)
     return null
@@ -6957,8 +6975,8 @@ app.post('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   const projectId = c.req.param('projectId')
   const body = await c.req.text()
 
-  const baseUrl = await resolveAgentRuntimeUrl(projectId)
-  if (!baseUrl) {
+  const target = await resolveAgentRuntimeTarget(projectId)
+  if (!target) {
     return c.json({ error: 'Project runtime is not available' }, 503)
   }
 
@@ -6967,6 +6985,7 @@ app.post('/api/projects/:projectId/agent/tool-mocks', async (c) => {
     const { runtimeFetch } = await import('./lib/runtime-fetch')
     const resp = await runtimeFetch({
       logTag: 'tool-mocks',
+      runtimeKey: target.runtimeKey ?? null,
       init: {
         method: 'POST',
         headers: {
@@ -6975,7 +6994,7 @@ app.post('/api/projects/:projectId/agent/tool-mocks', async (c) => {
         },
         body,
       },
-      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? baseUrl}/agent/tool-mocks`,
+      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? target.url}/agent/tool-mocks`,
     })
     const text = await resp.text()
     return new Response(text, {
@@ -6993,8 +7012,8 @@ app.delete('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   }
   const projectId = c.req.param('projectId')
 
-  const baseUrl = await resolveAgentRuntimeUrl(projectId)
-  if (!baseUrl) {
+  const target = await resolveAgentRuntimeTarget(projectId)
+  if (!target) {
     return c.json({ error: 'Project runtime is not available' }, 503)
   }
 
@@ -7003,11 +7022,12 @@ app.delete('/api/projects/:projectId/agent/tool-mocks', async (c) => {
     const { runtimeFetch } = await import('./lib/runtime-fetch')
     const resp = await runtimeFetch({
       logTag: 'tool-mocks',
+      runtimeKey: target.runtimeKey ?? null,
       init: {
         method: 'DELETE',
         headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
       },
-      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? baseUrl}/agent/tool-mocks`,
+      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? target.url}/agent/tool-mocks`,
     })
     const text = await resp.text()
     return new Response(text, {

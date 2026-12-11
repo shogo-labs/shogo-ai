@@ -295,6 +295,7 @@ export async function resolveWorkspaceRuntimeUrl(
           workspaceId,
           anchorProjectId: opts.anchorProjectId,
         }),
+        runtimeKey: workspaceRuntimeKey(workspaceId, opts.anchorProjectId),
       }
     }
   }
@@ -445,5 +446,10 @@ export async function resolveWorkspaceRuntimeUrl(
     // runtime.url isn't a URL; leave host=localhost.
   }
   const agentPort = runtime.agentPort ?? (runtime.port + 1000)
-  return { mode: 'host', url: `http://${host}:${agentPort}`, runtime }
+  return {
+    mode: 'host',
+    url: `http://${host}:${agentPort}`,
+    runtime,
+    runtimeKey: workspaceRuntimeKey(workspaceId, opts.anchorProjectId),
+  }
 }

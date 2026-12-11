@@ -131,9 +131,9 @@ const EXPLICIT_EXCEPTIONS: Record<string, string> = {
     '"runtime_not_in_home_region", homeRegion} (isNotInHomeRegion -> runtimeNotInHomeRegionUpgradeResponse) ' +
     'instead of a bare 503, and GET /api/projects/:projectId/runtime-origin (blanket pin) tells the client ' +
     'which origin to reconnect to.',
-  resolveAgentRuntimeUrl:
+  resolveAgentRuntimeTarget:
     'Helper for POST/DELETE /api/projects/:projectId/agent/tool-mocks (blanket pin); demo mode only, which is ' +
-    'off whenever isKubernetes() is true.',
+    'off whenever isKubernetes() is true. `resolveAgentRuntimeUrl` is its URL-only wrapper.',
   'export default {':
     'Pre-Hono WebSocket bridges (port tunnel, terminal, preview): they cannot be proxied, so they rely on the ' +
     'assertRuntimeInHomeRegion backstop inside resolveProjectPodUrl -> resolveWorkspaceRuntimeUrl, and answer ' +

@@ -43,9 +43,11 @@ async function invalidateMetalWorkspaceRuntimeUrl(workspaceId: string): Promise<
   getMetalWarmPoolController().invalidateUrlCache(workspaceRuntimeKey(workspaceId))
 }
 
-async function defaultResolveWorkspaceRuntimeUrl(workspaceId: string): Promise<string> {
+async function defaultResolveWorkspaceRuntimeUrl(
+  workspaceId: string,
+): Promise<{ url: string; runtimeKey?: string }> {
   const resolved = await resolveWorkspaceRuntime(workspaceId, { attachedProjectIds: [], logTag: 'SharedFiles' })
-  return resolved.url
+  return { url: resolved.url, runtimeKey: resolved.runtimeKey }
 }
 
 const DOWNLOAD_LIMIT = 120
@@ -176,7 +178,9 @@ export interface SharedFileRouteDeps {
   pinChatToHomeRegion?: typeof pinChatToHomeRegion
   pinWorkspaceToHomeRegion?: typeof pinWorkspaceToHomeRegion
   resolveAgentProxyPodUrl?: typeof resolveAgentProxyPodUrl
-  resolveWorkspaceRuntimeUrl?: (workspaceId: string) => Promise<string>
+  resolveWorkspaceRuntimeUrl?: (
+    workspaceId: string,
+  ) => Promise<string | { url: string; runtimeKey?: string }>
   deriveProjectRuntimeToken?: typeof deriveProjectRuntimeToken
   deriveWorkspaceRuntimeToken?: typeof deriveWorkspaceRuntimeToken
   relayAgentProxyViaTunnel?: typeof relayAgentProxyViaTunnel
@@ -248,15 +252,22 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
     for (const shape of shapes) {
       const agentPath = `/agent/workspace/download/${encodeRuntimePath(shape.path)}`
       const agentUrlPath = shape.scope ? `${agentPath}?scope=${shape.scope}` : agentPath
-      const fetchRuntime = (url: string, runtimeToken: string) =>
+      const fetchRuntime = (
+        target: string | { url: string; runtimeKey?: string },
+        runtimeToken: string,
+      ) =>
         runtimeFetch({
           logTag: 'shared-files',
+          runtimeKey: typeof target === 'string' ? null : target.runtimeKey ?? null,
           init: {
             method: 'GET',
             headers: { 'x-runtime-token': runtimeToken, ...rangeHeaders },
             signal: c.req.raw.signal,
           },
-          resolve: async () => `${url.replace(/\/+$/, '')}${agentUrlPath}`,
+          resolve: async () => {
+            const url = typeof target === 'string' ? target : target.url
+            return `${url.replace(/\/+$/, '')}${agentUrlPath}`
+          },
         })
 
       let runtimeLabel = ''
@@ -270,9 +281,10 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
         try {
           let upstream: Response
           if (!projectId) {
-            const url = await resolveWorkspaceRuntimeUrl(workspaceId)
-            runtimeLabel = url
-            upstream = await fetchRuntime(url, deriveWorkspaceToken(workspaceId))
+            const workspaceTarget = await resolveWorkspaceRuntimeUrl(workspaceId)
+            const workspaceUrl = typeof workspaceTarget === 'string' ? workspaceTarget : workspaceTarget.url
+            runtimeLabel = workspaceUrl
+            upstream = await fetchRuntime(workspaceTarget, deriveWorkspaceToken(workspaceId))
           } else {
             const resolution = await resolveRuntime(projectId)
             if (!resolution.ok) {
@@ -293,7 +305,7 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
                   method: 'GET',
                   headers: { 'x-runtime-token': runtimeToken, ...rangeHeaders },
                 })
-              : await fetchRuntime(resolution.url, runtimeToken)
+              : await fetchRuntime({ url: resolution.url, runtimeKey: resolution.runtimeKey }, runtimeToken)
           }
 
           if (upstream.ok) {

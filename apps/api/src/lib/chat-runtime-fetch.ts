@@ -97,9 +97,10 @@ export async function fetchFromProjectRuntime(
     logTag: 'ChatRuntimeFetch',
     init: { ...init, headers },
     // Re-resolve on a misroute: the runtime that answered was not this project's.
+    // The key rides along from that same resolution — or `null` when it has none.
     resolve: async () => {
       const base = await resolveBase()
-      return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey }
+      return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey ?? null }
     },
   })
 }
@@ -140,7 +141,7 @@ export async function fetchFromWorkspaceRuntime(
       init: { ...init, headers },
       resolve: async () => {
         const base = await resolveBase()
-        return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey }
+        return { url: `${base.url}${path}`, runtimeKey: base.runtimeKey ?? null }
       },
     })
     if (!retryable || Date.now() >= deadline || !(await isRuntimeNotReady(response))) return response

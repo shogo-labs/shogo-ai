@@ -84,6 +84,7 @@ describe('resolveProjectPodUrl — anchored workspace runtime', () => {
       mode: 'host',
       url: 'http://127.0.0.1:9000',
       runtime,
+      runtimeKey: 'ws:proj:project-1',
     })
     expect(startProject).toHaveBeenCalledTimes(1)
     expect(opts.leaseKeys).toEqual([])

@@ -246,7 +246,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
      * here would just be a second round trip for the same answer.
      */
     precomputedKind?: WorkspaceKind,
-  ): Promise<{ url: string; mode: string } | { res: Response }> {
+  ): Promise<{ url: string; mode: string; runtimeKey?: string } | { res: Response }> {
     let workspaceKind: WorkspaceKind | undefined = precomputedKind
     if (!workspaceKind) {
       try {
@@ -265,7 +265,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         workspaceKind,
         ...extra,
       })
-      return { url: resolved.url, mode: resolved.mode }
+      return { url: resolved.url, mode: resolved.mode, runtimeKey: resolved.runtimeKey }
     } catch (err) {
       if (err instanceof WorkspaceRuntimeNotEnabledError) {
         return {
@@ -1051,6 +1051,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     )
     if ('res' in runtimeRes) return runtimeRes.res
     let podUrl = runtimeRes.url
+    let podRuntimeKey: string | null = runtimeRes.runtimeKey ?? null
 
     // The caller already passed hasWorkspaceAccess, so attribute billing +
     // Composio identity to the authenticated user.
@@ -1133,6 +1134,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
                 const r = await runtimeFetch({
                   logTag: 'workspace-chat',
                   retryOnMisroute: false,
+                  runtimeKey: podRuntimeKey,
                   init: { method: 'POST', headers, body, signal: fetchSignal },
                   resolve: async () => `${podUrl}/agent/chat`,
                 })
@@ -1170,6 +1172,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
                   ...runtimeExtra,
                 })
                 podUrl = refreshed.url
+                podRuntimeKey = refreshed.runtimeKey ?? null
               } catch {
                 /* keep old url */
               }
@@ -1479,6 +1482,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
                 ...runtimeExtra,
               })
               podUrl = refreshed.url
+              podRuntimeKey = refreshed.runtimeKey ?? null
             } catch {
               /* keep old url */
             }
