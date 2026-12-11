@@ -98,7 +98,7 @@ describe('analytics.service.ts — Postgres dialect branches (SHOGO_LOCAL_MODE u
   })
 
   test('getFirst72hCohorts emits the Postgres dialect: EXTRACT(EPOCH …), $n params, one statement', async () => {
-    await getFirst72hCohorts('90d', { asOf: new Date('2026-12-01T00:00:00Z') })
+    await getFirst72hCohorts('90d', { asOf: new Date() })
     expect(captured.length).toBe(1)
     const q = captured[0] ?? ''
     // Dialect-distinctive: the shared secondsBetween/floorDays helpers.

@@ -24,7 +24,10 @@ setupChannelsTestDb()
 const { prisma } = await import('../lib/prisma') as { prisma: any }
 const analytics = await import('../services/analytics.service')
 
-const AS_OF = new Date('2026-12-01T12:00:00.000Z')
+// Derived from the clock, not a literal: the whole fixture is relative to this
+// instant and every assertion is passed it as `asOf`, so the file cannot age
+// out and `check:test-clock` stays green (SHO-505 / SHO-703 QA).
+const AS_OF = new Date(Math.floor(Date.now() / 60_000) * 60_000)
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
 const ago = (ms: number) => new Date(AS_OF.getTime() - ms)
