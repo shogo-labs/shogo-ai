@@ -70,6 +70,8 @@ def leg_gap_pocket(frame: Image.Image) -> int:
     if not rows.size:
         return 0
     top, bottom = rows[0], rows[-1]
+    cols = np.flatnonzero((alpha > 64).any(axis=0))
+    left, right = cols[0], cols[-1]
     rgb = px[..., :3]
     sat = rgb.max(axis=2) - rgb.min(axis=2)
     val = rgb.max(axis=2)
@@ -78,8 +80,15 @@ def leg_gap_pocket(frame: Image.Image) -> int:
     parts, n = ndimage.label(white)
     if not n:
         return 0
-    biggest = int(ndimage.sum(white, parts, np.arange(1, n + 1)).max())
-    return biggest if biggest >= max(MIN_SCRAP_PX, frame.width * frame.height // 10000) else 0
+    limit = max(MIN_SCRAP_PX, frame.width * frame.height // 10000)
+    center = (left + right + 1) / 2
+    half_gap = (right - left + 1) * 0.15
+    for label, box in enumerate(ndimage.find_objects(parts), start=1):
+        size = int((parts == label).sum())
+        patch_center = (box[1].start + box[1].stop) / 2
+        if size >= limit and abs(patch_center - center) <= half_gap:
+            return size
+    return 0
 
 
 def main() -> None:
