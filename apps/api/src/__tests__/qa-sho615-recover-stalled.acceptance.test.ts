@@ -19,7 +19,8 @@
  *      that person — while the build-ready / credits-reset copy carries the
  *      signed link instead of the old `/settings/account` preferences URL.
  *   4. A paid checkout leaves `payment_method_types` unset (dynamic methods:
- *      Link, Apple Pay, Google Pay), and a trial stays card-only (G10 default).
+ *      Link, Apple Pay, Google Pay), and a trial takes a card or Link with
+ *      risk-based 3DS (G10 default, relaxed for trials by SHO-709 §A).
  *   5. With email not configured (local mode) the sweep short-circuits before
  *      any query and writes no ledger rows.
  *
@@ -396,9 +397,11 @@ describe('SHO-615 AC4 — Link stays on for paid checkouts (G10)', () => {
     expect(paid.metadata.userId).toBe('u-paid')
   })
 
-  test('a trial stays card-only until Russell says otherwise', () => {
+  test('a trial takes a card or Link with risk-based 3DS (SHO-709 §A)', () => {
     const trial = trialService.trialCheckoutParams(7, { workspaceId: 'ws-1' })
-    expect(trial.payment_method_types).toEqual(['card'])
+    expect(trial.payment_method_types).toEqual(['card', 'link'])
+    expect(trial.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
+    expect(trial.billing_address_collection).toBe('required')
     expect(trial.metadata?.trial).toBe('true')
   })
 })

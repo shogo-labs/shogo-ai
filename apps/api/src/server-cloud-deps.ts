@@ -12,7 +12,7 @@ import Stripe from 'stripe'
 import { getPriceId, getInstancePriceId } from './config/stripe-prices'
 import { getCurrencyForCountry, formatPrice, SUPPORTED_CURRENCIES } from './config/currencies'
 import { getExchangeRates, convertPrice } from './services/exchange-rate.service'
-import { buildRegionalPlans } from './config/regional-plan-pricing'
+import { buildRegionalPlans, regionalNotices } from './config/regional-plan-pricing'
 import * as billingService from './services/billing.service'
 import * as billingSummaryService from './services/billing-summary.service'
 import * as appleIap from './services/apple-iap.service'
@@ -87,6 +87,7 @@ export {
   getExchangeRates,
   convertPrice,
   buildRegionalPlans,
+  regionalNotices,
   billingService,
   billingSummaryService,
   appleIap,

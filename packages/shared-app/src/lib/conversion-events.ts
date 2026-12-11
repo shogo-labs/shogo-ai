@@ -52,6 +52,20 @@ export function purchaseEventId(checkoutSessionId: string): string {
 }
 
 /**
+ * `InitiateCheckout`'s id: the checkout session id (SHO-709).
+ *
+ * The browser fires the pixel event with the value `createCheckoutSession`
+ * returned and the server fires the Conversions API event when it creates that
+ * same session, so the two collapse into one conversion instead of counting the
+ * button tap — which is what used to happen, 97 times, before any session
+ * existed. No prefix: Meta treats `event_name` + `event_id` as one pair, and a
+ * session can never also be a `Purchase` for a different event name.
+ */
+export function initiateCheckoutEventId(checkoutSessionId: string): string {
+  return checkoutSessionId
+}
+
+/**
  * A free trial's id, anchored to the *checkout session* (SHO-635).
  *
  * The browser reaches the success page with `session_id` and the server sees

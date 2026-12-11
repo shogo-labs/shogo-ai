@@ -19,8 +19,9 @@
  * same cardholder name at the same billing postal code.
  *
  * Weak links (two different kinds): the same normalised display name, the same
- * email stem, the same cardholder name alone, or a signup/checkout address
- * that belongs to a hosting provider.
+ * email stem, the same cardholder name alone, a shared Link account email
+ * (SHO-709 — a trial can be funded through Link with no card behind it), or a
+ * signup/checkout address that belongs to a hosting provider.
  */
 
 import { prisma } from '../lib/prisma'
@@ -48,6 +49,8 @@ export type TrialLinkKind =
   | 'shared_display_name'
   | 'shared_email_stem'
   | 'shared_cardholder_name'
+  /** Two trials funded through Link with the same Link account email (SHO-709). */
+  | 'shared_link_email'
   | 'hosting_ip'
 
 const STRONG_KINDS: ReadonlySet<TrialLinkKind> = new Set([
@@ -86,6 +89,12 @@ export interface TrialCardIdentity {
   cardholderName: string | null
   billingCountry: string | null
   billingPostal: string | null
+  /**
+   * The Link account's email, when the trial was funded through Link (SHO-709).
+   * A bare `link` payment method has no card behind it, so this — with the
+   * name and postal code — is what can recognise the buyer on a second try.
+   */
+  linkEmail?: string | null
 }
 
 /** Normalise a cardholder name for comparison (`Acme Ltd.` == `ACME LTD`). */
@@ -112,6 +121,8 @@ interface IdentityKeys {
   cardFingerprints: Set<string>
   cardholderNames: Set<string>
   cardholderPostals: Set<string>
+  /** Link account emails this identity has been seen paying with (SHO-709). */
+  linkEmails: Set<string>
 }
 
 function emptyKeys(): IdentityKeys {
@@ -125,6 +136,7 @@ function emptyKeys(): IdentityKeys {
     cardFingerprints: new Set(),
     cardholderNames: new Set(),
     cardholderPostals: new Set(),
+    linkEmails: new Set(),
   }
 }
 
@@ -135,6 +147,7 @@ interface RedemptionRow {
   cardholderName: string | null
   billingCountry: string | null
   billingPostal: string | null
+  linkEvidence: unknown
 }
 
 /**
@@ -179,6 +192,7 @@ async function loadIdentityKeys(
         cardholderName: true,
         billingCountry: true,
         billingPostal: true,
+        linkEvidence: true,
       },
     }),
   ])
@@ -218,6 +232,10 @@ async function loadIdentityKeys(
     const postal = normalizeBillingPostal(redemption.billingPostal)
     const country = redemption.billingCountry?.toUpperCase() ?? null
     if (cardholder && postal) entry.cardholderPostals.add(`${cardholder}|${country ?? ''}|${postal}`)
+    // A trial paid through Link has no card fingerprint; the Link account email
+    // recorded with it is the identity it can be recognised by (SHO-709).
+    const linkEmail = linkEmailOf(redemption.linkEvidence)
+    if (linkEmail) entry.linkEmails.add(linkEmail)
   }
 
   return keys
@@ -227,10 +245,23 @@ interface BuyerCardKeys {
   fingerprint: string | null
   cardholderName: string | null
   postalKey: string | null
+  linkEmail: string | null
+}
+
+/**
+ * The canonical Link email stored on a redemption (SHO-709). It lives in
+ * `linkEvidence`, the Json column that already carries why a trial was
+ * blocked — `{ linkEmail }` on a recorded trial is the one identity a Link-only
+ * payment leaves behind, and reading it here keeps the column's single row per
+ * workspace doing both jobs (no schema change).
+ */
+function linkEmailOf(linkEvidence: unknown): string | null {
+  const value = (linkEvidence as { linkEmail?: unknown } | null)?.linkEmail
+  return typeof value === 'string' && value ? canonicalizeEmail(value) : null
 }
 
 function cardKeysOf(card: TrialCardIdentity | null | undefined): BuyerCardKeys {
-  if (!card) return { fingerprint: null, cardholderName: null, postalKey: null }
+  if (!card) return { fingerprint: null, cardholderName: null, postalKey: null, linkEmail: null }
   const cardholderName = normalizeCardholderName(card.cardholderName)
   const postal = normalizeBillingPostal(card.billingPostal)
   const country = card.billingCountry?.toUpperCase() ?? null
@@ -238,6 +269,7 @@ function cardKeysOf(card: TrialCardIdentity | null | undefined): BuyerCardKeys {
     fingerprint: card.fingerprint ?? null,
     cardholderName,
     postalKey: cardholderName && postal ? `${cardholderName}|${country ?? ''}|${postal}` : null,
+    linkEmail: card.linkEmail ? canonicalizeEmail(card.linkEmail) : null,
   }
 }
 
@@ -312,6 +344,7 @@ export async function findTrialIdentityLink(params: {
   if (card.fingerprint) buyerKeys.cardFingerprints.add(card.fingerprint)
   if (card.cardholderName) buyerKeys.cardholderNames.add(card.cardholderName)
   if (card.postalKey) buyerKeys.cardholderPostals.add(card.postalKey)
+  if (card.linkEmail) buyerKeys.linkEmails.add(card.linkEmail)
 
   const others = await loadIdentityKeys(otherUserIds, params.asOf)
   const strong = new Set<TrialLinkKind>()
@@ -337,6 +370,19 @@ export async function findTrialIdentityLink(params: {
     }
     if (buyerKeys.emailCanonical && other.emailCanonical === buyerKeys.emailCanonical) {
       record('same_email', otherId)
+    }
+    // Link emails sit next to the account email (SHO-709): the same address on
+    // either side is the same person, whichever one Link knows them by.
+    for (const linkEmail of buyerKeys.linkEmails) {
+      if (other.emailCanonical === linkEmail) record('same_email', otherId)
+      for (const otherLinkEmail of other.linkEmails) {
+        if (otherLinkEmail === linkEmail) record('shared_link_email', otherId)
+      }
+    }
+    if (buyerKeys.emailCanonical) {
+      for (const otherLinkEmail of other.linkEmails) {
+        if (otherLinkEmail === buyerKeys.emailCanonical) record('same_email', otherId)
+      }
     }
     for (const fingerprint of other.cardFingerprints) {
       if (buyerKeys.cardFingerprints.has(fingerprint)) record('same_card', otherId)

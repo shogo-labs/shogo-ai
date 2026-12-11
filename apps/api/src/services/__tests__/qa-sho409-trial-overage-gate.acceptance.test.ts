@@ -922,13 +922,13 @@ describe('AC5: prepaid cards are refused at trial start', () => {
 })
 
 // ============================================================================
-// AC6 — trial checkout asks the issuer to authenticate the card
+// AC6 — trial checkout asks for 3D Secure, risk-based (SHO-709)
 // ============================================================================
 
 describe('AC6: 3D Secure on trial checkout only', () => {
-  it('a trial checkout requests 3DS', () => {
+  it('a trial checkout asks Stripe to decide on 3DS', () => {
     const p = trial.trialCheckoutParams(7, { workspaceId: 'w1' })
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 
   it('a paid checkout is unchanged', () => {
@@ -943,6 +943,6 @@ describe('AC6: 3D Secure on trial checkout only', () => {
       userId: 'u1',
       affiliate: { subscription_data: { metadata: {} } },
     } as any)
-    expect(fields.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(fields.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 })
