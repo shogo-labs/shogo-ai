@@ -158,6 +158,8 @@ export function trackPurchase(params: {
   currency?: string
   workspaceId?: string
   sessionId?: string
+  /** `metadata.offer` from verify-checkout; the server's Purchase carries it too. */
+  offer?: string | null
 }) {
   const hasChargedValue = params.value != null
   const value = params.value ??
@@ -177,6 +179,7 @@ export function trackPurchase(params: {
       currency,
       value,
       num_items: 1,
+      ...(params.offer ? { offer: params.offer } : {}),
     }, { eventID: eventId })
   }
 
@@ -249,7 +252,7 @@ export function trackBillingView(params: {
  */
 export function trackPlanClick(params: {
   planId: string
-  action: 'checkout' | 'trial' | 'change' | 'contact'
+  action: 'checkout' | 'trial' | 'offer' | 'change' | 'contact'
   billingInterval?: string
   seats?: number
   workspaceId?: string

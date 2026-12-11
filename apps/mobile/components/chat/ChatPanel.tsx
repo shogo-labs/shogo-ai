@@ -4999,9 +4999,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
     clearTrialOfferEverywhere()
     router.push({
       pathname: "/(app)/billing",
-      params: withTrial
-        ? { trial: trialOffer.plan }
-        : { checkout: trialOffer.plan },
+      params: trialOffer.offer
+        ? { checkout: trialOffer.plan, offer: trialOffer.offer }
+        : withTrial
+          ? { trial: trialOffer.plan }
+          : { checkout: trialOffer.plan },
     } as any)
   }, [trialOffer, trialEligible, clearTrialOfferEverywhere, router])
 
@@ -11842,6 +11844,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
                       {showTrialOffer && trialOffer ? (
                         <TrialOfferCard
                           plan={trialOffer.plan}
+                          offer={trialOffer.offer}
                           trial={trialOfferOffersTrial(trialOffer, trialEligible)}
                           onStart={handleTrialOfferStart}
                           onDismiss={handleTrialOfferDismiss}
