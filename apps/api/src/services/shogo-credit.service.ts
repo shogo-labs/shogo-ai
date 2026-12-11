@@ -26,7 +26,17 @@
  */
 
 import { prisma } from '../lib/prisma'
-import { normalizePublicModelId } from './public-models.service'
+import {
+  ensureModelRegistryLoaded,
+  getMergedModelEntrySync,
+  getModelAliasesSync,
+  isDbDefinedModelSync,
+} from './model-registry.service'
+import {
+  ensurePublicModelsLoaded,
+  getPublicModelsSync,
+  normalizePublicModelId,
+} from './public-models.service'
 import { assertShogoCreditHomeRegion } from './shogo-credit-home-region'
 
 /** Where a grant came from. Stored as a plain string (validated here). */
@@ -54,22 +64,74 @@ const EPSILON = 1e-9
 /** How many grants one debit may walk before it gives up (safety valve). */
 const MAX_GRANT_DEBITS = 100
 
+/** A public model id, or a DB alias slug, in the Shogo-branded `hoshi-*` family. */
+function isHoshiPublicId(id: string): boolean {
+  return /^hoshi-/i.test(normalizePublicModelId(id))
+}
+
+/**
+ * The canonical id behind `id`: the model a DB alias slug points at, otherwise
+ * the id itself. Public-model backing ids are compared through this so a UUID
+ * and an alias spelling of the same model decide the same way.
+ */
+function canonicalModelId(id: string): string {
+  return getMergedModelEntrySync(id)?.id ?? id.trim()
+}
+
 /**
  * Whether a model is Hoshi, and so may be paid for with Shogo credit.
  *
- * `hoshi-1.0`, `hoshi-1-0`, `hoshi-2-0` and `hoshi-2.0` all normalise to a
- * `hoshi-*` public id (`normalizePublicModelId`), and the DB-defined models
- * (`hoshi-2-0`) are stored under the same prefix.
+ * The id arrives in whatever spelling the caller holds, so Hoshi is decided
+ * from the model data rather than the shape of the string:
+ *
+ * 1. a public `hoshi-*` id — `hoshi-1.0`, `hoshi-1-0`, `hoshi-2-0`, `hoshi-2.0`
+ *    (through `normalizePublicModelId`), or a DB alias slug for one;
+ * 2. the `ModelDefinition` row an enabled public `hoshi-*` alias forwards to —
+ *    the app, the runtime and the AI proxy send Hoshi 2.0 as its row id
+ *    (`4fa677d1-e4a6-4ea1-88b5-e57101e810cd`), which no prefix test can see;
+ * 3. that row's own DB aliases, when one of them is a `hoshi-*` slug.
+ *
+ * Rule 2 only counts when the backing id is a DB-defined `ModelDefinition`
+ * (`isDbDefinedModelSync`): a public alias may forward to a plain catalog model
+ * (`claude-opus-4-7` behind `hoshi-1.0`), and picking that model directly must
+ * stay non-Hoshi.
+ *
+ * Reads the sync snapshots, so await {@link ensureShogoCreditModelData} once
+ * before a first decision on a cold process (the desktop never primes either
+ * cache) — the decision itself stays one synchronous function.
  *
  * ⚠️ The caller must pass **the model the user asked for**, never the backing
- * model a public alias forwards to (`claude-opus-4-7` behind `hoshi-1.0`).
- * Resolved after that swap, a Hoshi call would never look like one.
+ * model a public alias forwards to (SHO-572).
  */
 export function isShogoCreditModel(modelId: string | null | undefined): boolean {
   if (typeof modelId !== 'string') return false
   const id = modelId.trim()
   if (!id) return false
-  return /^hoshi-/i.test(normalizePublicModelId(id))
+
+  if (isHoshiPublicId(id)) return true
+
+  const canonical = canonicalModelId(id)
+  if (isHoshiPublicId(canonical)) return true
+  if (!isDbDefinedModelSync(canonical)) return false
+
+  for (const publicModel of getPublicModelsSync()) {
+    if (!isHoshiPublicId(publicModel.publicId)) continue
+    if (canonicalModelId(publicModel.backingModelId) === canonical) return true
+  }
+  return getModelAliasesSync(canonical).some(isHoshiPublicId)
+}
+
+/**
+ * Load the snapshots {@link isShogoCreditModel} reads, so a cold process does
+ * not answer "not Hoshi" from an empty registry. A no-op once they are loaded,
+ * and skipped entirely when the id is already a literal `hoshi-*` — that
+ * spelling settles the question without any model data.
+ */
+export async function ensureShogoCreditModelData(
+  modelId: string | null | undefined,
+): Promise<void> {
+  if (typeof modelId === 'string' && isHoshiPublicId(modelId.trim())) return
+  await Promise.all([ensureModelRegistryLoaded(), ensurePublicModelsLoaded()])
 }
 
 /** The `where` every live-balance read shares: spendable now, not revoked. */
