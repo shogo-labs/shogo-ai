@@ -32,10 +32,12 @@ import {
   listReminders,
   listSaved,
   listScheduled,
+  listThreadPins,
   putDraft,
   scheduleMessage,
   setPinned,
   setSaved,
+  setThreadPinned,
   updateReminder,
   updateScheduled,
 } from '../services/chat-items'
@@ -275,6 +277,25 @@ export function mountConversationExtras(router: Hono, h: ExtrasHelpers): void {
     const auth = await h.requireWorkspace(c)
     if (auth instanceof Response) return auth
     return c.json({ items: await listSaved(auth.workspaceId, auth.userId) })
+  })
+
+  // Thread pins are per user and live in the sidebar, unlike the channel-wide
+  // pins above; shaped like the `/save` sibling.
+  router.post('/conversation-messages/:messageId/thread-pin', async (c) => {
+    const userId = await h.requireUser(c)
+    if (userId instanceof Response) return userId
+    const body = await h.readJson(c)
+    try {
+      return c.json(await setThreadPinned(c.req.param('messageId'), userId, body.on !== false))
+    } catch (err) {
+      return h.errorResponse(c, err)
+    }
+  })
+
+  router.get('/workspaces/:workspaceId/thread-pins', async (c) => {
+    const auth = await h.requireWorkspace(c)
+    if (auth instanceof Response) return auth
+    return c.json({ items: await listThreadPins(auth.workspaceId, auth.userId) })
   })
 
   // ─── Drafts ─────────────────────────────────────────────────────────────

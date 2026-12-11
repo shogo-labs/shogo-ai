@@ -96,6 +96,20 @@ describe('reportActivatedConversion', () => {
     expect(event.user_data.fbp).toBe('fb.1.1.browser')
   })
 
+  test('carries the page the typed message came from', async () => {
+    const now = SIGNED_UP_AT.getTime() + 5 * 60 * 1000
+    expect(
+      await reportActivatedConversion({
+        userId: 'user-1',
+        now,
+        sourceUrl: 'https://studio.shogo.ai/agent',
+      }),
+    ).toBe(true)
+    await settle()
+
+    expect(sent[0].data[0].event_source_url).toBe('https://studio.shogo.ai/agent')
+  })
+
   test('a second turn sends nothing: the claim is gone', async () => {
     const now = SIGNED_UP_AT.getTime() + 5 * 60 * 1000
     expect(await reportActivatedConversion({ userId: 'user-1', now })).toBe(true)

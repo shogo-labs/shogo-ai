@@ -410,6 +410,11 @@ export interface CheckoutParams {
    * `false` is the explicit "or pay now".
    */
   trial?: boolean
+  /**
+   * `basic_intro`: $5 off for 3 months, no trial. The server checks
+   * eligibility and forces monthly, one seat.
+   */
+  offer?: 'basic_intro'
 }
 
 /**
@@ -982,6 +987,19 @@ export interface ProjectDiskState {
   workspaceId: string | null
 }
 
+/**
+ * A disk-size PUT's answer.
+ *
+ * `growError` is a live grow that FAILED — the guest did not grow, or the
+ * drive file was missing — and `pending: 'next_open'` means nothing was live to
+ * grow, so the saved size applies the next time it opens. Neither is a plain
+ * success, and Settings must say which one happened (SHO-701).
+ */
+export interface DiskGrowResponse extends ProjectDiskState {
+  growError?: string
+  pending?: 'next_open'
+}
+
 /** `GET/PUT /api/projects/:id/machine` (Settings → Machine). */
 export type MachineSizeId = 'standard' | 'medium' | 'large' | 'xlarge'
 export interface ProjectMachineState {
@@ -1122,7 +1140,7 @@ export const api = {
   },
 
   async verifyCheckout(http: HttpClient, sessionId: string) {
-    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean }>('/api/billing/verify-checkout', { sessionId })
+    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean; offer?: string | null }>('/api/billing/verify-checkout', { sessionId })
     return res.data
   },
 
@@ -1798,7 +1816,7 @@ export const api = {
    * errors carry the server's `error.message` (e.g. the plan ceiling).
    */
   async updateProjectDisk(http: HttpClient, projectId: string, sizeGiB: number) {
-    const res = await http.put<ProjectDiskState & { growError?: string }>(
+    const res = await http.put<DiskGrowResponse>(
       `/api/projects/${projectId}/disk`,
       { sizeGiB },
     )
@@ -1813,7 +1831,7 @@ export const api = {
 
   /** Ask for a bigger workspace-runtime drive. Errors carry the server's message. */
   async updateWorkspaceDisk(http: HttpClient, workspaceId: string, sizeGiB: number) {
-    const res = await http.put<ProjectDiskState & { growError?: string }>(
+    const res = await http.put<DiskGrowResponse>(
       `/api/workspaces/${workspaceId}/disk`,
       { sizeGiB },
     )
@@ -1829,7 +1847,7 @@ export const api = {
     workspaceId: string,
     settings: { autoGrow?: boolean; autoGrowMaxGiB?: number | null },
   ) {
-    const res = await http.put<ProjectDiskState & { growError?: string }>(
+    const res = await http.put<DiskGrowResponse>(
       `/api/workspaces/${workspaceId}/disk`,
       settings,
     )

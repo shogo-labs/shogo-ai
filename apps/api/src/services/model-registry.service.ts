@@ -560,6 +560,19 @@ export function getModelAliasesSync(id: string): string[] {
 }
 
 /**
+ * Whether `id` — or the canonical id its DB alias resolves to — is a
+ * `ModelDefinition` row this instance defines, as opposed to a static-catalog
+ * or cloud-mirrored model. The distinction matters where a public alias
+ * forwards to a plain catalog model (SHO-706): the alias is Shogo-branded, the
+ * model behind it is not.
+ */
+export function isDbDefinedModelSync(id: string): boolean {
+  refreshIfStaleInBackground()
+  const canonical = snapshot.aliasToId.get(id) ?? id
+  return snapshot.dbIds.has(canonical)
+}
+
+/**
  * Diagnostic snapshot summary for debugging model-resolution misses. Returns a
  * compact, log-friendly view of what the in-memory registry currently holds for
  * a given id (without forcing a synchronous reload).

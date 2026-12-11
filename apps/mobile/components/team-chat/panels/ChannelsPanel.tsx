@@ -2,12 +2,14 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { useCallback, useMemo } from 'react'
 import { Platform, Pressable, Text, View } from 'react-native'
-import { useRouter } from 'expo-router'
+import { useGlobalSearchParams, useRouter } from 'expo-router'
 import { Bell, Keyboard, Plus, Search, UserPlus, type LucideIcon } from 'lucide-react-native'
-import { ConversationRow, PanelLink, PanelSection } from '../ConversationRows'
+import { ConversationRow, PanelLink, PanelSection, ThreadRow } from '../ConversationRows'
 import { useTeamChatNav } from '../TeamChatSidebarProvider'
-import type { ConversationSummary } from '../../../lib/team-chat-api'
+import type { ConversationSummary, ThreadPinItem } from '../../../lib/team-chat-api'
+import { openConversationTarget } from '../../../lib/team-chat-nav'
 import { sidebarChannels } from '../../../lib/channel-list'
+import { useThreadPins } from '../../../hooks/useChatItems'
 import { usePermissions } from '../../../hooks/usePermissions'
 import { useInviteDialog } from '../../workspace/invite-dialog-context'
 
@@ -21,6 +23,8 @@ export interface ChannelPanelSection {
   fixed?: boolean
   defaultCollapsed?: boolean
   conversations: ConversationSummary[]
+  /** Threads pinned to the viewer's own sidebar (only the "pinned" section has them). */
+  threads?: ThreadPinItem[]
   links: { key: string; icon: LucideIcon; label: string; onPress: () => void }[]
 }
 
@@ -33,9 +37,17 @@ export function useChannelPanelSections({ onNavPress }: { onNavPress?: () => voi
   const router = useRouter()
   const chat = useTeamChatNav()
   const { starred, others, archived } = useMemo(() => sidebarChannels(chat.list), [chat.list])
+  const threadPins = useThreadPins(chat.workspaceId)
   const go = useCallback(
     (href: string) => {
       router.push(href as any)
+      onNavPress?.()
+    },
+    [router, onNavPress],
+  )
+  const openThread = useCallback(
+    (pin: ThreadPinItem) => {
+      openConversationTarget(router, { conversationId: pin.conversationId, thread: pin.threadRootId })
       onNavPress?.()
     },
     [router, onNavPress],
@@ -48,6 +60,9 @@ export function useChannelPanelSections({ onNavPress }: { onNavPress?: () => voi
   return useMemo(() => {
     if (!enabled) return []
     const sections: ChannelPanelSection[] = []
+    if (threadPins.length > 0) {
+      sections.push({ key: 'pinned', label: 'Pinned', conversations: [], threads: threadPins, links: [] })
+    }
     if (starred.length > 0) {
       sections.push({ key: 'starred', label: 'Starred', conversations: starred, links: [] })
     }
@@ -82,7 +97,7 @@ export function useChannelPanelSections({ onNavPress }: { onNavPress?: () => voi
       ],
     })
     return sections
-  }, [enabled, starred, others, archived, activeId, startCreate, go, openShortcuts])
+  }, [enabled, threadPins, starred, others, archived, activeId, startCreate, go, openThread, openShortcuts])
 }
 
 /** Joined channels (starred first), archived ones under their own label, and the ways to find and tune the rest. */
@@ -91,6 +106,15 @@ export function ChannelsPanel({ onNavPress }: { onNavPress?: () => void }) {
   const sections = useChannelPanelSections({ onNavPress })
   const inviteDialog = useInviteDialog()
   const { canInvite } = usePermissions({ workspaceId: chat.workspaceId })
+  const { thread: activeThreadRootId } = useGlobalSearchParams<{ thread?: string }>()
+  const router = useRouter()
+  const openThread = useCallback(
+    (pin: ThreadPinItem) => {
+      openConversationTarget(router, { conversationId: pin.conversationId, thread: pin.threadRootId })
+      onNavPress?.()
+    },
+    [router, onNavPress],
+  )
 
   // "You're the only one here" (SHO-454): a workspace with one human member has
   // nobody to talk to, so the panel says so and offers the invite dialog. The
@@ -126,6 +150,15 @@ export function ChannelsPanel({ onNavPress }: { onNavPress?: () => void }) {
           fixed={section.fixed}
           defaultCollapsed={section.defaultCollapsed}
         >
+          {section.threads?.map((pin) => (
+            <ThreadRow
+              key={pin.threadRootId}
+              pin={pin}
+              workspaceId={chat.workspaceId!}
+              active={activeThreadRootId === pin.threadRootId}
+              onPress={openThread}
+            />
+          ))}
           {section.conversations.map(row)}
           {section.links.map((link) => (
             <PanelLink key={link.key} icon={link.icon} label={link.label} onPress={link.onPress} />

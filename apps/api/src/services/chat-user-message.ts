@@ -41,19 +41,24 @@ function messageText(message: UiMessage): string {
 }
 
 /**
- * The first turn is the account's `Activated` conversion (SHO-635).
+ * The turn's conversions: `Activated`, `Engaged`, `Returned` (SHO-635, SHO-708).
  *
  * Hooked here — the one place a person's chat turn is written, in both
  * project-chat and workspace-chat — rather than in each route, so a new chat
- * surface gets it for free. Fire-and-forget: a turn must never wait on an ad
- * vendor, and `reportActivatedConversion` keeps its own exactly-once promise.
+ * surface gets them for free. Fire-and-forget: a turn must never wait on an ad
+ * vendor, and each reporter keeps its own exactly-once promise.
  */
-function reportFirstTurn(options: PersistUserMessageOptions) {
+function reportTurnConversions(
+  options: PersistUserMessageOptions,
+  messageOrigin: MessageOrigin,
+) {
   if (!options.userId) return
-  void import('../lib/activated-event')
-    .then(({ reportActivatedConversion }) =>
-      reportActivatedConversion({
+  void import('../lib/turn-conversions')
+    .then(({ reportTurnConversions: report }) =>
+      report({
         userId: options.userId as string,
+        messageOrigin,
+        sourceUrl: options.sourceUrl ?? null,
         clientIp: options.clientIp ?? null,
         userAgent: options.userAgent ?? null,
       }),
@@ -82,12 +87,26 @@ export interface PersistUserMessageResult {
   created: boolean
 }
 
+/**
+ * How the app produced the message: `'auto'` when it sent the turn on the
+ * person's behalf (onboarding build brief, marketplace install message).
+ *
+ * Missing or anything else is `'typed'`, so a client that predates SHO-708 keeps
+ * today's behaviour of counting every turn.
+ */
+export type MessageOrigin = 'typed' | 'auto'
+
 export interface PersistUserMessageOptions {
   /** The signed-in person whose turn this is, when the caller knows it. */
   userId?: string | null
   /** The turn request's IP and user agent, forwarded to Meta unhashed. */
   clientIp?: string | null
   userAgent?: string | null
+  /**
+   * The page this turn came from (`event_source_url`), resolved once by the
+   * route in `resolveConversionSourceUrl` (SHO-708).
+   */
+  sourceUrl?: string | null
   /**
    * The model the person had picked when they sent, recorded on their own row.
    *
@@ -124,13 +143,16 @@ export async function persistUserMessageForTurn(
   const content = messageText(message).trim()
   const parts = Array.isArray(message.parts) ? JSON.stringify(message.parts) : null
   const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : null
+  // Anything but the one known value is a typed message: an older client sends
+  // no `messageOrigin` at all, and it must keep today's behaviour.
+  const messageOrigin: MessageOrigin = body.messageOrigin === 'auto' ? 'auto' : 'typed'
 
   try {
     const existing = await prisma.chatMessage.findUnique({ where: { id }, select: { sessionId: true } })
     // Already written by an earlier attempt (or a retry of this same send).
     if (existing && existing.sessionId === sessionId) return { id, created: false }
     // Same id, another session: a collision, so this message needs its own row.
-    if (existing) return createWithFreshId(sessionId, content, parts, model, options)
+    if (existing) return createWithFreshId(sessionId, content, parts, model, options, messageOrigin)
     await prisma.chatMessage.create({
       data: {
         id,
@@ -144,7 +166,7 @@ export async function persistUserMessageForTurn(
     // Same side effect the generated create route's `afterCreate` runs, so the
     // history sidebar and project row still move on a send (SHO-190).
     await bumpChatSessionActivity({ sessionId }, { prisma } as any).catch(() => {})
-    reportFirstTurn(options)
+    reportTurnConversions(options, messageOrigin)
     return { id, created: true }
   } catch (error: any) {
     // P2002: a concurrent attempt (the same send retried, or a reconnect) won
@@ -156,7 +178,7 @@ export async function persistUserMessageForTurn(
         .findUnique({ where: { id }, select: { sessionId: true } })
         .catch(() => null)
       if (!existing || existing.sessionId === sessionId) return { id, created: false }
-      return createWithFreshId(sessionId, content, parts, model, options)
+      return createWithFreshId(sessionId, content, parts, model, options, messageOrigin)
     }
     console.warn(
       `[ChatUserMessage] USER ROW WRITE FAILED session=${sessionId} id=${id}:`,
@@ -173,6 +195,7 @@ async function createWithFreshId(
   parts: string | null,
   model: string | null = null,
   options: PersistUserMessageOptions = {},
+  messageOrigin: MessageOrigin = 'typed',
 ): Promise<PersistUserMessageResult> {
   try {
     const row = await prisma.chatMessage.create({
@@ -180,7 +203,7 @@ async function createWithFreshId(
       select: { id: true },
     })
     await bumpChatSessionActivity({ sessionId }, { prisma } as any).catch(() => {})
-    reportFirstTurn(options)
+    reportTurnConversions(options, messageOrigin)
     return { id: row.id, created: true }
   } catch (error: any) {
     console.warn(`[ChatUserMessage] USER ROW WRITE FAILED session=${sessionId}:`, error?.message ?? error)

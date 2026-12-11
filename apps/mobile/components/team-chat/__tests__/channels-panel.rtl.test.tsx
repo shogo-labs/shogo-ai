@@ -18,19 +18,26 @@ mock.module('react-native', () =>
       createElement('button', { 'aria-label': accessibilityLabel, 'aria-expanded': expanded, onClick: onPress }, children),
   } as any),
 )
-mock.module('expo-router', () => ({ useRouter: () => ({ push: () => {} }) }))
+mock.module('expo-router', () => ({ useRouter: () => ({ push: () => {} }), useGlobalSearchParams: () => ({}) }))
 mock.module('@shogo/shared-ui/primitives', () => ({ cn: (...args: unknown[]) => args.filter(Boolean).join(' ') }))
 mock.module('lucide-react-native', () => {
   const Icon = () => createElement('span')
   return {
     Bell: Icon, Bot: Icon, ChevronDown: Icon, ChevronRight: Icon, Hash: Icon, Keyboard: Icon, Lock: Icon, Mail: Icon,
-    NotebookText: Icon, Pencil: Icon, Plus: Icon, Radio: Icon, Search: Icon, UserPlus: Icon, Users: Icon,
+    MessageSquare: Icon, MessagesSquare: Icon, NotebookText: Icon, Pencil: Icon, Pin: Icon, PinOff: Icon, Plus: Icon, Radio: Icon, Search: Icon,
+    UserPlus: Icon, Users: Icon,
   }
 })
 mock.module(resolve(here, '../TeamChatSidebarProvider'), () => ({ useTeamChatNav: () => chat }))
 mock.module(resolve(here, '../PresenceDot'), () => ({ PresenceDot: () => null }))
 mock.module(resolve(here, '../InlineMarkdown'), () => ({ InlineMarkdown: ({ children }: any) => children }))
-mock.module(resolve(here, '../../../hooks/useChatItems'), () => ({ useHasDraft: () => false }))
+mock.module(resolve(here, '../../../hooks/useChatItems'), () => ({
+  useHasDraft: () => false,
+  useThreadPins: () => [],
+  useIsThreadPinned: () => false,
+  setThreadPinned: async () => {},
+}))
+mock.module(resolve(here, '../../../lib/team-chat-nav'), () => ({ openConversationTarget: () => {} }))
 mock.module(resolve(here, '../../../lib/team-chat-api'), () => ({
   absoluteApiUrl: (url: string) => url,
   conversationTitle: (c: any) => c.name ?? 'DM',

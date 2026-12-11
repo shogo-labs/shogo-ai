@@ -341,6 +341,7 @@ export const AppSidebar = observer(function AppSidebar({
               currency: result.currency,
               workspaceId: wsId,
               sessionId,
+              offer: result.offer,
             });
           }
         } catch {

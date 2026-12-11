@@ -3048,7 +3048,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // Preview Manager (app mode — lazy init)
 // ---------------------------------------------------------------------------
 
-import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { PreviewManager, publishedBootPlan, publishedSourcePlan } from './preview-manager'
 import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
@@ -7068,6 +7068,12 @@ app.post('/agent/published-schema', async (c) => {
  * picks the tag up on its next read-hydrate. Also flushes the S3 large-file
  * offload first so the durable repo stays source-only. No-op (flushed=false)
  * when git sync isn't active for this pod (e.g. legacy `s3` mode).
+ *
+ * `snapshotArchive: true` additionally writes the S3 project archive from the
+ * live workspace in the same round trip (see `S3Sync.uploadProjectArchiveNow`).
+ * A publish asks for it so BOTH hydrate paths a published pod can take — the
+ * `published/<subdomain>` tag and the S3 fallback — are current before the
+ * revision rolls (SHO-707 §A).
  */
 app.post('/agent/git-flush', async (c) => {
   if (!gitSyncInstance) {
@@ -7079,8 +7085,9 @@ app.post('/agent/git-flush', async (c) => {
   // on subdomain change / unpublish).
   let tag: string | undefined
   let tagMessage: string | undefined
-  let tags: Array<{ name: string; message?: string; force?: boolean }> = []
+  let tags: Array<{ name: string; message?: string; force?: boolean; ref?: string }> = []
   let deleteTags: string[] = []
+  let snapshotArchive = false
   try {
     const body = await c.req.json().catch(() => ({}))
     tag = typeof body?.tag === 'string' ? body.tag : undefined
@@ -7092,11 +7099,13 @@ app.post('/agent/git-flush', async (c) => {
           name: t.name as string,
           message: typeof t.message === 'string' ? t.message : undefined,
           force: t.force === true,
+          ...(typeof t.ref === 'string' && t.ref ? { ref: t.ref as string } : {}),
         }))
     }
     if (Array.isArray(body?.deleteTags)) {
       deleteTags = body.deleteTags.filter((t: any) => typeof t === 'string')
     }
+    snapshotArchive = body?.snapshotArchive === true
   } catch {
     /* no body */
   }
@@ -7121,7 +7130,11 @@ app.post('/agent/git-flush', async (c) => {
     }
     let taggedSha: string | null = null
     for (const t of tags) {
-      taggedSha = await createTagLocal(WORKSPACE_DIR, t.name, { message: t.message, force: t.force })
+      taggedSha = await createTagLocal(WORKSPACE_DIR, t.name, {
+        message: t.message,
+        force: t.force,
+        ...(t.ref ? { ref: t.ref } : {}),
+      })
       didTagOp = true
     }
     if (didTagOp) {
@@ -7130,8 +7143,30 @@ app.post('/agent/git-flush', async (c) => {
       await persistDurableRepo()
     }
 
+    // The S3 project archive is the published pod's fallback hydrate path, so a
+    // publish asks for a snapshot here — in the same round trip as the tag —
+    // rather than leaving the archive at the editing session's last evict
+    // (SHO-707 §A). `written:false` with a `reason` is reported, not swallowed.
+    let archive: { written: boolean; bytes: number; reason?: string } | null = null
+    if (snapshotArchive) {
+      archive = s3SyncInstance
+        ? await s3SyncInstance.uploadProjectArchiveNow()
+        : { written: false, bytes: 0, reason: 'no-s3-sync' }
+      console.log(
+        `[agent-runtime] git-flush: project archive snapshot ${archive.written ? 'written' : `NOT written (${archive.reason})`}` +
+          ` (${archive.bytes} bytes)`,
+      )
+    }
+
     const sha = taggedSha ?? (await getHeadSha(WORKSPACE_DIR))
-    return c.json({ ok: true, flushed: true, sha, tag: tag ?? null, tags: tags.map((t) => t.name) })
+    return c.json({
+      ok: true,
+      flushed: true,
+      sha,
+      tag: tag ?? null,
+      tags: tags.map((t) => t.name),
+      ...(archive ? { archive } : {}),
+    })
   } catch (err: any) {
     console.error('[agent-runtime] /agent/git-flush failed:', err?.message ?? err)
     return c.json({ ok: false, error: err?.message ?? 'git-flush failed' }, 500)
@@ -8248,21 +8283,34 @@ async function initializePublished(): Promise<void> {
     //    published source is immutable for the life of the pod.
     let hydrated = false
     let hydratedFromGit = false
+    let gitError: string | null = null
     const repoCfg = repoStoreConfigFromEnv()
     if (repoCfg) {
       try {
         const res = await restoreRepoFromStore(WORKSPACE_DIR, repoCfg)
         hydrated = res.restored
-        if (hydrated) {
-          hydratedFromGit = true
-          await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
-          logTiming('Published mode: source restored from git repo store')
-        }
+        hydratedFromGit = hydrated
       } catch (err: any) {
-        console.error('[agent-runtime] Published mode: git restore failed:', err?.message ?? err)
+        gitError = err?.message ?? String(err)
+        console.error('[agent-runtime] Published mode: git restore failed:', gitError)
       }
     }
-    if (!hydrated && (process.env.S3_WORKSPACES_BUCKET || process.env.S3_BUCKET)) {
+    // The git path is authoritative; the archive is a fallback whose reason is
+    // logged, never silent (SHO-707 §A). The publish writes both before the
+    // revision rolls, so either path serves the commit this pod was rolled for.
+    const sourcePlan = publishedSourcePlan({
+      subdomain: PUBLISHED_SUBDOMAIN,
+      fromImage: false,
+      repoConfigured: repoCfg != null,
+      repoRestored: hydrated,
+      gitError,
+      archiveAvailable: !!(process.env.S3_WORKSPACES_BUCKET || process.env.S3_BUCKET),
+    })
+    if (sourcePlan.hydrate === 'git') {
+      await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
+      logTiming('Published mode: source restored from git repo store')
+    } else if (sourcePlan.hydrate === 's3') {
+      if (sourcePlan.warning) console.warn(sourcePlan.warning)
       try {
         const sync = createS3SyncForProject(WORKSPACE_DIR, process.env.PROJECT_ID || '', {
           watchEnabled: false,
@@ -8277,6 +8325,8 @@ async function initializePublished(): Promise<void> {
       } catch (err: any) {
         console.error('[agent-runtime] Published mode: S3 restore failed:', err?.message ?? err)
       }
+    } else if (sourcePlan.warning) {
+      console.error(sourcePlan.warning)
     }
     if (hydratedFromGit && boot.materializeLfs) {
       // Smudge is skipped in the pod image, so the git path leaves every
@@ -8291,7 +8341,7 @@ async function initializePublished(): Promise<void> {
       })
       await lfsSync?.materializeLfsObjects()
     }
-    if (!hydrated) {
+    if (!hydrated && sourcePlan.hydrate !== 'none') {
       console.error('[agent-runtime] Published mode: NO source hydrated — the published app will not serve correctly')
     }
   } else {

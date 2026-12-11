@@ -164,6 +164,7 @@ mock.module('../../lib/publish-storage', () => ({
 mock.module('../../services/publish-git.service', () => ({
   flushGitSync: async () => {},
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
   syncProjectToGit: async () => {},
 }))
 // The activity feed is a side effect of publishing, not part of what this test

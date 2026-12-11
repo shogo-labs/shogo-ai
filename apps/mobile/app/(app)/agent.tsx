@@ -4,7 +4,8 @@
  * The workspace agent chat. Home links here; on phones it renders inside the mobile workspace shell.
  * `?chatSessionId=<id>` opens that workspace session instead of the primary one (a team chat DM
  * reply opens the session it ran in), with the trail back to the conversation it came from.
- * `?initialMessage=<text>` sends that message once the session loads, if it has no messages yet.
+ * `?initialMessage=<text>` sends that message once the session loads, if it has no messages yet;
+ * `?initialMessageOrigin=auto` marks it as one the app composed for the person (SHO-708).
  * `?workspace=<id>&file=<path>` is a shared file link: it opens that workspace's chat with
  * the file pane on that file, and both params are dropped once the pane opens.
  */
@@ -13,6 +14,7 @@ import { WorkspaceAgentChatScreen } from '../../components/workspace/WorkspaceAg
 import { SessionBreadcrumb } from '../../components/team-chat/SessionBreadcrumb'
 import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
 import { useWorkspaceRemountKey } from '../../hooks/useWorkspaceRemountKey'
+import { parseMessageOrigin } from '../../lib/chat-send-body'
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value
@@ -30,6 +32,8 @@ export default function AgentChatRoute() {
     fromThread?: string | string[]
     fromAgent?: string | string[]
     initialMessage?: string | string[]
+    /** Who wrote `initialMessage`: absent/`typed` = the person, `auto` = the app. */
+    initialMessageOrigin?: string | string[]
     /** A shared file link (`/agent?workspace=&file=`, SHO-284). */
     workspace?: string | string[]
     file?: string | string[]
@@ -48,6 +52,7 @@ export default function AgentChatRoute() {
       key={`${mountKey}:${chatSessionId ?? ''}`}
       initialSessionId={chatSessionId}
       initialMessage={firstParam(params.initialMessage)}
+      initialMessageOrigin={parseMessageOrigin(params.initialMessageOrigin)}
       initialFilePath={firstParam(params.file) ?? null}
       linkWorkspaceId={firstParam(params.workspace) ?? null}
       header={header}
