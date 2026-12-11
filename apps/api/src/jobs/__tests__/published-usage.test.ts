@@ -127,6 +127,9 @@ mock.module('../../lib/prisma', () => ({
         settings.set(args.data.key, args.data.value)
         return args.data
       },
+      // SHO-714: a lost claim is a read, so `claimRegionPeriod` asks for the row
+      // before it considers inserting one.
+      findUnique: async (args: any) => (settings.has(args.where.key) ? { key: args.where.key } : null),
       updateMany: async (args: any) => {
         lastSettingsUpdateArgs = args
         const current = settings.get(args.where.key)
