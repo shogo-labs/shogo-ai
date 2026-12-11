@@ -168,9 +168,9 @@ describe('agent model defaults', () => {
   test('passes DB and cloud chat models to the runtime as AGENT_MODEL_REGISTRY', async () => {
     const env = await resolveAgentModelEnv('ws-free')
     expect(JSON.parse(env.AGENT_MODEL_REGISTRY!)).toEqual([
-      { id: OPUS_UUID, provider: 'anthropic', apiModel: 'claude-opus-5-5', contextWindow: 1_000_000, maxOutputTokens: 128_000 },
-      { id: GLM_UUID, provider: 'openrouter', apiModel: 'z-ai/glm-5.3-flash', supportsVideoInput: true },
-      { id: 'mimo-v2.5', provider: 'custom', apiModel: 'mimo-v2.5' },
+      { id: OPUS_UUID, provider: 'anthropic', apiModel: 'claude-opus-5-5', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+      { id: GLM_UUID, provider: 'openrouter', apiModel: 'z-ai/glm-5.3-flash', reasoningEfforts: [], supportsVideoInput: true },
+      { id: 'mimo-v2.5', provider: 'custom', apiModel: 'mimo-v2.5', reasoningEfforts: [] },
     ])
   })
 
@@ -190,6 +190,7 @@ describe('agent model defaults', () => {
       id: GLM_UUID,
       provider: 'openrouter',
       apiModel: 'z-ai/glm-5.3-flash',
+      reasoningEfforts: [],
       supportsVideoInput: true,
     })
     // A model without the capability must not carry the key at all, so the

@@ -74,6 +74,7 @@ const resolveAgentModeDefaultMock = mock((mode: 'basic' | 'advanced') =>
   mode === 'basic' ? 'claude-haiku-4-5-20251001' : 'claude-sonnet-4-6',
 )
 mock.module('@shogo/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getAgentModeOverrides: getAgentModeOverridesMock,
   getModelDollarCosts: (_m: string, _at?: Date) => ({ inputPerMillion: 0, outputPerMillion: 0, cachedInputPerMillion: 0, cacheWritePerMillion: 0 }),
   getAutoTierOverrides: getAutoTierOverridesMock,

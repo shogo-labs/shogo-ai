@@ -31,14 +31,43 @@ import {
 } from '@mariozechner/pi-ai'
 import type { AgentMessage, StreamFn } from '@mariozechner/pi-agent-core'
 import {
+  getModelEntry,
   getDynamicModel,
+  getPiThinkingLevelMap,
+  getSupportedReasoningEfforts,
   getMaxOutputTokens,
   isAnthropicBacked,
   OPENROUTER_MODEL_PREFIX,
   stripOpenRouterPrefix,
 } from './model-catalog'
+import type { ModelEntry } from './model-catalog'
 
 const DEFAULT_CONTEXT_WINDOW = 200_000
+
+function applyReasoningEfforts<T extends Model<Api>>(
+  model: T,
+  provider: string,
+  modelId: string,
+  dynamic = getDynamicModel(modelId),
+): T {
+  const catalog = getModelEntry(modelId)
+  const efforts = getSupportedReasoningEfforts({
+    provider: (dynamic?.provider ?? catalog?.provider ?? provider) as ModelEntry['provider'],
+    apiModel: dynamic?.apiModel ?? catalog?.apiModel ?? modelId,
+    ...(dynamic && Object.prototype.hasOwnProperty.call(dynamic, 'reasoningEfforts')
+      ? { reasoningEfforts: dynamic.reasoningEfforts }
+      : {}),
+    ...(catalog?.reasoningEffort ? { reasoningEffort: catalog.reasoningEffort } : {}),
+    ...(catalog?.thinkingApi ? { thinkingApi: catalog.thinkingApi } : {}),
+    ...(catalog?.capabilities ? { capabilities: catalog.capabilities } : {}),
+  })
+  if (efforts.length === 0) return model
+  return {
+    ...model,
+    reasoning: true,
+    thinkingLevelMap: getPiThinkingLevelMap(efforts),
+  } as T
+}
 
 // ---------------------------------------------------------------------------
 // Model Resolution
@@ -103,7 +132,7 @@ export function resolveModel(provider: string, modelId: string): Model<Api> {
   if (provider === 'custom' || provider === 'google') {
     const baseUrl = resolveBaseUrl('openai') ?? getDefaultBaseUrl('openai')
     const deepSeek = provider === 'custom' && isDeepSeekModel(modelId)
-    return {
+    return applyReasoningEfforts({
       id: modelId,
       name: modelId,
       api: 'openai-completions',
@@ -127,7 +156,7 @@ export function resolveModel(provider: string, modelId: string): Model<Api> {
             }
           : {}),
       },
-    } as Model<Api>
+    } as Model<Api>, provider, modelId, dynamic)
   }
 
   // Strip our `openrouter:` catalog prefix before consulting pi-ai's
@@ -173,11 +202,9 @@ export function resolveModel(provider: string, modelId: string): Model<Api> {
   }
 
   const envBaseUrl = resolveBaseUrl(provider)
-  if (envBaseUrl) {
-    return { ...model, baseUrl: envBaseUrl }
-  }
-
-  return model
+  const resolved = applyReasoningEfforts(model, provider, modelId, dynamic)
+  if (envBaseUrl) return { ...resolved, baseUrl: envBaseUrl }
+  return resolved
 }
 
 /**

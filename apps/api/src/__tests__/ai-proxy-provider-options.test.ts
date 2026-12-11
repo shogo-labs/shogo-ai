@@ -126,14 +126,33 @@ function buildApp() {
 }
 
 /** Posts a chat-completion body and returns the JSON the proxy forwarded to Anthropic. */
-async function postAndCapture(body: unknown): Promise<any> {
+async function postAndCapture(body: unknown, reasoningEffort?: string): Promise<any> {
   const app = buildApp()
   const res = await app.fetch(new Request('http://x/api/ai/v1/chat/completions', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TOKEN}`,
+      ...(reasoningEffort ? { 'x-shogo-reasoning-effort': reasoningEffort } : {}),
+    },
     body: JSON.stringify(body),
   }))
   // Non-stream path goes through proxyAnthropicNonStream which makes one fetch.
+  expect(res.status).toBeLessThan(500)
+  return JSON.parse(String(lastFetchInit?.body))
+}
+
+async function postAnthropicAndCapture(body: unknown, reasoningEffort?: string): Promise<any> {
+  const app = buildApp()
+  const res = await app.fetch(new Request('http://x/api/ai/anthropic/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': TOKEN,
+      ...(reasoningEffort ? { 'x-shogo-reasoning-effort': reasoningEffort } : {}),
+    },
+    body: JSON.stringify(body),
+  }))
   expect(res.status).toBeLessThan(500)
   return JSON.parse(String(lastFetchInit?.body))
 }
@@ -326,6 +345,31 @@ describe('AI proxy: providerOptions.anthropic.cacheControl on OpenAI-compatible 
     // Pre-existing wire cache_control (with ttl=1h) must win over the
     // per-message providerOptions (which has no ttl).
     expect(forwarded.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' })
+  })
+})
+
+describe('AI proxy: model-specific Anthropic effort forwarding', () => {
+  test('preserves an explicitly selected supported effort for an adaptive model', async () => {
+    const forwarded = await postAnthropicAndCapture({
+      model: 'claude-opus-4-6',
+      max_tokens: 128,
+      thinking: { type: 'enabled', budget_tokens: 8192 },
+      messages: [{ role: 'user', content: 'Think through this briefly.' }],
+    }, 'max')
+
+    expect(forwarded.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+    expect(forwarded.output_config.effort).toBe('max')
+  })
+
+  test('ignores an effort that the selected model does not document', async () => {
+    const forwarded = await postAnthropicAndCapture({
+      model: 'claude-opus-4-6',
+      max_tokens: 128,
+      thinking: { type: 'enabled', budget_tokens: 8192 },
+      messages: [{ role: 'user', content: 'Think through this briefly.' }],
+    }, 'xhigh')
+
+    expect(forwarded.output_config.effort).toBe('medium')
   })
 })
 

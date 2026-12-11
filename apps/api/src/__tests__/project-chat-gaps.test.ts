@@ -39,6 +39,7 @@ let closeSessionImpl: () => Promise<{ billedUsd: number }> = async () => ({ bill
 
 // @shogo/model-catalog re-exports from @shogo-ai/sdk/model-catalog (no dist on this branch)
 mock.module('@shogo/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getModelTier: (_modelId: string) => 'standard',
   resolveModelId: (mode: string) => mode || 'claude-haiku-4-5',
   MODEL_CATALOG: {},

@@ -44,8 +44,7 @@ export function DrawnCheckmark({ size = 34, tone = 'success' }: { size?: number;
         fill="none"
         strokeDasharray={`${circumference} ${circumference}`}
         strokeDashoffset={ringOffset}
-        rotation={-90}
-        origin="24, 24"
+        transform="rotate(-90 24 24)"
       />
       <AnimatedPath
         d={d}

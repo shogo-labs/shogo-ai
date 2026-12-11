@@ -23,7 +23,7 @@ import type { ShogoResponse } from '../types.js'
 // The one `ModelFamily` definition — the catalog's — so an admin-surface type
 // can never list a family the API rejects (SHO-558: `gemini` was missing here
 // too). Type-only, so nothing is pulled into a browser bundle.
-import type { ModelFamily } from '@shogo-ai/agent/model-catalog'
+import type { ModelFamily, ReasoningEffort } from '@shogo-ai/agent/model-catalog'
 
 /** Convert an unknown boundary error into a user-facing message. */
 export function toErrorMessage(error: unknown, fallback = ''): string {
@@ -326,7 +326,9 @@ export interface VisibleCatalogModel {
   /** Total context window in tokens (distinct from maxOutputTokens). */
   contextWindow?: number
   /** Reasoning effort applied when the model runs (drives thinkingLevel). */
-  reasoningEffort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+  reasoningEffort?: ReasoningEffort
+  /** Per-model reasoning variants supported by the configured provider. */
+  reasoningEfforts?: ReasoningEffort[]
   /** Slugs this model used to answer to. A saved selection that matches one of
    *  these is re-pointed at `id` rather than reset. Optional for back-compat
    *  with API servers that predate this field. */
@@ -429,7 +431,7 @@ export interface ModelDefinition {
   /** Total context window in tokens (distinct from maxOutputTokens). */
   contextWindow: number | null
   /** Reasoning effort applied when the model runs (drives thinkingLevel). */
-  reasoningEffort: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | null
+  reasoningEffort: ReasoningEffort | null
   inputPerMillion: number
   cachedInputPerMillion: number
   cacheWritePerMillion: number
@@ -470,7 +472,7 @@ export interface ModelDefinitionInput {
   capabilities?: Record<string, unknown> | null
   description?: string | null
   contextWindow?: number | null
-  reasoningEffort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | null
+  reasoningEffort?: ReasoningEffort | null
   inputPerMillion?: number
   cachedInputPerMillion?: number
   cacheWritePerMillion?: number

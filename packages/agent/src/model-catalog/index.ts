@@ -24,6 +24,7 @@ export {
   AUTO_MODEL_ID,
   OPENROUTER_MODEL_PREFIX,
   MODEL_FAMILIES,
+  REASONING_EFFORTS,
   type ModelEntry,
   type ImageModelEntry,
   type ImageModelCapabilities,
@@ -47,7 +48,18 @@ export {
   type AgentMode,
   type ModelCapabilities,
   type CapabilityReliability,
+  type ReasoningEffort,
 } from './models'
+
+export {
+  getGoogleThinkingEfforts,
+  getSupportedReasoningEfforts,
+  getPiThinkingLevelForEffort,
+  getPiThinkingLevelMap,
+  isReasoningEffort,
+  type PiThinkingLevel,
+  type PiThinkingLevelMap,
+} from './reasoning-efforts'
 
 export {
   MODEL_ALIASES,
