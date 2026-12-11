@@ -20,9 +20,6 @@ let status = { isRecording: false, id: null as string | null, duration: 0 }
 /** The id `/api/local/meetings/recording/start` hands this window. */
 let startedId = 'brec-mine'
 
-const realLiveAudio = await import('../live-audio')
-const realLiveTranscription = await import('../live-transcription')
-
 // The real `../api`, `../platform-config`, `../native-recorder` and
 // `../meetings-api` pull Expo modules that are not linked under `bun test`, so
 // these four are replaced outright with the surface `useRecording` uses.
@@ -78,21 +75,6 @@ mock.module('../meetings-api', () => {
     usePersonalMeetingsWorkspaceId: () => 'ws-1',
   }
 })
-
-// The mic tap and the socket are not what this test is about; ownership is
-// decided before either is touched.
-mock.module('../live-audio', () => ({
-  ...realLiveAudio,
-  createLiveAudioContext: () => null,
-  createPcmTap: () => null,
-}))
-
-mock.module('../live-transcription', () => ({
-  ...realLiveTranscription,
-  startAdaptiveLive: () => ({
-    stop: async () => ({ complete: false, chunks: 0, seconds: 0 }),
-  }),
-}))
 
 const { useRecording } = await import('../use-recording')
 
