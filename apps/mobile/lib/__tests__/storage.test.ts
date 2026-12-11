@@ -22,18 +22,17 @@ const written: { key: string; value: unknown }[] = []
 /** What a refused write left for the next crash report to carry. */
 const breadcrumbs: { category?: string; level?: string; message?: string }[] = []
 
-mock.module('@sentry/react-native', () => {
-  const stub = {
-    init: () => {},
-    wrap: <T,>(component: T) => component,
-    captureException: () => 'stub-event-id',
-    captureMessage: () => 'stub-event-id',
-    addBreadcrumb: (b: { category?: string; level?: string; message?: string }) => {
-      breadcrumbs.push(b)
-    },
-  }
-  return { ...stub, default: stub }
-})
+// `lib/storage` reports a refused write through the forwarder, not the SDK:
+// the SDK is loaded on demand one idle window into the boot, so a test that
+// mocked `@sentry/react-native` would never see the breadcrumb (SHO-705).
+mock.module('../telemetry', () => ({
+  captureException: () => {},
+  captureMessage: () => {},
+  loadTelemetry: () => Promise.resolve(),
+  addBreadcrumb: (b: { category?: string; level?: string; message?: string }) => {
+    breadcrumbs.push(b)
+  },
+}))
 
 mock.module('@react-native-async-storage/async-storage', () => ({
   default: {
