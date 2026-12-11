@@ -27,7 +27,7 @@
   "dependencies": {
     "@shogo-ai/sdk": "workspace:*",
     "@shogo/domain-stores": "workspace:*",
-    "better-auth": "^1.2.9",
+    "better-auth": "^1.7.30",
     "mobx": "^6.13.5",
     "mobx-state-tree": "^7.0.2"
   },

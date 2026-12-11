@@ -194,6 +194,20 @@ mock.module('expo-modules-core', () => ({
 
 mock.module('expo-image-picker', () => ({
   PermissionStatus: { GRANTED: 'granted', DENIED: 'denied', UNDETERMINED: 'undetermined' },
+  // Mirrors the real module: picker options name a preset by its enum value.
+  VideoExportPreset: {
+    Passthrough: 0,
+    LowQuality: 1,
+    MediumQuality: 2,
+    HighestQuality: 3,
+    H264_640x480: 4,
+    H264_960x540: 5,
+    H264_1280x720: 6,
+    H264_1920x1080: 7,
+    H264_3840x2160: 8,
+    HEVC_1920x1080: 9,
+    HEVC_3840x2160: 10,
+  },
   launchImageLibraryAsync: async () => ({ canceled: true, assets: [] }),
   launchCameraAsync: async () => ({ canceled: true, assets: [] }),
   requestCameraPermissionsAsync: async () => ({ granted: false }),

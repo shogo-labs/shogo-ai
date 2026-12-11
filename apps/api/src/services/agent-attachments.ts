@@ -93,7 +93,10 @@ export async function storeAgentAttachment(input: {
   // ever be downloaded, so no caller may store one.
   if (input.file.size === 0) throw emptyFileError(name)
   const key = buildConversationFileKey(input.workspaceId, input.conversationId, name)
-  const size = await putConversationFileStream(key, input.file.stream(), mimeType)
+  // The source declares its size when the transport knows it, which lets the
+  // object store take the stream instead of the API holding a 300 MB agent
+  // attachment in memory (SHO-702).
+  const size = await putConversationFileStream(key, input.file.stream(), mimeType, input.file.size)
   if (size === 0) {
     // The stream ended before writing a byte, and a local-mode write renames
     // the temp file into place whatever its size. Drop the object the writer
