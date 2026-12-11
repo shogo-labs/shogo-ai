@@ -10,7 +10,7 @@
  * a compact chat input on a non-project screen).
  */
 import { useEffect, useState } from 'react'
-import { api, createHttpClient } from './api'
+import { loadMe } from './me-cache'
 
 let cached: boolean | null = null
 let inflight: Promise<boolean> | null = null
@@ -26,8 +26,7 @@ export function useIsSuperAdmin(): boolean {
     }
     let cancelled = false
     if (!inflight) {
-      inflight = api
-        .getMe(createHttpClient())
+      inflight = loadMe()
         .then((data) => {
           cached = !!(data?.ok && data.data?.role === 'super_admin')
           return cached

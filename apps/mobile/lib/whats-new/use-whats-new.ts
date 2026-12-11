@@ -7,6 +7,7 @@ import { setStorageItem } from '../storage'
 import { useGlobalSearchParams, useSegments } from "expo-router";
 import { useAuth } from "../../contexts/auth";
 import { api, createHttpClient } from "../api";
+import { loadMe } from "../me-cache";
 import { compareVersions, resolveAppVersion } from "../app-version";
 import { selectWhatsNewRelease, type WhatsNewRelease } from "./eligibility";
 import catalog from "./releases.generated.json";
@@ -72,16 +73,13 @@ export function useWhatsNew() {
 
       const [appVersion, meResponse] = await Promise.all([
         resolveAppVersion(),
-        createHttpClient().get<{
-          data?: {
-            createdAt?: string;
-            lastSeenAnnouncementVersion?: string | null;
-          };
-        }>("/api/me"),
+        loadMe(user?.id ?? null),
       ]);
       if (cancelled) return;
 
-      const me = meResponse.data?.data;
+      const me = meResponse.data as
+        | { createdAt?: string; lastSeenAnnouncementVersion?: string | null }
+        | undefined;
       const candidate = selectWhatsNewRelease(
         releases,
         appVersion,
