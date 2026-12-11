@@ -125,22 +125,32 @@ test.describe("meetings", () => {
     const before = (await api(page, "GET", `/api/workspaces/${workspaceId}/meetings`)).meetings.length
 
     await page.goto("/meetings")
+    // SHO-705's regression was silent: `getTicket` threw before the workspace id
+    // resolved, so this request was never made and the recorder quietly dropped
+    // to chunk upload. Assert the request and its workspace id, not a sentence
+    // that depends on how fast the host answers — "Listening…" is only the
+    // placeholder shown while no notice is set, so asserting it races the 501.
+    const ticketRequest = page.waitForRequest((r) => r.url().includes("/stream-ticket"), { timeout: 30_000 })
     await page.getByLabel("Start recording").first().click()
     await expect(page.getByText("Your notes", { exact: true })).toBeVisible()
     await expect(page.getByText("Let everyone know you're recording")).toBeVisible()
-    const live = page.getByLabel("Live transcript")
-    // The panel must say which live path is carrying the meeting, not sit blank.
-    // "Listening" is the streamed path; the other sentence is the deliberate
-    // fallback when this host has no streaming recognizer — ci and a developer
-    // machine differ there, and asserting only the first encoded a capability
-    // the stack does not promise (SHO-718).
-    await expect(live).toContainText(/Listening|Live streaming is unavailable/)
-    await page.getByLabel("Meeting notes").fill("Follow up on pricing.")
 
-    // The fake mic's tone is loud enough to send a chunk after ~8 s. Locally
-    // there is no transcriber, so the panel explains that instead of words.
-    await expect(live).not.toContainText("Listening", { timeout: 30_000 })
-    await expect(live).toContainText(/Settings|\d:\d\d/)
+    const ticket = await ticketRequest
+    expect(ticket.url()).toContain(`/workspaces/${workspaceId}/`)
+    const ticketStatus = (await ticket.response())?.status() ?? 0
+    expect([200, 501]).toContain(ticketStatus)
+
+    const live = page.getByLabel("Live transcript")
+    if (ticketStatus === 501) {
+      // The honest answer where this host has neither a streaming bench nor a
+      // provider key: the panel says so and chunk upload still makes the transcript.
+      await expect(live).toContainText("Live streaming is unavailable")
+      await expect(live).toContainText("Check Settings")
+    } else {
+      // A host with a bench streams words here instead of the fallback sentence.
+      await expect(live).toContainText("Listening")
+    }
+    await page.getByLabel("Meeting notes").fill("Follow up on pricing.")
 
     // The floating indicator has a stop button too; use the header one.
     await page.getByText(/^Stop · \d/).click()
