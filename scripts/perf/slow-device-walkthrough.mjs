@@ -17,8 +17,10 @@
  *   - the biggest JS and API responses
  *
  * `--budget` exits non-zero when a step breaks the board budget (≤ 4,000 DOM
- * nodes, ≤ 5 s to the board) or the boot budget (≤ 25 API requests before the
- * message list), so it can be used as a gate.
+ * nodes, ≤ 5 s to the board), the boot budget (≤ 25 API requests before the
+ * message list) or the switch budget (no long task > 250 ms on a channel
+ * switch, AC8 — skipped when the workspace has only one channel), so it can be
+ * used as a gate.
  *
  * `--seed 500` creates a board with that many cards (mostly Done) through the
  * API first, which is what makes the board tab's payload visible. It takes
@@ -53,6 +55,8 @@ const PROFILE = { offline: false, latency: 562.5, downloadThroughput: (1.6 * 102
 const BOARD_NODE_BUDGET = 4_000
 const BOARD_READY_BUDGET_MS = 5_000
 const BOOT_REQUEST_BUDGET = 25
+/** AC8: a channel switch must not block input for a quarter of a second. */
+const SWITCH_LONG_TASK_BUDGET_MS = 250
 
 function argOf(name, fallback) {
   const index = process.argv.indexOf(name)
@@ -134,17 +138,49 @@ async function discover(page, origin) {
   const json = async (url) => (await page.request.get(`${origin}${url}`)).json()
   const listed = await json('/api/workspaces')
   const workspaces = listed.workspaces ?? listed.items ?? []
+  /**
+   * Another channel to switch to (AC8). The board's conversation can live in a
+   * different workspace than the board does, so every workspace is searched and
+   * the channel's own workspace is only a preference.
+   */
+  const sibling = async (exceptId, preferWorkspaceId) => {
+    const found = []
+    for (const workspace of workspaces) {
+      const listed = await json(`/api/workspaces/${workspace.id}/conversations`).catch(() => ({}))
+      for (const channel of listed.conversations ?? listed.items ?? []) {
+        if (channel.id === exceptId) continue
+        if (channel.archivedAt) continue
+        if (channel.kind !== 'public' && channel.kind !== 'private') continue
+        found.push({ id: channel.id, name: channel.name ?? 'channel', workspaceId: workspace.id })
+      }
+    }
+    return found.find((channel) => channel.workspaceId === preferWorkspaceId) ?? found[0] ?? null
+  }
   for (const workspace of workspaces) {
     const boards = (await json(`/api/workspaces/${workspace.id}/boards`).catch(() => ({}))).boards ?? []
     const withChannel = boards.find((board) => board.conversationId)
-    if (withChannel) return { workspaceId: workspace.id, channelId: withChannel.conversationId, board: withChannel }
+    if (withChannel) {
+      return {
+        workspaceId: workspace.id,
+        channelId: withChannel.conversationId,
+        board: withChannel,
+        otherChannel: await sibling(withChannel.conversationId, workspace.id),
+      }
+    }
   }
   for (const workspace of workspaces) {
     const listed = await json(`/api/workspaces/${workspace.id}/conversations`).catch(() => ({}))
     const channels = (listed.conversations ?? listed.items ?? []).filter(
       (channel) => (channel.kind === 'public' || channel.kind === 'private') && !channel.archivedAt,
     )
-    if (channels[0]) return { workspaceId: workspace.id, channelId: channels[0].id, board: null }
+    if (channels[0]) {
+      return {
+        workspaceId: workspace.id,
+        channelId: channels[0].id,
+        board: null,
+        otherChannel: channels[1] ? { id: channels[1].id, name: channels[1].name ?? 'channel' } : null,
+      }
+    }
   }
   return null
 }
@@ -208,9 +244,12 @@ async function step(page, cdp, name, run, ready) {
   await page.evaluate(() => {
     globalThis.__slow = { longTasks: [], events: [] }
     try {
+      // No `buffered`: long tasks are delivered per step, so the number each
+      // step reports is the one that happened during it, not a replay of the
+      // page's whole lifetime (which made every later step inherit the board's).
       new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) globalThis.__slow.longTasks.push({ at: Math.round(entry.startTime), ms: Math.round(entry.duration) })
-      }).observe({ type: 'longtask', buffered: true })
+      }).observe({ type: 'longtask' })
     } catch {}
   }).catch(() => {})
 
@@ -304,6 +343,10 @@ async function main() {
     if (seedCount > 0) boardName = (await seed(page, origin, target.workspaceId, target.channelId, seedCount)).name
     if (!boardName) throw new Error('no board in this workspace: pass --seed <cards> to create one')
     const channelId = target.channelId
+    console.log(
+      `walkthrough target · channel ${channelId}` +
+        (target.otherChannel ? ` · switch to "${target.otherChannel.name}"` : ' · no second channel to switch to'),
+    )
 
     const messageReady = `!!document.querySelector('textarea')`
     const boardReady = `[...document.querySelectorAll('div,span')].some((el) => el.childElementCount === 0 && el.textContent.trim() === ${JSON.stringify(boardName)} && el.getBoundingClientRect().top < 80)`
@@ -320,6 +363,25 @@ async function main() {
       console.log(`show more · cards mounted ${before} → ${after}`)
     }
     results.push(await step(page, cdp, 'click-messages-tab', () => page.getByText('Messages', { exact: true }).first().click({ timeout: 60_000 }), messageReady))
+
+    // AC8: the reported symptom was clicking another channel in the sidebar.
+    // The row's accessible name is its title (plus a suffix only when it has
+    // mentions), so a contains match finds it.
+    if (target.otherChannel) {
+      const other = target.otherChannel
+      const row = page.locator(`[aria-label*="${other.name}"]`).first()
+      results.push(
+        await step(
+          page,
+          cdp,
+          'switch-channel',
+          () => row.click({ timeout: 60_000 }),
+          `location.pathname.endsWith('/c/${other.id}') && !!document.querySelector('textarea')`,
+        ),
+      )
+    } else {
+      console.log('switch-channel skipped · this workspace has one channel, so there is nothing to switch to')
+    }
 
     await context.close()
   } finally {
@@ -341,11 +403,15 @@ async function main() {
   }
   const boardStep = results.find((result) => result.name === 'click-board-tab')
   const coldStep = results.find((result) => result.name === 'cold-load-channel')
+  const switchStep = results.find((result) => result.name === 'switch-channel')
   const overBudget = [
     boardStep && boardStep.domNodes > BOARD_NODE_BUDGET ? `board mounted ${boardStep.domNodes} DOM nodes (budget ${BOARD_NODE_BUDGET})` : null,
     boardStep && boardStep.readyMs > BOARD_READY_BUDGET_MS ? `board ready in ${boardStep.readyMs} ms (budget ${BOARD_READY_BUDGET_MS})` : null,
     coldStep && coldStep.prePaintApiRequests > BOOT_REQUEST_BUDGET
       ? `cold boot made ${coldStep.prePaintApiRequests} API calls before the message list (budget ${BOOT_REQUEST_BUDGET})`
+      : null,
+    switchStep && switchStep.worstLongTaskMs > SWITCH_LONG_TASK_BUDGET_MS
+      ? `channel switch blocked for ${switchStep.worstLongTaskMs} ms (budget ${SWITCH_LONG_TASK_BUDGET_MS})`
       : null,
   ].filter(Boolean)
   if (budget && overBudget.length) {

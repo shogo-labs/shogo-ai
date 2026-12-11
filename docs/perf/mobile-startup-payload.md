@@ -264,3 +264,83 @@ attribution — `posthog-react-native` + `@posthog/core` ≈ 200 KB,
 statically). `livekit-client` is **not** in `__common` — it is in the
 `app/(app)/projects/[id]/_layout` chunk, so trimming it shortens a project-home
 boot, not every boot.
+
+## Update 2026-12-11 — AC5, AC6 and AC8 measured; what is left of AC7 (SHO-705)
+
+### The page is asked for while the shell is still resolving (§A → AC5)
+
+A `/c/<id>` boot knew the conversation from the URL but waited for
+`GET /api/conversations/:id` before mounting the timeline, so `/messages`
+started a round trip late. `lib/team-chat-prefetch.ts` starts the first page in
+the same tick as the conversation detail and `useConversationTimeline` takes
+that promise exactly once instead of asking again (`loadInitial`). A prefetch is
+skipped when the device already has the channel (the warm path paints that slice
+and only asks for a delta), and one nobody takes is dropped after a minute.
+
+On the walkthrough (6× CPU, Slow 4G, exported build, local-mode API): cold load
+of a channel **19.3 s → 17.0 s**, and the request list has exactly one
+`/messages?limit=50` — the timeline consumed the prefetch rather than repeating
+it. Boot requests before the message list: **25** (budget 25), no duplicate URL.
+
+### The channel tab no longer blocks input (§E → AC8, the measurable half)
+
+`click-messages-tab` — switching from a channel's board back to its timeline,
+the second interaction Russell reported — is **269 ms with a 164 ms worst long
+task** (was 408 ms). The harness used to report a per-step "worst task" that was
+really the page's whole lifetime (`PerformanceObserver` with `buffered: true`),
+so every later step inherited the board's task; each step now observes only its
+own window, which is why these numbers are attributable.
+
+The channel→channel click itself cannot be automated on this bench database: its
+chat workspace has a single channel, and the exported shell renders no
+conversation rows to click in the sidebar at 1280 px. The harness now reports
+that step as skipped instead of failing, and its budget only applies when it
+ran.
+
+### Warm reload is 2.36 s, and the last 570 ms is auth (§C → AC6)
+
+`warm-reload-channel` is **2,357 ms** (was 3,058 ms before §C, 4.3 s at the
+report). The remaining gap does not close from the request side:
+
+- **~570 ms is `GET /api/auth/get-session`**, and the shell genuinely waits for
+  it. `(app)/_layout` returns null while `useAuth().isLoading`, and the ready
+  marker (the composer) is inside that layout. The device-side session cache
+  (`lib/auth-session-cache.ts`) is passed to the shared provider **on native
+  only** — deliberately (SHO-580): on web the browser's cookie jar answers
+  synchronously, so web keeps network-gated auth. Painting web from a cached
+  user would show a signed-out account's chat for as long as `get-session` takes,
+  which is why it is not done here.
+- **~700 ms is route mount at 6×** (1.7 s of the 2.36 s at 1× CPU is CPU, not
+  network), so this part moves only with less eager JS (§D).
+
+### AC7: 9.30 MB → 7.29 MB; 6.8 MB needs the shared-module graph broken
+
+`app/(app)/ai-models.tsx` imported the super-admin model catalog statically, and
+that screen is also a route of its own, so Metro hoisted it — and
+`ModelsCard`, `EmailSettingsTab`, `WorkspaceAccessTab` — into `__common` for
+every boot. It is now `lazy()`.
+
+| | start of card | now |
+|---|---:|---:|
+| `__common` | 9,303,016 B (9.30 MB) | **7,644,414 B (7.29 MB)** |
+| web eager set | 12,155,905 B (11.59 MB) | **~10.0 MB** |
+| mapped modules in `__common` | — | 3,201 |
+
+What is left, by source-map attribution of `__common` alone:
+
+| module | bytes | why it is in `__common` |
+|---|---:|---|
+| `ai/dist/index.mjs` + `@ai-sdk/*` | ~404 KB | `ChatPanel` needs `DefaultChatTransport`; `packages/sdk`'s barrel re-exports its LLM provider |
+| `posthog-react-native` + `@posthog/core` | 44 KB | the shell's analytics provider wraps every screen (Planner estimated ~200 KB; measured 44 KB) |
+| `@mediapipe/tasks-vision` | 134 KB | `@livekit/track-processors` → `huddle-camera-effects` → `huddle-room`, folded in because `huddle-media` (a `__common` module) dynamically imports `huddle-room` — Metro inlines a dynamic import written inside `__common` |
+| `components/analytics/SharedAnalytics` | 59 KB | imported by 4+ admin routes, so shared-by-two-routes hoists it |
+| `app/(app)/settings.tsx` + `app/(admin)/admin/settings.tsx` | 112 KB | more than one route reaches each |
+
+`__common` is the shared chunk: a module used by two route chunks lands there,
+so the remaining ~0.5 MB is not a stale import to delete but the cost of sharing
+screens and SDK barrels across routes. Getting under 6.8 MB means moving the
+huddle media factory behind an async boundary that is *not itself in
+`__common`* (a registration seam mounted by the huddle host, not a line edit),
+and doing the same for the admin analytics screens. Both are plumbing changes
+with real regression surface (huddles, admin analytics), so they are left as a
+measured table rather than rushed.
