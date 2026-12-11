@@ -40,3 +40,31 @@ export function buildRegionalPlans(
   }
   return plans
 }
+
+/**
+ * What a buyer in a given country is warned about before they reach Checkout
+ * (SHO-709).
+ *
+ * India: every plan is auto-renewing, and an Indian bank refuses a recurring
+ * charge on a card that has no RBI e-mandate — the buyer taps Subscribe and
+ * Stripe answers `card_not_supported`, after the card form (3 of the 46 paid
+ * attempts in Dec 2026). The warning is served from here, next to the prices,
+ * so the app never carries its own country list.
+ */
+export interface RegionalNotices {
+  /** One line about recurring card requirements, or null when there is none. */
+  recurringCardWarning: string | null
+}
+
+export const RECURRING_CARD_WARNING =
+  'Auto-renewing plans need a credit card or a card enabled for international recurring payments. Many Indian debit cards are declined.'
+
+/** Countries that need the recurring-card warning before checkout. */
+const RECURRING_CARD_WARNING_COUNTRIES: ReadonlySet<string> = new Set(['IN'])
+
+export function regionalNotices(country: string | null | undefined): RegionalNotices {
+  const code = country?.trim().toUpperCase() ?? ''
+  return {
+    recurringCardWarning: RECURRING_CARD_WARNING_COUNTRIES.has(code) ? RECURRING_CARD_WARNING : null,
+  }
+}

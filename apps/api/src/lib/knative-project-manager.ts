@@ -3013,13 +3013,28 @@ export async function resolveKnativePodUrl(projectId: string): Promise<string> {
  * identical to before this indirection existed.
  */
 export async function getProjectPodUrl(projectId: string): Promise<string> {
+  return (await getProjectPodTarget(projectId)).url
+}
+
+/** A resolved runtime URL plus the identity behind it, when known (SHO-699). */
+export type ProjectPodTarget = { url: string; runtimeKey?: string }
+
+/**
+ * `getProjectPodUrl` plus the runtime identity behind the URL (SHO-699).
+ *
+ * A cloud resolution is anchored on the project itself, so the runtime it yields
+ * answers to `ws:proj:<projectId>` and we can name it. The historical local-dev
+ * fallback is a bare project runtime this API did not boot — possibly an older
+ * release — so it has no key and the caller sends none.
+ */
+export async function getProjectPodTarget(projectId: string): Promise<ProjectPodTarget> {
   // Preserve the historical non-k8s local-dev fallback exactly.
   if (!isKubernetes()) {
-    return resolveKnativePodUrl(projectId)
+    return { url: await resolveKnativePodUrl(projectId) }
   }
   const { resolveProjectPodUrl } = await import('./resolve-pod-url')
   const resolved = await resolveProjectPodUrl(projectId, { logTag: 'KnativePodUrl' })
-  return resolved.url
+  return { url: resolved.url, runtimeKey: resolved.runtimeKey }
 }
 
 /**

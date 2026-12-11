@@ -27,6 +27,7 @@ import type { Context } from 'hono'
 import { PROJECT_CALL_MESSAGE_AGENT, runChatSessionId } from '@shogo/shared-runtime/project-call-chat'
 import { linkAgentCallSession, putAgentCall, startAgentCallHeartbeat, type AgentCallSessionLink } from '../lib/agent-call-store'
 import { noteInflightCall } from '../lib/runtime/inflight-calls'
+import { runtimeFetch } from '../lib/runtime-fetch'
 import type { TrackedStreamResult } from '../routes/project-chat'
 
 export { runChatSessionId } from '@shogo/shared-runtime/project-call-chat'
@@ -1025,6 +1026,8 @@ export interface ForwardOptions {
   headers?: Record<string, string>
   /** Already-resolved runtime URL; skips the resolver below. */
   runtimeUrl?: string
+  /** The identity behind `runtimeUrl`, when the caller resolved both (SHO-699). */
+  runtimeKey?: string
   /**
    * Retry once after a short delay when the fetch fails at the transport
    * level. Only for idempotent tools — a write must never be replayed.
@@ -1061,6 +1064,7 @@ export async function forwardToProjectRuntime(
     const runtimeToken = await deriveProjectRuntimeToken(projectId, { workspaceId })
 
     let runtimeUrl: string
+    let runtimeKey: string | null = opts.runtimeKey ?? null
     const overridden = opts.runtimeUrl ?? (runtimeUrlOverride ? await runtimeUrlOverride(projectId) : null)
     if (overridden) {
       runtimeUrl = overridden
@@ -1070,7 +1074,9 @@ export async function forwardToProjectRuntime(
       // Agent-initiated forwards are background work (SHO-226): they must not
       // consume a warm-preview slot.
       const { resolveProjectPodUrl } = await import('../lib/resolve-pod-url')
-      runtimeUrl = (await resolveProjectPodUrl(projectId, { logTag: 'AgentCall', background: true })).url
+      const resolved = await resolveProjectPodUrl(projectId, { logTag: 'AgentCall', background: true })
+      runtimeUrl = resolved.url
+      runtimeKey = resolved.runtimeKey ?? runtimeKey
     } else {
       const { resolveAgentProxyPodUrl } = await import('../lib/agent-proxy-resolver')
       const resolution = await resolveAgentProxyPodUrl(projectId, { logTag: 'AgentCall' })
@@ -1093,14 +1099,20 @@ export async function forwardToProjectRuntime(
         return { status: res.status, body: json }
       }
       runtimeUrl = resolution.url
+      runtimeKey = resolution.runtimeKey ?? runtimeKey
     }
 
     const post = () =>
-      fetch(`${runtimeUrl}${agentPath}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-runtime-token': runtimeToken, ...extraHeaders },
-        body: forwardBody,
-        signal: AbortSignal.timeout(opts.timeoutMs),
+      runtimeFetch({
+        logTag: 'agent-call',
+        runtimeKey,
+        init: {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-runtime-token': runtimeToken, ...extraHeaders },
+          body: forwardBody,
+          signal: AbortSignal.timeout(opts.timeoutMs),
+        },
+        resolve: async () => `${runtimeUrl}${agentPath}`,
       })
 
     // `wakeRemoteTarget` returns as soon as it has a URL, which on metal can be

@@ -41,12 +41,12 @@ import { checkoutRedirectBase, completeNativeCheckout, redirectToCheckout } from
 import { clearPendingLicenseCode } from '../../lib/pending-license'
 import { purchaseSubscription, finishPurchase, restorePurchases, initIapListeners, IapError, APP_STORE_SUBSCRIPTIONS_URL } from '../../lib/iap'
 import type { IapPurchaseResult } from '../../lib/iap'
-import type { RegionalPricingResponse } from '../../lib/api'
 import { getRewardfulReferral } from '../../lib/rewardful'
 import { nativeActivePill } from '../../lib/native-active-shadow'
 import { trackInitiateCheckout, trackPurchase, trackTrialStart, trackBillingView, trackPlanClick, trackPlanChange, trackCancel } from '../../lib/tracking'
 import { resolveActiveWorkspaceId, setActiveWorkspaceId } from '../../lib/workspace-store'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
+import { useRegionalPricing } from '../../lib/regional-pricing'
 import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
 import { HostedWorkspaceBillingNotice } from '../../components/settings/HostedWorkspaceBillingNotice'
 import { usePlatformConfig } from '../../lib/platform-config'
@@ -58,7 +58,6 @@ import {
   ENTERPRISE_FEATURES,
   getWindowLimitsForPlan,
   formatUsd,
-  formatCurrencyPrice,
   getPlanDisplayName,
   getWindowDisplays,
   getUsageLimitNotice,
@@ -70,6 +69,7 @@ import { SeatCounter } from '../../components/billing/SeatCounter'
 import { SoloFounderCard } from '../../components/billing/SoloFounderCard'
 import { BillingHistory } from '../../components/billing/BillingHistory'
 import { BillingSummaryCard } from '../../components/billing/BillingSummaryCard'
+import { RecurringCardNotice } from '../../components/billing/RecurringCardNotice'
 import { PaymentIssueBanner } from '../../components/billing/PaymentIssueBanner'
 import { PlanChangeDialog, type PlanChangeTarget } from '../../components/billing/PlanChangeDialog'
 import { CancelSubscriptionDialog } from '../../components/billing/CancelSubscriptionDialog'
@@ -308,7 +308,8 @@ export default observer(function BillingPage() {
   const [isEndTrialLoading, setIsEndTrialLoading] = useState(false)
   const [endTrialConfirmOpen, setEndTrialConfirmOpen] = useState(false)
   const endTrialConfirmResolve = useRef<((confirmed: boolean) => void) | null>(null)
-  const [regionalPricing, setRegionalPricing] = useState<RegionalPricingResponse | null>(null)
+  const { pricing: regionalPricing, isLocalCurrency, formatPrice, recurringCardWarning } =
+    useRegionalPricing()
   const [isRestoreLoading, setIsRestoreLoading] = useState(false)
   const [licenseCode, setLicenseCode] = useState('')
   const [isRedeeming, setIsRedeeming] = useState(false)
@@ -513,16 +514,6 @@ export default observer(function BillingPage() {
   }, [currentWorkspace?.id, processIapPurchase, showIapToast])
 
 
-  useEffect(() => {
-    let cancelled = false
-    api.getRegionalPricing(http).then((data) => {
-      if (!cancelled && data?.currency?.code && data.currency.code !== 'USD') {
-        setRegionalPricing(data)
-      }
-    }).catch(() => {})
-    return () => { cancelled = true }
-  }, [http])
-
   const planName = subscription
     ? `${getPlanDisplayName(subscription.planId)} Plan`
     : 'Free Plan'
@@ -530,38 +521,16 @@ export default observer(function BillingPage() {
   const businessPricing = PLAN_PRICING.business
   const basicPricing = PLAN_PRICING.basic
 
-  const fmtPrice = useCallback((usdAmount: number, planKey?: string, intervalOverride?: 'monthly' | 'annual') => {
-    if (!regionalPricing || !planKey) return `$${usdAmount}`
-    const localPlan = regionalPricing.plans[planKey]
-    if (!localPlan) return `$${usdAmount}`
-    const interval = intervalOverride ?? billingInterval
-    const basePlan = PLAN_PRICING[planKey as keyof typeof PLAN_PRICING]
-    const baseAmount = interval === 'monthly'
-      ? basePlan?.monthly
-      : (basePlan?.annual ? Math.round(basePlan.annual / 12) : undefined)
-    const quantity = baseAmount ? Math.max(1, Math.round(usdAmount / baseAmount)) : 1
-    const localAmount = interval === 'monthly' ? localPlan.monthly : Math.round(localPlan.annual / 12)
-    return `~${formatCurrencyPrice(localAmount * quantity, regionalPricing.currency)}`
-  }, [regionalPricing, billingInterval])
+  // Every price on this page goes through the one regional formatter (SHO-709),
+  // so a local buyer sees what Checkout will charge on the cards, the summary
+  // and the trial confirm alike.
+  const fmtPlanPrice = useCallback((_planKey: 'basic' | 'business', monthlyUsd: number, annualUsd: number) => {
+    return formatPrice(billingInterval === 'annual' ? annualUsd : monthlyUsd)
+  }, [billingInterval, formatPrice])
 
-  const fmtAnnualPrice = useCallback((usdAmount: number, planKey?: string) => {
-    if (!regionalPricing || !planKey) return `$${usdAmount}`
-    const localPlan = regionalPricing.plans[planKey]
-    if (!localPlan) return `$${usdAmount}`
-    const basePlan = PLAN_PRICING[planKey as keyof typeof PLAN_PRICING]
-    const quantity = basePlan?.annual ? Math.max(1, Math.round(usdAmount / basePlan.annual)) : 1
-    return formatCurrencyPrice(localPlan.annual * quantity, regionalPricing.currency)
-  }, [regionalPricing])
-
-  const fmtPlanPrice = useCallback((planKey: 'basic' | 'business', monthlyUsd: number, annualUsd: number) => {
-    return billingInterval === 'annual'
-      ? fmtAnnualPrice(annualUsd, planKey)
-      : fmtPrice(monthlyUsd, planKey)
-  }, [billingInterval, fmtAnnualPrice, fmtPrice])
-
-  const fmtMonthlyEquivalent = useCallback((planKey: 'basic' | 'business', annualUsd: number) => {
-    return fmtPrice(Math.round(annualUsd / 12), planKey)
-  }, [fmtPrice])
+  const fmtMonthlyEquivalent = useCallback((_planKey: 'basic' | 'business', annualUsd: number) => {
+    return formatPrice(Math.round(annualUsd / 12))
+  }, [formatPrice])
 
   const billingPeriodLabel = billingInterval === 'annual' ? 'per year' : 'per month'
 
@@ -605,14 +574,13 @@ export default observer(function BillingPage() {
     const interval = annual ? 'annual' as const : 'monthly' as const
     const pricing = PLAN_PRICING[planKey]
     const listUsd = (annual ? pricing.annual : pricing.monthly) * seats
-    const fmt = (usd: number) =>
-      annual ? fmtAnnualPrice(usd, planKey) : fmtPrice(usd, planKey, interval)
+    const amount = formatPrice(listUsd)
     return {
       seats,
-      amount: fmt(listUsd),
-      listAmount: fmt(listUsd),
+      amount,
+      listAmount: amount,
     }
-  }, [subscription, fmtAnnualPrice, fmtPrice])
+  }, [subscription, formatPrice])
 
   // One string for both the native Alert and the web dialog, so the two cannot
   // drift.
@@ -710,7 +678,10 @@ export default observer(function BillingPage() {
       // ============================================================
       if (Platform.OS === 'ios') {
         try {
-          trackInitiateCheckout({ planId, billingInterval, seats: 1, workspaceId: currentWorkspace.id })
+          // No `InitiateCheckout` here (SHO-709): there is no Stripe session to
+          // anchor the event id to, and `purchaseSubscription` only resolves
+          // once the StoreKit sheet has finished, so an event fired after it
+          // would duplicate `Purchase`. The tap is already `PlanClick`.
           const result = await purchaseSubscription({
             plan: planType,
             interval: billingInterval,
@@ -751,7 +722,6 @@ export default observer(function BillingPage() {
 
       const redirectBase = checkoutRedirectBase()
       console.log('[Billing] checkout start', { planId, seats: safeSeats, billingInterval, isNative, redirectBase })
-      trackInitiateCheckout({ planId, billingInterval, seats: safeSeats, workspaceId: currentWorkspace.id })
 
       const offerQuery = opts?.offer ? `&offer=${opts.offer}` : ''
       const data = await api.createCheckoutSession(http, {
@@ -773,6 +743,19 @@ export default observer(function BillingPage() {
         }),
       })
       console.log('[Billing] checkout session created', { url: data.url ? '(received)' : '(missing)' })
+
+      // Only now does a Checkout exist to count (SHO-709): the event id is the
+      // session id the server also uses for its Conversions API event, so the
+      // two dedupe. A refused or failed request never reaches this line.
+      if (data.url && data.sessionId) {
+        trackInitiateCheckout({
+          planId,
+          billingInterval: opts?.offer ? 'monthly' : billingInterval,
+          seats: safeSeats,
+          workspaceId: currentWorkspace.id,
+          sessionId: data.sessionId,
+        })
+      }
 
       if (data.url) {
         if (!isNative) {
@@ -1049,6 +1032,7 @@ export default observer(function BillingPage() {
           isIos={Platform.OS === 'ios'}
           isPortalLoading={isPortalLoading}
           isRestoreLoading={isRestoreLoading}
+          pricing={regionalPricing}
           onManage={handleManageSubscription}
           onChangePlan={() => {
             const planId = (billingSummary?.planId ?? subscription?.planId ?? 'business').toLowerCase()
@@ -1250,6 +1234,7 @@ export default observer(function BillingPage() {
             seats={businessSeats}
             isIos={Platform.OS === 'ios'}
             isBusy={isCheckoutLoading}
+            pricing={regionalPricing}
             onSelect={(planId) => {
               trackPlanClick({
                 planId,
@@ -1283,8 +1268,9 @@ export default observer(function BillingPage() {
             }}
           />
 
-          {/* Regional Currency Indicator */}
-          {regionalPricing && (
+          {/* Regional Currency Indicator — only when the buyer is not quoted in
+              USD, so a USD visitor's page is unchanged (SHO-709). */}
+          {isLocalCurrency && regionalPricing && (
             <View className="items-center mb-4">
               <View className="rounded-full border border-border bg-muted/60 px-3 py-1">
                 <Text className="text-xs font-medium text-muted-foreground">
@@ -1293,6 +1279,9 @@ export default observer(function BillingPage() {
               </View>
             </View>
           )}
+
+          {/* India: the recurring-card warning, before any plan button (SHO-709). */}
+          <RecurringCardNotice message={recurringCardWarning} />
 
           {/* Billing Interval Toggle */}
           <View className="items-center mb-6">

@@ -59,6 +59,67 @@ describe('shared file routes', () => {
     expect(requestedToken).toBe('runtime-secret')
   })
 
+  // SHO-699: the download names the runtime it is addressed to, so a runtime
+  // that is not this project's refuses it instead of answering with its own
+  // files — the path that produced the 07:17Z incident's `runtime 401`s.
+  it('names the runtime it is addressed to on the download', async () => {
+    let addressedTo = ''
+    globalThis.fetch = (async (_input, init) => {
+      addressedTo = new Headers(init?.headers).get('x-shogo-runtime-for') || ''
+      return new Response('PDF bytes', { status: 200, headers: { 'content-type': 'application/pdf' } })
+    }) as typeof fetch
+
+    const app = sharedFileRoutes({
+      pinChatToHomeRegion: async () => null,
+      resolveAgentProxyPodUrl: async () => ({
+        ok: true,
+        kind: 'pod',
+        url: 'http://runtime',
+        runtimeKey: 'ws:proj:project-1',
+      }),
+      deriveProjectRuntimeToken: async () => 'runtime-secret',
+    })
+    const response = await app.fetch(new Request(`http://api.test/api/f/${token()}`))
+
+    expect(response.status).toBe(200)
+    expect(addressedTo).toBe('ws:proj:project-1')
+  })
+
+  it("never serves another runtime's bytes: a foreign stamp is refused, re-resolved and retried", async () => {
+    const responses = [
+      new Response('OTHER PROJECT', {
+        status: 200,
+        headers: { 'content-type': 'application/pdf', 'x-shogo-runtime-for': 'ws:proj:project-2' },
+      }),
+      new Response('PDF bytes', {
+        status: 200,
+        headers: { 'content-type': 'application/pdf', 'x-shogo-runtime-for': 'ws:proj:project-1' },
+      }),
+    ]
+    let calls = 0
+    globalThis.fetch = (async () => responses[Math.min(calls++, responses.length - 1)]) as typeof fetch
+    const invalidated: string[] = []
+
+    const app = sharedFileRoutes({
+      pinChatToHomeRegion: async () => null,
+      resolveAgentProxyPodUrl: async () => ({
+        ok: true,
+        kind: 'pod',
+        url: 'http://runtime',
+        runtimeKey: 'ws:proj:project-1',
+      }),
+      deriveProjectRuntimeToken: async () => 'runtime-secret',
+      invalidateRuntimeUrl: async (projectId) => { invalidated.push(projectId) },
+      sleep: async () => {},
+    })
+    const response = await app.fetch(new Request(`http://api.test/api/f/${token()}`))
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('PDF bytes')
+    // Two calls: the foreign answer was dropped and the call re-resolved.
+    expect(calls).toBe(2)
+  })
+
   // SHO-94: the mint signs a project-relative path (SHO-67), while an unscoped
   // runtime read walks the merged workspace root — where the project is mounted
   // at `<projectId>/…`. Reading the link exactly as signed was a guaranteed 404

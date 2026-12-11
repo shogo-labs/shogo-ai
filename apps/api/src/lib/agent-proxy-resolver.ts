@@ -42,7 +42,7 @@ export interface ProjectRoutingRecord {
 }
 
 export type AgentProxyResolution =
-  | { ok: true; kind: 'pod'; url: string }
+  | { ok: true; kind: 'pod'; url: string; runtimeKey?: string }
   | {
       ok: true
       kind: 'tunnel'
@@ -181,7 +181,7 @@ export async function resolveAgentProxyPodUrl(
       logTag,
       runtimeManager: deps.runtimeManager,
     })
-    return { ok: true, kind: 'pod', url: res.url }
+    return { ok: true, kind: 'pod', url: res.url, runtimeKey: res.runtimeKey }
   } catch (err: any) {
     if (isKubernetes()) {
       console.error(`[${logTag}] K8s pod resolution error:`, err)

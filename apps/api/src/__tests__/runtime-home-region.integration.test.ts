@@ -159,6 +159,6 @@ describe('background runtime resolution on a non-home region', () => {
       _spawnLease: passthroughLease,
       _metalResolver: async () => 'http://home-vm',
     })
-    expect(res).toEqual({ mode: 'metal', url: 'http://home-vm' })
+    expect(res).toEqual({ mode: 'metal', url: 'http://home-vm', runtimeKey: 'ws:proj:p_local' })
   })
 })

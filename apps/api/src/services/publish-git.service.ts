@@ -34,20 +34,27 @@ export async function flushGitSync(
 ): Promise<{ sha: string | null; archive?: { written: boolean; bytes: number; reason?: string } | null } | null> {
   const { gitFlushMs } = publishStepTimeouts()
   try {
-    const { getProjectPodUrl } = await import('../lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    const response = await fetch(`${podUrl}/agent/git-flush`, {
-      method: 'POST',
-      headers: {
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
-        'content-type': 'application/json',
+    const { getProjectPodTarget } = await import('../lib/knative-project-manager')
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const response = await runtimeFetch({
+      logTag: 'publish/git-flush',
+      init: {
+        method: 'POST',
+        headers: {
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          tags: opts.tags,
+          deleteTags: opts.deleteTags,
+          ...(opts.snapshotArchive ? { snapshotArchive: true } : {}),
+        }),
+        signal: AbortSignal.timeout(gitFlushMs),
       },
-      body: JSON.stringify({
-        tags: opts.tags,
-        deleteTags: opts.deleteTags,
-        ...(opts.snapshotArchive ? { snapshotArchive: true } : {}),
-      }),
-      signal: AbortSignal.timeout(gitFlushMs),
+      resolve: async () => {
+        const resolved = await getProjectPodTarget(projectId)
+        return { url: `${resolved.url}/agent/git-flush`, runtimeKey: resolved.runtimeKey }
+      },
     })
     if (!response.ok) {
       console.warn(`[Publish] git-flush returned ${response.status} for ${projectId} (continuing)`)
