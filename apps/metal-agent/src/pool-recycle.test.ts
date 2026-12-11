@@ -13,6 +13,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { config } from './config'
+import { M, metrics } from './metrics'
 import { MetalWarmPool, ROTATE_BLOCKED_RETRY_MS, ROTATE_RETRY_MS, type AssignedVm, type RepoExport } from './pool'
 import type { FirecrackerVMManager, FcVmHandle } from './firecracker-vm-manager'
 import type { SnapshotStore } from './snapshot-store'
@@ -392,6 +393,25 @@ describe('pool.recycle', () => {
     await expect(pool.suspend('p1')).rejects.toThrow(/being recycled/)
     release()
     expect((await recycling).aborted).toBe(false)
+  })
+
+  test('an abort while an open is in flight is counted and classified as `lock`', async () => {
+    // AC5 is "every abort", not "every abort that reached a backup step": this
+    // one returns before `recycleInner`, and leaving it out would make a class
+    // look rare when it is only unmeasured (SHO-711).
+    const pool = makePool()
+    pool.add('p1')
+    const key = `${M.recycleAborted}{class="lock"}`
+    const before = metrics.snapshot().counters[key] ?? 0
+
+    // Hold the open flight the way a real in-progress open does.
+    const held = (pool as any).openFlight.run('p1', () => Bun.sleep(150))
+    const r = await pool.recycle('p1')
+    await held
+
+    expect(r.aborted).toBe(true)
+    expect(r.steps[0]).toMatchObject({ step: 'lock', ok: false })
+    expect((metrics.snapshot().counters[key] ?? 0) - before).toBe(1)
   })
 
   /**

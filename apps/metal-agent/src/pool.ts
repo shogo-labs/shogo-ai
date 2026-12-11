@@ -9857,13 +9857,18 @@ export class MetalWarmPool {
     opts: RecycleOpts = {},
   ): Promise<RecycleReport> {
     if (this.openFlight.has(runtimeKey) || this.suspendFlight.has(runtimeKey)) {
+      const steps: RecycleStep[] = [{ step: 'lock', ok: false, detail: 'an open or suspend is in flight; retry shortly' }]
+      // Counted and classified like every other abort (SHO-711 AC5): this one is
+      // transient, but it is still an abort, and leaving it out is how a class
+      // looks rare when it is only unmeasured.
+      this.noteRecycleAbort(runtimeKey, steps)
       return {
         runtimeKey,
         state: this.getProjectStatus(runtimeKey).state,
         resumed: false,
         forced: !!opts.force,
         aborted: true,
-        steps: [{ step: 'lock', ok: false, detail: 'an open or suspend is in flight; retry shortly' }],
+        steps,
       }
     }
     return this.recycleFlight.run(runtimeKey, () => this.recycleInner(runtimeKey, opts))
