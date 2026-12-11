@@ -23,7 +23,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
-import { mkdirSync, writeFileSync, existsSync, rmSync } from 'fs'
+import { mkdirSync, writeFileSync, existsSync, readdirSync, readlinkSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { createHash } from 'crypto'
@@ -676,6 +676,68 @@ describe('packProjectArchive (metal host-side export)', () => {
     const sync = mkSync({ localDir: emptyDir })
     const res = await sync.packProjectArchive(join(TEST_DIR, 'empty.tar.gz'))
     expect(res).toBeNull()
+  })
+
+  /** Open descriptors this process still holds on `path` (Linux only: 0 elsewhere). */
+  function fdsOn(path: string): number {
+    if (process.platform !== 'linux') return 0
+    let found = 0
+    for (const entry of readdirSync('/proc/self/fd')) {
+      try {
+        if (readlinkSync(`/proc/self/fd/${entry}`) === path) found++
+      } catch {
+        /* fd closed under us */
+      }
+    }
+    return found
+  }
+
+  test('a pack that fails mid-stream leaves no open descriptor and no partial archive', async () => {
+    // SHO-701: tar's own cleanup leaked the destination handle when a file
+    // vanished under the walk, and the guest held a write fd on a deleted spool
+    // file until the disk was full with nothing to `du`. Packing now owns that
+    // handle, so a failed pack leaves neither an fd nor a truncated archive —
+    // a half-written tar would be exported as if it were the whole workspace.
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const vanished = join(TEST_DIR, 'vanishes.ts')
+    writeFileSync(vanished, 'export const gone = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+    // Make the file disappear between the walk that lists it and the tar that
+    // reads it — exactly the race that produced the leak.
+    const list = (sync as any).listLocalFiles.bind(sync)
+    ;(sync as any).listLocalFiles = async (...args: any[]) => {
+      const files: string[] = await list(...args)
+      rmSync(vanished, { force: true })
+      return files
+    }
+    const dest = join(TEST_DIR, 'failed-pack.tar.gz')
+
+    await expect(sync.packProjectArchive(dest)).rejects.toThrow()
+
+    expect(existsSync(dest)).toBe(false)
+    expect(fdsOn(dest)).toBe(0)
+  })
+
+  test('a pack whose destination cannot be written rejects with no descriptor left', async () => {
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+    const dest = join(TEST_DIR, 'no-such-dir', 'out.tar.gz')
+
+    await expect(sync.packProjectArchive(dest)).rejects.toThrow()
+    expect(existsSync(dest)).toBe(false)
+    expect(fdsOn(dest)).toBe(0)
+  })
+
+  test('a successful pack leaves no descriptor open on its destination', async () => {
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+    const dest = join(TEST_DIR, 'ok-pack.tar.gz')
+
+    const res = await sync.packProjectArchive(dest)
+
+    expect(res).not.toBeNull()
+    expect(existsSync(dest)).toBe(true)
+    expect(fdsOn(dest)).toBe(0)
   })
 })
 
