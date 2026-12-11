@@ -251,6 +251,7 @@ async function step(page, cdp, name, run, ready) {
     domNodes: Math.round(metric('Nodes')),
     worstLongTaskMs: Math.max(0, ...longTasks.map((task) => task.ms)),
     duplicates: Object.entries(byPath).filter(([, count]) => count > 1).map(([route, count]) => `${route} ×${count}`),
+    paths: Object.keys(byPath),
     biggestApi: biggest(api),
     biggestJs: biggest(js),
   }
@@ -320,6 +321,7 @@ async function main() {
         (result.ok ? '' : ` · FAILED: ${result.error}`),
     )
     if (result.duplicates.length) console.log(`  duplicates: ${result.duplicates.slice(0, 6).join(', ')}`)
+    if (flag('--paths')) for (const route of result.paths) console.log(`    ${route}`)
     if (result.biggestApi.length) console.log(`  api: ${result.biggestApi.map((entry) => `${entry.url} ${entry.kb} KB`).join(' · ')}`)
   }
   const boardStep = results.find((result) => result.name === 'click-board-tab')
