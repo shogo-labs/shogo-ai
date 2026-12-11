@@ -22,6 +22,7 @@ import * as nodeMetricsService from './services/node-metrics.service'
 import * as affiliateService from './services/affiliate.service'
 import * as trialService from './services/trial.service'
 import * as soloFounderService from './services/solo-founder.service'
+import * as basicIntroOfferService from './services/basic-intro-offer.service'
 import * as signupCreditService from './services/signup-credit.service'
 import * as shogoCreditService from './services/shogo-credit.service'
 import {
@@ -95,6 +96,7 @@ export {
   affiliateService,
   trialService,
   soloFounderService,
+  basicIntroOfferService,
   signupCreditService,
   shogoCreditService,
   sendPlanUpgradedEmail,

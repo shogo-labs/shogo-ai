@@ -251,6 +251,7 @@ import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
 import { checkoutAttributionMetadata } from './lib/signup-attribution'
+import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent } from './lib/product-events'
 import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
@@ -337,6 +338,7 @@ const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async
 const trialService: any = cloud.trialService ?? {}
 const signupCreditService: any = cloud.signupCreditService ?? {}
 const soloFounderService: any = cloud.soloFounderService ?? {}
+const basicIntroOfferService: any = cloud.basicIntroOfferService ?? {}
 const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
 const sendProjectInviteEmail: any = cloud.sendProjectInviteEmail ?? (async () => {})
 const sendMemberRemovedEmail: any = cloud.sendMemberRemovedEmail ?? (async () => {})
@@ -8614,6 +8616,83 @@ app.post('/api/billing/checkout', async (c) => {
 
     const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
 
+    // The Basic intro offer: $5 off for 3 months, no trial, Basic by default
+    // and Business when the offer page's upsell asked for it.
+    if (requestedOffer && requestedOffer === basicIntroOfferService.BASIC_INTRO_OFFER) {
+      const introPlan = basicIntroOfferService.basicIntroPlan(planId)
+      if (!introPlan) {
+        return c.json({ error: { code: 'invalid_plan', message: `The intro offer is not available on ${planId}` } }, 400)
+      }
+      const eligibility = await basicIntroOfferService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
+      if (!eligibility.eligible) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.code,
+              message: basicIntroOfferService.eligibilityMessage(eligibility.reason),
+              reason: eligibility.reason,
+            },
+          },
+          basicIntroOfferService.BASIC_INTRO_ERROR_STATUS[eligibility.reason] as any,
+        )
+      }
+      const introPriceId = await resolveCheckoutPriceId(stripe, introPlan, 'monthly')
+      if (!introPriceId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: `The ${introPlan} monthly price has not been created in Stripe yet` } }, 503)
+      }
+      const couponId = await basicIntroOfferService.ensureIntroCouponId(stripe)
+      if (!couponId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: 'The intro offer coupon is not available' } }, 503)
+      }
+      const frontendUrl = getFrontendUrl()
+      const offerTag = basicIntroOfferService.BASIC_INTRO_OFFER
+      const affiliate = await affiliateCheckoutOverrides(userId)
+      const reuseCustomer = await billingService.findStripeCustomerId(billingWorkspaceId)
+      if (reuseCustomer && affiliate.metadata) {
+        try {
+          await stripe.customers.update(reuseCustomer, { metadata: affiliate.metadata })
+        } catch (err: any) {
+          console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+        }
+      }
+      // Attribution first so it never overrides the offer's own keys.
+      const attribution = await checkoutAttributionMetadata(userId)
+      const session = await stripe.checkout.sessions.create(
+        basicIntroOfferService.buildBasicIntroCheckoutParams({
+          plan: introPlan,
+          priceId: introPriceId,
+          couponId,
+          successUrl: clientSuccessUrl
+            || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=${offerTag}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: clientCancelUrl || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled&offer=${offerTag}`,
+          metadata: {
+            ...attribution,
+            workspaceId: billingWorkspaceId,
+            planId: introPlan,
+            billingInterval: 'monthly',
+            seats: '1',
+            ...(userId ? { userId } : {}),
+            ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+            ...(affiliate.metadata ?? {}),
+          },
+          userEmail,
+          referralId,
+          customerCreation: affiliate.customer_creation ?? null,
+          customerId: reuseCustomer,
+        }),
+      )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: offerTag,
+        plan: introPlan,
+        billing_interval: 'monthly',
+        trial: false,
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
+      return c.json({ sessionId: session.id, url: session.url, offer: offerTag }, 200)
+    }
+
     if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
       return c.json({ error: { code: 'invalid_plan', message: `Unknown plan: ${planId}` } }, 400)
     }
@@ -8765,6 +8844,15 @@ app.post('/api/billing/checkout', async (c) => {
           customerId: reuseCustomerId,
         }),
       )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: soloFounderService.SOLO_FOUNDER_OFFER,
+        plan: 'business',
+        billing_interval: 'annual',
+        trial: false,
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
       return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
     }
 
@@ -8807,6 +8895,16 @@ app.post('/api/billing/checkout', async (c) => {
       after_expiration: { recovery: { enabled: true } },
     })
 
+    trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+      offer: 'none',
+      plan: checkoutPlanId,
+      billing_interval: billingInterval,
+      seats,
+      trial: trialFields.metadata?.trial === 'true',
+      checkout_session_id: session.id,
+      workspace_id: billingWorkspaceId,
+      ...billingAttributionProperties(trialFields.metadata),
+    })
     return c.json({ sessionId: session.id, url: session.url }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -9341,6 +9439,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
         amountPaid,
         currency,
         trialing: existing.status === 'trialing',
+        offer: session.metadata?.offer ?? null,
         alreadyProvisioned: true,
       }, 200)
     }
@@ -9423,6 +9522,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
         amountPaid,
         currency,
         trialing: false,
+        offer: session.metadata?.offer ?? null,
         alreadyProvisioned: true,
       }, 200)
     }
@@ -9464,6 +9564,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       amountPaid,
       currency,
       trialing: stripeSubscription.status === 'trialing',
+      offer: session.metadata?.offer ?? null,
     }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
@@ -10800,6 +10901,36 @@ app.post('/api/webhooks/stripe', async (c) => {
               } catch (conversionErr: any) {
                 console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
               }
+            }
+
+            // The checkout_started → subscription_started funnel in PostHog,
+            // split by offer. Keyed on the session and stamped with the
+            // subscription's own time, so a redelivery is the same event.
+            try {
+              const startedBy = session.metadata?.userId
+                || (await prisma.member.findFirst({
+                  where: { workspaceId, projectId: null, role: 'owner' },
+                  select: { userId: true },
+                }))?.userId
+              const currency = (session.currency ?? 'usd').toUpperCase()
+              const divisor = STRIPE_ZERO_DECIMAL_CURRENCIES.has(currency) ? 1 : 100
+              trackBillingEvent(startedBy, BILLING_EVENTS.SUBSCRIPTION_STARTED, {
+                offer: session.metadata?.offer || 'none',
+                plan: planId,
+                billing_interval: session.metadata?.billingInterval,
+                seats: checkoutSeats,
+                trial: trialing,
+                value: (session.amount_total ?? 0) / divisor,
+                currency,
+                checkout_session_id: session.id,
+                workspace_id: workspaceId,
+                ...billingAttributionProperties(session.metadata as Record<string, string> | null),
+              }, {
+                dedupeKey: session.id,
+                timestamp: new Date((Number(stripeSubscription.created) || Math.floor(Date.now() / 1000)) * 1000),
+              })
+            } catch (eventErr: any) {
+              console.warn('[Webhook] subscription_started event failed:', eventErr?.message ?? eventErr)
             }
 
             // Solo Founder fulfilment (SHO-428): the plan is provisioned above,

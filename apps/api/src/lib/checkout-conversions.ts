@@ -96,6 +96,12 @@ interface ConversionFacts {
   valueCents: number
   currency?: string | null
   planId?: string | null
+  /**
+   * `metadata.offer` (`basic_intro`, `solo_founder`). Sent as `custom_data.offer`
+   * so a Meta custom conversion can count one offer's purchases. The browser
+   * pixel sends the same key, because Meta keeps whichever copy arrives first.
+   */
+  offer?: string | null
   email?: string | null
   externalId?: string | null
   fbc?: string | null
@@ -123,6 +129,7 @@ function buildConversionEvents(
     value,
     currency,
     ...(planId ? { content_ids: [planId], content_name: planId } : {}),
+    ...(facts.offer ? { offer: facts.offer } : {}),
     content_type: 'product',
     num_items: 1,
   }
@@ -168,6 +175,7 @@ export function buildCheckoutConversionEvents(
     valueCents: session.amount_total as number,
     currency: session.currency,
     planId: metadata.planId ?? null,
+    offer: metadata.offer ?? null,
     email: session.customer_details?.email ?? null,
     externalId: attribution?.userId ?? metadata.userId ?? null,
     fbc: metadata.fbc ?? attribution?.fbc ?? null,

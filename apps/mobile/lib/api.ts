@@ -410,6 +410,11 @@ export interface CheckoutParams {
    * `false` is the explicit "or pay now".
    */
   trial?: boolean
+  /**
+   * `basic_intro`: $5 off for 3 months, no trial. The server checks
+   * eligibility and forces monthly, one seat.
+   */
+  offer?: 'basic_intro'
 }
 
 /**
@@ -1135,7 +1140,7 @@ export const api = {
   },
 
   async verifyCheckout(http: HttpClient, sessionId: string) {
-    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean }>('/api/billing/verify-checkout', { sessionId })
+    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean; offer?: string | null }>('/api/billing/verify-checkout', { sessionId })
     return res.data
   },
 

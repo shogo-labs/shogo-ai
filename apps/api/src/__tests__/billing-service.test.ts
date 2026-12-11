@@ -30,6 +30,92 @@ let creditGrants: any[] = []
 let assessmentsByUser = new Map<string, any>()
 let usersById = new Map<string, any>()
 
+// SHO-706: the model registry and public alias map the Shogo-credit Hoshi check
+// reads, seeded the way production has them (read 2026-12-11) — Hoshi 2.0 is a
+// `ModelDefinition` row whose own DB alias carries the `hoshi-*` name, Hoshi 1.0
+// is reachable only through the public alias, and `claude-opus-4-7` is a plain
+// catalog model.
+const HOSHI_2_0_ID = '4fa677d1-e4a6-4ea1-88b5-e57101e810cd'
+const HOSHI_1_0_ID = '38e6339d-9135-4aff-8641-eba3ae7bebe5'
+const GLM_DB_ROW_ID = '8c1f4e02-9d3a-4b7e-8f21-6a5c7d9e0b13'
+const modelDefinitionRows: any[] = [
+  {
+    id: HOSHI_2_0_ID,
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'deepseek/deepseek-v4.1-flash-1017',
+    displayName: 'Hoshi 2.0',
+    shortDisplayName: 'Hoshi 2.0',
+    tier: 'economy',
+    family: 'deepseek',
+    generation: '2',
+    kind: null,
+    maxOutputTokens: 128_000,
+    enabled: true,
+    sortOrder: 1,
+    aliases: ['hoshi-2-0', 'deepseek-flash'],
+    capabilities: null,
+    description: null,
+    contextWindow: 128_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.15,
+    cachedInputPerMillion: 0.001,
+    cacheWritePerMillion: 0.15,
+    outputPerMillion: 0.3,
+  },
+  {
+    id: HOSHI_1_0_ID,
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'mimo-v2.5',
+    displayName: 'Hoshi 1.0',
+    shortDisplayName: 'Hoshi 1.0',
+    tier: 'standard',
+    family: 'mimo',
+    generation: '1',
+    kind: null,
+    maxOutputTokens: 65_536,
+    enabled: true,
+    sortOrder: 2,
+    aliases: ['mimo-v2.5'],
+    capabilities: null,
+    description: null,
+    contextWindow: 128_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.3,
+    cachedInputPerMillion: 0.03,
+    cacheWritePerMillion: 0.3,
+    outputPerMillion: 1.2,
+  },
+  {
+    id: GLM_DB_ROW_ID,
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'glm-5-air',
+    displayName: 'GLM 5 Air',
+    shortDisplayName: 'GLM 5 Air',
+    tier: 'standard',
+    family: 'glm',
+    generation: '5',
+    kind: null,
+    maxOutputTokens: 65_536,
+    enabled: true,
+    sortOrder: 3,
+    aliases: ['glm-5-air-db'],
+    capabilities: null,
+    description: null,
+    contextWindow: 200_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.6,
+    cachedInputPerMillion: 0.06,
+    cacheWritePerMillion: 0.6,
+    outputPerMillion: 2.4,
+  },
+]
+const publicModelRows: any[] = [
+  { publicId: 'hoshi-1-0', displayName: 'Hoshi 1.0', backingModelId: HOSHI_1_0_ID, enabled: true },
+]
+
 // Hooks let individual tests inject behavior (errors, etc.)
 let walletUpdateHook: ((args: any) => any) | null = null
 let walletCreateHook: ((args: any) => any) | null = null
@@ -148,6 +234,20 @@ const subscriptionStore = {
 const mockPrisma: any = {
   subscription: subscriptionStore,
   usageWallet: walletStore,
+  // SHO-706: what `ensureShogoCreditModelData` loads.
+  modelDefinition: {
+    findMany: async (args: any) =>
+      modelDefinitionRows.filter(
+        (row) => args?.where?.enabled === undefined || row.enabled === args.where.enabled,
+      ),
+  },
+  modelProvider: { findMany: async () => [] },
+  platformSetting: {
+    findUnique: async (args: any) =>
+      args.where.key === 'public-models'
+        ? { key: 'public-models', value: JSON.stringify(publicModelRows) }
+        : null,
+  },
   workspaceGrant: {
     findMany: async (args: any) => grantsByWs.get(args.where.workspaceId) ?? [],
   },
@@ -1517,6 +1617,92 @@ describe('consumeUsage Shogo credit', () => {
     expect(blocked.ok).toBe(false)
     expect(blocked.reason).toBe('shogo_credit_hoshi_only')
     expect(blocked.shogoCreditUsd).toBeCloseTo(2)
+  })
+
+  // SHO-706: the app, the runtime and the AI proxy send Hoshi 2.0 as its
+  // ModelDefinition id, so a `hoshi-*` prefix test refused every real Hoshi
+  // call once the free window was gone (14,877 refusals in ten days).
+  test('a Hoshi 2.0 call sent as its model-definition id spends the signup grant', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+
+    const check = await billing.checkUsageBalance('ws-1', 0.001, undefined, {
+      shogoCredit: 'hoshi',
+      shogoCreditModel: HOSHI_2_0_ID,
+    })
+    expect(check.ok).toBe(true)
+
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.4, shogoCreditModel: HOSHI_2_0_ID,
+    })
+    expect(res.success).toBe(true)
+    expect(res.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(9.6)
+  })
+
+  test('a DB alias slug for that row is Hoshi too', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.25, shogoCreditModel: 'deepseek-flash',
+    })
+    expect(res.success).toBe(true)
+    expect(res.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(9.75)
+  })
+
+  // Hoshi 1.0 has no `hoshi-*` alias of its own: only the public alias
+  // `hoshi-1-0` marks its row as Hoshi.
+  test('the row an enabled public hoshi alias forwards to is Hoshi', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.25, shogoCreditModel: HOSHI_1_0_ID,
+    })
+    expect(res.success).toBe(true)
+    expect(res.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(9.75)
+  })
+
+  test('the public spellings keep working', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    seedCredit('ws-1', 10)
+    for (const model of ['hoshi-2-0', 'hoshi-2.0']) {
+      const check = await billing.checkUsageBalance('ws-1', 0.001, undefined, {
+        shogoCredit: 'hoshi',
+        shogoCreditModel: model,
+      })
+      expect(check.ok).toBe(true)
+    }
+  })
+
+  test('a non-Hoshi DB model is still refused, and the balance is untouched', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.4, shogoCreditModel: GLM_DB_ROW_ID,
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('shogo_credit_hoshi_only')
+    expect(grant.remainingUsd).toBe(10)
+  })
+
+  // A model that is not Shogo-branded never spends credit, however the caller
+  // spells it — here a plain catalog model picked directly.
+  test('the catalog model behind a hoshi alias stays non-Hoshi', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.4, shogoCreditModel: 'claude-opus-4-7',
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('shogo_credit_hoshi_only')
+    expect(grant.remainingUsd).toBe(10)
   })
 })
 

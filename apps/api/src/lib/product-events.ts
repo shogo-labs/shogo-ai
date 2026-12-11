@@ -13,6 +13,7 @@
  *
  * Analytics must never break the request: nothing here throws or waits long.
  */
+import { createHash } from 'node:crypto'
 import { trackEvent as loopsTrackEvent } from '../services/loops.service'
 
 export const INVITE_EVENTS = {
@@ -60,6 +61,7 @@ async function capturePostHog(
   distinctId: string,
   event: string,
   properties: Record<string, unknown>,
+  opts?: { uuid?: string; timestamp?: Date },
 ): Promise<void> {
   const apiKey = process.env.POSTHOG_API_KEY
   if (!apiKey) return
@@ -73,7 +75,8 @@ async function capturePostHog(
         event,
         distinct_id: distinctId,
         properties: { ...properties, $lib: 'shogo-api' },
-        timestamp: new Date().toISOString(),
+        timestamp: (opts?.timestamp ?? new Date()).toISOString(),
+        ...(opts?.uuid ? { uuid: opts.uuid } : {}),
       }),
       signal: AbortSignal.timeout(POSTHOG_TIMEOUT_MS),
     })
@@ -118,4 +121,75 @@ export function trackChatMessageEvent(
 ): Promise<void> {
   if (!userId || userId === 'system') return Promise.resolve()
   return captureProductEvent(userId, 'chat_message_sent', { project_id: projectId }).catch(() => {})
+}
+
+/**
+ * Billing funnel events, server-side so every surface (web, desktop, the
+ * in-app browsers Meta ads open in) reports them the same way and an ad
+ * blocker cannot hide a sale. `offer` is `basic_intro`, `solo_founder` or
+ * `none`, so PostHog can split an offer from the trial on one funnel.
+ */
+export const BILLING_EVENTS = {
+  CHECKOUT_STARTED: 'checkout_started',
+  SUBSCRIPTION_STARTED: 'subscription_started',
+} as const
+
+const ATTRIBUTION_PROPERTY_KEYS: Record<string, string> = {
+  utmSource: 'utm_source',
+  utmCampaign: 'utm_campaign',
+  utmContent: 'utm_content',
+  utmTerm: 'utm_term',
+  intentTag: 'intent_tag',
+  funnel: 'funnel',
+  sourceTag: 'source_tag',
+}
+
+/** The checkout attribution metadata (camelCase) as event properties. */
+export function billingAttributionProperties(
+  metadata: Record<string, string | null | undefined> | null | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [from, to] of Object.entries(ATTRIBUTION_PROPERTY_KEYS)) {
+    const value = metadata?.[from]
+    if (typeof value === 'string' && value) out[to] = value
+  }
+  return out
+}
+
+/**
+ * A stable PostHog event uuid from a Stripe id, so a webhook redelivery (or the
+ * webhook and verify-checkout both firing) lands as one event, not two.
+ */
+export function billingEventUuid(event: string, key: string): string {
+  const hex = createHash('sha256').update(`${event}:${key}`).digest('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+/**
+ * Fire-and-forget. With `dedupeKey` (a Stripe session id) and the Stripe
+ * object's own `timestamp`, a redelivered webhook sends the identical event
+ * (same uuid, same time), which PostHog stores once.
+ */
+export function trackBillingEvent(
+  userId: string | null | undefined,
+  event: (typeof BILLING_EVENTS)[keyof typeof BILLING_EVENTS],
+  properties: Record<string, string | number | boolean | null | undefined>,
+  opts?: { dedupeKey?: string; timestamp?: Date },
+): Promise<void> {
+  if (!userId) return Promise.resolve()
+  const clean = Object.fromEntries(
+    Object.entries(properties).filter(([, v]) => v !== null && v !== undefined && v !== ''),
+  ) as Record<string, string | number | boolean>
+  const loopsProps = Object.fromEntries(
+    Object.entries(clean).map(([k, v]) => [k, typeof v === 'number' ? String(v) : v]),
+  ) as Record<string, string | boolean>
+  return Promise.all([
+    loopsTrackEvent(userId, event, loopsProps).catch((err: any) =>
+      console.warn(`[ProductEvents] Loops ${event} failed: ${err?.message ?? err}`),
+    ),
+    capturePostHog(userId, event, clean, {
+      ...(opts?.dedupeKey ? { uuid: billingEventUuid(event, opts.dedupeKey) } : {}),
+      ...(opts?.timestamp ? { timestamp: opts.timestamp } : {}),
+    }),
+  ]).then(() => {}).catch(() => {})
 }
