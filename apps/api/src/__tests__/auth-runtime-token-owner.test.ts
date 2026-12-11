@@ -6,7 +6,12 @@
  * Asserts that a valid `x-runtime-token` stamps `AuthContext.userId`
  * with the project-scoped owner's real userId, falling back to the
  * workspace-scoped owner when no project-scoped owner exists, and
- * falls through to 401 when neither can be resolved.
+ * falls through to 401 when a live project has neither owner.
+ *
+ * A project row that does not exist at all is a different state: the
+ * token verifies, so the project is gone rather than the caller being
+ * unauthenticated, and the middleware answers 410 `project_gone`
+ * (SHO-554).
  *
  * See apps/api/src/lib/runtime-token.md §3 for the operator-facing
  * contract this test locks in.
@@ -230,13 +235,18 @@ describe('authMiddleware × x-runtime-token → AuthContext.userId', () => {
     expect(body.userId).toBe(oldest)
   })
 
-  test('unknown project id → 401 (no auth stamped)', async () => {
+  test('unknown project id → 410 project_gone (no auth stamped)', async () => {
     const app = createProbeApp()
     const token = deriveRuntimeToken(PROJECT_ID)
     const res = await app.request(
       `/probe/${PROJECT_ID}?projectId=${PROJECT_ID}`,
       { headers: { 'x-runtime-token': token } },
     )
-    expect(res.status).toBe(401)
+    // The token verifies but its project row is gone: the project was
+    // deleted, the credential was not. 410 stops there instead of
+    // falling through to 401 (SHO-554).
+    expect(res.status).toBe(410)
+    const body: any = await res.json()
+    expect(body.error.code).toBe('project_gone')
   })
 })
