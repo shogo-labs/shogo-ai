@@ -26,6 +26,7 @@ import { AppState, KeyboardAvoidingView, Platform, Pressable, Text, View, useWin
 import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from 'expo-router'
 import { useActiveWorkspace } from '../../../hooks/useActiveWorkspace'
 import { conversationTitle, teamChatApi, type ChatMessage, type ConversationDetail, type ConversationFile } from '../../../lib/team-chat-api'
+import { cacheConversation, peekCachedConversation, readCachedConversation } from '../../../lib/team-chat-cache'
 import { agentChatRoute, openConversationTarget, setThreadFocus, sessionRoute } from '../../../lib/team-chat-nav'
 import { resolvePanes } from '../../../lib/team-chat-panes'
 import { useTeamChatEvents } from '../../../lib/team-chat-connection'
@@ -200,6 +201,11 @@ export default function ConversationScreen() {
     if (workspaceId && threadRootId) void api.markInboxRead(workspaceId, { threadRootId }).catch(() => {})
   }, [workspaceId, threadRootId])
 
+  // `load` is keyed on the conversation id alone (see above), so the user id it
+  // caches under comes through a ref rather than a dependency.
+  const meRef = useRef(me)
+  meRef.current = me
+
   const load = useCallback(async () => {
     if (!conversationId) return
     try {
@@ -210,6 +216,7 @@ export default function ConversationScreen() {
         router.replace(agentChatRoute({ projectId, sessionId: detail.movedToChatSessionId, wide: sidePaneRef.current }) as never)
         return
       }
+      cacheConversation(meRef.current, conversationId, detail)
       setConversation(detail)
       setError(null)
     } catch (err) {
@@ -217,10 +224,32 @@ export default function ConversationScreen() {
     }
   }, [conversationId])
 
+  // The message list is gated on this shell, so a warm reload paints the
+  // device's copy instead of waiting for `GET /conversations/:id` (SHO-705 §C).
+  // The fetch still runs, and replaces it when it lands.
+  const shellForRef = useRef<string | null>(null)
+  const fetchedForRef = useRef<string | null>(null)
   useEffect(() => {
-    setConversation(null)
-    void load()
-  }, [load])
+    let cancelled = false
+    if (shellForRef.current !== conversationId) {
+      shellForRef.current = conversationId
+      setConversation(peekCachedConversation(me, conversationId))
+    }
+    if (!peekCachedConversation(me, conversationId)) {
+      // Not in this session's mirror yet: the device may still have it from
+      // an earlier run. It resolves in a tick, long before the network does.
+      void readCachedConversation(me, conversationId).then((stored) => {
+        if (!cancelled && stored) setConversation((current) => current ?? stored)
+      })
+    }
+    if (fetchedForRef.current !== conversationId) {
+      fetchedForRef.current = conversationId
+      void load()
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [load, me, conversationId])
 
   useFocusEffect(
     useCallback(() => {
