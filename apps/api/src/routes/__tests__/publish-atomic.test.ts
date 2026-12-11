@@ -191,6 +191,7 @@ mock.module('../../services/billing.service', () => ({
 mock.module('../../services/publish-git.service', () => ({
   flushGitSync: async () => ({ sha: 'sha-1' }),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
   syncProjectToGit: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({ recordCheckpointForCommit: async () => {} }))

@@ -46,6 +46,7 @@ import { resolveAgentRunModelFor } from '../services/agent-run-model.service'
 import { getWorkspaceKind, loadWorkspaceContext, type WorkspaceKind } from '../services/workspace.service'
 import { autoCheckpointWorkspaceProjects } from '../services/workspace-checkpoint.service'
 import { persistUserMessageForTurn } from '../services/chat-user-message'
+import { resolveConversionSourceUrl } from '../lib/conversion-source-url'
 import { readClientIp } from '../services/signup-risk.service'
 import { TurnJournalWriter } from '../services/chat-turn-journal'
 import { createJournalledForwarder } from '../lib/journalled-forwarder'
@@ -999,6 +1000,12 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         userId: auth.userId,
         clientIp: readClientIp(c.req.raw.headers),
         userAgent: c.req.header('user-agent') ?? null,
+        // The page this turn came from, for the Meta conversions below
+        // (SHO-708). Resolved here because only the route has the request.
+        sourceUrl: resolveConversionSourceUrl({
+          pageUrl: (parsedBody as Record<string, unknown>).pageUrl,
+          referer: c.req.header('referer') ?? null,
+        }),
       },
     )
 

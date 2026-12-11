@@ -36,7 +36,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react"
-import * as Sentry from "@sentry/react-native"
+import { captureException, captureMessage } from '../../lib/telemetry'
 import {
   Alert,
   AppState,
@@ -265,6 +265,7 @@ import {
   buildChatSendBody,
   generateClientTurnId,
   normalizePlanData,
+  type MessageOrigin,
 } from "../../lib/chat-send-body"
 import { chatColumnStyle } from "../../lib/chat-column"
 import { NATIVE_COMPOSER_KEYBOARD_GAP } from "../../lib/native-composer-keyboard"
@@ -496,6 +497,8 @@ export type QueuedMessage = {
   files?: FileAttachment[]
   selectedModel?: string
   references?: ChatReference[]
+  /** Who produced this message (SHO-708); absent means the person typed it. */
+  messageOrigin?: MessageOrigin
   status?: string
   error?: string
   /**
@@ -609,6 +612,13 @@ export interface ChatPanelProps {
   isCollapsed?: boolean
   onCollapsedChange?: (collapsed: boolean) => void
   initialMessage?: string
+  /**
+   * Who wrote `initialMessage` (SHO-708). `'auto'` means the app composed it
+   * for the person — the onboarding build brief, the marketplace install
+   * message — and it must not count as their first typed turn. Omitted means
+   * the person typed it.
+   */
+  initialMessageOrigin?: MessageOrigin
   initialFiles?: FileAttachment[]
   /** Personal-shell composer prefill; stages text without sending it. */
   prefillRequest?: RestoreDraftRequest | null
@@ -1244,6 +1254,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
   isCollapsed: controlledIsCollapsed,
   onCollapsedChange,
   initialMessage,
+  initialMessageOrigin,
   initialFiles,
   prefillRequest,
   onPrefillConsumed,
@@ -2614,7 +2625,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     try {
       const report = buildChatStreamErrorReport(pending.err, { ...pending.ctx, recovered })
       if (report) {
-        Sentry.captureException(pending.err, {
+        captureException(pending.err, {
           level: report.level,
           tags: report.tags,
           extra: report.extra,
@@ -2885,7 +2896,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // enough — with no throw to catch, the restore never ran (QA round 1).
         refusedSendRef.current = refusedSendFor(pendingClientTurnIdRef.current)
         setSessionExpired(true)
-        Sentry.captureException(err, {
+        captureException(err, {
           level: "warning",
           tags: {
             [SHOGO_TELEMETRY_TAG]: "chat_session_expired",
@@ -4082,7 +4093,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         `[ChatPanel] Refused to attach the live turn (${context}, reason=${reason}); reloading history first`,
       )
       try {
-        Sentry.captureMessage("chat_live_turn_attach_blocked", {
+        captureMessage("chat_live_turn_attach_blocked", {
           level: "warning",
           tags: { context, reason },
           extra: {
@@ -4149,7 +4160,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             "giving up on auto-recovery and falling back to the manual Retry banner",
         )
         try {
-          Sentry.captureMessage("chat_auto_resume_circuit_breaker_tripped", {
+          captureMessage("chat_auto_resume_circuit_breaker_tripped", {
             level: "warning",
             tags: { reason },
             extra: {
@@ -5330,7 +5341,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `historyTailRole=${historyTailRole}, historyRows=${history.length})`,
       )
       try {
-        Sentry.captureMessage("chat_history_paint_dropped_reply", {
+        captureMessage("chat_history_paint_dropped_reply", {
           level: "warning",
           tags: { context, reason },
           extra: {
@@ -5370,7 +5381,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `rows=${previous.length}->${next.length}, tail=${tailRole(previous)}->${tailRole(next)})`,
       )
       try {
-        Sentry.captureMessage("chat_reply_removed_by_paint", {
+        captureMessage("chat_reply_removed_by_paint", {
           level: "error",
           tags: { context },
           extra: {
@@ -5655,7 +5666,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `${secondsSinceLastByte}s since the last byte (lastSeq=${turnLastSeqRef.current})`,
       )
       try {
-        Sentry.captureMessage("chat_foreground_resume", {
+        captureMessage("chat_foreground_resume", {
           level: "info",
           tags: { outcome, platform: Platform.OS },
           extra: {
@@ -8418,7 +8429,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
           nextMessage.content,
           nextMessage.files,
           nextMessage.selectedModel,
-          undefined,
+          nextMessage.messageOrigin
+            ? { messageOrigin: nextMessage.messageOrigin }
+            : undefined,
           nextMessage.references,
         )
       }
@@ -8757,7 +8770,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           )
           lastChatProgressAtRef.current = Date.now()
           try {
-            Sentry.captureMessage("chat_stall_probe_kept_alive", {
+            captureMessage("chat_stall_probe_kept_alive", {
               level: "warning",
               tags: {
                 projectId: projectId ?? "(none)",
@@ -8786,7 +8799,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             `[ChatPanel] stall watchdog: turn ${stalledTurnId} is active but this stream delivered nothing for ${elapsedMs}ms — dropping the dead body to reattach`,
           )
           try {
-            Sentry.captureMessage("chat_stall_probe_reattached", {
+            captureMessage("chat_stall_probe_reattached", {
               level: "warning",
               tags: {
                 projectId: projectId ?? "(none)",
@@ -8872,7 +8885,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // blocked, but every trip is still a missed-progress signal
         // we want to investigate.
         try {
-          Sentry.captureMessage("chat_stall_watchdog_tripped", {
+          captureMessage("chat_stall_watchdog_tripped", {
             level: "warning",
             tags: {
               projectId: projectId ?? "(none)",
@@ -9279,6 +9292,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       trimmedContent: string,
       perMsgModel: string | undefined,
       references: ChatReference[] | undefined,
+      messageOrigin?: MessageOrigin,
     ) => {
       const planToSend = confirmedPlanRef.current
       confirmedPlanRef.current = null
@@ -9294,6 +9308,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         focusedProjectId,
         agentMode: perMsgModel || selectedModel,
         dualPlan: dualPlanRef.current,
+        messageOrigin,
         viewer: canvasViewerPayload({
           isPhoneViewport,
           platform: Platform.OS,
@@ -9353,6 +9368,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      messageOrigin?: MessageOrigin,
     ) => {
       const trimmedContent = content.trim()
       if (!(await ensureAiConsentForMessage())) {
@@ -9362,7 +9378,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         return
       }
 
-      const body = buildQueuedBody(trimmedContent, perMsgModel, references)
+      const body = buildQueuedBody(trimmedContent, perMsgModel, references, messageOrigin)
 
       // The dock row is the create's own optimistic insert, so it has to be
       // the first thing that happens: the message is queued, not sent, and it
@@ -9414,9 +9430,10 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      messageOrigin?: MessageOrigin,
     ) => {
       const trimmedContent = content.trim()
-      const body = buildQueuedBody(trimmedContent, perMsgModel, references)
+      const body = buildQueuedBody(trimmedContent, perMsgModel, references, messageOrigin)
       try {
         await serverQueue.edit(id, {
           content: trimmedContent,
@@ -9457,7 +9474,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           "[ChatPanel] The queued message could not be edited in place:",
           error,
         )
-        await enqueueServerMessage(trimmedContent, files, perMsgModel, references)
+        await enqueueServerMessage(trimmedContent, files, perMsgModel, references, messageOrigin)
       }
     },
     [
@@ -9480,6 +9497,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      /**
+       * Who wrote this message (SHO-708). Omitted means the person; `'auto'`
+       * is the app sending for them, and the API's ad conversions skip it.
+       */
+      messageOrigin?: MessageOrigin,
     ) => {
       if (!currentSessionId) {
         console.warn("[ChatPanel] No session ID - message will be lost!")
@@ -9514,6 +9536,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               files,
               selectedModel: perMsgModel,
               references,
+              messageOrigin,
             }),
           )
           setEditingQueuedId(null)
@@ -9526,6 +9549,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             perMsgModel,
             references,
+            messageOrigin,
           )
           return
         }
@@ -9551,6 +9575,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             selectedModel: perMsgModel,
             references,
+            messageOrigin,
             waitingForRuntime: true,
           },
         ])
@@ -9573,6 +9598,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               files,
               selectedModel: perMsgModel,
               references,
+              messageOrigin,
             },
           ])
         }
@@ -9586,6 +9612,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             perMsgModel,
             references,
+            messageOrigin,
           )
         } catch (error) {
           console.warn(
@@ -9642,7 +9669,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         trimmedContent,
         files,
         perMsgModel,
-        undefined,
+        messageOrigin ? { messageOrigin } : undefined,
         references,
       )
     },
@@ -9759,11 +9786,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
     hasInjectedInitialMessageRef.current = true
     setPendingInitialMessage(initialMessage)
-    handleSendMessage(initialMessage, initialFiles)
+    handleSendMessage(initialMessage, initialFiles, undefined, undefined, initialMessageOrigin)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     initialMessage,
     initialFiles,
+    initialMessageOrigin,
     currentSessionId,
     isInitialLoadComplete,
     handleSendMessage,
@@ -10096,7 +10124,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               flushStreamErrorReportRef.current(!replyMissing)
               if (replyMissing && currentSessionIdRef.current === recoverySessionId) {
                 try {
-                  Sentry.captureMessage("chat_stall_recovery_gave_up", {
+                  captureMessage("chat_stall_recovery_gave_up", {
                     level: "warning",
                     tags: {
                       projectId: projectId ?? "(none)",
@@ -10125,7 +10153,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               // (stream ended without turn-complete and could not be
               // reattached) shows the same banner, so report it separately.
               try {
-                Sentry.captureMessage("chat_stall_recovery_gave_up", {
+                captureMessage("chat_stall_recovery_gave_up", {
                   level: "warning",
                   tags: {
                     projectId: projectId ?? "(none)",

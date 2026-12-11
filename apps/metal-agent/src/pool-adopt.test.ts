@@ -169,7 +169,7 @@ describe('MetalWarmPool.adopt', () => {
     // warm VM the pool already holds: neither is in the live registry, and the old
     // keep-set (adopted ids only) left both to be SIGKILLed on staging — 8/8 cold
     // boots died inside 12s of an activation restart (SHO-563).
-    ;(pool as any).inFlight.add('fcvm-booting')
+    ;(pool as any).inFlight.set('fcvm-booting', { id: 'fcvm-booting' })
     ;(pool as any).available.push({ handle: { id: 'fcvm-warm' }, ready: true, createdAt: Date.now() })
 
     await pool.adopt()

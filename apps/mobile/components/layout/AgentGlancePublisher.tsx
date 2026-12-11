@@ -27,7 +27,7 @@ export function AgentGlancePublisher() {
 function Publisher() {
   const workspace = useActiveWorkspace()
   const chat = useTeamChatNav()
-  const activity = useAgentActivity({ light: true, polling: true })
+  const activity = useAgentActivity({ light: true, polling: true, afterFirstPaint: true })
   const agents = chat.mentionables?.agents
   const { rows } = useAgentRows({
     workspaceId: workspace?.id,

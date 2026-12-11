@@ -18,7 +18,7 @@
  * environments on the path they already use and only diverges where it matters.
  */
 
-import { mkdirSync, readdirSync, readlinkSync, rmSync, statSync, statfsSync, writeFileSync, unlinkSync } from 'node:fs'
+import { closeSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, statfsSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 
@@ -246,12 +246,20 @@ export function sweepSpool(maxAgeMs: number = SWEEP_AGE_MS, workspaceDir?: strin
 }
 
 /**
- * Warn about spool files this process has unlinked but still holds open.
+ * Report spool files this process has unlinked but still holds open, and close
+ * the ones it is safe to close.
  *
  * Deleting the name is not reclaiming the space: POSIX keeps the inode alive
  * while any descriptor refers to it. `readdir` therefore shows nothing while
  * gigabytes stay allocated — the gap that made a 16 GiB guest rootfs report
  * 100% full with `du -x /` accounting for only 11 GiB (SHO-352).
+ *
+ * A descriptor open for **write** is ours to close: its name is already gone, so
+ * nothing can legitimately still be writing to it — it is a packer that threw
+ * mid-stream and never closed its destination (SHO-701). Read handles are
+ * reported but left alone: they may belong to an in-flight export.
+ *
+ * Returns the bytes reclaimed by closing write handles.
  */
 export function logLeakedSpoolDescriptors(dir: string = spoolDir()): number {
   // /proc/self/fd is the only portable-ish way to see this, and it is Linux
@@ -259,7 +267,9 @@ export function logLeakedSpoolDescriptors(dir: string = spoolDir()): number {
   if (process.platform !== 'linux') return 0
   let leaked = 0
   let bytes = 0
+  let freedBytes = 0
   const targets: string[] = []
+  const writable: Array<{ fd: number; bytes: number; name: string }> = []
   try {
     for (const entry of readdirSync('/proc/self/fd')) {
       let target: string
@@ -272,13 +282,25 @@ export function logLeakedSpoolDescriptors(dir: string = spoolDir()): number {
       const file = target.slice(0, -' (deleted)'.length)
       if (!isInside(file, dir)) continue
       leaked++
-      targets.push(file.slice(dir.length + 1))
+      const name = file.slice(dir.length + 1)
+      targets.push(name)
+      let size = 0
       try {
-        bytes += statSync(join('/proc/self/fd', entry)).size
+        size = statSync(join('/proc/self/fd', entry)).size
       } catch {}
+      bytes += size
+      const fd = Number(entry)
+      if (!Number.isNaN(fd) && isWriteFd(fd)) writable.push({ fd, bytes: size, name })
     }
   } catch {
     return 0
+  }
+  for (const handle of writable) {
+    try {
+      closeSync(handle.fd)
+      freedBytes += handle.bytes
+      console.warn(`[spool] closed leaked write descriptor on ${handle.name} (${handle.bytes} bytes)`)
+    } catch {}
   }
   if (leaked > 0) {
     console.warn(
@@ -286,7 +308,22 @@ export function logLeakedSpoolDescriptors(dir: string = spoolDir()): number {
         `${targets.slice(0, 5).join(', ')}${targets.length > 5 ? ', …' : ''}`,
     )
   }
-  return leaked
+  return freedBytes
+}
+
+/**
+ * Is this, one of OUR OWN fds, open for writing? `/proc/self/fd/<fd>` cannot say
+ * — `fdinfo`'s `flags` can (O_WRONLY and O_RDWR both set the low write bit).
+ */
+function isWriteFd(fd: number): boolean {
+  try {
+    const info = readFileSync(join('/proc/self/fdinfo', String(fd)), 'utf8')
+    const match = /^flags:\s*([0-7]+)$/m.exec(info)
+    if (!match) return false
+    return (parseInt(match[1]!, 8) & 0o3) !== 0
+  } catch {
+    return false
+  }
 }
 
 const STREAM_CHUNK = 1024 * 1024

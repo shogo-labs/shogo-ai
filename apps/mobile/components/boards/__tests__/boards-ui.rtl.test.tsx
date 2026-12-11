@@ -264,6 +264,45 @@ describe('BoardKanban sort', () => {
   })
 })
 
+describe('BoardKanban finished columns (SHO-705)', () => {
+  // A finished column arrives as its newest page plus the server's count and
+  // the cursor that pages the rest in — never the whole column.
+  const newestPage = (id: string) => () => ({
+    board: { ...board, id },
+    items: [item('1', 'c3', 1), item('2', 'c3', 2), item('3', 'c3', 3)],
+    columnMeta: { c3: { total: 40, nextCursor: '2026-03-01T00:00:00Z|3' } },
+    health: { issues: [] },
+  })
+
+  const open = (boardId: string) =>
+    render(createElement(BoardKanban, { boardId, workspaceId: 'ws', mentionables: mentionables as any, onOpenCard: () => {} }))
+
+  test('the header counts every card on the server, and the footer offers the rest', async () => {
+    routes['GET /api/boards/f1'] = newestPage('f1')
+    open('f1')
+    await screen.findByTestId('board-card-SUP-1')
+    expect(document.querySelector('[data-rn-shim="board-column-Done"]')!.textContent).toContain('40')
+    expect(screen.getByTestId('board-column-more-Done').textContent).toContain('Show 37 more')
+  })
+
+  test('"Show 37 more" pages the rest in with the cursor, then goes away', async () => {
+    routes['GET /api/boards/f2'] = newestPage('f2')
+    routes['GET /api/boards/f2/columns/c3/items'] = () => ({
+      items: [item('4', 'c3', 4), item('5', 'c3', 5)],
+      total: 40,
+      nextCursor: null,
+    })
+    open('f2')
+    await screen.findByTestId('board-card-SUP-1')
+    fireEvent.click(screen.getByTestId('board-column-more-Done'))
+    await screen.findByTestId('board-card-SUP-5')
+    const page = calls.find((c) => c.path.startsWith('/api/boards/f2/columns/c3/items'))
+    expect(page?.path).toContain('cursor=2026-03-01T00%3A00%3A00Z%7C3')
+    await waitFor(() => expect(screen.queryByTestId('board-column-more-Done')).toBeNull())
+    expect(document.querySelector('[data-rn-shim="board-column-Done"]')!.textContent).toContain('40')
+  })
+})
+
 describe('ChannelTabs', () => {
   const conversation = { id: 'conv', kind: 'public', hasDoc: false } as any
 

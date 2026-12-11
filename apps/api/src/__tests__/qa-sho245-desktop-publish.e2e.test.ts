@@ -234,6 +234,7 @@ mock.module('../services/billing.service', () => ({
 mock.module('../services/publish-git.service', () => ({
   flushGitSync: async () => {},
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
   syncProjectToGit: async () => {},
 }))
 mock.module('../services/conversation-activity', () => ({

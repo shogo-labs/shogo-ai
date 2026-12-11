@@ -15,6 +15,7 @@ import type { MentionTarget } from '../chat/file-links'
 import { mentionNames, newestReadableSeq } from '../../lib/team-chat-state'
 import { runningAgentReplies, typingLabel, typingLabelText } from '../../lib/team-chat-typing'
 import { useComposerColumnStyle } from '../chat/composer/useComposerColumnStyle'
+import { markFirstPaint } from '../../lib/first-paint'
 import { ACTIVITY_CHANNEL_FILTERS, EMPTY_ACTIVITY_FILTER, isActivityFilterActive, matchesActivityFilters, type ActivityFilterState } from '../../lib/activity-channel-filters'
 import { TIMELINE_SOFT_LIMIT, useChannelDirectory, useConversationList, useConversationTimeline, useMarkReadWhileVisible, useTypingUsers, type SendInput } from '../../hooks/useTeamChat'
 import { requestEditMessage } from '../../hooks/useChatShortcuts'
@@ -368,6 +369,20 @@ export function TimelinePane(props: TimelinePaneProps) {
   }, [unread, seekOlder, timeline.getState, me])
 
   const composerRef = useRef<ComposerHandle>(null)
+  // The first frame with the timeline and composer on screen is the first
+  // screen a cold boot puts in front of someone. The shell's decoration —
+  // billing, mail, invitations — waits behind it (SHO-705). Idempotent, so a
+  // channel switch does not re-open the queue.
+  useEffect(() => {
+    let second = 0
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(markFirstPaint)
+    })
+    return () => {
+      cancelAnimationFrame(first)
+      cancelAnimationFrame(second)
+    }
+  }, [])
   const rootRef = useRef<View>(null)
 
   const onReact = useCallback((m: ChatMessage, emoji: string, on?: boolean) => void timeline.react(m.id, emoji, on).catch(() => {}), [timeline.react])

@@ -332,6 +332,85 @@ describe('cards', () => {
     expect(numbers.length).toBe(500)
     expect(numbers[0]).toBe(6)
     expect(numbers[numbers.length - 1]).toBe(505)
+    expect(res.json.columnMeta[big.columns[0].id].total).toBe(505)
+  })
+
+  test('the board sends summary cards; the card itself keeps its description, fields and history', async () => {
+    const board = await createBoard({ conversationId: channelId, name: 'Summary cards' })
+    const created = await call(seed.member, 'POST', `/boards/${board.id}/items`, {
+      title: 'Fat card',
+      description: 'A long body',
+      fields: { occurrences: 3, secret: 'not for a tile' },
+    })
+    await call(seed.member, 'PATCH', `/work-items/${created.json.item.id}`, { historySummary: 'Rolled back the deploy' })
+
+    const view = await call(seed.member, 'GET', `/boards/${board.id}`)
+    const card = view.json.items.find((i: any) => i.id === created.json.item.id)
+    expect(card.title).toBe('Fat card')
+    expect(card.description).toBeUndefined()
+    expect(card.historySummary).toBeUndefined()
+    expect(card.fields).toEqual({ occurrences: 3 })
+    expect(card.threadRootMessageId).toBe(created.json.item.threadRootMessageId)
+
+    const detail = await call(seed.member, 'GET', `/work-items/${created.json.item.id}`)
+    expect(detail.json.item.description).toBe('A long body')
+    expect(detail.json.item.historySummary).toBe('Rolled back the deploy')
+    expect(detail.json.item.fields).toEqual({ occurrences: 3, secret: 'not for a tile' })
+
+    // The agent tools read the same route and still get the whole card.
+    const asAgent = await agent('GET', `/agent-boards/${board.id}`, undefined, seed.projectId)
+    expect(asAgent.status).toBe(200)
+    expect(asAgent.json.items.find((i: any) => i.id === created.json.item.id).description).toBe('A long body')
+  })
+
+  test('a 500-card finished column sends its newest page inside the byte budget, and paging reaches every card once (SHO-705)', async () => {
+    const board = await createBoard({ conversationId: channelId, name: 'Paged done' })
+    const done = board.columns.find((c: any) => c.category === 'done')
+    // Derived from the clock: the cards are ordered by `createdAt`, and a
+    // hard-coded date would expire the way SHO-505 did.
+    const base = Date.now() - 500 * 60_000
+    // The shape that made the board 4.3 MB: a real description, fields and a
+    // history summary on every card.
+    await db.workItem.createMany({
+      data: Array.from({ length: 500 }, (_, i) => ({
+        workspaceId: seed.workspaceId,
+        boardId: board.id,
+        columnId: done.id,
+        key: `PD-${i + 1}`,
+        number: i + 1,
+        title: `Finished ${i + 1}`,
+        description: `What happened on card ${i + 1}. `.repeat(70),
+        fields: { notes: 'n'.repeat(400) },
+        historySummary: `Where it stands for card ${i + 1}. `.repeat(10),
+        position: i + 1,
+        createdAt: new Date(base + i * 60_000),
+      })),
+    })
+
+    const first = await call(seed.member, 'GET', `/boards/${board.id}`)
+    expect(first.status).toBe(200)
+    expect(first.json.items.length).toBe(30)
+    expect(first.json.items[0].number).toBe(500)
+    expect(first.json.columnMeta[done.id]).toEqual({ total: 500, nextCursor: expect.any(String) })
+    // The board tab's own budget (SHO-705): 4.3 MB before, 300 KB after.
+    expect(JSON.stringify(first.json).length).toBeLessThan(300_000)
+
+    const seen = new Set(first.json.items.map((i: any) => i.id))
+    const numbers = first.json.items.map((i: any) => i.number)
+    let cursor: string | null = first.json.columnMeta[done.id].nextCursor
+    while (cursor) {
+      const page = await call(seed.member, 'GET', `/boards/${board.id}/columns/${done.id}/items?cursor=${cursor}`)
+      expect(page.status).toBe(200)
+      expect(page.json.total).toBe(500)
+      for (const item of page.json.items) {
+        expect(seen.has(item.id)).toBe(false)
+        seen.add(item.id)
+        numbers.push(item.number)
+      }
+      cursor = page.json.nextCursor
+    }
+    expect(seen.size).toBe(500)
+    expect(numbers).toEqual(Array.from({ length: 500 }, (_, i) => 500 - i))
   })
 })
 

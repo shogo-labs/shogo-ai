@@ -4654,7 +4654,7 @@ app.put('/api/projects/:projectId/disk', async (c) => {
   }
 
   const substrate = await projectDiskSubstrate(projectId)
-  const { growError } = await applyDiskSize(
+  const { growError, pending } = await applyDiskSize(
     { kind: 'project', id: projectId },
     { sizeGiB: plan.sizeGiB, instanceSize, substrate },
   )
@@ -4674,8 +4674,10 @@ app.put('/api/projects/:projectId/disk', async (c) => {
       billedTo: await diskBilledTo(workspaceId),
       workspaceId,
     }),
-    // The column is saved either way; a failed live grow retries on next open.
+    // The column is saved either way; a failed live grow retries on next open,
+    // and `pending` says the size was only saved (nothing was live to grow).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -4881,7 +4883,7 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     await prisma.workspace.update({ where: { id: workspaceId }, data: settings })
   }
   const substrate = await workspaceDiskSubstrate(workspaceId)
-  const { growError } = await applyDiskSize(
+  const { growError, pending } = await applyDiskSize(
     { kind: 'workspace', id: workspaceId },
     { sizeGiB: plan.sizeGiB, instanceSize, substrate },
   )
@@ -4904,7 +4906,9 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
       billedTo: await diskBilledTo(workspaceId),
       workspaceId,
     }),
+    // Saved either way; `pending` when nothing was live to grow (SHO-701).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 

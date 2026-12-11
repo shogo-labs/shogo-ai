@@ -5,20 +5,17 @@
  */
 
 import { useEffect, useState } from "react";
-import { useDomainHttp } from "../contexts/domain";
-import { api } from "../lib/api";
 import { hasAdminPortalAccess } from "../lib/admin-portal-access";
+import { loadMe } from "../lib/me-cache";
 
 export function useHasAdminAccess(userId: string | undefined): boolean {
-  const http = useDomainHttp();
   const [hasAdminAccess, setHasAdminAccess] = useState(false);
 
   useEffect(() => {
     setHasAdminAccess(false);
-    if (!userId || !http) return;
+    if (!userId) return;
     let cancelled = false;
-    api
-      .getMe(http)
+    loadMe(userId)
       .then((data) => {
         if (cancelled) return;
         setHasAdminAccess(hasAdminPortalAccess(data));
@@ -29,7 +26,7 @@ export function useHasAdminAccess(userId: string | undefined): boolean {
     return () => {
       cancelled = true;
     };
-  }, [http, userId]);
+  }, [userId]);
 
   return hasAdminAccess;
 }

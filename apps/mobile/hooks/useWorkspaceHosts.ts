@@ -17,6 +17,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { AppState } from "react-native"
 import { API_URL } from "../lib/api"
 import { agentFetch } from "../lib/agent-fetch"
+import { useFirstPaint } from "../lib/first-paint"
 import {
   hostPresenceSnapshot,
   mergeHostPresence,
@@ -65,8 +66,12 @@ export function useWorkspaceHosts(): UseWorkspaceHostsResult {
 
   const refresh = useCallback(() => setNonce((n) => n + 1), [])
 
+  // `/machines` badges desktops in the sidebar, not the message list: ask once
+  // the first screen has painted (SHO-705).
+  const painted = useFirstPaint()
+
   useEffect(() => {
-    if (!API_URL) return
+    if (!API_URL || !painted) return
 
     let live = true
     let appState = AppState.currentState
@@ -125,7 +130,7 @@ export function useWorkspaceHosts(): UseWorkspaceHostsResult {
       clearPoll()
       appStateSubscription.remove()
     }
-  }, [nonce])
+  }, [nonce, painted])
 
   return useMemo(() => ({ hosts: merged, error, refresh }), [merged, error, refresh])
 }
