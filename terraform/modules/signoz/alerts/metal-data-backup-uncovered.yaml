@@ -110,13 +110,12 @@ notificationSettings:
     interval: 6h
     alertStates: [firing]
 annotations:
-  summary: "A metal {{kind}} backup has not landed for over 1 h ({{host_id}})"
+  summary: "A metal backup artifact has not landed for over 1 h"
   description: |-
-    At least one microVM on this host has had no successful save of the named
-    backup kind for more than an hour: `data` (database + uploads),
-    `member_data` (a workspace member's database), `repo` (`.git`) or `home`
-    (`~/.ssh`, `~/.oci`, `~/.kube`). The work it holds exists only inside the
-    guest — a cold boot, a recycle or a host loss restores the older durable
+    At least one microVM on this host has had no successful save of the backup
+    kind named in this notification's labels (`kind`: `data`, `member_data`,
+    `repo`, `home`) for more than an hour. The work it holds exists only inside
+    the guest: a cold boot, a recycle or a host loss restores the older durable
     copy, and a recycle of that VM is now refused (`data-stale`) rather than
     roll it back.
 
