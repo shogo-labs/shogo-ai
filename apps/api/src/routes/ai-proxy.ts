@@ -6161,7 +6161,7 @@ async function authorizeMediaSpend(
   })
   if (decision.ok) return { ok: true, hold }
 
-  const { code, message } = billingService.usageLimitErrorPayload(decision.reason)
+  const { code, message, status: usageStatus } = billingService.usageLimitErrorPayload(decision.reason)
   const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
     userId: tokenPayload.userId,
     source: 'ai-proxy',
@@ -6179,7 +6179,7 @@ async function authorizeMediaSpend(
           ...usageLimit,
         },
       },
-      402,
+      usageStatus,
     ),
   }
 }
@@ -6772,7 +6772,7 @@ export function aiProxyRoutes() {
         { shogoCredit: 'hoshi', shogoCreditModel: requestedModelForCredit ?? request.model },
       )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
           shogoCreditUsd: balanceCheck.shogoCreditUsd,
         })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
@@ -6788,7 +6788,7 @@ export function aiProxyRoutes() {
               ...usageLimit,
             },
           },
-          402
+          status
         )
       }
     }
@@ -7108,7 +7108,7 @@ export function aiProxyRoutes() {
         { shogoCredit: 'hoshi', shogoCreditModel: requestedModelForCredit ?? body?.model },
       )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
           shogoCreditUsd: balanceCheck.shogoCreditUsd,
         })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
@@ -7117,7 +7117,7 @@ export function aiProxyRoutes() {
         })
         return c.json(
           { error: { message, type: 'billing_error', code, ...usageLimit } },
-          402
+          status
         )
       }
     }
@@ -7648,7 +7648,7 @@ export function aiProxyRoutes() {
         { shogoCredit: 'hoshi', shogoCreditModel: requestModel },
       )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
           shogoCreditUsd: balanceCheck.shogoCreditUsd,
         })
         const usageLimit = await buildUsageLimitInfo(tokenPayload.workspaceId, {
@@ -7657,7 +7657,7 @@ export function aiProxyRoutes() {
         })
         return c.json(
           { type: 'error', error: { type: 'billing_error', code, message, ...usageLimit } },
-          402
+          status
         )
       }
     }

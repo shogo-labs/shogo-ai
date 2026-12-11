@@ -35,6 +35,9 @@
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+// Pure TS, no runtime deps — so this module stays importable from the metal
+// agent, which reuses `snapshotSqlite` for its host-side capture (SHO-710).
+import { classifyExportFailure, type ExportFailureBody } from './export-failure'
 
 /** The project database. Snapshotted, never copied. */
 export const SQLITE_DB_REL = 'prisma/dev.db'
@@ -264,6 +267,52 @@ export class SqliteSnapshotError extends Error {
     super(`Could not snapshot the project database: ${cause}`)
     this.name = 'SqliteSnapshotError'
     this.attempts = attempts
+  }
+}
+
+/**
+ * The HTTP answer for a failed data export: 422 when the guest knows the
+ * failure is permanent, 500 when it is anything else.
+ *
+ * The host needs no change for this — `exportError` reads `{ error, code }` out
+ * of any non-2xx reply and `fetchDataExport` only special-cases 304/204/404 —
+ * but a 500 said "transient" about the one failure that never heals. A database
+ * that cannot be `VACUUM INTO`d needs a fixed guest or a human, and saying so
+ * with a 4xx is what lets anything in front of it (a proxy, an operator reading
+ * the status page, a future caller) tell the two apart without parsing SQLite
+ * text (SHO-541).
+ *
+ * A pure function so the decision is testable without a server or a database.
+ */
+export function dataExportFailure(
+  err: unknown,
+  opts: { freeBytes?: number | null } = {},
+): {
+  status: 422 | 500
+  body: ExportFailureBody & { attempts?: Array<{ reader: string; message: string }> }
+} {
+  const e = err as { code?: unknown; message?: unknown; attempts?: unknown }
+  const message = String(e?.message ?? err ?? 'export failed')
+  if (e?.code === 'sqlite_snapshot_failed') {
+    // What each reader said, bounded: this body lands in the host's journal and
+    // on a VM status line, not in a log file with a rotator.
+    const attempts = Array.isArray(e.attempts)
+      ? (e.attempts as Array<{ reader?: unknown; message?: unknown }>).slice(0, 4).map((a) => ({
+          reader: String(a?.reader ?? '').slice(0, 200),
+          message: String(a?.message ?? '').slice(0, 200),
+        }))
+      : []
+    return {
+      status: 422,
+      body: { error: message, code: 'sqlite_snapshot_failed', ...(attempts.length ? { attempts } : {}) },
+    }
+  }
+  // The BODY is shared with `/pool/export` and `/pool/export-repo` so all three
+  // routes name a full disk `disk_full` with the spool's free bytes (SHO-710)
+  // instead of each inventing its own vocabulary; only the status is decided here.
+  return {
+    status: 500,
+    body: classifyExportFailure(err, { fallbackCode: 'export_failed', freeBytes: opts.freeBytes ?? null }),
   }
 }
 

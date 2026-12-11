@@ -2,9 +2,12 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
  * Balance-check contract shared by `billing.service.ts` and the local-mode
- * `billing-runtime.ts` seam. Kept dependency-free so the local API bundle can
- * import it without pulling in the Stripe-backed billing service.
+ * `billing-runtime.ts` seam. Kept free of the Stripe-backed billing service so
+ * the local API bundle can import it; the only dependency is the shared hold
+ * copy in `lib/signup-trust.ts`, which must be the single source of the ban
+ * text (SHO-713).
  */
+import { SIGNUP_TRUST_MESSAGES } from '../lib/signup-trust'
 
 /**
  * Why a balance check failed, in enough detail for the HTTP layer to return
@@ -118,13 +121,25 @@ export function shogoCreditHoshiOnlyMessage(shogoCreditUsd?: number): string {
 }
 
 /**
- * Map a balance-check failure reason to the HTTP error code/message the
- * client should see. Centralized so every route (chat, AI proxy, public
- * API, voice) reports the same accurate reason instead of the generic
- * "Enable usage-based pricing" message even when the user already has
- * on-demand usage turned on.
+ * Map a balance-check failure reason to the HTTP error code/message/status the
+ * client should see. Centralized so every route (chat, AI proxy, public API,
+ * voice) reports the same accurate reason instead of the generic "Enable
+ * usage-based pricing" message even when the user already has on-demand usage
+ * turned on.
+ *
+ * `status` is 403 for `account_banned` (a refusal, not a payment problem) so a
+ * banned member's call does not count against the 402 usage-limit rate nor get
+ * retried as a billing hiccup (SHO-713). Every other refusal stays 402.
  */
 export function usageLimitErrorPayload(
+  reason: UsageBlockReason | undefined,
+  opts?: { shogoCreditUsd?: number },
+): { code: string; message: string; status: 402 | 403 } {
+  const { code, message } = usageLimitBody(reason, opts)
+  return { code, message, status: code === 'account_banned' ? 403 : 402 }
+}
+
+function usageLimitBody(
   reason: UsageBlockReason | undefined,
   opts?: { shogoCreditUsd?: number },
 ): { code: string; message: string } {
@@ -161,7 +176,8 @@ export function usageLimitErrorPayload(
     case 'account_banned':
       return {
         code: 'account_banned',
-        message: 'Your account has been suspended. Contact support if you think this is a mistake.',
+        // One text for every ban surface (SHO-713).
+        message: SIGNUP_TRUST_MESSAGES.account_banned,
       }
     case 'overage_requires_paid_plan':
     case 'overage_requires_payment':

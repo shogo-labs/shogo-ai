@@ -14,8 +14,12 @@ export interface UsageLimitNotice {
    * opens the support mail link.
    */
   primaryLabel: "Upgrade" | "Open billing" | "Start free trial" | "Verify email" | "Contact support"
-  /** `Retry` re-sends the refused message; `Continue` resumes the stopped turn. */
-  secondaryLabel: "Retry" | "Continue"
+  /**
+   * `Retry` re-sends the refused message; `Continue` resumes the stopped turn.
+   * `null` when retrying cannot help (a banned account), so no second button is
+   * shown (SHO-713).
+   */
+  secondaryLabel: "Retry" | "Continue" | null
 }
 
 const defaultFormatResetsAt = (d: Date) =>
@@ -124,6 +128,18 @@ export function usageLimitNoticeFor(input: {
         body: `${ERROR_CODE_MESSAGES[blocked.code]} Your message wasn't sent; tap Retry once you've verified.`,
         primaryLabel: "Verify email",
         secondaryLabel: "Retry",
+      }
+    }
+    // A banned account (SHO-713): the API answers 403 `account_banned` on every
+    // path, nothing in the app lifts it, and a retry just earns another 403 —
+    // so the one action is contacting support.
+    if (blocked.code === "account_banned") {
+      return {
+        variant: "blocked",
+        title: "Account suspended",
+        body: ERROR_CODE_MESSAGES[blocked.code],
+        primaryLabel: "Contact support",
+        secondaryLabel: null,
       }
     }
     if (blocked.code === "account_review_required") {

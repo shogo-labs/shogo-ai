@@ -53,6 +53,11 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
   // free allowance at all (see `lib/signup-trust.ts` in the API).
   email_verification_required: "Verify your email to start using AI. Check your inbox for the verification link, or resend it from Settings.",
   account_review_required: "Your account is under review. Contact support if you think this is a mistake.",
+  // The account is banned (SHO-713). The API answers every path — session, API
+  // key, chat, files, preview, terminal — with 403 `{ code: 'account_banned' }`.
+  // Nothing the person can do in the app lifts it, so the copy points at
+  // support instead of a retry.
+  account_banned: 'Your account has been suspended. Contact support@shogo.ai to resolve this.',
   // Overage is on and the plan is paid, but the account cannot be billed for it
   // yet (SHO-694): the subscription is still trialing, it has never paid an
   // invoice, or no payment method is on file. Overage is a paid-account feature.
@@ -469,6 +474,7 @@ export type UsageLimitCode =
   | 'overage_payment_pending'
   | 'email_verification_required'
   | 'account_review_required'
+  | 'account_banned'
   | 'overage_requires_paid_plan'
   /** @deprecated Pre-SHO-694 code for the same refusal. */
   | 'overage_requires_payment'
@@ -482,6 +488,7 @@ const USAGE_LIMIT_CODES: Record<string, UsageLimitCode> = {
   overage_payment_pending: 'overage_payment_pending',
   email_verification_required: 'email_verification_required',
   account_review_required: 'account_review_required',
+  account_banned: 'account_banned',
   overage_requires_paid_plan: 'overage_requires_paid_plan',
   overage_requires_payment: 'overage_requires_paid_plan',
   shogo_credit_hoshi_only: 'shogo_credit_hoshi_only',

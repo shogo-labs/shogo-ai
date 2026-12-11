@@ -13,7 +13,8 @@ import { mkdtempSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { config } from './config'
-import { MetalWarmPool, type AssignedVm, type RepoExport } from './pool'
+import { M, metrics } from './metrics'
+import { MetalWarmPool, ROTATE_BLOCKED_RETRY_MS, ROTATE_RETRY_MS, type AssignedVm, type RepoExport } from './pool'
 import type { FirecrackerVMManager, FcVmHandle } from './firecracker-vm-manager'
 import type { SnapshotStore } from './snapshot-store'
 
@@ -101,13 +102,14 @@ class TestPool extends MetalWarmPool {
 
 let dir: string
 let stopped: string[]
-function makePool(): TestPool {
+function makePool(over: Partial<typeof config> = {}): TestPool {
   const cfg = {
     ...config,
     work: dir,
     snapDir: join(dir, 'snap'),
     runDir: join(dir, 'run'),
     snapStore: 'none',
+    ...over,
   } as typeof config
   mkdirSync(cfg.snapDir, { recursive: true })
   mkdirSync(cfg.runDir, { recursive: true })
@@ -393,5 +395,200 @@ describe('pool.recycle', () => {
     await expect(pool.suspend('p1')).rejects.toThrow(/being recycled/)
     release()
     expect((await recycling).aborted).toBe(false)
+  })
+
+  test('an abort while an open is in flight is counted and classified as `lock`', async () => {
+    // AC5 is "every abort", not "every abort that reached a backup step": this
+    // one returns before `recycleInner`, and leaving it out would make a class
+    // look rare when it is only unmeasured (SHO-711).
+    const pool = makePool()
+    pool.add('p1')
+    const key = `${M.recycleAborted}{class="lock"}`
+    const before = metrics.snapshot().counters[key] ?? 0
+
+    // Hold the open flight the way a real in-progress open does.
+    const held = (pool as any).openFlight.run('p1', () => Bun.sleep(150))
+    const r = await pool.recycle('p1')
+    await held
+
+    expect(r.aborted).toBe(true)
+    expect(r.steps[0]).toMatchObject({ step: 'lock', ok: false })
+    expect((metrics.snapshot().counters[key] ?? 0) - before).toBe(1)
+  })
+
+  /**
+   * A rotation that can never complete has to say so and back off, not retry
+   * every ten minutes for six days.
+   *
+   * `rotateStale` used to decide that from `steps.every((s) => s.step === 'data')`,
+   * which no rotation attempt can ever satisfy: `run()` records every remaining
+   * step as `{ ok: false, detail: 'skipped: data failed' }` once one fails, and
+   * `source` always runs after `data`, so the un-snapshottable-database block
+   * (SHO-541) never fired once in production — 6,997 aborts in 24 h against 19
+   * rotations. These pin the classification on `firstFailure`, the one step that
+   * really failed, and the general dead end that catches every other step.
+   */
+  describe('a rotation dead end escalates instead of retrying forever', () => {
+    /** A stale VM: superseded rootfs, idle past the rollout window. */
+    const STALE = { bootRootfsIdentity: 'a-superseded-image', lastRealActivityAt: 0 }
+    const ROLLOUT = { rolloutIdleMs: 60_000, rolloutDeadlineMs: 24 * 3_600_000 }
+
+    /** The guest answering `/pool/export-data` with the named snapshot failure. */
+    function snapshotFailure(): Error {
+      const err = new Error('Could not snapshot the project database: database disk image is malformed') as Error & {
+        code: string
+      }
+      err.code = 'sqlite_snapshot_failed'
+      return err
+    }
+
+    /**
+     * A stale VM whose guest answers `/pool/stop-background-tasks`. Rotation runs
+     * that step before the source backup, so a VM whose dead end is the source
+     * needs a guest that replies — a blackholed address would hang the pass.
+     */
+    function staleWithGuest() {
+      const guest = Bun.serve({ port: 0, fetch: () => Response.json({}) })
+      const pool = makePool(ROLLOUT)
+      const a = pool.add('p1', {
+        ...STALE,
+        handle: { ...HANDLE, agentUrl: `http://localhost:${guest.port}` },
+      })
+      return { pool, a, guest }
+    }
+
+    test('a data snapshot failure names `data`, not the skipped steps behind it', async () => {
+      const pool = makePool()
+      pool.add('p1', { dataParentEtag: '"arch"' })
+      pool.dataExport = snapshotFailure()
+
+      const r = await pool.recycle('p1', { reason: 'stale-rootfs' })
+
+      expect(r.aborted).toBe(true)
+      expect(r.steps.find((s) => s.step === 'data')).toMatchObject({ ok: false })
+      // The data step is LAST (SHO-710 review), so nothing can be recorded as
+      // `skipped:` behind it — every other step already ran and passed. The
+      // guard this test exists for still holds: the reported failure is the real
+      // `data` step, never one of the `skipped:` entries that `steps.every(...)`
+      // used to trip on.
+      expect(r.steps.filter((s) => /^skipped: /.test(s.detail ?? ''))).toEqual([])
+      expect(r.firstFailure?.step).toBe('data')
+      expect(r.firstFailure?.detail).toMatch(/database not persisted/)
+      expect(stopped).toEqual([])
+    })
+
+    test('the same failure six times blocks the rotation for six hours, not ten minutes', async () => {
+      const { pool, a, guest } = staleWithGuest()
+      try {
+        // A constant reason: the store refusing every single upload.
+        pool.source = new Error('S3 503')
+
+        const t0 = Date.now()
+        for (let i = 0; i < 5; i++) {
+          await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
+          // Five identical failures are still within the transient window.
+          expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+          expect(a.rotationFailure?.attempts).toBe(i + 1)
+        }
+
+        const sixth = t0 + 5 * ROTATE_RETRY_MS
+        await pool.rotateStale(sixth)
+
+        const blocked = pool.getProjectStatus('p1').rotationBlocked
+        expect(blocked?.code).toBe('stale_rootfs_blocked')
+        expect(blocked?.reason).toContain('source backup fails the same way every time (source: S3 503)')
+        expect(a.rotationFailure?.attempts).toBe(6)
+        expect(a.rotateRetryAt).toBe(sixth + ROTATE_BLOCKED_RETRY_MS)
+        // Blocking rotation never removes anything: the VM keeps running.
+        expect(stopped).toEqual([])
+        expect(pool.getProjectStatus('p1').state).toBe('assigned')
+      } finally {
+        guest.stop(true)
+      }
+    })
+
+    test('any backup step reaches the same verdict — the home tree here', async () => {
+      const pool = makePool(ROLLOUT)
+      const a = pool.add('p1', {
+        ...STALE,
+        homeUntrustedReason: 'home directory is over the guest export limit',
+      })
+
+      const t0 = Date.now()
+      for (let i = 0; i < 6; i++) await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
+
+      expect(pool.getProjectStatus('p1').rotationBlocked?.reason).toContain(
+        'home backup fails the same way every time',
+      )
+      expect(a.rotationFailure?.step).toBe('home')
+    })
+
+    test('a detail that changes every attempt still escalates: the streak is keyed on the reason class', async () => {
+      // This is the shape the dead loop actually had in production: an archive
+      // size, a fresh quarantine key, an HTTP body — a different detail every
+      // ten minutes for the same cause. Keyed on the detail, the streak restarted
+      // at 1 forever, so six attempts were never reached and nothing was ever
+      // blocked (SHO-711 §1).
+      const { pool, a, guest } = staleWithGuest()
+      try {
+        const t0 = Date.now()
+        for (let i = 0; i < 5; i++) {
+          pool.source = new Error(`S3 503 attempt ${i}`)
+          await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
+          expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+          expect(a.rotationFailure?.attempts).toBe(i + 1)
+        }
+
+        pool.source = new Error('S3 503 attempt 5')
+        await pool.rotateStale(t0 + 5 * ROTATE_RETRY_MS)
+        expect(pool.getProjectStatus('p1').rotationBlocked?.reason).toContain('source: S3 503 attempt 5')
+        expect(a.rotationFailure).toMatchObject({ step: 'source', class: 'source', attempts: 6 })
+        expect(a.rotateRetryAt).toBe(t0 + 5 * ROTATE_RETRY_MS + ROTATE_BLOCKED_RETRY_MS)
+      } finally {
+        guest.stop(true)
+      }
+    })
+
+    test('a different reason class restarts the count', async () => {
+      const { pool, a, guest } = staleWithGuest()
+      try {
+        const t0 = Date.now()
+        pool.source = new Error('S3 503')
+        for (let i = 0; i < 3; i++) await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
+        expect(a.rotationFailure?.attempts).toBe(3)
+
+        // Same step, different cause: the host ran out of disk this time.
+        pool.source = new Error('ENOSPC: no space left on device')
+        await pool.rotateStale(t0 + 3 * ROTATE_RETRY_MS)
+
+        expect(a.rotationFailure).toMatchObject({ step: 'source', class: 'enospc', attempts: 1 })
+        expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+        expect(a.rotateRetryAt).toBe(t0 + 3 * ROTATE_RETRY_MS + ROTATE_RETRY_MS)
+      } finally {
+        guest.stop(true)
+      }
+    })
+
+    test('an intervening success clears the streak and never blocks', async () => {
+      const { pool, a, guest } = staleWithGuest()
+      try {
+        pool.source = new Error('S3 503')
+
+        const t0 = Date.now()
+        for (let i = 0; i < 3; i++) await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
+        expect(a.rotationFailure?.attempts).toBe(3)
+
+        // The store comes back and the rotation completes.
+        pool.source = { status: 'written', etag: '"s"' }
+        await pool.rotateStale(t0 + 3 * ROTATE_RETRY_MS)
+
+        expect(a.rotationFailure).toBeUndefined()
+        expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+        expect(stopped).toEqual(['vm-1'])
+        expect(pool.getProjectStatus('p1').state).toBe('none')
+      } finally {
+        guest.stop(true)
+      }
+    })
   })
 })

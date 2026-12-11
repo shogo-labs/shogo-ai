@@ -222,7 +222,7 @@ async function checkBalance(
     { shogoCredit: 'hoshi', shogoCreditModel: requestedModel },
   )
   if (balanceCheck.ok) return null
-  const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+  const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
     shogoCreditUsd: balanceCheck.shogoCreditUsd,
   })
   const usageLimit = await buildUsageLimitInfo(payload.workspaceId, {
@@ -238,7 +238,7 @@ async function checkBalance(
         ...usageLimit,
       },
     },
-    402,
+    status,
   )
 }
 

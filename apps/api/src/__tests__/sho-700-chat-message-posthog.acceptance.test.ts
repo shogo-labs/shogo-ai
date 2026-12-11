@@ -128,6 +128,7 @@ mock.module('../services/billing.service', () => ({
   usageLimitErrorPayload: (reason?: string) => ({
     code: reason ?? 'usage_limit_reached',
     message: 'Usage limit reached',
+    status: reason === 'account_banned' ? 403 : 402,
   }),
   hasAdvancedModelAccess: async () => true,
   getPlanStamp: async () => ({ planId: 'free', desktopUnlimited: false }),

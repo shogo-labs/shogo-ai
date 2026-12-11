@@ -21,6 +21,7 @@ import { Hono, type Context } from 'hono'
 import { context, metrics, propagation, SpanStatusCode, trace } from '@opentelemetry/api'
 
 import type { IRuntimeManager } from '../lib/runtime'
+import { isSignupTrustHold, signupTrustHoldResponse } from '../lib/signup-trust'
 import { ChatLatency } from '../lib/chat-latency'
 import { workspaceDownloadPath } from '../lib/chat-attachments'
 import {
@@ -719,6 +720,15 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     )
       .then(({ value, wake }) => record('ok', value.mode, wake))
       .catch((err) => {
+        // A banned owner is an expected refusal, not a prewarm fault (SHO-713):
+        // note it as declined, without an exception event on the span.
+        if (isSignupTrustHold(err)) {
+          record('error', 'refused')
+          console.warn(
+            `[WorkspaceChat] Prewarm declined for ${workspaceId}: the workspace is held`,
+          )
+          return
+        }
         record('error', 'unknown')
         span.recordException(err)
         span.setStatus({ code: SpanStatusCode.ERROR, message: err?.message })
@@ -779,7 +789,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       shogoCredit: 'turn',
     })
     if (!balanceCheck.ok) {
-      const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+      const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
         shogoCreditUsd: balanceCheck.shogoCreditUsd,
       })
       // Records firstCapHitAt + the hit_cap event: this route blocked the most
@@ -790,7 +800,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       })
       return c.json(
         { error: { code, message, resetsAt, window } },
-        402,
+        status,
       )
     }
 
@@ -1159,6 +1169,9 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
           podUrl = refreshed.url
           podRuntimeKey = refreshed.runtimeKey ?? null
         } catch (err: any) {
+          // A ban is a refusal, not a failed re-resolve (SHO-713): rethrow so
+          // the route answers 403 instead of carrying on against the stale pod.
+          if (isSignupTrustHold(err)) throw err
           console.warn(
             `[${logTag}] Could not re-resolve the runtime for ${workspaceId}:`,
             err?.message ?? err,
@@ -1594,6 +1607,13 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         503,
       )
     } catch (error: any) {
+      // A banned workspace owner reaches here from a mid-retry re-resolve
+      // (SHO-713): answer 403, not a 500.
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) {
+        console.warn('[WorkspaceChat] Refused: the workspace is owned by a banned account')
+        return holdResponse
+      }
       console.error('[WorkspaceChat] Proxy error:', error)
       return c.json(
         { error: { code: 'proxy_error', message: error.message || 'Proxy failed' } },
