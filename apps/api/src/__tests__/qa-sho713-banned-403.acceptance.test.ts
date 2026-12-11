@@ -27,6 +27,7 @@ import {
   SIGNUP_TRUST_MESSAGES,
   SignupTrustHoldError,
   signupTrustHoldOf,
+  signupTrustHoldOfResult,
   signupTrustHoldPayload,
   signupTrustHoldResponse,
 } from '../lib/signup-trust'
@@ -156,6 +157,44 @@ describe('catch sites pass the hold through (AC3 c/d, AC2)', () => {
     const at = files.indexOf('lastFailure = error?.message || String(error)')
     expect(at).toBeGreaterThan(-1)
     expect(files.slice(Math.max(0, at - 500), at)).toContain('signupTrustHoldResponse(error)')
+  })
+
+  // QA round 1: the project-scope path never throws, so the catch above it never
+  // ran — the returned 403 was dropped by `continue` and the link answered
+  // 503 runtime_unavailable.
+  test('shared files passes a returned refusal on before it retries a shape', () => {
+    const files = read('routes/shared-files.ts')
+    const at = files.indexOf('lastFailure = `resolve ${resolution.status}')
+    expect(at).toBeGreaterThan(-1)
+    const block = files.slice(Math.max(0, at - 400), at)
+    expect(block).toContain('signupTrustHoldOfResult(resolution)')
+    expect(block).toContain('signupTrustHoldPayload(hold), 403')
+  })
+
+  // QA round 1: a ban landing mid-retry surfaced as 502 proxy_error/retryable.
+  test('agent-proxy stops its retry loop on a hold and answers the 403', () => {
+    const server = read('server.ts')
+    const resolveAt = server.indexOf('const fresh = await resolveAgentProxyPodUrl(projectId)')
+    expect(resolveAt).toBeGreaterThan(-1)
+    const block = server.slice(resolveAt, resolveAt + 800)
+    expect(block).toContain('signupTrustHoldOfResult(fresh)')
+    expect(block).toContain('throw new SignupTrustHoldError(hold)')
+
+    // ... and the exhaustion tail answers it before the retryable 502.
+    const tailAt = server.indexOf('const heldResponse = signupTrustHoldResponse(lastError)')
+    const proxyErrorAt = server.indexOf("code: 'proxy_error', message: lastError?.message || 'Agent runtime unavailable after retries'")
+    expect(tailAt).toBeGreaterThan(-1)
+    expect(proxyErrorAt).toBeGreaterThan(tailAt)
+  })
+
+  test('signupTrustHoldOfResult reads only a 403 refusal result', () => {
+    expect(signupTrustHoldOfResult({ ok: false, status: 403, body: signupTrustHoldPayload('account_banned') })).toBe(
+      'account_banned',
+    )
+    expect(signupTrustHoldOfResult({ ok: false, status: 503, body: { error: { code: 'agent_start_failed' } } })).toBeNull()
+    expect(signupTrustHoldOfResult({ ok: false, status: 403, body: { error: { code: 'forbidden' } } })).toBeNull()
+    expect(signupTrustHoldOfResult({ ok: true, kind: 'pod', url: 'http://runtime' })).toBeNull()
+    expect(signupTrustHoldOfResult(null)).toBeNull()
   })
 
   test('the resolver throws the shared error, not a plain Error (AC2)', () => {

@@ -287,3 +287,21 @@ export function signupTrustHoldResponse(err: unknown): Response | null {
     headers: { 'Content-Type': 'application/json' },
   })
 }
+
+/**
+ * The hold a *returned* refusal carries, or `null`.
+ *
+ * Not every resolver throws: `resolveAgentProxyPodUrl` and `project-runtime-files`
+ * hand a ban back as `{ ok: false, status: 403, body: { error: { code } } }`. A
+ * caller that only patches its `catch` drops that result on the floor — which is
+ * how a project-scope shared file link kept answering `503 runtime_unavailable`
+ * after SHO-713 (QA round 1). Read the result with this instead of inspecting
+ * `status`/`body` inline.
+ */
+export function signupTrustHoldOfResult(result: unknown): SignupTrustHold | null {
+  if (!result || typeof result !== 'object') return null
+  const r = result as { ok?: unknown; status?: unknown; body?: { error?: { code?: unknown } } }
+  if (r.ok !== false || r.status !== 403) return null
+  const code = r.body?.error?.code
+  return isSignupTrustHoldCode(code) ? code : null
+}

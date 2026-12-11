@@ -13,7 +13,7 @@ import { isInlinePreviewContentType } from '../lib/shared-file-disposition'
 import { importCloudModule } from '../lib/cloud-import'
 import { isMetalEnabled } from '../lib/metal-eligibility'
 import { runtimeFetch } from '../lib/runtime-fetch'
-import { signupTrustHoldResponse } from '../lib/signup-trust'
+import { signupTrustHoldOfResult, signupTrustHoldPayload, signupTrustHoldResponse } from '../lib/signup-trust'
 
 // Kept short: a long in-request retry holds an API slot per download, and a
 // pileup of those under cold starts is what OOM-killed API pods before (see
@@ -289,6 +289,12 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
           } else {
             const resolution = await resolveRuntime(projectId)
             if (!resolution.ok) {
+              // A ban is a refusal, not a down runtime (SHO-713): the resolver
+              // returns it rather than throwing, so passing it on has to happen
+              // here — before `continue` burns every shape and answers 503
+              // "please retry" to a link that will never work.
+              const hold = signupTrustHoldOfResult(resolution)
+              if (hold) return c.json(signupTrustHoldPayload(hold), 403)
               lastFailure = `resolve ${resolution.status} ${resolution.body.error.code}`
               continue
             }

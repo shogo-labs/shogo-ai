@@ -228,7 +228,7 @@ import { learnSiteOrigin } from './lib/learn-token'
 import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
 import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
 import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
-import { getBillingWorkspaceTrustHold, signupTrustHoldResponse } from './lib/signup-trust'
+import { getBillingWorkspaceTrustHold, signupTrustHoldOfResult, signupTrustHoldResponse, SignupTrustHoldError } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
 import {
   WORKSPACE_BUDGET_SETTING_KEY,
@@ -4325,7 +4325,17 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
         } as RequestInit,
         resolve: async () => {
           const fresh = await resolveAgentProxyPodUrl(projectId)
-          if (!fresh.ok || fresh.kind !== 'pod') {
+          if (!fresh.ok) {
+            // A ban that lands mid-retry is a refusal, not a dead pod: throw the
+            // hold so the loop below stops and answers 403 (SHO-713) instead of
+            // 502 `proxy_error` telling the client to retry a permanent ban.
+            const hold = signupTrustHoldOfResult(fresh)
+            if (hold) throw new SignupTrustHoldError(hold)
+            throw new Error(
+              `[AgentProxy] ${projectId} no longer resolves to a pod (${fresh.status} ${fresh.body.error.code})`,
+            )
+          }
+          if (fresh.kind !== 'pod') {
             throw new Error(`[AgentProxy] ${projectId} no longer resolves to a pod`)
           }
           return { url: `${fresh.url}${path}${qs}`, runtimeKey: fresh.runtimeKey }
@@ -4464,6 +4474,10 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   if (proxyClientSignal?.aborted) {
     return new Response(null, { status: 499 })
   }
+  // A hold raised by the re-resolve above is a refusal: answer its 403 instead of
+  // a retryable 502 (SHO-713).
+  const heldResponse = signupTrustHoldResponse(lastError)
+  if (heldResponse) return heldResponse
   console.error(`[AgentProxy] ${c.req.method} ${path} failed after ${MAX_RETRIES} attempts:`, lastError?.message)
   return c.json(
     { error: { code: 'proxy_error', message: lastError?.message || 'Agent runtime unavailable after retries', retryable: true } },
