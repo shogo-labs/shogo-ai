@@ -123,7 +123,9 @@ export async function judgeRuntimeResponse(
   response: Response,
   runtimeKey: string,
 ): Promise<RuntimeRouteVerdict> {
-  const stamped = response.headers.get(RUNTIME_FOR_HEADER) ?? undefined
+  // A response from a fake/partial fetch implementation has no headers; treat
+  // that as "no stamp", which is what an older runtime image looks like too.
+  const stamped = response.headers?.get?.(RUNTIME_FOR_HEADER) ?? undefined
   if (response.status === RUNTIME_MISROUTED_STATUS) {
     // The runtime names itself in the stamp and, on a well-behaved image, in the
     // body's `error.code`. Either form is conclusive: something answered that
@@ -145,6 +147,29 @@ export async function judgeRuntimeResponse(
   return { misrouted: false }
 }
 
+/** The caller's headers plus our identity header, keeping their shape (a plain
+ * object stays a plain object — several call sites thread it into code that
+ * reads it as one). */
+function withRuntimeKey(headers: HeadersInit | undefined, runtimeKey: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!headers) return { [RUNTIME_FOR_HEADER]: runtimeKey }
+  if (typeof (headers as Headers).forEach === 'function' && !Array.isArray(headers)) {
+    ;(headers as Headers).forEach((value, key) => {
+      out[key] = value
+    })
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[key] = value
+  } else {
+    for (const [key, value] of Object.entries(headers as Record<string, string>)) {
+      if (value !== undefined) out[key] = value
+    }
+  }
+  // Ours wins: a caller must not be able to address a runtime other than the one
+  // it is asking for.
+  out[RUNTIME_FOR_HEADER] = runtimeKey
+  return out
+}
+
 /**
  * Fetch a URL on a runtime, guarded. See the module comment: the returned
  * response is always one the addressed runtime answered for. Throws
@@ -161,10 +186,10 @@ export async function runtimeFetch(
 
   for (let attempt = 0; attempt < attempts; attempt++) {
     const targetUrl = await opts.resolve()
-    const headers = new Headers(opts.init?.headers)
-    headers.set(RUNTIME_FOR_HEADER, opts.runtimeKey)
-
-    const response = await fetch(targetUrl, { ...opts.init, headers })
+    const response = await fetch(targetUrl, {
+      ...opts.init,
+      headers: withRuntimeKey(opts.init?.headers, opts.runtimeKey),
+    })
     const verdict = await judgeRuntimeResponse(response, opts.runtimeKey)
     if (!verdict.misrouted) return response
 
