@@ -768,33 +768,27 @@ export const auth = betterAuth({
     // Better Auth's default store is process memory, so every rule below was
     // really "per pod" (8 API pods in prod). Point it at the shared Redis we
     // already run for the tunnel relay. `getSharedRedis()` returns null on
-    // desktop and during a Redis outage, and a null `get` reads as a fresh
-    // window — so these rules fail open while Redis is down. The signup
+    // desktop and during a Redis outage, and `consume` then allows the
+    // request — so these rules fail open while Redis is down. The signup
     // limiter in `lib/signup-rate-limit.ts` keeps its own in-process fallback,
     // so sign-ups stay bounded either way. Deliberately NOT `secondaryStorage`:
     // that would move sessions into Redis too.
     customStorage: {
-      async get(key: string) {
+      // One atomic INCR per request (better-auth >= 1.7 `consume`): no
+      // read-then-write window for concurrent requests to slip through.
+      async consume(key: string, rule: { window: number; max: number }) {
         const redis = getSharedRedis()
-        if (!redis) return null
-        const raw = await redis.get(`auth:rl:${key}`).catch(() => null)
-        if (!raw) return null
+        if (!redis) return { allowed: true, retryAfter: null }
+        const redisKey = `auth:rl:${key}`
         try {
-          return JSON.parse(raw) as { key: string; count: number; lastRequest: number }
+          const count = await redis.incr(redisKey)
+          if (count === 1) await redis.expire(redisKey, Math.max(1, rule.window))
+          if (count <= rule.max) return { allowed: true, retryAfter: null }
+          const ttl = await redis.ttl(redisKey)
+          return { allowed: false, retryAfter: ttl > 0 ? ttl : rule.window }
         } catch {
-          return null
+          return { allowed: true, retryAfter: null }
         }
-      },
-      async set(key: string, value: { key: string; count: number; lastRequest: number }) {
-        const redis = getSharedRedis()
-        if (!redis) return
-        // The limiter re-reads and rewrites the row on every request, so the
-        // TTL only has to outlive the longest configured window (60s default,
-        // 10s for the auth rules). A day is cheap insurance against a stale
-        // row pinning a counter.
-        await redis
-          .set(`auth:rl:${key}`, JSON.stringify(value), 'EX', 86_400)
-          .catch(() => {})
       },
     },
     customRules: {

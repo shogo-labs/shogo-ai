@@ -88,13 +88,16 @@ describe('cloud profile keeps the IP limiters (SHO-603)', () => {
     const app = createApp({ profile: 'cloud' })
     const ip = '203.0.113.11'
 
-    const seen = new Map<number, number>()
+    // Only the limiter is under test. With no auth database in this suite,
+    // better-auth >= 1.7 answers get-session 500 (its schema check cannot pass)
+    // where 1.4 answered 200 null, so assert "not throttled", not a 200.
+    const statuses: number[] = []
     for (let i = 0; i < 61; i++) {
       const { status } = await from(app, ip, '/api/auth/get-session')
-      seen.set(status, (seen.get(status) ?? 0) + 1)
+      statuses.push(status)
     }
 
-    expect(seen.get(429)).toBe(1)
-    expect(seen.get(200)).toBe(60)
+    expect(statuses.slice(0, 60).filter((s) => s === 429)).toEqual([])
+    expect(statuses[60]).toBe(429)
   })
 })
