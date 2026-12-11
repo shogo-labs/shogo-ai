@@ -19,12 +19,13 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdtempSync, rmSync } from 'fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { WORKSPACE_SECRET_DIR } from '../../../packages/agent-runtime/src/home-state'
 import { DEFAULT_WORKSPACE_GITIGNORE } from '../../../packages/shared-runtime/src/repo-store'
 import { MetalWarmPool, type AssignedVm } from './pool'
+import { HOME_STATE_MAX_BYTES } from './home-state-archive'
 import type { SnapshotStore } from './snapshot-store'
 import { FakeHost, FakeS3, fakeHostConfig, git, tarOf, useFakeS3Env, type FakeGuest } from './test-harness/fake-metal-host'
 
@@ -180,6 +181,36 @@ describe('home directory durability (e2e)', () => {
     expect(g.readHome('.oci/config')).toContain('key_file=~/.oci/oci_api_key.pem')
     expect(assigned().homeParentEtag).toBe(s3.objects.get(KEY)!.etag)
   }, 60_000)
+
+  test('a home over the old 16 MiB packed cap is exported and restored', async () => {
+    // The exact shape that aborted rotation 25–29 times an hour: a home whose
+    // archive packs past 16 MiB. `~/.cache` and browser profiles are excluded,
+    // so this is real agent state — an installed toolchain, a model file, a
+    // dataset — and it used to fail the whole recycle with a bare 413 (SHO-711).
+    const { s3, pool, assigned, guest } = rig()
+    const env = envFor()
+    await pool.open('p1', env)
+    const firstVm = assigned().handle.id
+
+    // Incompressible, so the PACKED size is what trips — 20 MiB is over the old
+    // 16 MiB ceiling and comfortably under the new 64 MiB one.
+    const payload = randomBytes(20 * 1024 * 1024)
+    const rel = '.config/toolchains/registry.bin'
+    mkdirSync(join(guest().home, '.config/toolchains'), { recursive: true })
+    writeFileSync(join(guest().home, rel), payload)
+
+    expect(await pool.exportAllHomeState()).toBe(1)
+    const stored = Buffer.from(s3.body(KEY)!)
+    // Over the ceiling that used to refuse it, under the one that accepts it now.
+    expect(stored.byteLength).toBeGreaterThan(16 * 1024 * 1024 + 1024)
+    expect(stored.byteLength).toBeLessThan(HOME_STATE_MAX_BYTES)
+
+    await rebuildAndReopen(pool, env)
+
+    expect(assigned().handle.id).not.toBe(firstVm)
+    const restored = readFileSync(join(guest().home, rel))
+    expect(restored.equals(payload)).toBe(true)
+  }, 120_000)
 
   test('suspend alone persists the home, without waiting for the periodic export', async () => {
     const { s3, pool, guest } = rig()

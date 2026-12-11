@@ -476,7 +476,7 @@ describe('pool.recycle', () => {
 
         const blocked = pool.getProjectStatus('p1').rotationBlocked
         expect(blocked?.code).toBe('stale_rootfs_blocked')
-        expect(blocked?.reason).toContain('source backup fails the same way every time (S3 503)')
+        expect(blocked?.reason).toContain('source backup fails the same way every time (source: S3 503)')
         expect(a.rotationFailure?.attempts).toBe(6)
         expect(a.rotateRetryAt).toBe(sixth + ROTATE_BLOCKED_RETRY_MS)
         // Blocking rotation never removes anything: the VM keeps running.
@@ -503,18 +503,47 @@ describe('pool.recycle', () => {
       expect(a.rotationFailure?.step).toBe('home')
     })
 
-    test('a failure that changes every time is not a dead end', async () => {
+    test('a detail that changes every attempt still escalates: the streak is keyed on the reason class', async () => {
+      // This is the shape the dead loop actually had in production: an archive
+      // size, a fresh quarantine key, an HTTP body — a different detail every
+      // ten minutes for the same cause. Keyed on the detail, the streak restarted
+      // at 1 forever, so six attempts were never reached and nothing was ever
+      // blocked (SHO-711 §1).
       const { pool, a, guest } = staleWithGuest()
       try {
         const t0 = Date.now()
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 5; i++) {
           pool.source = new Error(`S3 503 attempt ${i}`)
           await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
           expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
-          expect(a.rotationFailure?.attempts).toBe(1)
+          expect(a.rotationFailure?.attempts).toBe(i + 1)
         }
-        // Still the ten-minute cadence: this rotation may well recover.
-        expect(a.rotateRetryAt).toBe(t0 + 8 * ROTATE_RETRY_MS)
+
+        pool.source = new Error('S3 503 attempt 5')
+        await pool.rotateStale(t0 + 5 * ROTATE_RETRY_MS)
+        expect(pool.getProjectStatus('p1').rotationBlocked?.reason).toContain('source: S3 503 attempt 5')
+        expect(a.rotationFailure).toMatchObject({ step: 'source', class: 'source', attempts: 6 })
+        expect(a.rotateRetryAt).toBe(t0 + 5 * ROTATE_RETRY_MS + ROTATE_BLOCKED_RETRY_MS)
+      } finally {
+        guest.stop(true)
+      }
+    })
+
+    test('a different reason class restarts the count', async () => {
+      const { pool, a, guest } = staleWithGuest()
+      try {
+        const t0 = Date.now()
+        pool.source = new Error('S3 503')
+        for (let i = 0; i < 3; i++) await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
+        expect(a.rotationFailure?.attempts).toBe(3)
+
+        // Same step, different cause: the host ran out of disk this time.
+        pool.source = new Error('ENOSPC: no space left on device')
+        await pool.rotateStale(t0 + 3 * ROTATE_RETRY_MS)
+
+        expect(a.rotationFailure).toMatchObject({ step: 'source', class: 'enospc', attempts: 1 })
+        expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+        expect(a.rotateRetryAt).toBe(t0 + 3 * ROTATE_RETRY_MS + ROTATE_RETRY_MS)
       } finally {
         guest.stop(true)
       }

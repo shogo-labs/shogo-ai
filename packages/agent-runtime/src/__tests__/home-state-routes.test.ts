@@ -8,10 +8,16 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { handleExportHome, handleHydrateHome, homeStateConfigFromEnv } from '../home-state-routes'
+import {
+  HOME_STATE_MAX_BLOB_BYTES,
+  HOME_STATE_MAX_ENTRIES,
+  HOME_STATE_MAX_PACKED_BYTES,
+  HOME_STATE_MAX_RAW_BYTES,
+} from '../home-state'
 
 let root: string
 const KEY = randomBytes(32).toString('base64')
@@ -86,6 +92,58 @@ describe('export', () => {
     put(home, '.oci/config', 'tenancy=changed', 0o600)
     const changed = await handleExportHome(post({ 'If-None-Match': tag }), { env, stageDir: () => root })
     expect(changed.status).toBe(200)
+  })
+
+  test('the 413 names which ceiling tripped, with its limit', async () => {
+    // The host used to get a bare `{ error }` and turn it into one string for all
+    // three ceilings — "home directory is over the guest's export limit" — so a
+    // 20k-entry home and a 65 MiB archive were indistinguishable in the abort
+    // log, and neither reached SigNoz at all (SHO-711 §2).
+
+    // Entries: exactly the number of tiny files the ceiling allows.
+    const many = join(root, 'many')
+    mkdirSync(join(many, '.config/many'), { recursive: true })
+    for (let i = 0; i < HOME_STATE_MAX_ENTRIES; i++) writeFileSync(join(many, `.config/many/f${i}`), '')
+    const entries = await handleExportHome(post(), { env: envFor(many), stageDir: () => root })
+    expect(entries.status).toBe(413)
+    expect(await entries.json()).toMatchObject({
+      code: 'home_too_many_entries',
+      limit: HOME_STATE_MAX_ENTRIES,
+    })
+
+    // Raw bytes: a sparse file is enough — the scan trips on `st_size` before
+    // anything is read or tarred.
+    const raw = join(root, 'raw')
+    put(raw, '.config/holes', '')
+    truncateSync(join(raw, '.config/holes'), HOME_STATE_MAX_RAW_BYTES + 1)
+    const rawRes = await handleExportHome(post(), { env: envFor(raw), stageDir: () => root })
+    expect(rawRes.status).toBe(413)
+    expect(await rawRes.json()).toMatchObject({
+      code: 'home_raw_too_large',
+      limit: HOME_STATE_MAX_RAW_BYTES,
+    })
+
+    // Packed: incompressible bytes, so gzip cannot get under the ceiling that
+    // the raw cap allows through.
+    const packed = join(root, 'packed')
+    put(packed, '.config/big.bin', '')
+    writeFileSync(join(packed, '.config/big.bin'), randomBytes(HOME_STATE_MAX_PACKED_BYTES + 2 * 1024 * 1024))
+    const packedRes = await handleExportHome(post(), { env: envFor(packed), stageDir: () => root })
+    expect(packedRes.status).toBe(413)
+    const body = (await packedRes.json()) as { code: string; limit: number; bytes: number }
+    expect(body.code).toBe('home_packed_too_large')
+    expect(body.limit).toBe(HOME_STATE_MAX_PACKED_BYTES)
+    expect(body.bytes).toBeGreaterThan(HOME_STATE_MAX_PACKED_BYTES)
+  }, 120_000)
+
+  test('hydrate names its own over-size ceiling instead of a bare 413', async () => {
+    const env = envFor(join(root, 'b'))
+    const res = await handleHydrateHome(
+      post({ 'content-length': String(HOME_STATE_MAX_BLOB_BYTES + 1) }, new Uint8Array([1])),
+      { env },
+    )
+    expect(res.status).toBe(413)
+    expect(await res.json()).toMatchObject({ code: 'home_packed_too_large', limit: HOME_STATE_MAX_BLOB_BYTES })
   })
 })
 

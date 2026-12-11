@@ -28,6 +28,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type { VmNet } from './net'
+import type { RecycleAbortClass } from './recycle-classify'
 
 /**
  * Writable-state lineage for one member of a merged-root workspace runtime —
@@ -156,8 +157,8 @@ export interface LiveVmEntry {
   /** See AssignedVm.rotateRetryAt / rotationBlocked (SHO-584). */
   rotateRetryAt?: number
   rotationBlocked?: { reason: string; since: number }
-  /** See AssignedVm.rotationFailure — the identical-failure streak behind a block. */
-  rotationFailure?: { step: string; detail: string; since: number; attempts: number }
+  /** See AssignedVm.rotationFailure — the same-reason streak behind a block. */
+  rotationFailure?: { step: string; class: RecycleAbortClass; detail: string; since: number; attempts: number }
   /** See AssignedVm.refuseCount / refusedSince / refuseRetryAt / refusalLogged. */
   refuseCount?: number
   refusedSince?: number

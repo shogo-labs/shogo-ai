@@ -210,6 +210,14 @@ export const M = {
   apiUnhealthy: 'metal_api_unhealthy',
   autoRecycleOk: 'metal_auto_recycle_ok_total',
   autoRecycleObserved: 'metal_auto_recycle_observed_total',
+  /**
+   * Every recycle abort, labelled `{class="<RecycleAbortClass>"}` (SHO-711).
+   * This is the single exit point in `recycle()`, so
+   * `metal_recycle_aborted_total` against `metal_auto_recycle_ok_total` is the
+   * rotation success rate — per cause, without reading the journal.
+   */
+  recycleAborted: 'metal_recycle_aborted_total',
+  /** The API-watchdog path's own abort count; see `recycleAborted` for the recycle-as-a-whole one. */
   autoRecycleAborted: 'metal_auto_recycle_aborted_total',
   autoRecycleRateLimited: 'metal_auto_recycle_rate_limited_total',
   diskUsedPct: 'metal_disk_used_pct',
