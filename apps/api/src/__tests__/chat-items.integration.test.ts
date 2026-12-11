@@ -86,6 +86,82 @@ describe('saved', () => {
   })
 })
 
+describe('thread sidebar pins', () => {
+  test('a reply pins its root; the list is personal and the event goes to the pinner only', async () => {
+    const root = await post(generalId, seed.owner, 'can someone check the deploy?')
+    const reply = (await service.postMessage({ conversationId: generalId, authorType: 'user', authorUserId: seed.member, text: 'on it', threadRootId: root.id } as any)).row
+
+    const res = await items.setThreadPinned(reply.id, seed.member, true)
+    expect(res.threadRootId).toBe(root.id)
+    expect(res.pin.title).toBe('can someone check the deploy?')
+    expect(res.pin.conversation.slug).toBe('general')
+    expect(res.pin.replyCount).toBe(1)
+
+    const mine = await items.listThreadPins(seed.workspaceId, seed.member)
+    expect(mine.map((p: any) => p.threadRootId)).toEqual([root.id])
+    expect(await items.listThreadPins(seed.workspaceId, seed.owner)).toEqual([])
+
+    const changed = events.filter((e) => e.event.type === 'thread_pin.changed')
+    expect(changed).toHaveLength(1)
+    expect(changed[0].audience).toEqual([seed.member])
+    expect(changed[0].event.pinned).toBe(true)
+    expect(changed[0].event.pin.threadRootId).toBe(root.id)
+
+    await items.setThreadPinned(root.id, seed.member, false)
+  })
+
+  test('unread rides the thread inbox item and clears when the thread is opened', async () => {
+    const root = await post(generalId, seed.owner, 'release notes draft')
+    const reply = (await service.postMessage({ conversationId: generalId, authorType: 'user', authorUserId: seed.owner, text: 'ping', threadRootId: root.id } as any)).row
+    await items.setThreadPinned(root.id, seed.member, true)
+    await db.chatInboxItem.create({
+      data: { workspaceId: seed.workspaceId, userId: seed.member, kind: 'thread', conversationId: generalId, messageId: reply.id, title: 'thread reply', preview: 'ping' },
+    })
+    expect((await items.listThreadPins(seed.workspaceId, seed.member))[0].unread).toBe(true)
+
+    await inbox.markInboxRead(seed.workspaceId, seed.member, { threadRootId: root.id })
+    expect((await items.listThreadPins(seed.workspaceId, seed.member))[0].unread).toBe(false)
+    expect(events.filter((e) => e.event.type === 'inbox.read').at(-1)?.event.threadRootId).toBe(root.id)
+
+    await items.setThreadPinned(root.id, seed.member, false)
+  })
+
+  test('a channel you cannot read is a 403, an unpin removes the row, a deleted root drops off', async () => {
+    const secret = await post(privateId, seed.owner, 'secret plan')
+    await expect(items.setThreadPinned(secret.id, seed.member, true)).rejects.toThrow()
+
+    const root = await post(generalId, seed.owner, 'delete me later')
+    await items.setThreadPinned(root.id, seed.owner, true)
+    expect((await items.listThreadPins(seed.workspaceId, seed.owner)).map((p: any) => p.threadRootId)).toEqual([root.id])
+
+    await items.setThreadPinned(root.id, seed.owner, false)
+    expect(await items.listThreadPins(seed.workspaceId, seed.owner)).toEqual([])
+
+    await items.setThreadPinned(root.id, seed.owner, true)
+    await db.conversationMessage.update({ where: { id: root.id }, data: { deletedAt: new Date() } })
+    expect(await items.listThreadPins(seed.workspaceId, seed.owner)).toEqual([])
+    await db.threadSidebarPin.deleteMany({ where: { userId: seed.owner } })
+  })
+
+  test('the 51st pin is refused', async () => {
+    const roots: string[] = []
+    for (let i = 0; i < 50; i++) {
+      const message = await db.conversationMessage.create({
+        data: { conversationId: generalId, workspaceId: seed.workspaceId, seq: 10_000_000 + i, text: `pinned root ${i}` },
+      })
+      roots.push(message.id)
+      await db.threadSidebarPin.create({
+        data: { userId: seed.viewer, workspaceId: seed.workspaceId, conversationId: generalId, threadRootId: message.id },
+      })
+    }
+    const extra = await post(generalId, seed.owner, 'one too many')
+    await expect(items.setThreadPinned(extra.id, seed.viewer, true)).rejects.toThrow(/too_many_thread_pins|at most 50/)
+
+    await db.threadSidebarPin.deleteMany({ where: { userId: seed.viewer } })
+    await db.conversationMessage.deleteMany({ where: { id: { in: roots } } })
+  })
+})
+
 describe('drafts', () => {
   test('one draft per conversation and thread, synced to your other devices, cleared when empty', async () => {
     const root = await post(generalId, seed.owner, 'thread root')

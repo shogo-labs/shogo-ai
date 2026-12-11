@@ -5175,6 +5175,7 @@ model ConversationMessage {
   attachments  ConversationAttachment[]
   pin          ConversationPin?
   savedBy      SavedMessage[]
+  threadPins   ThreadSidebarPin[]
   embedding    ConversationMessageEmbedding?
 
   @@unique([conversationId, seq])
@@ -5441,6 +5442,25 @@ model SavedMessage {
   @@unique([userId, messageId])
   @@index([userId, createdAt])
   @@map("saved_messages")
+}
+
+/// A team-chat thread a person pinned to their own Channels sidebar. Per user
+/// and synced across devices; the channel-wide ConversationPin is unrelated.
+model ThreadSidebarPin {
+  id             String   @id @default(uuid())
+  userId         String
+  workspaceId    String
+  conversationId String
+  threadRootId   String
+  /// Reserved for drag-to-reorder.
+  position       Int?
+  createdAt      DateTime @default(now())
+
+  threadRoot ConversationMessage @relation(fields: [threadRootId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, threadRootId])
+  @@index([userId, workspaceId, createdAt])
+  @@map("thread_sidebar_pins")
 }
 
 /// Unsent composer text, synced across devices. `threadRootId` is "" for the channel composer.
