@@ -23,10 +23,17 @@ interface PickerOptions {
   allowsMultipleSelection?: boolean
   selectionLimit?: number
   base64?: boolean
+  videoExportPreset?: number
 }
 
 let libraryOptions: PickerOptions | null = null
 let cameraOptions: PickerOptions | null = null
+/** Every launch, so a retry after a refused export is visible. */
+const libraryLaunches: PickerOptions[] = []
+const cameraLaunches: PickerOptions[] = []
+/** Launch attempts that fail the way iOS fails an unwritable export preset. */
+let libraryRejects = 0
+let cameraRejects = 0
 let libraryResult: unknown = { canceled: true, assets: [] }
 let cameraResult: unknown = { canceled: true, assets: [] }
 let cameraGranted = true
@@ -43,12 +50,36 @@ mock.module("expo-file-system/legacy", () => ({
   readAsStringAsync: async () => "",
 }))
 mock.module("expo-image-picker", () => ({
+  // Mirrors the real module: picker options name a preset by its enum value.
+  VideoExportPreset: {
+    Passthrough: 0,
+    LowQuality: 1,
+    MediumQuality: 2,
+    HighestQuality: 3,
+    H264_640x480: 4,
+    H264_960x540: 5,
+    H264_1280x720: 6,
+    H264_1920x1080: 7,
+    H264_3840x2160: 8,
+    HEVC_1920x1080: 9,
+    HEVC_3840x2160: 10,
+  },
   launchImageLibraryAsync: async (options: PickerOptions) => {
     libraryOptions = options
+    libraryLaunches.push(options)
+    if (libraryRejects > 0) {
+      libraryRejects -= 1
+      throw new Error("Unsupported video export preset")
+    }
     return libraryResult
   },
   launchCameraAsync: async (options: PickerOptions) => {
     cameraOptions = options
+    cameraLaunches.push(options)
+    if (cameraRejects > 0) {
+      cameraRejects -= 1
+      throw new Error("Unsupported video export preset")
+    }
     return cameraResult
   },
   requestCameraPermissionsAsync: async () => ({ granted: cameraGranted }),
@@ -119,6 +150,10 @@ beforeEach(() => {
   cameraGranted = true
   libraryResult = { canceled: true, assets: [] }
   cameraResult = { canceled: true, assets: [] }
+  libraryLaunches.length = 0
+  cameraLaunches.length = 0
+  libraryRejects = 0
+  cameraRejects = 0
 })
 
 describe("SHO-386 — the photo library offers and keeps videos", () => {
@@ -224,5 +259,72 @@ describe("SHO-386 — the camera records video too", () => {
     expect(errors).toEqual([
       "Allow camera access in Settings to take a photo or video.",
     ])
+  })
+})
+
+describe("SHO-702 — a phone video is exported at 1080p so it fits the cap", () => {
+  test("the library asks for a 1080p export, not the 4K original", async () => {
+    runAction("library")
+    await settle()
+
+    expect(libraryOptions?.videoExportPreset).toBe(7)
+  })
+
+  test("the camera asks for a 1080p export too", async () => {
+    runAction("camera")
+    await settle()
+
+    expect(cameraOptions?.videoExportPreset).toBe(7)
+  })
+
+  test("a clip iOS will not export falls back to the original, not an error", async () => {
+    libraryRejects = 1
+    libraryResult = { canceled: false, assets: [VIDEO] }
+
+    const { files, errors } = runAction("library")
+    await settle()
+
+    expect(errors).toEqual([])
+    expect(files).toHaveLength(1)
+    expect(files[0]!.uri).toBe(VIDEO.uri)
+    expect(libraryLaunches).toHaveLength(2)
+    expect(libraryLaunches[0]?.videoExportPreset).toBe(7)
+    expect(libraryLaunches[1]?.videoExportPreset).toBe(0)
+  })
+
+  test("a recorded clip falls back the same way", async () => {
+    cameraRejects = 1
+    cameraResult = {
+      canceled: false,
+      assets: [{ ...VIDEO, uri: "file:///var/mobile/tmp/recording.mov", fileName: null }],
+    }
+
+    const { files, errors } = runAction("camera")
+    await settle()
+
+    expect(errors).toEqual([])
+    expect(files).toHaveLength(1)
+    expect(cameraLaunches.map((o) => o.videoExportPreset)).toEqual([7, 0])
+  })
+
+  test("the exported file's own type wins over the asset's original report", async () => {
+    libraryResult = {
+      canceled: false,
+      assets: [
+        {
+          ...VIDEO,
+          fileName: "IMG_1234.MOV",
+          uri: "file:///var/mobile/tmp/IMG_1234.mp4",
+          mimeType: "video/quicktime",
+        },
+      ],
+    }
+
+    const { files } = runAction("library")
+    await settle()
+
+    expect(files[0]!.name).toBe("IMG_1234.MOV")
+    expect(files[0]!.type).toBe("video/mp4")
+    expect(files[0]!.uri).toBe("file:///var/mobile/tmp/IMG_1234.mp4")
   })
 })

@@ -16,6 +16,7 @@
 import { buildDataUrlFromBase64 } from "@shogo-ai/sdk"
 import { EncodingType, readAsStringAsync } from "expo-file-system/legacy"
 import * as ImagePicker from "expo-image-picker";
+import type { ImagePickerOptions, ImagePickerResult } from "expo-image-picker"
 import { Platform } from "react-native"
 import { isComposerArchive } from "./composer-attachments"
 import {
@@ -24,6 +25,7 @@ import {
   libraryPickerOptions,
   mimeFromName,
   newAttachmentId,
+  withPassthroughVideo,
 } from "./native-media-attachment"
 
 export interface NativePickedAttachment {
@@ -101,9 +103,30 @@ export function executeNativeAttachAction(
     })
   }
 
+  /**
+   * A pick whose 1080p export iOS cannot apply still has to deliver the video:
+   * the retry asks for the original bytes instead of failing the attach
+   * (SHO-702).
+   */
+  const launchWithVideoFallback = async (
+    options: ImagePickerOptions,
+    launch: (options: ImagePickerOptions) => Promise<ImagePickerResult>
+  ): Promise<ImagePickerResult> => {
+    try {
+      return await launch(options)
+    } catch (err) {
+      console.warn(
+        "[NativeAttachPicker] 1080p video export refused; picking the original:",
+        err
+      )
+      return await launch(withPassthroughVideo(options))
+    }
+  }
+
   const pickLibrary = async () => {
-    const result = await ImagePicker.launchImageLibraryAsync(
-      libraryPickerOptions(remaining)
+    const result = await launchWithVideoFallback(
+      libraryPickerOptions(remaining),
+      (options) => ImagePicker.launchImageLibraryAsync(options)
     )
     if (result.canceled || !result.assets?.length) return
 
@@ -125,7 +148,10 @@ export function executeNativeAttachAction(
       onError("Allow camera access in Settings to take a photo or video.")
       return
     }
-    const result = await ImagePicker.launchCameraAsync(cameraPickerOptions())
+    const result = await launchWithVideoFallback(
+      cameraPickerOptions(),
+      (options) => ImagePicker.launchCameraAsync(options)
+    )
     if (result.canceled || !result.assets?.[0]) return
     const built = await attachmentFromAsset(
       result.assets[0],

@@ -38,6 +38,7 @@ const {
   cameraPickerOptions,
   libraryPickerOptions,
   mimeFromName,
+  withPassthroughVideo,
 } = await import("../native-media-attachment")
 
 type Asset = Parameters<typeof attachmentFromAsset>[0]
@@ -83,6 +84,23 @@ describe("SHO-386 — pickers ask for photos and videos", () => {
 
   test("the camera options carry both media types", () => {
     expect(cameraPickerOptions().mediaTypes).toEqual(["images", "videos"])
+  })
+})
+
+describe("SHO-702 — videos are exported small enough to attach", () => {
+  test("both pickers ask for a 1080p H.264 export", () => {
+    expect(libraryPickerOptions(2).videoExportPreset).toBe(7)
+    expect(cameraPickerOptions().videoExportPreset).toBe(7)
+  })
+
+  test("the fallback keeps every other option and drops only the export", () => {
+    const options = libraryPickerOptions(3)
+    const fallback = withPassthroughVideo(options)
+
+    expect(fallback.videoExportPreset).toBe(0)
+    expect(fallback.mediaTypes).toEqual(options.mediaTypes)
+    expect(fallback.selectionLimit).toBe(3)
+    expect(options.videoExportPreset).toBe(7)
   })
 })
 
@@ -157,7 +175,12 @@ describe("SHO-386 — a picked video becomes a disk-streamed attachment", () => 
 
   test("a video with no mime type takes one from its name, not octet-stream", async () => {
     const built = await attachmentFromAsset(
-      { ...VIDEO, mimeType: undefined, fileName: "clip.mp4" },
+      {
+        ...VIDEO,
+        mimeType: undefined,
+        fileName: "clip.mp4",
+        uri: "file:///var/mobile/DCIM/clip.mp4",
+      },
       CAP,
       "library",
     )

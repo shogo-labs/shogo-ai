@@ -12,6 +12,7 @@
  */
 
 import { getInfoAsync } from "expo-file-system/legacy"
+import { VideoExportPreset } from "expo-image-picker"
 import type {
   ImagePickerAsset,
   MediaType,
@@ -21,6 +22,14 @@ import type { NativePickedAttachment } from "./native-attachment-picker"
 
 /** Photos and videos, on both the library and the camera (SHO-386). */
 export const NATIVE_MEDIA_TYPES: MediaType[] = ["images", "videos"]
+
+/**
+ * Without a preset iOS hands over the untouched original: a 20 s 4K HEVC clip
+ * is 60–200 MB, over the team-chat ceiling and slow to page through on the
+ * phone. 1080p H.264 puts a normal clip in the tens of megabytes and plays in
+ * every client (SHO-702).
+ */
+export const NATIVE_VIDEO_EXPORT_PRESET = VideoExportPreset.H264_1920x1080
 
 export function newAttachmentId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -64,6 +73,7 @@ export function libraryPickerOptions(remaining: number): ImagePickerOptions {
     selectionLimit: remaining,
     quality: 0.92,
     base64: true,
+    videoExportPreset: NATIVE_VIDEO_EXPORT_PRESET,
   }
 }
 
@@ -73,13 +83,58 @@ export function cameraPickerOptions(): ImagePickerOptions {
     mediaTypes: NATIVE_MEDIA_TYPES,
     quality: 0.92,
     base64: true,
+    videoExportPreset: NATIVE_VIDEO_EXPORT_PRESET,
   }
+}
+
+/**
+ * The same pick without the 1080p export. iOS refuses a preset it cannot
+ * apply to a clip (HDR, ProRes, an unusual codec) rather than falling back
+ * itself, so the retry asks for the original bytes instead of losing the
+ * video (SHO-702).
+ */
+export function withPassthroughVideo(
+  options: ImagePickerOptions
+): ImagePickerOptions {
+  return { ...options, videoExportPreset: VideoExportPreset.Passthrough }
 }
 
 function isVideoAsset(asset: ImagePickerAsset): boolean {
   if (asset.type === "video" || asset.type === "pairedVideo") return true
   if (asset.type === "image" || asset.type === "livePhoto") return false
   return (asset.mimeType ?? "").toLowerCase().startsWith("video/")
+}
+
+const VIDEO_FILE_NAME = /\.(mp4|mov|m4v|webm)$/i
+
+/**
+ * The name of the file the picker actually wrote. A 1080p export lands next to
+ * the original as a different file (`.mp4` where the asset still says `.MOV`),
+ * and that name — not the asset's — is what gets uploaded, so it is the one
+ * the message should carry (SHO-702).
+ */
+function pickedVideoFileName(uri: string): string | null {
+  const path = uri.split("?")[0] ?? ""
+  const base = path.slice(path.lastIndexOf("/") + 1)
+  if (!base || !VIDEO_FILE_NAME.test(base)) return null
+  return decodeURIComponent(base)
+}
+
+/** A video's type follows the file on disk; the picker's report can be stale. */
+function videoMimeType(
+  uri: string,
+  name: string,
+  reported: string | null | undefined
+): string {
+  // A 1080p export is H.264 `.mp4` even though the asset still reports the
+  // original `IMG_1234.MOV` as `video/quicktime` — and a message that promises
+  // quicktime for an mp4 body does not play on every client (SHO-702).
+  const fromDisk = mimeFromName(pickedVideoFileName(uri) ?? "")
+  if (fromDisk.startsWith("video/")) return fromDisk
+  const fromName = mimeFromName(name)
+  if (fromName.startsWith("video/")) return fromName
+  const fromPicker = (reported ?? "").trim().toLowerCase()
+  return fromPicker.startsWith("video/") ? fromPicker : "video/quicktime"
 }
 
 /**
@@ -128,18 +183,21 @@ export async function attachmentFromAsset(
     if (size > maxFileSizeBytes) {
       return { ok: false, error: tooLargeMessage(maxFileSizeBytes) }
     }
-    const fallbackMime = mimeFromName(name || `video_${newAttachmentId()}.mov`)
+    const diskName = pickedVideoFileName(asset.uri)
+    const diskExt = diskName ? diskName.slice(diskName.lastIndexOf(".")) : ".mov"
+    // A capture has no name of its own, so it gets one; a library pick keeps
+    // the asset's, falling back to the file the picker wrote (SHO-702).
+    const videoName =
+      name ??
+      (source === "library" ? diskName : null) ??
+      `video_${newAttachmentId()}${diskExt}`
     return {
       ok: true,
       attachment: {
         id: newAttachmentId(),
         dataUrl: "",
-        name: name || `video_${newAttachmentId()}.mov`,
-        type:
-          asset.mimeType?.trim() ||
-          (fallbackMime.startsWith("video/")
-            ? fallbackMime
-            : "video/quicktime"),
+        name: videoName,
+        type: videoMimeType(asset.uri, videoName, asset.mimeType),
         size,
         uri: asset.uri,
         previewUrl: asset.uri,
