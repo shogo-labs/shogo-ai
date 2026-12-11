@@ -99,6 +99,22 @@ function toJsonValue(value: unknown): any {
   return JSON.parse(JSON.stringify(value))
 }
 
+/**
+ * Keep the Link email a redemption already carries when a later attempt blocks
+ * it. A recorded Link trial stores `{ linkEmail }` in `linkEvidence`; the
+ * blocking evidence describes the *matching* attempt instead (strong/weak keys),
+ * so replacing the column would drop the weak key the next attempt is matched
+ * against (SHO-709).
+ */
+function mergeLinkEvidence(
+  existing: unknown,
+  evidence: TrialIdentityVerdict['evidence'],
+): Record<string, unknown> {
+  const stored = (existing as { linkEmail?: unknown } | null)?.linkEmail
+  const carried = typeof stored === 'string' && stored ? { linkEmail: stored } : {}
+  return { ...carried, ...(toJsonValue(evidence) as Record<string, unknown>) }
+}
+
 /** The provider a signup was scored with, from the stored assessment signals. */
 function providerFromSignals(signals: unknown): SignupProvider {
   return (signals as { provider?: string } | null)?.provider === 'social' ? 'social' : 'credential'
@@ -700,6 +716,18 @@ async function blockTrial(
     // Stripe fires for one checkout. The block still has to be recorded.
     console.warn('[trial] cancel failed while blocking:', err?.message ?? err)
   }
+  // A blocked row may already carry the Link email recorded when this
+  // workspace's trial began. `evidence` describes the *matching* attempt, so
+  // writing it alone would erase the one weak key a future attempt is matched
+  // against (SHO-709).
+  const prior = evidence
+    ? await prisma.trialRedemption.findUnique({
+        where: { workspaceId: params.workspaceId },
+        select: { linkEvidence: true },
+      })
+    : null
+  const linkEvidence = evidence ? mergeLinkEvidence(prior?.linkEvidence, evidence) : undefined
+
   await prisma.trialRedemption.upsert({
     where: { workspaceId: params.workspaceId },
     create: {
@@ -710,12 +738,12 @@ async function blockTrial(
       cardFingerprint: null,
       planId: params.planId,
       status,
-      linkEvidence: evidence ? toJsonValue(evidence) : undefined,
+      linkEvidence: linkEvidence ? toJsonValue(linkEvidence) : undefined,
     },
     update: {
       status,
       stripeSubscriptionId: params.subscriptionId,
-      ...(evidence ? { linkEvidence: toJsonValue(evidence) } : {}),
+      ...(linkEvidence ? { linkEvidence: toJsonValue(linkEvidence) } : {}),
     },
   })
   console.warn('[trial] blocked trial', {

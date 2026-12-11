@@ -308,7 +308,8 @@ export default observer(function BillingPage() {
   const [isEndTrialLoading, setIsEndTrialLoading] = useState(false)
   const [endTrialConfirmOpen, setEndTrialConfirmOpen] = useState(false)
   const endTrialConfirmResolve = useRef<((confirmed: boolean) => void) | null>(null)
-  const { pricing: regionalPricing, formatPrice, recurringCardWarning } = useRegionalPricing()
+  const { pricing: regionalPricing, isLocalCurrency, formatPrice, recurringCardWarning } =
+    useRegionalPricing()
   const [isRestoreLoading, setIsRestoreLoading] = useState(false)
   const [licenseCode, setLicenseCode] = useState('')
   const [isRedeeming, setIsRedeeming] = useState(false)
@@ -1267,8 +1268,9 @@ export default observer(function BillingPage() {
             }}
           />
 
-          {/* Regional Currency Indicator */}
-          {regionalPricing && (
+          {/* Regional Currency Indicator — only when the buyer is not quoted in
+              USD, so a USD visitor's page is unchanged (SHO-709). */}
+          {isLocalCurrency && regionalPricing && (
             <View className="items-center mb-4">
               <View className="rounded-full border border-border bg-muted/60 px-3 py-1">
                 <Text className="text-xs font-medium text-muted-foreground">

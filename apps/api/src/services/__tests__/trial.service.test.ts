@@ -1444,6 +1444,48 @@ describe('recordTrialStart: a Link-funded trial (SHO-709)', () => {
     expect(row.linkEvidence).toMatchObject({ strong: ['same_cardholder_postal'] })
   })
 
+  // The blocked-trial evidence describes the *matching* attempt, so writing it
+  // over the column would drop the Link email this workspace's own trial left
+  // there — the one weak key the next attempt is judged by (QA round 1).
+  test('blocking a workspace that already ran a Link trial keeps its Link email', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'vadim@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    redemptions.push({
+      userId: 'u-1',
+      workspaceId: 'ws-1',
+      cardFingerprint: null,
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      stripeSubscriptionId: 'sub_old',
+      status: 'trialing',
+      linkEvidence: { linkEmail: 'vadim@gmail.com' },
+      createdAt: new Date(),
+    })
+    redemptions.push({
+      userId: 'u-redeemer',
+      workspaceId: 'ws-redeemer',
+      cardFingerprint: 'fp_old',
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'converted',
+      createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+    })
+    pmOf['sub_new'] = linkPm('Vadim Chudin', '220000', 'vadim@gmail.com')
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_new', stripeCustomerId: 'cus_new',
+    })
+
+    expect(outcome).toBe('blocked')
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row.status).toBe('blocked_linked_identity')
+    expect(row.linkEvidence.linkEmail).toBe('vadim@gmail.com')
+    expect(row.linkEvidence.strong).toContain('same_cardholder_postal')
+  })
+
   // A shared Link email is a weak key (like the account email's stem), so it
   // never blocks on its own — it counts with one more weak match, exactly as
   // the plan's §A3 asks. The same address as another account's *account* email

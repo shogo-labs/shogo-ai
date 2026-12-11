@@ -63,6 +63,13 @@ function loadRegionalPricing(http: Http): Promise<RegionalPricingResponse | null
 export interface RegionalPricing {
   /** The raw response; `null` until it arrives (or if the API is unreachable). */
   pricing: RegionalPricingResponse | null
+  /**
+   * True only when the buyer is quoted in a currency other than USD. Every
+   * surface that says "prices shown in <currency>" or offers a converted
+   * figure gates on this, so a USD visitor sees the page exactly as before
+   * (which is why the response is remembered for USD too — see the doc above).
+   */
+  isLocalCurrency: boolean
   /** A plan price in the buyer's currency, or `$x` for a USD visitor. */
   formatPrice: (usd: number) => string
   /** Country-driven copy to show before Checkout; `null` when there is none. */
@@ -88,6 +95,7 @@ export function useRegionalPricing(): RegionalPricing {
   return useMemo(
     () => ({
       pricing,
+      isLocalCurrency: !!pricing?.currency?.code && pricing.currency.code !== 'USD',
       formatPrice: (usd: number) => formatRegionalPrice(usd, pricing),
       recurringCardWarning: pricing?.notices?.recurringCardWarning ?? null,
     }),
