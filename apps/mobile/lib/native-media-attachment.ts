@@ -12,7 +12,6 @@
  */
 
 import { getInfoAsync } from "expo-file-system/legacy"
-import { VideoExportPreset } from "expo-image-picker"
 import type {
   ImagePickerAsset,
   MediaType,
@@ -22,35 +21,6 @@ import type { NativePickedAttachment } from "./native-attachment-picker"
 
 /** Photos and videos, on both the library and the camera (SHO-386). */
 export const NATIVE_MEDIA_TYPES: MediaType[] = ["images", "videos"]
-
-/**
- * Without a preset iOS hands over the untouched original: a 20 s 4K HEVC clip
- * is 60–200 MB, over the team-chat ceiling and slow to page through on the
- * phone.
- *
- * 540p H.264 is what measurably clears that ceiling: measured on real iPhone
- * clips with `AVAssetExportPreset960x540` (QA, #2495), a 60 s export is
- * 35.6 MB — 1080p is 77.1 MB and 720p 54.5 MB, both still refused at 50 MB.
- *
- * **iOS only.** Android has no transcode in expo-image-picker (`videoQuality`
- * and `videoExportPreset` are iOS options), so an Android clip still uploads
- * as recorded and a 4K one is still refused by the ceiling.
- */
-export const NATIVE_VIDEO_EXPORT_PRESET = VideoExportPreset.H264_960x540
-
-/**
- * What each iOS preset actually produces for a 60 s clip, in MB — measured on
- * a real 1080p HEVC iPhone recording (QA, #2495), not taken from a bitrate
- * table. Kept beside the preset so the choice can be re-checked against the
- * upload ceiling without a device (see `native-attachment-picker.test.ts`).
- */
-export const NATIVE_VIDEO_EXPORT_MB_PER_MINUTE: Partial<
-  Record<VideoExportPreset, number>
-> = {
-  [VideoExportPreset.H264_1920x1080]: 77.1,
-  [VideoExportPreset.H264_1280x720]: 54.5,
-  [VideoExportPreset.H264_960x540]: 35.6,
-}
 
 export function newAttachmentId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -94,7 +64,12 @@ export function libraryPickerOptions(remaining: number): ImagePickerOptions {
     selectionLimit: remaining,
     quality: 0.92,
     base64: true,
-    videoExportPreset: NATIVE_VIDEO_EXPORT_PRESET,
+    // iOS hands back an iCloud-only asset only when this is on (it applies to
+    // videos with the default Passthrough preset, which is what we ask for).
+    // Without it, picking a video the phone has offloaded — the default
+    // "Optimize iPhone Storage" setting — fails inside the picker with nothing
+    // the person can see (SHO-702).
+    shouldDownloadFromNetwork: true,
   }
 }
 
@@ -104,20 +79,8 @@ export function cameraPickerOptions(): ImagePickerOptions {
     mediaTypes: NATIVE_MEDIA_TYPES,
     quality: 0.92,
     base64: true,
-    videoExportPreset: NATIVE_VIDEO_EXPORT_PRESET,
+    shouldDownloadFromNetwork: true,
   }
-}
-
-/**
- * The same pick without the 1080p export. iOS refuses a preset it cannot
- * apply to a clip (HDR, ProRes, an unusual codec) rather than falling back
- * itself, so the retry asks for the original bytes instead of losing the
- * video (SHO-702).
- */
-export function withPassthroughVideo(
-  options: ImagePickerOptions
-): ImagePickerOptions {
-  return { ...options, videoExportPreset: VideoExportPreset.Passthrough }
 }
 
 function isVideoAsset(asset: ImagePickerAsset): boolean {

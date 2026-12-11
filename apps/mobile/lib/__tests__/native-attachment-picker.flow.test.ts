@@ -23,17 +23,17 @@ interface PickerOptions {
   allowsMultipleSelection?: boolean
   selectionLimit?: number
   base64?: boolean
-  videoExportPreset?: number
+  shouldDownloadFromNetwork?: boolean
 }
 
 let libraryOptions: PickerOptions | null = null
 let cameraOptions: PickerOptions | null = null
-/** Every launch, so a retry after a refused export is visible. */
+/** Every option set the picker was opened with. */
 const libraryLaunches: PickerOptions[] = []
 const cameraLaunches: PickerOptions[] = []
-/** Launch attempts that fail the way iOS fails an unwritable export preset. */
-let libraryRejects = 0
-let cameraRejects = 0
+/** Launch attempts that fail, the way a picker iOS cannot present fails. */
+const libraryRejects = { count: 0, error: new Error("pick failed") }
+const cameraRejects = { count: 0, error: new Error("pick failed") }
 let libraryResult: unknown = { canceled: true, assets: [] }
 let cameraResult: unknown = { canceled: true, assets: [] }
 let cameraGranted = true
@@ -67,18 +67,18 @@ mock.module("expo-image-picker", () => ({
   launchImageLibraryAsync: async (options: PickerOptions) => {
     libraryOptions = options
     libraryLaunches.push(options)
-    if (libraryRejects > 0) {
-      libraryRejects -= 1
-      throw new Error("Unsupported video export preset")
+    if (libraryRejects.count > 0) {
+      libraryRejects.count -= 1
+      throw libraryRejects.error
     }
     return libraryResult
   },
   launchCameraAsync: async (options: PickerOptions) => {
     cameraOptions = options
     cameraLaunches.push(options)
-    if (cameraRejects > 0) {
-      cameraRejects -= 1
-      throw new Error("Unsupported video export preset")
+    if (cameraRejects.count > 0) {
+      cameraRejects.count -= 1
+      throw cameraRejects.error
     }
     return cameraResult
   },
@@ -152,8 +152,8 @@ beforeEach(() => {
   cameraResult = { canceled: true, assets: [] }
   libraryLaunches.length = 0
   cameraLaunches.length = 0
-  libraryRejects = 0
-  cameraRejects = 0
+  libraryRejects.count = 0
+  cameraRejects.count = 0
 })
 
 describe("SHO-386 — the photo library offers and keeps videos", () => {
@@ -262,52 +262,52 @@ describe("SHO-386 — the camera records video too", () => {
   })
 })
 
-describe("SHO-702 — a phone video is exported at 540p so a minute fits the cap", () => {
-  test("the library asks for the 540p export, not the 4K original", async () => {
+describe("SHO-702 — a phone video can be picked, and a failure says why", () => {
+  test("the library asks for images and videos and lets iOS fetch an iCloud asset", async () => {
     runAction("library")
     await settle()
 
-    expect(libraryOptions?.videoExportPreset).toBe(5)
+    expect(libraryOptions?.mediaTypes).toEqual(["images", "videos"])
+    expect(libraryOptions?.shouldDownloadFromNetwork).toBe(true)
   })
 
-  test("the camera asks for the 540p export too", async () => {
+  test("the camera asks for both, and for no forced resolution", async () => {
     runAction("camera")
     await settle()
 
-    expect(cameraOptions?.videoExportPreset).toBe(5)
+    expect(cameraOptions?.mediaTypes).toEqual(["images", "videos"])
+    expect(cameraOptions?.shouldDownloadFromNetwork).toBe(true)
   })
 
-  test("a clip iOS will not export falls back to the original, not an error", async () => {
-    libraryRejects = 1
-    libraryResult = { canceled: false, assets: [VIDEO] }
+  test("a pick that fails tells the person what to try, not the bridge error", async () => {
+    libraryRejects.count = 1
+    libraryRejects.error = new Error(
+      "Calling the 'launchImageLibraryAsync' function has failed → Caused by: FailedToReadVideoSizeException",
+    )
 
     const { files, errors } = runAction("library")
     await settle()
 
-    expect(errors).toEqual([])
-    expect(files).toHaveLength(1)
-    expect(files[0]!.uri).toBe(VIDEO.uri)
-    expect(libraryLaunches).toHaveLength(2)
-    expect(libraryLaunches[0]?.videoExportPreset).toBe(5)
-    expect(libraryLaunches[1]?.videoExportPreset).toBe(0)
+    expect(files).toEqual([])
+    expect(errors).toEqual([
+      "Could not read that file. If it is a video, open it once in Photos so it downloads from iCloud, then try again.",
+    ])
+    expect(libraryLaunches).toHaveLength(1)
   })
 
-  test("a recorded clip falls back the same way", async () => {
-    cameraRejects = 1
-    cameraResult = {
-      canceled: false,
-      assets: [{ ...VIDEO, uri: "file:///var/mobile/tmp/recording.mov", fileName: null }],
-    }
+  test("a missing permission says so", async () => {
+    libraryRejects.count = 1
+    libraryRejects.error = new Error("Missing photo library permission")
 
-    const { files, errors } = runAction("camera")
+    const { errors } = runAction("library")
     await settle()
 
-    expect(errors).toEqual([])
-    expect(files).toHaveLength(1)
-    expect(cameraLaunches.map((o) => o.videoExportPreset)).toEqual([5, 0])
+    expect(errors).toEqual([
+      "Allow photo access in Settings to attach a photo or video.",
+    ])
   })
 
-  test("the exported file's own name and type win over the asset's report", async () => {
+  test("a file whose container differs from the asset's report is named after the file", async () => {
     libraryResult = {
       canceled: false,
       assets: [

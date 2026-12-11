@@ -16,11 +16,18 @@ import { isCloudWorkspace } from './workspace-route'
 
 export type ClientUploadKind = 'team-chat' | 'agent-chat' | 'ide-drop'
 
+/**
+ * The one file ceiling the app enforces, matching the API's
+ * `MAX_ATTACHMENT_BYTES` (SHO-702). Agent chat used to advertise this while the
+ * API enforced 50 MB, so a pick that looked fine failed at upload time.
+ */
+export const CLIENT_ATTACHMENT_LIMIT = 500 * 1024 * 1024
+
 const CLOUD_LIMITS: Record<ClientUploadKind, number> = {
-  /** Team-chat attachments (matches `MAX_CONVERSATION_FILE_BYTES`). */
-  'team-chat': 50 * 1024 * 1024,
-  /** Agent-chat attachments: the paid ceiling (`config/usage-plans`). */
-  'agent-chat': 500 * 1024 * 1024,
+  /** Team-chat attachments (`MAX_ATTACHMENT_BYTES` on the API). */
+  'team-chat': CLIENT_ATTACHMENT_LIMIT,
+  /** Agent-chat attachments: streamed to the runtime, same ceiling. */
+  'agent-chat': CLIENT_ATTACHMENT_LIMIT,
   /** IDE file-tree drop (base64-over-JSON writes). */
   'ide-drop': 25 * 1024 * 1024,
 }

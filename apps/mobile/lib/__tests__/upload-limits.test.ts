@@ -29,7 +29,7 @@ beforeEach(() => {
 
 describe('clientUploadLimit (SHO-627)', () => {
   test('on the web every kind keeps its cloud ceiling', () => {
-    expect(clientUploadLimit('team-chat', 'ws-local')).toBe(50 * MB)
+    expect(clientUploadLimit('team-chat', 'ws-local')).toBe(500 * MB)
     expect(clientUploadLimit('agent-chat', 'ws-local')).toBe(500 * MB)
     expect(clientUploadLimit('ide-drop', 'ws-local')).toBe(25 * MB)
   })
@@ -50,7 +50,7 @@ describe('clientUploadLimit (SHO-627)', () => {
   test('a cloud workspace opened from the desktop keeps the cloud number', () => {
     localMode = true
     cloudIds = new Set(['ws-cloud'])
-    expect(clientUploadLimit('team-chat', 'ws-cloud')).toBe(50 * MB)
+    expect(clientUploadLimit('team-chat', 'ws-cloud')).toBe(500 * MB)
     expect(clientUploadLimit('agent-chat', 'ws-cloud')).toBe(500 * MB)
     expect(clientUploadLimit('ide-drop', 'ws-cloud')).toBe(25 * MB)
     // and a local one next to it still has none

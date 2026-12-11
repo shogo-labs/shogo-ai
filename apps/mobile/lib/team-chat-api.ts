@@ -14,8 +14,7 @@ import { API_URL, createHttpClient } from './api'
 import { authClient } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
-import type { UploadPart } from './upload-part'
-import { clientUploadLimit } from './upload-limits'
+import type { StreamPart, UploadPart } from './upload-part'
 import { routeUrl } from './workspace-route'
 
 export type ConversationKind = 'public' | 'private' | 'dm' | 'group_dm' | 'activity'
@@ -1495,28 +1494,25 @@ export function teamChatApi() {
     },
     async upload(
       id: string,
-      file: UploadPart | File,
+      file: StreamPart | UploadPart | File,
       /** Voice-note metadata: the server can't decode audio, so it comes from the recorder. */
       audio?: { durationMs?: number | null; peaks?: string | null },
-      /** The conversation's workspace, so a cloud workspace keeps the cloud cap. */
-      opts?: { workspaceId?: string | null },
     ): Promise<MessageAttachment> {
-      // Local mode has no upload ceiling (SHO-627), and a multipart part is
-      // buffered by the request parser — so a large file goes up as the raw
-      // request body, which the route pipes straight to disk. A cloud
-      // workspace keeps the multipart path and its cloud cap.
-      const localStream =
-        clientUploadLimit('team-chat', opts?.workspaceId) === undefined && file instanceof File
-      if (localStream) {
+      // A file that still lives on disk goes up as the raw request body: the
+      // route pipes it straight to storage, so a 400 MB video never lands in
+      // the JS heap or in the API's memory. Only inline bytes (a small image, a
+      // voice note) take the buffered multipart route (SHO-702).
+      const stream = await streamBody(file)
+      if (stream) {
         const params = new URLSearchParams({
-          name: (file as File).name || 'file',
-          type: (file as File).type || 'application/octet-stream',
+          name: stream.name || 'file',
+          type: stream.type || 'application/octet-stream',
         })
         if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
         if (audio?.peaks) params.set('peaks', audio.peaks)
         const res = await fetch(`${API_URL}${conv(id)}/attachments?${params.toString()}`, {
           method: 'PUT',
-          body: file as File,
+          body: stream.body,
           credentials: Platform.OS === 'web' ? 'include' : 'omit',
           headers: nativeCookieHeader(),
         })
@@ -1558,6 +1554,31 @@ export function nativeCookieHeader(): Record<string, string> {
   if (Platform.OS === 'web') return {}
   const cookie = (authClient as { getCookie?: () => string | null }).getCookie?.()
   return cookie ? { Cookie: cookie } : {}
+}
+
+/**
+ * The raw body for a streamed upload, or null when the source only exists as
+ * in-memory bytes (which must go multipart).
+ *
+ * A `StreamPart` is a file still on disk; a browser `File` is a Blob the
+ * browser reads from disk as the request goes out. Neither puts the bytes in
+ * this process (SHO-702).
+ */
+async function streamBody(
+  source: StreamPart | UploadPart | File,
+): Promise<{ name: string; type: string; body: Blob } | null> {
+  if (typeof (source as StreamPart).body === 'function') {
+    const part = source as StreamPart
+    return { name: part.name, type: part.type, body: await part.body() }
+  }
+  if (typeof (source as UploadPart).bytes === 'function') return null
+  const file = source as File
+  if (typeof (file as Blob).arrayBuffer !== 'function') return null
+  return {
+    name: file.name || 'file',
+    type: file.type || 'application/octet-stream',
+    body: file,
+  }
 }
 
 export class HuddleNotesError extends Error {

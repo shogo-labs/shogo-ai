@@ -34,17 +34,12 @@ mock.module("expo-file-system/legacy", () => ({
 
 const {
   NATIVE_MEDIA_TYPES,
-  NATIVE_VIDEO_EXPORT_MB_PER_MINUTE,
-  NATIVE_VIDEO_EXPORT_PRESET,
   attachmentFromAsset,
   cameraPickerOptions,
   libraryPickerOptions,
   mimeFromName,
-  withPassthroughVideo,
 } = await import("../native-media-attachment")
 
-const { VideoExportPreset } = await import("expo-image-picker")
-const { clientUploadLimit } = await import("../upload-limits")
 
 type Asset = Parameters<typeof attachmentFromAsset>[0]
 
@@ -92,40 +87,25 @@ describe("SHO-386 — pickers ask for photos and videos", () => {
   })
 })
 
-describe("SHO-702 — videos are exported small enough to attach", () => {
-  test("both pickers ask for the chosen 540p H.264 export", () => {
-    expect(NATIVE_VIDEO_EXPORT_PRESET).toBe(VideoExportPreset.H264_960x540)
-    expect(libraryPickerOptions(2).videoExportPreset).toBe(
-      NATIVE_VIDEO_EXPORT_PRESET
-    )
-    expect(cameraPickerOptions().videoExportPreset).toBe(
-      NATIVE_VIDEO_EXPORT_PRESET
-    )
+describe("SHO-702 — a phone video can be picked at all", () => {
+  test("both pickers ask iOS to download an asset it has offloaded to iCloud", () => {
+    // The default "Optimize iPhone Storage" keeps the original in iCloud; with
+    // this off, choosing such a video fails inside the picker and the person
+    // sees nothing happen.
+    expect(libraryPickerOptions(2).shouldDownloadFromNetwork).toBe(true)
+    expect(cameraPickerOptions().shouldDownloadFromNetwork).toBe(true)
   })
 
-  test("the fallback keeps every other option and drops only the export", () => {
-    const options = libraryPickerOptions(3)
-    const fallback = withPassthroughVideo(options)
-
-    expect(fallback.videoExportPreset).toBe(VideoExportPreset.Passthrough)
-    expect(fallback.mediaTypes).toEqual(options.mediaTypes)
-    expect(fallback.selectionLimit).toBe(3)
-    expect(options.videoExportPreset).toBe(NATIVE_VIDEO_EXPORT_PRESET)
+  test("no resolution is forced on the file: it goes up as recorded", () => {
+    expect(libraryPickerOptions(1).videoExportPreset).toBeUndefined()
+    expect(cameraPickerOptions().videoExportPreset).toBeUndefined()
   })
 
-  /**
-   * The preset is a resolution, not a promise about bytes: 1080p measured
-   * 77 MB and 720p 54.5 MB for the same 60 s clip (QA, #2495), so the only
-   * guard that stops a silent re-break is the export's real size against the
-   * ceiling the composer enforces. A new preset needs a fresh measurement.
-   */
-  test("a minute of exported video measurably fits the team-chat ceiling", () => {
-    const cap = clientUploadLimit("team-chat")
-    expect(cap).toBe(50 * 1024 * 1024)
-
-    const mbPerMinute = NATIVE_VIDEO_EXPORT_MB_PER_MINUTE[NATIVE_VIDEO_EXPORT_PRESET]
-    expect(mbPerMinute).toBeGreaterThan(0)
-    expect(mbPerMinute! * 1024 * 1024).toBeLessThan(cap!)
+  test("the app's ceiling is the 500 MB the API enforces", async () => {
+    const { CLIENT_ATTACHMENT_LIMIT, clientUploadLimit } = await import("../upload-limits")
+    expect(CLIENT_ATTACHMENT_LIMIT).toBe(500 * 1024 * 1024)
+    expect(clientUploadLimit("team-chat")).toBe(CLIENT_ATTACHMENT_LIMIT)
+    expect(clientUploadLimit("agent-chat")).toBe(CLIENT_ATTACHMENT_LIMIT)
   })
 })
 
