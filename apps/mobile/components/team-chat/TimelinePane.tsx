@@ -18,6 +18,7 @@ import { useComposerColumnStyle } from '../chat/composer/useComposerColumnStyle'
 import { ACTIVITY_CHANNEL_FILTERS, EMPTY_ACTIVITY_FILTER, isActivityFilterActive, matchesActivityFilters, type ActivityFilterState } from '../../lib/activity-channel-filters'
 import { TIMELINE_SOFT_LIMIT, useChannelDirectory, useConversationList, useConversationTimeline, useMarkReadWhileVisible, useTypingUsers, type SendInput } from '../../hooks/useTeamChat'
 import { requestEditMessage } from '../../hooks/useChatShortcuts'
+import { ThreadPinButton } from './ThreadPinButton'
 import { openConversationTarget, threadCrumbs } from '../../lib/team-chat-nav'
 import { composerAutofocusesOnOpen } from '../../lib/composer-autofocus'
 import { nonMemberMentionIds } from '../../lib/team-chat-mention-nudge'
@@ -225,6 +226,7 @@ export function TimelinePane(props: TimelinePaneProps) {
   const [activityFilter, setActivityFilter] = useState<ActivityFilterState>(EMPTY_ACTIVITY_FILTER)
   const timeline = useConversationTimeline(workspaceId, conversation.id, threadRootId)
   const typing = useTypingUsers(workspaceId, conversation.id, threadRootId)
+  const threadPinButton = threadRootId ? <ThreadPinButton workspaceId={workspaceId} threadRootId={threadRootId} /> : null
   const mailbox = useMailboxForConversation(workspaceId, conversation.id)
   const rootEmail = useMemo(() => {
     if (!threadRootId) return null
@@ -823,6 +825,7 @@ export function TimelinePane(props: TimelinePaneProps) {
             title={crumbs[crumbs.length - 1]?.label ?? 'Thread'}
             subtitle={crumbs[0]?.label}
           >
+            {threadPinButton}
             {mailThreadActions}
           </PhoneScreenHeader>
         ) : null}
@@ -873,6 +876,7 @@ export function TimelinePane(props: TimelinePaneProps) {
               onPress: c.up ? props.onClose : undefined,
             }))}
           />
+          {threadPinButton}
           {props.onClose && (
             <Pressable onPress={props.onClose} accessibilityLabel="Close thread" className="rounded-md p-1.5 active:bg-muted hover:bg-muted">
               <X size={16} className="text-muted-foreground" />

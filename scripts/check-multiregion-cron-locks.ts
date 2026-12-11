@@ -1194,6 +1194,11 @@ const ACCEPTED_UNIQUE_KEYS: UniqueKeyRule[] = [
     reason: 'Save toggle by the saving user only under /api/conversation-messages/:id/save; create-or-ignore / delete.',
   },
   {
+    key: 'ThreadSidebarPin.(threadRootId,userId)',
+    category: 'single_tenant_upsert',
+    reason: 'Pin toggle by the pinning user only under /api/conversation-messages/:messageId/thread-pin; create-or-ignore / delete, same shape as SavedMessage.',
+  },
+  {
     key: 'UserGroup.(handle,workspaceId)',
     category: 'request_scoped',
     reason: 'Group create under /api/workspaces/:workspaceId/user-groups (home region) rejects a taken handle.',

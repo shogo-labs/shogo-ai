@@ -90,6 +90,7 @@ export const WORKSPACE_EXPORT_MANIFEST: Record<string, ModelManifestEntry> = {
   ConversationVote: { decision: 'include', reason: 'Poll and Q&A votes in a channel or huddle thread.', scope: { kind: 'parent', field: 'messageId', parent: 'ConversationMessage' } },
   ScheduledMessage: { decision: 'include', reason: 'Messages queued for later delivery.', scope: { kind: 'parent', field: 'conversationId', parent: 'Conversation' } },
   SavedMessage: { decision: 'include', reason: 'Messages a member saved.', scope: { kind: 'parent', field: 'messageId', parent: 'ConversationMessage' } },
+  ThreadSidebarPin: { decision: 'include', reason: 'Threads a member pinned to their own sidebar.', scope: { kind: 'parent', field: 'threadRootId', parent: 'ConversationMessage' } },
   Huddle: { decision: 'include', reason: 'Huddles started in a conversation.', scope: { kind: 'parent', field: 'conversationId', parent: 'Conversation' } },
   HuddleParticipant: { decision: 'include', reason: 'Who joined each huddle.', scope: { kind: 'parent', field: 'huddleId', parent: 'Huddle' } },
   HuddleInvite: { decision: 'include', reason: 'Who was rung into each huddle, and whether they came.', scope: { kind: 'parent', field: 'huddleId', parent: 'Huddle' } },
