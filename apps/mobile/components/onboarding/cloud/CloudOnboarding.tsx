@@ -403,6 +403,9 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
           params: {
             chatSessionId: createdSessionId.current,
             initialMessage: buildBuildBriefMessage(prompt),
+            // The build brief is the app's words, not the person's: their first
+            // typed message is what sends `Activated` (SHO-708).
+            initialMessageOrigin: 'auto',
           },
         } as any)
         return

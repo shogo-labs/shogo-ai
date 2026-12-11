@@ -84,10 +84,18 @@ describe('AC2: StartTrial for a $0 trial checkout', () => {
 describe('AC3: Activated is hooked at the one chat-turn insert point', () => {
   test('the insert point fires it, not the routes', () => {
     const insertPoint = read('../../services/chat-user-message.ts')
-    expect(insertPoint).toContain('reportActivatedConversion(')
+    // The hook was renamed to `reportTurnConversions` when SHO-708 added
+    // `Engaged` / `Returned` beside `Activated`; the wiring contract is the same.
+    expect(insertPoint).toContain('reportTurnConversions(')
     for (const route of ['../../routes/project-chat.ts', '../../routes/workspace-chat.ts']) {
       expect(read(route)).not.toContain('reportActivatedConversion(')
+      expect(read(route)).not.toContain('reportTurnConversions(')
     }
+    // One module owns all three, and it is the one the insert point imports.
+    const reporters = read('../turn-conversions.ts')
+    expect(reporters).toContain('reportActivatedConversion(')
+    expect(reporters).toContain('reportEngagedConversion(')
+    expect(reporters).toContain('reportReturnedConversion(')
   })
 
   test('the route hands over the person and the request, so nothing is re-derived', () => {

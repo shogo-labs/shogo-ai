@@ -32,9 +32,15 @@ export interface ConversionWeek {
   /** Subscriptions whose first real payment landed. */
   newPaidSubscriptions: number
   newPaidSubscriptionsWithFbc: number
-  /** First agent turns within 72h of sign-up (the `Activated` event). */
+  /** First typed messages within 72h of sign-up (the `Activated` event). */
   activatedUsers: number
   activatedUsersWithFbc: number
+  /** 5th typed message inside 24h (the `Engaged` event, SHO-708). */
+  engagedUsers: number
+  engagedUsersWithFbc: number
+  /** Typed message 20h–7d after sign-up (the `Returned` event, SHO-708). */
+  returnedUsers: number
+  returnedUsersWithFbc: number
 }
 
 /** One dated fact, with the click id we hold for that person (if any). */
@@ -49,6 +55,10 @@ export interface ReconciliationRows {
   trials: DatedFact[]
   paidSubscriptions: DatedFact[]
   activations: DatedFact[]
+  /** Rows claiming `engagedAt` (SHO-708). Optional so older callers still build. */
+  engaged?: DatedFact[]
+  /** Rows claiming `returnedAt` (SHO-708). */
+  returned?: DatedFact[]
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -103,13 +113,31 @@ export function buildWeeklyConversions(
       newPaidSubscriptionsWithFbc: 0,
       activatedUsers: 0,
       activatedUsersWithFbc: 0,
+      engagedUsers: 0,
+      engagedUsersWithFbc: 0,
+      returnedUsers: 0,
+      returnedUsersWithFbc: 0,
     })
   }
 
   const add = (
     facts: DatedFact[],
-    count: 'newUsers' | 'signups' | 'newTrials' | 'newPaidSubscriptions' | 'activatedUsers',
-    withFbc: 'newUsersWithFbc' | 'signupsWithFbc' | 'newTrialsWithFbc' | 'newPaidSubscriptionsWithFbc' | 'activatedUsersWithFbc',
+    count:
+      | 'newUsers'
+      | 'signups'
+      | 'newTrials'
+      | 'newPaidSubscriptions'
+      | 'activatedUsers'
+      | 'engagedUsers'
+      | 'returnedUsers',
+    withFbc:
+      | 'newUsersWithFbc'
+      | 'signupsWithFbc'
+      | 'newTrialsWithFbc'
+      | 'newPaidSubscriptionsWithFbc'
+      | 'activatedUsersWithFbc'
+      | 'engagedUsersWithFbc'
+      | 'returnedUsersWithFbc',
   ) => {
     for (const fact of facts) {
       const bucket = buckets.get(weekKey(fact.at))
@@ -124,6 +152,8 @@ export function buildWeeklyConversions(
   add(rows.trials, 'newTrials', 'newTrialsWithFbc')
   add(rows.paidSubscriptions, 'newPaidSubscriptions', 'newPaidSubscriptionsWithFbc')
   add(rows.activations, 'activatedUsers', 'activatedUsersWithFbc')
+  add(rows.engaged ?? [], 'engagedUsers', 'engagedUsersWithFbc')
+  add(rows.returned ?? [], 'returnedUsers', 'returnedUsersWithFbc')
 
   return order.map((key) => buckets.get(key) as ConversionWeek)
 }
