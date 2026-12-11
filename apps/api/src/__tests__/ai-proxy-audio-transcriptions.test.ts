@@ -37,7 +37,7 @@ mock.module('../lib/prisma', () => ({
 mock.module('../services/billing.service', () => ({
   hasBalance: async () => hasBalanceResult,
   checkUsageBalance: async () => ({ ok: hasBalanceResult }),
-  usageLimitErrorPayload: () => ({ message: 'Usage limit reached.', code: 'usage_limit_reached' }),
+  usageLimitErrorPayload: () => ({ message: 'Usage limit reached.', code: 'usage_limit_reached', status: 402 }),
   consumeUsage: async (args: any) => {
     consumeUsageCalls.push(args)
     return { success: true, remainingIncludedUsd: 99 }

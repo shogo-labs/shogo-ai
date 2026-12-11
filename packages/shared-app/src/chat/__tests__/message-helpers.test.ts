@@ -41,6 +41,16 @@ describe('parseUsageLimitError', () => {
     })
   })
 
+  it('reads the 403 a banned account gets on every path (SHO-713)', () => {
+    expect(parseUsageLimitError(JSON.stringify({ error: { code: 'account_banned' } }))).toEqual({
+      code: 'account_banned',
+    })
+    // The copy points at support: nothing in the app lifts a ban.
+    expect(ERROR_CODE_MESSAGES.account_banned).toContain('suspended')
+    expect(ERROR_CODE_MESSAGES.account_banned).toContain('support@shogo.ai')
+    expect(fillErrorCodeMessage('account_banned')).toBe(ERROR_CODE_MESSAGES.account_banned)
+  })
+
   it('ignores other errors and non-JSON text', () => {
     expect(parseUsageLimitError('{"error":{"code":"pod_unavailable"}}')).toBeNull()
     expect(parseUsageLimitError('usage_limit_reached')).toBeNull()

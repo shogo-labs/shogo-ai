@@ -231,3 +231,59 @@ export class SignupTrustHoldError extends HTTPException {
     this.hold = hold
   }
 }
+
+/** Every code a hold carries; the 403 body's `code` is one of these. */
+export function isSignupTrustHoldCode(value: unknown): value is SignupTrustHold {
+  return (
+    value === 'email_verification_required' ||
+    value === 'account_review_required' ||
+    value === 'account_banned'
+  )
+}
+
+/**
+ * Is this error a trust-hold refusal, whichever module instance produced it?
+ *
+ * Same reason as `isNotInHomeRegion`: the WebSocket bridges and several routes
+ * import this module lazily inside their catch blocks, so a second copy of the
+ * module makes `instanceof` silently false and the hold falls back to a 5xx —
+ * the bug this card fixes. Match the `hold` field, or the documented 403 body
+ * shape, too.
+ */
+export function isSignupTrustHold(err: unknown): err is SignupTrustHoldError & { hold: SignupTrustHold } {
+  if (err instanceof SignupTrustHoldError) return true
+  if (!err || typeof err !== 'object') return false
+  const e = err as { hold?: unknown; status?: unknown; code?: unknown; message?: unknown }
+  if (isSignupTrustHoldCode(e.hold)) return true
+  // A hold built in another module copy still lands its 403 body as `status`.
+  if (e.status === 403 && isSignupTrustHoldCode(e.code)) return true
+  return false
+}
+
+/**
+ * The hold an error carries, or `null`. Reads the `hold` field and, for an
+ * error from another module copy, `error.code` (which `signupTrustHoldPayload`
+ * sets to the hold itself).
+ */
+export function signupTrustHoldOf(err: unknown): SignupTrustHold | null {
+  if (!isSignupTrustHold(err)) return null
+  const e = err as { hold?: unknown; code?: unknown }
+  if (isSignupTrustHoldCode(e.hold)) return e.hold
+  if (isSignupTrustHoldCode(e.code)) return e.code
+  return null
+}
+
+/**
+ * The 403 every catch site answers a held request with, or `null` when the
+ * error is not a hold. One call keeps a caught hold from being re-wrapped into
+ * a 500/502/503 (SHO-713): the WS bridges use it before their bare
+ * `503 Runtime unavailable`, routes return it straight from the catch.
+ */
+export function signupTrustHoldResponse(err: unknown): Response | null {
+  const hold = signupTrustHoldOf(err)
+  if (!hold) return null
+  return Response.json(signupTrustHoldPayload(hold), {
+    status: 403,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}

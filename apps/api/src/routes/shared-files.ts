@@ -13,6 +13,7 @@ import { isInlinePreviewContentType } from '../lib/shared-file-disposition'
 import { importCloudModule } from '../lib/cloud-import'
 import { isMetalEnabled } from '../lib/metal-eligibility'
 import { runtimeFetch } from '../lib/runtime-fetch'
+import { signupTrustHoldResponse } from '../lib/signup-trust'
 
 // Kept short: a long in-request retry holds an API slot per download, and a
 // pileup of those under cold starts is what OOM-killed API pods before (see
@@ -340,6 +341,10 @@ export function sharedFileRoutes(deps: SharedFileRouteDeps = {}): Hono {
           lastFailure = `runtime ${upstream.status}`
         } catch (error: any) {
           if (c.req.raw.signal?.aborted) return new Response(null, { status: 499 })
+          // A banned owner is a refusal, not a runtime outage (SHO-713): a 403
+          // the client can act on beats a retried 503.
+          const holdResponse = signupTrustHoldResponse(error)
+          if (holdResponse) return holdResponse
           lastFailure = error?.message || String(error)
         }
       }

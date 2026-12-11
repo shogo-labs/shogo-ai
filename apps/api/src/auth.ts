@@ -29,7 +29,7 @@ import { E2E_BOOTSTRAP_HEADER, isE2eBootstrapRequest } from "./lib/e2e-bootstrap
 import { isBlockedEmailDomain } from "./services/signup-risk-scoring"
 import { DEVICE_ID_COOKIE, readDeviceId } from "./services/signup-risk.service"
 import { checkSignupRateLimit, checkVerificationEmailRateLimit } from "./lib/signup-rate-limit"
-import { invalidateSignupTrustHold, getSignupTrustHold } from "./lib/signup-trust"
+import { invalidateSignupTrustHold, getSignupTrustHold, SIGNUP_TRUST_MESSAGES } from "./lib/signup-trust"
 import { getSharedRedis } from "./lib/tunnel-redis"
 
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
@@ -852,9 +852,11 @@ export const auth = betterAuth({
               select: { bannedAt: true },
             })
             if (user?.bannedAt) {
+              // The shared code + message (SHO-713): Better Auth needs its own
+              // error class, but the body must match every other ban surface.
               throw new APIError('FORBIDDEN', {
-                code: 'ACCOUNT_SUSPENDED',
-                message: 'Account suspended. Contact support@shogo.ai.',
+                code: 'account_banned',
+                message: SIGNUP_TRUST_MESSAGES.account_banned,
               })
             }
           }

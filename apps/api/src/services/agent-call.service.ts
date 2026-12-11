@@ -29,6 +29,7 @@ import { linkAgentCallSession, putAgentCall, startAgentCallHeartbeat, type Agent
 import { noteInflightCall } from '../lib/runtime/inflight-calls'
 import { runtimeFetch } from '../lib/runtime-fetch'
 import type { TrackedStreamResult } from '../routes/project-chat'
+import { signupTrustHoldOf, signupTrustHoldPayload } from '../lib/signup-trust'
 
 export { runChatSessionId } from '@shogo/shared-runtime/project-call-chat'
 
@@ -546,6 +547,9 @@ async function resolveCalleeRuntime(projectId: string): Promise<CalleeRuntime> {
     if (resolution.kind === 'tunnel') return { kind: 'tunnel' }
     return { kind: 'url', url: resolution.url }
   } catch (err: any) {
+    // A banned workspace owner is a refusal, not a dead target (SHO-713).
+    const hold = signupTrustHoldOf(err)
+    if (hold) return { kind: 'error', outcome: { status: 403, body: signupTrustHoldPayload(hold) } }
     return {
       kind: 'error',
       outcome: { status: 502, body: { error: { code: 'agent_call_failed', message: err?.message ?? 'Failed to reach the target runtime' } } },
@@ -969,6 +973,8 @@ async function wakeRemoteTarget(projectId: string, logTag: string): Promise<{ ur
         },
       }
     }
+    const hold = signupTrustHoldOf(err)
+    if (hold) return { status: 403, body: signupTrustHoldPayload(hold) }
     console.warn(`[${logTag}] could not resolve runtime for ${projectId}: ${err?.message ?? err}`)
     return {
       status: 502,

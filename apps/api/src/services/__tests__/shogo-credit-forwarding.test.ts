@@ -175,7 +175,14 @@ mock.module('../signup-risk.service', () => ({
     }
   },
 }))
-mock.module('../../lib/signup-trust', () => ({ invalidateSignupTrustHold: () => {} }))
+mock.module('../../lib/signup-trust', () => ({
+  invalidateSignupTrustHold: () => {},
+  SIGNUP_TRUST_MESSAGES: {
+    email_verification_required: 'Verify your email to start using AI.',
+    account_review_required: 'Your account is under review.',
+    account_banned: 'Account suspended. Contact support@shogo.ai.',
+  },
+}))
 
 const credit = await import('../signup-credit.service')
 const { CREDIT_DECISIONS } = credit

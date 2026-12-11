@@ -92,7 +92,7 @@ mock.module('../lib/prisma', () => ({
 mock.module('../services/billing.service', () => ({
   SYSTEM_WORKSPACE_ID: 'system',
   checkUsageBalance: async () => ({ ok: true }),
-  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit' }),
+  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit', status: reason === 'account_banned' ? 403 : 402 }),
   hasAdvancedModelAccess: async () => true,
   hasBalance: async () => true,
   hasPaidSubscription: async () => true,

@@ -228,7 +228,7 @@ import { learnSiteOrigin } from './lib/learn-token'
 import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
 import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
 import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
-import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
+import { getBillingWorkspaceTrustHold, signupTrustHoldResponse } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
 import {
   WORKSPACE_BUDGET_SETTING_KEY,
@@ -12728,6 +12728,13 @@ export default {
             console.warn(`[TerminalProxy] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
             return runtimeNotInHomeRegionUpgradeResponse(err)
           }
+          // A banned owner is a refusal, not an outage (SHO-713): 403
+          // `account_banned`, so the client shows the suspension and stops.
+          const holdResponse = signupTrustHoldResponse(err)
+          if (holdResponse) {
+            console.warn(`[TerminalProxy] WS refused: ${err?.message ?? err}`)
+            return holdResponse
+          }
           console.error('[TerminalProxy] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -12775,6 +12782,11 @@ export default {
             console.warn(`[PortTunnel] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
             return runtimeNotInHomeRegionUpgradeResponse(err)
           }
+          const holdResponse = signupTrustHoldResponse(err)
+          if (holdResponse) {
+            console.warn(`[PortTunnel] WS refused: ${err?.message ?? err}`)
+            return holdResponse
+          }
           console.error('[PortTunnel] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -12818,6 +12830,11 @@ export default {
           if (isNotInHomeRegion(err)) {
             console.warn(`[preview/port-ws] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
             return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
+          const holdResponse = signupTrustHoldResponse(err)
+          if (holdResponse) {
+            console.warn(`[preview/port-ws] WS refused: ${err?.message ?? err}`)
+            return holdResponse
           }
           console.error('[preview/port-ws] runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })

@@ -31,7 +31,7 @@ export interface RuntimeWorkspaceFile {
 
 export type RuntimeCallResult<T> =
   | { ok: true; value: T }
-  | { ok: false; status: 502 | 503 | 501; code: string; message: string }
+  | { ok: false; status: 403 | 502 | 503 | 501; code: string; message: string }
 
 /** Cold starts take a while; the resolver has usually booted the pod already. */
 const RUNTIME_TIMEOUT_MS = 120_000

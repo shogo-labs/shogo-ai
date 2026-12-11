@@ -27,7 +27,7 @@ import { withWorkspaceSpawnLease } from './runtime/workspace-spawn-lease'
 import { workspaceRuntimeMembers } from './runtime/workspace-runtime-members'
 import { isMetalEnabled as defaultIsMetalEnabled } from './metal-eligibility'
 import { metrics } from '@opentelemetry/api'
-import { getBillingWorkspaceTrustHold } from './signup-trust'
+import { getBillingWorkspaceTrustHold, SignupTrustHoldError } from './signup-trust'
 import { workspaceRuntimeKey } from './runtime-key'
 
 const spawnLeaseWait = metrics.getMeter('shogo-metal-pool').createHistogram('metal.wake_phase_ms', {
@@ -265,11 +265,15 @@ export async function resolveWorkspaceRuntimeUrl(
   if (!workspaceId) {
     throw new Error('[WorkspaceRuntime] resolveWorkspaceRuntimeUrl: workspaceId is required')
   }
-  // Refuse to wake a runtime whose workspace owner is banned.
+  // Refuse to wake a runtime whose workspace owner is banned (SHO-713). A ban
+  // is a known, expected state: throw the shared hold so every route that
+  // resolves a runtime answers 403 `account_banned` instead of a 500 from
+  // `app.onError` (and a 503 from the WS bridges).
   if (process.env.SHOGO_LOCAL_MODE !== 'true') {
     const hold = await getBillingWorkspaceTrustHold(workspaceId)
     if (hold === 'account_banned') {
-      throw new Error(`[WorkspaceRuntime] workspace ${workspaceId} is owned by a banned account`)
+      console.warn(`[WorkspaceRuntime] workspace ${workspaceId} is owned by a banned account; refusing to resolve its runtime`)
+      throw new SignupTrustHoldError(hold)
     }
   }
   // Cloud runtimes are region-local: never boot or claim one outside the

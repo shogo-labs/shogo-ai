@@ -33,6 +33,7 @@ import type { IRuntimeManager } from './runtime/types'
 import { resolveProjectPodUrl, type ResolvePodUrlOpts } from './resolve-pod-url'
 import { prisma } from './prisma'
 import { isTunnelConnectedAnywhere } from './tunnel-redis'
+import { signupTrustHoldOf, signupTrustHoldPayload } from './signup-trust'
 
 /** Cached project routing fields needed by the resolver. */
 export interface ProjectRoutingRecord {
@@ -51,7 +52,7 @@ export type AgentProxyResolution =
       /** Surfaced so the relay layer can update lastUsedAt / log. */
       projectId: string
     }
-  | { ok: false; status: 502 | 503; body: { error: { code: string; message: string } } }
+  | { ok: false; status: 403 | 502 | 503; body: { error: { code: string; message: string } } }
 
 export interface AgentProxyResolverDeps {
   /** Override the pod helper for tests. Defaults to the production one. */
@@ -183,6 +184,10 @@ export async function resolveAgentProxyPodUrl(
     })
     return { ok: true, kind: 'pod', url: res.url, runtimeKey: res.runtimeKey }
   } catch (err: any) {
+    // A banned workspace owner is a refusal, not a pod failure (SHO-713): pass
+    // the shared 403 body through instead of wrapping it as 502/503.
+    const hold = signupTrustHoldOf(err)
+    if (hold) return { ok: false, status: 403, body: signupTrustHoldPayload(hold) }
     if (isKubernetes()) {
       console.error(`[${logTag}] K8s pod resolution error:`, err)
       return { ok: false, status: 502, body: { error: { code: 'proxy_error', message: err.message || 'Failed to resolve agent pod' } } }
