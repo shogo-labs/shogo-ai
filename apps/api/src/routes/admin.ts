@@ -118,6 +118,7 @@ export function adminRoutes(): Hono {
   // Marketing-only analytics endpoints.
   for (const p of [
     '/analytics/funnel',
+    '/analytics/first-72h-cohorts',
     '/analytics/user-activity',
     '/analytics/template-engagement',
     '/analytics/source-breakdown',
@@ -777,6 +778,47 @@ export function adminRoutes(): Hono {
       return c.json({ ok: true, data })
     } catch (error: any) {
       console.error('[Admin] Funnel error:', error)
+      return c.json({ error: { code: 'analytics_failed', message: error.message } }, 500)
+    }
+  })
+
+  // --------------------------------------------------------------------------
+  // First-72-hours cohorts (SHO-703)
+  // --------------------------------------------------------------------------
+
+  /**
+   * GET /analytics/first-72h-cohorts?period=90d&excludeInternal=true&inactiveDays=14
+   *
+   * What paying, churned and active-free signups did inside their first 72h —
+   * aggregates only, so the ads agent can target the behaviour that predicts
+   * conversion without ever seeing an email, id or name. `analytics:read`
+   * passes the marketing gate (`ai:read` does not).
+   */
+  router.get('/analytics/first-72h-cohorts', async (c) => {
+    const url = new URL(c.req.url)
+
+    const rawPeriod = url.searchParams.get('period') ?? '90d'
+    if (!analytics.isAnalyticsPeriod(rawPeriod)) {
+      return c.json({ error: { code: 'invalid_period', message: `period must be one of ${analytics.ANALYTICS_PERIODS.join(', ')}` } }, 400)
+    }
+
+    const rawInactiveDays = url.searchParams.get('inactiveDays') ?? '14'
+    const inactiveDays = Number(rawInactiveDays)
+    if (!/^\d+$/.test(rawInactiveDays) || inactiveDays < 1 || inactiveDays > 90) {
+      return c.json({ error: { code: 'invalid_inactive_days', message: 'inactiveDays must be an integer from 1 to 90' } }, 400)
+    }
+
+    const excludeInternal = url.searchParams.get('excludeInternal') !== 'false'
+
+    try {
+      const data = await cachedAnalytics(
+        'first-72h-cohorts',
+        `period=${rawPeriod}&excludeInternal=${excludeInternal}&inactiveDays=${inactiveDays}`,
+        () => analytics.getFirst72hCohorts(rawPeriod, { excludeInternal, inactiveDays }),
+      )
+      return c.json({ ok: true, data })
+    } catch (error: any) {
+      console.error('[Admin] First-72h cohorts error:', error)
       return c.json({ error: { code: 'analytics_failed', message: error.message } }, 500)
     }
   })

@@ -38,6 +38,7 @@ const {
   getTemplateEngagement,
   getChatConversations,
   getGrowthTimeSeries,
+  getFirst72hCohorts,
 } = await import('../services/analytics.service')
 
 beforeEach(() => {
@@ -94,6 +95,19 @@ describe('analytics.service.ts — Postgres dialect branches (SHOGO_LOCAL_MODE u
     // The users bucket is aliased so the shared internal-account filter applies.
     const usersSql = captured.find((sql) => sql.includes('FROM "users"')) ?? ''
     expect(usersSql).toContain('NOT ILIKE')
+  })
+
+  test('getFirst72hCohorts emits the Postgres dialect: EXTRACT(EPOCH …), $n params, one statement', async () => {
+    await getFirst72hCohorts('90d', { asOf: new Date('2026-12-01T00:00:00Z') })
+    expect(captured.length).toBe(1)
+    const q = captured[0] ?? ''
+    // Dialect-distinctive: the shared secondsBetween/floorDays helpers.
+    expect(q).toContain('EXTRACT(EPOCH FROM')
+    expect(q).not.toContain('julianday')
+    expect(q).toContain('$1')
+    // The typed-message attribution is shared with the funnel, not copied.
+    expect(q).toContain("cm.\"agent\" = 'technical'")
+    expect(q).toContain('WITH real_users')
   })
 
 })
