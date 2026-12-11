@@ -197,7 +197,7 @@ describe('checkout session params', () => {
 
   test('3DS on every card, wallets left on', () => {
     const p = build()
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
     expect(p.payment_method_types).toBeUndefined()
   })
 

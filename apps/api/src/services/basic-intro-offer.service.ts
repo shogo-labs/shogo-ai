@@ -217,9 +217,9 @@ export function introDisclosure(plan: BasicIntroPlan): string {
  * No trial, whatever the client sends: the offer *is* the low-risk entry.
  * `payment_method_types` is deliberately left unset so Checkout shows the
  * dynamic methods (cards, Link, Apple Pay, Google Pay) — the in-app browsers
- * these ads open in convert better with wallets — while 3DS is still requested
- * on every card payment, because a cheap first charge is what card testers
- * look for.
+ * these ads open in convert better with wallets — while 3DS stays on for the
+ * cards Stripe considers risky (`automatic`, SHO-709; it was forced on every
+ * card under SHO-409).
  */
 export function buildBasicIntroCheckoutParams(
   input: BasicIntroCheckoutInput,
@@ -238,7 +238,7 @@ export function buildBasicIntroCheckoutParams(
           ...(input.customerCreation ? { customer_creation: input.customerCreation } : {}),
         }),
     ...(input.referralId ? { client_reference_id: input.referralId } : {}),
-    payment_method_options: { card: { request_three_d_secure: 'any' } },
+    payment_method_options: { card: { request_three_d_secure: 'automatic' } },
     after_expiration: { recovery: { enabled: true } },
     metadata,
     subscription_data: { metadata: { ...metadata } },

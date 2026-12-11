@@ -71,7 +71,7 @@ describe('AC1 checkout session params', () => {
   test('cards only, with 3DS requested on every payment', () => {
     const p = params()
     expect(p.payment_method_types).toEqual(['card'])
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 
   test('the offer metadata lands on the session and on the subscription', () => {

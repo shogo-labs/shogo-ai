@@ -252,7 +252,7 @@ import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
 import { checkoutAttributionMetadata } from './lib/signup-attribution'
 import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent } from './lib/product-events'
-import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { buildCheckoutConversionEvents, buildInitiateCheckoutEvent, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
 import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
@@ -332,6 +332,7 @@ const SUPPORTED_CURRENCIES: any = cloud.SUPPORTED_CURRENCIES ?? []
 const getExchangeRates: any = cloud.getExchangeRates ?? (async () => ({}))
 const convertPrice: any = cloud.convertPrice ?? ((value: unknown) => value)
 const buildRegionalPlans: any = cloud.buildRegionalPlans ?? (() => [])
+const regionalNotices: any = cloud.regionalNotices ?? (() => ({ recurringCardWarning: null }))
 const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {})
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
@@ -8557,6 +8558,39 @@ function trialSeatLimitResponse(c: any) {
   }, 400)
 }
 
+/**
+ * Server-side `InitiateCheckout` for a Checkout session this request just
+ * created (SHO-709).
+ *
+ * Fired here rather than in the webhook because the funnel starts the moment
+ * Checkout opens — most sessions never reach `checkout.session.completed`. The
+ * id is the session id, the same one the browser pixel uses, so Meta counts one
+ * checkout instead of two; a refused or failed session never gets this far.
+ *
+ * Best-effort: a conversion must never fail a checkout, so every error is
+ * logged and swallowed. EEA/UK/CH buyers without ad consent are skipped, like
+ * every other server conversion (SHO-635).
+ */
+async function reportInitiateCheckout(
+  session: { id: string; created?: number | null; metadata?: Record<string, string | null> | null; customer_details?: { email?: string | null } | null },
+  email?: string | null,
+): Promise<void> {
+  if (!isMetaCapiConfigured()) return
+  try {
+    const userId = session.metadata?.userId ?? null
+    const attribution = userId
+      ? await prisma.signupAttribution.findUnique({
+          where: { userId },
+          select: { country: true, adConsent: true },
+        })
+      : null
+    if (!adConversionsAllowed(attribution)) return
+    void sendMetaEvents([buildInitiateCheckoutEvent(session, { email })]).catch(() => {})
+  } catch (err: any) {
+    console.warn('[Billing] InitiateCheckout conversion failed:', err?.message ?? err)
+  }
+}
+
 app.post('/api/billing/checkout', async (c) => {
   try {
     if (!stripe) {
@@ -8686,6 +8720,7 @@ app.post('/api/billing/checkout', async (c) => {
         workspace_id: billingWorkspaceId,
         ...billingAttributionProperties(attribution),
       })
+      await reportInitiateCheckout(session, userEmail)
       return c.json({ sessionId: session.id, url: session.url, offer: offerTag }, 200)
     }
 
@@ -8849,6 +8884,7 @@ app.post('/api/billing/checkout', async (c) => {
         workspace_id: billingWorkspaceId,
         ...billingAttributionProperties(attribution),
       })
+      await reportInitiateCheckout(session, userEmail)
       return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
     }
 
@@ -8901,6 +8937,7 @@ app.post('/api/billing/checkout', async (c) => {
       workspace_id: billingWorkspaceId,
       ...billingAttributionProperties(trialFields.metadata),
     })
+    await reportInitiateCheckout(session, userEmail)
     return c.json({ sessionId: session.id, url: session.url }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -9292,6 +9329,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       after_expiration: { recovery: { enabled: true } },
     })
 
+    await reportInitiateCheckout(session, userEmail)
     return c.json({ sessionId: session.id, url: session.url, workspaceId: newWorkspaceId }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -10041,6 +10079,9 @@ app.get('/api/billing/regional-pricing', async (c) => {
       },
       rate,
       plans,
+      // Country-driven copy the app shows before Checkout (SHO-709): the app
+      // has no country list of its own.
+      notices: regionalNotices(country),
     })
   } catch (error: any) {
     console.error('[Billing] Regional pricing error:', error)

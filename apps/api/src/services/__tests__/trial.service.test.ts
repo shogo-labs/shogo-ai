@@ -63,7 +63,7 @@ const prismaDouble = {
         Object.assign(existing, update)
         return existing
       }
-      const row = { ...create }
+      const row = { createdAt: new Date(), ...create }
       redemptions.push(row)
       return row
     },
@@ -121,12 +121,14 @@ const prismaDouble = {
 mock.module('../../lib/prisma', () => ({ prisma: prismaDouble }))
 
 let billingOf: Record<string, { name?: string | null; country?: string | null; postal?: string | null }> = {}
+/** A whole PaymentMethod, when a test needs a shape `cardOf` cannot build (SHO-709). */
+let pmOf: Record<string, any> = {}
 
 const stripe: any = {
   subscriptions: {
     retrieve: async (id: string) => ({
       id,
-      default_payment_method: cardOf[id]
+      default_payment_method: pmOf[id] ?? (cardOf[id]
         ? {
             id: `pm_${id}`,
             type: 'card',
@@ -136,7 +138,7 @@ const stripe: any = {
               address: { country: billingOf[id]?.country ?? null, postal_code: billingOf[id]?.postal ?? null },
             },
           }
-        : null,
+        : null),
     }),
     cancel: async (id: string) => {
       cancelled.push(id)
@@ -161,6 +163,7 @@ beforeEach(() => {
   cardOf = {}
   fundingOf = {}
   billingOf = {}
+  pmOf = {}
   failNextUpsertWithUniqueViolation = false
   members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
 })
@@ -193,11 +196,11 @@ describe('trialCheckoutParams', () => {
     expect(p.payment_method_collection).toBeUndefined()
   })
 
-  test('7 days requires a card, cancels if the trial ends without one, and tags the subscription', () => {
+  test('7 days takes a card or Link, cancels if the trial ends without one, and tags the subscription', () => {
     const p = trial.trialCheckoutParams(7, { workspaceId: 'ws-1', planId: 'business' })
     expect(p.payment_method_collection).toBe('always')
-    // Cards only: the one-trial-per-card rule needs a card fingerprint.
-    expect(p.payment_method_types).toEqual(['card'])
+    // Card plus Link (SHO-709). Bank debits stay out: they carry no identity.
+    expect(p.payment_method_types).toEqual(['card', 'link'])
     expect(p.subscription_data).toMatchObject({
       trial_period_days: 7,
       trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
@@ -205,9 +208,11 @@ describe('trialCheckoutParams', () => {
     })
   })
 
-  test('7 days requests 3D Secure on the card (SHO-409)', () => {
+  // `automatic` is risk-based (SHO-709): forcing a challenge on every card
+  // (`any`, SHO-409) cost 14 of the 16 buyers who reached the card form.
+  test('7 days asks Stripe to decide on 3D Secure (SHO-709)', () => {
     const p = trial.trialCheckoutParams(7, { workspaceId: 'ws-1' })
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 })
 
@@ -218,7 +223,7 @@ describe('buildCheckoutTrialFields', () => {
     metadata: { affiliateId: 'aff-1' },
   }
 
-  test('eligible trial: merges affiliate and trial subscription data, card-only', async () => {
+  test('eligible trial: merges affiliate and trial subscription data, card + Link', async () => {
     const f = await trial.buildCheckoutTrialFields({
       trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
     })
@@ -227,7 +232,7 @@ describe('buildCheckoutTrialFields', () => {
       trial_period_days: 7,
       metadata: { ...metadata, affiliateId: 'aff-1', trial: 'true' },
     })
-    expect(f.payment_method_types).toEqual(['card'])
+    expect(f.payment_method_types).toEqual(['card', 'link'])
   })
 
   test('ineligible or not requested: a normal checkout that keeps the affiliate tag', async () => {
@@ -288,7 +293,7 @@ describe('buildCheckoutTrialFields', () => {
         trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
       })
       expect(f.payment_method_collection).toBe('always')
-      expect(f.payment_method_types).toEqual(['card'])
+      expect(f.payment_method_types).toEqual(['card', 'link'])
       expect(f.metadata.trialOffer).toBe('default')
     })
 
@@ -1308,6 +1313,183 @@ describe('recordTrialStart: card identity (SHO-693)', () => {
     expect(outcome).toBe('recorded')
     const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
     expect(row).toMatchObject({ cardholderName: 'vadim chudin', billingCountry: 'BY', billingPostal: '101000' })
+  })
+})
+
+describe('readSubscriptionCard: any payment method type (SHO-709)', () => {
+  test('a card exposes its fingerprint, funding and billing details', async () => {
+    cardOf['sub_card'] = 'fp_card'
+    fundingOf['sub_card'] = 'debit'
+    billingOf['sub_card'] = { name: 'Vadim Chudin', country: 'BY', postal: '220000' }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_card')
+    expect(pm).toMatchObject({
+      paymentMethodType: 'card',
+      fingerprint: 'fp_card',
+      funding: 'debit',
+      cardholderName: 'Vadim Chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      linkEmail: null,
+    })
+  })
+
+  // Apple Pay and Google Pay are `card` payment methods with a wallet marker,
+  // so a trial paid with one keeps a fingerprint and the one-trial rule works
+  // exactly as before.
+  test('a wallet card (Apple Pay) still exposes the card identity', async () => {
+    pmOf['sub_wallet'] = {
+      id: 'pm_wallet',
+      type: 'card',
+      card: { fingerprint: 'fp_wallet', funding: 'credit', wallet: { type: 'apple_pay' } },
+      billing_details: { name: 'Vadim Chudin', email: 'vadim@icloud.com', address: { country: 'BY', postal_code: '220000' } },
+    }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_wallet')
+    expect(pm).toMatchObject({ paymentMethodType: 'card', fingerprint: 'fp_wallet', funding: 'credit', linkEmail: null })
+  })
+
+  // Link can settle a trial with no card behind it: a bare `link` payment
+  // method. It has no fingerprint and no funding, so the billing details and
+  // the Link account email are what recognise the buyer.
+  test('a Link payment method returns billing details and the Link email, and no card identity', async () => {
+    pmOf['sub_link'] = {
+      id: 'pm_link',
+      type: 'link',
+      link: { email: 'vadim@gmail.com' },
+      billing_details: { name: 'Vadim Chudin', email: 'vadim@gmail.com', address: { country: 'BY', postal_code: '220000' } },
+    }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_link')
+    expect(pm).toMatchObject({
+      paymentMethodType: 'link',
+      fingerprint: null,
+      funding: null,
+      brand: null,
+      last4: null,
+      cardholderName: 'Vadim Chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      linkEmail: 'vadim@gmail.com',
+    })
+  })
+
+  test('a card that came through Link keeps the card identity and borrows the Link email', async () => {
+    pmOf['sub_link_card'] = {
+      id: 'pm_link_card',
+      type: 'card',
+      card: { fingerprint: 'fp_link_card', funding: 'credit', wallet: { type: 'link' } },
+      billing_details: { name: 'Vadim Chudin', email: 'vadim@gmail.com', address: { country: 'BY', postal_code: '220000' } },
+    }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_link_card')
+    expect(pm).toMatchObject({ fingerprint: 'fp_link_card', funding: 'credit', linkEmail: 'vadim@gmail.com' })
+  })
+
+  test('a subscription with no payment method at all is null', async () => {
+    expect(await trial.readSubscriptionCard(stripe, 'sub_none')).toBeNull()
+  })
+})
+
+describe('recordTrialStart: a Link-funded trial (SHO-709)', () => {
+  const linkPm = (name: string, postal: string, email: string) => ({
+    id: 'pm_link',
+    type: 'link',
+    link: { email },
+    billing_details: { name, email, address: { country: 'BY', postal_code: postal } },
+  })
+
+  test('records a trial with no fingerprint, keeping the name, postal and Link email', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    pmOf['sub_link'] = linkPm('Vadim Chudin', '220000', 'vadim@gmail.com')
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_link', stripeCustomerId: 'cus_link',
+    })
+
+    expect(outcome).toBe('recorded')
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row).toMatchObject({
+      cardFingerprint: null,
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'trialing',
+    })
+    // The one identity a Link trial leaves behind, read back by the next check.
+    expect(row.linkEvidence).toEqual({ linkEmail: 'vadim@gmail.com' })
+  })
+
+  test('a second Link trial in the same name at the same postal code is blocked', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-2', email: 'two@example.com', emailVerified: true })
+    pmOf['sub_first'] = linkPm('Vadim Chudin', '220000', 'vadim@gmail.com')
+    await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-first', userId: 'u-2', planId: 'business',
+      subscriptionId: 'sub_first', stripeCustomerId: 'cus_first',
+    })
+
+    members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
+    pmOf['sub_second'] = linkPm('VADIM  CHUDIN', '220000', 'other@gmail.com')
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_second', stripeCustomerId: 'cus_second',
+    })
+
+    expect(outcome).toBe('blocked')
+    expect(cancelled).toEqual(['sub_second'])
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row.status).toBe('blocked_linked_identity')
+    expect(row.linkEvidence).toMatchObject({ strong: ['same_cardholder_postal'] })
+  })
+
+  // A shared Link email is a weak key (like the account email's stem), so it
+  // never blocks on its own — it counts with one more weak match, exactly as
+  // the plan's §A3 asks. The same address as another account's *account* email
+  // is a strong `same_email` match and is covered below.
+  test('the same Link email plus the same display name blocks, and records the Link email', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', name: 'Vadim Chudin', emailVerified: true })
+    users.push({ id: 'u-2', email: 'two@example.com', name: 'Vadim Chudin', emailVerified: true })
+    pmOf['sub_first'] = linkPm('Somebody Else', '220000', 'vadim@gmail.com')
+    await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-first', userId: 'u-2', planId: 'business',
+      subscriptionId: 'sub_first', stripeCustomerId: 'cus_first',
+    })
+
+    members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
+    pmOf['sub_second'] = linkPm('Other Person', '101000', 'Vadim@Gmail.com')
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_second', stripeCustomerId: 'cus_second',
+    })
+
+    expect(outcome).toBe('blocked')
+    expect(redemptions.find((r) => r.workspaceId === 'ws-1')!.linkEvidence).toMatchObject({
+      weak: ['shared_link_email', 'shared_display_name'],
+    })
+  })
+
+  test('a Link trial whose email is another account' + "\'s account email is blocked", async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    // An account whose own email is the address the new Link trial pays with.
+    users.push({ id: 'u-2', email: 'vadim@gmail.com', emailVerified: true })
+    redemptions.push({
+      userId: 'u-2', workspaceId: 'ws-redeemer', cardFingerprint: null,
+      cardholderName: null, billingCountry: null, billingPostal: null,
+      status: 'converted', createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+    })
+
+    pmOf['sub_link'] = linkPm('Somebody Else', '101000', 'vadim@gmail.com')
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_link', stripeCustomerId: 'cus_link',
+    })
+
+    expect(outcome).toBe('blocked')
+    expect(redemptions.find((r) => r.workspaceId === 'ws-1')!.linkEvidence).toMatchObject({
+      strong: ['same_email'],
+    })
   })
 })
 

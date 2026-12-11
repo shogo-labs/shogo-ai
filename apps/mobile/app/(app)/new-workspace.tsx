@@ -33,7 +33,8 @@ import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import { usePooledWorkspaceCreation } from '../../hooks/usePooledWorkspaceCreation'
 import { api } from '../../lib/api'
 import { getRewardfulReferral } from '../../lib/rewardful'
-import { trackInitiateCheckout, trackPurchase, trackTrialStart } from '../../lib/tracking'
+import { trackInitiateCheckout, trackPlanClick, trackPurchase, trackTrialStart } from '../../lib/tracking'
+import { useRegionalPricing } from '../../lib/regional-pricing'
 import {
   PLAN_PRICING,
   SEAT_INCLUDED_USD,
@@ -44,6 +45,7 @@ import {
 } from '../../lib/billing-config'
 import { useBillingData } from '@shogo/shared-app/hooks'
 import { SeatCounter } from '../../components/billing/SeatCounter'
+import { RecurringCardNotice } from '../../components/billing/RecurringCardNotice'
 import { FeatureList } from '../../components/billing/FeatureList'
 import { CreateWorkspaceModal } from '../../components/layout/sidebar/CreateWorkspaceModal'
 import {
@@ -81,6 +83,8 @@ export default function NewWorkspacePage() {
   }, [workspaces])
 
   const businessPricing = PLAN_PRICING.business
+  // The same local price every other plan surface shows (SHO-709).
+  const { formatPrice, recurringCardWarning } = useRegionalPricing()
 
   // A workspace created now starts on the 7-day trial when the buyer is
   // eligible for one and the seats fit the trial cap (SHO-692). The label
@@ -110,7 +114,15 @@ export default function NewWorkspacePage() {
         ? ExpoLinking.createURL('checkout-return')
         : (typeof window !== 'undefined' ? window.location.origin : undefined)
       console.log('[NewWorkspace] checkout start', { planId, seats: safeSeats, billingInterval, isNative, redirectBase })
-      trackInitiateCheckout({ planId, billingInterval, seats: safeSeats, workspaceId: 'new' })
+      // The tap is reported here; `InitiateCheckout` waits for the session
+      // (SHO-709), because a refused checkout creates nothing to count.
+      trackPlanClick({
+        planId,
+        action: opts?.trial ? 'trial' : 'checkout',
+        billingInterval,
+        seats: safeSeats,
+        workspaceId: 'new',
+      })
 
       const data = await api.createWorkspaceCheckout(http, {
         workspaceName: workspaceName.trim(),
@@ -130,6 +142,18 @@ export default function NewWorkspacePage() {
         }),
       })
       console.log('[NewWorkspace] checkout session created', { url: data?.url ? '(received)' : '(missing)', workspaceId: (data as any)?.workspaceId })
+
+      if (data?.url && data.sessionId) {
+        // Anchored on the session id, which the server's Conversions API event
+        // uses too, so Meta counts one checkout instead of two (SHO-709).
+        trackInitiateCheckout({
+          planId,
+          billingInterval,
+          seats: safeSeats,
+          workspaceId: 'new',
+          sessionId: data.sessionId,
+        })
+      }
 
       if (data?.url) {
         if (!isNative) {
@@ -403,6 +427,9 @@ export default function NewWorkspacePage() {
             </View>
           </View>
 
+          {/* India: the recurring-card warning, before the plan buttons (SHO-709). */}
+          <RecurringCardNotice message={recurringCardWarning} />
+
           {/* Plan Cards */}
           <View className="gap-5 md:flex-row md:items-stretch">
             {/* Business Plan */}
@@ -427,12 +454,12 @@ export default function NewWorkspacePage() {
                   <View>
                     <View className="flex-row items-baseline gap-1">
                       <Text className="text-4xl font-bold text-foreground">
-                        ${billingInterval === 'monthly' ? businessPricing.monthly * businessSeats : Math.round((businessPricing.annual / 12) * businessSeats)}
+                        {formatPrice(billingInterval === 'monthly' ? businessPricing.monthly * businessSeats : Math.round((businessPricing.annual / 12) * businessSeats))}
                       </Text>
                       <Text className="text-sm text-muted-foreground">per month</Text>
                     </View>
                     <Text className="mt-1 text-sm text-muted-foreground">
-                      ${businessPricing.monthly}/seat × {businessSeats} seat{businessSeats === 1 ? '' : 's'} — raw cost + 20% on usage
+                      {formatPrice(businessPricing.monthly)}/seat × {businessSeats} seat{businessSeats === 1 ? '' : 's'} — raw cost + 20% on usage
                     </Text>
                   </View>
 
@@ -445,7 +472,7 @@ export default function NewWorkspacePage() {
                       onChange={setBusinessSeats}
                       min={1}
                       max={500}
-                      label={`$${businessPricing.monthly} / seat / month`}
+                      label={`${formatPrice(businessPricing.monthly)} / seat / month`}
                     />
                   </View>
 
@@ -470,7 +497,7 @@ export default function NewWorkspacePage() {
                         </Text>
                       </Pressable>
                       <Text className="text-xs text-center text-muted-foreground">
-                        $0 today, card required, cancel anytime.
+                        {formatPrice(0)} today, card required, cancel anytime.
                       </Text>
                       {/* The one explicit opt-out (SHO-692), same as the plan cards. */}
                       <Pressable

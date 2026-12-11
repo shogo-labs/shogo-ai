@@ -393,6 +393,18 @@ export interface AdminCreatorDetail extends AdminCreatorStat {
   affiliate: AdminCreatorAffiliate | null
 }
 
+/**
+ * What every checkout route answers with (SHO-709). `sessionId` is the Stripe
+ * Checkout session — the id the server's Conversions API `InitiateCheckout` and
+ * the browser's pixel event share, and the anchor for the later
+ * `TrialStart`/`Purchase`. A route that returns no `url` created no session, and
+ * the client fires no `InitiateCheckout`.
+ */
+export interface CheckoutSessionResponse {
+  url?: string
+  sessionId?: string
+}
+
 export interface CheckoutParams {
   workspaceId: string
   planId: string
@@ -540,6 +552,14 @@ export interface RegionalPricingResponse {
   currency: RegionalCurrencyInfo
   rate: number
   plans: Record<string, { monthly: number; annual: number }>
+  /**
+   * Country-driven copy to show before Checkout (SHO-709). Absent from an API
+   * that predates it, so read it defensively.
+   */
+  notices?: {
+    /** India's recurring-card warning, or null where there is none. */
+    recurringCardWarning: string | null
+  }
 }
 
 /** A sanitized Stripe invoice row returned by `GET /api/billing/invoices`. */
@@ -1050,13 +1070,13 @@ export const api = {
   },
 
   async createCheckoutSession(http: HttpClient, params: CheckoutParams) {
-    const res = await http.post<{ url?: string }>('/api/billing/checkout', params)
+    const res = await http.post<CheckoutSessionResponse>('/api/billing/checkout', params)
     return res.data
   },
 
   /** Start the $99 Solo Founder checkout. Server answers with a Checkout URL. */
   async createSoloFounderCheckout(http: HttpClient, params: SoloFounderCheckoutParams) {
-    const res = await http.post<{ url?: string; sessionId?: string }>('/api/billing/checkout', params)
+    const res = await http.post<CheckoutSessionResponse>('/api/billing/checkout', params)
     return res.data
   },
 
@@ -1069,7 +1089,7 @@ export const api = {
   },
 
   async createWorkspaceCheckout(http: HttpClient, params: WorkspaceCheckoutParams) {
-    const res = await http.post<{ url?: string }>('/api/billing/workspace-checkout', params)
+    const res = await http.post<CheckoutSessionResponse>('/api/billing/workspace-checkout', params)
     return res.data
   },
 
