@@ -1,0 +1,133 @@
+# SigNoz alert: a runtime's writable-state backup has not landed for over 6 hours
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts` (POST /api/v2/rules).
+#
+# Why: between 4 and 11 December 2026 four workspaces (three on fra-1/2/3, one a
+# live published site) went a full retention window with ZERO successful
+# writable-state backups, and a fifth failed every export with `ENOSPC`. The
+# only trace any of them left was one 500 line per export cycle, matched by a
+# SigNoz log rule that looked for the single word `malformed` — so the ENOSPC
+# case was invisible, and the loop could not even be counted.
+#
+# This alert is on COVERAGE, not on log text: how long since the durable archive
+# was last known to hold a VM's state. An idle project whose export answers 304
+# is still covered, so a quiet fleet does not page. A project that has been
+# failing for hours does, whatever the reason was.
+#
+# `metal_data_backup_uncovered_oldest_seconds` is the node-agent gauge of the
+# worst uncovered age across assigned VMs, reported on the heartbeat and served
+# on the agent's Prometheus `/metrics`. The reason breakdown is on
+# `metal_data_backup_failing_vms{reason}` (value: how many VMs are failing for
+# that reason) and the per-reason counter is `metal_data_backup_failed_total`.
+#
+# Thresholds: 6 h is long enough that no normal export cycle or deploy trips it,
+# short enough that a stuck backup is caught inside the 7-day retention window
+# with time to act. 24 h is the point where a project is a day behind and a
+# recycle would start restoring data nobody has looked at since yesterday.
+#
+# A healthy fleet omits the gauge on old agents. Do NOT set alertOnAbsent:
+# absent means "not reporting", not "everything is backed up".
+
+alert: MetalDataBackupUncovered
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    unit: s
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.host.gauge
+              spaceAggregation: max
+              timeAggregation: max
+          filter:
+            expression: "counter = 'metal_data_backup_uncovered_oldest_seconds' AND deployment.environment.name = 'production'"
+          groupBy:
+            - name: host_id
+              fieldContext: attribute
+              fieldDataType: string
+            - name: deployment.environment.name
+              fieldContext: attribute
+              fieldDataType: string
+          legend: "{{host_id}} oldest uncovered backup"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: warning
+        op: above
+        matchType: on_average
+        target: 21600
+        channels: [platform-oncall]
+      - name: critical
+        op: above
+        matchType: on_average
+        target: 86400
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 10m
+    frequency: 2m
+labels:
+  severity: critical
+  team: platform
+  incident_class: metal
+notificationSettings:
+  groupBy: [host_id]
+  renotify:
+    enabled: true
+    interval: 6h
+    alertStates: [firing]
+annotations:
+  summary: "A metal runtime has had no writable-state backup for over 6 h"
+  description: |
+    At least one microVM on this host has had no durable writable-state archive
+    hold its state for more than 6 hours (24 h = critical). Its database and
+    uploads exist only inside the guest: a cold boot, a recycle or a host loss
+    restores the older durable copy.
+
+    This used to be invisible. A guest from before the named failure code sends
+    a plain 500 whose body is the SQLite message, so `noteDataExportError`
+    recorded nothing; a full disk sent `ENOSPC` and recorded nothing either.
+    Both are now classified and both count toward this gauge.
+
+    Find the failing VMs and the reasons:
+
+      metal_data_backup_failing_vms{reason="sqlite_snapshot_failed"|"disk_full"|
+        "export_too_large"|"timeout"|"guest_unreachable"|"upload_failed"|
+        "export_failed"}
+
+    Then read the VM's `/status`: `dataBackup {reason, message, since,
+    lastCoveredAt}`, `dataLastCoveredAt`, `dataHostCaptureAt`, and
+    `staleDataRefused` when a recycle was refused for landing on a stale
+    archive.
+
+    Triage:
+    1. `reason=disk_full` — the guest's spool or its drive is out of space. The
+       export now sweeps the spool, asks for a disk grow and retries once; the
+       500 carries `spoolFreeBytes`. If it keeps failing the drive needs a
+       bigger instance tier, or something is filling `/app` (leaked spool
+       descriptors are reported in the guest log).
+    2. `reason=sqlite_snapshot_failed` — the guest cannot snapshot its database.
+       If `integrity_check` on a staged copy is fine, the guest code is the
+       problem and the VM needs a rotation; the host's own capture
+       (`POST /data-capture {dryRun:true}` on the host agent) tells the two
+       apart and reports row counts per table.
+    3. `reason=timeout` / `guest_unreachable` — the guest agent is wedged or
+       gone. A host capture still works for a paused VM, and `rescueFromDisk`
+       takes one for a dead one.
+    4. `data_recovered_lossy` in the counter labels (or `lossyKeys` on the VM)
+       means the host capture found damaged pages and wrote `raw/` and
+       `recovered/` side keys instead of the canonical archive. The VM is NOT
+       covered in that case; a person decides which copy to restore from.
+
+    Runbook: docs/runbooks/metal-data-backup-recovery.md

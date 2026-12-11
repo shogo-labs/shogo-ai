@@ -229,6 +229,28 @@ resource "oci_objectstorage_object_lifecycle_policy" "workspaces_lifecycle" {
     }
   }
 
+  # Lossy host captures (SHO-710): a database the guest could not snapshot, so
+  # the metal-agent wrote the raw `dev.db` + `-wal` file set to
+  # `<projectId>/project-data/raw/<ts>.tar.gz` and, when the host has the
+  # `sqlite3` CLI, a `.recover` rebuild to `.../recovered/<ts>.tar.gz`. These are
+  # NEVER the canonical archive — a person chooses which copy to restore from —
+  # so they need their own retention rather than the 1-day
+  # previous-object-versions rule above (they are new keys, not new versions).
+  # 30 days matches the daily restore points: long enough that the recovery a
+  # human is deciding on has not expired under them.
+  rules {
+    name        = "cleanup-project-data-lossy-captures"
+    action      = "DELETE"
+    time_amount = 30
+    time_unit   = "DAYS"
+    is_enabled  = true
+    target      = "objects"
+
+    object_name_filter {
+      inclusion_patterns = ["*/project-data/raw/*", "*/project-data/recovered/*"]
+    }
+  }
+
   # ── Rules that were live but only in the OCI console ──────────────────────
   # Both of these run on `shogo-workspaces-production` today and existed
   # nowhere in this module, so every environment that DOES manage this bucket

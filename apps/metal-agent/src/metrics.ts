@@ -11,21 +11,37 @@
  *     numbers reach Datadog via the path metal metrics already travel.
  */
 
+/**
+ * Series key for a labeled sample. Prometheus exposition wants the label set on
+ * every line, so the label text becomes part of the key the map is stored
+ * under; an unlabeled sample keeps the bare metric name so every existing
+ * series and lookup is unchanged.
+ */
+function seriesKey(name: string, labels?: Record<string, string>): string {
+  if (!labels) return name
+  const parts = Object.entries(labels)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}="${String(v).replace(/"/g, '\\"')}"`)
+  return parts.length ? `${name}{${parts.join(',')}}` : name
+}
+
 class Metrics {
   private counters = new Map<string, number>()
   private gauges = new Map<string, number>()
 
-  inc(name: string, by = 1): void {
-    this.counters.set(name, (this.counters.get(name) ?? 0) + by)
+  inc(name: string, by = 1, labels?: Record<string, string>): void {
+    const key = seriesKey(name, labels)
+    this.counters.set(key, (this.counters.get(key) ?? 0) + by)
   }
-  gauge(name: string, value: number): void {
-    this.gauges.set(name, value)
+  gauge(name: string, value: number, labels?: Record<string, string>): void {
+    this.gauges.set(seriesKey(name, labels), value)
   }
-  getCounter(name: string): number {
-    return this.counters.get(name) ?? 0
+  getCounter(name: string, labels?: Record<string, string>): number {
+    return this.counters.get(seriesKey(name, labels)) ?? 0
   }
-  getGauge(name: string): number {
-    return this.gauges.get(name) ?? 0
+  getGauge(name: string, labels?: Record<string, string>): number {
+    return this.gauges.get(seriesKey(name, labels)) ?? 0
   }
 
   /** Compact object for the heartbeat + /vms. */
@@ -178,6 +194,23 @@ export const M = {
   // `sqlite_snapshot_failed`), so this project has NO writable-state backup.
   // Counted once per failure streak, not per retry (SHO-541).
   dataSnapshotFailed: 'metal_data_snapshot_failed_total',
+  // Every writable-state backup failure, by reason (SHO-710). The named
+  // snapshot code above is kept because the rotation gate reads it; this is the
+  // one an alert should use, because ENOSPC and a full spool fail the backup
+  // just as completely and used to leave no trace at all.
+  dataBackupFailed: 'metal_data_backup_failed_total',
+  // VMs currently failing, by reason — and how long the oldest has been
+  // UNCOVERED (no durable archive holding its state), which is the number that
+  // matters to a person: a freshly broken export on a project backed up a
+  // minute ago is not yet an incident.
+  dataBackupFailingVms: 'metal_data_backup_failing_vms',
+  dataBackupUncoveredOldestSec: 'metal_data_backup_uncovered_oldest_seconds',
+  // Recycles refused because the durable writable-state archive was older than
+  // retention (or absent) and no capture could replace it. Escalates instead of
+  // silently restoring stale data.
+  recycleRefusedStaleData: 'metal_recycle_refused_stale_data_total',
+  // Host-side writable-state captures taken from a VM's disks, by outcome.
+  hostDataCapture: 'metal_host_data_capture_total',
   // A VM on a superseded rootfs that rotation cannot take. Non-zero means a
   // runtime is stuck on old code with no way out but a human (SHO-541).
   rotationBlocked: 'metal_rotation_blocked_total',

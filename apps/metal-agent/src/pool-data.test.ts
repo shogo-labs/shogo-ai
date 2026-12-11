@@ -563,4 +563,125 @@ describe('pool writable-state durability', () => {
       expect(a.dataExportFailures).toBe(1)
     })
   })
+
+  /**
+   * SHO-710: a backup that is not landing is recorded whatever the reason.
+   *
+   * SHO-541 only recorded the named code, so a guest from before it shipped —
+   * whose 500 body IS the SQLite message — and a guest failing on ENOSPC both
+   * left no state at all. Four workspaces went a full retention window that way.
+   */
+  describe('every export failure is classified and counted', () => {
+    const counter = (reason: string) => metrics.getCounter(M.dataBackupFailed, { reason })
+    const failing = (reason: string) => metrics.getGauge(M.dataBackupFailingVms, { reason })
+
+    test("an old guest's plain-text malformed 500 is a snapshot failure", async () => {
+      const pool = makePool(dir)
+      globalThis.fetch = mock(
+        async () => new Response('database disk image is malformed', { status: 500 }),
+      ) as any
+      const a = pool.add('samsara')
+      const before = counter('sqlite_snapshot_failed')
+
+      await pool.exportAllProjectData()
+
+      expect(a.dataBackupFailure).toMatchObject({ reason: 'sqlite_snapshot_failed' })
+      expect(a.dataBackupFailure!.message).toContain('database disk image is malformed')
+      // The SHO-541 field keeps its own meaning — the rotation gate reads it.
+      expect(a.dataSnapshotFailure?.code).toBe('sqlite_snapshot_failed')
+      expect(counter('sqlite_snapshot_failed') - before).toBe(1)
+    })
+
+    test('ENOSPC is visible: reason, counter, gauge, and one line per streak', async () => {
+      const pool = makePool(dir)
+      globalThis.fetch = mock(
+        async () =>
+          Response.json({ error: 'ENOSPC: no space left on device, write', code: 'disk_full' }, { status: 500 }),
+      ) as any
+      const a = pool.add('full-disk')
+      const before = counter('disk_full')
+      const errors: string[] = []
+      const realError = console.error
+      console.error = (...args: any[]) => {
+        errors.push(args.join(' '))
+      }
+      try {
+        await pool.exportAllProjectData()
+        a.dataExportRetryAfter = Date.now() - 1
+        await pool.exportAllProjectData()
+      } finally {
+        console.error = realError
+      }
+
+      expect(a.dataBackupFailure).toMatchObject({ reason: 'disk_full', attempts: 2 })
+      // Counted once per streak, not once per retry.
+      expect(counter('disk_full') - before).toBe(1)
+      expect(errors.filter((l) => l.includes('FAILING for') && l.includes('disk_full'))).toHaveLength(1)
+
+      ;(pool as any).publishGauges()
+      expect(failing('disk_full')).toBe(1)
+    })
+
+    test('a full spool on the HOST side is a failure too', async () => {
+      const pool = makePool(dir)
+      guestReturns(new Uint8Array([1]), '"fresh"')
+      ;(pool as any).uploadDataGuarded = async () => {
+        throw new Error('ENOSPC: no space left on device, write /var/lib/metal-agent/exports/1.tar.gz')
+      }
+      const a = pool.add('host-spool')
+      await pool.exportAllProjectData()
+      expect(a.dataBackupFailure).toMatchObject({ reason: 'disk_full' })
+    })
+
+    test('a 304 keeps coverage fresh and clears the failure', async () => {
+      const pool = makePool(dir)
+      globalThis.fetch = mock(async () => new Response('database disk image is malformed', { status: 500 })) as any
+      const a = pool.add('idle')
+      await pool.exportAllProjectData()
+      expect(a.dataBackupFailure).toBeDefined()
+      expect(a.dataLastCoveredAt).toBeUndefined()
+
+      // The guest now answers 304 — nothing changed, but the archive DOES hold
+      // this state, so the slot is covered and the failure is over.
+      globalThis.fetch = mock(async () => new Response(null, { status: 304 })) as any
+      a.dataExportRetryAfter = Date.now() - 1
+      await pool.exportAllProjectData()
+
+      expect(a.dataBackupFailure).toBeUndefined()
+      expect(a.dataLastCoveredAt).toBeGreaterThan(0)
+    })
+
+    test('uncovered-oldest counts from the last covered archive, not from the failure', async () => {
+      const pool = makePool(dir)
+      const a = pool.add('uncovered')
+      // Backed up ten minutes ago, then broke: the gauge measures ten minutes,
+      // not "since the failure" (which is zero and would never alert).
+      a.dataLastCoveredAt = Date.now() - 600_000
+      a.dataBackupFailure = {
+        reason: 'export_failed',
+        message: 'boom',
+        since: Date.now(),
+        attempts: 1,
+      }
+      ;(pool as any).publishGauges()
+      const first = metrics.getGauge(M.dataBackupUncoveredOldestSec)
+      expect(first).toBeGreaterThanOrEqual(600)
+      expect(first).toBeLessThan(700)
+
+      // A successful write resets it to zero.
+      a.dataLastCoveredAt = Date.now()
+      a.dataBackupFailure = undefined
+      ;(pool as any).publishGauges()
+      expect(metrics.getGauge(M.dataBackupUncoveredOldestSec)).toBeLessThanOrEqual(1)
+    })
+
+    test('a VM the guest cannot export counts as uncovered from its assign time', async () => {
+      const pool = makePool(dir)
+      const a = pool.add('unsupported')
+      a.assignedAt = Date.now() - 7200_000
+      a.dataExportUnsupported = true
+      ;(pool as any).publishGauges()
+      expect(metrics.getGauge(M.dataBackupUncoveredOldestSec)).toBeGreaterThanOrEqual(7200)
+    })
+  })
 })
