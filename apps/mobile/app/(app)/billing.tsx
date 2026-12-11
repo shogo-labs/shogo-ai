@@ -181,11 +181,13 @@ export default observer(function BillingPage() {
     workspace: workspaceParam,
     trial: trialParam,
     checkout: checkoutParam,
+    offer: offerParam,
   } = useLocalSearchParams<{
     redeem?: string
     workspace?: string
     trial?: string
     checkout?: string
+    offer?: string
   }>()
   const { user, isLoading: isAuthLoading } = useAuth()
   const workspaces = useWorkspaceCollection()
@@ -666,7 +668,7 @@ export default observer(function BillingPage() {
     setEndTrialConfirmOpen(false)
   }, [])
 
-  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean }) => {
+  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' }) => {
     if (!currentWorkspace?.id) return
     // A workspace that already pays changes its existing subscription in place.
     // Opening a second Checkout would create a second Stripe subscription and
@@ -688,7 +690,7 @@ export default observer(function BillingPage() {
     }
     trackPlanClick({
       planId: planType,
-      action: opts?.trial ? 'trial' : 'checkout',
+      action: opts?.offer ? 'offer' : opts?.trial ? 'trial' : 'checkout',
       billingInterval,
       seats,
       workspaceId: currentWorkspace.id,
@@ -751,20 +753,23 @@ export default observer(function BillingPage() {
       console.log('[Billing] checkout start', { planId, seats: safeSeats, billingInterval, isNative, redirectBase })
       trackInitiateCheckout({ planId, billingInterval, seats: safeSeats, workspaceId: currentWorkspace.id })
 
+      const offerQuery = opts?.offer ? `&offer=${opts.offer}` : ''
       const data = await api.createCheckoutSession(http, {
         workspaceId: currentWorkspace.id,
         planId,
         seats: safeSeats,
-        billingInterval,
+        // The intro offer is monthly only; the server enforces it too.
+        billingInterval: opts?.offer ? 'monthly' : billingInterval,
         userEmail: user?.email,
         referralId: getRewardfulReferral(),
         // Three-state (SHO-692): the Start-trial button asks explicitly, "or pay
         // now" declines, and everything else omits the field so the server
         // starts the trial when the account is eligible and the seats fit.
-        ...(opts?.trial !== undefined && { trial: opts.trial }),
+        ...(opts?.trial !== undefined && !opts?.offer && { trial: opts.trial }),
+        ...(opts?.offer && { offer: opts.offer }),
         ...(redirectBase && {
-          successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-          cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled`,
+          successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success${offerQuery}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled${offerQuery}`,
         }),
       })
       console.log('[Billing] checkout session created', { url: data.url ? '(received)' : '(missing)' })
@@ -780,7 +785,7 @@ export default observer(function BillingPage() {
             if (verifiedCheckout.trialing || verifiedCheckout.amountPaid === 0) {
               trackTrialStart({ planId: verifiedCheckout.planId, currency: verifiedCheckout.currency, sessionId })
             } else {
-              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId })
+              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId, offer: verifiedCheckout.offer })
             }
           }
           console.log('[Billing] refetching billing data...')
@@ -832,6 +837,7 @@ export default observer(function BillingPage() {
       const url = new URL(window.location.href)
       url.searchParams.delete('trial')
       url.searchParams.delete('checkout')
+      url.searchParams.delete('offer')
       window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
     } catch (err) {
       console.warn('[Billing] could not strip checkout params:', err)
@@ -841,12 +847,22 @@ export default observer(function BillingPage() {
   useEffect(() => {
     const trialPlan = trialParam === 'basic' || trialParam === 'business' ? trialParam : null
     const checkoutPlan = checkoutParam === 'basic' || checkoutParam === 'business' ? checkoutParam : null
-    const plan = trialPlan ?? checkoutPlan
+    // `?offer=basic_intro` (from an offer ad, carried through sign-up) opens
+    // the intro checkout: Basic unless the link named Business.
+    const offer = offerParam === 'basic_intro' || offerParam === 'basic-intro' ? 'basic_intro' as const : null
+    const plan = trialPlan ?? checkoutPlan ?? (offer ? 'basic' : null)
     if (!plan) return
     if (isBillingLoading || !currentWorkspace?.id) return
     // A workspace that already pays changes its plan on this page; it never
     // starts a second Checkout (SHO-451).
     if (hasStripeSubscription) return
+    if (offer) {
+      if (autoCheckoutStartedRef.current) return
+      autoCheckoutStartedRef.current = true
+      stripCheckoutParams()
+      void handleCheckout(plan, 1, { offer })
+      return
+    }
     // A trial still has to be eligible, and Basic is always one seat.
     if (trialPlan && !trialEligible) return
     const seats = plan === 'basic' ? 1 : businessSeats
@@ -859,6 +875,7 @@ export default observer(function BillingPage() {
   }, [
     trialParam,
     checkoutParam,
+    offerParam,
     isBillingLoading,
     currentWorkspace?.id,
     trialEligible,
