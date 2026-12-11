@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Server-side product events: invites today.
+ * Server-side product events: invites and chat messages today.
  *
  * Invites are sent from Settings, the project access panel, onboarding team
  * setup, the sidebar and agent tools, so the API is the one place that sees
- * all of them. Each event goes to Loops (live, already receives the server's
- * `chat_message_sent`) and to PostHog when `POSTHOG_API_KEY` is set. The
- * PostHog `distinct_id` is the user id, which the app passes to
- * `posthog.identify`, so these land on the same person as client events.
+ * all of them. Chat turns are seen in the project-chat route, which serves
+ * web, desktop and mobile alike. Each event goes to Loops (drip campaigns)
+ * and to PostHog when `POSTHOG_API_KEY` is set. The PostHog `distinct_id` is
+ * the user id, which the app passes to `posthog.identify`, so these land on
+ * the same person as client events.
  *
  * Analytics must never break the request: nothing here throws or waits long.
  */
@@ -103,4 +104,18 @@ export function trackInviteEvent(
   input: InviteEventInput,
 ): Promise<void> {
   return captureProductEvent(userId, event, inviteEventProperties(input)).catch(() => {})
+}
+
+/**
+ * One chat turn by a real user. The project-chat route is the single server
+ * call site, so this covers web, desktop and mobile without client tracking.
+ * The runtime's `system` token is not a person and is never counted.
+ * Fire-and-forget: the chat response does not wait on analytics.
+ */
+export function trackChatMessageEvent(
+  userId: string | null | undefined,
+  projectId: string,
+): Promise<void> {
+  if (!userId || userId === 'system') return Promise.resolve()
+  return captureProductEvent(userId, 'chat_message_sent', { project_id: projectId }).catch(() => {})
 }
