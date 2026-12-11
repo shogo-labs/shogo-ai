@@ -282,20 +282,25 @@ of a channel **19.3 s → 17.0 s**, and the request list has exactly one
 `/messages?limit=50` — the timeline consumed the prefetch rather than repeating
 it. Boot requests before the message list: **25** (budget 25), no duplicate URL.
 
-### The channel tab no longer blocks input (§E → AC8, the measurable half)
+### The channel switch no longer blocks input (§E → AC8)
 
-`click-messages-tab` — switching from a channel's board back to its timeline,
-the second interaction Russell reported — is **269 ms with a 164 ms worst long
+Switching channels — the interaction Russell reported as a 450–536 ms long task —
+is **900 ms to the new channel's composer with a 90 ms worst long task**, against
+a 250 ms budget. Two settings make it measurable: `--active-workspace <id>` pins
+the workspace a desktop install would remember (local mode boots into the
+personal one, whose chat can be off, so the sidebar lists nothing), and
+`--other-channel <id> --other-channel-name <name>` names the channel to click in
+it.
+
+`click-messages-tab` (board → timeline) is likewise **232 ms with a 139 ms worst
 task** (was 408 ms). The harness used to report a per-step "worst task" that was
 really the page's whole lifetime (`PerformanceObserver` with `buffered: true`),
 so every later step inherited the board's task; each step now observes only its
 own window, which is why these numbers are attributable.
 
-The channel→channel click itself cannot be automated on this bench database: its
-chat workspace has a single channel, and the exported shell renders no
-conversation rows to click in the sidebar at 1280 px. The harness now reports
-that step as skipped instead of failing, and its budget only applies when it
-ran.
+The AC8 run boots with the project workspace pinned, which fans out three more
+requests than the local-mode default (28 before the message list, against the
+default path's 25); AC3 is measured on that default path.
 
 ### Warm reload is 2.36 s, and the last 570 ms is auth (§C → AC6)
 

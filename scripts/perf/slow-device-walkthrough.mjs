@@ -25,6 +25,13 @@
  * `--seed 500` creates a board with that many cards (mostly Done) through the
  * API first, which is what makes the board tab's payload visible. It takes
  * about a minute: the API creates cards one at a time.
+ *
+ * `--active-workspace <id>` pins the workspace the shell treats as current (a
+ * desktop install remembers it; local mode boots into the personal one, whose
+ * chat may be off and whose sidebar then lists nothing), and
+ * `--other-channel <id> --other-channel-name <name>` names the channel the AC8
+ * switch step clicks. Without them that step is skipped, never invented: the
+ * harness does not mutate the database it measures.
  */
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
@@ -328,6 +335,18 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
     const page = await context.newPage()
     const cdp = await context.newCDPSession(page)
+    // A desktop install remembers which workspace it was in; local mode boots
+    // into the personal one, whose chat may be off, so a run that needs the
+    // sidebar's channel list pins the workspace with data in it.
+    const activeWorkspace = argOf('--active-workspace')
+    if (activeWorkspace) {
+      await context.addInitScript((id) => {
+        try {
+          localStorage.setItem('shogo:active-workspace-id', id)
+          localStorage.setItem('shogo:active-workspace-kind', 'team')
+        } catch {}
+      }, activeWorkspace)
+    }
     await cdp.send('Network.enable')
     await cdp.send('Performance.enable')
     await cdp.send('Network.emulateNetworkConditions', PROFILE)
@@ -364,10 +383,28 @@ async function main() {
     }
     results.push(await step(page, cdp, 'click-messages-tab', () => page.getByText('Messages', { exact: true }).first().click({ timeout: 60_000 }), messageReady))
 
-    // AC8: the reported symptom was clicking another channel in the sidebar.
-    // The row's accessible name is its title (plus a suffix only when it has
-    // mentions), so a contains match finds it.
-    if (target.otherChannel) {
+    // AC8: switching channels the way a person does it — the Messages list names
+    // every channel in the workspace, and a click there is a client-side route
+    // change with the whole timeline to mount. `--other-channel <id>` and
+    // `--other-channel-name <name>` point it at an existing channel; without
+    // them the step is skipped rather than inventing one (the harness must not
+    // mutate the database it is measuring).
+    const otherId = argOf('--other-channel')
+    const otherName = argOf('--other-channel-name')
+    if (otherId && otherName) {
+      const other = { id: otherId, name: otherName }
+      const row = page.getByText(other.name, { exact: true }).first()
+      if (!(await row.count())) console.log(`switch target "${other.name}" is not on the Messages list`)
+      results.push(
+        await step(
+          page,
+          cdp,
+          'switch-channel',
+          () => row.click({ timeout: 60_000 }),
+          `location.pathname.endsWith('/c/${other.id}') && !!document.querySelector('textarea')`,
+        ),
+      )
+    } else if (target.otherChannel) {
       const other = target.otherChannel
       const row = page.locator(`[aria-label*="${other.name}"]`).first()
       results.push(
@@ -380,7 +417,9 @@ async function main() {
         ),
       )
     } else {
-      console.log('switch-channel skipped · this workspace has one channel, so there is nothing to switch to')
+      console.log(
+        'switch-channel skipped · this workspace has one channel; pass --other-channel <id> --other-channel-name <name> to measure a switch',
+      )
     }
 
     await context.close()
