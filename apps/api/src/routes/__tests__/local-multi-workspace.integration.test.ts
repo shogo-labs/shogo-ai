@@ -21,6 +21,7 @@ const { dir } = setupChannelsTestDb()
 const { prisma } = await import('../../lib/prisma')
 const { createLocalGeneratedRoutes } = await import('../../generated/local-routes')
 const { localWorkspaceRoutes } = await import('../local-workspaces')
+const { workspaceDeletionRoutes } = await import('../workspace-deletion')
 
 const db = prisma as any
 const workspacesDir = mkdtempSync(join(tmpdir(), 'shogo-ws-int-'))
@@ -48,6 +49,7 @@ app.use('*', async (c, next) => {
   await next()
 })
 app.route('/api', localWorkspaceRoutes({ runtimeManager, workspacesDir }))
+app.route('/api/workspaces', workspaceDeletionRoutes({ workspacesDir }))
 app.route('/api', createLocalGeneratedRoutes(db))
 
 const request = (path: string, userId: string | null, init: RequestInit = {}) =>

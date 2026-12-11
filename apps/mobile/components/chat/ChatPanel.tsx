@@ -36,7 +36,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react"
-import * as Sentry from "@sentry/react-native"
+import { captureException, captureMessage } from '../../lib/telemetry'
 import {
   Alert,
   AppState,
@@ -91,6 +91,7 @@ import {
   buildChatStreamErrorReport,
   isReactUpdateDepthError,
   shouldInterruptStuckToolsOnStreamError,
+  type QueuedChatTurn,
 } from "@shogo/shared-app/chat"
 import {
   useChatTransportConfig,
@@ -190,6 +191,12 @@ import {
   shouldAutoRecoverStalledTurn,
 } from "./stall-recovery"
 import { recordAutoResumeAttempt } from "./auto-resume-circuit-breaker"
+import {
+  FOREGROUND_BYTE_GRACE_MS,
+  isAppForeground,
+  resumeTurnAfterForeground,
+  stallRecoveryGate,
+} from "./foreground-resume"
 import { followNextTurn } from "./next-turn-follow"
 import {
   runResumeStreamSingleFlight,
@@ -259,6 +266,7 @@ import {
   buildChatSendBody,
   generateClientTurnId,
   normalizePlanData,
+  type MessageOrigin,
 } from "../../lib/chat-send-body"
 import { chatColumnStyle } from "../../lib/chat-column"
 import { NATIVE_COMPOSER_KEYBOARD_GAP } from "../../lib/native-composer-keyboard"
@@ -287,12 +295,12 @@ import type { AgentHistoryResult } from "@shogo-ai/sdk/agent"
 import { useDualPlan } from "../../lib/dual-plan-preference"
 import {
   isChatStalled,
-  resolveProgressAfterVisibilityChange,
   emptyResponseErrorAfterFinish,
   STALL_TIMEOUT_USER_MESSAGE,
   EMPTY_AGENT_RESPONSE_MESSAGE,
   DEFAULT_SUBMITTED_STALL_MS,
   DEFAULT_STREAMING_STALL_MS,
+  DEFAULT_TURN_STREAM_STALL_MS,
 } from "../../lib/chat-stall-watchdog"
 import {
   createTodoStateStore,
@@ -490,6 +498,8 @@ export type QueuedMessage = {
   files?: FileAttachment[]
   selectedModel?: string
   references?: ChatReference[]
+  /** Who produced this message (SHO-708); absent means the person typed it. */
+  messageOrigin?: MessageOrigin
   status?: string
   error?: string
   /**
@@ -603,6 +613,13 @@ export interface ChatPanelProps {
   isCollapsed?: boolean
   onCollapsedChange?: (collapsed: boolean) => void
   initialMessage?: string
+  /**
+   * Who wrote `initialMessage` (SHO-708). `'auto'` means the app composed it
+   * for the person — the onboarding build brief, the marketplace install
+   * message — and it must not count as their first typed turn. Omitted means
+   * the person typed it.
+   */
+  initialMessageOrigin?: MessageOrigin
   initialFiles?: FileAttachment[]
   /** Personal-shell composer prefill; stages text without sending it. */
   prefillRequest?: RestoreDraftRequest | null
@@ -1032,6 +1049,22 @@ const STREAM_ERROR_REPORT_DELAY_MS = 90_000
  */
 const EARLY_PROBE_REUSE_MS = 2_000
 
+/**
+ * Whether the app is on screen right now, on either platform.
+ *
+ * `AppState` and `document.visibilityState` are the two ways to know, and every
+ * path that must not run while the phone is in a pocket reads this one helper
+ * so the watchdog and the recovery loop cannot disagree about it (SHO-674 §D).
+ */
+function appIsForegroundNow(): boolean {
+  return isAppForeground({
+    platform: Platform.OS,
+    documentHidden:
+      typeof document !== "undefined" && document.visibilityState === "hidden",
+    appState: AppState.currentState,
+  })
+}
+
 /** Which turn a message belongs to, for the rejoin's give-up bookkeeping. */
 function rejoinTurnKey(message: UIMessage | undefined): string | null {
   if (!message) return null
@@ -1222,6 +1255,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
   isCollapsed: controlledIsCollapsed,
   onCollapsedChange,
   initialMessage,
+  initialMessageOrigin,
   initialFiles,
   prefillRequest,
   onPrefillConsumed,
@@ -2551,6 +2585,23 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const currentTurnIdRef = useRef<string | null>(null)
   const turnCompletedRef = useRef<boolean>(false)
   const turnLastSeqRef = useRef<number>(0)
+  // `data-turn-start` has arrived for the current turn. From that frame on the
+  // runtime writes a `data-turn-seq` keepalive at least every 5 s, so a silent
+  // body is provably dead after three of them — this is what lets the stall
+  // watchdog act in 15 s instead of the pre-turn-start 180 s (SHO-674 §B).
+  const turnStreamStartedRef = useRef(false)
+  // When the app went to the background, for `chat_foreground_resume`.
+  const appBackgroundedAtRef = useRef<number | null>(null)
+  // A recovery the background gate parked, restarted on the next foreground
+  // (SHO-674 §D): probing while Android has the radio off only burns the budget.
+  const parkedStallRecoveryRef = useRef<{
+    sessionId: string
+    turnId: string | null
+  } | null>(null)
+  const stallRecoveryInFlightRef = useRef(false)
+  // One foreground re-check at a time: `focus` and `visibilitychange` (and
+  // AppState's `inactive` → `active`) fire together on some platforms.
+  const foregroundResumeRef = useRef(false)
   // Auto-recovery bookkeeping: which turn we've already tried to auto-recover
   // (so a single stalled turn fires recovery exactly once), and a ref-held
   // recovery callback so the early falling-edge effect can invoke the
@@ -2576,7 +2627,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     try {
       const report = buildChatStreamErrorReport(pending.err, { ...pending.ctx, recovered })
       if (report) {
-        Sentry.captureException(pending.err, {
+        captureException(pending.err, {
           level: report.level,
           tags: report.tags,
           extra: report.extra,
@@ -2711,6 +2762,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // The send the API refused, recorded by `onError` because the SDK resolves a
   // refused send instead of throwing it (see session-refusal.ts).
   const refusedSendRef = useRef<RefusedSend | null>(null)
+  // A send the server queued for an offline desktop (SHO-689). The transport
+  // reports it right after the POST, but the queue hook is created later in this
+  // render, so the report lands in a ref that the wiring below fills in.
+  const queuedTurnHandlerRef = useRef<((turn: QueuedChatTurn) => void) | null>(null)
+  const handleQueuedTurn = useCallback((turn: QueuedChatTurn) => {
+    queuedTurnHandlerRef.current?.(turn)
+  }, [])
+
   const reauthorizeChat = useCallback(async (): Promise<boolean> => {
     // A direct-to-runtime request carries no platform session to refresh: a
     // 401 there is the runtime's own token, not the person's sign-in.
@@ -2749,6 +2808,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
     // Anthropic TTFB).
     onChunk: bumpChatProgress,
     getClientTurnId,
+    // A send to a hosted workspace whose desktop is away is queued, not run
+    // (SHO-689): say so on the row instead of leaving an empty turn.
+    onQueuedTurn: handleQueuedTurn,
     // Reopening a live turn gets the message so far in one chunk instead of
     // the whole stream replayed; `withResumeReplayReset` applies it below.
     resumeSnapshot: true,
@@ -2836,7 +2898,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // enough — with no throw to catch, the restore never ran (QA round 1).
         refusedSendRef.current = refusedSendFor(pendingClientTurnIdRef.current)
         setSessionExpired(true)
-        Sentry.captureException(err, {
+        captureException(err, {
           level: "warning",
           tags: {
             [SHOGO_TELEMETRY_TAG]: "chat_session_expired",
@@ -3352,6 +3414,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // cleared it before the turn completed).
         setConnectivityWait(null)
         setUsageLimitNotice(null)
+        // From here the runtime owes a seq keepalive every 5 s (SHO-674 §B).
+        turnStreamStartedRef.current = true
       }
       if (dataPart.type === "data-turn-seq") {
         const seq = (dataPart as any).data?.seq
@@ -3361,6 +3425,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       }
       if (dataPart.type === "data-turn-complete") {
         turnCompletedRef.current = true
+        turnStreamStartedRef.current = false
         const d = (dataPart as any).data ?? {}
         // The trial offer waits for a turn that finished on its own (SHO-662):
         // a stop, an abort or an errored turn is not a finished first build.
@@ -4030,7 +4095,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         `[ChatPanel] Refused to attach the live turn (${context}, reason=${reason}); reloading history first`,
       )
       try {
-        Sentry.captureMessage("chat_live_turn_attach_blocked", {
+        captureMessage("chat_live_turn_attach_blocked", {
           level: "warning",
           tags: { context, reason },
           extra: {
@@ -4097,7 +4162,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             "giving up on auto-recovery and falling back to the manual Retry banner",
         )
         try {
-          Sentry.captureMessage("chat_auto_resume_circuit_breaker_tripped", {
+          captureMessage("chat_auto_resume_circuit_breaker_tripped", {
             level: "warning",
             tags: { reason },
             extra: {
@@ -4340,6 +4405,31 @@ const ChatPanelContent = observer(function ChatPanelContent({
     isStreaming,
     onTurnAvailable: resumeQueuedTurn,
   })
+
+  // A queued send has no turn to attach to, so the queue is the only place it
+  // can be shown (SHO-689). Remember which machine each one waits for, so its
+  // dock row says so, and re-read the queue now — the row already exists
+  // server-side, and nothing else would reload it until a turn ends.
+  const [queuedHostByMessage, setQueuedHostByMessage] = useState<Record<string, string>>({})
+  // The hook's returned object is rebuilt every render; its `reload` is stable.
+  const reloadQueue = serverQueue.reload
+  useEffect(() => {
+    queuedTurnHandlerRef.current = (turn: QueuedChatTurn) => {
+      const id = turn.queuedMessageId
+      const hostName = turn.hostName
+      if (id && hostName) {
+        setQueuedHostByMessage((previous) => ({ ...previous, [id]: hostName }))
+      }
+      // A still-queued message belongs to the dock alone (see
+      // `queued-user-message.ts`): the transcript copy of this send comes back
+      // from the dock's row when the machine returns and the turn runs.
+      if (id) setMessages((previous) => previous.filter((message) => message.id !== id))
+      void reloadQueue()
+    }
+    return () => {
+      queuedTurnHandlerRef.current = null
+    }
+  }, [reloadQueue, setMessages])
 
   // Watch messages for tool-invocation state transitions during a live
   // turn and emit `tool-activity` events so the EZ Mode overlay can
@@ -4920,9 +5010,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
     clearTrialOfferEverywhere()
     router.push({
       pathname: "/(app)/billing",
-      params: withTrial
-        ? { trial: trialOffer.plan }
-        : { checkout: trialOffer.plan },
+      params: trialOffer.offer
+        ? { checkout: trialOffer.plan, offer: trialOffer.offer }
+        : withTrial
+          ? { trial: trialOffer.plan }
+          : { checkout: trialOffer.plan },
     } as any)
   }, [trialOffer, trialEligible, clearTrialOfferEverywhere, router])
 
@@ -5251,7 +5343,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `historyTailRole=${historyTailRole}, historyRows=${history.length})`,
       )
       try {
-        Sentry.captureMessage("chat_history_paint_dropped_reply", {
+        captureMessage("chat_history_paint_dropped_reply", {
           level: "warning",
           tags: { context, reason },
           extra: {
@@ -5291,7 +5383,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `rows=${previous.length}->${next.length}, tail=${tailRole(previous)}->${tailRole(next)})`,
       )
       try {
-        Sentry.captureMessage("chat_reply_removed_by_paint", {
+        captureMessage("chat_reply_removed_by_paint", {
           level: "error",
           tags: { context },
           extra: {
@@ -5555,43 +5647,308 @@ const ChatPanelContent = observer(function ChatPanelContent({
     }
   })
 
+  /**
+   * One breadcrumb per foreground that had a turn in flight, so the fix can be
+   * measured in Sentry rather than by feel (SHO-674 §E).
+   */
+  const reportForegroundResume = useCallback(
+    (
+      outcome: "healthy" | "reattached" | "reloaded" | "retry-banner",
+      opts: {
+        backgroundMs: number
+        msSinceLastByte: number
+        attempts?: number
+        probeStatus?: string
+        resumedParkedRecovery?: boolean
+      },
+    ) => {
+      const secondsSinceLastByte = Math.round(Math.max(0, opts.msSinceLastByte) / 1000)
+      console.log(
+        `[ChatPanel] foreground resume: ${outcome} after ${Math.round(opts.backgroundMs / 1000)}s away, ` +
+          `${secondsSinceLastByte}s since the last byte (lastSeq=${turnLastSeqRef.current})`,
+      )
+      try {
+        captureMessage("chat_foreground_resume", {
+          level: "info",
+          tags: { outcome, platform: Platform.OS },
+          extra: {
+            outcome,
+            backgroundMs: opts.backgroundMs,
+            secondsSinceLastByte,
+            lastSeq: turnLastSeqRef.current,
+            attempts: opts.attempts ?? 0,
+            probeStatus: opts.probeStatus ?? "not-probed",
+            turnStarted: turnStreamStartedRef.current,
+            resumedParkedRecovery: Boolean(opts.resumedParkedRecovery),
+          },
+        })
+      } catch (err) {
+        console.warn("[ChatPanel] Sentry.captureMessage threw:", err)
+      }
+    },
+    [],
+  )
+
+  /**
+   * Everything one return to the foreground has to do, for native
+   * (`AppState` → `active`) and web (`visibilitychange` → visible) alike.
+   *
+   * Two cases, and only the second one is new:
+   *
+   *   - Not streaming: today's pair — attach to a live turn, or repaint a reply
+   *     that landed while the window was behind another chat (SHO-53).
+   *   - Streaming: the body may be half-open. `useChat` still says `streaming`
+   *     while nothing arrives, which is exactly why both of the calls above
+   *     return early and leave the partial reply on screen for minutes
+   *     (SHO-674; SHOGO-IOS-10 / IOS-R / IOS-1D). Give a live socket the flush
+   *     grace, then ask the runtime: still `active` means reattach from
+   *     `lastSeq`, a terminal answer means paint the full saved reply.
+   *
+   * An unanswered probe is retried with a short backoff before it means
+   * anything: right after resume the radio is usually not up yet, and reading
+   * that first silence as "runtime gone" is what put the Retry banner over a
+   * turn that was still running.
+   */
+  const onForeground = useCallback(() => {
+    if (foregroundResumeRef.current) return
+    const sessionId = currentSessionIdRef.current
+    if (!sessionId) return
+    const now = Date.now()
+    // `window.focus` also fires when someone clicks back into a window that
+    // never left: that is not a return from the background, and treating it as
+    // one would both drop a healthy stream for a reattach and keep restarting
+    // the stall window on every click (hiding a genuinely wedged body).
+    const wasAway = appBackgroundedAtRef.current !== null
+    const backgroundMs = wasAway
+      ? now - (appBackgroundedAtRef.current as number)
+      : 0
+    appBackgroundedAtRef.current = null
+    // Background time must never count toward a stall, and every path below
+    // starts its own window. This used to live in a `document`-only listener,
+    // so it was a no-op on native — and the watchdog then tripped 180 s of
+    // background time on the first tick after return.
+    if (wasAway) lastChatProgressAtRef.current = now
+
+    // A recovery parked by the background gate is reattaching work that was
+    // already justified; restart it instead of re-deriving the decision (§D).
+    const parked = parkedStallRecoveryRef.current
+    if (parked && parked.sessionId === sessionId) {
+      parkedStallRecoveryRef.current = null
+      reportForegroundResume("reattached", {
+        backgroundMs,
+        msSinceLastByte: 0,
+        resumedParkedRecovery: true,
+      })
+      stallRecoveryRef.current?.()
+      return
+    }
+
+    if (isStreamingRef.current) {
+      // Only a return from the background can leave a half-open body behind; a
+      // plain window focus is no evidence that anything is wrong. A body that
+      // dies while the window stays visible is the stall watchdog's job.
+      if (!wasAway) return
+      // A recovery loop already owns this turn's probes; a second set here
+      // would race it for the same body.
+      if (stallRecoveryInFlightRef.current) return
+      const turnId = currentTurnIdRef.current
+      foregroundResumeRef.current = true
+      void (async () => {
+        try {
+          // A live socket delivers what the OS buffered for it the moment the
+          // app is active; one with nothing to show is suspect.
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, FOREGROUND_BYTE_GRACE_MS),
+          )
+          if (currentSessionIdRef.current !== sessionId) return
+          if (!isStreamingRef.current) {
+            // It resumed on its own (bytes, or a clean end): nothing to fix.
+            void repaintIfBehindPersistedTailRef.current()
+            return
+          }
+          const msSinceLastByte = Date.now() - lastChatProgressAtRef.current
+          const result = await resumeTurnAfterForeground({
+            isStreaming: true,
+            msSinceLastByte,
+            graceMs: FOREGROUND_BYTE_GRACE_MS,
+            probe: async () => {
+              if (!API_URL) return { answered: false, status: "unknown" as const }
+              try {
+                const snapshot = await probeChatTurnBounded({
+                  url: buildChatTurnUrl(
+                    API_URL,
+                    projectId,
+                    localAgentUrl,
+                    sessionId,
+                    chatWorkspaceId,
+                  ),
+                  fetch: expoFetch,
+                  headers: nativeHeaders ? nativeHeaders() : undefined,
+                  credentials: authedCredentials(),
+                })
+                return { answered: snapshot.answered, status: snapshot.status }
+              } catch {
+                return { answered: false, status: "unknown" as const }
+              }
+            },
+            isCancelled: () =>
+              currentSessionIdRef.current !== sessionId ||
+              (turnId !== null && currentTurnIdRef.current !== turnId),
+          })
+          if (result.cancelled || currentSessionIdRef.current !== sessionId) return
+          // The stream may have come back while the probe was in flight — never
+          // drop a body that is delivering again.
+          if (!isStreamingRef.current) return
+          const meta = {
+            backgroundMs,
+            msSinceLastByte,
+            attempts: result.attempts,
+            probeStatus: result.probe?.status ?? "unanswered",
+          }
+
+          if (result.action === "healthy" || result.action === "idle") {
+            reportForegroundResume("healthy", meta)
+            return
+          }
+
+          if (result.action === "stop-and-reattach") {
+            // The turn is running and this body is not: the same decision the
+            // stall watchdog makes in `stop-and-reattach`, without the wait.
+            console.warn(
+              `[ChatPanel] foreground: turn ${turnId} is active but the body delivered nothing for ` +
+                `${Math.round(msSinceLastByte / 1000)}s — dropping it to reattach from lastSeq=${turnLastSeqRef.current}`,
+            )
+            stallWatchdogTrippedRef.current = false
+            stallKeepAliveRef.current = { turnId, count: 0 }
+            try {
+              void stop()
+            } catch (err) {
+              console.warn("[ChatPanel] foreground stop() threw:", err)
+            }
+            // The SDK finalises the aborted body first; the resume then replays
+            // the buffered tail into the reply already on screen.
+            setTimeout(() => {
+              if (currentSessionIdRef.current !== sessionId) return
+              guardedAutoResumeStream("stall-recovery")
+            }, 250)
+            reportForegroundResume("reattached", meta)
+            return
+          }
+
+          if (result.action === "stop-and-reload") {
+            // The turn already ended while the app was away: the full reply is
+            // saved, so paint it instead of waiting on the dead body.
+            console.warn(
+              `[ChatPanel] foreground: turn ${turnId} ended server-side (${result.probe?.status}) — reloading saved history`,
+            )
+            try {
+              void stop()
+            } catch (err) {
+              console.warn("[ChatPanel] foreground stop() threw:", err)
+            }
+            setTimeout(() => {
+              if (currentSessionIdRef.current !== sessionId) return
+              refreshHistoryRef.current()
+            }, 500)
+            reportForegroundResume("reloaded", meta)
+            return
+          }
+
+          if (result.action === "stop-and-verify") {
+            // The runtime holds no turn for this session: paint what was saved
+            // and only offer Retry when no reply was written.
+            console.warn(
+              `[ChatPanel] foreground: runtime holds no turn for ${sessionId} — painting saved history`,
+            )
+            stallWatchdogTrippedRef.current = false
+            try {
+              void stop()
+            } catch (err) {
+              console.warn("[ChatPanel] foreground stop() threw:", err)
+            }
+            setTimeout(() => {
+              if (currentSessionIdRef.current !== sessionId) return
+              void settleFromSavedHistoryRef.current().then(({ replyMissing }) => {
+                if (!replyMissing || currentSessionIdRef.current !== sessionId) return
+                setErrorDismissed(false)
+                setEmptyResponseError(STALL_TIMEOUT_USER_MESSAGE)
+              })
+            }, 500)
+            reportForegroundResume("reloaded", meta)
+            return
+          }
+
+          // Every probe went unanswered while the network woke up: the existing
+          // unanswered path — break the wedge and offer Retry.
+          console.warn(
+            `[ChatPanel] foreground: ${result.attempts} /turn probes went unanswered after resume — showing Retry`,
+          )
+          stallWatchdogTrippedRef.current = true
+          setErrorDismissed(false)
+          setEmptyResponseError(STALL_TIMEOUT_USER_MESSAGE)
+          try {
+            void stop()
+          } catch (err) {
+            console.warn("[ChatPanel] foreground stop() threw:", err)
+          }
+          reportForegroundResume("retry-banner", meta)
+        } finally {
+          foregroundResumeRef.current = false
+        }
+      })()
+      return
+    }
+
+    // Focus fires on every click back into the window.
+    if (now - lastLiveTurnCheckAtRef.current < 3000) return
+    // Both halves are one-shot per focus event: a live turn is attached to,
+    // and a turn that finished elsewhere is repainted from saved history.
+    // Nothing here polls.
+    void attachToLiveTurnIfAny().then((attached) => {
+      if (attached || currentSessionIdRef.current !== sessionId) return
+      void repaintIfBehindPersistedTail()
+    })
+  }, [
+    projectId,
+    localAgentUrl,
+    chatWorkspaceId,
+    expoFetch,
+    nativeHeaders,
+    stop,
+    guardedAutoResumeStream,
+    attachToLiveTurnIfAny,
+    repaintIfBehindPersistedTail,
+    reportForegroundResume,
+  ])
+
   useEffect(() => {
     if (!isActive || !currentSessionId) return
-    let cancelled = false
-    const recheck = () => {
-      // Focus fires on every click back into the window.
-      if (Date.now() - lastLiveTurnCheckAtRef.current < 3000) return
-      // Both halves are one-shot per focus event: a live turn is attached to,
-      // and a turn that finished elsewhere is repainted from saved history.
-      // Nothing here polls.
-      void attachToLiveTurnIfAny().then((attached) => {
-        if (attached || cancelled) return
-        void repaintIfBehindPersistedTail()
-      })
-    }
     if (Platform.OS === "web") {
       if (typeof window === "undefined" || typeof document === "undefined") {
         return
       }
       const onVisibility = () => {
-        if (document.visibilityState === "visible") recheck()
+        if (document.visibilityState === "hidden") {
+          appBackgroundedAtRef.current = Date.now()
+          return
+        }
+        onForeground()
       }
-      window.addEventListener("focus", recheck)
+      window.addEventListener("focus", onForeground)
       document.addEventListener("visibilitychange", onVisibility)
       return () => {
-        cancelled = true
-        window.removeEventListener("focus", recheck)
+        window.removeEventListener("focus", onForeground)
         document.removeEventListener("visibilitychange", onVisibility)
       }
     }
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") recheck()
+      if (state === "active") onForeground()
+      else appBackgroundedAtRef.current = Date.now()
     })
     return () => {
-      cancelled = true
       subscription.remove()
     }
-  }, [isActive, currentSessionId, attachToLiveTurnIfAny, repaintIfBehindPersistedTail])
+  }, [isActive, currentSessionId, onForeground])
 
   const wasTransportStreamingRef = useRef(false)
   // A window that followed a turn must keep following: the next message in the
@@ -5699,6 +6056,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
       reload: () => reloadPersistedResponse({ requireReply: false }),
       isSettled: settled,
       isCancelled: () => cancelled || isStreamingRef.current,
+      isHidden: () =>
+        typeof document !== "undefined" && document.visibilityState === "hidden",
       intervalMs: NOTIFY_WAKE_POLL_INTERVAL_MS,
       maxWaitMs: NOTIFY_WAKE_MAX_WAIT_MS,
       onError: (error) => {
@@ -7605,6 +7964,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
           : undefined
       pendingClientTurnIdRef.current = clientTurnId
       joinedStreamRef.current = false
+      // A send starts pre-turn-start: nothing has been written for it yet, so
+      // the long thresholds apply until its `data-turn-start` lands.
+      turnStreamStartedRef.current = false
       // Both describe THIS request: the refresh the transport may ask for, and
       // the refusal `onError` may report. Nothing from an earlier send carries
       // over.
@@ -7850,6 +8212,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
             extraBody.clientTurnId) ||
           generateClientTurnId()
         pendingClientTurnIdRef.current = clientTurnId
+        // A new logical send starts pre-turn-start: until `data-turn-start`
+        // lands for it, silence is a cold pod / prompt build, not a dead body.
+        turnStreamStartedRef.current = false
 
         // Session list reloads replace the MST node for this id, so look it up
         // now rather than reading a render-time node that may be dead.
@@ -8066,7 +8431,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
           nextMessage.content,
           nextMessage.files,
           nextMessage.selectedModel,
-          undefined,
+          nextMessage.messageOrigin
+            ? { messageOrigin: nextMessage.messageOrigin }
+            : undefined,
           nextMessage.references,
         )
       }
@@ -8254,25 +8621,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
     lastChatProgressAtRef.current = Date.now()
   }, [messages, status])
 
-  // Restart the stall window whenever the tab returns to the foreground. While
-  // hidden, `setInterval` is throttled/suspended and `Date.now()` jumps, so a
-  // long background stint would otherwise make the watchdog trip on the first
-  // foreground tick — force-stopping a healthy turn and emitting a false
-  // `chat_stall_watchdog_tripped` (Sentry REACT-38: ~half of trips had elapsed
-  // ≫ threshold, up to ~2h). Resetting the progress mark on refocus gives the
-  // turn a fresh threshold window to show progress / auto-resume reattach.
-  useEffect(() => {
-    if (typeof document === "undefined") return
-    const onVisibility = () => {
-      lastChatProgressAtRef.current = resolveProgressAfterVisibilityChange({
-        isVisibleNow: document.visibilityState === "visible",
-        now: Date.now(),
-        lastProgressAt: lastChatProgressAtRef.current,
-      })
-    }
-    document.addEventListener("visibilitychange", onVisibility)
-    return () => document.removeEventListener("visibilitychange", onVisibility)
-  }, [])
+  // The stall window is restarted by `onForeground` (the `AppState` /
+  // `visibilitychange` handler above), not by a `document`-only listener: that
+  // one never fired on native, so a long background on iOS tripped the watchdog
+  // on the first tick after return — force-stopping a healthy turn and
+  // emitting a false `chat_stall_watchdog_tripped` (Sentry REACT-38: ~half of
+  // trips had elapsed ≫ threshold, up to ~2h; SHOGO-IOS-10: `elapsedMs
+  // 297363`). Keeping the reset in one place also means the foreground
+  // decision owns it rather than racing it.
 
   // Desktop-only: same false-stall-trip problem as the tab-visibility case
   // above, but for a real OS sleep/wake (lid close, `pmset sleepnow`, etc.)
@@ -8321,13 +8677,21 @@ const ChatPanelContent = observer(function ChatPanelContent({
       15_000,
     )
     const timer = setInterval(() => {
+      // §D (SHO-674): no watchdog work while the app is away. Nothing arrives
+      // in the background on Android (the radio is blocked) and iOS suspends
+      // the timer, so probing there only burns the `/turn` budget and reports a
+      // trip the person never sees; `onForeground` re-checks on the way back.
+      if (!appIsForegroundNow()) return
       const now = Date.now()
       const lastProgressAt = lastChatProgressAtRef.current
+      const turnStarted =
+        turnStreamStartedRef.current && currentTurnIdRef.current !== null
       if (
         !isChatStalled({
           status,
           lastProgressAt,
           now,
+          turnStarted,
           documentHidden:
             typeof document !== "undefined" &&
             document.visibilityState === "hidden",
@@ -8393,6 +8757,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           turnStatus: snapshot?.status ?? "unknown",
           answered: Boolean(snapshot?.answered),
           keptAlive: keptAliveSoFar,
+          turnStarted,
         })
         stallKeepAliveRef.current =
           decision === "stay-attached"
@@ -8407,7 +8772,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           )
           lastChatProgressAtRef.current = Date.now()
           try {
-            Sentry.captureMessage("chat_stall_probe_kept_alive", {
+            captureMessage("chat_stall_probe_kept_alive", {
               level: "warning",
               tags: {
                 projectId: projectId ?? "(none)",
@@ -8436,7 +8801,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             `[ChatPanel] stall watchdog: turn ${stalledTurnId} is active but this stream delivered nothing for ${elapsedMs}ms — dropping the dead body to reattach`,
           )
           try {
-            Sentry.captureMessage("chat_stall_probe_reattached", {
+            captureMessage("chat_stall_probe_reattached", {
               level: "warning",
               tags: {
                 projectId: projectId ?? "(none)",
@@ -8522,7 +8887,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // blocked, but every trip is still a missed-progress signal
         // we want to investigate.
         try {
-          Sentry.captureMessage("chat_stall_watchdog_tripped", {
+          captureMessage("chat_stall_watchdog_tripped", {
             level: "warning",
             tags: {
               projectId: projectId ?? "(none)",
@@ -8533,6 +8898,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
               elapsedMs,
               submittedThresholdMs: DEFAULT_SUBMITTED_STALL_MS,
               streamingThresholdMs: DEFAULT_STREAMING_STALL_MS,
+              turnStreamThresholdMs: DEFAULT_TURN_STREAM_STALL_MS,
+              turnStarted,
               lastProgressAt,
               now,
               turnId: stalledTurnId,
@@ -8906,10 +9273,16 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
   const displayedQueue = useMemo(
     () =>
-      [...serverQueue.queuedMessages, ...messageQueue].filter(
-        (message) => !sentNowIds.has(message.id),
-      ),
-    [messageQueue, sentNowIds, serverQueue.queuedMessages],
+      [...serverQueue.queuedMessages, ...messageQueue]
+        .filter((message) => !sentNowIds.has(message.id))
+        // A row the server queued because the workspace's desktop is away says
+        // which machine it waits for (SHO-689) — the dock's rows carry it.
+        .map((message) =>
+          queuedHostByMessage[message.id]
+            ? { ...message, waitsFor: queuedHostByMessage[message.id] }
+            : message,
+        ),
+    [messageQueue, sentNowIds, serverQueue.queuedMessages, queuedHostByMessage],
   )
 
   /**
@@ -8921,6 +9294,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       trimmedContent: string,
       perMsgModel: string | undefined,
       references: ChatReference[] | undefined,
+      messageOrigin?: MessageOrigin,
     ) => {
       const planToSend = confirmedPlanRef.current
       confirmedPlanRef.current = null
@@ -8936,6 +9310,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         focusedProjectId,
         agentMode: perMsgModel || selectedModel,
         dualPlan: dualPlanRef.current,
+        messageOrigin,
         viewer: canvasViewerPayload({
           isPhoneViewport,
           platform: Platform.OS,
@@ -8995,6 +9370,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      messageOrigin?: MessageOrigin,
     ) => {
       const trimmedContent = content.trim()
       if (!(await ensureAiConsentForMessage())) {
@@ -9004,7 +9380,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         return
       }
 
-      const body = buildQueuedBody(trimmedContent, perMsgModel, references)
+      const body = buildQueuedBody(trimmedContent, perMsgModel, references, messageOrigin)
 
       // The dock row is the create's own optimistic insert, so it has to be
       // the first thing that happens: the message is queued, not sent, and it
@@ -9056,9 +9432,10 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      messageOrigin?: MessageOrigin,
     ) => {
       const trimmedContent = content.trim()
-      const body = buildQueuedBody(trimmedContent, perMsgModel, references)
+      const body = buildQueuedBody(trimmedContent, perMsgModel, references, messageOrigin)
       try {
         await serverQueue.edit(id, {
           content: trimmedContent,
@@ -9099,7 +9476,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           "[ChatPanel] The queued message could not be edited in place:",
           error,
         )
-        await enqueueServerMessage(trimmedContent, files, perMsgModel, references)
+        await enqueueServerMessage(trimmedContent, files, perMsgModel, references, messageOrigin)
       }
     },
     [
@@ -9122,6 +9499,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
       files?: FileAttachment[],
       perMsgModel?: string,
       references?: ChatReference[],
+      /**
+       * Who wrote this message (SHO-708). Omitted means the person; `'auto'`
+       * is the app sending for them, and the API's ad conversions skip it.
+       */
+      messageOrigin?: MessageOrigin,
     ) => {
       if (!currentSessionId) {
         console.warn("[ChatPanel] No session ID - message will be lost!")
@@ -9156,6 +9538,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               files,
               selectedModel: perMsgModel,
               references,
+              messageOrigin,
             }),
           )
           setEditingQueuedId(null)
@@ -9168,6 +9551,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             perMsgModel,
             references,
+            messageOrigin,
           )
           return
         }
@@ -9193,6 +9577,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             selectedModel: perMsgModel,
             references,
+            messageOrigin,
             waitingForRuntime: true,
           },
         ])
@@ -9215,6 +9600,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               files,
               selectedModel: perMsgModel,
               references,
+              messageOrigin,
             },
           ])
         }
@@ -9228,6 +9614,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             files,
             perMsgModel,
             references,
+            messageOrigin,
           )
         } catch (error) {
           console.warn(
@@ -9284,7 +9671,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         trimmedContent,
         files,
         perMsgModel,
-        undefined,
+        messageOrigin ? { messageOrigin } : undefined,
         references,
       )
     },
@@ -9401,11 +9788,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
     hasInjectedInitialMessageRef.current = true
     setPendingInitialMessage(initialMessage)
-    handleSendMessage(initialMessage, initialFiles)
+    handleSendMessage(initialMessage, initialFiles, undefined, undefined, initialMessageOrigin)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     initialMessage,
     initialFiles,
+    initialMessageOrigin,
     currentSessionId,
     isInitialLoadComplete,
     handleSendMessage,
@@ -9618,6 +10006,21 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // transition), and any session switch / new turn / user-stop cancels it.
   const attemptStallRecovery = useCallback(() => {
     if (!currentSessionId || !API_URL) return
+    // §D (SHO-674): a recovery must not spend its probe budget in the
+    // background. Android kills the socket the moment the app is backgrounded
+    // (SHOGO-ANDROID-5) and the radio is blocked, so all 12 probes failed and
+    // recovery gave up with nothing left to re-arm it (ANDROID-2C). Park it for
+    // the foreground handler to restart.
+    if (stallRecoveryGate(appIsForegroundNow()) === "park") {
+      console.log(
+        `[ChatPanel] auto-recovery parked while the app is in the background (turn ${currentTurnIdRef.current})`,
+      )
+      parkedStallRecoveryRef.current = {
+        sessionId: currentSessionId,
+        turnId: currentTurnIdRef.current,
+      }
+      return
+    }
     const recoverySessionId = currentSessionId
     const recoveryTurnId = currentTurnIdRef.current
     const fromSeqAtStall = turnLastSeqRef.current
@@ -9630,6 +10033,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     const MAX_ATTEMPTS = 12
 
     setStreamAutoRecovering(true)
+    stallRecoveryInFlightRef.current = true
     void (async () => {
       try {
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -9722,7 +10126,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               flushStreamErrorReportRef.current(!replyMissing)
               if (replyMissing && currentSessionIdRef.current === recoverySessionId) {
                 try {
-                  Sentry.captureMessage("chat_stall_recovery_gave_up", {
+                  captureMessage("chat_stall_recovery_gave_up", {
                     level: "warning",
                     tags: {
                       projectId: projectId ?? "(none)",
@@ -9751,7 +10155,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               // (stream ended without turn-complete and could not be
               // reattached) shows the same banner, so report it separately.
               try {
-                Sentry.captureMessage("chat_stall_recovery_gave_up", {
+                captureMessage("chat_stall_recovery_gave_up", {
                   level: "warning",
                   tags: {
                     projectId: projectId ?? "(none)",
@@ -9784,6 +10188,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         }
       } finally {
         setStreamAutoRecovering(false)
+        stallRecoveryInFlightRef.current = false
       }
     })()
   }, [
@@ -11467,6 +11872,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
                       {showTrialOffer && trialOffer ? (
                         <TrialOfferCard
                           plan={trialOffer.plan}
+                          offer={trialOffer.offer}
                           trial={trialOfferOffersTrial(trialOffer, trialEligible)}
                           onStart={handleTrialOfferStart}
                           onDismiss={handleTrialOfferDismiss}

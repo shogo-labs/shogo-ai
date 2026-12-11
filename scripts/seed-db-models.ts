@@ -835,6 +835,81 @@ async function seedGptLive1(): Promise<void> {
 }
 
 /**
+ * GPT-Live 1.1 — the EZ Mode / relay default (SHO-681). Same rates as
+ * GPT-Live 1, and no standby column: the registry reads `usdPerMinuteStandby`
+ * back from the catalog through `apiModel`.
+ */
+async function seedGptLive11(): Promise<void> {
+  const common = {
+    displayName: 'GPT-Live 1.1',
+    shortDisplayName: 'GPT-Live 1.1',
+    tier: 'standard',
+    family: 'gpt',
+    generation: 'current',
+    kind: 'live',
+    maxOutputTokens: 0,
+    enabled: true,
+    aliases: ['gpt-live-1.1'],
+    description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
+    usdPerMinute: 0.05,
+    // Live sessions are billed by duration rather than tokens.
+    inputPerMillion: 0,
+    cachedInputPerMillion: 0,
+    cacheWritePerMillion: 0,
+    outputPerMillion: 0,
+    updatedBy: SEED_USER,
+  }
+  await upsertModel(
+    { provider: 'openai', apiModel: 'gpt-live-1.1' },
+    { providerId: null, sortOrder: 100, ...common },
+    omit(common, ['enabled']),
+  )
+  console.log('[seed-db-models] Upserted GPT-Live 1.1')
+}
+
+/**
+ * Gemini Live. Its token prices live on the catalog entry (`livePricing`),
+ * which the registry reads back through `apiModel`, so the row carries no
+ * `usdPerMinute` — the meter must never fall back to a flat per-minute rate
+ * for a model billed from `usageMetadata`.
+ */
+async function seedGemini4Live(): Promise<void> {
+  const entry = getModelEntry('gemini-4-live')
+  if (!entry) {
+    console.error('[seed-db-models] WARNING: no catalog entry for gemini-4-live — skipping')
+    return
+  }
+  const costs = getModelDollarCosts(entry.billingModel)
+  const common = {
+    displayName: entry.displayName,
+    shortDisplayName: entry.shortDisplayName,
+    tier: entry.tier,
+    family: entry.family,
+    generation: 'current',
+    kind: 'live',
+    maxOutputTokens: 0,
+    contextWindow: entry.contextWindow ?? null,
+    enabled: true,
+    aliases: ['gemini-4-live'],
+    description: entry.description ?? null,
+    // Null, not 0: a 0 would read as "free per minute" instead of "not billed
+    // per minute", and the meter distinguishes the two paths by `livePricing`.
+    usdPerMinute: null,
+    inputPerMillion: costs.inputPerMillion,
+    cachedInputPerMillion: costs.cachedInputPerMillion,
+    cacheWritePerMillion: costs.cacheWritePerMillion,
+    outputPerMillion: costs.outputPerMillion,
+    updatedBy: SEED_USER,
+  }
+  await upsertModel(
+    { provider: 'google', apiModel: 'gemini-4-live' },
+    { providerId: null, sortOrder: 101, ...common },
+    omit(common, ['enabled']),
+  )
+  console.log('[seed-db-models] Upserted Gemini 4 Live')
+}
+
+/**
  * Seed all Google Gemini models. Rates are sourced from `getModelDollarCosts`
  * (which honours the Dec-1 and Jan-1 price steps), so re-running on or after
  * 2026-12-01 automatically updates Carbon and Argon to their post-step prices.
@@ -921,6 +996,8 @@ export const SEEDERS: Array<[string, () => Promise<void>]> = [
   ['hoshi-2-0', seedDeepSeek],
   ['glm-5-3-flash', seedGlmFlash],
   ['gpt-live-1', seedGptLive1],
+  ['gpt-live-1.1', seedGptLive11],
+  ['gemini-4-live', seedGemini4Live],
   ['gpt-6-astra', seedGptAstra],
   ['gpt-6-sol', seedGptSol6],
   ['gpt-6-luna', seedGptLuna6],

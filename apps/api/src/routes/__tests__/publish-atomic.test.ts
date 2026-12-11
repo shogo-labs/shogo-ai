@@ -178,6 +178,7 @@ mock.module('../../lib/substrate/router', () => ({
 const podUrl = 'http://pod.invalid'
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => podUrl,
+  getProjectPodTarget: async () => ({ url: podUrl, runtimeKey: 'ws:proj:test' }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))
@@ -191,6 +192,7 @@ mock.module('../../services/billing.service', () => ({
 mock.module('../../services/publish-git.service', () => ({
   flushGitSync: async () => ({ sha: 'sha-1' }),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
   syncProjectToGit: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({ recordCheckpointForCommit: async () => {} }))

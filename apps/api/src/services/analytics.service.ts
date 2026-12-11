@@ -27,8 +27,10 @@ import * as modelRegistry from './model-registry.service'
 import {
   BILLED_USAGE_ACTION_TYPE_LIST,
   BILLED_USAGE_ACTION_TYPES,
+  REFUSED_ZERO_COST_ACTION_TYPES,
   USAGE_CATEGORY_LABELS,
   USAGE_CATEGORY_ORDER,
+  isRefusedZeroCostUsage,
   usageActionLabel,
   isUnknownModel,
   usageCategoryFor,
@@ -59,6 +61,26 @@ import {
   newestVersionPerDevice,
   type DeviceVersionObservation,
 } from '../lib/device-version-events'
+import { findManyInSessionIdChunks } from './session-id-chunks'
+
+/**
+ * SQL predicate for a refused row that cost us nothing: a hosting or storage
+ * charge whose debit was turned down. `rawUsd` on such a row is our own list
+ * price, not a provider's bill — for published hosting it is the whole
+ * cumulative backlog — so it contributes 0 to cost, model cost and fee (SHO-670).
+ * Refused AI rows keep counting their provider cost (SHO-599). One definition
+ * for the three cost statements, so they cannot drift.
+ *
+ * `alias` is the table alias of the statement the fragment goes into (`t` in
+ * the per-event queries, empty in the grouped one); the dot is added here so a
+ * caller cannot produce `t"source"`.
+ */
+function refusedZeroCostSql(alias = 't'): string {
+  const prefix = alias ? `${alias}.` : ''
+  const types = REFUSED_ZERO_COST_ACTION_TYPES.map((type) => `'${type}'`).join(', ')
+  return `(${prefix}"source" = 'refused' AND ${prefix}"actionType" IN (${types}))`
+}
+
 
 /** Parse actionMetadata that may have been double-JSON-stringified. */
 function parseMeta(raw: unknown): Record<string, any> {
@@ -372,6 +394,20 @@ function periodStartAsOf(period: AnalyticsPeriod, asOf?: Date): Date {
   return periodToDate(period, asOf ?? new Date())
 }
 
+/** Every period a route may accept, in one place so validation cannot drift. */
+export const ANALYTICS_PERIODS: readonly AnalyticsPeriod[] = [
+  '1d', '7d', '30d', '90d', '1y', 'mtd', 'last_month',
+]
+
+/**
+ * Guard for a `?period=` query value. Routes return 400 `invalid_period`
+ * rather than casting an unknown string onto {@link AnalyticsPeriod}, which
+ * would silently fall through to the 30d default.
+ */
+export function isAnalyticsPeriod(value: unknown): value is AnalyticsPeriod {
+  return typeof value === 'string' && (ANALYTICS_PERIODS as readonly string[]).includes(value)
+}
+
 /**
  * Build Prisma where clause fragments from scope.
  * Returns an object that can be spread into a where clause.
@@ -409,6 +445,16 @@ interface SqlDialect {
   bind(value: unknown): string
   /** `column` truncated to its UTC day, as the text `YYYY-MM-DD`. */
   day(column: string): string
+  /**
+   * Seconds from `from` to `to` (negative when `to` precedes `from`).
+   *
+   * Signed difference rather than a Date arithmetic literal so the same
+   * statement shape works on both engines: SQLite stores DateTimes as text
+   * (`julianday`) and Postgres subtracts timestamps (`EXTRACT(EPOCH …)`).
+   */
+  secondsBetween(to: string, from: string): string
+  /** Whole days (truncated) from `from` to `to`; 0 for same-day values. */
+  floorDays(to: string, from: string): string
   /**
    * `SUM` of a float (money/token) expression, `0` over no rows.
    *
@@ -476,6 +522,9 @@ function sqlDialect(): SqlDialect {
       params,
       bind,
       day: (column) => `strftime('%Y-%m-%d', ${column})`,
+      secondsBetween: (to, from) => `((julianday(${to}) - julianday(${from})) * 86400.0)`,
+      floorDays: (to, from) =>
+        `CAST(((julianday(${to}) - julianday(${from})) * 86400.0) / 86400.0 AS INTEGER)`,
       sumReal: (expr) => `TOTAL(${expr})`,
       jsonNumber: (column, key) =>
         guarded(
@@ -521,6 +570,8 @@ function sqlDialect(): SqlDialect {
     params,
     bind,
     day: (column) => `TO_CHAR(${column}, 'YYYY-MM-DD')`,
+    secondsBetween: (to, from) => `EXTRACT(EPOCH FROM (${to} - ${from}))`,
+    floorDays: (to, from) => `FLOOR(EXTRACT(EPOCH FROM (${to} - ${from})) / 86400.0)`,
     sumReal: (expr) => `COALESCE(SUM(${expr}), 0)`,
     jsonNumber: (column, key) =>
       `(CASE WHEN jsonb_typeof(${column}->'${key}') = 'number'`
@@ -616,6 +667,8 @@ interface UsageAggregateEvent {
   rawUsd?: number | null
   actionMetadata: unknown
   actionType?: string
+  /** Set on refused rows; a refused hosting/storage charge cost us nothing. */
+  source?: string | null
 }
 
 /**
@@ -664,11 +717,16 @@ function aggregateUsageByModel(
       meta.totalTokens ||
         inputTokens + outputTokens + Number(meta.cachedInputTokens || 0) + Number(meta.cacheWriteTokens || 0),
     )
-    const rawForEvent = event.rawUsd ?? Number(meta.rawUsd ?? meta.dollarCost ?? 0)
+    // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our
+    // own list price, not a provider's bill (SHO-670).
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    const rawForEvent = refusedZero ? 0 : event.rawUsd ?? Number(meta.rawUsd ?? meta.dollarCost ?? 0)
     const split = splitUsageCost({
       billedUsd: event.billedUsd,
-      rawUsd: event.rawUsd,
+      rawUsd: refusedZero ? 0 : event.rawUsd,
       actionMetadata: meta,
+      actionType: event.actionType,
+      source: event.source,
     })
     const unpriced = meta.pricingUnknown === true ? 1 : 0
     const existing = aggregateMap.get(key)
@@ -1275,6 +1333,7 @@ export async function getMemberInsights(
         billedUsd: true,
         rawUsd: true,
         actionType: true,
+        source: true,
         actionMetadata: true,
         createdAt: true,
       },
@@ -1290,11 +1349,12 @@ export async function getMemberInsights(
     }),
   ])
 
-  const toolCalls = sessionIds.length === 0
-    ? []
-    : await prisma.toolCallLog.findMany({
+  // Paged by session id, not one `in` list: a workspace can hold thousands of
+  // chats and Prisma caps a statement at 999 bound parameters (SHO-671).
+  const toolCalls = await findManyInSessionIdChunks(sessionIds, (chunk) =>
+    prisma.toolCallLog.findMany({
       where: {
-        chatSessionId: { in: sessionIds },
+        chatSessionId: { in: chunk },
         createdAt: { gte: since },
         ...(options.userId ? { userId: options.userId } : {}),
       },
@@ -1308,7 +1368,7 @@ export async function getMemberInsights(
         linesRemoved: true,
         createdAt: true,
       },
-    })
+    }))
 
   type MutableModel = MemberModelInsight & { rawModel: string }
   type MutableMember = Omit<MemberInsight, 'models' | 'daily'> & {
@@ -1371,17 +1431,21 @@ export async function getMemberInsights(
   // A turn that folded image/video/3D/music spend into its `chat_message` row is
   // re-split into one line per media kind, so a member's per-model rows show
   // where the money went instead of charging it all to the chat model (SHO-355).
-  const usageLines = usageEvents.flatMap((event) =>
-    expandUsageEvent(event).map((line) => ({
+  const usageLines = usageEvents.flatMap((event) => {
+    // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our
+    // own list price, not a provider's bill (SHO-670).
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    return expandUsageEvent(event).map((line) => ({
       memberId: event.memberId,
       actionType: line.actionType,
+      source: event.source,
       billedUsd: line.billedUsd,
-      rawUsd: line.rawUsd,
+      rawUsd: refusedZero ? 0 : line.rawUsd,
       actionMetadata: line.meta,
       createdAt: event.createdAt,
       requests: line.requests,
-    })),
-  )
+    }))
+  })
 
   const { aggregateMap: usageByModel } = aggregateUsageByModel(usageLines, {
     modelForEvent: (event, meta) => usageLabelFor(String(event.actionType ?? ''), meta).model,
@@ -1400,6 +1464,8 @@ export async function getMemberInsights(
       billedUsd: line.billedUsd,
       rawUsd: line.rawUsd,
       actionMetadata: meta,
+      actionType: line.actionType,
+      source: line.source,
     })
 
     member.requests += line.requests
@@ -1643,20 +1709,25 @@ export async function getSpendTimeseries(
     const numOrNull = (key: string) => d.jsonNumber('t."actionMetadata"', key)
     const metaRaw = `COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0)`
     const rawKnown = `COALESCE(t."rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
+    const refusedZero = refusedZeroCostSql('t')
     // Same per-event split as `splitUsageCost`, so the three lines add up to the
     // cost the chart draws and the clamp stays per row.
-    const modelCost = `CASE WHEN t."billedUsd" > 0 THEN (CASE WHEN COALESCE(${rawKnown}, 0) < t."billedUsd"`
+    const modelCost = `CASE WHEN ${refusedZero} THEN 0`
+      + ` WHEN t."billedUsd" > 0 THEN (CASE WHEN COALESCE(${rawKnown}, 0) < t."billedUsd"`
       + ` THEN COALESCE(${rawKnown}, 0) ELSE t."billedUsd" END)`
       + ` WHEN COALESCE(t."rawUsd", 0) > 0 THEN t."rawUsd" ELSE ${metaRaw} END`
-    const shogoFee = `CASE WHEN t."billedUsd" > 0 AND ${rawKnown} IS NOT NULL`
+    const shogoFee = `CASE WHEN ${refusedZero} THEN 0`
+      + ` WHEN t."billedUsd" > 0 AND ${rawKnown} IS NOT NULL`
       + ` THEN t."billedUsd" - (CASE WHEN ${rawKnown} < t."billedUsd" THEN ${rawKnown} ELSE t."billedUsd" END)`
       + ` ELSE 0 END`
     const unitemized = `CASE WHEN t."billedUsd" > 0 AND ${rawKnown} IS NULL THEN t."billedUsd" ELSE 0 END`
     // For "spend" we want the *actual cost incurred* — `billedUsd` is 0 for
     // events covered by included plan quota or running in local mode, so fall
     // back to `rawUsd` (the provider cost on the event, else inside
-    // `actionMetadata`), or the chart would show nothing spent.
-    const cost = `CASE WHEN t."billedUsd" > 0 THEN t."billedUsd"`
+    // `actionMetadata`), or the chart would show nothing spent. A refused
+    // hosting/storage row is the exception: it cost us nothing, so it is 0.
+    const cost = `CASE WHEN ${refusedZero} THEN 0`
+      + ` WHEN t."billedUsd" > 0 THEN t."billedUsd"`
       + ` WHEN t."rawUsd" IS NOT NULL AND t."rawUsd" > 0 THEN t."rawUsd"`
       + ` ELSE COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0) END`
 
@@ -3042,9 +3113,11 @@ export async function getQualityTimeseries(
       ]
       if (scope.workspaceId) conditions.push(`t."workspaceId" = ${d.bind(scope.workspaceId)}`)
       if (scope.projectId) conditions.push(`t."projectId" = ${d.bind(scope.projectId)}`)
-      // Same per-event cost rule as `eventCostUsd`: billed, else the recorded
-      // provider cost, else the cost inside `actionMetadata`.
-      const cost = `(CASE WHEN t."billedUsd" > 0 THEN t."billedUsd"
+      // Same per-event cost rule as the spend chart: billed, else the recorded
+      // provider cost, else the cost inside `actionMetadata` — except a refused
+      // hosting/storage row, which cost us nothing (SHO-670).
+      const cost = `(CASE WHEN ${refusedZeroCostSql('t')} THEN 0
+          WHEN t."billedUsd" > 0 THEN t."billedUsd"
           WHEN t."rawUsd" IS NOT NULL AND t."rawUsd" > 0 THEN t."rawUsd"
           ELSE COALESCE(${d.jsonNumber('t."actionMetadata"', 'rawUsd')}, ${d.jsonNumber('t."actionMetadata"', 'dollarCost')}, 0) END)`
       // An image hour is not a message cost, so `costPerMessage` keeps the
@@ -3303,10 +3376,16 @@ export async function getUsageLog(
     }).map((line) => {
       const lineMetaForLabel = line.meta
       const label = usageLabelFor(line.actionType, lineMetaForLabel, modelLabels)
+      // A refused hosting/storage charge cost us nothing: the row's `rawUsd` is
+      // our own list price (for published hosting, the whole backlog), so it
+      // must not show up as provider cost here either (SHO-670).
+      const refusedZero = isRefusedZeroCostUsage(line.actionType, event.source)
       const split = splitUsageCost({
         billedUsd: line.billedUsd,
-        rawUsd: line.rawUsd,
+        rawUsd: refusedZero ? 0 : line.rawUsd,
         actionMetadata: lineMetaForLabel,
+        actionType: line.actionType,
+        source: event.source,
       })
       const isFolded = lineMetaForLabel.foldedIntoChatTurn === true
       return {
@@ -3322,7 +3401,7 @@ export async function getUsageLog(
         outputTokens: isFolded ? 0 : (lineMetaForLabel.outputTokens || 0),
         totalTokens: isFolded ? 0 : (lineMetaForLabel.totalTokens || 0),
         billedUsd: line.billedUsd,
-        rawUsd: line.rawUsd,
+        rawUsd: refusedZero ? 0 : line.rawUsd,
         modelCostUsd: split.modelCostUsd,
         shogoFeeUsd: split.shogoFeeUsd,
         unitemizedUsd: split.unitemizedUsd,
@@ -3441,9 +3520,7 @@ export async function getUsageSummary(
 
   // Also get tool call counts per user (from ToolCallLog → ChatSession → Project)
   // We aggregate tool calls through the workspace scope if available
-  const totalToolCalls = await prisma.toolCallLog.count({
-    where: await toolCallWhereFor(scope, since),
-  })
+  const totalToolCalls = await countToolCalls(scope, since)
 
   const summaries: UsageSummaryEntry[] = [...aggregateMap.values()]
     .map((agg) => {
@@ -3548,9 +3625,16 @@ export function workspaceSessionIdsSql(d: SqlDialect, workspaceIds: string[]): s
 }
 
 /**
- * The same ids as a plain list, for Prisma callers (`chatSessionId: { in: ids }`
- * / `sessionId: { in: ids }`). Resolve once per read, not per query: the
- * biggest workspace has ~2.9k sessions, far under both bind limits.
+ * The same ids as a plain list, for Prisma callers that need rows
+ * (`chatSessionId: { in: ids }`, paged through
+ * {@link findManyInSessionIdChunks}).
+ *
+ * Never hand this list to Prisma in one `in`: each id is a bound parameter and
+ * Prisma allows 999 per statement on SQLite (32,766 on Postgres), which a
+ * workspace with a few thousand chats exceeds (SHO-671). Counts do not use this
+ * at all — {@link countToolCalls} keeps the ids in a subquery.
+ *
+ * Resolve it once per read, not once per query.
  */
 export async function workspaceSessionIds(workspaceIds: string[]): Promise<string[]> {
   if (workspaceIds.length === 0) return []
@@ -3563,22 +3647,36 @@ export async function workspaceSessionIds(workspaceIds: string[]): Promise<strin
 }
 
 /**
+ * Completed tool calls in a scope and window.
+ *
  * `ToolCallLog` has no workspace column: it reaches the workspace through its
- * chat session, and the session ids come from {@link workspaceSessionIds} —
- * never a relation `OR` (SHO-598).
+ * chat session. The session ids stay a subquery in SQL (`workspaceSessionIdsSql`)
+ * — never a relation `OR` (SHO-598) and never a bound id list: Prisma caps a
+ * statement at 999 binds on SQLite and 32,766 on Postgres, and a workspace with
+ * thousands of chats hit that cap on the desktop (P2029, the Usage tab failed,
+ * SHO-671). Keeping the ids in the database also measured ~8× faster on Local
+ * User Personal (28 ms vs 225 ms for 2,963 sessions). The session join is only
+ * added when the scope filters on a session, so the platform-wide count reads
+ * the table alone as it always did.
  */
-async function toolCallWhereFor(scope: AnalyticsScope, since?: Date): Promise<any> {
-  const where: any = { status: 'complete' }
-  if (scope.userId) where.userId = scope.userId
+async function countToolCalls(scope: AnalyticsScope, since?: Date): Promise<number> {
+  const d = sqlDialect()
+  const bySession = !!(scope.projectId || scope.workspaceId)
+  const conditions = [`tc."status" = 'complete'`]
+  if (scope.userId) conditions.push(`tc."userId" = ${d.bind(scope.userId)}`)
   if (scope.projectId) {
-    where.chatSession = { contextId: scope.projectId }
+    conditions.push(`cs."contextId" = ${d.bind(scope.projectId)}`)
   } else if (scope.workspaceId) {
-    // No sessions is zero tool calls: Prisma answers an empty `in` with a
-    // never-matching predicate, so no second query and no special case.
-    where.chatSessionId = { in: await workspaceSessionIds([scope.workspaceId]) }
+    conditions.push(`tc."chatSessionId" IN ${workspaceSessionIdsSql(d, [scope.workspaceId])}`)
   }
-  if (since) where.createdAt = { gte: since }
-  return where
+  if (since) conditions.push(`tc."createdAt" >= ${d.bind(since)}`)
+  const [row] = await prisma.$queryRawUnsafe<{ count: unknown }[]>(
+    'SELECT COUNT(*) AS "count" FROM "tool_call_logs" tc'
+      + (bySession ? ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"' : '')
+      + ` WHERE ${conditions.join(' AND ')}`,
+    ...d.params,
+  )
+  return toNum(row?.count)
 }
 
 // ============================================================================
@@ -3717,7 +3815,7 @@ export async function getUsageDashboard(
         select: { id: true, name: true, email: true, image: true },
       }),
     modelRegistry.resolveModelLabels(models),
-    toolCallWhereFor(scope, from).then((where) => prisma.toolCallLog.count({ where })),
+    countToolCalls(scope, from),
   ])
   const userMap = new Map(users.map((u) => [u.id, u]))
   const labelFor = (model: string, actionType?: string) =>
@@ -3843,13 +3941,16 @@ async function scanUsageGroupsInNode(
     // row that only carries the cost in `actionMetadata` (the
     // `ai_live_session_minutes` shape) must still contribute its money.
     const rawUsd = event.rawUsd ?? metaRaw
-    const costUsd = billedUsd > 0 ? billedUsd : rawUsd > 0 ? rawUsd : metaRaw
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    const costUsd = refusedZero ? 0 : billedUsd > 0 ? billedUsd : rawUsd > 0 ? rawUsd : metaRaw
     // Split per row, before summing: the clamp (`min(raw, billed)`) is not
     // distributive, so a group total must be the sum of its rows' splits.
     const split = splitUsageCost({
       billedUsd: event.billedUsd,
       rawUsd: event.rawUsd,
       actionMetadata: event.actionMetadata,
+      actionType: event.actionType,
+      source: event.source,
     })
     const inputTokens = num('inputTokens')
     const outputTokens = num('outputTokens')
@@ -3983,14 +4084,20 @@ async function scanUsageGroupsInSql(
   // The provider cost when one is recorded anywhere, NULL when it is not — the
   // difference between "free" and "we don't know" that `splitUsageCost` keeps.
   const rawKnown = `COALESCE("rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
+  // A refused hosting/storage charge cost us nothing: its `rawUsd` is our own
+  // list price (and, for published hosting, the whole cumulative backlog), so it
+  // is 0 in every money column here too (SHO-670).
+  const refusedZero = refusedZeroCostSql('')
   // Same split as `splitUsageCost`, per row, so the clamp is applied before the
   // SUM. `model + fee + unitemized` equals the `costUsd` CASE below.
   const modelCost = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN LEAST(COALESCE(${rawKnown}, 0), "billedUsd")
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
         END`
   const shogoFee = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 AND ${rawKnown} IS NOT NULL
             THEN "billedUsd" - LEAST(${rawKnown}, "billedUsd")
           ELSE 0
@@ -4026,6 +4133,7 @@ async function scanUsageGroupsInSql(
       COALESCE(SUM(${metaRaw}), 0)    AS "metaRawUsd",
       COALESCE(SUM(
         CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN "billedUsd"
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
@@ -4507,7 +4615,7 @@ export async function getChatAnalytics(
   // series always was, so an unbounded message count divided all-time messages
   // by the window's sessions and reported a nonsense average.
   //
-  // Workspace scope matches sessions by id, the same rule `toolCallWhereFor`
+  // Workspace scope matches sessions by id, the same rule `countToolCalls`
   // uses (SHO-140): a session belongs to the workspace directly or through its
   // project. The old project-only `EXISTS` also left workspace-level chats out
   // of the tile entirely.
@@ -4775,6 +4883,32 @@ export async function getInternalUserIds(): Promise<Set<string>> {
 // User Funnel
 // ============================================================================
 
+/**
+ * Rows `(userId, createdAt)` of messages a person typed themselves.
+ *
+ * Both chat surfaces count — workspace-agent chats and project chats — and the
+ * author is `cm.authorUserId` (stamped server-side since #1724); older rows
+ * fall back to the project creator (project chats) or the session's owner
+ * (workspace chats). `agent = 'technical'` drops project_call prompts, which
+ * are `role = 'user'` but written by another agent, so they are not the
+ * person's own words.
+ *
+ * One definition, shared by the funnel and the first-72h cohorts: when the two
+ * disagree about what "sent a message" means, their numbers stop lining up.
+ * The caller must have a `real_users` CTE (with `id`/`createdAt`) in scope when
+ * it filters these rows to post-signup messages.
+ */
+function typedUserMessageRows(): string {
+  return `
+        SELECT COALESCE(cm."authorUserId", p."createdBy", cs."createdByUserId") AS "userId",
+               cm."createdAt" AS "createdAt"
+        FROM "chat_messages" cm
+        JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
+        LEFT JOIN "projects" p ON p."id" = cs."contextId"
+        -- 'technical' excludes project_call prompts (role 'user', written by another agent).
+        WHERE cm."role" = 'user' AND cm."agent" = 'technical'`
+}
+
 export interface FunnelResult {
   signups: number
   onboarded: number
@@ -4823,14 +4957,7 @@ export async function getUserFunnel(
       SELECT um."userId",
              COUNT(*) AS "msgCount",
              MIN(um."createdAt") AS "firstMessageAt"
-      FROM (
-        SELECT COALESCE(cm."authorUserId", p."createdBy", cs."createdByUserId") AS "userId",
-               cm."createdAt" AS "createdAt"
-        FROM "chat_messages" cm
-        JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
-        LEFT JOIN "projects" p ON p."id" = cs."contextId"
-        -- 'technical' excludes project_call prompts (role 'user', written by another agent).
-        WHERE cm."role" = 'user' AND cm."agent" = 'technical'
+      FROM (${typedUserMessageRows()}
       ) um
       -- Only messages sent after this person signed up. Without the bound, a
       -- project they inherited (copied, imported, from a template) credits
@@ -4879,14 +5006,7 @@ export async function getUserFunnel(
       SELECT um."userId",
              COUNT(*) AS "msgCount",
              MIN(um."createdAt") AS "firstMessageAt"
-      FROM (
-        SELECT COALESCE(cm."authorUserId", p."createdBy", cs."createdByUserId") AS "userId",
-               cm."createdAt" AS "createdAt"
-        FROM "chat_messages" cm
-        JOIN "chat_sessions" cs ON cs."id" = cm."sessionId"
-        LEFT JOIN "projects" p ON p."id" = cs."contextId"
-        -- 'technical' excludes project_call prompts (role 'user', written by another agent).
-        WHERE cm."role" = 'user' AND cm."agent" = 'technical'
+      FROM (${typedUserMessageRows()}
       ) um
       -- Only messages sent after this person signed up. Without the bound, a
       -- project they inherited (copied, imported, from a template) credits
@@ -4935,6 +5055,444 @@ export async function getUserFunnel(
     hitCap: toNum(row.hitCap),
     avgMinToFirstProject: toNumOrNull(row.avgMinToFirstProject),
     avgMinToFirstMessage: toNumOrNull(row.avgMinToFirstMessage),
+  }
+}
+
+// ============================================================================
+// First-72-hours cohorts (SHO-703)
+// ============================================================================
+//
+// What does a paying customer do in the first three days that someone who
+// leaves does not? The ads agent reads this with an `analytics:read`-only key
+// to target the behaviour that predicts conversion, so it is aggregates only —
+// no email, id or name ever comes back, and no per-user row leaves the service.
+
+/** The window every metric is scoped to, in hours. */
+export const FIRST_72H_WINDOW_HOURS = 72
+
+/** Linear-interpolation percentile over an ascending array (null when empty). */
+function quantile(sorted: number[], q: number): number | null {
+  if (sorted.length === 0) return null
+  if (sorted.length === 1) return sorted[0]
+  const position = (sorted.length - 1) * q
+  const lower = Math.floor(position)
+  const upper = Math.ceil(position)
+  if (lower === upper) return sorted[lower]
+  const weight = position - lower
+  return sorted[lower] * (1 - weight) + sorted[upper] * weight
+}
+
+function round2(value: number | null): number | null {
+  return value === null ? null : Math.round(value * 100) / 100
+}
+
+export interface First72hDistribution {
+  p25: number | null
+  median: number | null
+  p75: number | null
+  mean: number | null
+}
+
+/**
+ * p25/median/p75/mean of a per-user value.
+ *
+ * Zeros are included: a cohort member who sent nothing is a real 0 in the
+ * distribution, not a missing row. An empty cohort is all-null, never NaN.
+ */
+export function first72hDistribution(values: number[]): First72hDistribution {
+  if (values.length === 0) return { p25: null, median: null, p75: null, mean: null }
+  const sorted = [...values].sort((a, b) => a - b)
+  const mean = sorted.reduce((sum, value) => sum + value, 0) / sorted.length
+  return {
+    p25: round2(quantile(sorted, 0.25)),
+    median: round2(quantile(sorted, 0.5)),
+    p75: round2(quantile(sorted, 0.75)),
+    mean: round2(mean),
+  }
+}
+
+export interface First72hMilestone {
+  /** Percentage of the cohort that reached the milestone (0-100). */
+  reachedPct: number | null
+  /** Median hours from signup to the milestone, over those who reached it. */
+  medianHoursToReach: number | null
+}
+
+function first72hMilestone(hours: Array<number | null>, users: number): First72hMilestone {
+  if (users === 0) return { reachedPct: null, medianHoursToReach: null }
+  const reached = hours.filter((value): value is number => value !== null)
+  const sorted = [...reached].sort((a, b) => a - b)
+  return {
+    reachedPct: round2((reached.length / users) * 100),
+    medianHoursToReach: round2(quantile(sorted, 0.5)),
+  }
+}
+
+export interface First72hCohortStats {
+  users: number
+  metrics: {
+    messages: First72hDistribution
+    activeDays: First72hDistribution
+    projectsCreated: First72hDistribution
+    builds: First72hDistribution
+    publishes: First72hDistribution
+  }
+  milestones: {
+    firstMessage: First72hMilestone
+    firstProject: First72hMilestone
+    firstBuild: First72hMilestone
+    firstPublish: First72hMilestone
+  }
+  /** Paid cohort only; null when no paid user has a first-payment timestamp. */
+  medianHoursToFirstPayment?: number | null
+}
+
+export type First72hCohortName = 'paid' | 'churned' | 'active_free'
+
+export interface First72hCohortsResult {
+  period: AnalyticsPeriod
+  excludeInternal: boolean
+  inactiveDays: number
+  windowHours: typeof FIRST_72H_WINDOW_HOURS
+  generatedAt: string
+  /** Users in the signup window dropped because 72h has not elapsed yet. */
+  excludedIncompleteWindow: number
+  /** Unpaid users too new to classify and with no recent activity. */
+  unclassified: number
+  definitions: Record<string, string>
+  cohorts: Record<First72hCohortName, First72hCohortStats>
+}
+
+/** A user's first-72h behaviour, already reduced to numbers in SQL. */
+interface First72hUserRow {
+  userId: string
+  signupAt: string | Date | null
+  isPaid: number | bigint | null
+  messages: number | bigint | null
+  activeDays: number | bigint | null
+  firstMessageAt: string | Date | null
+  lastMessageAt: string | Date | null
+  projectsCreated: number | bigint | null
+  firstProjectAt: string | Date | null
+  builds: number | bigint | null
+  firstBuildAt: string | Date | null
+  publishes: number | bigint | null
+  firstPublishAt: string | Date | null
+  firstPaidAt: string | Date | null
+  firstPreviewSeenAt: string | Date | null
+}
+
+/**
+ * A timestamp as the driver returned it.
+ *
+ * Postgres hands back a `Date`; SQLite (desktop) stores and returns DateTimes
+ * as ISO-8601 text. Both parse to the same instant, so the arithmetic below
+ * stays engine-agnostic.
+ */
+function asDateOrNull(value: unknown): Date | null {
+  if (value === null || value === undefined) return null
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
+  const parsed = new Date(String(value))
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
+
+export interface First72hCohortOptions {
+  excludeInternal?: boolean
+  inactiveDays?: number
+  asOf?: Date
+}
+
+/**
+ * `GET /analytics/first-72h-cohorts` — what paying, churned and active-free
+ * signups did inside `[signup, signup + 72h)`.
+ *
+ * Every metric is aggregated per user in one statement (portable: the only
+ * dialect-specific piece is `secondsBetween`/`floorDays` on the shared
+ * {@link SqlDialect}), then the percentiles are computed here over those rows.
+ * Only users whose 72h window has fully elapsed are classified; the rest are
+ * reported in `excludedIncompleteWindow`.
+ */
+export async function getFirst72hCohorts(
+  period: AnalyticsPeriod = '90d',
+  options: First72hCohortOptions = {},
+): Promise<First72hCohortsResult> {
+  const excludeInternal = options.excludeInternal ?? true
+  const inactiveDays = options.inactiveDays ?? 14
+  const asOf = options.asOf ?? new Date()
+  const since = periodStartAsOf(period, asOf)
+  const internalFilter = excludeInternal ? `AND ${realUserEmailNotLike('u')}` : ''
+  const windowSeconds = FIRST_72H_WINDOW_HOURS * 3600
+  const inactiveSeconds = inactiveDays * 24 * 3600
+
+  const d = sqlDialect()
+
+  const sql = `
+    WITH real_users AS (
+      SELECT u."id", u."createdAt", u."firstPreviewSeenAt"
+      FROM "users" u
+      WHERE u."createdAt" >= ${d.bind(since)} AND u."createdAt" < ${d.bind(asOf)} ${internalFilter}
+    ),
+    typed_messages AS (
+      ${typedUserMessageRows()}
+    ),
+    msgs_in_window AS (
+      SELECT tm."userId",
+             COUNT(*) AS "messages",
+             MIN(tm."createdAt") AS "firstMessageAt",
+             COUNT(DISTINCT ${d.floorDays('tm."createdAt"', 'ru."createdAt"')}) AS "activeDays"
+      FROM typed_messages tm
+      JOIN real_users ru ON ru."id" = tm."userId"
+      WHERE ${d.secondsBetween('tm."createdAt"', 'ru."createdAt"')} >= 0
+        AND ${d.secondsBetween('tm."createdAt"', 'ru."createdAt"')} < ${d.bind(windowSeconds)}
+      GROUP BY tm."userId"
+    ),
+    user_activity AS (
+      -- Any typed message after signup, not just inside the 72h window: churn
+      -- is "has not been active in the last inactiveDays".
+      SELECT tm."userId", MAX(tm."createdAt") AS "lastMessageAt"
+      FROM typed_messages tm
+      JOIN real_users ru ON ru."id" = tm."userId"
+      WHERE ${d.secondsBetween('tm."createdAt"', 'ru."createdAt"')} >= 0
+      GROUP BY tm."userId"
+    ),
+    paid_users AS (
+      -- A paying owner, not a teammate they invited and not a trial that never
+      -- charged. firstPaidAt is authoritative; status covers rows written
+      -- before that column existed.
+      SELECT m."userId" AS "userId", MIN(s."firstPaidAt") AS "firstPaidAt"
+      FROM "members" m
+      JOIN "subscriptions" s ON s."workspaceId" = m."workspaceId"
+      WHERE m."role" = 'owner'
+        AND (s."firstPaidAt" IS NOT NULL OR s."status" IN ('active', 'past_due'))
+      GROUP BY m."userId"
+    ),
+    user_projects AS (
+      SELECT p."createdBy" AS "userId",
+             COUNT(*) AS "projectsCreated",
+             MIN(p."createdAt") AS "firstProjectAt"
+      FROM "projects" p
+      JOIN real_users ru ON ru."id" = p."createdBy"
+      WHERE ${d.secondsBetween('p."createdAt"', 'ru."createdAt"')} >= 0
+        AND ${d.secondsBetween('p."createdAt"', 'ru."createdAt"')} < ${d.bind(windowSeconds)}
+      GROUP BY p."createdBy"
+    ),
+    checkpoints_in_window AS (
+      SELECT p."createdBy" AS "userId",
+             c."id" AS "id",
+             c."projectId" AS "projectId",
+             c."createdAt" AS "createdAt",
+             c."commitMessage" AS "commitMessage",
+             c."isAutomatic" AS "isAutomatic",
+             c."filesChanged" AS "filesChanged"
+      FROM "project_checkpoints" c
+      JOIN "projects" p ON p."id" = c."projectId"
+      JOIN real_users ru ON ru."id" = p."createdBy"
+      WHERE ${d.secondsBetween('c."createdAt"', 'ru."createdAt"')} >= 0
+        AND ${d.secondsBetween('c."createdAt"', 'ru."createdAt"')} < ${d.bind(windowSeconds)}
+    ),
+    build_checkpoints AS (
+      -- A build is an automatic checkpoint that changed files. The seed commit
+      -- every project starts from and the publish markers are not builds.
+      SELECT cp."userId", cp."createdAt"
+      FROM checkpoints_in_window cp
+      WHERE cp."isAutomatic" = TRUE
+        AND cp."filesChanged" > 0
+        AND cp."commitMessage" NOT LIKE 'Published %'
+        AND EXISTS (
+          SELECT 1 FROM "project_checkpoints" earlier
+          WHERE earlier."projectId" = cp."projectId"
+            AND (earlier."createdAt" < cp."createdAt"
+              OR (earlier."createdAt" = cp."createdAt" AND earlier."id" < cp."id"))
+        )
+    ),
+    user_builds AS (
+      SELECT "userId", COUNT(*) AS "builds", MIN("createdAt") AS "firstBuildAt"
+      FROM build_checkpoints
+      GROUP BY "userId"
+    ),
+    user_publishes AS (
+      SELECT "userId", COUNT(*) AS "publishes", MIN("createdAt") AS "firstPublishAt"
+      FROM checkpoints_in_window
+      WHERE "commitMessage" LIKE 'Published %'
+      GROUP BY "userId"
+    ),
+    published_at_events AS (
+      -- projects.publishedAt is overwritten by every republish, so it is only
+      -- a lower bound — it still catches a first publish whose checkpoint row
+      -- was never written (best-effort in the publish pipeline).
+      SELECT p."createdBy" AS "userId", p."publishedAt" AS "at"
+      FROM "projects" p
+      JOIN real_users ru ON ru."id" = p."createdBy"
+      WHERE p."publishedAt" IS NOT NULL
+        AND ${d.secondsBetween('p."publishedAt"', 'ru."createdAt"')} >= 0
+        AND ${d.secondsBetween('p."publishedAt"', 'ru."createdAt"')} < ${d.bind(windowSeconds)}
+    ),
+    first_publish AS (
+      SELECT "userId", MIN("at") AS "at"
+      FROM (
+        SELECT "userId", "firstPublishAt" AS "at" FROM user_publishes
+        UNION ALL
+        SELECT "userId", "at" FROM published_at_events
+      ) publish_events
+      GROUP BY "userId"
+    )
+    SELECT
+      ru."id" AS "userId",
+      ru."createdAt" AS "signupAt",
+      CASE WHEN paid."userId" IS NULL THEN 0 ELSE 1 END AS "isPaid",
+      mi."messages" AS "messages",
+      mi."activeDays" AS "activeDays",
+      mi."firstMessageAt" AS "firstMessageAt",
+      ua."lastMessageAt" AS "lastMessageAt",
+      up."projectsCreated" AS "projectsCreated",
+      up."firstProjectAt" AS "firstProjectAt",
+      ub."builds" AS "builds",
+      ub."firstBuildAt" AS "firstBuildAt",
+      pub."publishes" AS "publishes",
+      fp."at" AS "firstPublishAt",
+      paid."firstPaidAt" AS "firstPaidAt",
+      ru."firstPreviewSeenAt" AS "firstPreviewSeenAt"
+    FROM real_users ru
+    LEFT JOIN msgs_in_window mi ON mi."userId" = ru."id"
+    LEFT JOIN user_activity ua ON ua."userId" = ru."id"
+    LEFT JOIN paid_users paid ON paid."userId" = ru."id"
+    LEFT JOIN user_projects up ON up."userId" = ru."id"
+    LEFT JOIN user_builds ub ON ub."userId" = ru."id"
+    LEFT JOIN user_publishes pub ON pub."userId" = ru."id"
+    LEFT JOIN first_publish fp ON fp."userId" = ru."id"
+  `
+
+  const rows = await prisma.$queryRawUnsafe<First72hUserRow[]>(sql, ...d.params)
+
+  const withinWindow = (value: number | null): number | null =>
+    value !== null && value >= 0 && value < FIRST_72H_WINDOW_HOURS ? value : null
+
+  interface ClassifiedUser {
+    messages: number
+    activeDays: number
+    projectsCreated: number
+    builds: number
+    publishes: number
+    firstMessageHours: number | null
+    firstProjectHours: number | null
+    firstBuildHours: number | null
+    firstPublishHours: number | null
+    firstPaymentHours: number | null
+  }
+
+  const buckets: Record<First72hCohortName, ClassifiedUser[]> = {
+    paid: [],
+    churned: [],
+    active_free: [],
+  }
+  let excludedIncompleteWindow = 0
+  let unclassified = 0
+
+  for (const row of rows) {
+    const signupAt = asDateOrNull(row.signupAt)
+    if (!signupAt) continue
+    const secondsSinceSignup = (asOf.getTime() - signupAt.getTime()) / 1000
+    // A user whose 72h window has not closed cannot be measured or classified.
+    if (secondsSinceSignup < windowSeconds) {
+      excludedIncompleteWindow += 1
+      continue
+    }
+
+    const isPaid = toNum(row.isPaid) === 1
+    const lastActivityAt = asDateOrNull(row.lastMessageAt)
+    const activeRecently =
+      lastActivityAt !== null && lastActivityAt.getTime() >= asOf.getTime() - inactiveSeconds * 1000
+
+    let cohort: First72hCohortName | 'unclassified'
+    if (isPaid) cohort = 'paid'
+    else if (activeRecently) cohort = 'active_free'
+    else if (secondsSinceSignup >= inactiveSeconds) cohort = 'churned'
+    else cohort = 'unclassified'
+
+    if (cohort === 'unclassified') {
+      unclassified += 1
+      continue
+    }
+
+    /** Hours from signup to `value`, or null when the event never happened. */
+    const hoursSinceSignup = (value: unknown): number | null => {
+      const at = asDateOrNull(value)
+      return at === null ? null : (at.getTime() - signupAt.getTime()) / 3_600_000
+    }
+
+    const buildHours = withinWindow(hoursSinceSignup(row.firstBuildAt))
+    const previewHours = withinWindow(hoursSinceSignup(row.firstPreviewSeenAt))
+    const firstBuildHours =
+      buildHours === null
+        ? previewHours
+        : previewHours === null
+          ? buildHours
+          : Math.min(buildHours, previewHours)
+
+    buckets[cohort].push({
+      messages: toNum(row.messages),
+      activeDays: toNum(row.activeDays),
+      projectsCreated: toNum(row.projectsCreated),
+      builds: toNum(row.builds),
+      publishes: toNum(row.publishes),
+      firstMessageHours: withinWindow(hoursSinceSignup(row.firstMessageAt)),
+      firstProjectHours: withinWindow(hoursSinceSignup(row.firstProjectAt)),
+      firstBuildHours,
+      firstPublishHours: withinWindow(hoursSinceSignup(row.firstPublishAt)),
+      firstPaymentHours: hoursSinceSignup(row.firstPaidAt),
+    })
+  }
+
+  const statsFor = (members: ClassifiedUser[]): First72hCohortStats => {
+    const users = members.length
+    const metric = (pick: (user: ClassifiedUser) => number) =>
+      first72hDistribution(members.map(pick))
+    return {
+      users,
+      metrics: {
+        messages: metric((user) => user.messages),
+        activeDays: metric((user) => user.activeDays),
+        projectsCreated: metric((user) => user.projectsCreated),
+        builds: metric((user) => user.builds),
+        publishes: metric((user) => user.publishes),
+      },
+      milestones: {
+        firstMessage: first72hMilestone(members.map((user) => user.firstMessageHours), users),
+        firstProject: first72hMilestone(members.map((user) => user.firstProjectHours), users),
+        firstBuild: first72hMilestone(members.map((user) => user.firstBuildHours), users),
+        firstPublish: first72hMilestone(members.map((user) => user.firstPublishHours), users),
+      },
+    }
+  }
+
+  const paidStats = statsFor(buckets.paid)
+  const paidHours = buckets.paid
+    .map((user) => user.firstPaymentHours)
+    .filter((value): value is number => value !== null)
+    .sort((a, b) => a - b)
+  paidStats.medianHoursToFirstPayment = round2(quantile(paidHours, 0.5))
+
+  return {
+    period,
+    excludeInternal,
+    inactiveDays,
+    windowHours: FIRST_72H_WINDOW_HOURS,
+    generatedAt: asOf.toISOString(),
+    excludedIncompleteWindow,
+    unclassified,
+    definitions: {
+      paid: 'Owner of a workspace whose subscription has paid at least once (firstPaidAt set) or is active/past_due; invited teammates and never-charged trials do not count.',
+      churned: 'Not paid, signed up at least inactiveDays ago, and has not typed a message in the last inactiveDays.',
+      active_free: 'Not paid and has typed a message in the last inactiveDays.',
+      messages: 'Messages the person typed themselves, across both chat surfaces; agent, system and project_call messages are excluded (same definition as the signup funnel).',
+      builds: 'Automatic file-changing checkpoints on projects they created; publish checkpoints and each project\'s first (seed) checkpoint are excluded.',
+      publishes: 'Publish checkpoints on projects they created; the firstPublish milestone also counts projects.publishedAt.',
+    },
+    cohorts: {
+      paid: paidStats,
+      churned: statsFor(buckets.churned),
+      active_free: statsFor(buckets.active_free),
+    },
   }
 }
 
@@ -5296,7 +5854,7 @@ export async function getToolCallAnalytics(
   const fromFor = (withProject: boolean) => `FROM "tool_call_logs" tc`
     + ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"'
     + (withProject ? ' LEFT JOIN "projects" pj ON pj."id" = cs."contextId"' : '')
-  // Same session scope as `toolCallWhereFor`: a session belongs to a workspace
+  // Same session scope as `countToolCalls`: a session belongs to a workspace
   // directly or through its project, and the ids come from one indexed
   // subquery instead of a post-join `OR` (SHO-140, SHO-598). No `status` filter
   // here — an error row is a call the page counts *and* classifies.
@@ -6419,6 +6977,8 @@ async function scanHeartbeatChargesInNode(
       projectId: true,
       billedUsd: true,
       rawUsd: true,
+      actionType: true,
+      source: true,
       actionMetadata: true,
       createdAt: true,
     },
@@ -6440,7 +7000,10 @@ async function scanHeartbeatChargesInNode(
     const projectId = (heartbeat ? heartbeatSessionProjectId(sessionId) : null) ?? event.projectId ?? ''
     const billedUsd = Number(event.billedUsd ?? 0)
     const metaRaw = numOrNull('rawUsd') ?? numOrNull('dollarCost') ?? 0
-    const rawUsd = event.rawUsd ?? metaRaw
+    // A refused hosting/storage charge cost us nothing: `rawUsd` on it is our
+    // own list price, not a provider's bill (SHO-670).
+    const refusedZero = isRefusedZeroCostUsage(event.actionType, event.source)
+    const rawUsd = refusedZero ? 0 : event.rawUsd ?? metaRaw
     const totalTokensField = num('totalTokens')
     const totalTokens = totalTokensField !== 0
       ? totalTokensField
@@ -6451,8 +7014,10 @@ async function scanHeartbeatChargesInNode(
     const key = `${day}::${projectId}::${heartbeat ? 1 : 0}::${model}`
     const split = splitUsageCost({
       billedUsd: event.billedUsd,
-      rawUsd: event.rawUsd,
+      rawUsd: refusedZero ? 0 : event.rawUsd,
       actionMetadata: meta,
+      actionType: event.actionType,
+      source: event.source,
     })
 
     let group = groups.get(key)
@@ -6501,17 +7066,23 @@ async function scanHeartbeatChargesInSql(
   const totalTokens = num('totalTokens')
   const metaRaw = `COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0)`
   const rawKnown = `COALESCE("rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
+  // A refused hosting/storage charge cost us nothing (SHO-670): its `rawUsd` is
+  // our own list price, so it is 0 in every money column here too.
+  const refusedZero = refusedZeroCostSql('')
   const modelCost = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN LEAST(COALESCE(${rawKnown}, 0), "billedUsd")
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
         END`
   const shogoFee = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 AND ${rawKnown} IS NOT NULL
             THEN "billedUsd" - LEAST(${rawKnown}, "billedUsd")
           ELSE 0
         END`
   const unitemized = `CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 AND ${rawKnown} IS NULL THEN "billedUsd"
           ELSE 0
         END`
@@ -6526,12 +7097,15 @@ async function scanHeartbeatChargesInSql(
       COUNT(*)                         AS "charges",
       COALESCE(SUM(
         CASE
+          WHEN ${refusedZero} THEN 0
           WHEN "billedUsd" > 0 THEN "billedUsd"
           WHEN COALESCE("rawUsd", 0) > 0 THEN "rawUsd"
           ELSE ${metaRaw}
         END
       ), 0)                            AS "billedUsd",
-      COALESCE(SUM(COALESCE("rawUsd", ${metaRaw})), 0) AS "rawUsd",
+      COALESCE(SUM(
+        CASE WHEN ${refusedZero} THEN 0 ELSE COALESCE("rawUsd", ${metaRaw}) END
+      ), 0)                            AS "rawUsd",
       COALESCE(SUM(${modelCost}), 0)   AS "modelCostUsd",
       COALESCE(SUM(${shogoFee}), 0)    AS "shogoFeeUsd",
       COALESCE(SUM(${unitemized}), 0)  AS "unitemizedUsd",

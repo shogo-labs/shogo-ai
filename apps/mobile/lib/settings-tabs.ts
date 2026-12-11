@@ -49,6 +49,12 @@ export type SettingsTabDefinition = {
   label: string;
   Icon: LucideIcon;
   group: SettingsTabGroup;
+  /**
+   * One line under the tab's title, drawn by the Settings header. It exists so a
+   * screen does not have to draw a second heading and blurb of its own under a
+   * header that already names it (SHO-682).
+   */
+  description?: string;
   cloudOnly?: boolean;
   localOnly?: boolean;
   /** Only shown when running inside the Electron desktop shell — regardless
@@ -78,7 +84,14 @@ export const SETTINGS_TABS: readonly SettingsTabDefinition[] = [
   },
   { id: "integrations", label: "Integrations", Icon: Plug, group: "settings" },
   { id: "automations", label: "Automations", Icon: Zap, group: "settings" },
-  { id: "data", label: "Backup & export", Icon: Server, group: "settings" },
+  {
+    id: "data",
+    label: "Backup & export",
+    Icon: Server,
+    group: "settings",
+    description:
+      "Download everything that belongs to this workspace as one archive, restore one, or move the workspace to the other side without an archive at all.",
+  },
   { id: "disk", label: "Disk", Icon: HardDrive, group: "settings" },
   {
     id: "remote-control",
@@ -131,6 +144,113 @@ export function settingsTab(id: SettingsTabId): SettingsTabDefinition {
   const tab = SETTINGS_TAB_BY_ID.get(id);
   if (!tab) throw new Error(`Unknown settings tab: ${id}`);
   return tab;
+}
+
+/** The inputs every Settings nav list is built from. */
+export type SettingsNavOptions = {
+  localMode?: boolean;
+  showBilling?: boolean;
+  isDesktop?: boolean;
+  teamChat?: boolean;
+  /** `Platform.OS` — Compute purchases are hidden on iOS. */
+  platform?: string;
+  /** Whether the People tab exists; defaults to the cloud rule. */
+  showPeople?: boolean;
+};
+
+export type SettingsSidebarSection = {
+  id: "workspace" | "account";
+  label?: string;
+  items: SettingsTabId[];
+};
+
+/**
+ * The wide-layout sidebar, in order. `(app)/settings.tsx` renders exactly these
+ * ids, and `__tests__/settings-tabs-reachable.test.ts` reads this builder to
+ * catch a tab settings.tsx renders but no nav list offers (SHO-678).
+ */
+export function settingsSidebarSections({
+  localMode = false,
+  showBilling = true,
+  isDesktop = false,
+  teamChat = false,
+  platform,
+  showPeople,
+}: SettingsNavOptions = {}): SettingsSidebarSection[] {
+  const peopleVisible = showPeople ?? !(localMode || !showBilling);
+  const workspace: SettingsTabId[] = [
+    ...(peopleVisible ? (["people"] as const) : []),
+    ...(teamChat ? (["chat", "email"] as const) : []),
+    "models",
+    "access",
+    "integrations",
+    "automations",
+    "disk",
+    "data",
+    "remote-control",
+    ...(showBilling
+      ? ([...(platform !== "ios" ? (["compute"] as const) : []), "billing"] as const)
+      : (["billing"] as const)),
+  ];
+  const account: SettingsTabId[] = [
+    "account",
+    "appearance",
+    ...(!showBilling ? (["security"] as const) : []),
+    ...(!showBilling && isDesktop ? (["computer-files"] as const) : []),
+    ...(isDesktop ? (["updates"] as const) : []),
+  ];
+  return [
+    { id: "workspace", items: workspace },
+    { id: "account", label: "Account", items: account },
+  ];
+}
+
+/**
+ * The narrow-window tab bar: cloud's list, or local's, with chat preferences
+ * filtered by the caller (`chat`/`email` are left in here so the bar can apply
+ * `teamChat` itself).
+ */
+export function settingsTabBarIds({
+  localMode = false,
+  showBilling = true,
+  isDesktop = false,
+  platform,
+}: SettingsNavOptions = {}): SettingsTabId[] {
+  const cloud: SettingsTabId[] = [
+    "workspace",
+    "people",
+    "chat",
+    "email",
+    "models",
+    "access",
+    "integrations",
+    "automations",
+    "data",
+    "remote-control",
+    "account",
+    "appearance",
+    ...(platform !== "ios" ? (["compute"] as const) : []),
+    "billing",
+    ...(isDesktop ? (["updates"] as const) : []),
+  ];
+  const local: SettingsTabId[] = [
+    "workspace",
+    "chat",
+    "email",
+    "models",
+    "access",
+    "integrations",
+    "automations",
+    "data",
+    "remote-control",
+    "account",
+    "appearance",
+    "security",
+    ...(isDesktop ? (["computer-files"] as const) : []),
+    "billing",
+    ...(isDesktop ? (["updates"] as const) : []),
+  ];
+  return showBilling && !localMode ? cloud : local;
 }
 
 export function settingsNavItems(

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { View } from 'react-native'
-import * as Sentry from '@sentry/react-native'
+import { captureException } from '../../../lib/telemetry'
 import { Text } from '@/components/ui/text'
 import { Button, ButtonText } from '@/components/ui/button'
 import { AlertTriangle, RefreshCw } from 'lucide-react-native'
@@ -65,7 +65,7 @@ export class PanelErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     const componentStack = info?.componentStack ?? null
-    Sentry.captureException(error, {
+    captureException(error, {
       tags: { boundary: 'panel', renderStorm: String(isRenderStorm(error)) },
       extra: {
         panelName: this.props.panelName,

@@ -61,7 +61,7 @@ describe('resolveWorkspaceRuntimeUrl', () => {
       _spawnLease: passthroughLease,
       _k8sResolver: async (wsId, ids) => `http://ws.example/${wsId}/${ids.join('+')}`,
     })
-    expect(res).toEqual({ mode: 'k8s', url: 'http://ws.example/ws-1/p1+p2' })
+    expect(res).toEqual({ mode: 'k8s', url: 'http://ws.example/ws-1/p1+p2', runtimeKey: 'ws:ws-1' })
   })
 
   it('k8s + anchor resolves and forwards anchorProjectId, leasing on the anchor', async () => {
@@ -84,7 +84,7 @@ describe('resolveWorkspaceRuntimeUrl', () => {
         return 'http://workspace-proj-anchor.svc'
       },
     })
-    expect(res).toEqual({ mode: 'k8s', url: 'http://workspace-proj-anchor.svc' })
+    expect(res).toEqual({ mode: 'k8s', url: 'http://workspace-proj-anchor.svc', runtimeKey: 'ws:proj:anchor' })
     // Anchored runtimes lease on the anchor id, not the workspace id.
     expect(leaseCalls).toEqual(['proj:anchor'])
     expect(seenAnchor).toBe('anchor')
@@ -222,6 +222,7 @@ describe('resolveWorkspaceRuntimeUrl', () => {
     expect(res).toEqual({
       mode: 'k8s',
       url: 'http://workspace-ws-default.shogo-workspaces.svc.cluster.local',
+      runtimeKey: 'ws:ws-default',
     })
     expect(seen.ws).toBe('ws-default')
     expect(seen.ids).toEqual(['p1', 'p2'])
@@ -247,7 +248,7 @@ describe('resolveWorkspaceRuntimeUrl', () => {
       },
       _metalResolver: async (wsId, ids) => `http://metal-ws/${wsId}/${ids.join('+')}`,
     })
-    expect(res).toEqual({ mode: 'metal', url: 'http://metal-ws/ws-1/' })
+    expect(res).toEqual({ mode: 'metal', url: 'http://metal-ws/ws-1/', runtimeKey: 'ws:ws-1' })
     expect(sawK8s).toBe(false)
   })
 
@@ -449,7 +450,7 @@ describe('resolveWorkspaceRuntimeUrl', () => {
         _spawnLease: passthroughLease,
         _metalResolver: async () => 'http://home-vm',
       })
-      expect(res).toEqual({ mode: 'metal', url: 'http://home-vm' })
+      expect(res).toEqual({ mode: 'metal', url: 'http://home-vm', runtimeKey: 'ws:ws-1' })
       expect(checked).toEqual(['ws-1'])
     })
 

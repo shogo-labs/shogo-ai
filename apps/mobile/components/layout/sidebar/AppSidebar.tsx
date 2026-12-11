@@ -52,6 +52,7 @@ import {
   MessageSquarePlus,
   Inbox,
   Store,
+  Bookmark,
   Mic,
   Laptop,
   SlidersHorizontal,
@@ -95,6 +96,7 @@ import {
 import { workspaceProjectFilter } from "../../../lib/project-load";
 import { usePlatformConfig } from "../../../lib/platform-config";
 import { useCloudBillingSummary } from "../../../hooks/useCloudBillingSummary";
+import { useFirstPaint } from "../../../lib/first-paint";
 import {
   nativePhoneCanvas,
   WEB_WIDE_MIN_WIDTH,
@@ -129,6 +131,8 @@ import { ActivityFeed } from "../../activity/ActivityFeed";
 import { WideSidebar } from "./WideSidebar";
 import { SidebarScrollView } from "./SidebarScrollContext";
 import { HomePanel, MorePanel } from "./TabPanels";
+import { PanelLink } from "../../team-chat/ConversationRows";
+import { useSavedCount } from "../../../hooks/useChatItems";
 import {
   MENU_ITEM_RADIO_ROLE,
   PROJECT_SCOPE_OPTIONS,
@@ -198,7 +202,11 @@ export const AppSidebar = observer(function AppSidebar({
     ? nativeDrawerSideInset(insets.left)
     : 0;
   const { features, localMode } = usePlatformConfig();
-  const cloudBilling = useCloudBillingSummary(localMode);
+  // The shell's decoration — plan, usage, mail, invitations — is not what the
+  // first screen is waiting for, and on a slow machine every early request
+  // queues behind the message list (SHO-705).
+  const painted = useFirstPaint();
+  const cloudBilling = useCloudBillingSummary(localMode && painted);
 
   const { user, signOut } = useAuth();
   // Full super admins and users with any assigned admin scope.
@@ -298,8 +306,10 @@ export const AppSidebar = observer(function AppSidebar({
   );
 
   useEffect(() => {
+    // Invitations are sidebar decoration: ask once the first screen is up.
+    if (!painted) return;
     loadInvites();
-  }, [loadInvites]);
+  }, [loadInvites, painted]);
 
   useEffect(() => invitationEvents.subscribe(loadInvites), [loadInvites]);
 
@@ -331,6 +341,7 @@ export const AppSidebar = observer(function AppSidebar({
               currency: result.currency,
               workspaceId: wsId,
               sessionId,
+              offer: result.offer,
             });
           }
         } catch {
@@ -380,6 +391,9 @@ export const AppSidebar = observer(function AppSidebar({
 
   const activeWorkspaceId = currentWorkspace?.id ?? selectedWorkspaceId;
   const experience = useWorkspaceExperience();
+  // The drawer had no way into Later: saving a message on a phone left it
+  // unreachable until the saved list was found from the wide sidebar.
+  const savedCount = useSavedCount(experience.kind === "team" ? activeWorkspaceId : null);
 
   // Inviting people (SHO-454): one dialog, opened from the rail, the drawer and
   // the workspace menu. `canInvite` is the server's answer for this caller.
@@ -409,7 +423,7 @@ export const AppSidebar = observer(function AppSidebar({
   }, [showInvite, activeWorkspaceId, http]);
 
   const billingData = useBillingData(
-    features.billing ? currentWorkspace?.id : undefined,
+    features.billing && painted ? currentWorkspace?.id : undefined,
   );
 
   // Device-local projects-list prefs (pins + filter) seeded from storage.
@@ -673,7 +687,7 @@ export const AppSidebar = observer(function AppSidebar({
 
   const allPlans = useWorkspacePlans(
     allWorkspaces.map((w: any) => w.id),
-    !!features.billing,
+    !!features.billing && painted,
     billingData.subscription?.planId,
   );
 
@@ -686,7 +700,7 @@ export const AppSidebar = observer(function AppSidebar({
   } = usePooledWorkspaceCreation({
     workspaces: allWorkspaces,
     currentWorkspaceId: currentWorkspace?.id,
-    enabled: !!features.billing,
+    enabled: !!features.billing && painted,
     onCreated: setSelectedWorkspaceId,
   });
   const isPaidPlan =
@@ -1514,6 +1528,20 @@ export const AppSidebar = observer(function AppSidebar({
               label="New Chat"
               collapsed={collapsed}
               onPress={handleNewChat}
+            />
+          )}
+          {/* The drawer is the only sidebar a phone gets, so Later has to live
+              here too — the wide sidebar's Home panel is not reachable on it. */}
+          {experience.kind === "team" && (
+            <PanelLink
+              icon={Bookmark}
+              label="Later"
+              count={savedCount}
+              countNoun="saved"
+              onPress={() => {
+                router.push("/(app)/c/later" as any);
+                onNavPress?.();
+              }}
             />
           )}
           {!isNativeDrawer && (

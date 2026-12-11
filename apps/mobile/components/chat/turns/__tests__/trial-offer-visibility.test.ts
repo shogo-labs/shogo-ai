@@ -130,10 +130,12 @@ describe('shouldShowTrialOffer', () => {
 })
 
 describe('trialOfferOffersTrial', () => {
-  test('offers the trial only when the link asked for one and the account is eligible', () => {
+  test('offers the trial whenever the account is eligible, whatever the link asked for', () => {
     expect(trialOfferOffersTrial(offer, true)).toBe(true)
     expect(trialOfferOffersTrial(offer, false)).toBe(false)
-    expect(trialOfferOffersTrial({ ...offer, trial: false }, true)).toBe(false)
+    // A `?checkout=` sign-up now sees the trial too (SHO-692): the server starts
+    // one for every eligible seat-plan checkout, so the card must say so.
+    expect(trialOfferOffersTrial({ ...offer, trial: false }, true)).toBe(true)
     expect(trialOfferOffersTrial(null, true)).toBe(false)
   })
 })

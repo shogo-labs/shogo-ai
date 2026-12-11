@@ -41,10 +41,12 @@ export type ModelGeneration = 'current' | 'legacy'
 export type ModelKind = 'chat' | 'live'
 export type BillingModel =
   | 'gpt-5.4-nano' | 'haiku' | 'gpt-5.4-mini' | 'sonnet' | 'opus' | 'claude-fable-5-1'
-  | 'gpt-6-astra' | 'gpt-6-sol' | 'gpt-6-luna' | 'gpt-5.6-sol' | 'gpt-5.6-terra' | 'gpt-5.6-luna' | 'gpt-live-1'
+  | 'gpt-6-astra' | 'gpt-6-sol' | 'gpt-6-luna' | 'gpt-5.6-sol' | 'gpt-5.6-terra' | 'gpt-5.6-luna'
+  | 'gpt-live-1' | 'gpt-live-1.1'
   | 'claude-opus-5-5' | 'claude-haiku-5-5'
   | 'gemini-3-1-pro' | 'gemini-3-8-flash' | 'gemini-3-5-flash-lite' | 'gemini-4-argon'
   | 'gemini-4-carbon' | 'gemini-4-neon' | 'gemini-4-hydrogen'
+  | 'gemini-4-live'
 export type AgentMode = 'basic' | 'advanced'
 
 /**
@@ -114,6 +116,20 @@ export interface ModelCapabilities {
  */
 export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 
+/**
+ * Per-token list prices for a Live session model, in USD per 1M tokens (raw
+ * provider cost; the usage markup is applied at billing time). Live sessions on
+ * these models are billed from the provider's own `usageMetadata`, so the
+ * audio and text buckets are priced separately — audio tokens cost an order of
+ * magnitude more than text, and thinking tokens bill as text output.
+ */
+export interface LivePricing {
+  audioInPerMillion: number
+  audioOutPerMillion: number
+  textInPerMillion: number
+  textOutPerMillion: number
+}
+
 export interface ModelEntry {
   id: string
   provider: Provider
@@ -129,6 +145,18 @@ export interface ModelEntry {
   maxOutputTokens: number
   /** Provider charge in USD per minute for session-based models. */
   usdPerMinute?: number
+  /**
+   * Provider charge in USD per minute while the session is parked somewhere
+   * cheaper — GPT-Live's standby rate. Absent when the provider has no such
+   * mode, in which case every second bills at `usdPerMinute`.
+   */
+  usdPerMinuteStandby?: number
+  /**
+   * Per-token list prices for a session model billed from the provider's own
+   * usage report instead of a flat per-minute rate. Takes precedence over
+   * `usdPerMinute` when both are present.
+   */
+  livePricing?: LivePricing
   /**
    * Optional capability ratings — see `ModelCapabilities`. Absent for
    * unrated catalog entries and for dynamically-added OpenRouter
@@ -662,6 +690,29 @@ export const MODEL_CATALOG = {
     billingModel: 'gpt-live-1',
     maxOutputTokens: 0,
     usdPerMinute: 0.05,
+    // A session minted with `wake_policy: { type: 'speech' }` and an
+    // `idle_timeout_s` drops into standby after that many seconds of silence and
+    // bills at this rate until speech wakes it ($0.02/min instead of $0.05/min).
+    usdPerMinuteStandby: 0.02,
+    description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
+  },
+  // GPT-Live 1.1 is the successor and the EZ Mode / relay default (SHO-681).
+  // Same published rates as GPT-Live 1, so standby metering carries over. The
+  // 1.0 entry stays: SDK callers still pass `gpt-live-1` by name.
+  'gpt-live-1.1': {
+    id: 'gpt-live-1.1',
+    provider: 'openai',
+    apiModel: 'gpt-live-1.1',
+    displayName: 'GPT-Live 1.1',
+    shortDisplayName: 'GPT-Live 1.1',
+    tier: 'standard',
+    family: 'gpt',
+    generation: 'current',
+    kind: 'live',
+    billingModel: 'gpt-live-1.1',
+    maxOutputTokens: 0,
+    usdPerMinute: 0.05,
+    usdPerMinuteStandby: 0.02,
     description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
   },
 
@@ -761,6 +812,38 @@ export const MODEL_CATALOG = {
     reasoningEffort: 'low',
     description: 'Everyday workhorse: fast, affordable, and capable enough for most agent sub-tasks.',
     capabilities: { supportsVideoInput: true, videoTokensPerFrame: 73 },
+  },
+  // Gemini Live is WebSocket-only (`BidiGenerateContent`) — no WebRTC, no
+  // server-run backend — so it reaches us through the Live relay's Gemini leg
+  // rather than the OpenAI-compatible endpoint the chat models above use.
+  //
+  // Billed from Gemini's own `usageMetadata`, not by the minute: Google
+  // charges audio in/out and text in/out separately, and thinking tokens bill
+  // as text output. Audio tokens run at 25/sec, so these rates work out to
+  // ~$0.0045/min audio in and $0.018/min audio out. Text output — including
+  // `thoughtsTokenCount` — is $4.50/1M on Google's published card
+  // (ai.google.dev/gemini-api/docs/pricing), the single most expensive bucket
+  // a voice session can reach, so it must never be priced below that.
+  'gemini-4-live': {
+    id: 'gemini-4-live',
+    provider: 'google',
+    apiModel: 'gemini-4-live',
+    displayName: 'Gemini 4 Live',
+    shortDisplayName: 'Gemini Live',
+    tier: 'standard',
+    family: 'gemini',
+    generation: 'current',
+    kind: 'live',
+    billingModel: 'gemini-4-live',
+    maxOutputTokens: 0,
+    contextWindow: 131_072,
+    livePricing: {
+      audioInPerMillion: 3.00,
+      audioOutPerMillion: 12.00,
+      textInPerMillion: 0.75,
+      textOutPerMillion: 4.50,
+    },
+    description: 'Full-duplex Gemini voice with interruption handling, function calls and Google Search.',
   },
   'gemini-3.1-pro-preview': {
     id: 'gemini-3.1-pro-preview',

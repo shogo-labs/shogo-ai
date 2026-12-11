@@ -96,6 +96,38 @@ describeIfInfra('remote workspace · offline and reconnect', () => {
       expect(turnBody?.error?.code).toBe('host_offline')
       expect(llm.requestsFor(tag).length).toBe(0)
 
+      // The queued answer names the machine, so the row can say "Waits for …"
+      // rather than leaving the send unexplained (SHO-689).
+      expect(turnBody?.queuedMessageId).toBeTruthy()
+      expect(turnBody?.host?.name).toBeTruthy()
+      expect(turnBody?.host?.instanceId).toBe(ws.machine.machineId)
+      const queued = await read(
+        t,
+        `/api/chat-queued-messages?sessionId=${encodeURIComponent(t.seed.workspaceChatId)}`,
+      )
+      expect(queued.status, queued.error).toBe(200)
+      expect(JSON.stringify(queued.data)).toContain(turnBody.queuedMessageId)
+
+      // And `request-connect` — the call the client makes when the workspace
+      // opens — reports the machine as away, which is what the banner reads.
+      const presencePath = `/api/instances/${encodeURIComponent(ws.machine.machineId)}/request-connect`
+      let presence: any = null
+      await waitFor(
+        'the host to read as offline',
+        async () => {
+          const res = await send(t.api, 'POST', presencePath, { workspaceId: t.workspaceId })
+          presence = res.data
+          return res.status === 200 && res.data?.host?.presence === 'offline'
+        },
+        120_000,
+        2_000,
+      )
+      expect(presence?.status).toBe('offline')
+      expect(presence?.host?.name).toBe(turnBody.host.name)
+      // This client is the account that paired the machine, so it also gets the
+      // "move it to cloud from there" line. A teammate gets the presence alone.
+      expect(presence?.host?.isOwner).toBe(true)
+
       await ws.machine.restart()
 
       // The queued turn runs on the desktop.

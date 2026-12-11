@@ -33,15 +33,19 @@ import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import { usePooledWorkspaceCreation } from '../../hooks/usePooledWorkspaceCreation'
 import { api } from '../../lib/api'
 import { getRewardfulReferral } from '../../lib/rewardful'
-import { trackInitiateCheckout, trackPurchase } from '../../lib/tracking'
+import { trackInitiateCheckout, trackPlanClick, trackPurchase, trackTrialStart } from '../../lib/tracking'
+import { useRegionalPricing } from '../../lib/regional-pricing'
 import {
   PLAN_PRICING,
   SEAT_INCLUDED_USD,
   BUSINESS_FEATURES,
   ENTERPRISE_FEATURES,
   formatUsd,
+  trialSeatsExceedCap,
 } from '../../lib/billing-config'
+import { useBillingData } from '@shogo/shared-app/hooks'
 import { SeatCounter } from '../../components/billing/SeatCounter'
+import { RecurringCardNotice } from '../../components/billing/RecurringCardNotice'
 import { FeatureList } from '../../components/billing/FeatureList'
 import { CreateWorkspaceModal } from '../../components/layout/sidebar/CreateWorkspaceModal'
 import {
@@ -79,8 +83,17 @@ export default function NewWorkspacePage() {
   }, [workspaces])
 
   const businessPricing = PLAN_PRICING.business
+  // The same local price every other plan surface shows (SHO-709).
+  const { formatPrice, recurringCardWarning } = useRegionalPricing()
 
-  const handleCheckout = useCallback(async (planType: 'business', seats: number) => {
+  // A workspace created now starts on the 7-day trial when the buyer is
+  // eligible for one and the seats fit the trial cap (SHO-692). The label
+  // follows that answer, never the price the checkout would charge.
+  const { newWorkspaceTrialEligible, trialMaxSeats } = useBillingData(currentWorkspace?.id)
+  const offersNewWorkspaceTrial =
+    newWorkspaceTrialEligible && !trialSeatsExceedCap(businessSeats, trialMaxSeats)
+
+  const handleCheckout = useCallback(async (planType: 'business', seats: number, opts?: { trial?: boolean }) => {
     if (!user?.id) return
     if (Platform.OS === 'ios') {
       setError('Additional workspace creation is not available in the iOS app.')
@@ -101,7 +114,15 @@ export default function NewWorkspacePage() {
         ? ExpoLinking.createURL('checkout-return')
         : (typeof window !== 'undefined' ? window.location.origin : undefined)
       console.log('[NewWorkspace] checkout start', { planId, seats: safeSeats, billingInterval, isNative, redirectBase })
-      trackInitiateCheckout({ planId, billingInterval, seats: safeSeats, workspaceId: 'new' })
+      // The tap is reported here; `InitiateCheckout` waits for the session
+      // (SHO-709), because a refused checkout creates nothing to count.
+      trackPlanClick({
+        planId,
+        action: opts?.trial ? 'trial' : 'checkout',
+        billingInterval,
+        seats: safeSeats,
+        workspaceId: 'new',
+      })
 
       const data = await api.createWorkspaceCheckout(http, {
         workspaceName: workspaceName.trim(),
@@ -111,12 +132,28 @@ export default function NewWorkspacePage() {
         userId: user.id,
         userEmail: user.email ?? undefined,
         referralId: getRewardfulReferral(),
+        // Three-state (SHO-692): the trial button asks explicitly, "or pay now"
+        // declines, and nothing is sent on the paid path — the server starts the
+        // trial when the buyer is eligible and the seats fit the cap.
+        ...(opts?.trial !== undefined && { trial: opts.trial }),
         ...(redirectBase && {
           successUrl: `${redirectBase}/?workspace={WORKSPACE_ID}&checkout=workspace_created&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${redirectBase}/?workspace={WORKSPACE_ID}&checkout=canceled`,
         }),
       })
       console.log('[NewWorkspace] checkout session created', { url: data?.url ? '(received)' : '(missing)', workspaceId: (data as any)?.workspaceId })
+
+      if (data?.url && data.sessionId) {
+        // Anchored on the session id, which the server's Conversions API event
+        // uses too, so Meta counts one checkout instead of two (SHO-709).
+        trackInitiateCheckout({
+          planId,
+          billingInterval,
+          seats: safeSeats,
+          workspaceId: 'new',
+          sessionId: data.sessionId,
+        })
+      }
 
       if (data?.url) {
         if (!isNative) {
@@ -141,15 +178,21 @@ export default function NewWorkspacePage() {
                 try {
                   const verifyResult = await api.verifyCheckout(http, sessionId)
                   console.log('[NewWorkspace] verify result:', verifyResult)
-                  trackPurchase({
-                    planId: verifyResult.planId,
-                    billingInterval: verifyResult.billingInterval ?? billingInterval,
-                    seats: verifyResult.seats ?? safeSeats,
-                    value: verifyResult.amountPaid,
-                    currency: verifyResult.currency,
-                    workspaceId: verifyResult.workspaceId ?? wsId ?? undefined,
-                    sessionId,
-                  })
+                  // A $0 trial reports StartTrial, a paid checkout reports Purchase —
+                  // one revenue event per sale, never both (SHO-635).
+                  if (verifyResult.trialing || verifyResult.amountPaid === 0) {
+                    trackTrialStart({ planId: verifyResult.planId, currency: verifyResult.currency, sessionId })
+                  } else {
+                    trackPurchase({
+                      planId: verifyResult.planId,
+                      billingInterval: verifyResult.billingInterval ?? billingInterval,
+                      seats: verifyResult.seats ?? safeSeats,
+                      value: verifyResult.amountPaid,
+                      currency: verifyResult.currency,
+                      workspaceId: verifyResult.workspaceId ?? wsId ?? undefined,
+                      sessionId,
+                    })
+                  }
                 } catch (verifyErr) {
                   console.warn('[NewWorkspace] verify failed (webhook will handle):', verifyErr)
                 }
@@ -384,6 +427,9 @@ export default function NewWorkspacePage() {
             </View>
           </View>
 
+          {/* India: the recurring-card warning, before the plan buttons (SHO-709). */}
+          <RecurringCardNotice message={recurringCardWarning} />
+
           {/* Plan Cards */}
           <View className="gap-5 md:flex-row md:items-stretch">
             {/* Business Plan */}
@@ -408,12 +454,12 @@ export default function NewWorkspacePage() {
                   <View>
                     <View className="flex-row items-baseline gap-1">
                       <Text className="text-4xl font-bold text-foreground">
-                        ${billingInterval === 'monthly' ? businessPricing.monthly * businessSeats : Math.round((businessPricing.annual / 12) * businessSeats)}
+                        {formatPrice(billingInterval === 'monthly' ? businessPricing.monthly * businessSeats : Math.round((businessPricing.annual / 12) * businessSeats))}
                       </Text>
                       <Text className="text-sm text-muted-foreground">per month</Text>
                     </View>
                     <Text className="mt-1 text-sm text-muted-foreground">
-                      ${businessPricing.monthly}/seat × {businessSeats} seat{businessSeats === 1 ? '' : 's'} — raw cost + 20% on usage
+                      {formatPrice(businessPricing.monthly)}/seat × {businessSeats} seat{businessSeats === 1 ? '' : 's'} — raw cost + 20% on usage
                     </Text>
                   </View>
 
@@ -426,28 +472,67 @@ export default function NewWorkspacePage() {
                       onChange={setBusinessSeats}
                       min={1}
                       max={500}
-                      label={`$${businessPricing.monthly} / seat / month`}
+                      label={`${formatPrice(businessPricing.monthly)} / seat / month`}
                     />
                   </View>
 
-                  <Pressable
-                    onPress={() => handleCheckout('business', businessSeats)}
-                    disabled={isCheckoutLoading}
-                    className={cn(
-                      'min-h-12 w-full items-center justify-center rounded-xl',
-                      isCheckoutLoading ? 'bg-muted' : 'bg-primary active:bg-primary/80'
-                    )}
-                    accessibilityRole="button"
-                    accessibilityLabel="Subscribe to Business and create workspace"
-                    aria-disabled={isCheckoutLoading}
-                  >
-                    <Text className={cn(
-                      'text-sm font-semibold',
-                      isCheckoutLoading ? 'text-muted-foreground' : 'text-primary-foreground'
-                    )}>
-                      {isCheckoutLoading ? 'Redirecting...' : 'Subscribe & Create'}
-                    </Text>
-                  </Pressable>
+                  {offersNewWorkspaceTrial ? (
+                    <>
+                      <Pressable
+                        onPress={() => handleCheckout('business', businessSeats, { trial: true })}
+                        disabled={isCheckoutLoading}
+                        className={cn(
+                          'min-h-12 w-full items-center justify-center rounded-xl',
+                          isCheckoutLoading ? 'bg-muted' : 'bg-primary active:bg-primary/80'
+                        )}
+                        accessibilityRole="button"
+                        accessibilityLabel="Start 7-day free trial and create workspace"
+                        aria-disabled={isCheckoutLoading}
+                      >
+                        <Text className={cn(
+                          'text-sm font-semibold',
+                          isCheckoutLoading ? 'text-muted-foreground' : 'text-primary-foreground'
+                        )}>
+                          {isCheckoutLoading ? 'Redirecting...' : 'Start 7-day free trial & create'}
+                        </Text>
+                      </Pressable>
+                      <Text className="text-xs text-center text-muted-foreground">
+                        {formatPrice(0)} today, card required, cancel anytime.
+                      </Text>
+                      {/* The one explicit opt-out (SHO-692), same as the plan cards. */}
+                      <Pressable
+                        onPress={() => handleCheckout('business', businessSeats, { trial: false })}
+                        disabled={isCheckoutLoading}
+                        accessibilityRole="button"
+                        accessibilityLabel="Pay for Business now, without the trial, and create workspace"
+                        testID="new-workspace-pay-now"
+                        className="w-full items-center justify-center py-1 active:opacity-60"
+                      >
+                        <Text className="text-xs font-medium text-primary underline">
+                          or pay now
+                        </Text>
+                      </Pressable>
+                    </>
+                  ) : (
+                    <Pressable
+                      onPress={() => handleCheckout('business', businessSeats)}
+                      disabled={isCheckoutLoading}
+                      className={cn(
+                        'min-h-12 w-full items-center justify-center rounded-xl',
+                        isCheckoutLoading ? 'bg-muted' : 'bg-primary active:bg-primary/80'
+                      )}
+                      accessibilityRole="button"
+                      accessibilityLabel="Subscribe to Business and create workspace"
+                      aria-disabled={isCheckoutLoading}
+                    >
+                      <Text className={cn(
+                        'text-sm font-semibold',
+                        isCheckoutLoading ? 'text-muted-foreground' : 'text-primary-foreground'
+                      )}>
+                        {isCheckoutLoading ? 'Redirecting...' : 'Subscribe & Create'}
+                      </Text>
+                    </Pressable>
+                  )}
 
                   <View className="gap-2 border-t border-border pt-4">
                     <Text className="text-sm font-medium text-foreground">

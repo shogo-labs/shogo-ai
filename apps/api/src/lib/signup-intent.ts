@@ -14,7 +14,7 @@ import {
   deserializeSignupIntent,
   type SignupIntent,
 } from '../../../../packages/shared-app/src/signup-intent'
-import { parseCookieHeader } from './signup-attribution'
+import { parseCookieHeader } from './cookies'
 
 export const SIGNUP_INTENT_COOKIE = '__shogo_intent'
 

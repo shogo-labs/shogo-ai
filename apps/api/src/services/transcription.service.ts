@@ -8,6 +8,7 @@ import { readFile } from 'fs/promises'
 import * as fsp from 'fs/promises'
 import * as os from 'os'
 import { join, resolve } from 'path'
+import { getFreshInternalProxyToken } from '../lib/internal-proxy-config'
 import { getNativeProviderApiKeySync } from './provider-credentials.service'
 
 export interface TranscriptSegment {
@@ -605,7 +606,7 @@ export async function transcribeCloud(
   // without a restart (SHO-664).
   const apiKey = getNativeProviderApiKeySync('openai')
   const proxyUrl = auth?.proxyUrl ?? process.env.AI_PROXY_URL
-  const proxyToken = auth?.proxyToken ?? process.env.AI_PROXY_TOKEN
+  const proxyToken = auth?.proxyToken ?? (await getFreshInternalProxyToken())
 
   // AI_PROXY_URL is set to `${apiBase}/api/ai/v1` (see build-workspace-env.ts /
   // build-project-env.ts / internal-proxy-config.ts). Strip a trailing `/v1`

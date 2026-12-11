@@ -62,6 +62,7 @@ import { Type, type Static } from '@sinclair/typebox'
 import type { AgentTool, AgentToolResult } from '@mariozechner/pi-agent-core'
 import { sandboxExec, sandboxExecAsync, shouldSandbox, type CommandHandle, type ShellExitResult } from './sandbox-exec'
 import { resolveProjectCredentialEnv } from './project-process-env'
+import { HOST_OWNS_SCHEMA_NOTE } from './hosted-app-database'
 import { getHomeWatch, homeNotPersistedNote } from './home-state-watch'
 import { commandTargetsGateway, gatewayKillRefusal } from './gateway-self-protect'
 import { consumeExecCwdMarker, execCwdDirFor, newExecCwdMarker } from './exec-cwd'
@@ -2273,10 +2274,13 @@ function createExecTool(ctx: ToolContext): AgentTool {
 }
 
 /**
- * When a command dies with ENOSPC on metal, say so in one line with the real
- * numbers and where to fix it (SHO-349). Without this the agent reads a bare
- * `No space left on device` and starts deleting the user's files: the actual
- * fix may be a bigger drive in Settings → Disk, which it cannot see.
+ * When a command dies with ENOSPC on metal, grow the drive (SHO-697) and say
+ * what happened in one line. Without this the agent reads a bare `No space left
+ * on device` and starts deleting the user's files.
+ *
+ * Auto-grow is tried first, because that is the fix that needs no click. Only
+ * when it cannot grow does the hint fall back to naming the setting and the
+ * reason (a spend cap, usage-based pricing, the size ceiling).
  */
 async function withDiskFullHint(result: AgentToolResult<any>): Promise<AgentToolResult<any>> {
   if (!isMetalRuntime()) return result
@@ -2289,12 +2293,41 @@ async function withDiskFullHint(result: AgentToolResult<any>): Promise<AgentTool
   // A workspace runtime's drive is the workspace's, not one project's, so the
   // setting lives under Workspace → Disk (SHO-401).
   const where = isWorkspaceRuntimeMode() ? 'Settings → Workspace → Disk' : 'Settings → Disk'
+
+  const { requestDiskAutoGrow } = await import('./disk-auto-grow-client')
+  const grown = await requestDiskAutoGrow({ usage, enospc: true, waitMs: 20_000 }).catch(() => null)
+  if (grown?.grew) {
+    return textResult({
+      ...details,
+      diskHint:
+        `The disk was full and grew from ${grown.fromGiB} to ${grown.toGiB} GiB. ` +
+        'Re-run the command.',
+    })
+  }
+
+  const fix = diskGrowRefusalFix(grown?.reason, where)
   return textResult({
     ...details,
     diskHint:
-      `The project disk is full (${gib(usage.usedBytes)} of ${gib(usage.totalBytes)} GiB). ` +
-      `Free space, or raise it in ${where}.`,
+      `The project disk is full (${gib(usage.usedBytes)} of ${gib(usage.totalBytes)} GiB) ` +
+      `and did not grow automatically. ${fix}`,
   })
+}
+
+/** What the person (or agent) can do about a refused auto-grow. */
+function diskGrowRefusalFix(reason: string | undefined, where: string): string {
+  switch (reason) {
+    case 'overage_cap_reached':
+      return 'Your spend limit is reached — raise it in Billing, or free space.'
+    case 'usage_limit_reached':
+      return 'Turn on usage-based pricing in Billing, or free space.'
+    case 'disabled':
+      return `Auto-grow is off — turn it on in ${where}, or free space.`
+    case 'not_found':
+    case 'at_ceiling':
+    default:
+      return `Free space, or raise it in ${where}.`
+  }
 }
 
 /**
@@ -4437,6 +4470,9 @@ async function maybeSchemaSync(
         phase: syncResult.phase,
         activeRoutes: activeRoutePaths,
         routesSource: routesResult.routesSource,
+        ...(syncResult.schemaPushed === false
+          ? { schemaPushed: false, schemaNote: syncResult.schemaNote }
+          : {}),
         ...(syncResult.error ? { error: syncResult.error } : {}),
       },
     }
@@ -4683,6 +4719,9 @@ function createServerSyncTool(ctx: ToolContext): AgentTool {
           schemaModels: models,
           buildError: status.buildError ?? undefined,
           url: pm.apiServerUrl,
+          ...(pm.hostOwnsSchema
+            ? { schemaPushed: false, schemaNote: HOST_OWNS_SCHEMA_NOTE }
+            : {}),
         })
       } catch (err: any) {
         return textResult({

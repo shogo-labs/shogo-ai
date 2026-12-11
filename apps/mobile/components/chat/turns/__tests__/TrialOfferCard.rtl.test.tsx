@@ -68,6 +68,14 @@ describe('TrialOfferCard', () => {
     expect(onStart).toHaveBeenCalledTimes(1)
   })
 
+  test('an offer link sells the intro price, never the trial', () => {
+    renderCard({ plan: 'basic', trial: true, offer: 'basic_intro' })
+    expect(screen.queryByText(/free trial/i)).toBeNull()
+    expect(screen.getByText(/\$3\/mo for your first 3 months, then \$8\/mo/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Get Basic for $3 a month' }))
+    expect(onStart).toHaveBeenCalledTimes(1)
+  })
+
   test('names Basic when that is the plan on offer', () => {
     renderCard({ plan: 'basic' })
     expect(screen.getByText(/7-day free trial of Basic/)).toBeTruthy()

@@ -127,7 +127,7 @@ afterEach(() => {
 const ecbUsdTo = (c: string) => (c === 'EUR' ? 1 : ECB_PER_EUR[c]) / ECB_PER_EUR.USD
 
 describe('exchange rates over HTTP', () => {
-  test('asks Stripe FX Quotes for every supported currency and inverts the base rate', async () => {
+  test('asks Stripe FX Quotes for every supported currency and inverts the fee-inclusive rate', async () => {
     const rates = await svc.getExchangeRates()
 
     expect(fxRequests).toHaveLength(1)
@@ -139,8 +139,13 @@ describe('exchange rates over HTTP', () => {
     expect(req.form.getAll('from_currencies[]').sort()).toEqual(TARGETS.map((c) => c.toLowerCase()).sort())
 
     expect(rates.USD).toBe(1)
+    // `exchange_rate` (not `base_rate`), because that is the rate Adaptive
+    // Pricing presents at: our displayed price has to include the FX fee or it
+    // is cheaper than the one Checkout charges (SHO-709). The local server
+    // quotes it at 0.98 of the base rate.
     for (const c of TARGETS) {
-      expect(rates[c]).toBeCloseTo(1 / stripeRates![c.toLowerCase()], 10)
+      expect(rates[c]).toBeCloseTo(1 / (stripeRates![c.toLowerCase()] * 0.98), 10)
+      expect(rates[c]).toBeGreaterThan(1 / stripeRates![c.toLowerCase()])
     }
     expect(hits.ecb).toBe(0)
     expect(hits.legacy).toBe(0)
@@ -152,7 +157,7 @@ describe('exchange rates over HTTP', () => {
     delete stripeRates!.krw
     const rates = await svc.getExchangeRates()
 
-    expect(rates.EUR).toBeCloseTo(1 / stripeRates!.eur, 10)
+    expect(rates.EUR).toBeCloseTo(1 / (stripeRates!.eur * 0.98), 10)
     expect(rates.TRY).toBeCloseTo(ecbUsdTo('TRY'), 10)
     expect(rates.KRW).toBeCloseTo(ecbUsdTo('KRW'), 10)
     expect(hits.ecb).toBe(1)

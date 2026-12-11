@@ -16,13 +16,17 @@ import { useEffect } from 'react'
 
 const captured: Array<{ error: unknown; options: any }> = []
 
-const realSentry = await import('@sentry/react-native')
-mock.module('@sentry/react-native', () => ({
-  ...realSentry,
+// The adapter reports through `lib/telemetry`: SHO-705 §D moved the SDK behind
+// an async boundary, so the forwarder is the seam. What this file is about is
+// the capture call and the tags it carries; `telemetry.test.ts` covers the
+// forwarder itself (buffer, flush, no-DSN).
+mock.module('../../lib/telemetry', () => ({
   captureException: (error: unknown, options: any) => {
     captured.push({ error, options })
-    return 'event-id'
   },
+  captureMessage: () => {},
+  addBreadcrumb: () => {},
+  loadTelemetry: () => Promise.resolve(),
 }))
 
 // Stands in for the shared provider: it reports one failure on mount, exactly

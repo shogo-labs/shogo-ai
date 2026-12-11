@@ -20,21 +20,22 @@ import { useHomeSignals } from '../../hooks/useHomeSignals'
 import { useAgentRows } from '../../hooks/useAgentRows'
 import { WORKSPACE_AGENT_KEY } from '../../lib/agent-urgency'
 import type { ActivityEntry } from '../../lib/activity-feed'
-import type { ConversationSummary } from '../../lib/team-chat-api'
+import type { ConversationSummary, ThreadPinItem } from '../../lib/team-chat-api'
 import { usePhoneLayout } from '../../lib/native-phone-layout'
 import { AgentsSection } from './AgentsSection'
 import { AgentsPanel } from '../team-chat/panels/AgentsPanel'
 import { useChannelPanelSections } from '../team-chat/panels/ChannelsPanel'
-import { ConversationRowView, PanelLink, PanelSectionHeader } from '../team-chat/ConversationRows'
+import { ConversationRowView, PanelLink, PanelSectionHeader, ThreadRowView } from '../team-chat/ConversationRows'
 import { TabScreen, useTabScreenScroll } from '../layout/TabScreenHeader'
 import { WorkspaceSidebarAvatar } from '../layout/WorkspaceSidebarAvatar'
 import { recentProjects } from './recentProjects'
 import { useRecentAgentChats } from '../../hooks/useRecentAgentChats'
 import { AgentAvatar } from '../team-chat/AgentAvatar'
 import { relativeTime } from '../../lib/activity-feed'
-import { agentChatRoute } from '../../lib/team-chat-nav'
+import { agentChatRoute, openConversationTarget } from '../../lib/team-chat-nav'
 import type { RecentAgentChat } from '../../lib/api'
 import { getPinnedProjectIds } from '../../lib/project-prefs-store'
+import { HostedWorkspaceOfflineBanner } from '../settings/HostedWorkspaceOfflineBanner'
 
 function useFocused(): boolean {
   const [focused, setFocused] = useState(true)
@@ -53,6 +54,7 @@ type HomeRow =
   | { key: string; kind: 'agents-panel' }
   | { key: string; kind: 'failed'; entry: ActivityEntry }
   | { key: string; kind: 'conversation'; conversation: ConversationSummary }
+  | { key: string; kind: 'thread-pin'; pin: ThreadPinItem }
   | { key: string; kind: 'project'; project: { id: string; name: string } }
   | { key: string; kind: 'link'; icon: LucideIcon; label: string; onPress: () => void }
   | { key: string; kind: 'empty'; text: string }
@@ -151,6 +153,10 @@ export const MobileHomeFeed = observer(function MobileHomeFeed() {
     [router],
   )
   const openConversation = chat.openConversation
+  const openThreadPin = useCallback(
+    (pin: ThreadPinItem) => openConversationTarget(router, { conversationId: pin.conversationId, thread: pin.threadRootId }),
+    [router],
+  )
   const activeId = chat.activeId
   const { chats: recentAgentChats } = useRecentAgentChats({ limit: 5, perAgent: true })
   const wide = !comfortable
@@ -206,6 +212,7 @@ export const MobileHomeFeed = observer(function MobileHomeFeed() {
           fixed: section.fixed,
           defaultCollapsed: section.defaultCollapsed,
           data: [
+            ...(section.threads ?? []).map((pin) => ({ key: `pin:${pin.threadRootId}`, kind: 'thread-pin' as const, pin })),
             ...section.conversations.map((c) => ({ key: `c:${c.id}`, kind: 'conversation' as const, conversation: c })),
             ...section.links.map((link) => ({
               key: `link:${section.key}:${link.key}`,
@@ -277,6 +284,15 @@ export const MobileHomeFeed = observer(function MobileHomeFeed() {
               comfortable={comfortable}
             />
           )
+        case 'thread-pin':
+          return (
+            <ThreadRowView
+              pin={item.pin}
+              workspaceId={workspaceId!}
+              onPress={openThreadPin}
+              comfortable={comfortable}
+            />
+          )
         case 'project':
           return <ProjectRow project={item.project} onOpen={openProject} />
         case 'link':
@@ -285,7 +301,7 @@ export const MobileHomeFeed = observer(function MobileHomeFeed() {
           return <Text className="px-3 py-1 text-sm text-muted-foreground">{item.text}</Text>
       }
     },
-    [workspaceId, rows, openEntry, activeId, openConversation, comfortable, openProject, wide, router],
+    [workspaceId, rows, openEntry, activeId, openConversation, openThreadPin, comfortable, openProject, wide, router],
   )
 
   const renderSectionHeader = useCallback(
@@ -317,40 +333,45 @@ export const MobileHomeFeed = observer(function MobileHomeFeed() {
       title={workspace?.name ?? 'Home'}
       leading={<WorkspaceSidebarAvatar workspaceName={workspace?.name} />}
     >
-      <SectionList
-        testID="home-sections"
-        sections={visibleSections}
-        keyExtractor={keyExtractor}
-        renderItem={renderItem}
-        renderSectionHeader={renderSectionHeader}
-        stickySectionHeadersEnabled={false}
-        contentContainerClassName="px-1 pb-36"
-        initialNumToRender={12}
-        maxToRenderPerBatch={8}
-        windowSize={7}
-        removeClippedSubviews={Platform.OS !== 'web'}
-        {...scroll}
-        ListHeaderComponent={
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Ask the workspace agent"
-            onPress={() => router.push('/(app)/agent' as any)}
-            className="mx-3 mb-3 mt-1 flex-row items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3.5 active:bg-accent/50"
-          >
-            <Sparkles size={18} className="text-primary" />
-            <Text className="flex-1 text-base text-muted-foreground">Ask the workspace agent…</Text>
-          </Pressable>
-        }
-        refreshControl={
-          <RefreshControl
-            refreshing={activity.refreshing}
-            onRefresh={() => {
-              void activity.refresh({ manual: true })
-              void refreshApprovals()
-            }}
-          />
-        }
-      />
+      {/* `/home` on a phone is the other landing a hosted workspace opens on,
+          so it says when that workspace's machine is away (SHO-689). */}
+      <HostedWorkspaceOfflineBanner />
+      <View className="flex-1">
+        <SectionList
+          testID="home-sections"
+          sections={visibleSections}
+          keyExtractor={keyExtractor}
+          renderItem={renderItem}
+          renderSectionHeader={renderSectionHeader}
+          stickySectionHeadersEnabled={false}
+          contentContainerClassName="px-1 pb-36"
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS !== 'web'}
+          {...scroll}
+          ListHeaderComponent={
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Ask the workspace agent"
+              onPress={() => router.push('/(app)/agent' as any)}
+              className="mx-3 mb-3 mt-1 flex-row items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3.5 active:bg-accent/50"
+            >
+              <Sparkles size={18} className="text-primary" />
+              <Text className="flex-1 text-base text-muted-foreground">Ask the workspace agent…</Text>
+            </Pressable>
+          }
+          refreshControl={
+            <RefreshControl
+              refreshing={activity.refreshing}
+              onRefresh={() => {
+                void activity.refresh({ manual: true })
+                void refreshApprovals()
+              }}
+            />
+          }
+        />
+      </View>
     </TabScreen>
   )
 })

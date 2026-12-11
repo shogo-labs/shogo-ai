@@ -19,6 +19,19 @@
  * The FORWARD rule is inserted at the top so it wins over Docker's default-DROP
  * FORWARD policy. Locked to `fwdAllowCidr` (the control-plane egress IP) so the
  * forwarded ports are not open to the public internet.
+ *
+ * A forward's lifetime is a property of the VM's, not of a request (SHO-699):
+ *
+ *   - A freed port is QUARANTINED (`fwdPortQuarantineMs`) before it can be
+ *     handed to another project. Freeing a port does not expire the conntrack
+ *     entries that already picked that port for an established flow, nor the
+ *     API's cached URL for the project that used to own it, so an immediate
+ *     reallocation keeps delivering the previous tenant's traffic to the new
+ *     one. `conntrack -D` on remove is the second half of the same fix.
+ *   - Ports are allocated round-robin over the range rather than lowest-first,
+ *     so a freed port is not automatically the next one handed out.
+ *   - `reconcile()` is the invariant check: one forward per assigned VM, no two
+ *     forwards on one port, no forward pointing at a guest that is not assigned.
  */
 
 import { execFileSync } from 'child_process'
@@ -32,25 +45,37 @@ interface Forward {
   guestIp: string
 }
 
-function iptables(args: string[]): void {
-  execFileSync('iptables', args, { stdio: 'pipe' })
+/** Injectable side effects — the real ones by default, fakes in tests. */
+export interface PortForwardDeps {
+  /** Run iptables, throwing on failure. */
+  iptables?: (args: string[]) => void
+  /** Run iptables without caring about the exit status (idempotent deletes). */
+  tryIptables?: (args: string[]) => void
+  /** Run a command and return stdout. */
+  exec?: (file: string, args: string[]) => string
+  /** Milliseconds since the epoch. */
+  now?: () => number
+  /** Resolve the persisted state file (defaults to `<runDir>/port-forward.json`). */
+  stateFile?: string
 }
-function tryIptables(args: string[]): void {
-  try {
-    iptables(args)
-  } catch {
-    /* idempotent best-effort */
-  }
+
+function defaultIptables(args: string[]): void {
+  execFileSync('iptables', args, { stdio: 'pipe' })
 }
 
 export class PortForward {
   private byProject = new Map<string, Forward>()
   private used = new Set<number>()
+  /** port → earliest time it may be handed out again (SHO-699). */
+  private quarantined = new Map<number, number>()
+  /** Round-robin cursor over the range, so freed ports are not handed out next. */
+  private cursor = 0
   readonly enabled: boolean
   private readonly base: number
   private readonly span: number
   private readonly guestPort: number
   private readonly publicHost: string
+  private readonly quarantineMs: number
   /** Pre-split allow CIDRs → one rule-set per source (empty = a single any-source ruleset). */
   private readonly sources: (string | null)[]
   /**
@@ -62,19 +87,36 @@ export class PortForward {
    * their exact public URL.
    */
   private readonly stateFile: string
+  private readonly iptables: (args: string[]) => void
+  private readonly tryIptables: (args: string[]) => void
+  private readonly exec: (file: string, args: string[]) => string
+  private readonly now: () => number
 
-  constructor(cfg = config) {
+  constructor(cfg = config, deps: PortForwardDeps = {}) {
     this.publicHost = cfg.publicHost
     this.enabled = !!cfg.publicHost
     this.base = cfg.fwdPortBase
     this.span = cfg.fwdPortSpan
     this.guestPort = cfg.guestPort
+    this.quarantineMs = Math.max(0, cfg.fwdPortQuarantineMs ?? 0)
     const cidrs = cfg.fwdAllowCidr
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
     this.sources = cidrs.length ? cidrs : [null]
-    this.stateFile = join(cfg.runDir, 'port-forward.json')
+    this.stateFile = deps.stateFile ?? join(cfg.runDir, 'port-forward.json')
+    this.iptables = deps.iptables ?? defaultIptables
+    this.tryIptables =
+      deps.tryIptables ??
+      ((args) => {
+        try {
+          this.iptables(args)
+        } catch {
+          /* idempotent best-effort */
+        }
+      })
+    this.exec = deps.exec ?? ((file, args) => execFileSync(file, args, { encoding: 'utf8' }))
+    this.now = deps.now ?? Date.now
     if (this.enabled) this.load()
   }
 
@@ -108,16 +150,51 @@ export class PortForward {
     }
   }
 
+  /** Ports still inside their quarantine window, or `[]` when it is disabled. */
+  private quarantinedPorts(now = this.now()): Set<number> {
+    const held = new Set<number>()
+    for (const [port, until] of this.quarantined) {
+      if (until > now) held.add(port)
+      else this.quarantined.delete(port)
+    }
+    return held
+  }
+
   private alloc(preferred?: number): number {
-    if (preferred !== undefined && !this.used.has(preferred)) {
+    const held = this.enabled ? this.quarantinedPorts() : new Set<number>()
+    if (preferred !== undefined && !this.used.has(preferred) && !held.has(preferred)) {
       this.used.add(preferred)
+      this.quarantined.delete(preferred)
       return preferred
     }
-    for (let p = this.base; p < this.base + this.span; p++) {
-      if (!this.used.has(p)) {
-        this.used.add(p)
-        return p
+    // Round-robin over the range instead of lowest-first: after a free, the
+    // lowest port is exactly the one whose conntrack entries and cached URLs
+    // are still warm, so it is the last one we want to hand out next.
+    for (let i = 0; i < this.span; i++) {
+      const p = this.base + ((this.cursor + i) % this.span)
+      if (this.used.has(p) || held.has(p)) continue
+      this.cursor = (p - this.base + 1) % this.span
+      this.used.add(p)
+      return p
+    }
+    // Every port is either in use or quarantined. Waiting is not an option (the
+    // caller is an assign), so take the oldest quarantined port rather than
+    // failing the host: conntrack was flushed on free, and the API's URL cache
+    // is far shorter than the quarantine, so this is the least-bad choice.
+    let oldest: number | undefined
+    let oldestUntil = Infinity
+    for (const [port, until] of this.quarantined) {
+      if (this.used.has(port)) continue
+      if (until < oldestUntil) {
+        oldest = port
+        oldestUntil = until
       }
+    }
+    if (oldest !== undefined) {
+      this.quarantined.delete(oldest)
+      this.used.add(oldest)
+      console.warn(`[fwd] range exhausted — reusing quarantined port ${oldest} before its window ended`)
+      return oldest
     }
     throw new Error(`no free forward port in [${this.base},${this.base + this.span})`)
   }
@@ -157,12 +234,12 @@ export class PortForward {
     this.purgeStalePre(port, guestIp)
     for (const src of this.sources) {
       const r = this.ruleArgs(port, guestIp, src)
-      tryIptables(['-t', 'nat', '-D', 'PREROUTING', ...this.tail(r.pre)])
-      iptables(['-t', 'nat', '-A', 'PREROUTING', ...this.tail(r.pre)])
-      tryIptables(['-t', 'nat', '-D', 'POSTROUTING', ...this.tail(r.post)])
-      iptables(['-t', 'nat', '-A', 'POSTROUTING', ...this.tail(r.post)])
-      tryIptables(['-D', ...r.fwd])
-      iptables(['-I', ...r.fwd])
+      this.tryIptables(['-t', 'nat', '-D', 'PREROUTING', ...this.tail(r.pre)])
+      this.iptables(['-t', 'nat', '-A', 'PREROUTING', ...this.tail(r.pre)])
+      this.tryIptables(['-t', 'nat', '-D', 'POSTROUTING', ...this.tail(r.post)])
+      this.iptables(['-t', 'nat', '-A', 'POSTROUTING', ...this.tail(r.post)])
+      this.tryIptables(['-D', ...r.fwd])
+      this.iptables(['-I', ...r.fwd])
     }
   }
 
@@ -170,7 +247,7 @@ export class PortForward {
   private purgeStalePre(port: number, guestIp: string): void {
     let out = ''
     try {
-      out = execFileSync('iptables', ['-t', 'nat', '-S', 'PREROUTING'], { encoding: 'utf8' })
+      out = this.exec('iptables', ['-t', 'nat', '-S', 'PREROUTING'])
     } catch {
       return
     }
@@ -182,7 +259,7 @@ export class PortForward {
       if (line.includes(want)) continue // the mapping we intend to keep
       // Rewrite `-A PREROUTING …` → a `-D` delete for the exact rule.
       const args = line.replace(/^-A /, '-D ').trim().split(/\s+/)
-      tryIptables(['-t', 'nat', ...args])
+      this.tryIptables(['-t', 'nat', ...args])
     }
   }
 
@@ -224,7 +301,7 @@ export class PortForward {
   private reconcileKernel(): void {
     let out = ''
     try {
-      out = execFileSync('iptables', ['-t', 'nat', '-S', 'PREROUTING'], { encoding: 'utf8' })
+      out = this.exec('iptables', ['-t', 'nat', '-S', 'PREROUTING'])
     } catch {
       return
     }
@@ -240,10 +317,98 @@ export class PortForward {
       if (port < this.base || port >= this.base + this.span) continue // not ours
       if (desired.has(`${port}:${destM[1]}`)) continue
       const args = line.replace(/^-A /, '-D ').trim().split(/\s+/)
-      tryIptables(['-t', 'nat', ...args])
+      this.tryIptables(['-t', 'nat', ...args])
       purged++
     }
     if (purged) console.log(`[fwd] reconcile: purged ${purged} stale DNAT rule(s) in [${this.base},${this.base + this.span})`)
+  }
+
+  /**
+   * The steady-state invariant (SHO-699), run from the agent's reaper tick:
+   * every assigned VM has exactly one forward, no two forwards share a port, no
+   * forward points at a guest that is not assigned. Repairs what it can and logs
+   * what it did; the numbers are the alert signal (a host that keeps repairing
+   * is a host whose lifecycle is racing).
+   */
+  reconcile(assigned: Map<string, string>): { kept: number; removed: number; installed: number; duplicated: number } {
+    if (!this.enabled) return { kept: 0, removed: 0, installed: 0, duplicated: 0 }
+    let removed = 0
+    let installed = 0
+    let duplicated = 0
+    let kept = 0
+
+    // A forward whose VM is gone is stale: forget it (and quarantine the port).
+    for (const [projectId, f] of [...this.byProject.entries()]) {
+      if (assigned.has(projectId)) continue
+      console.warn(`[fwd] reconcile: dropping forward for ${projectId} (port ${f.port}) — VM not assigned`)
+      this.remove(projectId)
+      removed++
+    }
+
+    // Two projects on one port is the misroute precondition. Keep the one whose
+    // guest the port actually points at; re-allocate anybody else.
+    const byPort = new Map<number, string[]>()
+    for (const [projectId, f] of this.byProject.entries()) {
+      byPort.set(f.port, [...(byPort.get(f.port) ?? []), projectId])
+    }
+    for (const [port, ids] of byPort) {
+      if (ids.length < 2) continue
+      duplicated += ids.length - 1
+      console.error(`[fwd] reconcile: ${ids.length} forwards share port ${port} (${ids.join(', ')}) — re-allocating all but the first`)
+      const keepId = ids[0]
+      for (const projectId of ids.slice(1)) {
+        const f = this.byProject.get(projectId)!
+        this.byProject.delete(projectId)
+        this.used.delete(port)
+        const fresh = this.alloc()
+        try {
+          this.installRules(fresh, f.guestIp)
+          this.byProject.set(projectId, { port: fresh, guestIp: f.guestIp })
+          console.warn(`[fwd] reconcile: ${projectId} moved to port ${fresh}`)
+        } catch (err: any) {
+          console.error(`[fwd] reconcile: could not re-forward ${projectId}:`, err?.message ?? err)
+        }
+      }
+      if (this.byProject.has(keepId)) kept++
+    }
+
+    // Every assigned VM must have a forward, on its OWN guest.
+    for (const [projectId, guestIp] of assigned) {
+      const f = this.byProject.get(projectId)
+      if (!f) {
+        try {
+          const port = this.alloc()
+          this.installRules(port, guestIp)
+          this.byProject.set(projectId, { port, guestIp })
+          installed++
+          console.warn(`[fwd] reconcile: installed missing forward for ${projectId} on port ${port}`)
+        } catch (err: any) {
+          console.error(`[fwd] reconcile: could not forward ${projectId}:`, err?.message ?? err)
+        }
+        continue
+      }
+      if (f.guestIp !== guestIp) {
+        console.warn(`[fwd] reconcile: ${projectId} forward points at ${f.guestIp}, VM is ${guestIp} — re-pointing`)
+        try {
+          this.removeRules(f.port, f.guestIp)
+          this.installRules(f.port, guestIp)
+          this.byProject.set(projectId, { port: f.port, guestIp })
+          installed++
+        } catch (err: any) {
+          console.error(`[fwd] reconcile: could not re-point ${projectId}:`, err?.message ?? err)
+        }
+        continue
+      }
+      kept++
+    }
+
+    if (removed || installed || duplicated) {
+      console.warn(
+        `[fwd] reconcile: kept=${kept} removed=${removed} installed=${installed} duplicated=${duplicated}`,
+      )
+      this.save()
+    }
+    return { kept, removed, installed, duplicated }
   }
 
   /** Strip a leading ['-t','nat','CHAIN'] / ['CHAIN'] marker to reusable rule args. */
@@ -255,9 +420,39 @@ export class PortForward {
   private removeRules(port: number, guestIp: string): void {
     for (const src of this.sources) {
       const r = this.ruleArgs(port, guestIp, src)
-      tryIptables(['-t', 'nat', '-D', 'PREROUTING', ...this.tail(r.pre)])
-      tryIptables(['-t', 'nat', '-D', 'POSTROUTING', ...this.tail(r.post)])
-      tryIptables(['-D', ...r.fwd])
+      this.tryIptables(['-t', 'nat', '-D', 'PREROUTING', ...this.tail(r.pre)])
+      this.tryIptables(['-t', 'nat', '-D', 'POSTROUTING', ...this.tail(r.post)])
+      this.tryIptables(['-D', ...r.fwd])
+    }
+  }
+
+  /**
+   * Drop the established flows that still believe they reach the guest through
+   * this port. Without it a keep-alive socket opened before the free keeps
+   * delivering to the old destination long after the DNAT rule is gone — the
+   * ~50% alternation in the 2026-12-11 incident. Best-effort: conntrack is not
+   * installed everywhere, and a failed flush must never block a teardown.
+   */
+  private flushConntrack(port: number, guestIp: string): void {
+    const attempts: string[][] = [
+      ['-D', '-p', 'tcp', '--orig-port-dst', String(port)],
+      ['-D', '-p', 'tcp', '-d', guestIp],
+    ]
+    for (const args of attempts) {
+      try {
+        this.exec('conntrack', args)
+      } catch (err: any) {
+        // `conntrack` missing, or no entry matched (exit 1) — both are fine.
+        const code = err?.status ?? err?.code
+        if (code !== 1 && code !== 'ENOENT') {
+          console.warn(`[fwd] conntrack flush ${args.join(' ')} failed:`, err?.message ?? err)
+        }
+      }
+    }
+    try {
+      console.log(`[fwd] flushed conntrack for port ${port} → ${guestIp}`)
+    } catch {
+      /* logging must never throw */
     }
   }
 
@@ -265,13 +460,25 @@ export class PortForward {
     const cur = this.byProject.get(projectId)
     if (!cur) return
     this.removeRules(cur.port, cur.guestIp)
+    this.flushConntrack(cur.port, cur.guestIp)
     this.used.delete(cur.port)
+    if (this.quarantineMs > 0) this.quarantined.set(cur.port, this.now() + this.quarantineMs)
     this.byProject.delete(projectId)
     this.save()
   }
 
   removeAll(): void {
     for (const id of [...this.byProject.keys()]) this.remove(id)
+  }
+
+  /** Which port a project currently holds (tests + diagnostics). */
+  portOf(projectId: string): number | undefined {
+    return this.byProject.get(projectId)?.port
+  }
+
+  /** Is this port being held out of the allocator right now? (tests + diagnostics) */
+  isQuarantined(port: number): boolean {
+    return this.quarantinedPorts().has(port)
   }
 
   private urlFor(port: number): string {

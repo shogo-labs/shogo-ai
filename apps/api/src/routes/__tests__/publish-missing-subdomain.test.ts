@@ -123,6 +123,7 @@ mock.module('../../services/billing.service', () => ({
 }))
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.local', runtimeKey: `ws:proj:${projectId}` }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))
@@ -207,6 +208,7 @@ mock.module('../../services/published-ops.service', () => ({
 mock.module('../../services/publish-git.service', () => ({
   flushGitSync: async () => ({}),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({
   recordCheckpointForCommit: async () => {},

@@ -129,6 +129,7 @@ mock.module('../../services/billing.service', () => ({
 }))
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async () => ({ url: 'http://pod.local', runtimeKey: 'ws:proj:test' }),
   mergePatchKnativeService: async (_ns: string, _name: string, patch: any) => {
     lockPatches.push(patch?.metadata?.annotations?.['shogo.io/publish-in-flight'] ?? null)
   },
@@ -211,6 +212,7 @@ mock.module('../../services/publish-git.service', () => ({
   // No durable repo on this side: no tag, no checkpoint, no pointer to drop.
   flushGitSync: async () => ({}),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({
   recordCheckpointForCommit: async () => {},

@@ -116,6 +116,12 @@ const HEARTBEAT_INTERVAL_MS = 25_000
 const TUNNEL_WAIT_TIMEOUT_MS = 10_000
 const TUNNEL_WAIT_POLL_MS = 500
 /**
+ * How long a failed wake is remembered. A host that is asleep stays asleep for
+ * seconds, not milliseconds, so a burst of callers (a panel opening, a rewarm
+ * probe, a retry) should fail fast instead of each holding its own wait.
+ */
+const TUNNEL_OFFLINE_CACHE_MS = 30_000
+/**
  * Wake window for a desktop whose heartbeat is fresh (SHO-506). A desktop learns
  * the cloud wants its tunnel from its next heartbeat poll, so a wait shorter than
  * the time to that poll is a coin flip on whether the wake was seen at all.
@@ -258,6 +264,10 @@ interface TunnelHeartbeat {
 type TunnelMessage = TunnelResponse | TunnelStreamChunk | TunnelHeartbeat | { type: 'pong' }
 
 const tunnels = new Map<string, TunnelConnection>()
+/** One in-flight wake per instance, shared by every caller that arrives during it. */
+const tunnelWakeWaits = new Map<string, Promise<boolean>>()
+/** Instance id → epoch ms until which a failed wake is remembered. */
+const tunnelOfflineUntil = new Map<string, number>()
 
 /**
  * Set once this pod has been told to shut down.
@@ -375,6 +385,7 @@ export async function handleInstanceWsOpen(ws: WebSocket & { data?: any }) {
     streamHandlers: rotatingInPlace ? previous.streamHandlers : new Map(),
   }
   tunnels.set(instanceId, conn)
+  tunnelOfflineUntil.delete(instanceId)
 
   if (rotatingInPlace) {
     console.log(
@@ -1005,8 +1016,23 @@ export function instanceRoutes() {
       return c.json({ error: { code: 'forbidden', message: 'Not your machine' } }, 403)
     }
 
-    if (tunnels.has(instance.id) || await isTunnelConnectedAnywhere(instance.id, { retry: false })) {
-      return c.json({ ok: true, status: 'already_connected' })
+    // Every member who opens a hosted workspace already asks this question, so
+    // it is also where they learn whether the machine is there at all (SHO-689).
+    // `GET /machines` lists only the caller's own machines, so a teammate had no
+    // way to tell a host that is away from one that is merely reconnecting.
+    const presence = await getMachineLiveStatus(instance.id, instance.lastSeenAt)
+    const host = {
+      instanceId: instance.id,
+      name: instance.name,
+      presence,
+      lastSeenAt: instance.lastSeenAt ? instance.lastSeenAt.toISOString() : null,
+      // A teammate can read the presence but cannot do anything about it; only
+      // the machine's owner can bring it back or move the workspace to cloud.
+      isOwner: ownsMachine,
+    }
+
+    if (presence === 'online') {
+      return c.json({ ok: true, status: 'already_connected', host })
     }
 
     await prisma.instance.update({
@@ -1018,7 +1044,11 @@ export function instanceRoutes() {
 
     void sendPushToInstance(instance.id, { type: 'ws-requested', priority: 'high' })
 
-    return c.json({ ok: true, status: 'requested' })
+    // `requested` means the machine is still polling, so it only has to notice
+    // `wsRequestedAt`; `offline` means its heartbeat is stale and nothing can
+    // answer until someone brings it back. The stamp above stays in both cases,
+    // so a machine that returns connects on its next poll.
+    return c.json({ ok: true, status: presence === 'offline' ? 'offline' : 'requested', host })
   })
 
   // GET /instances — List all instances for the authenticated user.
@@ -2188,6 +2218,12 @@ export async function wakeHostTunnel(
  * Wake an instance's tunnel if it is asleep and wait up to `timeoutMs` for it.
  * Used by the machine-workspace relay, which has to be honest about "offline"
  * instead of forwarding into a void.
+ *
+ * Callers arrive in bursts — a studio panel opening, a rewarm probe, a retry —
+ * and a host that is asleep stays asleep for seconds. So one wake is shared per
+ * instance, and a failed wake is remembered for `TUNNEL_OFFLINE_CACHE_MS` so the
+ * rest of the burst fails in milliseconds instead of each holding its own wait
+ * (PERF-21).
  */
 export async function ensureTunnelConnected(
   instanceId: string,
@@ -2203,6 +2239,30 @@ export async function ensureTunnelConnected(
  * asking a connected desktop to reconnect would drop a session that works.
  */
 async function requestAndWaitForTunnel(instanceId: string, timeoutMs: number): Promise<boolean> {
+  if (tunnels.has(instanceId)) return true
+
+  const offlineUntil = tunnelOfflineUntil.get(instanceId)
+  if (offlineUntil !== undefined) {
+    if (offlineUntil > Date.now()) return false
+    tunnelOfflineUntil.delete(instanceId)
+  }
+
+  const inFlight = tunnelWakeWaits.get(instanceId)
+  if (inFlight) return inFlight
+
+  const wait = wakeTunnel(instanceId, timeoutMs)
+    .then((connected) => {
+      if (!connected) tunnelOfflineUntil.set(instanceId, Date.now() + TUNNEL_OFFLINE_CACHE_MS)
+      return connected
+    })
+    .finally(() => {
+      tunnelWakeWaits.delete(instanceId)
+    })
+  tunnelWakeWaits.set(instanceId, wait)
+  return wait
+}
+
+async function wakeTunnel(instanceId: string, timeoutMs: number): Promise<boolean> {
   if (tunnels.has(instanceId)) return true
 
   let remotePod = await getTunnelOwner(instanceId)

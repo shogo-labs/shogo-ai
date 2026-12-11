@@ -34,7 +34,7 @@ export function TeamDock({ maxWidth }: { maxWidth: number }) {
   const pathname = usePathname()
   const isDark = useResolvedTheme() === 'dark'
   const chat = useTeamChatNav()
-  const agents = useAgentActivity({ light: true })
+  const agents = useAgentActivity({ light: true, afterFirstPaint: true })
   const active = dockTabForPathname(pathname, chat.list)
   const dms = chat.counts.dms
   const activity = activityBadge(chat.counts.inbox, agents.tasks)

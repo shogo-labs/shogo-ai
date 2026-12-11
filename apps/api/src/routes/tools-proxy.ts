@@ -3,12 +3,12 @@
 /**
  * Third-Party Tools Passthrough Proxy
  *
- * Generic proxy for Composio, Serper, and OpenAI embeddings, plus a
+ * Allowlisted proxy for Composio, Serper, and OpenAI embeddings, plus a
  * structured social-media lookup that keeps the EnsembleData token on
  * this server.
  * Agent pods send requests here with a JWT proxy token; this server
- * validates the token, swaps in the real API key, and forwards the
- * request verbatim to the upstream service.
+ * validates the token, checks the call against `lib/tools-proxy-policy.ts`,
+ * swaps in the real API key, and forwards it to the upstream service.
  *
  * Routes:
  *   /tools/composio/*  → https://backend.composio.dev/*
@@ -28,6 +28,7 @@ import { getShogoCloudUrl } from '../lib/cloud-urls'
 import { isShogoCloudAuthed } from '../lib/cloud-forwarding'
 import { parseProjectSettings } from '../lib/project-settings'
 import { prisma } from '../lib/prisma'
+import { isNonProjectSentinel, WORKSPACE_KEY_PROJECT_PREFIX } from '../lib/project-sentinel'
 import {
   shouldSkipForwardedHeader,
   shouldSkipResponseHeader,
@@ -48,6 +49,14 @@ import {
 } from '../services/social-content'
 import { outlierScore } from '../services/social-content/outlier'
 import { parseWorkspaceSettings } from '../lib/workspace-settings'
+import {
+  authorizeComposioRequest,
+  authorizeOpenAiRequest,
+  authorizeSerperRequest,
+  type ComposioPolicyDeps,
+  type PolicyDecision,
+  type ToolsProxyCaller,
+} from '../lib/tools-proxy-policy'
 
 // =============================================================================
 // Configuration
@@ -148,11 +157,19 @@ async function forwardToCloud(
 // Generic forwarding
 // =============================================================================
 
+/**
+ * Decides whether a request may be sent upstream with this server's key, and
+ * what to send. Runs only where the real key is attached; a desktop that
+ * forwards to Shogo Cloud is checked there.
+ */
+type ForwardPolicy = (body: string | undefined) => Promise<PolicyDecision>
+
 async function forwardRequest(
   req: Request,
   target: ProxyTarget,
   serviceName: string,
   upstreamPath: string,
+  policy: ForwardPolicy,
 ): Promise<Response> {
   if (isShogoCloudAuthed()) {
     return forwardToCloud(req, serviceName, upstreamPath)
@@ -166,7 +183,13 @@ async function forwardRequest(
     )
   }
 
-  const url = `${target.upstream}${upstreamPath}`
+  const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
+  const decision = await policy(hasBody ? await req.text() : undefined)
+  if (!decision.ok) {
+    return Response.json({ error: decision.error }, { status: decision.status })
+  }
+
+  const url = `${target.upstream}${decision.path}`
 
   const headers = new Headers()
   req.headers.forEach((value, key) => {
@@ -182,12 +205,11 @@ async function forwardRequest(
     headers.set(target.authHeader, realKey)
   }
 
+  headers.delete('content-length')
   const upstream = await fetch(url, {
     method: req.method,
     headers,
-    body: req.body,
-    // @ts-expect-error -- Node fetch supports duplex for streaming request bodies
-    duplex: 'half',
+    body: hasBody ? decision.body : undefined,
   })
 
   const responseHeaders = new Headers()
@@ -202,6 +224,37 @@ async function forwardRequest(
     statusText: upstream.statusText,
     headers: responseHeaders,
   })
+}
+
+async function composioGetJson(path: string): Promise<any | null> {
+  const key = process.env[TARGETS.composio.envKey]
+  if (!key) return null
+  try {
+    const res = await fetch(`${TARGETS.composio.upstream}${path}`, {
+      headers: { [TARGETS.composio.authHeader]: key },
+    })
+    return res.ok ? await res.json() : null
+  } catch {
+    return null
+  }
+}
+
+const composioPolicyDeps: ComposioPolicyDeps = {
+  async projectInWorkspace(projectId, workspaceId) {
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, workspaceId },
+      select: { id: true },
+    })
+    return !!project
+  },
+  async sessionUserId(sessionId) {
+    const session = await composioGetJson(`/api/v3.1/tool_router/session/${encodeURIComponent(sessionId)}`)
+    return typeof session?.config?.user_id === 'string' ? session.config.user_id : null
+  },
+  async connectedAccountUserId(accountId) {
+    const account = await composioGetJson(`/api/v3.1/connected_accounts/${encodeURIComponent(accountId)}`)
+    return typeof account?.user_id === 'string' ? account.user_id : null
+  },
 }
 
 // =============================================================================
@@ -232,7 +285,7 @@ async function requireProxyAuth(
       const resolved = await resolveApiKey(token)
       if (resolved) {
         return {
-          projectId: `ws_${resolved.workspaceId}`,
+          projectId: `${WORKSPACE_KEY_PROJECT_PREFIX}${resolved.workspaceId}`,
           workspaceId: resolved.workspaceId,
           userId: resolved.userId,
         }
@@ -370,10 +423,6 @@ function recordSocialUsage(args: {
   })
 }
 
-function isNonProjectSentinel(projectId: string): boolean {
-  return projectId === 'workspace' || projectId === 'api-key' || projectId === 'system' || projectId.startsWith('ws_')
-}
-
 function parseSocialHandle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const handle = raw.trim().replace(/^@+/, '')
@@ -470,7 +519,7 @@ async function socialCapabilityDenied(
   workspaceId: string,
   platform: SocialPlatform,
 ): Promise<Response | null> {
-  if (projectId.startsWith('ws_')) return null
+  if (projectId.startsWith(WORKSPACE_KEY_PROJECT_PREFIX)) return null
 
   let settings: unknown = null
 
@@ -525,27 +574,36 @@ function extractUpstreamPath(fullPath: string, servicePrefix: string): string {
 export function toolsProxyRoutes() {
   const router = new Hono()
 
-  // ---- Composio passthrough (all methods) ----
+  // ---- Composio (allowlist + caller scoping in tools-proxy-policy) ----
   router.all('/tools/composio/*', async (c) => {
     const auth = await requireProxyAuth(c.req.raw)
     if ('error' in auth) return auth.error
 
     const upstreamPath = extractUpstreamPath(c.req.path, 'composio')
     const qs = new URL(c.req.url).search
-    return forwardRequest(c.req.raw, TARGETS.composio, 'composio', upstreamPath + qs)
+    const caller: ToolsProxyCaller = auth
+    return forwardRequest(c.req.raw, TARGETS.composio, 'composio', upstreamPath + qs, (body) =>
+      authorizeComposioRequest(
+        { method: c.req.method, path: upstreamPath, search: qs, body },
+        caller,
+        composioPolicyDeps,
+      ),
+    )
   })
 
-  // ---- Serper passthrough ----
+  // ---- Serper (search types only) ----
   router.all('/tools/serper/*', async (c) => {
     const auth = await requireProxyAuth(c.req.raw)
     if ('error' in auth) return auth.error
 
     const upstreamPath = extractUpstreamPath(c.req.path, 'serper')
     const qs = new URL(c.req.url).search
-    return forwardRequest(c.req.raw, TARGETS.serper, 'serper', upstreamPath + qs)
+    return forwardRequest(c.req.raw, TARGETS.serper, 'serper', upstreamPath + qs, async (body) =>
+      authorizeSerperRequest({ method: c.req.method, path: upstreamPath, search: qs, body }),
+    )
   })
 
-  // ---- OpenAI passthrough (embeddings, etc.) ----
+  // ---- OpenAI (embeddings only) ----
   // When LOCAL_LLM_BASE_URL is configured and the request is for embeddings,
   // route to the local LLM server instead of OpenAI.
   router.all('/tools/openai/*', async (c) => {
@@ -561,7 +619,9 @@ export function toolsProxyRoutes() {
       return forwardLocalEmbedding(c.req.raw, localBaseUrl, localEmbeddingModel, upstreamPath + qs)
     }
 
-    return forwardRequest(c.req.raw, TARGETS.openai, 'openai', upstreamPath + qs)
+    return forwardRequest(c.req.raw, TARGETS.openai, 'openai', upstreamPath + qs, async (body) =>
+      authorizeOpenAiRequest({ method: c.req.method, path: upstreamPath, body }),
+    )
   })
 
   // ---- Social media lookup (Instagram / TikTok via EnsembleData) ----

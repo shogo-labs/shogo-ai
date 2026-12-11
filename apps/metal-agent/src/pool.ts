@@ -47,6 +47,7 @@ import {
   assertArtifacts,
   computeRootfsIdentity,
   createSnapshotStore,
+  type ObjectSink,
   type SnapshotMeta,
   type SnapshotStore,
 } from './snapshot-store'
@@ -271,9 +272,11 @@ function exportDeadline(ms: number): { signal: AbortSignal; abort: (reason?: unk
 }
 
 /**
- * Result of growing a workspace drive (SHO-349).
- *   - `{ fromMiB, toMiB }` — the drive grew (host mirror; the guest's own ext4
- *      size is what `df` reports after the following resize2fs).
+ * Result of growing a workspace drive (SHO-349, SHO-701).
+ *   - `{ fromMiB, toMiB }` — the drive grew. `toMiB` is the size the GUEST
+ *      reports after its resize (read back from the VM, not the host file), so a
+ *      grow the guest never saw throws instead of returning a false success;
+ *      `fromMiB` is the guest's size before.
  *   - `'unchanged'` — already at least that big, nothing to do.
  *   - `'unsupported'` — this host/guest has no workspace drive to grow.
  */
@@ -520,7 +523,13 @@ export interface ProjectStatus {
   ready: boolean
   replicas: number
   url?: string
-  state: 'assigned' | 'suspended' | 'none'
+  /**
+   * `assigning` is an in-flight assign (the singleflight open, or a VM still
+   * booting behind it). It HOLDS the key: the control plane must treat it as
+   * running when deciding whether a second copy may be placed, even though the
+   * guest does not answer yet (SHO-666).
+   */
+  state: 'assigned' | 'suspended' | 'assigning' | 'none'
   /** Whether the running guest / local snapshot is on the host's current rootfs. */
   rootfsFresh?: boolean
   assignedAt?: number
@@ -1143,10 +1152,24 @@ export interface ForeignMemberDrainResult {
   detail?: string
 }
 
+/**
+ * What `discardCopy()` did (SHO-666). `refused` means the VM still runs and its
+ * unique state was not touched; `harvested` lists the quarantine keys a copy's
+ * unique work was parked at before it was dropped.
+ */
+export interface DiscardReport {
+  discarded: boolean
+  refused?: boolean
+  reason?: string
+  harvested?: string[]
+  alreadyStopped?: boolean
+  droppedLocal?: boolean
+}
+
 /** What `recycle()` did. `aborted` means nothing was removed. */
 export interface RecycleReport {
   runtimeKey: string
-  state: 'assigned' | 'suspended' | 'none'
+  state: 'assigned' | 'suspended' | 'assigning' | 'none'
   resumed: boolean
   forced: boolean
   aborted: boolean
@@ -1641,9 +1664,18 @@ export class MetalWarmPool {
   private index: CacheIndex
   /** Durable registry of assigned/live VMs, for adopt-on-restart (rolling deploy). */
   private live: LiveRegistry
-  /** Handle ids in a boot/restore/assign window: off the pool + not yet in a
-   * map, but legitimately live. Kept out of the orphan reaper's sights. */
-  private inFlight = new Set<string>()
+  /**
+   * Handles in a boot/restore/assign window: off the pool + not yet in a map,
+   * but legitimately live. Kept out of the orphan reaper's sights.
+   *
+   * It carries the HANDLE, not just the id: the files a live VM owns must be
+   * protected by path, and a drive's path cannot be derived from the id
+   * (`fcvm-888-<token>.ws.ext4`). An id-only set left a claimed VM's drive
+   * unprotected through the whole `/pool/assign` await, and the orphan GC
+   * unlinked it under the running guest (SHO-701: lost project files, and a
+   * "successful" disk grow the guest never saw).
+   */
+  private inFlight = new Map<string, FcVmHandle>()
   /** Collapses concurrent open (assign|resume) calls for the same project. */
   private openFlight = new Singleflight<OpenResult | PrewarmedResult | null>()
   /** Last finished non-reused open per runtime key, for `lateWake`. */
@@ -1879,7 +1911,7 @@ export class MetalWarmPool {
     // startVM self-cleans a partial boot; a VM that boots but never becomes
     // healthy is our responsibility to stop, or its FC process leaks (never
     // enters `available`/`assigned`, so nothing else would ever kill it).
-    this.inFlight.add(handle.id)
+    this.inFlight.set(handle.id, handle)
     let healthMs: number | undefined
     try {
       healthMs = await this.waitForHealth(handle, () => this.mgr.isRunning(handle))
@@ -3026,7 +3058,17 @@ export class MetalWarmPool {
       )
       timer.add('boot', performance.now() - t0 - waited)
     }
-    return this.assignVm(projectId, env, bind, timer, vm, staged?.identity, cause)
+    // Hold the VM from the moment it leaves the pool (claim() splices it out of
+    // `available`) until it is recorded in `assigned`, not just across the
+    // `/pool/assign` call: in that whole window it belongs to no map, and the
+    // orphan GC reaps by path. Its drive was created when the warm VM booted,
+    // so the age gate cannot save it (SHO-701).
+    this.inFlight.set(vm.handle.id, vm.handle)
+    try {
+      return await this.assignVm(projectId, env, bind, timer, vm, staged?.identity, cause)
+    } finally {
+      this.inFlight.delete(vm.handle.id)
+    }
   }
 
   private resolveVmClass(projectId: string, env: Record<string, string>): VmClass {
@@ -3058,10 +3100,11 @@ export class MetalWarmPool {
     stagedIdentity: string | undefined,
     cause: VmCause,
   ): Promise<AssignedVm> {
-    // The claimed/booted VM is now off the pool and not yet in `assigned`. If
-    // the guest /pool/assign call fails or times out we must stop it, or its FC
-    // process leaks (tracked by no map). Guard the whole in-flight window.
-    this.inFlight.add(vm.handle.id)
+    // The caller holds this VM in `inFlight` for the whole assign (see
+    // `assign()`): it is off `available` and not yet in `assigned`, so the
+    // orphan GC must already have been told it is live. If the guest
+    // /pool/assign call fails or times out we must stop it, or its FC process
+    // leaks (tracked by no map).
     const guestAssignT0 = performance.now()
     try {
       const res = await fetch(`${vm.handle.agentUrl}/pool/assign`, {
@@ -3079,7 +3122,6 @@ export class MetalWarmPool {
       await this.mgr.stopVM(vm.handle).catch(() => {})
       throw err
     } finally {
-      this.inFlight.delete(vm.handle.id)
       timer.add('guest_assign', performance.now() - guestAssignT0)
     }
 
@@ -5872,6 +5914,52 @@ export class MetalWarmPool {
     return n
   }
 
+  /**
+   * Write `projectId`'s source backup now, from every running runtime on this
+   * host that holds it, and say whether each write landed.
+   *
+   * A published microVM boots from `{projectId}/project-src.tar.gz`, which is
+   * otherwise only written at suspend (or by the periodic pass), so a publish
+   * made while the editing runtime was up served the code of its last suspend.
+   * The publish calls this before it boots the published VM.
+   */
+  async backupSourceNow(projectId: string): Promise<{
+    saved: string[]
+    failed: Array<{ runtimeKey: string; reason: string }>
+  }> {
+    const saved: string[] = []
+    const failed: Array<{ runtimeKey: string; reason: string }> = []
+    for (const runtimeKey of await this.memberHolders(projectId)) {
+      if (publishedSourceId(runtimeKey)) continue
+      if (this.suspendFlight.has(runtimeKey) || this.recycleFlight.has(runtimeKey)) {
+        failed.push({ runtimeKey, reason: 'the runtime is suspending and writing its backup now; publish again in a moment' })
+        continue
+      }
+      const a = this.assigned.get(runtimeKey)
+      if (!a) continue
+      try {
+        if (runtimeKey.startsWith('ws:')) {
+          const memberFailures = (await this.saveWorkspaceMembersToStore(a)).filter((f) => f.projectId === projectId)
+          if (memberFailures.length) {
+            failed.push({ runtimeKey, reason: memberFailures.map((f) => f.reason).join('; ') })
+            continue
+          }
+        } else {
+          const out = await this.saveBackupToStore(a)
+          if (out !== 'written' && out !== 'empty') {
+            failed.push({ runtimeKey, reason: `source ${out}` })
+            continue
+          }
+        }
+        a.lastPeriodicSourceBackupAt = Date.now()
+        saved.push(runtimeKey)
+      } catch (err: any) {
+        failed.push({ runtimeKey, reason: err?.message ?? String(err) })
+      }
+    }
+    return { saved, failed }
+  }
+
   /** Exponential backoff for a failing guest, capped at 30 minutes. */
   private dataExportBackoffMs(failures: number): number {
     const base = this.cfg.projectDataExportIntervalMs
@@ -6437,6 +6525,144 @@ export class MetalWarmPool {
     }
   }
 
+  /**
+   * Drop this host's copy of a runtime and write NOTHING durable (SHO-666).
+   *
+   * Every other stop path is wrong for a split-brain's extra copy: `/stop`
+   * uploads a snapshot and its state (and would overwrite the good copy's
+   * durable objects), `/recycle` backs everything up first, `/destroy` deletes
+   * the durable copy. So the audit's repair needs a path that stops the VM and
+   * forgets it locally, and only that — the durable objects are left exactly as
+   * the kept copy wrote them.
+   *
+   * It refuses (`refused: true`) when the guest holds git history or writable
+   * state the durable copies do not have, because dropping it would destroy the
+   * only copy of that work. With `harvestTo` the unique state is uploaded to
+   * that quarantine prefix first (never to the live keys) and reported back.
+   */
+  async discardCopy(runtimeKey: string, opts: { harvestTo?: string } = {}): Promise<DiscardReport> {
+    const a = this.assigned.get(runtimeKey)
+    if (!a) {
+      // Only cached artifacts here. Dropping them writes nothing durable, so
+      // there is nothing to refuse.
+      const droppedLocal = await this.dropLocalCopy(runtimeKey)
+      return { discarded: true, alreadyStopped: true, ...(droppedLocal ? { droppedLocal: true } : {}) }
+    }
+
+    const unique = this.discardUniqueState(a)
+    if (unique && !opts.harvestTo) return { discarded: false, refused: true, reason: unique }
+    const harvested = unique ? await this.harvestForQuarantine(a, opts.harvestTo!) : []
+
+    await this.mgr.stopVM(a.handle).catch(() => {})
+    if (a.restoredFrom) {
+      for (const p of [a.restoredFrom.vmstate, a.restoredFrom.mem]) {
+        try {
+          rmSync(p, { force: true })
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    this.closeMeter(a)
+    this.assigned.delete(runtimeKey)
+    this.live.remove(runtimeKey)
+    await this.dropLocalCopy(runtimeKey)
+    this.publishGauges()
+    console.log(
+      `[pool] discarded local copy of ${runtimeKey}` +
+        (harvested.length ? ` (harvested to ${harvested.join(', ')})` : ''),
+    )
+    return { discarded: true, ...(harvested.length ? { harvested } : {}) }
+  }
+
+  /** Anything this VM holds that a cold boot from durable would NOT restore. */
+  private discardUniqueState(a: AssignedVm): string | null {
+    if (!this.repoDurable(a)) {
+      return a.repoUntrustedReason
+        ? `git history is untrusted (${a.repoUntrustedReason})`
+        : `HEAD ${a.repoHeadSha?.slice(0, 12) ?? 'unknown'} is not in the durable repo`
+    }
+    if (a.dataSnapshotFailure) return `writable state not persisted (${a.dataSnapshotFailure.message})`
+    if (a.dataUntrustedReason) return `writable state untrusted (${a.dataUntrustedReason})`
+    const lastActivity = a.lastRealActivityAt ?? a.assignedAt
+    const lastExport = a.dataLastUploadAt ?? 0
+    if (lastActivity > lastExport) return 'writable state changed since the last durable export'
+    return null
+  }
+
+  /** Drop staged + suspended local artifacts for a key. Never touches durable. */
+  private async dropLocalCopy(runtimeKey: string): Promise<boolean> {
+    let dropped = await this.dropStaged(runtimeKey)
+    const s = this.suspended.get(runtimeKey)
+    if (s) {
+      await this.deleteLocalArtifacts(s.snapshot)
+      this.suspended.delete(runtimeKey)
+      this.index.remove(runtimeKey)
+      dropped = true
+    }
+    return dropped
+  }
+
+  /**
+   * Park a discarded copy's unique state under `prefix` so a human can look at
+   * it later. The live durable keys are never written: this is the one thing
+   * that makes discarding a split's extra copy safe when somebody worked in it.
+   */
+  private async harvestForQuarantine(a: AssignedVm, prefix: string): Promise<string[]> {
+    const sink = this.store as unknown as Partial<ObjectSink>
+    const putFile = sink.putFile
+    if (typeof putFile !== 'function') throw new Error('no object store to harvest to')
+    const written: string[] = []
+    const base = prefix.replace(/\/+$/, '')
+
+    const put = async (kind: string, body: ArchiveBody | null) => {
+      if (!body) return
+      const inMemory = body instanceof Uint8Array
+      const path = inMemory ? join(this.exportSpoolDir, `${a.handle.id}-${kind}-${Date.now()}`) : body.name
+      if (!path) throw new Error(`harvest: no local file for ${kind}`)
+      if (inMemory) {
+        mkdirSync(this.exportSpoolDir, { recursive: true })
+        writeFileSync(path, body)
+      }
+      const key = `${base}/${kind}`
+      try {
+        await putFile.call(sink, key, path)
+        written.push(key)
+      } finally {
+        if (inMemory) rmSync(path, { force: true })
+      }
+    }
+
+    // `.git` first: it is the part a cold boot cannot reconstruct.
+    const repo = await this.fetchRepoExport(a.handle, a.runtimeToken, { skipLfsPush: true }).catch((err) => {
+      console.error(`[pool] harvest: repo export for ${a.projectId} failed:`, err?.message ?? err)
+      return null
+    })
+    if (repo) {
+      try {
+        await put('repo.git.tar.gz', repo.bytes as ArchiveBody)
+      } finally {
+        repo.dispose?.()
+      }
+    } else if (!this.repoDurable(a)) {
+      // A HEAD the durable repo does not have is the state being harvested, so
+      // a harvest that could not get the `.git` must not proceed: discarding
+      // now would destroy the only copy of those commits.
+      throw new Error(`harvest failed: the guest's .git could not be exported — refusing to discard ${a.projectId}`)
+    }
+
+    const source = await this.fetchExport(a.handle, a.runtimeToken).catch((err) => {
+      console.error(`[pool] harvest: source export for ${a.projectId} failed:`, err?.message ?? err)
+      return null
+    })
+    try {
+      await put('project-src.tar.gz', source)
+    } finally {
+      this.disposeExport(source)
+    }
+    return written
+  }
+
   private writeIndex(s: SuspendedVm, index = this.index): void {
     const vmClass = s.snapshot.vmClass ?? 'standard'
     const e: CacheEntry = {
@@ -6828,17 +7054,18 @@ export class MetalWarmPool {
     timer.add('restore', apiMs)
     // restoreVM self-cleans a partial restore; but a VM that restores yet never
     // becomes healthy (or fails rehydrate) is untracked here — stop it so the FC
-    // process doesn't leak before open() falls back to a cold boot.
-    this.inFlight.add(handle.id)
+    // process doesn't leak before open() falls back to a cold boot. Held in
+    // `inFlight` until `assigned.set` below, so the orphan GC can see by path
+    // that its rootfs/drives are live while it is in neither map (SHO-701).
+    this.inFlight.set(handle.id, handle)
     let readyMs: number
     try {
       readyMs = await this.waitForHealth(handle, () => this.mgr.isRunning(handle))
       timer.add('health', readyMs)
     } catch (err) {
+      this.inFlight.delete(handle.id)
       await this.mgr.stopVM(handle).catch(() => {})
       throw err
-    } finally {
-      this.inFlight.delete(handle.id)
     }
 
     // The first health check after the restore is also the only cheap place to
@@ -6905,6 +7132,9 @@ export class MetalWarmPool {
     }
     this.assigned.set(projectId, a)
     this.writeLive(a)
+    // Recorded in a map now: the GC protects it from here on without the
+    // in-flight entry.
+    this.inFlight.delete(handle.id)
     // Re-apply the injected env to the restored guest. A snapshot restore
     // brings back the process with the env baked at first assign, so any change
     // since then (AI-proxy URL/token, SHOGO_API_URL, rotated secrets) would be
@@ -7556,6 +7786,12 @@ export class MetalWarmPool {
           // passes every OTHER idle VM needed (SHO-533).
           this.noteSuspendRefused(a, outcome.reason, now)
           continue
+        } else if (this.assigned.has(a.projectId)) {
+          // Suspended, then re-assigned before we got here (a `/resume` won the
+          // race). The VM is RUNNING again, so reporting it as suspended would
+          // tell the control plane to drop its URL and make the caller free a
+          // forward that is now live (SHO-699).
+          console.warn(`[pool] ${a.projectId} was suspended and re-assigned during the reap pass — not reporting it as suspended`)
         } else done.push(a.projectId)
         this.clearSuspendRefusal(a)
         metrics.inc(`${M.idleSuspendedByTier}{tier="${opts.tier ?? 'static'}"}`)
@@ -8087,6 +8323,17 @@ export class MetalWarmPool {
   }
 
   /**
+   * Every VM currently assigned on this host, as runtimeKey → guest IP. Used by
+   * the forward reconciler (SHO-699): a forward is only legitimate while its VM
+   * is assigned, and every assigned VM must have exactly one.
+   */
+  assignedGuestIps(): Map<string, string> {
+    const out = new Map<string, string>()
+    for (const a of this.assigned.values()) out.set(a.projectId, a.handle.guestIp)
+    return out
+  }
+
+  /**
    * Grow this VM's workspace drive to `targetMiB` live, with the guest frozen
    * (SHO-349). Serialized per VM: two grows of the same drive at once would
    * interleave freeze/thaw.
@@ -8101,7 +8348,14 @@ export class MetalWarmPool {
   async ensureWorkspaceDriveSize(a: AssignedVm, targetMiB: number): Promise<DriveResizeResult> {
     if (!this.cfg.workspaceDriveMiB || this.cfg.workspaceDriveMiB <= 0) return 'unsupported'
     const path = a.handle.workspaceDrive
-    if (!path || !this.driveProvisioner.exists(path)) return 'unsupported'
+    // An assigned VM on a host with drives on ALWAYS has a drive file. Missing
+    // is not "unsupported": it is the exact shape of the incident, where the
+    // GC had unlinked the drive under a running guest and a grow wrote a new
+    // file at the path the guest was not reading (SHO-701). Fail loudly so the
+    // API reports it instead of a silent success.
+    if (!path || !this.driveProvisioner.exists(path)) {
+      throw new Error(`workspace drive file missing for ${a.handle.id} (project ${a.projectId})`)
+    }
     const cap =
       this.cfg.workspaceDriveMaxMiB > 0 ? this.cfg.workspaceDriveMaxMiB : this.cfg.workspaceDriveMiB
     const target = Math.min(Math.floor(targetMiB), cap)
@@ -8139,13 +8393,14 @@ export class MetalWarmPool {
           await this.guestDriveOp(a, 'thaw')
           frozen = false
           await this.guestDriveOp(a, 'resize')
+          const toMiB = await this.guestGrewTo(a, currentFile, nowGuestMiB)
           metrics.inc(`${M.workspaceDriveGrow}{result="converged"}`)
           metrics.gauge(M.workspaceDriveGrowMs, Date.now() - t0)
           console.log(
-            `[pool] converged workspace drive for ${a.projectId} ${nowGuestMiB}MiB → ${currentFile}MiB ` +
+            `[pool] converged workspace drive for ${a.projectId} ${nowGuestMiB}MiB → ${toMiB}MiB ` +
               `(guest was behind the file, ${Date.now() - t0}ms)`,
           )
-          return { fromMiB: nowGuestMiB, toMiB: currentFile }
+          return { fromMiB: nowGuestMiB, toMiB }
         } catch (err: any) {
           metrics.inc(`${M.workspaceDriveGrow}{result="error"}`)
           console.error(
@@ -8183,14 +8438,14 @@ export class MetalWarmPool {
         await this.guestDriveOp(a, 'thaw')
         frozen = false
         await this.guestDriveOp(a, 'resize')
-        const toMiB = this.driveProvisioner.sizeMiB(path)
+        const toMiB = await this.guestGrewTo(a, this.driveProvisioner.sizeMiB(path), grew.fromMiB)
         metrics.inc(`${M.workspaceDriveGrow}{result="ok"}`)
         metrics.gauge(M.workspaceDriveGrowMs, Date.now() - t0)
         console.log(
-          `[pool] grew workspace drive for ${a.projectId} ${grew.fromMiB}MiB → ${grew.toMiB}MiB ` +
-            `(file reads ${toMiB}MiB, ${Date.now() - t0}ms)`,
+          `[pool] grew workspace drive for ${a.projectId} ${grew.fromMiB}MiB → ${toMiB}MiB ` +
+            `(guest total, ${Date.now() - t0}ms)`,
         )
-        return { fromMiB: grew.fromMiB, toMiB: grew.toMiB }
+        return { fromMiB: grew.fromMiB, toMiB }
       } catch (err: any) {
         metrics.inc(`${M.workspaceDriveGrow}{result="error"}`)
         console.error(
@@ -8217,6 +8472,35 @@ export class MetalWarmPool {
   private guestIsBehind(fileMiB: number, guestMiB: number): boolean {
     const shortMiB = fileMiB - guestMiB
     return shortMiB > Math.max(0.05 * fileMiB, 1024)
+  }
+
+  /**
+   * The guest's size after a resize, refusing to report a grow the guest never
+   * saw.
+   *
+   * The FILE being the requested size proves nothing: when the drive's inode
+   * was replaced under a running VM, `ftruncate` grew a new file the guest was
+   * not reading, and calling that done is what let a 40 GiB request answer
+   * `toMiB: 40960` while the guest stayed at 20 GiB — and the next suspend then
+   * had no drive to snapshot (SHO-701). Throws with the guest's real number, so
+   * the API reports a grow error instead of a success.
+   */
+  private async guestGrewTo(a: AssignedVm, fileMiB: number, fromMiB: number): Promise<number> {
+    const guest = await this.guestDriveUsage(a)
+    const guestMiB = guest ? Math.floor(guest.totalBytes / (1024 * 1024)) : null
+    if (guestMiB === null) {
+      throw new Error(
+        `workspace drive for ${a.handle.id} is ${fileMiB}MiB on the host but the guest did not ` +
+          `report its size after the resize (was ${fromMiB}MiB)`,
+      )
+    }
+    if (this.guestIsBehind(fileMiB, guestMiB)) {
+      throw new Error(
+        `workspace drive for ${a.handle.id} is ${fileMiB}MiB on the host but the guest is still ` +
+          `${guestMiB}MiB (was ${fromMiB}MiB) — the guest did not grow`,
+      )
+    }
+    return guestMiB
   }
 
   /** GET /pool/workspace-drive on the guest — the size the VM actually mounts. */
@@ -8267,7 +8551,7 @@ export class MetalWarmPool {
   async applyResize(
     projectId: string,
     opts: { alwaysOn?: boolean; workspaceDriveMiB?: number },
-  ): Promise<{ applied: boolean; alwaysOn?: boolean; disk: DriveResizeResult }> {
+  ): Promise<{ applied: boolean; alwaysOn?: boolean; disk: DriveResizeResult; diskError?: string }> {
     const a = this.assigned.get(projectId)
     if (!a) return { applied: false, disk: 'unsupported' }
     if (opts.alwaysOn !== undefined && !!a.alwaysOn !== opts.alwaysOn) {
@@ -8275,17 +8559,21 @@ export class MetalWarmPool {
       this.writeLive(a)
     }
     let disk: DriveResizeResult = 'unchanged'
+    let diskError: string | undefined
     if (opts.workspaceDriveMiB !== undefined) {
       try {
         disk = await this.ensureWorkspaceDriveSize(a, opts.workspaceDriveMiB)
       } catch (err: any) {
-        // A failed grow must not fail the tier change: always-on still applied,
-        // and the next open re-asserts the size (and retries the grow).
+        // A failed grow must not fail the tier change: always-on still applied.
+        // But it must NOT be reported as 'unsupported' either — that reads as
+        // "this host can't grow drives", when the truth is the guest did not
+        // grow and the operator needs the reason (SHO-701).
         console.warn(`[pool] resize: workspace-drive grow for ${projectId} failed:`, err?.message ?? err)
-        disk = 'unsupported'
+        disk = 'unchanged'
+        diskError = err?.message ?? String(err)
       }
     }
-    return { applied: true, alwaysOn: !!a.alwaysOn, disk }
+    return { applied: true, alwaysOn: !!a.alwaysOn, disk, ...(diskError ? { diskError } : {}) }
   }
 
   // --- GC / cache management ------------------------------------------------
@@ -8547,6 +8835,16 @@ export class MetalWarmPool {
     }
     for (const drive of [snap.dataDrive, snap.workspaceDrive]) {
       if (!drive) continue
+      // Never unlink a drive a live VM is using, whatever the cache entry says:
+      // a resumed project can still carry a stale `suspended` entry pointing at
+      // the drive its RUNNING VM restored onto, and deleting it there loses
+      // every file the project has (SHO-701). Same shape as the tap guard below.
+      const held = this.driveHeldBy(drive)
+      if (held) {
+        metrics.inc(`${M.gcDriveSparred}{reason="${held}"}`)
+        console.warn(`[gc] spared drive ${drive}: held by a live VM (${held})`)
+        continue
+      }
       try {
         this.mgr.releaseDataDrive(drive)
       } catch {
@@ -8575,6 +8873,36 @@ export class MetalWarmPool {
     for (const vm of this.available) if (tapIndex(vm.handle.net) === n) return true
     for (const a of this.assigned.values()) if (tapIndex(a.handle.net) === n) return true
     return false
+  }
+
+  /**
+   * Why this drive file must not be deleted, or null when nothing holds it:
+   * `assigned` / `warm` / `in-flight` from the pool's own bookkeeping, then
+   * `open` from the host (a firecracker process has the file open).
+   */
+  private driveHeldBy(drive: string): 'assigned' | 'warm' | 'in-flight' | 'open' | null {
+    const owns = (h: FcVmHandle) => h.workspaceDrive === drive || h.dataDrive === drive
+    for (const a of this.assigned.values()) if (owns(a.handle)) return 'assigned'
+    for (const vm of this.available) if (owns(vm.handle)) return 'warm'
+    for (const h of this.inFlight.values()) if (owns(h)) return 'in-flight'
+    return this.driveOpenByRunningVm(drive) ? 'open' : null
+  }
+
+  /**
+   * Ask the manager whether a running firecracker has this file open.
+   *
+   * Defensive on purpose: this is a belt-and-braces guard, so a manager that
+   * cannot answer (the test doubles predate it) must leave the caller on its
+   * existing path rather than fail the sweep.
+   */
+  private driveOpenByRunningVm(path: string): boolean {
+    const probe = (this.mgr as Partial<FirecrackerVMManager>).driveOpenByRunningVm
+    if (typeof probe !== 'function') return false
+    try {
+      return probe.call(this.mgr, path)
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -8611,6 +8939,15 @@ export class MetalWarmPool {
       protectedPaths.add(s.snapshot.rootfs)
       if (s.snapshot.dataDrive) protectedPaths.add(s.snapshot.dataDrive)
       if (s.snapshot.workspaceDrive) protectedPaths.add(s.snapshot.workspaceDrive)
+    }
+    // A claimed/booting/restoring VM is in NO map, but its files are live. Its
+    // drive was created when the warm VM booted, so it is already past the age
+    // gate — the maps are the only guard that can spare it, which is why the
+    // in-flight entry carries the handle (SHO-701).
+    for (const h of this.inFlight.values()) {
+      protectedPaths.add(h.rootfs)
+      if (h.dataDrive) protectedPaths.add(h.dataDrive)
+      if (h.workspaceDrive) protectedPaths.add(h.workspaceDrive)
     }
 
     // A cold boot creates a VM's rootfs/CoW, then boots + configures it, and
@@ -8658,6 +8995,15 @@ export class MetalWarmPool {
         } catch {
           continue // vanished under us — nothing to reclaim
         }
+        // Belt and braces, independent of every map: a drive a firecracker
+        // process still holds open belongs to a running VM. The kernel is the
+        // authority here — the pool's bookkeeping cannot name a drive from a VM
+        // id, and a VM mid-assign is in no map at all (SHO-701).
+        if (kind === 'dataDrive' && this.driveOpenByRunningVm(full)) {
+          metrics.inc(`${M.gcDriveSparred}{reason="open"}`)
+          console.warn(`[gc] spared drive ${name}: a running firecracker has it open`)
+          continue
+        }
         try {
           if (kind === 'rootfs') await this.mgr.releaseRootfs(full)
           else if (kind === 'dataDrive') this.mgr.releaseDataDrive(full)
@@ -8682,7 +9028,7 @@ export class MetalWarmPool {
   /** Handle ids the pool still tracks a live FC process for (warm + assigned +
    * in-flight). Suspended VMs have no process (killed at snapshot). */
   private liveHandleIds(): Set<string> {
-    const ids = new Set<string>(this.inFlight)
+    const ids = new Set<string>(this.inFlight.keys())
     for (const vm of this.available) ids.add(vm.handle.id)
     for (const a of this.assigned.values()) ids.add(a.handle.id)
     return ids
@@ -9668,6 +10014,20 @@ export class MetalWarmPool {
         state: 'suspended',
         rootfsFresh: !this.localSnapshotIsStale(s),
         snapshotRootfsIdentity: s.rootfsIdentity,
+        ...(staged ? { stagedSnapshotIdentity: staged.rootfsIdentity } : {}),
+      }
+    }
+    // An assign in flight (cold boot, resume, or a pre-warm) is this host
+    // HOLDING the key even though nothing answers yet: the control plane asks
+    // /status after an /assign it did not hear back from, and "none" there is
+    // what let it fail the project over onto a second host while the first was
+    // still booting it (SHO-666).
+    if (this.openFlight.has(projectId)) {
+      return {
+        exists: true,
+        ready: false,
+        replicas: 0,
+        state: 'assigning',
         ...(staged ? { stagedSnapshotIdentity: staged.rootfsIdentity } : {}),
       }
     }

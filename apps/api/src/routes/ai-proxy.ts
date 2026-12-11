@@ -51,6 +51,7 @@ import { REQUESTER_TICKET_HEADER, verifyRequesterTicketInWorkspace } from '../li
 import { getRbacMode } from '../lib/authz/mode'
 import { authorize, denialResponse } from '../lib/authz'
 import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from '../lib/internal-proxy-config'
+import { isNonProjectSentinel } from '../lib/project-sentinel'
 import { isModelAccessibleForWorkspace } from '../lib/model-access'
 import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
 import {
@@ -4573,21 +4574,6 @@ const INTERNAL_USAGE_TAGS = new Set<string>(['title_generation', 'analytics_dige
 const MAX_MINTED_TOKEN_HOURS = 24
 
 /**
- * Sentinel `projectId` values that never correspond to a real `Project` row:
- * - `'api-key'` — workspace-scoped Shogo API key auth (no single project).
- * - `'system'` — the API server's own internal proxy token.
- * - `'workspace'` — a workspace runtime with zero attached projects (e.g. a
- *   brand-new personal companion); see build-workspace-env.ts's fallback
- *   AI_PROXY_TOKEN mint.
- *
- * Billing/attribution code throughout this file treats all three the same
- * way: fall back to workspace-level attribution instead of a Project FK.
- */
-function isNonProjectSentinel(projectId: string | undefined | null): boolean {
-  return projectId === 'api-key' || projectId === 'system' || projectId === 'workspace'
-}
-
-/**
  * Runtime keys whose idle clocks a model call from this token should reset.
  * Workspace runtimes are keyed `ws:<workspaceId>` and carry either the
  * 'workspace' sentinel or their first attached project's token, so the
@@ -7385,14 +7371,32 @@ export function aiProxyRoutes() {
     // One entitlement resolution per request, and only for a model that needs
     // it: `hasAdvancedModelAccess` is workspace-wide, so it is memoised here
     // rather than consulted once per model id.
+    //
+    // The promise is what gets memoised, not its result. The list below is built
+    // with `Promise.all`, so every model starts its accessibility check before
+    // the first lookup settles; assigning the resolved value (`??= await …`)
+    // therefore left `advancedAccess` undefined for all of them and issued one
+    // query per model — 13 per `GET /v1/models`, ~5,900 s/day of DB time.
     let advancedAccess: boolean | undefined
+    let advancedAccessLookup: Promise<boolean> | undefined
+    const resolveAdvancedAccess = (): Promise<boolean> => {
+      if (advancedAccess !== undefined) return Promise.resolve(advancedAccess)
+      advancedAccessLookup ??= billingService.hasAdvancedModelAccess(tokenPayload.workspaceId).then(
+        (granted) => {
+          advancedAccess = granted
+          return granted
+        },
+        (error) => {
+          advancedAccessLookup = undefined
+          throw error
+        },
+      )
+      return advancedAccessLookup
+    }
     const isAccessible = (id: string): Promise<boolean> =>
       isModelAccessibleForWorkspace(tokenPayload.workspaceId, id, {
         advancedAccess,
-        resolveAdvancedAccess: async () => {
-          advancedAccess ??= await billingService.hasAdvancedModelAccess(tokenPayload.workspaceId)
-          return advancedAccess
-        },
+        resolveAdvancedAccess,
       })
 
     const models = [
@@ -10410,6 +10414,13 @@ export function aiProxyRoutes() {
     const now = new Date()
     const periodEnd = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000)
 
+    // A local dev override deliberately replaces whatever this workspace has,
+    // including a live cloud subscription — say so explicitly, because
+    // `syncFromStripe` refuses a silent swap of a live subscription (SHO-687).
+    const currentSubscription = await prisma.subscription.findUnique({
+      where: { workspaceId: tokenPayload.workspaceId },
+      select: { stripeSubscriptionId: true },
+    })
     await billingService.syncFromStripe({
       stripeSubscriptionId: `debug_${tokenPayload.workspaceId}`,
       stripeCustomerId: `debug_cus_${tokenPayload.workspaceId}`,
@@ -10420,7 +10431,7 @@ export function aiProxyRoutes() {
       currentPeriodStart: now,
       currentPeriodEnd: periodEnd,
       cancelAtPeriodEnd: false,
-    })
+    }, { supersedes: currentSubscription?.stripeSubscriptionId ?? null })
 
     await billingService.allocateMonthlyIncluded(tokenPayload.workspaceId, planId)
 

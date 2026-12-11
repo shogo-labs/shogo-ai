@@ -24,6 +24,11 @@ import { createReactNativeMock } from "../../test/react-native-mock"
 // faked. (`lib/agent-fetch` itself is replaced below, so this test can see the
 // init the hook's request actually ends up with.)
 import { authedCredentials, authedFetchInit, nativeAuthHeaders } from "../../lib/authed-fetch-init"
+import { markFirstPaint } from "../../lib/first-paint"
+
+// The hook holds its poll until the first screen has painted (SHO-705). These
+// cases are about the poll itself, so the screen is already up.
+markFirstPaint()
 
 mock.module("react-native", () =>
   createReactNativeMock({

@@ -14,6 +14,7 @@ const substrate = { kind: 'knative' as 'knative' | 'metal' }
 mock.module('../../lib/knative-project-manager', () => ({
   getKnativeProjectManager: () => ({}),
   getProjectPodUrl: async () => pod.url,
+  getProjectPodTarget: async (projectId: string) => ({ url: pod.url, runtimeKey: `ws:proj:${projectId}` }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'rt-test',

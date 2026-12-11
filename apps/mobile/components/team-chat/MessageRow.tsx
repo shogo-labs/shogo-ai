@@ -10,8 +10,9 @@ import { Image, Modal, Platform, Pressable, Text, TextInput, View } from 'react-
 import { createPortal } from 'react-dom'
 import { useRouter } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
-import { AlarmClock, AlertCircle, Bookmark, Check, CircleDot, ClipboardCopy, CornerDownRight, FileText, Headphones, KanbanSquare, Link2, Loader2, MessageSquare, MoreHorizontal, NotebookPen, Pencil, Pin, SmilePlus, Trash2, UserMinus, UserPlus } from 'lucide-react-native'
+import { AlarmClock, AlertCircle, Bookmark, Check, CircleDot, ClipboardCopy, CornerDownRight, FileText, Headphones, KanbanSquare, Link2, Loader2, MessageSquare, MoreHorizontal, NotebookPen, Pencil, Pin, PinOff, SmilePlus, Trash2, UserMinus, UserPlus } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
+import { Toast, ToastTitle, useToast } from '../ui/toast'
 import { ChatMarkdown } from '../chat/ChatMarkdown'
 import type { MentionTarget } from '../chat/file-links'
 import { SidebarContextMenu, type SidebarMenuEntry, type SidebarMenuItem } from '../layout/SidebarContextMenu'
@@ -74,7 +75,7 @@ import { hasReacted, reactionDetail, reactionTooltip } from '../../lib/team-chat
 import { useUserStatus } from '../../hooks/useChatPrefs'
 import { PresenceDot } from './PresenceDot'
 import { resolveAvatarUrl } from '../../lib/chat-attachment-url'
-import { toggleSaved, useIsSaved } from '../../hooks/useChatItems'
+import { setThreadPinned, toggleSaved, useIsSaved, useIsThreadPinned } from '../../hooks/useChatItems'
 import { customEmojiFor, jumboEmojiCodes, useCustomEmoji } from '../../hooks/useCustomEmoji'
 import { useEditRequest } from '../../hooks/useChatShortcuts'
 import { useMobileWorkspaceChrome } from '../layout/MobileWorkspaceChromeContext'
@@ -829,6 +830,7 @@ function MessageRowImpl(props: MessageRowProps) {
   const active = hovered || !!menu || pickerOpen
   const [editing, setEditing] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
+  const toast = useToast()
   const saved = useIsSaved(message.id)
   const customEmoji = useCustomEmoji()
   const jumboSize = Math.round(bodyTextSize(useMobileWorkspaceChrome()) * JUMBO_EMOJI_SCALE)
@@ -923,7 +925,45 @@ function MessageRowImpl(props: MessageRowProps) {
   }
   const markUnread = props.onMarkUnread && !inThread && !message.threadRootId ? () => props.onMarkUnread!(message) : null
   const pin = () => void api.pin(message.id, !message.pinned).catch(() => {})
-  const save = () => void toggleSaved(message.id, !saved).catch(() => {})
+  // A reply pins its thread root, so the row it came from is the one the
+  // sidebar lists and opens.
+  const threadRootId = message.threadRootId ?? message.id
+  const threadPinned = useIsThreadPinned(props.workspaceId ? threadRootId : null)
+  const pinThread = () => {
+    if (!props.workspaceId) return
+    void setThreadPinned(message.id, threadRootId, props.workspaceId, !threadPinned).catch(() => {})
+  }
+  /**
+   * Saving left only a badge on the message, so a save looked like it went
+   * nowhere. Say where it went, and let the toast open the list.
+   */
+  const save = () => {
+    const next = !saved
+    void toggleSaved(message.id, next)
+      .then(() => {
+        if (!next) return
+        toast.show({
+          id: 'saved-to-later',
+          placement: 'top',
+          duration: 6000,
+          render: ({ id }: { id: string }) => (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="View saved messages"
+              onPress={() => {
+                toast.close(id)
+                router.push('/(app)/c/later' as any)
+              }}
+            >
+              <Toast nativeID={id} variant="solid" action="success">
+                <ToastTitle>Saved · View Later</ToastTitle>
+              </Toast>
+            </Pressable>
+          ),
+        })
+      })
+      .catch(() => {})
+  }
   const remind = (at: Date) => {
     if (!props.workspaceId) return
     void api.createReminder(props.workspaceId, { messageId: message.id, remindAt: at.toISOString() }).catch(() => {})
@@ -981,6 +1021,13 @@ function MessageRowImpl(props: MessageRowProps) {
 
       const organize: SidebarMenuItem[] = []
       if (props.canPin) organize.push({ label: message.pinned ? 'Unpin' : 'Pin to conversation', icon: icon(Pin, message.pinned ? 'text-amber-600' : undefined), onSelect: pin })
+      if (props.workspaceId) {
+        organize.push({
+          label: threadPinned ? 'Unpin thread from sidebar' : 'Pin thread to sidebar',
+          icon: icon(threadPinned ? PinOff : Pin, threadPinned ? 'text-primary' : undefined),
+          onSelect: pinThread,
+        })
+      }
       if (props.onMakeCard) organize.push({ label: 'Make a card', icon: icon(KanbanSquare), onSelect: () => props.onMakeCard!(message) })
       if (organize.length) groups.push(organize)
     }

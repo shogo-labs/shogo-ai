@@ -7,13 +7,13 @@
  */
 import { memo, useState, type ReactNode } from 'react'
 import { Pressable, Text, View } from 'react-native'
-import { Bot, ChevronDown, ChevronRight, Hash, Lock, Mail, Pencil, Plus, Radio, Users } from 'lucide-react-native'
+import { Bot, ChevronDown, ChevronRight, Hash, Lock, Mail, MessageSquare, Pencil, PinOff, Plus, Radio, Users } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { densityFor } from '../../lib/phone-density'
 import { usePhoneLayout } from '../../lib/native-phone-layout'
-import { conversationTitle, isSelfDm, type ConversationSummary } from '../../lib/team-chat-api'
+import { conversationTitle, isSelfDm, type ConversationSummary, type ThreadPinItem } from '../../lib/team-chat-api'
 import { isConversationUnread } from '../../lib/team-chat-counts'
-import { useHasDraft } from '../../hooks/useChatItems'
+import { setThreadPinned, useHasDraft } from '../../hooks/useChatItems'
 import { useMailboxConversationIds } from '../../hooks/useMail'
 import { PresenceDot } from './PresenceDot'
 import { InlineMarkdown } from './InlineMarkdown'
@@ -239,6 +239,83 @@ export function ConversationRow(props: ConversationRowProps) {
   return <ConversationRowView {...props} comfortable={comfortable} />
 }
 
+export interface ThreadRowProps {
+  pin: ThreadPinItem
+  workspaceId: string
+  /** The thread this row points at is open in the pane. */
+  active?: boolean
+  onPress: (pin: ThreadPinItem) => void
+}
+
+/** Where a pinned thread lives, under its title: `#channel` or the DM it came from. */
+export function threadRowSubtitle(pin: ThreadPinItem): string {
+  const { kind, name, slug } = pin.conversation
+  if (kind === 'public' || kind === 'private' || kind === 'activity') return `#${name ?? slug ?? 'channel'}`
+  return 'Direct message'
+}
+
+/**
+ * A thread pinned to the viewer's own sidebar. The row opens
+ * `/c/<conversation>?thread=<root>` and carries its own unpin control, so a
+ * pin can be removed without opening the thread first.
+ */
+export const ThreadRowView = memo(function ThreadRowView({
+  pin,
+  workspaceId,
+  active = false,
+  onPress,
+  comfortable,
+}: ThreadRowProps & { comfortable: boolean }) {
+  const iconSize = rowIconSize(comfortable)
+  return (
+    <ChatRowView
+      comfortable={comfortable}
+      testID={`thread-pin:${pin.threadRootId}`}
+      accessibilityLabel={`${pin.title}, pinned thread in ${threadRowSubtitle(pin)}${pin.unread ? ', unread' : ''}`}
+      onPress={() => onPress(pin)}
+      active={active}
+      unread={pin.unread}
+      start={
+        <MessageSquare
+          size={iconSize}
+          className={
+            comfortable
+              ? active || pin.unread
+                ? 'text-foreground'
+                : 'text-muted-foreground'
+              : active
+                ? 'text-sidebar-accent-foreground'
+                : pin.unread
+                  ? 'text-sidebar-foreground'
+                  : 'text-sidebar-foreground/70'
+          }
+        />
+      }
+      title={pin.title}
+      subtitle={threadRowSubtitle(pin)}
+      trailing={
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Unpin ${pin.title} from sidebar`}
+          testID={`thread-pin-unpin:${pin.threadRootId}`}
+          onPress={(e) => {
+            e?.stopPropagation?.()
+            void setThreadPinned(pin.threadRootId, pin.threadRootId, workspaceId, false).catch(() => {})
+          }}
+          className="rounded p-0.5 active:bg-accent/60 hover:bg-accent/40"
+        >
+          <PinOff size={12} className="text-muted-foreground" />
+        </Pressable>
+      }
+    />
+  )
+})
+
+export function ThreadRow(props: ThreadRowProps) {
+  const comfortable = usePhoneLayout()
+  return <ThreadRowView {...props} comfortable={comfortable} />
+}
+
 export interface PanelSectionProps {
   label: string
   addLabel?: string
@@ -331,17 +408,19 @@ export interface PanelLinkProps {
   icon: React.ElementType
   label: string
   count?: number
+  /** What the count counts, for screen readers. Unread unless the row says otherwise. */
+  countNoun?: string
   onPress: () => void
 }
 
 /** A plain action row: an icon, a label and an optional count. */
-export function PanelLink({ icon: Icon, label, count = 0, onPress }: PanelLinkProps) {
+export function PanelLink({ icon: Icon, label, count = 0, countNoun = 'unread', onPress }: PanelLinkProps) {
   const comfortable = usePhoneLayout()
   const density = densityFor(comfortable)
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={count ? `${label}, ${count} unread` : label}
+      accessibilityLabel={count ? `${label}, ${count} ${countNoun}` : label}
       onPress={onPress}
       className={cn(
         'flex-row items-center',

@@ -13,7 +13,7 @@
  */
 
 import type { PrismaModel, PrismaField } from './prisma-generator'
-import { toCamelCase, getIdField, getScalarFields } from './prisma-generator'
+import { toCamelCase, getIdField, getIdTsType, getScalarFields } from './prisma-generator'
 import { GENERATED_FILE_LICENSE_HEADER } from './generated-file-license-header'
 
 /**
@@ -141,12 +141,13 @@ function generateListFunction(model: PrismaModel, routePath: string): string[] {
 
 function generateGetFunction(model: PrismaModel, routePath: string): string[] {
   const name = model.name
+  const idTs = getIdTsType(model)
 
   return [
     `/**`,
     ` * Get a single ${name} by ID`,
     ` */`,
-    `export async function get${name}ById(args: { data: { id: string; userId?: string } }): Promise<${name}Type> {`,
+    `export async function get${name}ById(args: { data: { id: ${idTs}; userId?: string } }): Promise<${name}Type> {`,
     `  const url = \`\${getApiBase()}/api/${routePath}/\${args.data.id}\``,
     `  const response = await fetch(url)`,
     `  if (!response.ok) {`,
@@ -187,12 +188,13 @@ function generateCreateFunction(model: PrismaModel, routePath: string): string[]
 
 function generateUpdateFunction(model: PrismaModel, routePath: string): string[] {
   const name = model.name
+  const idTs = getIdTsType(model)
 
   return [
     `/**`,
     ` * Update an existing ${name}`,
     ` */`,
-    `export async function update${name}(args: { data: { id: string; input: ${name}UpdateInput; userId?: string } }): Promise<${name}Type> {`,
+    `export async function update${name}(args: { data: { id: ${idTs}; input: ${name}UpdateInput; userId?: string } }): Promise<${name}Type> {`,
     `  const url = \`\${getApiBase()}/api/${routePath}/\${args.data.id}\``,
     `  const response = await fetch(url, {`,
     `    method: 'PATCH',`,
@@ -212,12 +214,13 @@ function generateUpdateFunction(model: PrismaModel, routePath: string): string[]
 
 function generateDeleteFunction(model: PrismaModel, routePath: string): string[] {
   const name = model.name
+  const idTs = getIdTsType(model)
 
   return [
     `/**`,
     ` * Delete a ${name}`,
     ` */`,
-    `export async function delete${name}(args: { data: { id: string; userId?: string } }): Promise<{ success: boolean }> {`,
+    `export async function delete${name}(args: { data: { id: ${idTs}; userId?: string } }): Promise<{ success: boolean }> {`,
     `  const url = \`\${getApiBase()}/api/${routePath}/\${args.data.id}\``,
     `  const response = await fetch(url, {`,
     `    method: 'DELETE',`,

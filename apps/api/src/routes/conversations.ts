@@ -96,6 +96,7 @@ import { canExtract, extractAndStoreAttachmentText } from '../services/conversat
 import { publicPreview } from '../services/conversation-file-preview'
 import { attachmentIdsFrom, readAgentUpload, storeAgentAttachment } from '../services/agent-attachments'
 import { loadVisibleFile, type FilePrincipal } from '../services/conversation-file-access'
+import { agentCanSeeConversation, agentPeopleDmIds, isPeopleDm } from '../services/conversation-agent-access'
 import { readFileText, searchFiles } from '../services/conversation-file-index'
 import {
   listFileConversations,
@@ -1507,12 +1508,7 @@ export async function resolveAgentConversation(workspaceId: string, channel: str
     ? byId
     : await db.conversation.findFirst({ where: { workspaceId, slug: channel.toLowerCase() } })
   if (!conversation) return null
-  if (conversation.kind === 'public' || conversation.kind === 'activity') return conversation
-  const member = await db.conversationMember.findFirst({
-    where: { conversationId: conversation.id, memberType: 'agent', projectId },
-    select: { id: true },
-  })
-  return member ? conversation : null
+  return (await agentCanSeeConversation(conversation, projectId)) ? conversation : null
 }
 
 const AGENT_MESSAGE_INCLUDE = {
@@ -1548,6 +1544,23 @@ async function renderForAgent(rows: any[]) {
 
 function docUrl(conversationId: string): string {
   return `${getFrontendUrl()}/c/${encodeURIComponent(conversationId)}?doc=1`
+}
+
+/** The people in a DM, oldest member first. */
+async function peopleNamesIn(conversationId: string): Promise<string[]> {
+  const members = await db.conversationMember.findMany({
+    where: { conversationId, memberType: 'user', userId: { not: null } },
+    select: { user: { select: { name: true, email: true } } },
+    orderBy: { createdAt: 'asc' },
+  })
+  return members.map((m: any) => m.user?.name || m.user?.email).filter(Boolean)
+}
+
+/** What an agent calls a conversation: a DM needs its people named, since it has no channel name (SHO-673). */
+async function conversationNameForAgent(conversation: any): Promise<string | null> {
+  if (conversation.name || !isPeopleDm(conversation)) return conversation.name ?? null
+  const names = await peopleNamesIn(conversation.id)
+  return names.length ? `Direct message with ${names.join(' and ')}` : 'Direct message'
 }
 
 export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono {
@@ -1673,19 +1686,38 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
     const q = (c.req.query('q') ?? '').trim()
     if (!q) return c.json({ results: [] })
     const limit = Math.min(Number(c.req.query('limit')) || 20, 50)
+    // Public channels, plus the people DMs this agent was tagged in — never one it wasn't (SHO-673).
+    const grantedDms = await agentPeopleDmIds(auth.workspaceId, searcher)
     const rows = await db.conversationMessage.findMany({
       where: {
         workspaceId: auth.workspaceId,
         deletedAt: null,
         text: textContains(q),
-        conversation: { kind: { in: ['public', 'activity'] } },
+        conversation: grantedDms.length
+          ? { OR: [{ kind: { in: ['public', 'activity'] } }, { id: { in: grantedDms } }] }
+          : { kind: { in: ['public', 'activity'] } },
       },
-      include: { authorUser: { select: { name: true, email: true } }, conversation: { select: { name: true } } },
+      include: {
+        authorUser: { select: { name: true, email: true } },
+        conversation: { select: { id: true, kind: true, name: true, dmKey: true } },
+      },
       orderBy: { createdAt: 'desc' },
       take: limit,
     })
     const rendered = await renderForAgent(rows)
-    return c.json({ results: rendered.map((r, i) => ({ ...r, channel: rows[i].conversation?.name ?? null })) })
+    const dmIds = [...new Set<string>(rows.filter((r: any) => r.conversation && isPeopleDm(r.conversation)).map((r: any) => r.conversation.id))]
+    const dmNames = new Map<string, string>(
+      await Promise.all(dmIds.map(async (id: string) => {
+        const names = await peopleNamesIn(id)
+        return [id, names.length ? `Direct message (${names.join(', ')})` : 'Direct message'] as [string, string]
+      })),
+    )
+    return c.json({
+      results: rendered.map((r, i) => {
+        const conversation = rows[i].conversation
+        return { ...r, channel: conversation ? (dmNames.get(conversation.id) ?? conversation.name ?? null) : null }
+      }),
+    })
   })
 
   // ─── Files ───────────────────────────────────────────────────────────────
@@ -1806,7 +1838,13 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
           take: limit,
         })).reverse()
     return c.json({
-      channel: { id: conversation.id, kind: conversation.kind, name: conversation.name, topic: conversation.topic, lastMessageAt: conversation.lastMessageAt },
+      channel: {
+        id: conversation.id,
+        kind: conversation.kind,
+        name: await conversationNameForAgent(conversation),
+        topic: conversation.topic,
+        lastMessageAt: conversation.lastMessageAt,
+      },
       messages: await renderForAgent(rows),
     })
   })

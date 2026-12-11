@@ -18,6 +18,7 @@ mock.module('../../lib/prisma', () => ({ prisma: {} }))
 const pod = { url: 'http://127.0.0.1:9' }
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => pod.url,
+  getProjectPodTarget: async () => ({ url: pod.url, runtimeKey: 'ws:proj:test' }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'rt-test',

@@ -14,14 +14,23 @@ import { fileURLToPath } from 'url'
 import { readdir, stat, mkdir, appendFile } from 'fs/promises'
 import { existsSync, mkdirSync, cpSync, rmSync, writeFileSync, readFileSync, realpathSync } from 'fs'
 import { auth } from './auth'
-import { resolveSubscriptionContext, selectPlanItem } from './services/stripe-subscription-sync.service'
+import {
+  billingIntervalOf,
+  resolveSubscriptionContext,
+  selectPlanItem,
+  subscriptionPeriodOf,
+  warnIfUnresolvedSubscription,
+} from './services/stripe-subscription-sync.service'
 import { resolveCheckoutPriceId, normalizeCheckoutPlanId } from './services/stripe-price-lookup.service'
 import { refreshStorageHealthInBackground, storageHealth } from './services/storage-health.service'
 import { buildHealthPayload } from './lib/health-payload'
 // processInterleavedStream no longer needed — V2 SDK handles streaming natively
 import type { InstanceSizeName } from './config/instance-sizes'
-import { resolveWorkspaceDiskMiB, workspaceDiskIncludedGiB } from './config/instance-sizes'
-import { diskAddonMonthlyUsd } from './config/disk-pricing'
+import {
+  resolveWorkspaceDiskMiB,
+  workspaceDiskCeilingGiB,
+  workspaceDiskIncludedGiB,
+} from './config/instance-sizes'
 import * as workspaceService from './services/workspace.service'
 import * as workspaceModelsService from './services/workspace-models.service'
 import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer, RAW_REGION_ID } from './lib/region'
@@ -43,6 +52,7 @@ import { workspaceChatRoutes } from './routes/workspace-chat'
 import { workspaceRootRoutes } from './routes/workspace-root'
 import { workspaceAgentRoutes, sessionAuthorize } from './routes/workspace-agent'
 import { workspaceExportRoutes } from './routes/workspace-export'
+import { workspaceDeletionRoutes } from './routes/workspace-deletion'
 import { workspaceMoveRoutes } from './routes/workspace-moves'
 import { computeUsageRoutes } from './routes/compute-usage'
 import { workspaceMeetingRoutes, sharedMeetingRoutes } from './routes/workspace-meetings'
@@ -96,8 +106,15 @@ import { githubRoutes } from './routes/github'
 import { integrationCredentialRoutes } from './routes/integration-credentials'
 import { aiProxyRoutes } from './routes/ai-proxy'
 import { aiLiveRoutes } from './routes/ai-live'
-import { authenticateLiveHeaders } from './lib/live-auth'
+import { API_MAX_REQUEST_BODY_BYTES } from './lib/request-body-limit'
 import { STREAM_WS_PATH } from './lib/meeting-stream-ticket'
+import { NOT_LIVE_RELAY, upgradeLiveRelaySocket } from './lib/live-ws-upgrade'
+import {
+  EZ_MODE_VOICE_PROVIDER_KEY,
+  defaultEzModeVoiceProvider,
+  isEzModeVoiceProvider,
+  type EzModeVoiceProvider,
+} from './lib/ez-mode-voice-provider'
 import {
   isMeetingStreamSocketData,
   meetingStreamClose,
@@ -233,7 +250,9 @@ import { routeHooks } from './generated/hooks'
 import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
-import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { checkoutAttributionMetadata } from './lib/signup-attribution'
+import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent } from './lib/product-events'
+import { buildCheckoutConversionEvents, buildInitiateCheckoutEvent, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
 import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
@@ -252,12 +271,14 @@ import { decide, getAccess, loadAccess } from './lib/authz'
 import { whatsappEmbeddedSignupFeatureFlag } from './lib/whatsapp-platform'
 import {
   describeProjectDisk,
-  instanceMinScale,
+  diskBilledTo,
+  diskSpendPreflight,
   planDiskChange,
   readRuntimeDiskUsage,
   readWorkspaceRuntimeDiskUsage,
   resolveDiskAddonEligibility,
 } from './services/project-disk.service'
+import { applyDiskSize, diskSubstrateFor } from './services/disk-auto-grow.service'
 import {
   describeProjectMachine,
   planMachineChange,
@@ -265,8 +286,10 @@ import {
 } from './services/project-machine.service'
 import {
   apiAuthGate,
+  allowOnInstanceTunnelHost,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
+  isHeartbeatSyncPath,
   isPublicChannelIngressPath,
   isNonEdgeUserAppProxyRequest,
   isPublicPreviewRenderPath,
@@ -309,12 +332,14 @@ const SUPPORTED_CURRENCIES: any = cloud.SUPPORTED_CURRENCIES ?? []
 const getExchangeRates: any = cloud.getExchangeRates ?? (async () => ({}))
 const convertPrice: any = cloud.convertPrice ?? ((value: unknown) => value)
 const buildRegionalPlans: any = cloud.buildRegionalPlans ?? (() => [])
+const regionalNotices: any = cloud.regionalNotices ?? (() => ({ recurringCardWarning: null }))
 const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {})
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
 const trialService: any = cloud.trialService ?? {}
 const signupCreditService: any = cloud.signupCreditService ?? {}
 const soloFounderService: any = cloud.soloFounderService ?? {}
+const basicIntroOfferService: any = cloud.basicIntroOfferService ?? {}
 const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
 const sendProjectInviteEmail: any = cloud.sendProjectInviteEmail ?? (async () => {})
 const sendMemberRemovedEmail: any = cloud.sendMemberRemovedEmail ?? (async () => {})
@@ -365,6 +390,7 @@ const metalRoutes: any = cloud.metalRoutes ?? emptyRouter
 const metalE2eRoutes: any = cloud.metalE2eRoutes ?? emptyRouter
 const externalPreviewRoutes: any = cloud.externalPreviewRoutes ?? emptyRouter
 const createAdminRoutes: any = cloud.createAdminRoutes ?? emptyRouter
+const adminWorkspaceDeleteRoutes: any = cloud.adminWorkspaceDeleteRoutes ?? emptyRouter
 const adminModelCatalogRoutes: any = cloud.adminModelCatalogRoutes ?? emptyRouter
 const checkRedisHealth: any = cloud.checkRedisHealth ?? (async () => ({ healthy: true, latencyMs: 0 }))
 const isTunnelRedisDegraded: any = cloud.isTunnelRedisDegraded ?? (() => false)
@@ -812,6 +838,15 @@ const allowedOrigins = getAllowedOrigins()
 // Refused here, before any CORS or CSRF answer, so a request that is not
 // edge-authenticated gets exactly the body an unknown route does and learns
 // nothing about the route existing.
+// The desktop instance-tunnel host routes every path to these pods; it serves
+// the tunnel WebSocket only (SEC-36).
+app.use('*', async (c, next) => {
+  const path = new URL(c.req.url).pathname
+  if (!allowOnInstanceTunnelHost(path, c.req.header('host'))) {
+    return c.text('404 Not Found', 404)
+  }
+  return next()
+})
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname
   if (!allowUserAppProxyRequest(path, c.req.raw.headers)) {
@@ -944,7 +979,7 @@ app.use('/api/projects/:projectId/*', async (c, next) => {
     return next()
   }
   // Heartbeat sync uses runtime-token auth (called by the agent runtime)
-  if (path.endsWith('/heartbeat/sync')) {
+  if (isHeartbeatSyncPath(path)) {
     return next()
   }
   // Reserved top-level endpoints under /api/projects/* (e.g. /import) are
@@ -1271,14 +1306,7 @@ app.get('/api/config', async (c) => {
     publishing: !localMode,
     marketplace: true,
     ezMode: true,
-    ezModeVoiceProvider:
-      getNativeProviderApiKeySync('openai') ||
-      (localMode &&
-        !!process.env.SHOGO_API_KEY &&
-        process.env.AI_MODE !== 'api-keys' &&
-        process.env.AI_MODE !== 'local-llm')
-        ? 'gpt-live'
-        : 'elevenlabs',
+    ezModeVoiceProvider: defaultEzModeVoiceProvider(),
     phoneChannel: !localMode,
     // Companion-shell rollout kill switch: personal workspaces render the
     // simplified Muse/Grok-style companion shell (see `workspaceExperience`)
@@ -1299,7 +1327,7 @@ app.get('/api/config', async (c) => {
 
   // Super-admin overrides from PlatformSetting (absence = use default).
   let overrides: Record<string, boolean> = {}
-  let ezModeVoiceProviderOverride: 'gpt-live' | 'elevenlabs' | undefined
+  let ezModeVoiceProviderOverride: EzModeVoiceProvider | undefined
   try {
     const rows = await prisma.platformSetting.findMany({
       where: {
@@ -1321,10 +1349,7 @@ app.get('/api/config', async (c) => {
       const bool = row.value === 'true'
       if (row.key === 'feature.marketplace') overrides.marketplace = bool
       if (row.key === 'feature.ez_mode') overrides.ezMode = bool
-      if (
-        row.key === 'feature.ez_mode_voice_provider' &&
-        (row.value === 'gpt-live' || row.value === 'elevenlabs')
-      ) {
+      if (row.key === EZ_MODE_VOICE_PROVIDER_KEY && isEzModeVoiceProvider(row.value)) {
         ezModeVoiceProviderOverride = row.value
       }
       if (row.key === 'feature.phone_channel') overrides.phoneChannel = bool
@@ -1936,6 +1961,10 @@ app.route('/api', workspaceAgentRoutes({
 // files). Mounted before the rest of the `/api/workspaces` routes so
 // `POST /api/workspaces/import` is never shadowed by a `:workspaceId` route.
 app.route('/api/workspaces', workspaceExportRoutes())
+// The delete dialog's "what disappears" payload (SHO-688). Same handler as the
+// desktop's; cloud's host has no workspace directories, so it reports the DB
+// counts and the live billing subscriptions, not paths.
+app.route('/api/workspaces', workspaceDeletionRoutes({ includeFiles: false }))
 // Desktop <-> cloud workspace move: the driver's own endpoints plus the
 // `/serve` and `/receive` halves the other side of the link calls. Mounted on
 // both composers so a move can never work in one direction only.
@@ -2435,13 +2464,28 @@ const WAKE_RESPONSE_HEADERS = {
 // preview-router Worker proxy straight to the box" instead of holding its own
 // loading interstitial. The api pod reaches this url the same way it does for
 // assign/agent-proxy (metal's public DNAT port), so the probe path is proven.
-async function probeMetalPreviewReady(baseUrl: string, timeoutMs: number): Promise<boolean> {
+async function probeMetalPreviewReady(
+  projectId: string,
+  baseUrl: string,
+  timeoutMs: number,
+  runtimeKey?: string,
+): Promise<boolean> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
-    const resp = await fetch(`${baseUrl.replace(/\/+$/, '')}/preview/status`, {
-      signal: ctrl.signal,
-      headers: { 'User-Agent': 'shogo-preview-wake' },
+    // Guarded like every other runtime call: a `running:true` read from the
+    // WRONG runtime is what tells the preview Worker it may proxy a visitor
+    // straight to that box, so a misrouted probe must read as "not ready".
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      runtimeKey,
+      logTag: 'preview/status',
+      retryOnMisroute: false,
+      init: {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'shogo-preview-wake' },
+      },
+      resolve: async () => `${baseUrl.replace(/\/+$/, '')}/preview/status`,
     })
     if (!resp.ok) return false
     const s: any = await resp.json().catch(() => null)
@@ -2597,7 +2641,7 @@ app.get('/api/preview/:projectId/wake', async (c) => {
         })
         if (resolved.mode === 'metal') {
           rememberMetalPreviewRegion(projectId)
-          const ready = await probeMetalPreviewReady(resolved.url, 4000)
+          const ready = await probeMetalPreviewReady(projectId, resolved.url, 4000, resolved.runtimeKey)
           return c.json({ ready, url: resolved.url }, 200, WAKE_RESPONSE_HEADERS)
         }
         // Drain cutover yielded a LIVE Knative pod — Kourier can serve it, so
@@ -2710,28 +2754,12 @@ const previewRenderHandler = async (c: any) => {
     if (pinned) return pinned
 
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
-    let target: string
-    try {
-      const resolved = await resolveProjectPodUrl(projectId, {
-        logTag: 'preview/render',
-        metalWaitMs: 8000,
-        metalRetryDelayMs: 1000,
-      })
-      target = resolved.url
-    } catch (err: any) {
-      // Backend still resuming/booting — retryable 503 so the Worker keeps its
-      // loading interstitial polling rather than surfacing a hard error.
-      console.warn(`[preview/render] ${projectId} not ready:`, err?.message || err)
-      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
-        'Cache-Control': 'no-store',
-      })
-    }
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
 
     const prefix = `/api/preview/${projectId}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
     const path = rawPath || '/'
     const search = new URL(c.req.url).search
-    const targetUrl = `${target.replace(/\/+$/, '')}${path}${search}`
 
     // Forward a conservative header allowlist (Host is derived from targetUrl).
     const headers = new Headers()
@@ -2745,7 +2773,37 @@ const previewRenderHandler = async (c: any) => {
     const init: RequestInit = { method: c.req.method, headers, redirect: 'manual' }
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') init.body = await c.req.arrayBuffer()
 
-    const resp = await fetch(targetUrl, init)
+    // Re-resolved on a misroute (SHO-699): a stale cached URL can point at a
+    // forwarded port another project has since taken, and then that project's
+    // runtime answers. `runtimeFetch` refuses those bytes and asks where the
+    // project is NOW rather than serving the wrong app.
+    let resp: Response
+    try {
+      resp = await runtimeFetch({
+        logTag: 'preview/render',
+        resolve: async () => {
+          const resolved = await resolveProjectPodUrl(projectId, {
+            logTag: 'preview/render',
+            metalWaitMs: 8000,
+            metalRetryDelayMs: 1000,
+          })
+          return {
+            url: `${resolved.url.replace(/\/+$/, '')}${path}${search}`,
+            runtimeKey: resolved.runtimeKey,
+          }
+        },
+        init,
+      })
+    } catch (err: any) {
+      // Backend still resuming/booting — retryable 503 so the Worker keeps its
+      // loading interstitial polling rather than surfacing a hard error. A
+      // misroute that survived the re-resolve lands here too: the visitor sees
+      // "starting", never another project's page.
+      console.warn(`[preview/render] ${projectId} not ready:`, err?.message || err)
+      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
+        'Cache-Control': 'no-store',
+      })
+    }
 
     // Strip hop-by-hop + set-cookie (same-origin cookie stomp guard, see the
     // Studio preview proxy) and pass the runtime marker header through untouched
@@ -2813,26 +2871,12 @@ const previewPortRenderHandler = async (c: any) => {
 
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-    let target: string
-    try {
-      const resolved = await resolveProjectPodUrl(projectId, {
-        logTag: 'preview/port-render',
-        metalWaitMs: 8000,
-        metalRetryDelayMs: 1000,
-      })
-      target = resolved.url
-    } catch (err: any) {
-      console.warn(`[preview/port-render] ${projectId}:${port} not ready:`, err?.message || err)
-      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
-        'Cache-Control': 'no-store',
-      })
-    }
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
 
     const prefix = `/api/preview/${projectId}/ports/${port}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
     const path = rawPath || '/'
     const search = new URL(c.req.url).search
-    const targetUrl = `${target.replace(/\/+$/, '')}/agent/ports/${port}/http${path}${search}`
 
     // Forward the visitor's own headers (Authorization, apikey, Cookie, Origin)
     // so the app behind the port can authenticate the browser. The response
@@ -2844,7 +2888,29 @@ const previewPortRenderHandler = async (c: any) => {
       init.body = c.req.raw.body
       ;(init as RequestInit & { duplex?: string }).duplex = 'half'
     }
-    const resp = await fetch(targetUrl, init)
+    let resp: Response
+    try {
+      resp = await runtimeFetch({
+        logTag: 'preview/port-render',
+        resolve: async () => {
+          const resolved = await resolveProjectPodUrl(projectId, {
+            logTag: 'preview/port-render',
+            metalWaitMs: 8000,
+            metalRetryDelayMs: 1000,
+          })
+          return {
+            url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/${port}/http${path}${search}`,
+            runtimeKey: resolved.runtimeKey,
+          }
+        },
+        init,
+      })
+    } catch (err: any) {
+      console.warn(`[preview/port-render] ${projectId}:${port} not ready:`, err?.message || err)
+      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
+        'Cache-Control': 'no-store',
+      })
+    }
     const outHeaders = filterUpstreamResponseHeaders(resp.headers, { passSetCookie: true })
     if (isNonEdgeUserAppProxyRequest(c.req.raw.headers)) outHeaders.set('content-security-policy', USER_APP_SANDBOX_CSP)
     return new Response(resp.body, { status: resp.status, headers: outHeaders })
@@ -2914,6 +2980,7 @@ const publishedApiHandler = async (c: any) => {
     if (pinned) return pinned
 
     const { getMetalPublishedUrl } = await import('./lib/metal-warm-pool-controller')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
     let target: string
     try {
       const resolved = await getMetalPublishedUrl(project.id, subdomain, {
@@ -2934,6 +3001,7 @@ const publishedApiHandler = async (c: any) => {
     const path = rawPath || '/'
     const search = new URL(c.req.url).search
     const targetUrl = `${target.replace(/\/+$/, '')}${path}${search}`
+    console.log(`[published/api] ${c.req.method} ${subdomain}${path} → ${targetUrl}`)
 
     // Visitor credentials ride along only when the caller is trusted with them:
     // an edge-authenticated request, or — until the secret exists — every
@@ -2943,7 +3011,19 @@ const publishedApiHandler = async (c: any) => {
     const init: RequestInit = { method: c.req.method, headers, redirect: 'manual' }
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') init.body = await c.req.arrayBuffer()
 
-    const resp = await fetch(targetUrl, init)
+    const { publishedRuntimeKey } = await import('./lib/runtime-key')
+    const resp = await runtimeFetch({
+      logTag: 'published/api',
+      runtimeKey: publishedRuntimeKey(project.id),
+      retryOnMisroute: c.req.method === 'GET' || c.req.method === 'HEAD',
+      init,
+      resolve: async () => {
+        const fresh = await getMetalPublishedUrl(project.id, subdomain, {
+          alwaysOn: (project as any).publishedAlwaysOn === true,
+        })
+        return `${fresh.url.replace(/\/+$/, '')}${path}${search}`
+      },
+    })
     const outHeaders = publishedProxyResponseHeaders(resp.headers, { trustVisitor })
     return new Response(resp.body, { status: resp.status, headers: outHeaders })
   } catch (err: any) {
@@ -2953,6 +3033,13 @@ const publishedApiHandler = async (c: any) => {
 }
 app.all('/api/published/:subdomain/api', publishedApiHandler)
 app.all('/api/published/:subdomain/api/*', publishedApiHandler)
+// A `custom` project's own server can declare any route (`/signin`, `/signout`,
+// `/share/*`, `/ingest/*`), and the edge forwards exactly those paths here. The
+// handler strips the prefix and proxies them like `/api/*` — with
+// `redirect: 'manual'`, so an SSO hand-off keeps its own `Location`. Registered
+// after `/wake` and the `/api/*` handlers, which win for their own paths.
+app.all('/api/published/:subdomain', publishedApiHandler)
+app.all('/api/published/:subdomain/*', publishedApiHandler)
 
 // =============================================================================
 // Thumbnail routes
@@ -3195,9 +3282,16 @@ app.get('/api/projects/:projectId/preview/metro', async (c) => {
   // shape verbatim — we just forward it.
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const response = await fetch(`${podUrl}/preview/metro`, { method: 'GET' })
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const response = await runtimeFetch({
+        logTag: 'preview/metro',
+        init: { method: 'GET' },
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/preview/metro`, runtimeKey: target.runtimeKey ?? null }
+        },
+      })
       if (!response.ok) {
         return c.json({ error: 'Metro metadata fetch failed' }, response.status as any)
       }
@@ -3257,15 +3351,25 @@ app.post('/api/projects/:projectId/runtime/restart', async (c) => {
     // In Kubernetes: Proxy to runtime pod's /preview/restart endpoint
     // This triggers a rebuild (vite build) and restarts the preview server
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const podTarget = await getProjectPodTarget(projectId)
+      const podUrl = podTarget.url
+
       console.log(`[Runtime Restart] Proxying to runtime pod: ${podUrl}/preview/restart`)
-      
-      const response = await fetch(`${podUrl}/preview/restart`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const response = await runtimeFetch({
+        logTag: 'preview/restart',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+        },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/preview/restart`, runtimeKey: fresh.runtimeKey }
         },
       })
       
@@ -3811,13 +3915,14 @@ app.all('/api/projects/:projectId/preview/*', async (c) => {
   if (pinned) return pinned
   
   try {
-    const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    
+    const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const target = await getProjectPodTarget(projectId)
+
     // Extract the path after /preview/ and route to /preview/ on the runtime
     // The runtime server proxies /preview/* to the Vite dev server on port 5173
     const path = c.req.path.replace(`/api/projects/${projectId}/preview`, '') || '/'
-    const targetUrl = `${podUrl}/preview${path}`
+    const targetUrl = `${target.url}/preview${path}`
     
     // Tell runtime the external base path for URL rewriting in HTML
     const externalBasePath = `/api/projects/${projectId}/preview/`
@@ -3859,7 +3964,15 @@ app.all('/api/projects/:projectId/preview/*', async (c) => {
       requestInit.body = await c.req.arrayBuffer()
     }
     
-    const response = await fetch(targetUrl, requestInit)
+    const response = await runtimeFetch({
+      logTag: 'preview/relay',
+      runtimeKey: target.runtimeKey ?? null,
+      init: requestInit,
+      resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/preview${path}`, runtimeKey: fresh.runtimeKey }
+        },
+    })
     
     // Copy response headers
     //
@@ -3976,6 +4089,7 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   try { getRuntimeManager().touch(projectId) } catch { /* runtime not local */ }
 
   const { resolveAgentProxyPodUrl } = await import('./lib/agent-proxy-resolver')
+  const { runtimeFetch } = await import('./lib/runtime-fetch')
   const resolution = await resolveAgentProxyPodUrl(projectId)
   if (!resolution.ok) {
     return c.json(resolution.body, resolution.status)
@@ -4196,13 +4310,27 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
       : AbortSignal.timeout(FETCH_TIMEOUT_MS)
 
     try {
-      const response = await fetch(targetUrl, {
-        method: c.req.method,
-        headers,
-        body: requestBody as any,
-        signal: proxyFetchSignal,
-        ...(streamUpload ? { duplex: 'half' } : {}),
-      } as RequestInit)
+      const response = await runtimeFetch({
+        logTag: 'agent-proxy',
+        runtimeKey: resolution.runtimeKey ?? null,
+        // A body that was streamed cannot be replayed; a buffered one can, and a
+        // misroute refused it before any handler ran.
+        retryOnMisroute: !streamUpload,
+        init: {
+          method: c.req.method,
+          headers,
+          body: requestBody as any,
+          signal: proxyFetchSignal,
+          ...(streamUpload ? { duplex: 'half' } : {}),
+        } as RequestInit,
+        resolve: async () => {
+          const fresh = await resolveAgentProxyPodUrl(projectId)
+          if (!fresh.ok || fresh.kind !== 'pod') {
+            throw new Error(`[AgentProxy] ${projectId} no longer resolves to a pod`)
+          }
+          return { url: `${fresh.url}${path}${qs}`, runtimeKey: fresh.runtimeKey }
+        },
+      })
 
       if (!response.ok && response.status >= 500 && attempt < MAX_RETRIES) {
         const delay = Math.min(BASE_DELAY_MS * Math.pow(2, attempt - 1), MAX_DELAY_MS)
@@ -4492,15 +4620,7 @@ app.delete('/api/projects/:projectId/preferred-instance', async (c) => {
 
 /** Which substrate owns this project's runtime, for the Disk panel. */
 async function projectDiskSubstrate(projectId: string): Promise<'local' | 'metal' | 'knative'> {
-  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
-  try {
-    const { getProjectSubstrate } = await import('./lib/substrate/router')
-    const substrate = await getProjectSubstrate(projectId)
-    return substrate.kind === 'metal' ? 'metal' : 'knative'
-  } catch (err: any) {
-    console.warn(`[ProjectDisk] substrate probe failed for ${projectId}:`, err?.message ?? err)
-    return 'knative'
-  }
+  return diskSubstrateFor({ kind: 'project', id: projectId })
 }
 
 app.get('/api/projects/:projectId/disk', async (c) => {
@@ -4516,7 +4636,13 @@ app.get('/api/projects/:projectId/disk', async (c) => {
 
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { workspaceDiskGiB: true, workspace: { select: { instanceSize: true } } },
+    select: {
+      workspaceDiskGiB: true,
+      diskAutoGrewAt: true,
+      workspace: {
+        select: { instanceSize: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+      },
+    },
   })
   if (!project) {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -4536,6 +4662,11 @@ app.get('/api/projects/:projectId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: project.workspace?.diskAutoGrow !== false,
+      autoGrowMaxGiB: project.workspace?.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: project.diskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
   )
 })
@@ -4571,7 +4702,13 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     .catch(() => ({}) as { sizeGiB?: number | string })
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { workspaceDiskGiB: true, workspace: { select: { instanceSize: true } } },
+    select: {
+      workspaceDiskGiB: true,
+      diskAutoGrewAt: true,
+      workspace: {
+        select: { instanceSize: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+      },
+    },
   })
   if (!project) {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -4587,62 +4724,33 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
   }
 
-  // Wallet pre-flight: growing the add-on must be affordable for a month. A
-  // shrink is refused above, so the delta is never negative. Local mode has no
-  // wallet and no charge.
-  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
-    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
-    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
-    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
-    if (deltaMonthlyUsd > 0) {
-      const { getUsdBalance } = await import('./lib/voice-cost')
-      const balance = await getUsdBalance(workspaceId).catch(() => 0)
-      if (balance < deltaMonthlyUsd) {
-        return c.json(
-          {
-            error: {
-              code: 'usage_limit_reached',
-              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
-              requiredUsd: deltaMonthlyUsd,
-              availableUsd: balance,
-            },
-          },
-          402,
-        )
-      }
-    }
-  }
-
-  await prisma.project.update({
-    where: { id: projectId },
-    data: { workspaceDiskGiB: plan.sizeGiB },
+  // Spend pre-flight: the workspace that PAYS must be able to afford the delta
+  // (SHO-697). It gates on one day's accrual, because the add-on is billed
+  // daily to the family wallet — an Enterprise child is uncapped, and a purchase
+  // beyond a spend cap is refused with the fix that applies.
+  const spend = await diskSpendPreflight(workspaceId, {
+    fromGiB: currentEffectiveGiB,
+    toGiB: plan.sizeGiB,
+    instanceSize,
   })
-
-  // Grow a running VM right away. A project that isn't running picks the size
-  // up on its next open (the assign env carries it). `minScale` is passed
-  // through so this never downgrades an always-on project.
-  const substrate = await projectDiskSubstrate(projectId)
-  let growError: string | undefined
-  if (substrate === 'metal') {
-    try {
-      const { resizeProjectRuntime } = await import('./lib/substrate/router')
-      const outcomes = await resizeProjectRuntime(projectId, {
-        disk: `${plan.sizeGiB}Gi`,
-        minScale: instanceMinScale(instanceSize),
-      })
-      // A live runtime that answered 'unsupported' (or whose host call failed)
-      // never saw the new size — report it instead of a silent 200 (SHO-401).
-      const failed = (outcomes ?? []).find((o) => o.error || o.disk === 'unsupported')
-      if (failed) {
-        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
-        console.warn(`[ProjectDisk] live grow for ${projectId} did not apply:`, growError)
-      }
-    } catch (err: any) {
-      growError = err?.message ?? String(err)
-      console.warn(`[ProjectDisk] live grow for ${projectId} failed:`, growError)
-    }
+  if (!spend.ok) {
+    return c.json(
+      {
+        error: {
+          code: spend.code,
+          message: spend.message,
+          requiredUsd: spend.requiredUsd,
+        },
+      },
+      spend.status,
+    )
   }
+
+  const substrate = await projectDiskSubstrate(projectId)
+  const { growError, pending } = await applyDiskSize(
+    { kind: 'project', id: projectId },
+    { sizeGiB: plan.sizeGiB, instanceSize, substrate },
+  )
 
   const usage = substrate === 'metal' ? await readRuntimeDiskUsage(projectId, workspaceId) : null
   return c.json({
@@ -4653,9 +4761,16 @@ app.put('/api/projects/:projectId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: project.workspace?.diskAutoGrow !== false,
+      autoGrowMaxGiB: project.workspace?.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: project.diskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
-    // The column is saved either way; a failed live grow retries on next open.
+    // The column is saved either way; a failed live grow retries on next open,
+    // and `pending` says the size was only saved (nothing was live to grow).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -4668,14 +4783,8 @@ app.put('/api/projects/:projectId/disk', async (c) => {
 // (see generated/workspace.hooks.ts). Owner/admin only, like the project route.
 // =============================================================================
 
-async function workspaceDiskSubstrate(): Promise<'local' | 'metal' | 'knative'> {
-  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
-  try {
-    const { isMetalEnabled } = await import('./lib/metal-eligibility')
-    return isMetalEnabled() ? 'metal' : 'knative'
-  } catch {
-    return 'knative'
-  }
+async function workspaceDiskSubstrate(workspaceId: string): Promise<'local' | 'metal' | 'knative'> {
+  return diskSubstrateFor({ kind: 'workspace', id: workspaceId })
 }
 
 app.get('/api/workspaces/:workspaceId/disk', async (c) => {
@@ -4693,13 +4802,19 @@ app.get('/api/workspaces/:workspaceId/disk', async (c) => {
   }
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { runtimeDiskGiB: true, instanceSize: true },
+    select: {
+      runtimeDiskGiB: true,
+      runtimeDiskAutoGrewAt: true,
+      instanceSize: true,
+      diskAutoGrow: true,
+      diskAutoGrowMaxGiB: true,
+    },
   })
   if (!workspace) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
   }
   const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
-  const substrate = await workspaceDiskSubstrate()
+  const substrate = await workspaceDiskSubstrate(workspaceId)
   const eligibility = await resolveDiskAddonEligibility(workspaceId)
   const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
   return c.json(
@@ -4710,6 +4825,11 @@ app.get('/api/workspaces/:workspaceId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: workspace.diskAutoGrow !== false,
+      autoGrowMaxGiB: workspace.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: workspace.runtimeDiskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
   )
 })
@@ -4724,7 +4844,8 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
   if (!access.exists) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
   }
-  // Raising disk is a spend decision: workspace owners/admins only.
+  // Raising disk is a spend decision: workspace owners/admins only. So is
+  // turning auto-grow off — it is the same bill.
   if (!governsAllProjects(access.workspaceRole)) {
     return c.json(
       { error: { code: 'forbidden', message: 'Only workspace owners and admins can change disk size' } },
@@ -4732,11 +4853,17 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     )
   }
   const body = await c.req
-    .json<{ sizeGiB?: number | string }>()
-    .catch(() => ({}) as { sizeGiB?: number | string })
+    .json<{ sizeGiB?: number | string; autoGrow?: boolean; autoGrowMaxGiB?: number | string | null }>()
+    .catch(() => ({}) as { sizeGiB?: number | string; autoGrow?: boolean; autoGrowMaxGiB?: number | string | null })
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { runtimeDiskGiB: true, instanceSize: true },
+    select: {
+      runtimeDiskGiB: true,
+      runtimeDiskAutoGrewAt: true,
+      instanceSize: true,
+      diskAutoGrow: true,
+      diskAutoGrowMaxGiB: true,
+    },
   })
   if (!workspace) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
@@ -4744,6 +4871,85 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
   const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
   const eligibility = await resolveDiskAddonEligibility(workspaceId)
   const currentEffectiveGiB = resolveWorkspaceDiskMiB(workspace.runtimeDiskGiB, instanceSize) / 1024
+
+  // Auto-grow settings (§D). Validated here like the size is: a cap below the
+  // size already in force would be a shrink, and one above the ceiling can
+  // never be reached.
+  let settings: { diskAutoGrow?: boolean; diskAutoGrowMaxGiB?: number | null } = {}
+  if (body.autoGrow !== undefined) {
+    if (typeof body.autoGrow !== 'boolean') {
+      return c.json({ error: { code: 'invalid_request', message: 'autoGrow must be true or false' } }, 400)
+    }
+    settings.diskAutoGrow = body.autoGrow
+  }
+  if ('autoGrowMaxGiB' in body) {
+    const raw = body.autoGrowMaxGiB
+    if (raw === null) {
+      settings.diskAutoGrowMaxGiB = null
+    } else {
+      const value = typeof raw === 'string' ? Number(raw) : raw
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return c.json({ error: { code: 'invalid_request', message: 'autoGrowMaxGiB must be a number' } }, 400)
+      }
+      const whole = Math.floor(value)
+      if (whole < currentEffectiveGiB) {
+        return c.json(
+          {
+            error: {
+              code: 'cannot_shrink',
+              message: `The auto-grow limit can't be below the current size (${currentEffectiveGiB} GiB).`,
+            },
+          },
+          422,
+        )
+      }
+      const ceilingGiB = workspaceDiskCeilingGiB(instanceSize, {
+        canBuyAddon: eligibility.canBuyAddon,
+      })
+      if (whole > ceilingGiB) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.canBuyAddon ? 'plan_ceiling' : 'plan_required',
+              message: eligibility.canBuyAddon
+                ? `Workspace disks can be at most ${ceilingGiB} GiB.`
+                : `This workspace's plan includes ${workspaceDiskIncludedGiB(instanceSize)} GiB. Upgrade to grow past it.`,
+            },
+          },
+          eligibility.canBuyAddon ? 422 : 402,
+        )
+      }
+      settings.diskAutoGrowMaxGiB = whole
+    }
+  }
+
+  const hasSettings = Object.keys(settings).length > 0
+  if (body.sizeGiB === undefined) {
+    if (!hasSettings) {
+      return c.json({ error: { code: 'invalid_request', message: 'sizeGiB or autoGrow is required' } }, 400)
+    }
+    const updated = await prisma.workspace.update({
+      where: { id: workspaceId },
+      data: settings,
+      select: { runtimeDiskGiB: true, runtimeDiskAutoGrewAt: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+    })
+    return c.json(
+      describeProjectDisk({
+        requestedGiB: updated.runtimeDiskGiB,
+        instanceSize,
+        substrate: await workspaceDiskSubstrate(workspaceId),
+        canBuyAddon: eligibility.canBuyAddon,
+        buyBlockedReason: eligibility.buyBlockedReason,
+        usage: null,
+        autoGrow: updated.diskAutoGrow !== false,
+        autoGrowMaxGiB: updated.diskAutoGrowMaxGiB ?? null,
+        lastGrewAt: updated.runtimeDiskAutoGrewAt,
+        billedTo: await diskBilledTo(workspaceId),
+        workspaceId,
+      }),
+    )
+  }
+
   const plan = planDiskChange(body.sizeGiB, instanceSize, {
     canBuyAddon: eligibility.canBuyAddon,
     currentEffectiveGiB,
@@ -4752,51 +4958,28 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
   }
 
-  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
-    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
-    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
-    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
-    if (deltaMonthlyUsd > 0) {
-      const { getUsdBalance } = await import('./lib/voice-cost')
-      const balance = await getUsdBalance(workspaceId).catch(() => 0)
-      if (balance < deltaMonthlyUsd) {
-        return c.json(
-          {
-            error: {
-              code: 'usage_limit_reached',
-              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
-              requiredUsd: deltaMonthlyUsd,
-              availableUsd: balance,
-            },
-          },
-          402,
-        )
-      }
-    }
-  }
-
-  await prisma.workspace.update({
-    where: { id: workspaceId },
-    data: { runtimeDiskGiB: plan.sizeGiB },
+  // Spend pre-flight: the workspace that pays, not the one that owns the drive
+  // (SHO-697). One day's accrual, because the add-on is billed daily.
+  const spend = await diskSpendPreflight(workspaceId, {
+    fromGiB: currentEffectiveGiB,
+    toGiB: plan.sizeGiB,
+    instanceSize,
   })
-
-  const substrate = await workspaceDiskSubstrate()
-  let growError: string | undefined
-  if (substrate === 'metal') {
-    try {
-      const { resizeWorkspaceRuntime } = await import('./lib/substrate/router')
-      const outcomes = await resizeWorkspaceRuntime(workspaceId, { disk: `${plan.sizeGiB}Gi` })
-      const failed = outcomes.find((o) => o.error || o.disk === 'unsupported')
-      if (failed) {
-        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
-        console.warn(`[WorkspaceDisk] live grow for ${workspaceId} did not apply:`, growError)
-      }
-    } catch (err: any) {
-      growError = err?.message ?? String(err)
-      console.warn(`[WorkspaceDisk] live grow for ${workspaceId} failed:`, growError)
-    }
+  if (!spend.ok) {
+    return c.json(
+      { error: { code: spend.code, message: spend.message, requiredUsd: spend.requiredUsd } },
+      spend.status,
+    )
   }
+
+  if (hasSettings) {
+    await prisma.workspace.update({ where: { id: workspaceId }, data: settings })
+  }
+  const substrate = await workspaceDiskSubstrate(workspaceId)
+  const { growError, pending } = await applyDiskSize(
+    { kind: 'workspace', id: workspaceId },
+    { sizeGiB: plan.sizeGiB, instanceSize, substrate },
+  )
 
   const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
   return c.json({
@@ -4807,8 +4990,18 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: (settings.diskAutoGrow ?? workspace.diskAutoGrow) !== false,
+      autoGrowMaxGiB:
+        settings.diskAutoGrowMaxGiB !== undefined
+          ? settings.diskAutoGrowMaxGiB
+          : (workspace.diskAutoGrowMaxGiB ?? null),
+      lastGrewAt: workspace.runtimeDiskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
+    // Saved either way; `pending` when nothing was live to grow (SHO-701).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -5070,9 +5263,14 @@ app.get('/api/projects/:projectId/ports/listening', async (c) => {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
     const resolved = await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })
     const token = await deriveProjectRuntimeToken(projectId, { workspaceId })
-    const resp = await fetch(`${resolved.url.replace(/\/+$/, '')}/agent/ports/listening`, {
-      headers: { 'x-runtime-token': token },
-      signal: AbortSignal.timeout(4000),
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      logTag: 'ports/listening',
+      init: { headers: { 'x-runtime-token': token }, signal: AbortSignal.timeout(4000) },
+      resolve: async () => {
+        const resolved = await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })
+        return { url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/listening`, runtimeKey: resolved.runtimeKey }
+      },
     })
     if (!resp.ok) return c.json({ ports: [] })
     return c.json(await resp.json())
@@ -5107,13 +5305,20 @@ app.get('/api/projects/:projectId/files', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podUrl = (await getProjectPodTarget(projectId)).url
       const targetUrl = `${podUrl}/files`
-      
+
       console.log(`[FilesProxy] Proxying file list to ${targetUrl}`)
-      
-      const response = await fetch(targetUrl)
+
+      const response = await runtimeFetch({
+        logTag: 'files/list',
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/files`, runtimeKey: target.runtimeKey ?? null }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -5150,13 +5355,20 @@ app.get('/api/projects/:projectId/files/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podUrl = (await getProjectPodTarget(projectId)).url
       const targetUrl = `${podUrl}/files/${filePath}`
-      
+
       console.log(`[FilesProxy] Proxying file read to ${targetUrl}`)
-      
-      const response = await fetch(targetUrl)
+
+      const response = await runtimeFetch({
+        logTag: 'files/read',
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/files/${filePath}`, runtimeKey: target.runtimeKey ?? null }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -5193,21 +5405,31 @@ app.put('/api/projects/:projectId/files/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/files/${filePath}`
-      
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const target = await getProjectPodTarget(projectId)
+      const targetUrl = `${target.url}/files/${filePath}`
+
       console.log(`[FilesProxy] Proxying file write to ${targetUrl}`)
-      
+
       // Clone the body for proxying
       const body = await c.req.text()
-      
-      const response = await fetch(targetUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': c.req.header('Content-Type') || 'application/json',
+
+      const response = await runtimeFetch({
+        logTag: 'files/write',
+        runtimeKey: target.runtimeKey ?? null,
+        retryOnMisroute: true,
+        init: {
+          method: 'PUT',
+          headers: {
+            'Content-Type': c.req.header('Content-Type') || 'application/json',
+          },
+          body: body,
         },
-        body: body,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/files/${filePath}`, runtimeKey: fresh.runtimeKey }
+        },
       })
       
       const responseHeaders = new Headers()
@@ -5390,15 +5612,22 @@ app.get('/api/projects/:projectId/terminal/commands', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/terminal/commands`
-      
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const target = await getProjectPodTarget(projectId)
+      const targetUrl = `${target.url}/terminal/commands`
+
       console.log(`[TerminalProxy] Proxying commands list to ${targetUrl}`)
-      
-      const response = await fetch(targetUrl, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+
+      const response = await runtimeFetch({
+        logTag: 'terminal/commands',
+        runtimeKey: target.runtimeKey ?? null,
+        init: { headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) } },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/terminal/commands`, runtimeKey: fresh.runtimeKey }
+        },
       })
       
       // Handle non-OK responses with proper JSON errors
@@ -5652,16 +5881,27 @@ app.get('/api/projects/:projectId/diagnostics', async (c) => {
   }
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-      const podUrl = await raceAbort(getProjectPodUrl(projectId), c.req.raw.signal)
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
       // Forward the original query string verbatim (?source=, ?since=).
       const inUrl = new URL(c.req.url)
-      const target = new URL(`${podUrl}/diagnostics`)
+      const target = new URL(`${podTarget.url}/diagnostics`)
       inUrl.searchParams.forEach((v, k) => target.searchParams.set(k, v))
-      const response = await fetch(target, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: c.req.raw.signal,
+      const response = await runtimeFetch({
+        logTag: 'diagnostics/get',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        init: {
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: c.req.raw.signal,
+        },
+        resolve: async () => {
+          const fresh = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
+          const url = new URL(`${fresh.url}/diagnostics`)
+          inUrl.searchParams.forEach((v, k) => url.searchParams.set(k, v))
+          return { url: url.toString(), runtimeKey: fresh.runtimeKey }
+        },
       })
       return forwardDiagnosticsResponse(c, response, 'GET /diagnostics')
     } catch (error: any) {
@@ -5721,19 +5961,29 @@ app.post('/api/projects/:projectId/diagnostics/refresh', async (c) => {
   }
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-      const podUrl = await raceAbort(getProjectPodUrl(projectId), c.req.raw.signal)
-      const target = `${podUrl}/diagnostics/refresh`
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
+      const target = `${podTarget.url}/diagnostics/refresh`
       const body = await c.req.text()
-      const response = await fetch(target, {
-        method: 'POST',
-        headers: {
-          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
-          'content-type': c.req.header('content-type') ?? 'application/json',
+      const response = await runtimeFetch({
+        logTag: 'diagnostics/refresh',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        retryOnMisroute: true,
+        init: {
+          method: 'POST',
+          headers: {
+            'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+            'content-type': c.req.header('content-type') ?? 'application/json',
+          },
+          body,
+          signal: c.req.raw.signal,
         },
-        body,
-        signal: c.req.raw.signal,
+        resolve: async () => {
+          const fresh = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
+          return { url: `${fresh.url}/diagnostics/refresh`, runtimeKey: fresh.runtimeKey }
+        },
       })
       return forwardDiagnosticsResponse(c, response, 'POST /diagnostics/refresh')
     } catch (error: any) {
@@ -5839,13 +6089,21 @@ app.get('/api/projects/:projectId/tests/list', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/list`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/list`
       
       console.log(`[TestsProxy] Proxying tests list to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'tests/list',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/list`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -5926,21 +6184,33 @@ app.post('/api/projects/:projectId/tests/run', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/run`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/run`
       
       console.log(`[TestsProxy] Proxying tests run to ${targetUrl}`)
       
       // Read body first to avoid streaming issues
       const body = await c.req.text()
       
-      const response = await fetch(targetUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': c.req.header('Content-Type') || 'application/json',
+      const response = await runtimeFetch({
+        logTag: 'tests/run',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // The runtime refused this before any handler ran, so the buffered body
+        // can be replayed onto the address we re-resolve.
+        retryOnMisroute: true,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': c.req.header('Content-Type') || 'application/json',
+          },
+          body,
         },
-        body,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/run`, runtimeKey: fresh.runtimeKey }
+        },
       })
       
       console.log(`[TestsProxy] Response status: ${response.status}`)
@@ -5984,13 +6254,21 @@ app.get('/api/projects/:projectId/tests/traces', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/traces`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/traces`
       
       console.log(`[TestsProxy] Proxying traces list to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'tests/traces',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/traces`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -6039,13 +6317,21 @@ app.get('/api/projects/:projectId/tests/traces/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/traces/${tracePath}`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/traces/${tracePath}`
       
       console.log(`[TestsProxy] Proxying trace download to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'tests/trace',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/traces/${tracePath}`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       const responseHeaders = new Headers()
       // Pass through all headers from runtime
       response.headers.forEach((value, key) => {
@@ -6081,13 +6367,24 @@ app.delete('/api/projects/:projectId/tests/traces', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/traces`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/traces`
       
       console.log(`[TestsProxy] Proxying traces clear to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'DELETE' })
+      const response = await runtimeFetch({
+        logTag: 'tests/traces-clear',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, and a DELETE carries no body.
+        retryOnMisroute: true,
+        init: { method: 'DELETE' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/traces`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -6138,13 +6435,24 @@ app.post('/api/projects/:projectId/security/scan', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/security/scan`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/security/scan`
       
       console.log(`[SecurityProxy] Proxying security scan to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'POST' })
+      const response = await runtimeFetch({
+        logTag: 'security/scan',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, so nothing was sent and a retry is safe.
+        retryOnMisroute: true,
+        init: { method: 'POST' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/security/scan`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses
       if (!response.ok) {
@@ -6220,13 +6528,24 @@ app.post('/api/projects/:projectId/database/start', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/start`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/start`
       
       console.log(`[DatabaseProxy] Proxying start to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'POST' })
+      const response = await runtimeFetch({
+        logTag: 'database/start',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, so nothing was sent and a retry is safe.
+        retryOnMisroute: true,
+        init: { method: 'POST' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/start`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6287,13 +6606,24 @@ app.post('/api/projects/:projectId/database/stop', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/stop`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/stop`
       
       console.log(`[DatabaseProxy] Proxying stop to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'POST' })
+      const response = await runtimeFetch({
+        logTag: 'database/stop',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, so nothing was sent and a retry is safe.
+        retryOnMisroute: true,
+        init: { method: 'POST' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/stop`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6354,13 +6684,21 @@ app.get('/api/projects/:projectId/database/status', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/status`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/status`
       
       console.log(`[DatabaseProxy] Proxying status to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'database/status',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/status`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6422,13 +6760,21 @@ app.get('/api/projects/:projectId/database/url', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/url`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/url`
       
       console.log(`[DatabaseProxy] Proxying URL request to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'database/url',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/url`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses before trying to parse JSON
       // Knative returns 503 with HTML/text when pod is starting
@@ -6521,9 +6867,10 @@ app.all('/api/projects/:projectId/database/proxy', async (c) => {
   }
   
   try {
-    const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    const targetUrl = `${podUrl}/database/proxy`
+    const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const podTarget = await getProjectPodTarget(projectId)
+    const targetUrl = `${podTarget.url}/database/proxy`
     
     // Tell runtime the external base path for URL rewriting
     const externalBasePath = `/api/projects/${projectId}/database/proxy/`
@@ -6539,19 +6886,27 @@ app.all('/api/projects/:projectId/database/proxy', async (c) => {
       reqHeaders['Content-Type'] = contentType
     }
     
-    const response = await fetch(targetUrl, {
-      method: c.req.method,
-      headers: reqHeaders,
-      body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+    const response = await runtimeFetch({
+      logTag: 'database/proxy',
+      runtimeKey: podTarget.runtimeKey ?? null,
+      init: {
+        method: c.req.method,
+        headers: reqHeaders,
+        body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+      },
+      resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/proxy`, runtimeKey: fresh.runtimeKey }
+        },
     })
-    
+
     const responseHeaders = new Headers()
     response.headers.forEach((value, key) => {
       if (!['transfer-encoding', 'connection', 'content-encoding'].includes(key.toLowerCase())) {
         responseHeaders.set(key, value)
       }
     })
-    
+
     return new Response(response.body, {
       status: response.status,
       headers: responseHeaders,
@@ -6564,20 +6919,21 @@ app.all('/api/projects/:projectId/database/proxy', async (c) => {
 
 app.all('/api/projects/:projectId/database/proxy/*', async (c) => {
   const projectId = c.req.param('projectId')
-  
+
   if (!isKubernetes()) {
     return c.json({ error: 'Database proxy not available in local development' }, 501)
   }
-  
+
   try {
-    const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    
+    const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const podTarget = await getProjectPodTarget(projectId)
+
     // Get the path after /database/proxy
     const fullPath = c.req.path
     const proxyPath = fullPath.replace(`/api/projects/${projectId}/database/proxy`, '') || '/'
     const query = c.req.url.includes('?') ? '?' + c.req.url.split('?')[1] : ''
-    const targetUrl = `${podUrl}/database/proxy${proxyPath}${query}`
+    const targetUrl = `${podTarget.url}/database/proxy${proxyPath}${query}`
     
     // Tell runtime the external base path for URL rewriting
     const externalBasePath = `/api/projects/${projectId}/database/proxy/`
@@ -6593,10 +6949,18 @@ app.all('/api/projects/:projectId/database/proxy/*', async (c) => {
       reqHeaders['Content-Type'] = contentType
     }
     
-    const response = await fetch(targetUrl, {
-      method: c.req.method,
-      headers: reqHeaders,
-      body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+    const response = await runtimeFetch({
+      logTag: 'database/proxy/*',
+      runtimeKey: podTarget.runtimeKey ?? null,
+      init: {
+        method: c.req.method,
+        headers: reqHeaders,
+        body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+      },
+      resolve: async () => {
+        const fresh = await getProjectPodTarget(projectId)
+        return `${fresh.url}/database/proxy${proxyPath}${query}`
+      },
     })
     
     const responseHeaders = new Headers()
@@ -6870,6 +7234,13 @@ app.get('/api/projects/:projectId/chat/status', async (c) => {
 // installing mocks has no externally visible side effects beyond the project
 // pod itself.
 async function resolveAgentRuntimeUrl(projectId: string): Promise<string | null> {
+  return (await resolveAgentRuntimeTarget(projectId))?.url ?? null
+}
+
+/** `resolveAgentRuntimeUrl` plus the runtime identity behind the URL (SHO-699). */
+async function resolveAgentRuntimeTarget(
+  projectId: string,
+): Promise<{ url: string; runtimeKey?: string } | null> {
   try {
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     // Tool-mocks installer is best-effort: if K8s/host resolution
@@ -6878,7 +7249,7 @@ async function resolveAgentRuntimeUrl(projectId: string): Promise<string | null>
     const res = await resolveProjectPodUrl(projectId, {
       logTag: 'ToolMocks',
     })
-    return res.url
+    return { url: res.url, runtimeKey: res.runtimeKey }
   } catch (err: any) {
     console.warn(`[ToolMocks] Failed to resolve runtime URL for ${projectId}: ${err?.message ?? err}`)
     return null
@@ -6900,20 +7271,26 @@ app.post('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   const projectId = c.req.param('projectId')
   const body = await c.req.text()
 
-  const baseUrl = await resolveAgentRuntimeUrl(projectId)
-  if (!baseUrl) {
+  const target = await resolveAgentRuntimeTarget(projectId)
+  if (!target) {
     return c.json({ error: 'Project runtime is not available' }, 503)
   }
 
   try {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-    const resp = await fetch(`${baseUrl}/agent/tool-mocks`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      logTag: 'tool-mocks',
+      runtimeKey: target.runtimeKey ?? null,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+        },
+        body,
       },
-      body,
+      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? target.url}/agent/tool-mocks`,
     })
     const text = await resp.text()
     return new Response(text, {
@@ -6931,16 +7308,22 @@ app.delete('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   }
   const projectId = c.req.param('projectId')
 
-  const baseUrl = await resolveAgentRuntimeUrl(projectId)
-  if (!baseUrl) {
+  const target = await resolveAgentRuntimeTarget(projectId)
+  if (!target) {
     return c.json({ error: 'Project runtime is not available' }, 503)
   }
 
   try {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-    const resp = await fetch(`${baseUrl}/agent/tool-mocks`, {
-      method: 'DELETE',
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      logTag: 'tool-mocks',
+      runtimeKey: target.runtimeKey ?? null,
+      init: {
+        method: 'DELETE',
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      },
+      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? target.url}/agent/tool-mocks`,
     })
     const text = await resp.text()
     return new Response(text, {
@@ -8052,7 +8435,6 @@ const FEATURE_FLAG_KEYS = {
 } as const
 
 type FeatureFlagName = keyof typeof FEATURE_FLAG_KEYS
-const EZ_MODE_VOICE_PROVIDER_KEY = 'feature.ez_mode_voice_provider'
 
 // GET /api/admin/settings/features - Read feature flag overrides (null = use default)
 app.get('/api/admin/settings/features', async (c) => {
@@ -8134,8 +8516,7 @@ app.get('/api/admin/settings/ez-mode-voice-provider', async (c) => {
     const row = await prisma.platformSetting.findUnique({
       where: { key: EZ_MODE_VOICE_PROVIDER_KEY },
     })
-    const provider =
-      row?.value === 'gpt-live' || row?.value === 'elevenlabs' ? row.value : null
+    const provider = isEzModeVoiceProvider(row?.value) ? row.value : null
     return c.json({ provider })
   } catch (err: any) {
     return c.json({ error: err.message }, 500)
@@ -8153,8 +8534,8 @@ app.put('/api/admin/settings/ez-mode-voice-provider', async (c) => {
       await prisma.platformSetting.deleteMany({ where: { key: EZ_MODE_VOICE_PROVIDER_KEY } })
       return c.json({ ok: true, provider: null })
     }
-    if (provider !== 'gpt-live' && provider !== 'elevenlabs') {
-      return c.json({ error: 'provider must be gpt-live, elevenlabs, or null' }, 400)
+    if (!isEzModeVoiceProvider(provider)) {
+      return c.json({ error: 'provider must be gpt-live, gemini-live, elevenlabs, or null' }, 400)
     }
     await prisma.platformSetting.upsert({
       where: { key: EZ_MODE_VOICE_PROVIDER_KEY },
@@ -8397,6 +8778,43 @@ function planDisplayName(planId: string): string {
 }
 
 /**
+ * The workspace's live subscription, if it has one (SHO-451, widened in SHO-687).
+ *
+ * The row answers the common case in one query. When it holds nothing live,
+ * Stripe is asked too, because two live statuses have nowhere to live in our
+ * row: `unpaid` is stored as `past_due` and `incomplete` is never written at
+ * all (the subscription is not provisioned until Stripe says it is paid). A
+ * liveness check that only read the row would let either start a second
+ * Checkout. A workspace that has never reached Stripe makes no API call.
+ */
+async function findLiveSubscription(
+  billingWorkspaceId: string,
+): Promise<{ planId: string | null } | null> {
+  const row = await prisma.subscription.findFirst({
+    where: {
+      workspaceId: billingWorkspaceId,
+      status: { in: billingService.LIVE_DB_SUBSCRIPTION_STATUSES },
+    },
+    select: { planId: true },
+  })
+  if (row) return row
+  if (!stripe) return null
+  try {
+    const live = await billingService.findLiveStripeSubscription({
+      stripe,
+      workspaceId: billingWorkspaceId,
+    })
+    return live ? { planId: live.planId } : null
+  } catch (err: any) {
+    // Stripe being unreachable must not block a purchase. The provisioning
+    // paths supersede a duplicate once the session completes, so a second
+    // Checkout that slips through here is still caught before it doubles a bill.
+    console.error('[Billing] live-subscription lookup at checkout failed, continuing:', err?.message ?? err)
+    return null
+  }
+}
+
+/**
  * Fire-and-forget: the trial checkout was cancelled (duplicate card/user, or a
  * prepaid card); tell the owner why.
  */
@@ -8424,6 +8842,39 @@ function trialSeatLimitResponse(c: any) {
       maxSeats: TRIAL_MAX_SEATS,
     },
   }, 400)
+}
+
+/**
+ * Server-side `InitiateCheckout` for a Checkout session this request just
+ * created (SHO-709).
+ *
+ * Fired here rather than in the webhook because the funnel starts the moment
+ * Checkout opens — most sessions never reach `checkout.session.completed`. The
+ * id is the session id, the same one the browser pixel uses, so Meta counts one
+ * checkout instead of two; a refused or failed session never gets this far.
+ *
+ * Best-effort: a conversion must never fail a checkout, so every error is
+ * logged and swallowed. EEA/UK/CH buyers without ad consent are skipped, like
+ * every other server conversion (SHO-635).
+ */
+async function reportInitiateCheckout(
+  session: { id: string; created?: number | null; metadata?: Record<string, string | null> | null; customer_details?: { email?: string | null } | null },
+  email?: string | null,
+): Promise<void> {
+  if (!isMetaCapiConfigured()) return
+  try {
+    const userId = session.metadata?.userId ?? null
+    const attribution = userId
+      ? await prisma.signupAttribution.findUnique({
+          where: { userId },
+          select: { country: true, adConsent: true },
+        })
+      : null
+    if (!adConversionsAllowed(attribution)) return
+    void sendMetaEvents([buildInitiateCheckoutEvent(session, { email })]).catch(() => {})
+  } catch (err: any) {
+    console.warn('[Billing] InitiateCheckout conversion failed:', err?.message ?? err)
+  }
 }
 
 app.post('/api/billing/checkout', async (c) => {
@@ -8468,24 +8919,96 @@ app.post('/api/billing/checkout', async (c) => {
     // so the new row overwrote the old one and the original kept billing.
     // Grant-only workspaces have no Stripe subscription and keep Checkout.
     const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId)
-    const existingSubscription = await prisma.subscription.findFirst({
-      where: {
-        workspaceId: billingWorkspaceId,
-        status: { in: ['active', 'trialing', 'past_due'] },
-      },
-      select: { planId: true },
-    })
+    const existingSubscription = await findLiveSubscription(billingWorkspaceId)
     if (existingSubscription) {
       return c.json({
         error: {
           code: 'already_subscribed',
           message: 'This workspace already has a subscription. Use Change plan to switch plans.',
-          planId: existingSubscription.planId,
+          planId: existingSubscription.planId ?? undefined,
         },
       }, 409)
     }
 
     const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
+
+    // The Basic intro offer: $5 off for 3 months, no trial, Basic by default
+    // and Business when the offer page's upsell asked for it.
+    if (requestedOffer && requestedOffer === basicIntroOfferService.BASIC_INTRO_OFFER) {
+      const introPlan = basicIntroOfferService.basicIntroPlan(planId)
+      if (!introPlan) {
+        return c.json({ error: { code: 'invalid_plan', message: `The intro offer is not available on ${planId}` } }, 400)
+      }
+      const eligibility = await basicIntroOfferService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
+      if (!eligibility.eligible) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.code,
+              message: basicIntroOfferService.eligibilityMessage(eligibility.reason),
+              reason: eligibility.reason,
+            },
+          },
+          basicIntroOfferService.BASIC_INTRO_ERROR_STATUS[eligibility.reason] as any,
+        )
+      }
+      const introPriceId = await resolveCheckoutPriceId(stripe, introPlan, 'monthly')
+      if (!introPriceId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: `The ${introPlan} monthly price has not been created in Stripe yet` } }, 503)
+      }
+      const couponId = await basicIntroOfferService.ensureIntroCouponId(stripe)
+      if (!couponId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: 'The intro offer coupon is not available' } }, 503)
+      }
+      const frontendUrl = getFrontendUrl()
+      const offerTag = basicIntroOfferService.BASIC_INTRO_OFFER
+      const affiliate = await affiliateCheckoutOverrides(userId)
+      const reuseCustomer = await billingService.findStripeCustomerId(billingWorkspaceId)
+      if (reuseCustomer && affiliate.metadata) {
+        try {
+          await stripe.customers.update(reuseCustomer, { metadata: affiliate.metadata })
+        } catch (err: any) {
+          console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+        }
+      }
+      // Attribution first so it never overrides the offer's own keys.
+      const attribution = await checkoutAttributionMetadata(userId)
+      const session = await stripe.checkout.sessions.create(
+        basicIntroOfferService.buildBasicIntroCheckoutParams({
+          plan: introPlan,
+          priceId: introPriceId,
+          couponId,
+          successUrl: clientSuccessUrl
+            || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=${offerTag}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: clientCancelUrl || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled&offer=${offerTag}`,
+          metadata: {
+            ...attribution,
+            workspaceId: billingWorkspaceId,
+            planId: introPlan,
+            billingInterval: 'monthly',
+            seats: '1',
+            ...(userId ? { userId } : {}),
+            ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+            ...(affiliate.metadata ?? {}),
+          },
+          userEmail,
+          referralId,
+          customerCreation: affiliate.customer_creation ?? null,
+          customerId: reuseCustomer,
+        }),
+      )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: offerTag,
+        plan: introPlan,
+        billing_interval: 'monthly',
+        trial: false,
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
+      await reportInitiateCheckout(session, userEmail)
+      return c.json({ sessionId: session.id, url: session.url, offer: offerTag }, 200)
+    }
 
     if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
       return c.json({ error: { code: 'invalid_plan', message: `Unknown plan: ${planId}` } }, 400)
@@ -8503,7 +9026,7 @@ app.post('/api/billing/checkout', async (c) => {
     const seats = checkoutPlanId === 'basic' || isSoloFounder ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
     if (isSoloFounder) {
-      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId })
+      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
       if (!eligibility.eligible) {
         const status = soloFounderService.SOLO_FOUNDER_ERROR_STATUS[eligibility.reason]
         return c.json(
@@ -8519,10 +9042,19 @@ app.post('/api/billing/checkout', async (c) => {
       }
     }
 
+    // The trial is the default for every seat-plan checkout (SHO-692): an
+    // omitted `trial` flag asks the server to decide, `true` is an explicit
+    // request and `false` is the "or pay now" opt-out.
+    const trialMode = trialService.checkoutTrialMode(wantsTrial)
+
     // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
     // rather than quietly charging them: they asked for a trial, and a paid
-    // checkout is a different decision. Paid checkouts keep any seat count.
-    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+    // checkout is a different decision. Paid checkouts keep any seat count —
+    // including the default trial an over-cap checkout silently falls back to
+    // (SHO-692).
+    if (trialMode === 'requested' && seats > TRIAL_MAX_SEATS) {
+      return trialSeatLimitResponse(c)
+    }
 
     // Resolved from the configured id, or by `lookup_key` when the v2.5.0
     // price's id has not been deployed as an env var yet (SHO-339). Never
@@ -8535,7 +9067,11 @@ app.post('/api/billing/checkout', async (c) => {
     }
 
     const metadata: Record<string, string> = {
-      workspaceId,
+      // The workspace that actually pays (SHO-689). A hosted workspace's
+      // entitlements come from `resolveBillingWorkspaceId`, so a subscription
+      // written to the hosted workspace id was charged to the buyer and then
+      // ignored — his desktop's workspace never saw the plan.
+      workspaceId: billingWorkspaceId,
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
@@ -8556,12 +9092,28 @@ app.post('/api/billing/checkout', async (c) => {
     const successUrl = clientSuccessUrl
       || (isSoloFounder
         // Land the buyer in #course, not on a generic billing page.
-        ? `${frontendUrl}/?workspace=${workspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
-        : `${frontendUrl}/?workspace=${workspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
+        ? `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
+        : `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
     const cancelUrl = clientCancelUrl
-      || `${frontendUrl}/?workspace=${workspaceId}&checkout=canceled`
+      || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled`
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
+
+    // Reuse the workspace's Stripe customer (SHO-687). Every checkout used to
+    // send `customer_email`, which makes a *new* customer each time — including a
+    // re-subscribe after a cancel — so invoices, the billing portal and refunds
+    // were split across records for one workspace. Any customer we have billed
+    // it on works, a canceled subscription's included.
+    const reuseCustomerId = await billingService.findStripeCustomerId(billingWorkspaceId)
+    if (reuseCustomerId && affiliateOverrides.metadata) {
+      // Checkout cannot create or tag a customer it did not make, so an affiliate
+      // attribution is written onto the existing customer instead.
+      try {
+        await stripe.customers.update(reuseCustomerId, { metadata: affiliateOverrides.metadata })
+      } catch (err: any) {
+        console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+      }
+    }
 
     if (isSoloFounder) {
       // The course line and the first-year discount are provisioned objects,
@@ -8590,7 +9142,11 @@ app.post('/api/billing/checkout', async (c) => {
         discount = { coupon: couponId }
       }
 
-      const subscriptionMetadata = { ...metadata, ...(affiliateOverrides.metadata ?? {}) }
+      // Where the account came from (SHO-683): funnel letter, `ph_did` and the
+      // UTMs. First, so they never override the offer's own keys; the builder
+      // copies the result onto the session and `subscription_data.metadata`.
+      const attribution = await checkoutAttributionMetadata(userId)
+      const subscriptionMetadata = { ...attribution, ...metadata, ...(affiliateOverrides.metadata ?? {}) }
       const session = await stripe.checkout.sessions.create(
         soloFounderService.buildSoloFounderCheckoutParams({
           priceId,
@@ -8602,15 +9158,28 @@ app.post('/api/billing/checkout', async (c) => {
           userEmail,
           referralId,
           customerCreation: affiliateOverrides.customer_creation ?? null,
+          customerId: reuseCustomerId,
         }),
       )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: soloFounderService.SOLO_FOUNDER_OFFER,
+        plan: 'business',
+        billing_interval: 'annual',
+        trial: false,
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
+      await reportInitiateCheckout(session, userEmail)
       return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
     }
 
     const trialFields = await trialService.buildCheckoutTrialFields({
-      wantsTrial: Boolean(wantsTrial),
+      trialMode,
       userId,
-      workspaceId,
+      // The subscription lands on the paying workspace, so trial eligibility is
+      // its history — not the hosted workspace's, which can never have any.
+      workspaceId: billingWorkspaceId,
       planId: checkoutPlanId,
       metadata,
       request: readSignupRequestInfo(c.req.raw.headers),
@@ -8622,21 +9191,39 @@ app.post('/api/billing/checkout', async (c) => {
       line_items: [{ price: priceId, quantity: seats }],
       success_url: successUrl,
       cancel_url: cancelUrl,
-      ...(userEmail && { customer_email: userEmail }),
+      // One customer per workspace (SHO-687). Stripe rejects `customer` together
+      // with `customer_email`/`customer_creation`, so those only apply when this
+      // workspace has never been billed and Checkout has to make the customer.
+      ...(reuseCustomerId
+        ? { customer: reuseCustomerId }
+        : {
+            ...(userEmail && { customer_email: userEmail }),
+            ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
+          }),
       // `referralId` was the Rewardful query parameter. Kept for one
       // release so in-flight mobile clients don't 500; ignored server-side
       // when the native affiliate flag is on (affiliateCheckoutOverrides
       // is authoritative).
       ...(referralId && { client_reference_id: referralId }),
-      ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
-      // trial, card-only payment collection.
+      // trial, card-or-Link payment collection with risk-based 3DS (SHO-709).
       ...trialFields,
       // Keep the abandoned-checkout recovery link on the expired session so
       // `checkout.session.expired` can offer a working resume URL (SHO-615).
       after_expiration: { recovery: { enabled: true } },
     })
 
+    trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+      offer: 'none',
+      plan: checkoutPlanId,
+      billing_interval: billingInterval,
+      seats,
+      trial: trialFields.metadata?.trial === 'true',
+      checkout_session_id: session.id,
+      workspace_id: billingWorkspaceId,
+      ...billingAttributionProperties(trialFields.metadata),
+    })
+    await reportInitiateCheckout(session, userEmail)
     return c.json({ sessionId: session.id, url: session.url }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -8729,7 +9316,7 @@ app.get('/api/billing/workspace-plan', async (c) => {
     // throwing trial check once 500'd this route and every grant workspace
     // looked Free (SHO-459).
     const cloudUserId = userId && !LOCAL_MODE ? userId : null
-    const [promoUser, promoRisk, trialCheck] = await Promise.all([
+    const [promoUser, promoRisk, trialCheck, newWorkspaceTrialCheck] = await Promise.all([
       planDecoration('promo user', cloudUserId
         ? prisma.user.findUnique({ where: { id: cloudUserId }, select: { emailVerified: true } })
         : null, null),
@@ -8740,6 +9327,16 @@ app.get('/api/billing/workspace-plan', async (c) => {
         ? trialService.trialEligibility({
             userId: cloudUserId,
             workspaceId,
+            request: readSignupRequestInfo(c.req.raw.headers),
+          })
+        : { eligible: false }, { eligible: false }),
+      // Whether a *brand-new* workspace would start on a trial (SHO-692): it
+      // has no redemption and no subscription of its own, so only the
+      // user-level rules apply. The New workspace page labels its button from
+      // this; the checkout route re-checks the real id it creates.
+      planDecoration('new workspace trial eligibility', cloudUserId
+        ? trialService.trialEligibility({
+            userId: cloudUserId,
             request: readSignupRequestInfo(c.req.raw.headers),
           })
         : { eligible: false }, { eligible: false }),
@@ -8757,6 +9354,15 @@ app.get('/api/billing/workspace-plan', async (c) => {
     // owner's team workspace, because that is the credit it spends.
     const now = new Date()
     const creditBillingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId).catch(() => workspaceId)
+    // A hosted workspace is billed through the workspace that pays for it, and
+    // the billing page says which one that is (SHO-689). Null for the common
+    // case, where the workspace pays for itself.
+    const payer = creditBillingWorkspaceId !== workspaceId
+      ? await prisma.workspace.findUnique({
+          where: { id: creditBillingWorkspaceId },
+          select: { name: true },
+        }).catch(() => null)
+      : null
     const ownShogoCreditUsd = await shogoCreditService.availableShogoCredit(prisma, creditBillingWorkspaceId, now).catch(() => 0)
     const creditSource = await shogoCreditService.resolveShogoCreditSource(
       prisma,
@@ -8792,6 +9398,9 @@ app.get('/api/billing/workspace-plan', async (c) => {
       status: sub?.status ?? (source === 'grant' ? 'active' : null),
       billingInterval: sub?.billingInterval ?? null,
       seats: (sub as any)?.seats ?? 1,
+      // The workspace this one's plan and wallet come from, when it is not
+      // itself (a hosted workspace under its host owner's paid workspace).
+      billingWorkspace: payer?.name ? { id: creditBillingWorkspaceId, name: payer.name } : null,
       monthlyIncludedUsd: wallet?.monthlyIncludedUsd ?? 0,
       dailyIncludedUsd: wallet?.dailyIncludedUsd ?? 0,
       monthlyIncludedAllocationUsd: wallet?.monthlyIncludedAllocationUsd ?? 0,
@@ -8813,10 +9422,12 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // has since expired — surface a reactivate prompt instead of "enable
       // usage-based pricing".
       paidTier: overageStatus.paidTier,
-      // Whether the card has paid a real invoice. A trialing workspace is a
-      // paid tier but has never been charged, so overage is not trusted yet —
-      // surface this so the UI can explain why on-demand usage is paused.
-      overageTrusted: overageStatus.overageTrusted,
+      // Why a paid workspace cannot spend overage right now (SHO-694):
+      // `trialing`, `subscription_not_active`, `no_paid_invoice`,
+      // `no_payment_method` or `unpaid_overage_invoice`. `null` means overage is
+      // eligible; the UI shows one line of copy per reason next to the
+      // on-demand control instead of letting it be switched on.
+      overageBlockedReason: overageStatus.overageBlockedReason,
       overageHardLimitUsd: wallet?.overageHardLimitUsd ?? null,
       overageAccumulatedUsd: wallet?.overageAccumulatedUsd ?? 0,
       // Current overage block: the most unpaid overage the workspace can
@@ -8827,6 +9438,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Stripe's hosted invoice page for the pending block: pay it or confirm
       // a bank-required authentication there.
       overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
+      // The first block is prepaid (SHO-694 §E): overage is on and eligible but
+      // no block has ever been paid, so the next dollar past the limits is
+      // charged as a $25 block up front. The UI says so before it happens.
+      overagePrepayRequired: overageStatus.overagePrepayRequired,
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,
@@ -8849,6 +9464,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // Whether a workspace created now would start on a trial (SHO-692). The
+      // New workspace page labels its button from this, so it never promises a
+      // trial the checkout would turn into a sale.
+      newWorkspaceTrialEligible: newWorkspaceTrialCheck.eligible,
       // Why the trial is unavailable (`already_used`, `existing_subscription`,
       // `risk_review`, `plan_not_eligible`), so a `?trial=` deep link on an
       // ineligible account can say so instead of doing nothing (SHO-662). Never
@@ -8921,10 +9540,16 @@ app.post('/api/billing/workspace-checkout', async (c) => {
     }
     const seats = checkoutPlanId === 'basic' ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
-    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Checked
-    // before `createPaidWorkspace` so a refused trial leaves no orphan
-    // workspace behind.
-    if (wantsTrial && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
+    // The trial is the default for every seat-plan checkout (SHO-692): an
+    // omitted `trial` flag asks the server to decide, `true` is an explicit
+    // request and `false` is the "or pay now" opt-out.
+    const trialMode = trialService.checkoutTrialMode(wantsTrial)
+
+    // A trial never holds more than TRIAL_MAX_SEATS seats (SHO-422). Refuse
+    // an explicit request above the cap before `createPaidWorkspace` so the
+    // refusal leaves no orphan workspace behind. A default trial above the cap
+    // is simply a paid checkout, decided inside the builder (SHO-692).
+    if (trialMode === 'requested' && seats > TRIAL_MAX_SEATS) return trialSeatLimitResponse(c)
 
     const priceId = await resolveCheckoutPriceId(stripe, checkoutPlanId as 'basic' | 'pro' | 'business', billingInterval as 'monthly' | 'annual')
     if (!priceId) {
@@ -8965,7 +9590,7 @@ app.post('/api/billing/workspace-checkout', async (c) => {
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
     const trialFields = await trialService.buildCheckoutTrialFields({
-      wantsTrial: Boolean(wantsTrial),
+      trialMode,
       userId,
       workspaceId: newWorkspaceId,
       planId: checkoutPlanId,
@@ -8983,13 +9608,14 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       ...(referralId && { client_reference_id: referralId }),
       ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
-      // trial, card-only payment collection.
+      // trial, card-or-Link payment collection with risk-based 3DS (SHO-709).
       ...trialFields,
       // Keep the abandoned-checkout recovery link on the expired session so
       // `checkout.session.expired` can offer a working resume URL (SHO-615).
       after_expiration: { recovery: { enabled: true } },
     })
 
+    await reportInitiateCheckout(session, userEmail)
     return c.json({ sessionId: session.id, url: session.url, workspaceId: newWorkspaceId }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -9133,14 +9759,12 @@ app.post('/api/billing/verify-checkout', async (c) => {
         amountPaid,
         currency,
         trialing: existing.status === 'trialing',
+        offer: session.metadata?.offer ?? null,
         alreadyProvisioned: true,
       }, 200)
     }
 
-    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-      current_period_start?: number
-      current_period_end?: number
-    }
+    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
 
     // Trial seat cap (SHO-422): a session opened before the deploy, or one made
     // in the Stripe dashboard, can arrive here with more seats than a trial may
@@ -9163,13 +9787,10 @@ app.post('/api/billing/verify-checkout', async (c) => {
       if (cap.action !== 'none') return trialSeatLimitResponse(c)
     }
 
-    const now = Date.now()
-    const currentPeriodStart = stripeSubscription.current_period_start
-      ? stripeSubscription.current_period_start * 1000
-      : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-    const currentPeriodEnd = stripeSubscription.current_period_end
-      ? stripeSubscription.current_period_end * 1000
-      : now + (30 * 24 * 60 * 60 * 1000)
+    // Stripe puts the real period on the subscription's items since
+    // 2025-03-31.basil, so read it through the shared helper (SHO-686).
+    const { start: currentPeriodStart, end: currentPeriodEnd } =
+      subscriptionPeriodOf(stripeSubscription as any)
 
     // The buyer's return trip provisions the same subscription the webhooks do,
     // so the prepaid refusal has to hold here too (SHO-428) — otherwise landing
@@ -9196,6 +9817,36 @@ app.post('/api/billing/verify-checkout', async (c) => {
       }
     }
 
+    // A session paid after another one completed would add a second live
+    // subscription; retire the older one before it is written (SHO-687).
+    const supersede = await billingService.supersedeDuplicateSubscription({
+      stripe,
+      workspaceId,
+      incoming: {
+        id: stripeSubscription.id,
+        customer: (session.customer as string) ?? null,
+        created: Number(stripeSubscription.created) || Math.floor(Date.now() / 1000),
+        status: stripeSubscription.status,
+        planId,
+      },
+    })
+    if (supersede.action === 'kept-existing') {
+      // This session's subscription is the older one: the workspace already has
+      // the plan it should follow, so provision nothing and say so plainly.
+      return c.json({
+        ok: true,
+        workspaceId,
+        planId,
+        seats,
+        billingInterval,
+        amountPaid,
+        currency,
+        trialing: false,
+        offer: session.metadata?.offer ?? null,
+        alreadyProvisioned: true,
+      }, 200)
+    }
+
     await billingService.syncFromStripe({
       stripeSubscriptionId: stripeSubscription.id,
       stripeCustomerId: session.customer as string,
@@ -9207,7 +9858,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       currentPeriodStart: new Date(currentPeriodStart),
       currentPeriodEnd: new Date(currentPeriodEnd),
       cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
-    })
+    }, { supersedes: supersede.supersededSubscriptionId })
 
     await billingService.allocateMonthlyIncluded(workspaceId, planId, seats)
     console.log('[Billing] Verify-checkout: subscription provisioned for workspace:', workspaceId, 'plan:', planId, 'seats:', seats)
@@ -9233,6 +9884,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       amountPaid,
       currency,
       trialing: stripeSubscription.status === 'trialing',
+      offer: session.metadata?.offer ?? null,
     }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
@@ -9301,6 +9953,16 @@ app.post('/api/billing/usage-based-pricing', async (c) => {
       overageAccumulatedUsd: wallet.overageAccumulatedUsd,
     })
   } catch (error: any) {
+    if (error?.message === billingService.OVERAGE_REQUIRES_PAID_PLAN) {
+      const reason = error instanceof billingService.OverageRequiresPaidPlanError ? error.reason : null
+      return c.json({
+        error: {
+          code: billingService.OVERAGE_REQUIRES_PAID_PLAN,
+          reason,
+          message: billingService.overageBlockedReasonMessage(reason),
+        },
+      }, 409)
+    }
     if (error?.message === billingService.OVERAGE_REQUIRES_SUBSCRIPTION) {
       return c.json({
         error: {
@@ -9703,6 +10365,9 @@ app.get('/api/billing/regional-pricing', async (c) => {
       },
       rate,
       plans,
+      // Country-driven copy the app shows before Checkout (SHO-709): the app
+      // has no country list of its own.
+      notices: regionalNotices(country),
     })
   } catch (error: any) {
     console.error('[Billing] Regional pricing error:', error)
@@ -10037,10 +10702,7 @@ app.post('/api/webhooks/stripe', async (c) => {
     switch (event.type) {
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
-        const subscription = event.data.object as StripeTypes.Subscription & {
-          current_period_start?: number
-          current_period_end?: number
-        }
+        const subscription = event.data.object as StripeTypes.Subscription
         console.log('[Webhook] Subscription event:', {
           type: event.type,
           subscriptionId: subscription.id,
@@ -10054,15 +10716,25 @@ app.post('/api/webhooks/stripe', async (c) => {
         // Shogo plan. Resolution is price-first (see
         // `resolveSubscriptionContext`) so a scheduled price flip reaches a
         // subscription whose metadata is stale or missing.
+        const existingRowRef: {
+          value: { workspaceId: string; planId: string | null; billingInterval: string | null } | null
+        } = { value: null }
         const resolved = await resolveSubscriptionContext(subscription, async (stripeSubscriptionId) => {
           const row = await prisma.subscription.findUnique({
             where: { stripeSubscriptionId },
-            select: { workspaceId: true, planId: true },
+            select: { workspaceId: true, planId: true, billingInterval: true },
           })
+          existingRowRef.value = row
           return row
         })
         const wsId = resolved?.workspaceId
         const metaPlanId = resolved?.planId
+        if (!resolved) {
+          await warnIfUnresolvedSubscription(subscription as any, {
+            hadDbRow: existingRowRef.value !== null,
+            findInstanceSubscription: (id) => instanceService.findInstanceSubscriptionByStripeId(id),
+          })
+        }
         // Solo Founder (SHO-428): a prepaid card is refused here as well as in
         // `checkout.session.completed`, because Stripe may deliver this event
         // first. Without this the plan and its allowance would be provisioned
@@ -10084,7 +10756,13 @@ app.post('/api/webhooks/stripe', async (c) => {
         if (wsId && metaPlanId) {
           try {
             let quantity = resolved.seats
-            const billingInterval = (subscription.metadata?.billingInterval as 'monthly' | 'annual') || 'monthly'
+            // The price's own `recurring.interval` is the truth; metadata is only
+            // a fallback (an annual sub without `metadata.billingInterval` used to
+            // be saved as monthly), then the row we already have, then monthly.
+            const billingInterval = billingIntervalOf(
+              subscription as any,
+              existingRowRef.value?.billingInterval ?? 'monthly',
+            )
 
             // Free trial: enforce one trial per card/user before provisioning.
             // A blocked card's subscription is cancelled inside recordTrialStart.
@@ -10130,13 +10808,27 @@ app.post('/api/webhooks/stripe', async (c) => {
               if (cap.action === 'clamped') quantity = cap.seats
             }
 
-            const now = Date.now()
-            const currentPeriodStart = subscription.current_period_start
-              ? subscription.current_period_start * 1000
-              : (subscription.billing_cycle_anchor || subscription.start_date) * 1000 || now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(subscription as any)
+
+            // A late event for a subscription we already retired must never flip
+            // the row back (SHO-687): the newest live sub wins, and the older one
+            // is cancelled and refunded rather than written.
+            const supersede = await billingService.supersedeDuplicateSubscription({
+              stripe,
+              workspaceId: wsId,
+              incoming: {
+                id: subscription.id,
+                customer: (subscription.customer as string) ?? null,
+                created: Number(subscription.created) || Math.floor(Date.now() / 1000),
+                status: subscription.status,
+                planId: metaPlanId,
+              },
+            })
+            if (supersede.action === 'kept-existing') {
+              console.log('[Webhook] Subscription event is for a superseded subscription:', subscription.id)
+              break
+            }
 
             await billingService.syncFromStripe({
               stripeSubscriptionId: subscription.id,
@@ -10150,7 +10842,7 @@ app.post('/api/webhooks/stripe', async (c) => {
               currentPeriodStart: new Date(currentPeriodStart),
               currentPeriodEnd: new Date(currentPeriodEnd),
               cancelAtPeriodEnd: subscription.cancel_at_period_end ?? false,
-            })
+            }, { supersedes: supersede.supersededSubscriptionId })
 
             // Recompute the wallet's monthly included USD when seats / plan
             // changed mid-cycle. `allocateMonthlyIncluded` resets overage; for
@@ -10198,13 +10890,8 @@ app.post('/api/webhooks/stripe', async (c) => {
         try {
           const instanceSub = await instanceService.findInstanceSubscriptionByStripeId(subscription.id)
           if (instanceSub) {
-            const now = Date.now()
-            const currentPeriodStart = subscription.current_period_start
-              ? subscription.current_period_start * 1000
-              : now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(subscription as any)
             await instanceService.syncInstanceSubscriptionStatus(
               subscription.id,
               subscription.status as any,
@@ -10326,17 +11013,9 @@ app.post('/api/webhooks/stripe', async (c) => {
           const { workspaceId, billingInterval } = session.metadata
           if (workspaceId && normalizedSize && billingInterval && session.subscription && session.customer) {
             try {
-              const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-                current_period_start?: number
-                current_period_end?: number
-              }
-              const now = Date.now()
-              const currentPeriodStart = stripeSubscription.current_period_start
-                ? stripeSubscription.current_period_start * 1000
-                : now
-              const currentPeriodEnd = stripeSubscription.current_period_end
-                ? stripeSubscription.current_period_end * 1000
-                : now + (30 * 24 * 60 * 60 * 1000)
+              const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
+              const { start: currentPeriodStart, end: currentPeriodEnd } =
+                subscriptionPeriodOf(stripeSubscription as any)
 
               await instanceService.syncInstanceFromStripe(
                 workspaceId,
@@ -10365,10 +11044,7 @@ app.post('/api/webhooks/stripe', async (c) => {
         const { workspaceId, planId, billingInterval, seats: seatsRaw } = session.metadata || {}
         if (workspaceId && planId && billingInterval && session.subscription && session.customer) {
           try {
-            const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-              current_period_start?: number
-              current_period_end?: number
-            }
+            const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
             // The licensed (plan) item's price — never the metered overage
             // item. Stored on the Subscription row so `getPlanAllowance`
             // knows whether this seat was sold before or after v2.5.0.
@@ -10378,13 +11054,8 @@ app.post('/api/webhooks/stripe', async (c) => {
               : (typeof planItem?.price === 'string' ? planItem.price : null)
             const checkoutSeats = Math.max(1, Math.floor(Number(seatsRaw) || planItem?.quantity || 1))
 
-            const now = Date.now()
-            const currentPeriodStart = stripeSubscription.current_period_start
-              ? stripeSubscription.current_period_start * 1000
-              : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-            const currentPeriodEnd = stripeSubscription.current_period_end
-              ? stripeSubscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(stripeSubscription as any)
 
             // Solo Founder (SHO-428): the cheap year of Business must not be a
             // prepaid card. Checkout cannot filter by funding type, so the card
@@ -10451,6 +11122,27 @@ app.post('/api/webhooks/stripe', async (c) => {
               if (cap.action === 'already_blocked') break
             }
 
+            // Two sessions completed for one workspace (two tabs, two checkout
+            // attempts, or a recovered abandoned session): the newest subscription
+            // wins and the older one is cancelled and refunded (SHO-687).
+            const supersede = await billingService.supersedeDuplicateSubscription({
+              stripe,
+              workspaceId,
+              incoming: {
+                id: stripeSubscription.id,
+                customer: (session.customer as string) ?? null,
+                created: Number(stripeSubscription.created)
+                  || Number(session.created)
+                  || Math.floor(Date.now() / 1000),
+                status: stripeSubscription.status,
+                planId,
+              },
+            })
+            if (supersede.action === 'kept-existing') {
+              console.log('[Webhook] Checkout completed for a superseded subscription:', stripeSubscription.id)
+              break
+            }
+
             await billingService.syncFromStripe({
               stripeSubscriptionId: stripeSubscription.id,
               stripeCustomerId: session.customer as string,
@@ -10463,7 +11155,7 @@ app.post('/api/webhooks/stripe', async (c) => {
               currentPeriodStart: new Date(currentPeriodStart),
               currentPeriodEnd: new Date(currentPeriodEnd),
               cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
-            })
+            }, { supersedes: supersede.supersededSubscriptionId })
 
             if (trialing) {
               // No paid invoice yet: keep the free allowance. The monthly
@@ -10532,6 +11224,36 @@ app.post('/api/webhooks/stripe', async (c) => {
               } catch (conversionErr: any) {
                 console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
               }
+            }
+
+            // The checkout_started → subscription_started funnel in PostHog,
+            // split by offer. Keyed on the session and stamped with the
+            // subscription's own time, so a redelivery is the same event.
+            try {
+              const startedBy = session.metadata?.userId
+                || (await prisma.member.findFirst({
+                  where: { workspaceId, projectId: null, role: 'owner' },
+                  select: { userId: true },
+                }))?.userId
+              const currency = (session.currency ?? 'usd').toUpperCase()
+              const divisor = STRIPE_ZERO_DECIMAL_CURRENCIES.has(currency) ? 1 : 100
+              trackBillingEvent(startedBy, BILLING_EVENTS.SUBSCRIPTION_STARTED, {
+                offer: session.metadata?.offer || 'none',
+                plan: planId,
+                billing_interval: session.metadata?.billingInterval,
+                seats: checkoutSeats,
+                trial: trialing,
+                value: (session.amount_total ?? 0) / divisor,
+                currency,
+                checkout_session_id: session.id,
+                workspace_id: workspaceId,
+                ...billingAttributionProperties(session.metadata as Record<string, string> | null),
+              }, {
+                dedupeKey: session.id,
+                timestamp: new Date((Number(stripeSubscription.created) || Math.floor(Date.now() / 1000)) * 1000),
+              })
+            } catch (eventErr: any) {
+              console.warn('[Webhook] subscription_started event failed:', eventErr?.message ?? eventErr)
             }
 
             // Solo Founder fulfilment (SHO-428): the plan is provisioned above,
@@ -10864,12 +11586,16 @@ app.post('/api/webhooks/stripe', async (c) => {
         const invoice = event.data.object as StripeTypes.Invoice
         const wsId = invoice.metadata?.kind === 'overage_block' ? invoice.metadata?.workspaceId : undefined
         if (wsId && invoice.id) {
-          try {
-            const released = await billingService.releaseOverageInvoice(wsId, invoice.id)
-            console.log('[Webhook] Overage invoice released:', { workspaceId: wsId, invoiceId: invoice.id, type: event.type, released })
-          } catch (err: any) {
-            console.error('[Webhook] Failed to release overage invoice:', err.message)
-          }
+          // The hold stays (SHO-694): a void or uncollectible block is a
+          // default, and releasing it would let the workspace run up another
+          // one. An `uncollectible` invoice paid later clears it through
+          // `invoice.payment_succeeded`; a voided one is released by a
+          // super-admin (`POST /api/admin/workspaces/:id/overage/release`).
+          console.warn('[Webhook] Overage invoice defaulted; hold kept, overage stays paused:', {
+            workspaceId: wsId,
+            invoiceId: invoice.id,
+            type: event.type,
+          })
         }
         break
       }
@@ -11058,6 +11784,63 @@ app.post(
     })
   },
 )
+
+// Release a paused overage hold without treating the block as paid (SHO-694).
+// A voided invoice can never be paid, so this is the only way overage resumes
+// for it; a defaulted (uncollectible) block clears itself if it is paid later.
+// Super-admin only, and deliberately not an agent tool.
+app.post(
+  '/api/admin/workspaces/:id/overage/release',
+  authMiddleware,
+  requireAuth,
+  requireSuperAdmin,
+  async (c) => {
+    const requestedWorkspaceId = c.req.param('id')
+    const body = (await c.req.json().catch(() => ({}))) as { invoiceId?: string }
+    const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(requestedWorkspaceId)
+    const wallet = await prisma.usageWallet.findUnique({
+      where: { workspaceId: billingWorkspaceId },
+      select: { overageOutstandingInvoiceId: true, overageOutstandingUsd: true },
+    })
+    if (!wallet) {
+      return c.json({ error: { code: 'not_found', message: 'No usage wallet for this workspace' } }, 404)
+    }
+    const invoiceId = typeof body?.invoiceId === 'string' && body.invoiceId
+      ? body.invoiceId
+      : wallet.overageOutstandingInvoiceId
+    if (!invoiceId) {
+      return c.json({ error: { code: 'no_hold', message: 'This workspace has no overage hold to release.' } }, 404)
+    }
+    if (wallet.overageOutstandingInvoiceId && wallet.overageOutstandingInvoiceId !== invoiceId) {
+      return c.json(
+        {
+          error: {
+            code: 'invoice_mismatch',
+            message: `The hold is on invoice ${wallet.overageOutstandingInvoiceId}.`,
+          },
+        },
+        409,
+      )
+    }
+    const released = await billingService.releaseOverageInvoice(billingWorkspaceId, invoiceId)
+    const auth = c.get('auth') as any
+    console.warn('[admin] overage hold released:', {
+      workspaceId: billingWorkspaceId,
+      invoiceId,
+      released,
+      actor: auth?.user?.id ?? auth?.userId ?? null,
+    })
+    return c.json({ ok: true, released, invoiceId, overageOutstandingUsd: wallet.overageOutstandingUsd })
+  },
+)
+
+// Ops workspace delete: the same teardown as the user delete (SHO-690). The
+// generated router below runs no model hooks, so its bare `prisma.workspace.delete`
+// skipped the child guard, the Stripe cancel and the bucket purge. Mounted
+// FIRST — Hono's first match wins — so a regenerate cannot take it back.
+// Desktop keeps no admin surface: `adminWorkspaceDeleteRoutes` is an empty
+// router in local mode (its delete is `local-workspaces.ts`, which cancels first).
+app.route('/api/admin', adminWorkspaceDeleteRoutes())
 
 // Generated admin CRUD routes - full model CRUD with pagination/search/sorting.
 // Protected by auth + super_admin. NOTE: createAdminRoutes applies these as
@@ -11889,6 +12672,7 @@ async function authenticatePortTunnelWs(
 export default {
   port: API_PORT,
   hostname: "0.0.0.0",
+  maxRequestBodySize: API_MAX_REQUEST_BODY_BYTES,
   fetch: async (req: Request, server: any) => {
     const url = new URL(req.url)
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
@@ -11899,30 +12683,10 @@ export default {
         if (server.upgrade(req, { data })) return undefined
         return new Response('WebSocket upgrade failed', { status: 500 })
       }
-      const livePrimary = url.pathname === '/api/ai/v1/live/sessions'
-      const liveAttach = /^\/api\/ai\/v1\/live\/sessions\/([^/]+)\/attach$/.exec(url.pathname)
-      if (livePrimary || liveAttach) {
-        const tokenPayload = await authenticateLiveHeaders(req.headers)
-        if (!tokenPayload) return new Response('Unauthorized', { status: 401 })
-        let sessionId: string | undefined
-        try {
-          sessionId = liveAttach ? decodeURIComponent(liveAttach[1]) : undefined
-        } catch {
-          return new Response('Invalid session id', { status: 400 })
-        }
-        const data = {
-          kind: 'live-relay' as const,
-          tokenPayload,
-          ...(sessionId ? { sessionId, attach: true } : {}),
-        }
-        const upgradeOptions: Record<string, unknown> = { data }
-        if (req.headers.get('sec-websocket-protocol')?.includes('shogo-insecure-api-key.')) {
-          upgradeOptions.headers = { 'Sec-WebSocket-Protocol': 'shogo-live' }
-        }
-        const upgraded = server.upgrade(req, upgradeOptions)
-        if (upgraded) return undefined
-        return new Response('Live WebSocket upgrade failed', { status: 500 })
-      }
+      // Shared with the desktop composer (`local-server.ts`): the same socket is
+      // handed to a local browser and is never relayed to cloud (SHO-676).
+      const liveUpgrade = await upgradeLiveRelaySocket(req, server)
+      if (liveUpgrade !== NOT_LIVE_RELAY) return liveUpgrade
     }
     if (url.pathname === '/api/instances/ws' && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const authResult = await authenticateInstanceWs(req)
