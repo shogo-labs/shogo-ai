@@ -2,18 +2,18 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 /**
- * SHO-702 acceptance — an ordinary phone video reaches the composer.
+ * SHO-702 acceptance — an ordinary phone video reaches the composer, at the
+ * quality it was shot.
  *
- * Russell's report was "I should be able to upload videos on mobile". The
- * picker offering videos shipped in SHO-386; what still refused a real clip
- * was its size: iOS hands over the untouched 4K/1080p original unless it is
- * asked for an export preset, and team chat is capped at 50 MB.
+ * Russell's report was "I should be able to upload videos on mobile", and after
+ * the first attempt he was explicit: no downscaling, a 500 MB file limit across
+ * the app, and the real iOS bug is that the picker does not let him select a
+ * video at all.
  *
- * These drive the real picker module against that real ceiling so the three
- * parts of the fix stay tied together: the export asked for is one whose
- * measured minute fits, the exported file attaches under its own name and
- * type, and a video that still cannot fit is refused with the ceiling message
- * before anything is uploaded.
+ * So these drive the real picker module against the real ceiling: both pickers
+ * ask for videos *and* let iOS fetch an iCloud-only asset, nothing forces a
+ * transcode, a 60 s 4K original attaches untouched, and only a file past the
+ * 500 MB ceiling is refused — before any upload starts.
  */
 
 // @ts-ignore Bun resolves this module at test runtime; app tsconfig does not include Bun ambient types.
@@ -26,16 +26,17 @@ interface PickerOptions {
   allowsMultipleSelection?: boolean
   selectionLimit?: number
   base64?: boolean
+  shouldDownloadFromNetwork?: boolean
   videoExportPreset?: number
 }
 
 let libraryOptions: PickerOptions | null = null
 let cameraOptions: PickerOptions | null = null
-/** Every launch, so a retry after a refused export is visible. */
 const libraryLaunches: PickerOptions[] = []
 const cameraLaunches: PickerOptions[] = []
 let libraryResult: unknown = { canceled: true, assets: [] }
 let cameraResult: unknown = { canceled: true, assets: [] }
+let libraryError: Error | null = null
 
 mock.module("react-native", () => ({ Platform: { OS: "ios" } }))
 mock.module("expo-file-system/legacy", () => ({
@@ -49,22 +50,10 @@ mock.module("expo-file-system/legacy", () => ({
   readAsStringAsync: async () => "",
 }))
 mock.module("expo-image-picker", () => ({
-  VideoExportPreset: {
-    Passthrough: 0,
-    LowQuality: 1,
-    MediumQuality: 2,
-    HighestQuality: 3,
-    H264_640x480: 4,
-    H264_960x540: 5,
-    H264_1280x720: 6,
-    H264_1920x1080: 7,
-    H264_3840x2160: 8,
-    HEVC_1920x1080: 9,
-    HEVC_3840x2160: 10,
-  },
   launchImageLibraryAsync: async (options: PickerOptions) => {
     libraryOptions = options
     libraryLaunches.push(options)
+    if (libraryError) throw libraryError
     return libraryResult
   },
   launchCameraAsync: async (options: PickerOptions) => {
@@ -82,8 +71,6 @@ const { executeNativeAttachAction } = (await import(
   realPickerPath
 )) as typeof import("../native-attachment-picker")
 
-const { NATIVE_VIDEO_EXPORT_MB_PER_MINUTE, NATIVE_VIDEO_EXPORT_PRESET } =
-  (await import("../native-media-attachment")) as typeof import("../native-media-attachment")
 const { clientUploadLimit } = (await import("../upload-limits")) as typeof import(
   "../upload-limits"
 )
@@ -119,21 +106,18 @@ async function settle() {
   for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0))
 }
 
-/** A 540p H.264 export of a 60 s iPhone clip, measured at 35.6 MB (QA, #2495). */
-const EXPORTED_MINUTE_BYTES = 35.6 * MB
+/** A 60 s 4K iPhone clip as it comes off the phone: ~300 MB, no transcode. */
+const FOUR_K_MINUTE_BYTES = 300 * MB
 
-/** The same minute before the export was asked for: 1080p, 77.1 MB. */
-const UNEXPORTED_MINUTE_BYTES = 77.1 * MB
-
-function exportedAsset(overrides: Record<string, unknown> = {}) {
+function videoAsset(overrides: Record<string, unknown> = {}) {
   return {
-    uri: "file:///var/mobile/tmp/IMG_1234.mp4",
+    uri: "file:///var/mobile/tmp/IMG_1234.MOV",
     type: "video",
-    fileName: "IMG_1234.mp4",
-    fileSize: EXPORTED_MINUTE_BYTES,
-    mimeType: "video/mp4",
-    width: 540,
-    height: 960,
+    fileName: "IMG_1234.MOV",
+    fileSize: FOUR_K_MINUTE_BYTES,
+    mimeType: "video/quicktime",
+    width: 3840,
+    height: 2160,
     duration: 60_000,
     ...overrides,
   }
@@ -146,86 +130,93 @@ beforeEach(() => {
   cameraResult = { canceled: true, assets: [] }
   libraryLaunches.length = 0
   cameraLaunches.length = 0
+  libraryError = null
 })
 
-describe("SHO-702 AC1 — a minute of phone video attaches in team chat", () => {
-  test("the exported file attaches with its own name, type and size", async () => {
-    libraryResult = { canceled: false, assets: [exportedAsset()] }
-
-    const { files, errors } = runAction("library")
-    await settle()
-
-    expect(errors).toEqual([])
-    expect(files).toHaveLength(1)
-    expect(files[0]!.name).toBe("IMG_1234.mp4")
-    expect(files[0]!.type).toBe("video/mp4")
-    expect(files[0]!.size).toBe(EXPORTED_MINUTE_BYTES)
-    // Streamed from disk, not base64: a 35 MB string would be a second copy.
-    expect(files[0]!.dataUrl).toBe("")
-    expect(files[0]!.uri).toBe("file:///var/mobile/tmp/IMG_1234.mp4")
-  })
-
-  test("a transcode's own file wins the name, not the asset's stale report", async () => {
-    // iOS reports the asset as `IMG_1234.MOV` / video/quicktime while writing
-    // the exported `.mp4` next to it; the message carries the file that is
-    // actually uploaded, since the API stores `name` as the download filename.
-    libraryResult = {
-      canceled: false,
-      assets: [
-        exportedAsset({ fileName: "IMG_1234.MOV", mimeType: "video/quicktime" }),
-      ],
-    }
-
-    const { files, errors } = runAction("library")
-    await settle()
-
-    expect(errors).toEqual([])
-    expect(files[0]!.name).toBe("IMG_1234.mp4")
-    expect(files[0]!.type).toBe("video/mp4")
-  })
-
-  test("the export the composer asks for is the one that fits the ceiling", async () => {
-    expect(TEAM_CHAT_CAP).toBe(50 * MB)
-
-    libraryResult = { canceled: true, assets: [] }
+describe("SHO-702 AC1 — a video can be selected, iCloud-only or not", () => {
+  test("the library picker asks for videos and for iOS to fetch the asset", async () => {
     runAction("library")
     await settle()
 
-    const asked = libraryOptions?.videoExportPreset
-    expect(asked).toBe(NATIVE_VIDEO_EXPORT_PRESET)
-
-    const mbPerMinute =
-      NATIVE_VIDEO_EXPORT_MB_PER_MINUTE[NATIVE_VIDEO_EXPORT_PRESET]
-    expect(mbPerMinute).toBeGreaterThan(0)
-    expect(mbPerMinute! * MB).toBeLessThan(TEAM_CHAT_CAP)
+    expect(libraryOptions?.mediaTypes).toEqual(["images", "videos"])
+    // Without this an asset the phone has offloaded (the default "Optimize
+    // iPhone Storage") fails inside the picker and looks unselectable.
+    expect(libraryOptions?.shouldDownloadFromNetwork).toBe(true)
   })
 
-  test("the preset is load-bearing: the same minute unexported is refused", async () => {
-    libraryResult = {
-      canceled: false,
-      assets: [exportedAsset({ fileSize: UNEXPORTED_MINUTE_BYTES })],
-    }
+  test("the camera picker does the same", async () => {
+    runAction("camera")
+    await settle()
+
+    expect(cameraOptions?.mediaTypes).toEqual(["images", "videos"])
+    expect(cameraOptions?.shouldDownloadFromNetwork).toBe(true)
+  })
+
+  test("a pick that fails explains itself instead of showing the bridge error", async () => {
+    libraryError = new Error(
+      "Calling the 'launchImageLibraryAsync' function has failed → Caused by: FailedToReadVideoSizeException",
+    )
 
     const { files, errors } = runAction("library")
     await settle()
 
     expect(files).toEqual([])
-    expect(errors).toEqual(["Each file must be under 50 MB."])
-    // Refused at pick time, before any upload can start — and without a
-    // retry loop re-opening the picker.
-    expect(libraryLaunches).toHaveLength(1)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain("open it once in Photos so it downloads from iCloud")
   })
 })
 
-describe("SHO-702 AC2 — a recorded clip attaches the same way", () => {
-  test("the camera records, exports, and lands in the composer", async () => {
+describe("SHO-702 AC2 — a minute of 4K video attaches at full quality", () => {
+  test("nothing forces a transcode and the original is accepted", async () => {
+    libraryResult = { canceled: false, assets: [videoAsset()] }
+
+    const { files, errors } = runAction("library")
+    await settle()
+
+    expect(errors).toEqual([])
+    expect(libraryOptions?.videoExportPreset).toBeUndefined()
+    expect(files).toHaveLength(1)
+    expect(files[0]!.size).toBe(FOUR_K_MINUTE_BYTES)
+    expect(files[0]!.name).toBe("IMG_1234.MOV")
+    expect(files[0]!.type).toBe("video/quicktime")
+    // Streamed from disk, never base64: a 300 MB string would be a second copy.
+    expect(files[0]!.dataUrl).toBe("")
+    expect(files[0]!.uri).toBe("file:///var/mobile/tmp/IMG_1234.MOV")
+  })
+
+  test("the file's own container wins the name, not the asset's stale report", async () => {
+    libraryResult = {
+      canceled: false,
+      assets: [
+        videoAsset({
+          fileName: "IMG_1234.MOV",
+          uri: "file:///var/mobile/tmp/IMG_1234.mp4",
+          mimeType: "video/quicktime",
+        }),
+      ],
+    }
+
+    const { files } = runAction("library")
+    await settle()
+
+    expect(files[0]!.name).toBe("IMG_1234.mp4")
+    expect(files[0]!.type).toBe("video/mp4")
+  })
+
+  test("the composer's ceiling is the 500 MB the API enforces", () => {
+    expect(TEAM_CHAT_CAP).toBe(500 * MB)
+  })
+})
+
+describe("SHO-702 AC3 — a recorded clip attaches the same way", () => {
+  test("the camera lands the recording in the composer, untranscoded", async () => {
     cameraResult = {
       canceled: false,
       assets: [
-        exportedAsset({
-          uri: "file:///var/mobile/tmp/recording.mp4",
+        videoAsset({
+          uri: "file:///var/mobile/tmp/recording.MOV",
           fileName: null,
-          fileSize: 12 * MB,
+          fileSize: 120 * MB,
           duration: 20_000,
         }),
       ],
@@ -235,25 +226,38 @@ describe("SHO-702 AC2 — a recorded clip attaches the same way", () => {
     await settle()
 
     expect(errors).toEqual([])
-    expect(cameraOptions?.videoExportPreset).toBe(NATIVE_VIDEO_EXPORT_PRESET)
+    expect(cameraOptions?.videoExportPreset).toBeUndefined()
     expect(files).toHaveLength(1)
-    expect(files[0]!.type).toBe("video/mp4")
-    expect(files[0]!.size).toBe(12 * MB)
-    expect(files[0]!.uri).toBe("file:///var/mobile/tmp/recording.mp4")
+    expect(files[0]!.type).toBe("video/quicktime")
+    expect(files[0]!.size).toBe(120 * MB)
+    // A capture has no name of its own, so the composer gives it one.
+    expect(files[0]!.name).toMatch(/^video_.*\.MOV$/)
   })
 })
 
-describe("SHO-702 AC3 — over the ceiling says so, and nothing crashes", () => {
-  test("a two-minute export is refused with the ceiling, nothing attached", async () => {
+describe("SHO-702 AC4 — over the ceiling says so, and nothing crashes", () => {
+  test("a file past 500 MB is refused before any upload starts", async () => {
     libraryResult = {
       canceled: false,
-      assets: [exportedAsset({ fileSize: 71 * MB, duration: 120_000 })],
+      assets: [videoAsset({ fileSize: 520 * MB, duration: 120_000 })],
     }
 
     const { files, errors } = runAction("library")
     await settle()
 
     expect(files).toEqual([])
-    expect(errors).toEqual(["Each file must be under 50 MB."])
+    expect(errors).toEqual(["Each file must be under 500 MB."])
+    // Refused at pick time — one launch, no retry loop re-opening the picker.
+    expect(libraryLaunches).toHaveLength(1)
+  })
+
+  test("exactly 500 MB is still accepted", async () => {
+    libraryResult = { canceled: false, assets: [videoAsset({ fileSize: 500 * MB })] }
+
+    const { files, errors } = runAction("library")
+    await settle()
+
+    expect(errors).toEqual([])
+    expect(files).toHaveLength(1)
   })
 })
