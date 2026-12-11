@@ -478,13 +478,40 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         return Response.json({ ok: true, ...r })
       }
 
+      if (path === '/data-capture' && req.method === 'POST') {
+        // Host-side writable-state capture from a VM's disks (SHO-710), for a
+        // guest whose own exporter cannot run. Dry run = capture + integrity +
+        // row counts, no upload, so the runbook can compare a VM's database
+        // against the durable archive before anything is written.
+        //
+        // Host-agent HTTP only. Deliberately NOT an agent tool: this reads a
+        // user's database and, on the non-dry path, writes a backup.
+        const { projectId, dryRun } = await json(req)
+        if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        const a = pool.getAssigned(projectId)
+        if (!a) return Response.json({ error: 'not assigned on this host' }, { status: 404 })
+        const r = await pool.captureDataFromDisks(a, {
+          reason: dryRun === true ? 'dry-run' : 'manual',
+          dryRun: dryRun === true,
+        })
+        return Response.json(r, { status: r.ok || dryRun === true ? 200 : 500 })
+      }
+
       if (path === '/recycle' && req.method === 'POST') {
         // Operator/watchdog restart: back everything up from the live guest,
         // then stop WITHOUT a snapshot so the next open cold-boots clean. An
         // aborted recycle removed nothing and the VM keeps running (409).
-        const { projectId, force, reason, env } = await json(req)
+        //
+        // `acceptStaleDataArchive` names the exact durable archive an operator
+        // accepts as stale — the only way past the retention refusal (SHO-710).
+        const { projectId, force, reason, env, acceptStaleDataArchive } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
-        const r = await pool.recycle(projectId, { force: force === true, reason, env: env ?? {} })
+        const r = await pool.recycle(projectId, {
+          force: force === true,
+          reason,
+          env: env ?? {},
+          ...(typeof acceptStaleDataArchive === 'string' ? { acceptStaleDataArchive } : {}),
+        })
         if (!r.aborted) {
           await settleForward(fwd, pool, projectId)
           reportPlacement('cold', projectId)

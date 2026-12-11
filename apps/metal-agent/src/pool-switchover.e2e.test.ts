@@ -489,10 +489,18 @@ describe('retire on a superseded image', () => {
         expect(blocked?.code).toBe('stale_rootfs_blocked')
         expect(blocked?.reason).toMatch(/database disk image is malformed/)
         expect(metrics.getCounter(M.rotationBlocked) - before).toBe(1)
-        // The guest really was asked, and the source export never ran: the loop
-        // that burned 1.7 GB every ten minutes is what this stops.
+        // The guest really was asked, the failure is named as `data`, and the VM
+        // stays. The data step now runs LAST (SHO-710 review) — a host capture of
+        // the disks is the fallback, and a capture the guest can still write past
+        // is not a backup — so `stop-tasks` and `source` legitimately ran before
+        // it. What the loop test really guards is that this does not repeat every
+        // ten minutes: the blocked backoff is what stops 1.7 GB of source being
+        // exported per pass, so assert that instead of step order.
         expect(guest.calls).toContain('/pool/export-data')
-        expect(guest.calls).not.toContain('/pool/stop-background-tasks')
+        const callsAfterFirst = guest.calls.length
+        await pool.rotateStale(t0 + 10 * MIN)
+        expect(guest.calls.length).toBe(callsAfterFirst)
+        expect(metrics.getCounter(M.rotationBlocked) - before).toBe(1)
         expect(pool.getAssigned('p1')).toBeDefined()
       }, 30_000)
     })

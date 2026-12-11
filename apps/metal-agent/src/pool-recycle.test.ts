@@ -134,16 +134,18 @@ describe('pool.recycle', () => {
     pool.add('p1')
     const r = await pool.recycle('p1', { reason: 'test' })
     expect(r.aborted).toBe(false)
-    // Source goes LAST (SHO-399): `.shogo/sessions.db` travels in it, and a
-    // release rotation stops background tasks first so their verdicts are in
-    // the archive the next VM restores.
-    expect(pool.events).toEqual(['repo p1', 'data p1', 'home p1', 'source p1'])
+    // `source` follows stop-tasks so `.shogo/sessions.db` carries the verdicts a
+    // release rotation writes (SHO-399). `data` goes LAST (SHO-710 review): it
+    // is the step that can fall back to a host capture of the disks, and a
+    // capture the guest can still write past is not a backup — nothing may run
+    // on the live VM after it.
+    expect(pool.events).toEqual(['repo p1', 'home p1', 'source p1', 'data p1'])
     expect(r.steps.map((s) => [s.step, s.ok])).toEqual([
       ['checkpoint', true],
       ['repo', true],
-      ['data', true],
       ['home', true],
       ['source', true],
+      ['data', true],
       ['destroy', true],
     ])
     // The checkpoint commit comes first: the repo step bundles commits that
@@ -307,7 +309,7 @@ describe('pool.recycle', () => {
     pool.add('ws:proj:m1', { workspaceMemberIds: ['m1'] })
     const r = await pool.recycle('ws:proj:m1')
     expect(r.aborted).toBe(false)
-    expect(pool.events).toEqual(['repo ws:proj:m1', 'data m1', 'home ws:proj:m1', 'source m1'])
+    expect(pool.events).toEqual(['repo ws:proj:m1', 'home ws:proj:m1', 'source m1', 'data m1'])
     expect(r.steps.find((s) => s.step === 'foreign_members')).toEqual({ step: 'foreign_members', ok: true })
     expect(pool.removed).toEqual([])
   })
@@ -317,7 +319,7 @@ describe('pool.recycle', () => {
     const a = pool.add('ws:proj:m1', { workspaceMemberIds: ['m1', 'm2'] })
     const r = await pool.recycle('ws:proj:m1')
     expect(r.aborted).toBe(false)
-    expect(pool.events).toEqual(['source m2', 'data m2', 'repo ws:proj:m1', 'data m1', 'home ws:proj:m1', 'source m1'])
+    expect(pool.events).toEqual(['source m2', 'data m2', 'repo ws:proj:m1', 'home ws:proj:m1', 'source m1', 'data m1'])
     expect(pool.removed).toEqual(['ws:proj:m1 m2'])
     expect(a.workspaceMemberIds).toEqual(['m1'])
   })
@@ -464,14 +466,12 @@ describe('pool.recycle', () => {
 
       expect(r.aborted).toBe(true)
       expect(r.steps.find((s) => s.step === 'data')).toMatchObject({ ok: false })
-      // What a rotation report actually looks like: the real failure, then one
-      // `skipped:` entry per remaining step. That mix is what made the old
-      // `every(...)` gate unsatisfiable.
-      expect(r.steps.find((s) => s.step === 'source')).toEqual({
-        step: 'source',
-        ok: false,
-        detail: 'skipped: data failed',
-      })
+      // The data step is LAST (SHO-710 review), so nothing can be recorded as
+      // `skipped:` behind it — every other step already ran and passed. The
+      // guard this test exists for still holds: the reported failure is the real
+      // `data` step, never one of the `skipped:` entries that `steps.every(...)`
+      // used to trip on.
+      expect(r.steps.filter((s) => /^skipped: /.test(s.detail ?? ''))).toEqual([])
       expect(r.firstFailure?.step).toBe('data')
       expect(r.firstFailure?.detail).toMatch(/database not persisted/)
       expect(stopped).toEqual([])

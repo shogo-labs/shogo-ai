@@ -171,8 +171,9 @@ export function classifyProjectObject(relativePath: string): StorageCategory {
   // `reports/` merely shares the prefix and is a project file.
   if (first === 'repo' || first.startsWith('repo.git') || first === 'lfs') return 'repo'
   if (first === 'assets') return 'assets'
-  // `project-data.tar.gz` (the SQLite/db/uploads archive) and
-  // `project-data/daily/<date>.tar.gz` restore points.
+  // `project-data.tar.gz` (the SQLite/db/uploads archive), the
+  // `project-data/daily/<date>.tar.gz` restore points, and the lossy host
+  // captures at `project-data/raw/…` and `project-data/recovered/…` (SHO-710).
   if (first.startsWith('project-data')) return 'backups'
   return 'project_files'
 }

@@ -591,9 +591,12 @@ describe('dataExportFailure', () => {
   })
 
   test('anything else stays a 500 with its own code', () => {
-    expect(dataExportFailure(new Error('ENOSPC: no space left on device'))).toEqual({
+    // A full disk is NOT "anything else": it is the failure that answered
+    // `No space left on device` for seven days while no alert could see it, so
+    // it is named — with the spool's free bytes, which the route passes (SHO-710).
+    expect(dataExportFailure(new Error('ENOSPC: no space left on device'), { freeBytes: 4096 })).toEqual({
       status: 500,
-      body: { error: 'ENOSPC: no space left on device', code: 'export_failed' },
+      body: { error: 'ENOSPC: no space left on device', code: 'disk_full', spoolFreeBytes: 4096 },
     })
     // A code the guest does know but that is not a snapshot failure is kept, so
     // the host still sees what happened.

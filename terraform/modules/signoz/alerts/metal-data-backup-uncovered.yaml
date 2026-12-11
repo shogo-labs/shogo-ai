@@ -1,0 +1,159 @@
+# SigNoz alert: a metal runtime's backup has not landed for over an hour
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts --apply --only metal-data-backup-uncovered`.
+#
+# Why: between 4 and 11 December 2026 four workspaces (three on fra-1/2/3, one a
+# live published site) went a full retention window with ZERO successful
+# writable-state backups, and a fifth failed every export with `ENOSPC`. The
+# only trace any of them left was one 500 line per export cycle, matched by a
+# SigNoz log rule that looked for the single word `malformed` — so the ENOSPC
+# case was invisible, the timeouts were invisible, and the loop could not even
+# be counted. The 24 h recount that followed found 27 workspaces with no
+# successful save and 12 hard cases, four of which that log rule could see.
+#
+# WHAT IT MEASURES: COVERAGE AGE, per durable artifact, not a failure count.
+# The node-agent evaluates every assigned VM every sweep and asks, for each of
+# `data`, `member_data`, `repo` and `home`: when did this artifact last actually
+# hold this VM's state? A kind that has not been written for more than
+# `METAL_BACKUP_UNCOVERED_AFTER_MS` (default 1 h) ticks
+# `metal_backup_uncovered_total{kind,reason}` once per
+# `METAL_BACKUP_UNCOVERED_TICK_MS` (default 10 min) for as long as it stays
+# uncovered. An idle database whose export answers 304 is still covered, so a
+# quiet fleet does not page; a 60 s timeout that recovers never reaches the
+# threshold, which is why this does not flap the way a failure-count rule does.
+#
+# Per KIND because a VM can be half-backed-up: `92caf1cd` was writing its
+# database every cycle while its home directory and its `.git` had not been
+# written for a week. Member and repo failures were 788 of the 1,683 failure
+# rows in the recount, and a data-only signal called all of that healthy.
+#
+# WHY A COUNTER AND NOT A GAUGE: `metal.host.gauge` — which carries every
+# node-agent gauge, including the durability ones — has NEVER been received by
+# SigNoz. Verified against the metrics API on 2026-12-11: `metal_host_gauge`
+# matches zero rows while `metal_host_counter` scans ~1.8 M for the same
+# window, and the agent is demonstrably producing both (an in-process OTel
+# export test proves `metal.host.gauge` has data points). #2470 measured the
+# same on 2026-12-08 and had to alert on a log line for it. So the alertable
+# signal is a counter folded into the heartbeat as
+# `metal.host.counter{counter="metal_backup_uncovered_total",kind="…",reason="…"}`.
+# `metal_backup_uncovered_oldest_seconds{kind}` still exists as a gauge for
+# `/metrics` and `/status`; nothing alerts on it.
+#
+# WINDOW: 1 h threshold and a 15 m evaluation window are #2470's measured
+# numbers for this fleet. A 15 m *threshold* resolved and re-fired on a
+# metronomic 30-minute cycle (17 episodes in 8 h, ~300 notifications/day)
+# because the stale-rootfs rotation sweep bursts on :20 and :50; a 1 h
+# threshold flapped on 0.7% of evaluations. The 10 m tick keeps at least one
+# tick inside every 15 m window while a kind stays uncovered, and stops within
+# one window of the backup landing.
+#
+# This SUPERSEDES `MetalPoolDbUnsnapshottable` (the `body LIKE
+# '%database disk image is malformed%'` log rule from #2470): that rule can only
+# ever see one of the seven reasons a backup fails, and it cannot see a repo,
+# member or home backup at all. Retire it in the same change.
+#
+# A healthy fleet simply stops ticking. Do NOT set alertOnAbsent: absent means
+# "old agent not reporting", not "everything is backed up".
+
+alert: MetalDataBackupUncovered
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    unit: ""
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.host.counter
+              spaceAggregation: sum
+              timeAggregation: increase
+          filter:
+            expression: "counter = 'metal_backup_uncovered_total'"
+          groupBy:
+            - name: host_id
+              fieldContext: attribute
+              fieldDataType: string
+            - name: kind
+              fieldContext: attribute
+              fieldDataType: string
+          legend: "{{host_id}} {{kind}} uncovered"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: warning
+        op: above
+        matchType: in_total
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 15m
+    frequency: 1m
+labels:
+  severity: warning
+  team: platform
+  incident_class: metal
+notificationSettings:
+  groupBy: [host_id, kind]
+  renotify:
+    enabled: true
+    interval: 6h
+    alertStates: [firing]
+annotations:
+  summary: "A metal backup artifact has not landed for over 1 h"
+  description: |-
+    At least one microVM on this host has had no successful save of the backup
+    kind named in this notification's labels (`kind`: `data`, `member_data`,
+    `repo`, `home`) for more than an hour. The work it holds exists only inside
+    the guest: a cold boot, a recycle or a host loss restores the older durable
+    copy, and a recycle of that VM is now refused (`data-stale`) rather than
+    roll it back.
+
+    Read the reason from the series:
+      metal.host.counter{counter="metal_backup_uncovered_total"} grouped by
+      host_id, kind, reason
+    Reasons: `sqlite_snapshot_failed`, `disk_full`, `export_too_large`,
+    `timeout`, `guest_unreachable`, `upload_failed`, `export_failed`,
+    `untrusted`, `unsupported`, `unknown`.
+
+    Then read the VM's `/status`: `backupCoverage {<kind>: {coveredAt,
+    uncoveredMs, reason}}`, `dataBackup {reason, message, since,
+    lastCoveredAt}`, `dataHostCaptureAt`, and `staleDataRefused` when a recycle
+    was refused for landing on a stale archive.
+
+    Triage:
+    1. `kind=data`, `reason=disk_full` — the guest's spool or drive is out of
+       space. The export now sweeps the spool, asks for a disk grow and retries
+       once; the 500 carries `spoolFreeBytes`. If it keeps failing the drive
+       needs a bigger tier, or something is filling `/app` (leaked spool
+       descriptors are reported in the guest log).
+    2. `kind=data`, `reason=sqlite_snapshot_failed` — the guest cannot snapshot
+       its database. If `integrity_check` on a staged copy is fine, the guest
+       code is the problem and the VM needs a rotation; the host's own capture
+       (`POST /data-capture {dryRun:true}` on the host agent) tells the two
+       apart and reports row counts per table.
+    3. `kind=data|member_data`, `reason=timeout` / `guest_unreachable` — the
+       guest agent is wedged or gone. A host capture still works for a paused
+       VM, and `rescueFromDisk` takes one for a dead one.
+    4. `kind=repo` — `repoUntrustedReason` or a failing/lagging export. Check
+       `metal_repo_unsaved_seconds` (host gauge, `/metrics`) and the
+       `MetalRepoDurabilityRefused` counter: a VM whose HEAD is not in the
+       durable repo cannot be suspended either.
+    5. `kind=home` — the encrypted home archive stopped being written. Rotating
+       that VM would drop any credentials set up since the last archive.
+    6. `lossyKeys` on the VM (or `data_recovered_lossy` in the host log) means a
+       host capture found damaged pages and wrote `raw/` and `recovered/` side
+       keys instead of the canonical archive. That VM is NOT covered; a person
+       decides which copy to restore from.
+
+    Runbook: docs/runbooks/metal-data-backup-recovery.md

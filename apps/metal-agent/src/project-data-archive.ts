@@ -127,6 +127,39 @@ export function utcDate(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10)
 }
 
+/**
+ * Where a lossy host capture parks the bytes it could not put in the canonical
+ * archive (SHO-710): the raw `dev.db` + `-wal` file set, and the `.recover`
+ * rebuild. Never the canonical key — a damaged source must not replace a good
+ * backup, and which copy a VM restores from is a person's decision.
+ */
+export function rawDataKey(projectId: string, stamp: string): string {
+  return `${projectId}/project-data/raw/${stamp}.tar.gz`
+}
+
+export function recoveredDataKey(projectId: string, stamp: string): string {
+  return `${projectId}/project-data/recovered/${stamp}.tar.gz`
+}
+
+/**
+ * Write a side copy of a capture. Returns the key, or null when S3 is not
+ * configured. Deliberately unconditional: these keys are unique per capture,
+ * so there is nothing to clobber.
+ */
+export async function uploadProjectDataSideCopy(
+  projectId: string,
+  kind: 'raw' | 'recovered',
+  file: Blob,
+  cfg: MetalConfig,
+  stamp: string,
+): Promise<string | null> {
+  const s3 = workspaceS3(cfg)
+  if (!s3) return null
+  const key = kind === 'raw' ? rawDataKey(projectId, stamp) : recoveredDataKey(projectId, stamp)
+  await s3.client.write(key, file, { type: 'application/gzip' })
+  return key
+}
+
 export type DailyCopyResult = 'copied' | 'exists' | 'no-source' | 'skipped'
 
 /**

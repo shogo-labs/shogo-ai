@@ -35,6 +35,9 @@
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+// Pure TS, no runtime deps — so this module stays importable from the metal
+// agent, which reuses `snapshotSqlite` for its host-side capture (SHO-710).
+import { classifyExportFailure, type ExportFailureBody } from './export-failure'
 
 /** The project database. Snapshotted, never copied. */
 export const SQLITE_DB_REL = 'prisma/dev.db'
@@ -281,9 +284,12 @@ export class SqliteSnapshotError extends Error {
  *
  * A pure function so the decision is testable without a server or a database.
  */
-export function dataExportFailure(err: unknown): {
+export function dataExportFailure(
+  err: unknown,
+  opts: { freeBytes?: number | null } = {},
+): {
   status: 422 | 500
-  body: { error: string; code: string; attempts?: Array<{ reader: string; message: string }> }
+  body: ExportFailureBody & { attempts?: Array<{ reader: string; message: string }> }
 } {
   const e = err as { code?: unknown; message?: unknown; attempts?: unknown }
   const message = String(e?.message ?? err ?? 'export failed')
@@ -301,9 +307,12 @@ export function dataExportFailure(err: unknown): {
       body: { error: message, code: 'sqlite_snapshot_failed', ...(attempts.length ? { attempts } : {}) },
     }
   }
+  // The BODY is shared with `/pool/export` and `/pool/export-repo` so all three
+  // routes name a full disk `disk_full` with the spool's free bytes (SHO-710)
+  // instead of each inventing its own vocabulary; only the status is decided here.
   return {
     status: 500,
-    body: { error: message, code: typeof e?.code === 'string' ? e.code : 'export_failed' },
+    body: classifyExportFailure(err, { fallbackCode: 'export_failed', freeBytes: opts.freeBytes ?? null }),
   }
 }
 

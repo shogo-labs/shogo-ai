@@ -155,6 +155,35 @@ export function spoolPath(name: string, workspaceDir?: string): string {
 }
 
 /**
+ * Free bytes on the filesystem that holds the spool, or -1 when it cannot be
+ * read.
+ *
+ * This is the number an operator needs when an export fails with `ENOSPC`: the
+ * message alone cannot tell a guest that is out of disk from one whose spool
+ * landed somewhere unexpected (SHO-710).
+ */
+export function spoolFreeBytes(dir: string = spoolDir()): number {
+  try {
+    const st = statfsSync(dir) as unknown as { bavail: number; bsize: number }
+    return Math.max(0, Number(st.bavail) * Number(st.bsize))
+  } catch {
+    return -1
+  }
+}
+
+/** Used/total bytes of the spool's filesystem, in the shape the grow client wants. */
+export function spoolUsage(dir: string = spoolDir()): { usedBytes: number; totalBytes: number } {
+  try {
+    const st = statfsSync(dir) as unknown as { blocks: number; bfree: number; bsize: number }
+    const totalBytes = Math.max(0, Number(st.blocks) * Number(st.bsize))
+    const freeBytes = Math.max(0, Number(st.bfree) * Number(st.bsize))
+    return { usedBytes: totalBytes - freeBytes, totalBytes }
+  } catch {
+    return { usedBytes: 0, totalBytes: 0 }
+  }
+}
+
+/**
  * Delete spool entries whose name starts with `prefix`.
  *
  * A `mkdtemp` scratch directory is not a file that expires on its own: a publish
