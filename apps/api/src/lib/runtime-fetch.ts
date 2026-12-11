@@ -29,11 +29,13 @@
  */
 
 import { metrics } from '@opentelemetry/api'
+// The dedicated subpath, not the barrel: this module is imported by proxy
+// routes that tests mock heavily, and the barrel pulls in half the runtime.
 import {
   RUNTIME_FOR_HEADER,
   RUNTIME_MISROUTED_CODE,
   RUNTIME_MISROUTED_STATUS,
-} from '@shogo/shared-runtime'
+} from '@shogo/shared-runtime/runtime-identity'
 
 const meter = metrics.getMeter('shogo-api')
 

@@ -16,7 +16,7 @@ import {
   RUNTIME_FOR_HEADER,
   RUNTIME_MISROUTED_CODE,
   RUNTIME_MISROUTED_STATUS,
-} from '@shogo/shared-runtime'
+} from '@shogo/shared-runtime/runtime-identity'
 import {
   RuntimeMisroutedError,
   judgeRuntimeResponse,
