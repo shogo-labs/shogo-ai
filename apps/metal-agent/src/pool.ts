@@ -37,6 +37,7 @@ import { FirecrackerVMManager, readSerialTail, serialLastLine, type FcVmHandle, 
 import { headroomPctFor, planEvictions, type EvictionCandidate } from './gc-policy'
 import { hostMemory } from './host-memory'
 import { hostKsm, type KsmCounters } from './host-ksm'
+import { classifyRecycleFailure, type RecycleAbortClass } from './recycle-classify'
 import { LiveRegistry, pidAlive, type MemberDataState } from './live-registry'
 import type { BunFile } from 'bun'
 import { archiveBodySize, type ArchiveBody } from './archive-body'
@@ -248,6 +249,28 @@ export class ExportTooLargeError extends Error {
   }
 }
 
+/** The 413 `/pool/export-home` answers with: WHICH ceiling tripped, and by how much. */
+export interface HomeExportTooLarge {
+  /** `home_too_many_entries` | `home_raw_too_large` | `home_packed_too_large` (or `home_too_large` from an older guest). */
+  code: string
+  bytes?: number
+  limit?: number
+}
+
+/**
+ * Read the guest's 413 body. An older guest answered `{ error }` with no code,
+ * so an unparseable body still yields a classifiable reason instead of turning a
+ * named ceiling back into a bare "too large" (SHO-711).
+ */
+export async function readHomeTooLarge(res: Response): Promise<HomeExportTooLarge> {
+  const body = (await res.json().catch(() => null)) as { code?: unknown; bytes?: unknown; limit?: unknown } | null
+  return {
+    code: typeof body?.code === 'string' ? body.code : 'home_too_large',
+    ...(typeof body?.bytes === 'number' ? { bytes: body.bytes } : {}),
+    ...(typeof body?.limit === 'number' ? { limit: body.limit } : {}),
+  }
+}
+
 /**
  * A fetch deadline that can also be tripped by hand.
  *
@@ -297,6 +320,45 @@ export const ROTATE_RETRY_MS = 10 * 60_000
  * once, so it does not depend on anyone reading these retries.
  */
 export const ROTATE_BLOCKED_RETRY_MS = 6 * 60 * 60_000
+
+/**
+ * The recycle steps whose repeated, identical failure means rotation can never
+ * complete: they are the backup rotation needs before it may drop the snapshot.
+ * A `lock`/`idle`/`resume` abort is not a dead end — the backup never ran, so
+ * there is nothing to conclude from it (see `rotateStale`).
+ */
+const ROTATION_BACKUP_STEPS = new Set([
+  'foreign_members',
+  'members',
+  'checkpoint',
+  'repo',
+  'data',
+  'home',
+  'published-data',
+  'stop-tasks',
+  'source',
+])
+
+/**
+ * How many rotations may abort on the SAME step with the SAME detail before the
+ * dead end is declared. At the {@link ROTATE_RETRY_MS} cadence that is ~50
+ * minutes: long enough to ride out a transient guest or store outage, short
+ * enough that a step which will never succeed stops burning a full backup every
+ * ten minutes — 82 stuck VMs at 292 aborts/h were all on this path.
+ */
+const ROTATION_FAILURE_STREAK = 6
+
+/**
+ * Recorded when a VM with no parent etag (create-only) hits an existing durable
+ * repo it may not overwrite. Nothing promotes it — its history began on this
+ * boot, so superseding would discard the durable history it never contained —
+ * and left alone the conflict repeats on every sweep and every rotation, adding
+ * a fresh `conflict/` copy each time: 2,286 `etag=none` refusals in 24 h from 15
+ * runtimes, forever (SHO-711). Marking it untrusted routes it into the SHO-442
+ * reconcile heal, which re-attaches the live history to the durable repo and
+ * makes it a normal writer again.
+ */
+const CREATE_ONLY_REPO_CONFLICT = 'create-only VM found an existing durable repo (etag=none)'
 
 const REPO_EXPORT_MAX_BACKOFF_MS = 30 * 60_000
 const REPO_EXPORT_MIN_BACKOFF_MS = 60_000
@@ -1126,6 +1188,20 @@ export interface AssignedVm {
   repoCorruptFailure?: { code: string; message: string; since: number; attempts: number; retryAt: number }
   /** Rollout rotation waits until then after an aborted attempt. Persisted (SHO-584). */
   rotateRetryAt?: number
+  /**
+   * The rotation dead end in progress: the same backup step failing the same
+   * way on every attempt. Rotation cannot complete while one step never
+   * succeeds, so after a handful of identical failures `rotateStale` blocks it
+   * like the two named cases (SHO-541, SHO-584) instead of retrying every ten
+   * minutes forever. Any different failure restarts the count; a completed
+   * rotation clears it. Persisted so an adopt does not restart the streak.
+   *
+   * The streak is keyed on `step + class`, NOT on the detail: a detail carries
+   * per-attempt values (a quarantine key, a byte count, an HTTP body), so
+   * keying on it meant two aborts of the same dead end never matched and six
+   * attempts were never reached (SHO-711).
+   */
+  rotationFailure?: { step: string; class: RecycleAbortClass; detail: string; since: number; attempts: number }
   /** Rotation has given up on this VM's rootfs, and why. Persisted (SHO-584). */
   rotationBlocked?: { reason: string; since: number }
 }
@@ -1174,6 +1250,14 @@ export interface RecycleReport {
   forced: boolean
   aborted: boolean
   steps: RecycleStep[]
+  /**
+   * The first step that really failed, as opposed to the `skipped:` entries a
+   * non-forced pass records for everything after it. `steps` mixes the two, so
+   * `steps.every((s) => s.step === 'data')` is never true once the guest also
+   * reports `stop-tasks`/`source` — which is why the SHO-541 block-on-an-
+   * unsnappable-database gate never fired (see `rotateStale`).
+   */
+  firstFailure?: RecycleStep
   destroyed?: { stoppedVm: boolean; removedLocal: boolean; removedDurable: boolean }
   /**
    * Things that happened because this recycle ran and that the caller should
@@ -2310,6 +2394,7 @@ export class MetalWarmPool {
         repoCorruptFailure: e.repoCorruptFailure,
         rotateRetryAt: e.rotateRetryAt,
         rotationBlocked: e.rotationBlocked,
+        rotationFailure: e.rotationFailure,
         refuseCount: e.refuseCount,
         refusedSince: e.refusedSince,
         refuseRetryAt: e.refuseRetryAt,
@@ -2465,6 +2550,7 @@ export class MetalWarmPool {
       repoCorruptFailure: a.repoCorruptFailure,
       rotateRetryAt: a.rotateRetryAt,
       rotationBlocked: a.rotationBlocked,
+      rotationFailure: a.rotationFailure,
       refuseCount: a.refuseCount,
       refusedSince: a.refusedSince,
       refuseRetryAt: a.refuseRetryAt,
@@ -4677,11 +4763,16 @@ export class MetalWarmPool {
         if (!a.repoParentEtag && !a.repoLinked && (await this.promoteUnlinkedRepo(a, bytes, rootCommitAt))) {
           return 'written'
         }
+        // Create-only against a durable repo promotion would not supersede: route
+        // it into the SHO-442 heal instead of refusing on every attempt forever
+        // (see CREATE_ONLY_REPO_CONFLICT).
+        if (!a.repoParentEtag) this.distrustRepo(a, CREATE_ONLY_REPO_CONFLICT)
         metrics.inc(M.repoConflict)
         if (outcome.quarantineKey) a.repoQuarantineKey = outcome.quarantineKey
         console.error(
           `[pool] REFUSED to overwrite repo.git.tar.gz for ${a.projectId} — lineage ` +
-            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.`,
+            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.` +
+            (a.repoUntrustedReason ? ' Marked untrusted; the reconcile heal will re-attach it.' : ''),
         )
         return outcome.quarantineKey ? 'quarantined' : 'lost'
       case 'refused':
@@ -4928,10 +5019,14 @@ export class MetalWarmPool {
         if (!a.repoParentEtag && !a.repoLinked && (await this.promoteUnlinkedManifest(a, manifest))) {
           return 'written'
         }
+        // See storeRepoBytes: a create-only VM against an existing durable repo is
+        // routed into the SHO-442 reconcile heal, not refused forever.
+        if (!a.repoParentEtag) this.distrustRepo(a, CREATE_ONLY_REPO_CONFLICT)
         metrics.inc(M.repoManifestConflict)
         console.error(
           `[pool] REFUSED to overwrite repo manifest for ${a.projectId} — lineage ` +
-            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.`,
+            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.` +
+            (a.repoUntrustedReason ? ' Marked untrusted; the reconcile heal will re-attach it.' : ''),
         )
         return outcome.quarantineKey ? 'quarantined' : 'lost'
       case 'refused':
@@ -6035,7 +6130,13 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     token?: string,
     knownTag?: string,
-  ): Promise<{ body: ArchiveBody; tag: string | null } | 'unchanged' | 'unsupported' | 'too-large' | null> {
+  ): Promise<
+    | { body: ArchiveBody; tag: string | null }
+    | { tooLarge: HomeExportTooLarge }
+    | 'unchanged'
+    | 'unsupported'
+    | null
+  > {
     const mem = memProbe.begin('spool:home', handle.id)
     let bytes = 0
     try {
@@ -6050,7 +6151,7 @@ export class MetalWarmPool {
       if (res.status === 304) return 'unchanged'
       if (res.status === 204) return null
       if (res.status === 404) return 'unsupported'
-      if (res.status === 413) return 'too-large'
+      if (res.status === 413) return { tooLarge: await readHomeTooLarge(res) }
       if (!res.ok) throw new Error(`/pool/export-home failed (${res.status}): ${await res.text()}`)
       memProbe.held(mem, Number(res.headers.get('content-length')) || 0)
       const body = await this.spoolExport(res, handle, 'home', `home ${handle.id}`)
@@ -6106,12 +6207,20 @@ export class MetalWarmPool {
       console.log(`[pool] guest for ${a.projectId} does not persist its home directory (no endpoint or no key)`)
       return false
     }
-    if (exported === 'too-large') {
+    if (exported && typeof exported === 'object' && 'tooLarge' in exported) {
+      // Name the ceiling and the numbers. The rotation abort used to say only
+      // "home directory is over the guest's export limit", which is true of all
+      // three ceilings and could not be acted on (SHO-711).
+      const over = exported.tooLarge
+      const where =
+        `${over.code}` +
+        (over.bytes !== undefined ? ` (${over.bytes} bytes)` : '') +
+        (over.limit !== undefined ? ` over the ${over.limit}-byte limit` : '')
       metrics.inc(M.homeTooLarge)
-      console.error(`[pool] home directory for ${a.projectId} is over the guest's limit — NOT persisted`)
+      console.error(`[pool] home directory for ${a.projectId} is ${where} — NOT persisted`)
       // A final export that did not persist fails the step: the cold boot would
       // hydrate an older home than the one this VM holds (SHO-584).
-      if (opts.final) throw new Error("home directory is over the guest's export limit")
+      if (opts.final) throw new Error(`home directory is over the guest's export limit (${where})`)
       return false
     }
     if (!exported) return false
@@ -8051,17 +8160,29 @@ export class MetalWarmPool {
         if (r.aborted) {
           const failed = r.steps.filter((s) => !s.ok)
           const detail = failed.map((s) => `${s.step}: ${s.detail ?? 'failed'}`).join('; ') || 'no step failed'
+          // `steps` mixes real failures with the `skipped: <step> failed` entries
+          // a non-forced pass records for everything after the first one, so the
+          // named cases below classify on `firstFailure` — the one step that
+          // actually failed (SHO-541's gate was `failed.every((s) => s.step ===
+          // 'data')`, which no rotation attempt can ever satisfy because `source`
+          // always follows `data`).
+          const first = r.firstFailure
           // A database nobody can snapshot is not going to become snapshot-able
           // by retrying, and rotating anyway would replace it with whatever the
           // durable archive happens to hold. Name the state it is stuck in, alert
           // once, and stop burning a 1.7 GB source export every ten minutes on a
           // rotation that cannot succeed (SHO-541: four days of exactly that).
-          const dataOnly = failed.length > 0 && failed.every((s) => s.step === 'data') && !!a.dataSnapshotFailure
+          const dataOnly = first?.step === 'data' && !!a.dataSnapshotFailure
           // A corrupt `.git` is the same shape of dead end as an un-snapshottable
           // database: no retry repairs it, and every attempt runs the backup (and
           // used to re-quarantine the source) before aborting. Block it for the
           // same six hours instead of every ten minutes (SHO-584).
           const repoCorrupt = !!a.repoCorruptFailure && failed.some((s) => s.step === 'repo')
+          // Everything else that fails the same way, forever. 82 of 82 stuck VMs
+          // were on this path: a step that never succeeds means the rotation can
+          // never complete, so retrying it every ten minutes is the dead loop, not
+          // a recovery (SHO-541's hatch returned nothing in 24 h for this reason).
+          const streak = first && ROTATION_BACKUP_STEPS.has(first.step) ? this.noteRotationFailure(a, first, now) : undefined
           if (dataOnly || repoCorrupt) {
             this.markRotationBlocked(
               a,
@@ -8076,6 +8197,18 @@ export class MetalWarmPool {
             console.warn(
               `[pool] rollout rotation of ${a.projectId} BLOCKED (${detail}); ` +
                 `retrying in ${ROTATE_BLOCKED_RETRY_MS / 3_600_000}h`,
+            )
+          } else if (streak && streak.attempts >= ROTATION_FAILURE_STREAK) {
+            this.markRotationBlocked(
+              a,
+              `its ${first!.step} backup fails the same way every time (${streak.class}: ${first!.detail}), so ` +
+                `rotation never completes; the VM stays on its current runtime`,
+            )
+            a.rotateRetryAt = now + ROTATE_BLOCKED_RETRY_MS
+            this.writeLive(a)
+            console.warn(
+              `[pool] rollout rotation of ${a.projectId} BLOCKED after ${streak.attempts} ${streak.class} ` +
+                `failures of the ${first!.step} step (${detail}); retrying in ${ROTATE_BLOCKED_RETRY_MS / 3_600_000}h`,
             )
           } else {
             a.rotateRetryAt = now + ROTATE_RETRY_MS
@@ -8096,6 +8229,8 @@ export class MetalWarmPool {
       this.staleSince.delete(a.projectId)
       a.rotateRetryAt = undefined
       a.rotationBlocked = undefined
+      // A rotation that completed proves the dead end (if there was one) is gone.
+      a.rotationFailure = undefined
       this.writeLive(a)
       metrics.inc(M.rolloutRotated)
       ;(alwaysOn ? out.alwaysOn : out.retired).push(a.projectId)
@@ -8124,6 +8259,36 @@ export class MetalWarmPool {
   // registry entry), not in maps: a restart used to reset them to "retry now",
   // which is why a rotation that could never succeed retried on every deploy —
   // ~12 times a day (SHO-584).
+
+  /**
+   * Track the rotation dead end in progress: the same backup step failing for
+   * the same reason on consecutive attempts. `attempts` is what `rotateStale`
+   * escalates on; anything else (a different step, or a different reason CLASS)
+   * restarts the count at 1, because that is a different problem, not the same
+   * one getting worse.
+   *
+   * Class, not detail (SHO-711): the details that carried the dead loop all
+   * changed every attempt — `home archive is <N> bytes…`, a quarantine key, an
+   * HTTP body — so a detail-keyed streak restarted at 1 forever.
+   */
+  private noteRotationFailure(
+    a: AssignedVm,
+    first: RecycleStep,
+    now: number,
+  ): NonNullable<AssignedVm['rotationFailure']> {
+    const detail = first.detail ?? 'failed'
+    const cls = classifyRecycleFailure(first)
+    const prev = a.rotationFailure
+    // An entry persisted before this field existed (a deploy adopted the VM)
+    // classifies from its own recorded detail, so the streak survives the
+    // upgrade instead of silently restarting at 1 (SHO-711).
+    const prevClass = prev ? (prev.class ?? classifyRecycleFailure(prev)) : undefined
+    a.rotationFailure =
+      prev && prev.step === first.step && prevClass === cls
+        ? { ...prev, class: cls, detail, attempts: prev.attempts + 1 }
+        : { step: first.step, class: cls, detail, since: now, attempts: 1 }
+    return a.rotationFailure
+  }
 
   /**
    * Record — and report once — that a VM cannot leave a superseded rootfs.
@@ -9692,13 +9857,18 @@ export class MetalWarmPool {
     opts: RecycleOpts = {},
   ): Promise<RecycleReport> {
     if (this.openFlight.has(runtimeKey) || this.suspendFlight.has(runtimeKey)) {
+      const steps: RecycleStep[] = [{ step: 'lock', ok: false, detail: 'an open or suspend is in flight; retry shortly' }]
+      // Counted and classified like every other abort (SHO-711 AC5): this one is
+      // transient, but it is still an abort, and leaving it out is how a class
+      // looks rare when it is only unmeasured.
+      this.noteRecycleAbort(runtimeKey, steps)
       return {
         runtimeKey,
         state: this.getProjectStatus(runtimeKey).state,
         resumed: false,
         forced: !!opts.force,
         aborted: true,
-        steps: [{ step: 'lock', ok: false, detail: 'an open or suspend is in flight; retry shortly' }],
+        steps,
       }
     }
     return this.recycleFlight.run(runtimeKey, () => this.recycleInner(runtimeKey, opts))
@@ -9750,6 +9920,7 @@ export class MetalWarmPool {
             ? `${a.activeTurns ?? 0} agent turn(s) in flight`
             : `${a.activeStreams ?? 0} agent turn(s) in flight`,
         })
+        this.noteRecycleAbort(runtimeKey, steps)
         return report(true)
       }
     }
@@ -9766,20 +9937,23 @@ export class MetalWarmPool {
         }
       } catch (err: any) {
         steps.push({ step: 'resume', ok: false, detail: err?.message ?? String(err) })
-        if (!force) return report(true)
+        if (!force) {
+          this.noteRecycleAbort(runtimeKey, steps)
+          return report(true)
+        }
       }
     }
 
     if (a) {
-      const ok = await this.backupForRecycle(a, steps, {
+      const backup = await this.backupForRecycle(a, steps, {
         stopBackgroundTasks: opts.stopBackgroundTasks,
         reason: opts.reason,
         noteTmp,
         force,
       })
-      if (!ok && !force) {
-        console.error(`[pool] recycle ${runtimeKey} ABORTED — a backup step failed; nothing removed`)
-        return report(true, { resumed })
+      if (!backup.ok && !force) {
+        this.noteRecycleAbort(runtimeKey, steps, backup.firstFailure)
+        return report(true, { resumed, ...(backup.firstFailure ? { firstFailure: backup.firstFailure } : {}) })
       }
     }
 
@@ -9787,6 +9961,26 @@ export class MetalWarmPool {
     steps.push({ step: 'destroy', ok: true, detail: JSON.stringify(destroyed) })
     console.log(`[pool] recycled ${runtimeKey} (force=${force}): ${JSON.stringify(steps)}`)
     return report(false, { resumed, destroyed })
+  }
+
+  /**
+   * Name why a recycle aborted: one line with a machine-readable class and the
+   * step, plus the labelled counter (`metal_recycle_aborted_total{class}`), so
+   * the abort/success ratio is measurable per cause after a deploy (SHO-711).
+   *
+   * Before this the only line was `ABORTED — a backup step failed`, 8,768 of
+   * them in 24 h, and none said which of the five fail-closed causes it was;
+   * the guest's `[pool/export-home] refused:` line never reaches SigNoz at all
+   * (0 rows in 7 days), so a 413 was invisible fleet-wide.
+   */
+  private noteRecycleAbort(runtimeKey: string, steps: RecycleStep[], first?: RecycleStep): void {
+    const failed = first ?? steps.find((s) => !s.ok)
+    const cls: RecycleAbortClass = failed ? classifyRecycleFailure(failed) : 'other'
+    const detail = (failed?.detail ?? 'no step failed').replace(/\s+/g, ' ').slice(0, 200)
+    metrics.inc(`${M.recycleAborted}{class="${cls}"}`)
+    console.error(
+      `[pool] recycle ${runtimeKey} ABORTED class=${cls} step=${failed?.step ?? 'none'} — ${detail}; nothing removed`,
+    )
   }
 
   /**
@@ -9810,12 +10004,15 @@ export class MetalWarmPool {
        */
       force?: boolean
     } = {},
-  ): Promise<boolean> {
+  ): Promise<{ ok: boolean; firstFailure?: RecycleStep }> {
     // The first step that failed. Once set, a non-forced pass records every
     // remaining step as skipped and does no more work: after the repo export
     // failed on a corrupt `.git`, running data → home → source anyway is how one
     // VM re-quarantined 525 MB every ten minutes for six days (SHO-584).
     let failed: string | null = null
+    // The step object for that first REAL failure — never one of the `skipped:`
+    // entries below, which is the distinction `rotateStale` classifies on.
+    let firstFailure: RecycleStep | undefined
     const run = async (step: string, fn: () => Promise<string | null>) => {
       if (failed && !opts.force) {
         steps.push({ step, ok: false, detail: `skipped: ${failed} failed` })
@@ -9823,11 +10020,19 @@ export class MetalWarmPool {
       }
       try {
         const problem = await fn()
-        steps.push(problem ? { step, ok: false, detail: problem } : { step, ok: true })
-        if (problem && !failed) failed = step
+        const rec: RecycleStep = problem ? { step, ok: false, detail: problem } : { step, ok: true }
+        steps.push(rec)
+        if (problem && !failed) {
+          failed = step
+          firstFailure = rec
+        }
       } catch (err: any) {
-        steps.push({ step, ok: false, detail: err?.message ?? String(err) })
-        if (!failed) failed = step
+        const rec: RecycleStep = { step, ok: false, detail: err?.message ?? String(err) }
+        steps.push(rec)
+        if (!failed) {
+          failed = step
+          firstFailure = rec
+        }
       }
     }
     const isWorkspace = a.projectId.startsWith('ws:')
@@ -9855,6 +10060,13 @@ export class MetalWarmPool {
 
     await run('repo', async () => {
       if (a.repoHydratePending) return null
+      // A published runtime never commits, and its source is the project's
+      // read-only copy: there is nothing of its own to make durable. Writing one
+      // anyway is what made these VMs conflict on every rotation — 1,573 of the
+      // 2,286 `etag=none` refusals in 24 h were `published:*` keys (SHO-711).
+      // `saveRepoInner` has always returned early for this class; this path did
+      // not, so it was the only writer left.
+      if (publishedSourceId(a.projectId)) return null
       if (this.repoLineageOf(a).kind === 'untrusted') {
         // A cold boot restores the durable copy, so this is still a failed step
         // (a non-forced recycle aborts). But the work must exist somewhere: the
@@ -9886,7 +10098,11 @@ export class MetalWarmPool {
         })
       await exportRepo()
       if (out === undefined) await exportRepo()
-      return out === 'written' || out === 'empty' ? null : `repo ${out}`
+      // The lineage is in the detail so a refusal is classifiable without a
+      // second log line: `repo quarantined (etag=none)` is a create-only VM
+      // against an existing durable repo (healable), `repo quarantined
+      // (etag=<sha>)` is a real mismatch (possible split brain).
+      return out === 'written' || out === 'empty' ? null : `repo ${out} (etag=${a.repoParentEtag ?? 'none'})`
     })
 
     await run('data', async () => {
@@ -9909,7 +10125,10 @@ export class MetalWarmPool {
       // the only option that cannot lose writes; `rotateStale` turns this into
       // `stale_rootfs_blocked` with the SQLite error on the VM's status.
       if (a.dataSnapshotFailure) {
-        return `database not persisted — ${a.dataSnapshotFailure.message}`
+        // The class is in the detail: a database nobody can snapshot and one
+        // whose lineage is unproven are different failures with different fixes,
+        // and the abort log has to tell them apart (SHO-711).
+        return `database not persisted (snapshot failed) — ${a.dataSnapshotFailure.message}`
       }
       if (saveError) throw saveError
       const untrusted = isWorkspace
@@ -9919,7 +10138,7 @@ export class MetalWarmPool {
         : a.dataUntrustedReason
           ? [a.dataUntrustedReason]
           : []
-      return untrusted.length ? `database not persisted — ${untrusted.join('; ')}` : null
+      return untrusted.length ? `database not persisted (untrusted) — ${untrusted.join('; ')}` : null
     })
 
     if (homeStateEligible(a.publishedSubdomain)) {
@@ -9968,7 +10187,7 @@ export class MetalWarmPool {
       return out === 'written' || out === 'empty' ? null : `source ${out}`
     })
 
-    return steps.every((s) => s.ok)
+    return { ok: steps.every((s) => s.ok), ...(firstFailure ? { firstFailure } : {}) }
   }
 
   /**

@@ -160,6 +160,7 @@ import {
 import {
   archiveNeedsSidecarClear,
   clearSqliteSidecars,
+  dataExportFailure,
   packWritableState,
   writableStateTag,
   WRITABLE_STATE_PATHS,
@@ -4204,14 +4205,14 @@ app.post('/pool/export-data', async (c) => {
     // restores as a healthy-looking database with wrong contents, which is
     // worse than no new backup at all (the last good archive stays intact).
     //
-    // A snapshot failure carries a NAMED code so the host can tell a database
-    // it cannot read from a guest that is merely unhappy: it records the code
-    // on the VM, alerts once, and backs the retry off to hours instead of
+    // The status carries the decision. A snapshot failure is PERMANENT — the
+    // database needs a fixed guest or a human — so it answers 422 with its named
+    // code and what each reader said; anything else is a 500. The host reads the
+    // code out of the body either way and backs the retry off to hours instead of
     // re-exporting a backup that keeps failing every few minutes (SHO-541).
-    // Everything else stays a plain 500.
-    const code = typeof err?.code === 'string' ? err.code : 'export_failed'
-    console.error(`[pool/export-data] failed (${code}):`, err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed', code }, 500)
+    const failure = dataExportFailure(err)
+    console.error(`[pool/export-data] failed (${failure.body.code}):`, err?.message ?? err)
+    return c.json(failure.body, failure.status)
   } finally {
     await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
   }
@@ -4300,8 +4301,13 @@ app.post('/pool/checkpoint-commit', async (c) => {
   try {
     const result = await gitSyncInstance.checkpoint()
     console.log(
-      `[pool/checkpoint-commit] ${result.committed ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}` : 'working tree already committed'}` +
-        `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
+      `[pool/checkpoint-commit] ${
+        result.skipped
+          ? `skipped (${result.skipped})`
+          : result.committed
+            ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}`
+            : 'working tree already committed'
+      }` + `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
     )
     return c.json({ ok: true, ...result, ...(tmp ? { tmp } : {}) })
   } catch (err: any) {

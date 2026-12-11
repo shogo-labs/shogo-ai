@@ -28,9 +28,15 @@ import { workspaceS3 } from './workspace-archive'
 
 /**
  * Hard ceiling on an encrypted home archive. Matches the guest's packed limit
- * (16 MiB) plus header room; anything larger could not be handed back anyway.
+ * (64 MiB) plus header room; anything larger could not be handed back anyway.
+ *
+ * Must move with `HOME_STATE_MAX_PACKED_BYTES` in
+ * `packages/agent-runtime/src/home-state.ts` — a host cap below the guest's
+ * silently refuses bytes the guest was willing to produce, which is how the old
+ * 16 MiB pair aborted 25–29 workspaces an hour (SHO-711). A test in
+ * `pool-home-caps.test.ts` asserts the two agree.
  */
-export const HOME_STATE_MAX_BYTES = 16 * 1024 * 1024 + 1024
+export const HOME_STATE_MAX_BYTES = 64 * 1024 * 1024 + 1024
 
 const CONTENT_TYPE = 'application/octet-stream'
 

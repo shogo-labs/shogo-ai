@@ -373,6 +373,24 @@ describe('retire on a superseded image', () => {
         detail: 'database not persisted — Could not snapshot the project database: database disk image is malformed',
       }
 
+      /**
+       * The shape a REAL aborted rotation reports: `firstFailure` is the one step
+       * that failed, and every step after it is a `skipped:` entry (a non-forced
+       * recycle stops at the first failure, SHO-584). Stubbing only the failed
+       * step is what hid the fact that `failed.every((s) => s.step === 'data')`
+       * could never be true.
+       */
+      function aborted(first: { step: string; detail: string }, rest: string[]): any {
+        return {
+          aborted: true,
+          firstFailure: { ...first, ok: false },
+          steps: [
+            { ...first, ok: false },
+            ...rest.map((step) => ({ step, ok: false, detail: `skipped: ${first.step} failed` })),
+          ],
+        }
+      }
+
       /** A VM on a replaced image whose export keeps failing, with `recycle` stubbed. */
       async function withFailingSnapshot(extra: Record<string, unknown> = {}) {
         const { pool, vm } = await onReplacedImage()
@@ -390,7 +408,7 @@ describe('retire on a superseded image', () => {
         let calls = 0
         ;(pool as any).recycle = async () => {
           calls++
-          return { aborted: true, steps: [SNAPSHOT_FAILURE] }
+          return aborted(SNAPSHOT_FAILURE, ['stop-tasks', 'source'])
         }
         return { pool, vm, t0, calls: () => calls }
       }
@@ -426,7 +444,7 @@ describe('retire on a superseded image', () => {
         expect(pool.getAssigned('p1')).toBeDefined()
       }, 30_000)
 
-      test('a failure that is not only the database still retries on the short cadence', async () => {
+      test('a failure that is not the database is not the database block', async () => {
         const { pool, vm } = await onReplacedImage()
         const t0 = Date.now()
         vm.lastRealActivityAt = t0 - 20 * MIN
@@ -436,10 +454,10 @@ describe('retire on a superseded image', () => {
         let attempts = 0
         ;(pool as any).recycle = async () => {
           attempts++
-          return {
-            aborted: true,
-            steps: [SNAPSHOT_FAILURE, { step: 'source', ok: false, detail: 'S3 503' }],
-          }
+          // This pass got PAST `data` and died on the source backup: the block is
+          // permanent only for the step that cannot ever succeed, so a sticky
+          // `dataSnapshotFailure` from an earlier streak must not trigger it.
+          return aborted({ step: 'source', detail: 'S3 503' }, ['checkpoint'])
         }
 
         for (let i = 0; i < 4; i++) await pool.rotateStale(t0 + i * ROTATE_RETRY_MS)
@@ -447,6 +465,35 @@ describe('retire on a superseded image', () => {
         expect(pool.getAssigned('p1')).toBeDefined()
         // A source backup can come good, so this is not the blocked state.
         expect(pool.getProjectStatus('p1').rotationBlocked).toBeUndefined()
+      }, 30_000)
+
+      /**
+       * The one that would have caught the dead loop. Everything above stubs
+       * `recycle`, and a stub that hands back a step list with nothing but
+       * `data` in it is exactly the shape production never produces — `source`
+       * always follows, so the real report is `[data, stop-tasks(skipped),
+       * source(skipped)]` and the old `every(...)` gate was never true. This runs
+       * the REAL recycle against a guest whose database cannot be snapshotted.
+       */
+      test('blocks through the REAL recycle, not a stubbed step list', async () => {
+        const { r, pool, vm } = await onReplacedImage()
+        const t0 = Date.now()
+        vm.lastRealActivityAt = t0 - 20 * MIN
+        const guest = r.host.guestFor(vm.handle)!
+        guest.dataExportFailure = { message: 'database disk image is malformed' }
+
+        const before = metrics.getCounter(M.rotationBlocked)
+        await pool.rotateStale(t0)
+
+        const blocked = pool.getProjectStatus('p1').rotationBlocked
+        expect(blocked?.code).toBe('stale_rootfs_blocked')
+        expect(blocked?.reason).toMatch(/database disk image is malformed/)
+        expect(metrics.getCounter(M.rotationBlocked) - before).toBe(1)
+        // The guest really was asked, and the source export never ran: the loop
+        // that burned 1.7 GB every ten minutes is what this stops.
+        expect(guest.calls).toContain('/pool/export-data')
+        expect(guest.calls).not.toContain('/pool/stop-background-tasks')
+        expect(pool.getAssigned('p1')).toBeDefined()
       }, 30_000)
     })
 

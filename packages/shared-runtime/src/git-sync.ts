@@ -71,7 +71,7 @@ import {
 import { spawn } from './child-process'
 import { excludePathspecs } from './git-pathspec'
 import { findReservedPaths } from './git-reserved-names'
-import { isRepairInProgress, prepareCheckpointRepo } from './shogo-state-paths'
+import { isGitRepo, isRepairInProgress, prepareCheckpointRepo } from './shogo-state-paths'
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -202,6 +202,14 @@ export interface CheckpointResult {
   sha: string
   /** How many paths the commit carried. */
   files: number
+  /**
+   * Why nothing was committed, when that is a fact about the root rather than
+   * about the tree. `'no-repo'`: the workspace has no `.git`, so there is no
+   * commit to make and nothing to lose — `git add` there exits 128
+   * (`fatal: not a git repository`) and used to fail the whole checkpoint,
+   * 252 times in 24 h on two roots that are not repos by design.
+   */
+  skipped?: 'no-repo'
 }
 
 /** What `onPark` is told when the sync gives up retrying for a while. */
@@ -481,8 +489,8 @@ export class GitWorkspaceSync {
     if (isRepairInProgress(this.cfg.workspaceDir)) {
       throw new Error('checkpoint repo is being repaired')
     }
-    const { hasChanges, sha, files } = await this.commitWorkingTree(commitEnv, { countFiles: true })
-    return { committed: hasChanges, sha, files }
+    const { hasChanges, sha, files, skipped } = await this.commitWorkingTree(commitEnv, { countFiles: true })
+    return { committed: hasChanges, sha, files, ...(skipped ? { skipped } : {}) }
   }
 
   /**
@@ -573,8 +581,20 @@ export class GitWorkspaceSync {
   private async commitWorkingTree(
     commitEnv: NodeJS.ProcessEnv,
     opts: { countFiles?: boolean } = {},
-  ): Promise<{ hasChanges: boolean; sha: string; files: number }> {
+  ): Promise<{ hasChanges: boolean; sha: string; files: number; skipped?: 'no-repo' }> {
     const { logger, spawnGit, workspaceDir } = this.cfg
+
+    // A root with no `.git` is nothing to commit, not a backup failure. A
+    // merged-workspace runtime keeps its projects' repos in subfolders and the
+    // root itself is not a repo — `git add` there exits 128 with
+    // `fatal: not a git repository` and failed this checkpoint 252 times in 24 h
+    // on two such roots. Nothing is lost by skipping it: a root with no `.git`
+    // has no commits to preserve, and the `repo` step that follows a recycle
+    // still fails loudly if the source cannot be backed up.
+    if (!isGitRepo(workspaceDir)) {
+      logger.log(`[GitWorkspaceSync] ${workspaceDir} is not a git repository; nothing to commit`)
+      return { hasChanges: false, sha: '', files: 0, skipped: 'no-repo' }
+    }
 
     // Shogo's own runtime state (`.shogo/sessions.db`, `-wal`, logs, `.tmp/`,
     // `.shogo-cwd-*`) is never source. Ignore rules do not apply to a path that
