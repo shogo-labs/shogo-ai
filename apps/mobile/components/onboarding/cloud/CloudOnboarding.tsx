@@ -286,6 +286,7 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
   const carriedPrompt = (signupIntent?.prompt ?? '').trim()
   const carriedPlan = signupIntent?.plan
   const carriedTrial = signupIntent?.trial === true
+  const carriedOffer = signupIntent?.offer
   // A carried prompt skips the team step: the workspace already exists, and
   // invites live in Settings → People. The user came here to see their idea
   // built, not to name a workspace. Only skip it when the workspace really is
@@ -373,10 +374,11 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
       // Both copies, not just this browser's: the server clears (or narrows to
       // `{ plan, trial }`) the account's copy in `completeOnboarding` above.
       if (keepsPlanOffer && carriedPlan && createdSessionId.current) {
-        clearSignupIntent({ keep: ['plan', 'trial'] })
+        clearSignupIntent({ keep: ['plan', 'trial', 'offer'] })
         saveTrialOffer({
           plan: carriedPlan,
           trial: carriedTrial,
+          ...(carriedOffer ? { offer: carriedOffer } : {}),
           chatSessionId: createdSessionId.current,
         })
       } else {
@@ -401,6 +403,9 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
           params: {
             chatSessionId: createdSessionId.current,
             initialMessage: buildBuildBriefMessage(prompt),
+            // The build brief is the app's words, not the person's: their first
+            // typed message is what sends `Activated` (SHO-708).
+            initialMessageOrigin: 'auto',
           },
         } as any)
         return
@@ -417,10 +422,14 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
           ...carried,
           carried_plan: carriedPlan,
           carried_trial: carriedTrial,
+          ...(carriedOffer ? { carried_offer: carriedOffer } : {}),
         })
         router.replace({
           pathname: '/(app)/billing',
-          params: carriedTrial ? { trial: carriedPlan } : { checkout: carriedPlan },
+          // An offer link opens the offer's checkout, never the trial.
+          params: carriedOffer
+            ? { checkout: carriedPlan, offer: carriedOffer }
+            : carriedTrial ? { trial: carriedPlan } : { checkout: carriedPlan },
         } as any)
         return
       }
@@ -438,6 +447,7 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
   }, [
     analyticsContext,
     buildPrompt,
+    carriedOffer,
     carriedPlan,
     carriedPrompt,
     carriedTrial,

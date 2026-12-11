@@ -341,6 +341,7 @@ export async function checkoutAttributionMetadata(
         utmSource: true,
         utmCampaign: true,
         utmContent: true,
+        utmTerm: true,
         sourceTag: true,
       },
     })
@@ -361,8 +362,9 @@ export async function checkoutAttributionMetadata(
     if (row.posthogDistinctId) out.phDid = clipMetadataValue(row.posthogDistinctId)
     if (row.utmSource) out.utmSource = clipMetadataValue(row.utmSource)
     if (row.utmCampaign) out.utmCampaign = clipMetadataValue(row.utmCampaign)
-    // Which ad / landing-page arm inside a campaign (`w49_funnels` runs six).
+    // utm_content is the ad; utm_term is the landing-page arm inside a campaign.
     if (row.utmContent) out.utmContent = clipMetadataValue(row.utmContent)
+    if (row.utmTerm) out.utmTerm = clipMetadataValue(row.utmTerm)
     if (row.sourceTag) out.sourceTag = clipMetadataValue(row.sourceTag)
     return out
   } catch (error: any) {

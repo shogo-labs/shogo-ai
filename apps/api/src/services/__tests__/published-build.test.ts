@@ -52,6 +52,7 @@ function deps(overrides: Record<string, any> = {}) {
     createJob: async () => {},
     readJob: async () => ({ status: 'succeeded' as const, message: '{"containerimage.digest":"sha256:' + 'a'.repeat(64) + '"}' }),
     deleteJob: async () => {},
+    pushSecretExists: async () => true,
     sleep: async () => {},
     log: () => {},
     ...overrides,
@@ -561,7 +562,7 @@ describe('ensurePublishedImage on a Postgres environment', () => {
       {
         config: fakeConfig,
         findReusableImage: async () => ({ imageRef: pgRef, imageDigest: 'sha256:' + 'a'.repeat(64) }),
-        uploadArtifact: fakeArtifact, createJob: fakeJob, readJob: fakeRead, deleteJob: fakeDelete, sleep: fakeSleep, log: () => {},
+        uploadArtifact: fakeArtifact, createJob: fakeJob, readJob: fakeRead, deleteJob: fakeDelete, pushSecretExists: async () => true, sleep: fakeSleep, log: () => {},
       },
     )
     expect(result.ok).toBe(true)
@@ -581,6 +582,7 @@ describe('ensurePublishedImage on a Postgres environment', () => {
         createJob: async () => { calls.push('create') },
         readJob: fakeRead,
         deleteJob: fakeDelete,
+        pushSecretExists: async () => true,
         sleep: fakeSleep,
         log: () => {},
       },
@@ -603,6 +605,7 @@ describe('ensurePublishedImage on a Postgres environment', () => {
         createJob: async () => { calls.push('create') },
         readJob: fakeRead,
         deleteJob: fakeDelete,
+        pushSecretExists: async () => true,
         sleep: fakeSleep,
         log: () => {},
       },
@@ -633,6 +636,7 @@ describe('ensurePublishedImage on a Postgres environment', () => {
         },
         readJob: fakeRead,
         deleteJob: fakeDelete,
+        pushSecretExists: async () => true,
         sleep: fakeSleep,
         log: () => {},
       },
@@ -652,6 +656,7 @@ describe('ensurePublishedImage on a Postgres environment', () => {
         createJob: fakeJob,
         readJob: fakeRead,
         deleteJob: fakeDelete,
+        pushSecretExists: async () => true,
         sleep: fakeSleep,
         log: () => {},
       },
@@ -659,5 +664,57 @@ describe('ensurePublishedImage on a Postgres environment', () => {
     // The input does carry dbProvider through to uploadArtifact (the runtime
     // uses it to decide which db driver to bake into the image).
     expect(uploadCalls[0]?.dbProvider).toBe('postgres')
+  })
+
+  // prod-us, 2026-12-10 (SHO-551 AC 9): the registry push Secret had never been
+  // created in the region's build namespace, so every Postgres image build's pod
+  // sat in FailedMount until the Job's `activeDeadlineSeconds` fired. The publish
+  // then reported "Image build failed: the build exceeded its deadline", which
+  // names neither the Secret nor the namespace — nobody found it for two weeks.
+  it('refuses, naming the Secret, when the registry push Secret does not exist', async () => {
+    const jobCalls: string[] = []
+    const result = await ensurePublishedImage(
+      { projectId: 'proj1', environmentId: 'env1', subdomain: 'my-app', commitSha: 'abc123def0', dbProvider: 'postgres' },
+      {
+        config: fakeConfig,
+        findReusableImage: async () => null,
+        uploadArtifact: async () => ({ url: 'https://bucket/artifact.tar.gz' }),
+        createJob: async () => { jobCalls.push('create') },
+        readJob: fakeRead,
+        deleteJob: fakeDelete,
+        pushSecretExists: async () => false,
+        sleep: fakeSleep,
+        log: () => {},
+      },
+    )
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('build_not_configured')
+      expect(result.message).toContain('ocir-push')
+      expect(result.message).toContain('default')
+      expect(result.message).toContain('published-images.md')
+    }
+    // No Job: one that cannot mount its docker config only burns the deadline.
+    expect(jobCalls).toEqual([])
+  })
+
+  it('still publishes when the image is reusable and the push Secret is gone', async () => {
+    const pgRef = 'iad.ocir.io/shogo/shogo/published/proj1:abc123def0-pg'
+    const result = await ensurePublishedImage(
+      { projectId: 'proj1', environmentId: 'env1', subdomain: 'my-app', commitSha: 'abc123def0', dbProvider: 'postgres' },
+      {
+        config: fakeConfig,
+        findReusableImage: async () => ({ imageRef: pgRef, imageDigest: 'sha256:' + 'a'.repeat(64) }),
+        uploadArtifact: async () => ({ url: 'https://bucket/artifact.tar.gz' }),
+        createJob: async () => { throw new Error('must not build') },
+        readJob: fakeRead,
+        deleteJob: fakeDelete,
+        pushSecretExists: async () => false,
+        sleep: fakeSleep,
+        log: () => {},
+      },
+    )
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.reused).toBe(true)
   })
 })

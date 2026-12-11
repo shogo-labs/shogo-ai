@@ -68,6 +68,12 @@ export const M = {
   tapCapacity: 'metal_tap_capacity',
   tapUsedPct: 'metal_tap_used_pct',
   gcStaleReclaimed: 'metal_gc_stale_reclaimed_total',
+  // Drive files the GC refused to unlink because a live VM holds them, by
+  // reason (assigned|warm|in-flight|open). Non-zero means the ownership
+  // bookkeeping missed a VM that was mid-assign; the guard is what saved the
+  // project's files instead of a "workspaceDrive missing/empty" at suspend
+  // (SHO-701). It should be rare, and never silent.
+  gcDriveSparred: 'metal_gc_drive_spared_total',
   // Docker runtime images removed by image-gc.ts, and the root-disk space they
   // gave back. The images live on the ROOT disk, which the NVMe watermarks
   // above never see — dal-2 filled it to 100% with 83 stale images (2026-10-31).

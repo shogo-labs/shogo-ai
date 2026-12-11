@@ -64,6 +64,32 @@ export function isInvitationExpired(invitation: { status?: string; expiresAt?: s
 
 export type ProjectVisibility = 'workspace' | 'restricted'
 
+export interface WorkspaceDeletionBillingSubscription {
+  /** Which row it came from: the plan, a capacity add-on, a course, a pack. */
+  kind: 'plan' | 'instance' | 'course' | 'marketplace'
+  /** Human label, e.g. "Business plan" or "Instance add-on (large)". */
+  label: string
+  planId: string | null
+  seats: number | null
+  billingInterval: 'monthly' | 'annual' | null
+  status: string
+  /** ISO timestamp of the next renewal, when the row knows it. */
+  currentPeriodEnd: string | null
+  cancelAtPeriodEnd: boolean
+  stripeSubscriptionId: string
+}
+
+/**
+ * The paid plans a delete cancels (SHO-688). A workspace on a paid plan must be
+ * told, before it confirms, that deleting cancels the plan now and refunds
+ * nothing automatically.
+ */
+export interface WorkspaceDeletionBillingPreview {
+  subscriptions: WorkspaceDeletionBillingSubscription[]
+  /** False on a desktop with no Stripe key: the delete is refused (409). */
+  stripeConfigured: boolean
+}
+
 /**
  * `GET /api/workspaces/:id/deletion-preview` payload — exactly what a delete
  * removes, so the confirm dialog can list the directories instead of warning
@@ -89,6 +115,8 @@ export interface WorkspaceDeletionPreview {
   /** `totalBytes` includes this: media in the workspace's project buckets. */
   bucketBytes: number
   totalBytes: number | null
+  /** Live Stripe subscriptions a delete cancels. Empty on the free tier. */
+  billing: WorkspaceDeletionBillingPreview
 }
 
 /** `GET /api/workspaces/:id/permissions` payload. */
@@ -382,6 +410,11 @@ export interface CheckoutParams {
    * `false` is the explicit "or pay now".
    */
   trial?: boolean
+  /**
+   * `basic_intro`: $5 off for 3 months, no trial. The server checks
+   * eligibility and forces monthly, one seat.
+   */
+  offer?: 'basic_intro'
 }
 
 /**
@@ -942,6 +975,29 @@ export interface ProjectDiskState {
   /** Live usage from the guest; null while the project isn't running. */
   usage: { usedBytes: number; totalBytes: number; measuredAt: string } | null
   substrate: 'metal' | 'knative' | 'local'
+  /** Auto-grow a drive at 90% full (SHO-697), set per workspace. */
+  autoGrow: boolean
+  /** Optional cap on auto-grow, in GiB; null = the tier ceiling. */
+  autoGrowMaxGiB: number | null
+  /** When auto-grow last raised this drive; null when it never has. */
+  lastGrewAt: string | null
+  /** The workspace whose wallet pays, when it is not the drive's owner. */
+  billedTo: { workspaceId: string; name: string | null } | null
+  /** The workspace that owns this drive. */
+  workspaceId: string | null
+}
+
+/**
+ * A disk-size PUT's answer.
+ *
+ * `growError` is a live grow that FAILED — the guest did not grow, or the
+ * drive file was missing — and `pending: 'next_open'` means nothing was live to
+ * grow, so the saved size applies the next time it opens. Neither is a plain
+ * success, and Settings must say which one happened (SHO-701).
+ */
+export interface DiskGrowResponse extends ProjectDiskState {
+  growError?: string
+  pending?: 'next_open'
 }
 
 /** `GET/PUT /api/projects/:id/machine` (Settings → Machine). */
@@ -1084,7 +1140,7 @@ export const api = {
   },
 
   async verifyCheckout(http: HttpClient, sessionId: string) {
-    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean }>('/api/billing/verify-checkout', { sessionId })
+    const res = await http.post<{ ok?: boolean; workspaceId?: string; planId?: string; seats?: number; billingInterval?: 'monthly' | 'annual'; amountPaid?: number; currency?: string; trialing?: boolean; offer?: string | null }>('/api/billing/verify-checkout', { sessionId })
     return res.data
   },
 
@@ -1760,7 +1816,7 @@ export const api = {
    * errors carry the server's `error.message` (e.g. the plan ceiling).
    */
   async updateProjectDisk(http: HttpClient, projectId: string, sizeGiB: number) {
-    const res = await http.put<ProjectDiskState & { growError?: string }>(
+    const res = await http.put<DiskGrowResponse>(
       `/api/projects/${projectId}/disk`,
       { sizeGiB },
     )
@@ -1775,9 +1831,25 @@ export const api = {
 
   /** Ask for a bigger workspace-runtime drive. Errors carry the server's message. */
   async updateWorkspaceDisk(http: HttpClient, workspaceId: string, sizeGiB: number) {
-    const res = await http.put<ProjectDiskState & { growError?: string }>(
+    const res = await http.put<DiskGrowResponse>(
       `/api/workspaces/${workspaceId}/disk`,
       { sizeGiB },
+    )
+    return res.data
+  },
+
+  /**
+   * Auto-grow settings for every drive in a workspace (SHO-697). Separate from
+   * the size PUT so switching it never resends a size.
+   */
+  async updateWorkspaceDiskSettings(
+    http: HttpClient,
+    workspaceId: string,
+    settings: { autoGrow?: boolean; autoGrowMaxGiB?: number | null },
+  ) {
+    const res = await http.put<DiskGrowResponse>(
+      `/api/workspaces/${workspaceId}/disk`,
+      settings,
     )
     return res.data
   },

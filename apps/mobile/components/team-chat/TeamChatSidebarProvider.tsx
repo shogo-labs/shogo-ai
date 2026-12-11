@@ -20,7 +20,7 @@ import { useWorkspaceChatMode } from '../../hooks/useWorkspaceChatMode'
 import { invalidateConversationList, useConversationList, useMentionables, useMyUserId } from '../../hooks/useTeamChat'
 import { useChatSettings, useInboxCounts, useInboxFeed, useStatusFeed } from '../../hooks/useChatPrefs'
 import { usePresenceFeed } from '../../hooks/usePresence'
-import { useDraftsFeed, useSavedFeed } from '../../hooks/useChatItems'
+import { useDraftsFeed, useSavedFeed, useThreadPinsFeed } from '../../hooks/useChatItems'
 import { useCustomEmojiFeed } from '../../hooks/useCustomEmoji'
 import { ShortcutsHelp, useChatShortcuts } from '../../hooks/useChatShortcuts'
 import { NewConversationModal, type NewConversationMode } from './NewConversationModal'
@@ -121,6 +121,7 @@ function Feeds({
   usePresenceFeed(workspaceId)
   useInboxFeed(workspaceId)
   useSavedFeed(workspaceId)
+  useThreadPinsFeed(workspaceId, me)
   useDraftsFeed(workspaceId)
   useCustomEmojiFeed(workspaceId)
   const inboxCounts = useInboxCounts(workspaceId)

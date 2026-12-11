@@ -72,6 +72,12 @@ export interface MovePlanProject {
   /** Folder-linked projects only: where the checkout lives on the source. */
   folderPath?: string
   git?: ProjectGitState
+  /**
+   * The project's own git history (SHO-695). A managed project carries its repo
+   * with it; a folder-linked one re-clones from its remote. `travels: false` is
+   * stated in the plan's warnings, never dropped silently.
+   */
+  history?: { commits: number; travels: boolean } | null
   files: number
   bytes: number
   /** Bytes the ignore rules kept out of the move. */
@@ -95,10 +101,38 @@ export interface MoveTargetSnapshot {
   region?: string | null
   /** Bytes the target already holds, from its latest storage measurement. */
   usedBytes: number
-  /** The target's own allowance, or null when it has none. */
+  /**
+   * The tier's storage allowance. Since SHO-423 it is an **allowance**, not a
+   * wall: bytes above it are billed as GB-months, and storage is refused only
+   * when the workspace cannot pay. Absent from an older cloud.
+   */
+  allowanceBytes?: number | null
+  /**
+   * The effective cap, or null when the workspace can pay for the overage.
+   * Old desktops already read null as "no cap" (`plan.ts`), which is what lets
+   * the cloud-side fix unblock them without a desktop update (SHO-695).
+   */
   limitBytes: number | null
+  /** Why the allowance is a hard cap after all — the bucket gate's own answer. */
+  storageRefusal?: MoveStorageRefusal | null
+  /** The rate an overage is billed at, for the plan's wording. */
+  usdPerGbMonth?: number | null
   /** Project names already in the target, so the plan can show the renames. */
   projectNames: string[]
+}
+
+/**
+ * The storage gate's refusal, carried verbatim from the bucket (SHO-695).
+ *
+ * The move reuses `checkBucketUploadAllowed` rather than inventing a second
+ * storage rule, so the wording and the Billing link are the bucket's own: one
+ * rule reads one way wherever a user meets it.
+ */
+export interface MoveStorageRefusal {
+  /** `UsageBlockReason` from the bucket gate. */
+  reason: string
+  message: string
+  billingUrl: string
 }
 
 export interface MovePlan {
@@ -128,7 +162,19 @@ export interface MovePlan {
   }
   projects: MovePlanProject[]
   ignores: { rules: string[]; files: number; bytes: number }
-  quota: { limitBytes: number | null; usedBytes: number; neededBytes: number; ok: boolean }
+  quota: {
+    limitBytes: number | null
+    usedBytes: number
+    neededBytes: number
+    ok: boolean
+    /** The tier allowance the overage is measured against (SHO-695). */
+    allowanceBytes?: number | null
+    /** Bytes this move adds above that allowance, billed as storage. */
+    overageBytes?: number
+    /** Set only when the target cannot pay for the overage: the bucket's words. */
+    storageRefusal?: MoveStorageRefusal | null
+    usdPerGbMonth?: number | null
+  }
   /** What the user has to reconnect at the target; nothing secret travels. */
   credentials: RequiredCredential[]
   /** Schedules and triggers that arrive disabled. */
@@ -180,6 +226,8 @@ export class WorkspaceMoveError extends Error {
     message: string,
     readonly status: number,
     readonly code: string,
+    /** Machine-readable detail the client shows or links to (e.g. a billing URL). */
+    readonly extra?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'WorkspaceMoveError'

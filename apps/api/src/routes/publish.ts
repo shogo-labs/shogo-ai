@@ -878,10 +878,16 @@ async function downloadDistFiles(projectId: string, opts?: { keep?: boolean }): 
 /**
  * Ask the runtime pod whether this project needs a SERVER-BACKED publish (its
  * server.tsx does real work a static export can't reproduce — DB models or
- * custom routes). Defaults to false (static) on any error so a flaky probe can
- * never silently switch a working static app onto the heavier server path.
+ * custom routes), and WHICH routes its own server answers when it declares
+ * them (`custom` stack, `shogo.preview.json` `server`). Defaults to a static
+ * app on any error so a flaky probe can never silently switch a working static
+ * app onto the heavier server path.
  */
-async function detectServerBacked(projectId: string): Promise<boolean> {
+async function detectServerInfo(projectId: string): Promise<{
+  serverBacked: boolean
+  routes?: string[]
+  notFound?: string
+}> {
   try {
     const { getProjectPodUrl } = await import("../lib/knative-project-manager")
     const podUrl = await getProjectPodUrl(projectId)
@@ -891,15 +897,26 @@ async function detectServerBacked(projectId: string): Promise<boolean> {
     })
     if (!response.ok) {
       console.warn(`[Publish] server-info returned ${response.status} for ${projectId} — treating as static`)
-      return false
+      return { serverBacked: false }
     }
-    const info = (await response.json()) as { serverBacked?: boolean }
+    const info = (await response.json()) as { serverBacked?: boolean; routes?: unknown; notFound?: unknown }
     console.log(`[Publish] server-info for ${projectId}:`, info)
-    return info.serverBacked === true
+    const routes = Array.isArray(info.routes)
+      ? info.routes.filter((r): r is string => typeof r === 'string' && r.startsWith('/'))
+      : []
+    return {
+      serverBacked: info.serverBacked === true,
+      ...(routes.length > 0 ? { routes } : {}),
+      ...(typeof info.notFound === 'string' && info.notFound.startsWith('/') ? { notFound: info.notFound } : {}),
+    }
   } catch (err: any) {
     console.warn(`[Publish] server-info detection failed for ${projectId} (treating as static):`, err?.message ?? err)
-    return false
+    return { serverBacked: false }
   }
+}
+
+async function detectServerBacked(projectId: string): Promise<boolean> {
+  return (await detectServerInfo(projectId)).serverBacked
 }
 
 /**
@@ -1183,18 +1200,35 @@ async function configurePublishedService(
   opts?: {
     alwaysOn?: boolean
     serverBacked?: boolean
+    /** Routes the project's own server answers (see detectServerInfo). */
+    routes?: string[]
+    /** The build's own 404 page, when it ships one. */
+    notFound?: string
     environment?: "production" | "staging"
     allowDataLoss?: boolean
     /** §G4: start this environment's first Postgres database with no rows. */
     data?: "empty"
     /** The caller already ran the app build for this publish. */
     artifactAlreadyBuilt?: boolean
+    /** False for an uploaded bundle: there is no pod repo to tag (SHO-707 §A). */
+    tagSource?: boolean
+    /** Old `published/<subdomain>` pointers to drop in the same round trip. */
+    deletePointerSubdomains?: string[]
   },
-): Promise<{ serverBacked: boolean; notice?: string }> {
+): Promise<{
+  serverBacked: boolean
+  notice?: string
+  /** The commit this publish tagged + shipped, when it could tag one. */
+  publishedCommit?: { sha: string; tag: string; pointerTag: string } | null
+}> {
   // An uploaded bundle (desktop publish) is static by construction: there is no
   // project pod to probe, and the caller already refused server-backed
   // projects. Trust the caller instead of probing a runtime that isn't there.
-  const serverBacked = opts?.serverBacked ?? (await detectServerBacked(projectId))
+  const serverInfo =
+    opts?.serverBacked !== undefined
+      ? { serverBacked: opts.serverBacked, routes: opts.routes, notFound: opts.notFound }
+      : await detectServerInfo(projectId)
+  const serverBacked = serverInfo.serverBacked
 
   // Seed writable state before provisioning so a server-backed runtime boots
   // with the builder's data. Substrate-independent (API-side S3 write); the
@@ -1271,6 +1305,12 @@ async function configurePublishedService(
   let writeFreeze: import("../services/published-write-freeze").WriteFreeze | null = null
   let freezeFailure: string | null = null
   let publishedServerBacked = serverBacked
+  // The commit this publish tags and ships. Set before the substrate rolls the
+  // revision (SHO-707 §A) and reported to the caller so the project row is
+  // written from the same value instead of a second flush at a moved HEAD.
+  let publishedTag: { sha: string; tag: string; pointerTag: string } | null = null
+  let rolled = false
+  const previousPublishedSha = await currentPublishedCommitSha(projectId)
   try {
     if (usePostgres) {
       const { createWriteFreeze } = await import("../services/published-write-freeze")
@@ -1362,7 +1402,20 @@ async function configurePublishedService(
     // not `bun install` + `prisma generate` + a Vite build. Gated twice: static
     // apps have nothing to build, and a cluster without the OCIR/build env keeps
     // today's mutable-tag behaviour instead of refusing every publish.
-    const commitSha = await resolvePublishCommitSha(projectId, serverBacked)
+    //
+    // The commit is tagged HERE, before the revision rolls (SHO-707 §A): the pod
+    // the roll creates restores the durable repo and checks out
+    // `published/<subdomain>`, so a pointer written after the roll made every
+    // republish boot the commit of the publish before it. The same round trip
+    // refreshes the S3 project archive — the pod's fallback hydrate path — so
+    // neither path can be older than this commit.
+    publishedTag =
+      opts?.tagSource === false
+        ? null
+        : await tagPublishedCommit(projectId, subdomain, {
+            deletePointerSubdomains: opts?.deletePointerSubdomains ?? [],
+          })
+    const commitSha = publishedTag?.sha ?? (await resolvePublishCommitSha(projectId, serverBacked))
     let publishedImageRef: string | undefined
     let publishedImageDigest: string | null = null
     if (serverBacked && commitSha) {
@@ -1448,6 +1501,8 @@ async function configurePublishedService(
       environment: environmentName,
       scale,
       image: publishedImageRef,
+      ...(serverInfo.routes?.length ? { routes: serverInfo.routes } : {}),
+      ...(serverInfo.notFound ? { notFound: serverInfo.notFound } : {}),
     })
     publishedServerBacked = result.serverBacked
     console.log(
@@ -1486,7 +1541,30 @@ async function configurePublishedService(
       }
     }
     await markPublishedDeploymentReady(deployment.id)
+    rolled = true
   } catch (err: any) {
+    // The tag was written before the roll, so a publish that failed after it
+    // left `published/<subdomain>` on a commit that never went live. Put the
+    // pointer back on the commit that is still serving: a pod that restarts
+    // after a refused publish must not boot one nothing deployed (SHO-707 §A).
+    // Production only: `previousPublishedSha` is the project's live commit, so a
+    // staging pointer must not be moved onto it.
+    if (publishedTag && !rolled && environmentName === "production") {
+      // Best-effort and never allowed to mask the real failure, whatever shape
+      // the module or the pod returns.
+      try {
+        const { restorePublishPointer } = await import("../services/publish-git.service")
+        if (typeof restorePublishPointer !== "function") {
+          throw new Error("publish-git.service does not export restorePublishPointer")
+        }
+        await restorePublishPointer(projectId, subdomain, previousPublishedSha)
+      } catch (restoreErr: any) {
+        console.warn(
+          `[Publish] could not restore published/${subdomain} to ${previousPublishedSha?.slice(0, 8) ?? "(none)"}: ` +
+            `${restoreErr?.message ?? restoreErr}`,
+        )
+      }
+    }
     freezeFailure = err?.message ?? String(err)
     throw err
   } finally {
@@ -1497,7 +1575,7 @@ async function configurePublishedService(
     await writeFreeze?.end(freezeFailure)
   }
 
-  return { serverBacked: publishedServerBacked, notice: seedNotice }
+  return { serverBacked: publishedServerBacked, notice: seedNotice, publishedCommit: publishedTag }
 }
 
 /** The commit the publish is shipping, for the deployment record. */
@@ -1569,10 +1647,26 @@ async function tagPublishedCommit(
       { name: pointerTag, message: `Live: ${subdomain}.${PUBLISH_DOMAIN}`, force: true },
     ],
     ...(deleteTags.length ? { deleteTags } : {}),
+    // The published pod falls back to the S3 project archive when the git restore
+    // does not happen, so the archive has to be written from this same HEAD
+    // before the revision rolls — a stale archive is served silently (SHO-707 §A).
+    snapshotArchive: true,
   })
   if (!result?.sha) {
     console.warn(`[Publish] No HEAD to tag for ${projectId} (pod git sync inactive or repo empty?)`)
     return null
+  }
+  if (result.archive && !result.archive.written) {
+    console.warn(
+      `[Publish] Project archive for ${projectId} was NOT refreshed before the roll ` +
+        `(reason=${result.archive.reason ?? "unknown"}): a published pod that falls back to it ` +
+        `would serve source older than ${result.sha.slice(0, 8)}`,
+    )
+  } else if (result.archive) {
+    console.log(
+      `[Publish] Project archive refreshed for ${projectId} before the roll ` +
+        `(${result.archive.bytes} bytes, ${result.archive.reason ?? "uploaded"})`,
+    )
   }
   console.log(`[Publish] Tagged ${projectId} HEAD ${result.sha.slice(0, 8)} as ${tag} + ${pointerTag}`)
   return { sha: result.sha, tag, pointerTag }
@@ -2180,6 +2274,9 @@ async function preparePublish(
 async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishProjectResult> {
   const { projectId, project, subdomain, accessLevel, sitePasswordHash, alwaysOn, fileSource } = prepared
   let configureNotice: string | undefined
+  // The commit this publish tagged + shipped, resolved before the roll by
+  // configurePublishedService (SHO-707 §A).
+  let tagged: { sha: string; tag: string; pointerTag: string } | null = null
   try {
     // Move the project off its old prefix only once this publish is really
     // starting (the caller has accepted it), and before anything is uploaded.
@@ -2201,6 +2298,10 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
         // Probed once, before the download: whether an image build follows decides
         // whether the download may delete the staging dir it shares with it.
         let serverBacked: boolean
+        // The routes a `custom` project's own server answers, when it declares
+        // them — written to the edge so those paths reach the runtime.
+        let serverRoutes: string[] | undefined
+        let serverNotFound: string | undefined
 
         if (fileSource.kind === 'uploaded') {
           // The caller already built the bundle; there is nothing to build or
@@ -2230,7 +2331,10 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
           // download below: a server-backed publish reads the runtime's publish
           // staging dir twice — once for the static bundle, once for the image
           // build context — so the first read must not delete it.
-          serverBacked = await detectServerBacked(projectId)
+          const serverInfo = await detectServerInfo(projectId)
+          serverBacked = serverInfo.serverBacked
+          serverRoutes = serverInfo.routes
+          serverNotFound = serverInfo.notFound
           const imageBuildFollows = serverBacked && (await willBuildPublishedImage(projectId))
 
           // Step 2: Download dist files
@@ -2264,14 +2368,23 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
                 allowDataLoss: prepared.allowDataLoss,
                 data: prepared.data,
                 serverBacked,
+                routes: serverRoutes,
+                notFound: serverNotFound,
                 // The publish flow built the app in step 1, so the image build
                 // must not build it a second time.
                 artifactAlreadyBuilt: fileSource.kind !== 'uploaded',
+                // An uploaded bundle has no pod repo to tag, and tagging is what
+                // makes the pod the roll creates boot THIS commit (SHO-707 §A).
+                tagSource: fileSource.kind !== 'uploaded',
+                deletePointerSubdomains: prepared.previousSubdomain ? [prepared.previousSubdomain] : [],
               }),
               configureTimeoutMs,
               'Publish configure',
             )
             if (r && typeof r === 'object' && 'notice' in r) configureNotice = (r as any).notice
+            if (r && typeof r === 'object' && 'publishedCommit' in r) {
+              tagged = (r as any).publishedCommit ?? null
+            }
           },
           upload: async () => {
             await withAbortTimeout(
@@ -2305,24 +2418,23 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
         await releasePublishLock(projectId)
       }
     } else {
-      // Local development: Just log and update database
+      // Local development: no substrate, so nothing rolls — but the commit is
+      // still tagged (and the archive refreshed) before the row says the site is
+      // live, so a local publish records the same `published/<subdomain>` pointer
+      // a cloud one does. Desktop and cloud stay one code path.
       console.log(`[Publish] Local mode - would publish to ${subdomain}.${PUBLISH_DOMAIN}`)
+      tagged = fileSource.kind === 'uploaded'
+        ? null
+        : await tagPublishedCommit(projectId, subdomain, {
+            deletePointerSubdomains: prepared.previousSubdomain ? [prepared.previousSubdomain] : [],
+          })
     }
 
-    // Tag the published commit in the durable git repo: a timestamped
-    // history tag plus the stable `published/<subdomain>` pointer the graph
-    // resolves "what's live" from. On a subdomain change we also drop the old
-    // `published/<oldSubdomain>` pointer in the same round trip. Tagging
-    // flushes the pod's git sync and hydrates the durable repo here.
-    //
-    // An uploaded bundle has no repo on this side: the files came from the
-    // user's machine and the project row here is a hidden host with no pod, so
-    // there is nothing to tag (and resolving a pod URL for it could spawn one).
-    const tagged = fileSource.kind === 'uploaded'
-      ? null
-      : await tagPublishedCommit(projectId, subdomain, {
-          deletePointerSubdomains: prepared.previousSubdomain ? [prepared.previousSubdomain] : [],
-        })
+    // The commit tag (and the archive snapshot) were written BEFORE the
+    // revision rolled, inside `configurePublishedService` — see SHO-707 §A.
+    // Tagging afterwards is what made every republish boot the previous
+    // publish's commit: the pod restored the old `published/<subdomain>`.
+    // An uploaded bundle never tagged: it has no repo on this side.
 
     // Update project with publish info
     const publishedAt = new Date()

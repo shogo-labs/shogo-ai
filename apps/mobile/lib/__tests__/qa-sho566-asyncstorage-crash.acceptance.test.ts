@@ -40,6 +40,19 @@ const nativeThrows = (key: string, value: unknown): never => {
   )
 }
 
+// The refused-write breadcrumb goes out through the forwarder, not the SDK:
+// `lib/telemetry` loads Sentry on demand, so a test that mocked the SDK alone
+// would never receive it (SHO-705). The SDK mock stays for the source-level
+// assertions about `sentry-noise-filter`.
+mock.module('../telemetry', () => ({
+  captureException: () => {},
+  captureMessage: () => {},
+  loadTelemetry: () => Promise.resolve(),
+  addBreadcrumb: (b: { category?: string; level?: string; message?: string }) => {
+    breadcrumbs.push(b)
+  },
+}))
+
 mock.module('@sentry/react-native', () => {
   const stub = {
     init: () => {},
@@ -351,11 +364,12 @@ describe('B — the transient-network issues stop reporting', () => {
   })
 
   test('beforeSend keeps the trail: the dropped connection becomes a network breadcrumb', () => {
-    // `beforeSend` is a closure inside the root layout, so the wiring is pinned
-    // where it lives: an `isNoiseEvent` branch that asks for the dropped
-    // message and leaves it as a breadcrumb before returning null.
-    const layout = readFileSync(join(MOBILE_ROOT, 'app', '_layout.tsx'), 'utf8')
-    const branch = layout.match(/if \(isNoiseEvent\(event\)\) \{[\s\S]{0,600}?return null;/)
+    // `beforeSend` lives with the init, which is `lib/telemetry` since the SDK
+    // loads on demand (SHO-705 §D), so the wiring is pinned where it now is: an
+    // `isNoiseEvent` branch that asks for the dropped message and leaves it as
+    // a breadcrumb before returning null.
+    const telemetry = readFileSync(join(MOBILE_ROOT, 'lib', 'telemetry.ts'), 'utf8')
+    const branch = telemetry.match(/if \(isNoiseEvent\(event\)\) \{[\s\S]{0,600}?return null;/)
     expect(branch).not.toBeNull()
     expect(branch?.[0]).toContain('transientTransportMessage(event)')
     expect(branch?.[0]).toMatch(/category:\s*["']network["']/)

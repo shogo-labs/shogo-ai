@@ -54,8 +54,10 @@ import {
   type StripePriceConfig,
 } from '../src/config/stripe-prices'
 import {
+  billingIntervalOf,
   isMeteredItem,
   selectPlanItem,
+  subscriptionPeriodOf,
   type StripeSubscriptionLike,
 } from '../src/services/stripe-subscription-sync.service'
 import { renderPriceChangeEmail } from '../src/services/email-templates/price-change'
@@ -273,22 +275,20 @@ function currentAmountUsd(sub: Phase5Candidate['stripeSub'], overagePriceId?: st
 }
 
 /**
- * The end of the current billing period, in seconds.
+ * The end of the current billing period, in seconds, or `null` when the
+ * subscription carries no period at all.
  *
+ * The period reader lives in `stripe-subscription-sync.service` (SHO-686):
  * Stripe moved `current_period_end` off the subscription and onto its items in
- * API version 2025-03-31.basil — the version this script pins
- * (`2025-09-30.clover`), so the top-level field is always absent on a real
- * response. Reading only the top level made every paid subscription look like
- * it had no renewal date and the whole run planned zero schedules.
+ * API version `2025-03-31.basil`, and reading only the top level made every paid
+ * subscription look like it had no renewal date. One copy of that logic serves
+ * the API, this script and the reconcile script. A *derived* period (no period
+ * anywhere on the event) still counts as unknown here, so the plan skips it
+ * rather than scheduling against a guess.
  */
 function periodEndSecondsOf(sub: Phase5Candidate['stripeSub'], overagePriceId?: string | null): number | null {
-  if (typeof sub.current_period_end === 'number') return sub.current_period_end
-  const planItem = planItemOf(sub, overagePriceId) as any
-  if (typeof planItem?.current_period_end === 'number') return planItem.current_period_end
-  for (const item of ((sub as any)?.items?.data ?? []) as any[]) {
-    if (typeof item?.current_period_end === 'number') return item.current_period_end
-  }
-  return null
+  const period = subscriptionPeriodOf(sub as any, overagePriceId ?? null)
+  return period.source === 'derived' ? null : Math.floor(period.end / 1000)
 }
 
 function intervalOf(
@@ -296,11 +296,7 @@ function intervalOf(
   dbInterval: string | null,
   overagePriceId?: string | null,
 ): BillingInterval {
-  const price = (planItemOf(sub, overagePriceId) as any)?.price
-  const recurring = typeof price === 'object' ? price?.recurring?.interval : null
-  if (recurring === 'year') return 'annual'
-  if (recurring === 'month') return 'monthly'
-  return dbInterval === 'annual' ? 'annual' : 'monthly'
+  return billingIntervalOf(sub as any, dbInterval, overagePriceId ?? null)
 }
 
 /**

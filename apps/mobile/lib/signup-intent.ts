@@ -52,6 +52,7 @@ export type { SignupIntent } from '@shogo/shared-app/signup-intent'
 export const SIGNUP_INTENT_KEYS = [
   'plan',
   'trial',
+  'offer',
   'prompt',
   'intent',
   'template',

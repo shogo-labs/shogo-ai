@@ -55,6 +55,7 @@ import type { IDomainStore } from "@shogo/domain-stores";
 import { cn } from "@shogo/shared-ui/primitives";
 import { useAgentUrl, useBillingData } from "@shogo/shared-app/hooks";
 import { getPlanDisplayName } from "../../../../lib/billing-config";
+import { parseMessageOrigin } from "../../../../lib/chat-send-body";
 import { useAuth } from "../../../../contexts/auth";
 import { useDomainHttp } from "../../../../contexts/domain";
 import { authClient } from "../../../../lib/auth-client";
@@ -192,6 +193,7 @@ import { DiskSettings } from "../../../../components/settings/DiskSettings";
 import { MachineSettings } from "../../../../components/settings/MachineSettings";
 import { ProjectAgentLookSection } from "../../../../components/settings/ProjectAgentLookSection";
 import { WorkspaceMovedBanner } from "../../../../components/settings/WorkspaceMovedBanner";
+import { HostedWorkspaceOfflineBanner } from "../../../../components/settings/HostedWorkspaceOfflineBanner";
 import { CheckpointGraphNative } from "../../../../components/project/panels/ide/graph/CheckpointGraphNative";
 import {
   TrustPrompt,
@@ -305,6 +307,8 @@ export default observer(function ProjectLayout() {
      */
     chatScope?: string;
     initialMessage?: string;
+    /** Who wrote `initialMessage`: absent/`typed` = the person, `auto` = the app. */
+    initialMessageOrigin?: string;
     appTemplateName?: string;
     showIntegrations?: string;
     /** When '1', enter EZ Mode immediately on mount (homepage mic flow). */
@@ -421,6 +425,12 @@ export default observer(function ProjectLayout() {
   const [initialPropsSessionId] = useState(() => params.chatSessionId ?? null);
   const [capturedInitialMessage] = useState(
     () => params.initialMessage ?? undefined
+  );
+  // Only the onboarding build brief and the marketplace install message are
+  // the app's own words; everything else that arrives here is the person's
+  // (SHO-708).
+  const [capturedInitialMessageOrigin] = useState(() =>
+    parseMessageOrigin(params.initialMessageOrigin)
   );
   // Scope of the initial session tab. Only the tab matching
   // `initialPropsSessionId` chats in workspace scope; tabs created later are
@@ -3829,6 +3839,9 @@ export default observer(function ProjectLayout() {
                     ? capturedInitialMessage
                     : debugSeed ?? undefined
                 }
+                initialMessageOrigin={
+                  isInitialSession ? capturedInitialMessageOrigin : undefined
+                }
                 initialFiles={
                   isInitialSession ? capturedInitialFiles : undefined
                 }
@@ -4288,6 +4301,7 @@ export default observer(function ProjectLayout() {
           }
         >
           <View className="flex-1 bg-background">
+            <HostedWorkspaceOfflineBanner />
             {project?.movedToWorkspaceId ? (
               <WorkspaceMovedBanner
                 movedToWorkspaceId={project.movedToWorkspaceId}

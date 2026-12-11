@@ -370,6 +370,14 @@ function QueueBody({
                   Waiting for the agent to start…
                 </Text>
               )}
+              {!editing && msg.waitsFor && (
+                <Text
+                  className="text-[10px] text-amber-600 dark:text-amber-400"
+                  numberOfLines={1}
+                >
+                  Waits for {msg.waitsFor}
+                </Text>
+              )}
               {rowError && (
                 <Text
                   className="text-[10px] text-destructive"

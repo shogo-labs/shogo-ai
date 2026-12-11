@@ -193,6 +193,12 @@ export interface SoloFounderCheckoutInput {
   userEmail?: string | null
   referralId?: string | null
   customerCreation?: Stripe.Checkout.SessionCreateParams.CustomerCreation | null
+  /**
+   * The Stripe customer this workspace already has. Reusing it keeps invoices,
+   * the portal and refunds on one record; Stripe then refuses
+   * `customer_email`/`customer_creation`, so those are dropped (SHO-687).
+   */
+  customerId?: string | null
   /** The day the renewal disclosure counts a year from. */
   now?: Date
 }
@@ -222,9 +228,13 @@ export function buildSoloFounderCheckoutParams(
     discounts: [input.discount],
     success_url: input.successUrl,
     cancel_url: input.cancelUrl,
-    ...(input.userEmail ? { customer_email: input.userEmail } : {}),
+    ...(input.customerId
+      ? { customer: input.customerId }
+      : {
+          ...(input.userEmail ? { customer_email: input.userEmail } : {}),
+          ...(input.customerCreation ? { customer_creation: input.customerCreation } : {}),
+        }),
     ...(input.referralId ? { client_reference_id: input.referralId } : {}),
-    ...(input.customerCreation ? { customer_creation: input.customerCreation } : {}),
     // Fraud rules (SHO-409): a cheap year of Business attracts stolen and
     // prepaid cards. Cards only, and ask the issuer for 3DS on every payment.
     // Checkout cannot filter by funding type — prepaid is refused in the

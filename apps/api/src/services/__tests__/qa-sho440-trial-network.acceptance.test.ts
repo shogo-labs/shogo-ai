@@ -42,6 +42,8 @@ const subscriptions: Row[] = []
 const assessments = new Map<string, Row>()
 const members: Row[] = []
 const users: Row[] = []
+/** SHO-693: networks recorded at sign-up / sign-in / checkout. */
+const sightings: Row[] = []
 
 /** Prisma `where` semantics for the operators these paths use. */
 function matches(row: Row, where: Row): boolean {
@@ -50,10 +52,12 @@ function matches(row: Row, where: Row): boolean {
     if (key === 'NOT') return !matches(row, cond as Row)
     const actual = row[key] ?? null
     if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
-      if ('not' in cond) return actual !== cond.not
-      if ('in' in cond) return (cond.in as unknown[]).includes(actual)
-      if ('gte' in cond) return actual != null && new Date(actual) >= new Date(cond.gte)
-      if ('lte' in cond) return actual != null && new Date(actual) <= new Date(cond.lte)
+      let ok = true
+      if ('not' in cond) ok = ok && actual !== cond.not
+      if ('in' in cond) ok = ok && (cond.in as unknown[]).includes(actual)
+      if ('gte' in cond) ok = ok && actual != null && new Date(actual) >= new Date(cond.gte)
+      if ('lte' in cond) ok = ok && actual != null && new Date(actual) <= new Date(cond.lte)
+      return ok
     }
     return actual === cond
   })
@@ -81,8 +85,9 @@ const prismaApi: any = {
     findFirst: async ({ where }: any) => subscriptions.find((s) => matches(s, where)) ?? null,
   },
   signupRiskAssessment: {
-    // SHO-459: banned-linked count resolves linked ids first.
-    findMany: async () => [],
+    // SHO-459: banned-linked count resolves linked ids first. SHO-693 reads
+    // the same rows for each redeemer's signup network.
+    findMany: async ({ where }: any) => assessmentRows().filter((r) => matches(r, where)),
     findUnique: async ({ where }: any) => assessments.get(where.userId) ?? null,
     findFirst: async ({ where }: any) => assessmentRows().find((r) => matches(r, where)) ?? null,
     count: async ({ where }: any) => assessmentRows().filter((r) => matches(r, where)).length,
@@ -93,7 +98,22 @@ const prismaApi: any = {
   },
   user: {
     findUnique: async ({ where }: any) => users.find((u) => matches(u, where)) ?? null,
+    findMany: async ({ where }: any) => users.filter((u) => matches(u, where)),
     count: async ({ where }: any) => users.filter((u) => matches(u, where)).length,
+  },
+  accountNetworkSighting: {
+    findFirst: async ({ where }: any) => sightings.find((r) => matches(r, where)) ?? null,
+    findMany: async ({ where }: any) => sightings.filter((r) => matches(r, where)),
+    create: async ({ data }: any) => {
+      const row = { id: `sight_${sightings.length + 1}`, ...data }
+      sightings.push(row)
+      return row
+    },
+    update: async ({ where, data }: any) => {
+      const row = sightings.find((r) => matches(r, where))
+      if (row) Object.assign(row, data)
+      return row
+    },
   },
 }
 
@@ -181,6 +201,7 @@ beforeEach(() => {
   assessments.clear()
   members.length = 0
   users.length = 0
+  sightings.length = 0
   stripeCalls.length = 0
   cardOf = {}
 })
@@ -268,7 +289,10 @@ describe('AC1: the Nov 18 farm, reproduced', () => {
     ).toMatchObject({ eligible: false, reason: 'risk_review', detail: 'network_trial_used' })
   })
 
-  it('a trial older than the 30-day window does not block the network', async () => {
+  // SHO-693 widened the link window from 30 days to TRIAL_LINK_WINDOW_DAYS
+  // (90): the ring re-used its logins months after each signup. Past 90 days
+  // the network is no longer a link.
+  it('a trial older than the link window does not block the network', async () => {
     account({ id: 'u-old', email: 'old@example.com', band: 'low', provider: 'credential', ipPrefix: '198.51.100.7' })
     account({ id: 'u-new', email: 'new@example.com', band: 'low', provider: 'credential', ipPrefix: '198.51.100.7' })
     members.push({ userId: 'u-new', workspaceId: 'ws-new', role: 'owner', projectId: null })
@@ -276,7 +300,7 @@ describe('AC1: the Nov 18 farm, reproduced', () => {
       userId: 'u-old',
       workspaceId: 'ws-old',
       status: 'ended',
-      createdAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000),
+      createdAt: new Date(Date.now() - 91 * 24 * 60 * 60 * 1000),
     })
 
     const result = await trial.trialEligibility({

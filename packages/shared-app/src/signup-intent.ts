@@ -17,6 +17,14 @@
 
 export type SignupPlan = 'basic' | 'business'
 
+/**
+ * A priced offer the link was for (`?offer=basic_intro`): the checkout the
+ * visitor is sent to after sign-up is that offer's, not the trial. Only known
+ * offers are kept, so a crafted link cannot invent a discount.
+ */
+export type SignupOffer = 'basic_intro'
+export const SIGNUP_OFFERS: readonly SignupOffer[] = ['basic_intro']
+
 export interface SignupIntent {
   /** What the visitor typed in the hero input. */
   prompt?: string
@@ -26,6 +34,8 @@ export interface SignupIntent {
   plan?: SignupPlan
   /** `?trial=1` next to a plan: start that plan's trial checkout. */
   trial?: boolean
+  /** `?offer=basic_intro`: checkout uses the offer instead of the trial. */
+  offer?: SignupOffer
   /** Free-form analytics tag (`?intent=hero_prompt`), sanitized and capped. */
   intent?: string
   /** Client-only: when the browser captured it. Never sent to the server. */
@@ -77,6 +87,12 @@ function cleanPlan(raw: string | null | undefined): SignupPlan | undefined {
   return plan === 'basic' || plan === 'business' ? plan : undefined
 }
 
+function cleanOffer(raw: string | null | undefined): SignupOffer | undefined {
+  if (typeof raw !== 'string') return undefined
+  const offer = raw.trim().toLowerCase().replace(/-/g, '_')
+  return (SIGNUP_OFFERS as readonly string[]).includes(offer) ? (offer as SignupOffer) : undefined
+}
+
 function isTruthyFlag(value: unknown): boolean {
   if (value === true) return true
   if (typeof value !== 'string') return false
@@ -107,6 +123,8 @@ export function normalizeSignupIntent(value: unknown): SignupIntent | null {
   const plan = cleanPlan(typeof raw.plan === 'string' ? raw.plan : undefined)
   if (plan) out.plan = plan
   if (isTruthyFlag(raw.trial)) out.trial = true
+  const offer = cleanOffer(typeof raw.offer === 'string' ? raw.offer : undefined)
+  if (offer) out.offer = offer
   const tag = cleanTag(typeof raw.intent === 'string' ? raw.intent : undefined)
   if (tag) out.intent = tag
   if (typeof raw.capturedAt === 'number' && Number.isFinite(raw.capturedAt)) {
@@ -123,6 +141,7 @@ export function parseSignupIntent(get: SignupIntentParamGetter): SignupIntent | 
     template: readParam(get, 'template') ?? undefined,
     plan: readParam(get, 'plan') ?? undefined,
     trial: readParam(get, 'trial') ?? undefined,
+    offer: readParam(get, 'offer') ?? undefined,
     intent: readParam(get, 'intent') ?? undefined,
   })
 }

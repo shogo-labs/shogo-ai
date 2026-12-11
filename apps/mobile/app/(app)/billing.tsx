@@ -47,6 +47,8 @@ import { nativeActivePill } from '../../lib/native-active-shadow'
 import { trackInitiateCheckout, trackPurchase, trackTrialStart, trackBillingView, trackPlanClick, trackPlanChange, trackCancel } from '../../lib/tracking'
 import { resolveActiveWorkspaceId, setActiveWorkspaceId } from '../../lib/workspace-store'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
+import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
+import { HostedWorkspaceBillingNotice } from '../../components/settings/HostedWorkspaceBillingNotice'
 import { usePlatformConfig } from '../../lib/platform-config'
 import { useBillingData, useBillingSummary, type TrialIneligibleReason } from '@shogo/shared-app/hooks'
 import {
@@ -60,6 +62,8 @@ import {
   getPlanDisplayName,
   getWindowDisplays,
   getUsageLimitNotice,
+  overageBlockedMessage,
+  OVERAGE_PREPAY_MESSAGE,
   trialSeatsExceedCap,
 } from '../../lib/billing-config'
 import { SeatCounter } from '../../components/billing/SeatCounter'
@@ -177,11 +181,13 @@ export default observer(function BillingPage() {
     workspace: workspaceParam,
     trial: trialParam,
     checkout: checkoutParam,
+    offer: offerParam,
   } = useLocalSearchParams<{
     redeem?: string
     workspace?: string
     trial?: string
     checkout?: string
+    offer?: string
   }>()
   const { user, isLoading: isAuthLoading } = useAuth()
   const workspaces = useWorkspaceCollection()
@@ -197,6 +203,10 @@ export default observer(function BillingPage() {
 
   const http = useDomainHttp()
   const currentWorkspace = useActiveWorkspace()
+  // Where this workspace's agents actually run (SHO-689). A plan bought here
+  // changes limits and models, not the machine.
+  const workspaceInView = useWorkspaceInView()
+  const hostedOn = workspaceInView?.host === 'machine' ? workspaceInView.hostName || 'that computer' : null
 
   const {
     subscription,
@@ -211,6 +221,8 @@ export default observer(function BillingPage() {
     trialIneligibleReason,
     trialEndsAt,
     trialMaxSeats,
+    billingWorkspace,
+    overagePayment,
   } = useBillingData(currentWorkspace?.id)
   // A grant-conferred plan has no Stripe customer / portal, so hide
   // "Manage" / Stripe-only affordances and let "Free Plan"-style copy
@@ -258,15 +270,25 @@ export default observer(function BillingPage() {
       ? {
           enabled: effectiveBalance.overageEnabled,
           active: effectiveBalance.overageActive,
+          reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
+          prepayRequired: effectiveBalance.overagePrepayRequired,
         }
       : undefined,
     countdown: usageWindowDisplays.weekly.atLimit
       ? usageWindowDisplays.weekly.countdown
       : usageWindowDisplays.fiveHour.countdown,
   })
-  // Surface the expired-entitlement state even before a window is exhausted.
+  // Surface the expired-entitlement / not-yet-payable state even before a
+  // window is exhausted. A reported reason (SHO-694) means the plan is paid but
+  // cannot be billed for overage yet; no reason means the entitlement lapsed.
   const overageEntitlementExpired = !!effectiveBalance?.overageEnabled && effectiveBalance.overageActive === false
+  const overageBlockedReason = effectiveBalance?.overageBlockedReason ?? null
+  const overageBlockedText = overageBlockedReason ? overageBlockedMessage(overageBlockedReason) : null
+  const canPayOverageInvoice = overageBlockedReason === 'unpaid_overage_invoice' && !!overagePayment?.invoiceUrl
+  // The first block is still prepaid (§E): say the $25 charge is coming before
+  // the user goes past their limits, not after it lands.
+  const overagePrepayRequired = !!effectiveBalance?.overagePrepayRequired && !overageBlockedText
 
   const [billingInterval, setBillingInterval] = useState<'monthly' | 'annual'>('monthly')
   const [businessSeats, setBusinessSeats] = useState(1)
@@ -646,7 +668,7 @@ export default observer(function BillingPage() {
     setEndTrialConfirmOpen(false)
   }, [])
 
-  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean }) => {
+  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' }) => {
     if (!currentWorkspace?.id) return
     // A workspace that already pays changes its existing subscription in place.
     // Opening a second Checkout would create a second Stripe subscription and
@@ -668,7 +690,7 @@ export default observer(function BillingPage() {
     }
     trackPlanClick({
       planId: planType,
-      action: opts?.trial ? 'trial' : 'checkout',
+      action: opts?.offer ? 'offer' : opts?.trial ? 'trial' : 'checkout',
       billingInterval,
       seats,
       workspaceId: currentWorkspace.id,
@@ -731,20 +753,23 @@ export default observer(function BillingPage() {
       console.log('[Billing] checkout start', { planId, seats: safeSeats, billingInterval, isNative, redirectBase })
       trackInitiateCheckout({ planId, billingInterval, seats: safeSeats, workspaceId: currentWorkspace.id })
 
+      const offerQuery = opts?.offer ? `&offer=${opts.offer}` : ''
       const data = await api.createCheckoutSession(http, {
         workspaceId: currentWorkspace.id,
         planId,
         seats: safeSeats,
-        billingInterval,
+        // The intro offer is monthly only; the server enforces it too.
+        billingInterval: opts?.offer ? 'monthly' : billingInterval,
         userEmail: user?.email,
         referralId: getRewardfulReferral(),
         // Three-state (SHO-692): the Start-trial button asks explicitly, "or pay
         // now" declines, and everything else omits the field so the server
         // starts the trial when the account is eligible and the seats fit.
-        ...(opts?.trial !== undefined && { trial: opts.trial }),
+        ...(opts?.trial !== undefined && !opts?.offer && { trial: opts.trial }),
+        ...(opts?.offer && { offer: opts.offer }),
         ...(redirectBase && {
-          successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-          cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled`,
+          successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success${offerQuery}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled${offerQuery}`,
         }),
       })
       console.log('[Billing] checkout session created', { url: data.url ? '(received)' : '(missing)' })
@@ -760,7 +785,7 @@ export default observer(function BillingPage() {
             if (verifiedCheckout.trialing || verifiedCheckout.amountPaid === 0) {
               trackTrialStart({ planId: verifiedCheckout.planId, currency: verifiedCheckout.currency, sessionId })
             } else {
-              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId })
+              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId, offer: verifiedCheckout.offer })
             }
           }
           console.log('[Billing] refetching billing data...')
@@ -769,6 +794,19 @@ export default observer(function BillingPage() {
         }
       }
     } catch (e) {
+      // A workspace that subscribed in another tab or via a recovery link is
+      // refused with `already_subscribed` (SHO-687): open Change plan for the
+      // plan they tapped instead of an error they cannot act on.
+      const code = (e as { details?: { error?: { code?: string } } })?.details?.error?.code
+      if (code === 'already_subscribed' && !opts?.trial) {
+        console.warn('[Billing] checkout refused: already subscribed — opening Change plan')
+        setPlanChangeTarget({
+          planId: planType,
+          billingInterval,
+          seats: planType === 'basic' ? 1 : Math.max(1, Math.floor(seats || 1)),
+        })
+        return
+      }
       // Never swallow: the API's refusal (e.g. `trial_seat_limit`) is the only
       // thing that tells the user why the checkout did not open.
       console.warn('[Billing] checkout failed:', e)
@@ -799,6 +837,7 @@ export default observer(function BillingPage() {
       const url = new URL(window.location.href)
       url.searchParams.delete('trial')
       url.searchParams.delete('checkout')
+      url.searchParams.delete('offer')
       window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
     } catch (err) {
       console.warn('[Billing] could not strip checkout params:', err)
@@ -808,12 +847,22 @@ export default observer(function BillingPage() {
   useEffect(() => {
     const trialPlan = trialParam === 'basic' || trialParam === 'business' ? trialParam : null
     const checkoutPlan = checkoutParam === 'basic' || checkoutParam === 'business' ? checkoutParam : null
-    const plan = trialPlan ?? checkoutPlan
+    // `?offer=basic_intro` (from an offer ad, carried through sign-up) opens
+    // the intro checkout: Basic unless the link named Business.
+    const offer = offerParam === 'basic_intro' || offerParam === 'basic-intro' ? 'basic_intro' as const : null
+    const plan = trialPlan ?? checkoutPlan ?? (offer ? 'basic' : null)
     if (!plan) return
     if (isBillingLoading || !currentWorkspace?.id) return
     // A workspace that already pays changes its plan on this page; it never
     // starts a second Checkout (SHO-451).
     if (hasStripeSubscription) return
+    if (offer) {
+      if (autoCheckoutStartedRef.current) return
+      autoCheckoutStartedRef.current = true
+      stripCheckoutParams()
+      void handleCheckout(plan, 1, { offer })
+      return
+    }
     // A trial still has to be eligible, and Basic is always one seat.
     if (trialPlan && !trialEligible) return
     const seats = plan === 'basic' ? 1 : businessSeats
@@ -826,6 +875,7 @@ export default observer(function BillingPage() {
   }, [
     trialParam,
     checkoutParam,
+    offerParam,
     isBillingLoading,
     currentWorkspace?.id,
     trialEligible,
@@ -1122,7 +1172,23 @@ export default observer(function BillingPage() {
             <View className="flex-row items-center gap-2 rounded-md p-3 bg-destructive/10">
               <Info size={16} className="text-destructive" />
               <Text className="flex-1 text-sm text-foreground font-medium">
-                Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage.
+                {overageBlockedText ?? 'Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage.'}
+              </Text>
+              {canPayOverageInvoice ? (
+                <Pressable
+                  onPress={() => openExternalLink(overagePayment!.invoiceUrl as string)}
+                  accessibilityRole="button"
+                  testID="billing-pay-overage-invoice"
+                >
+                  <Text className="text-sm font-semibold text-foreground underline">Pay invoice</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : !usageLimitNotice && overagePrepayRequired ? (
+            <View className="flex-row items-center gap-2 rounded-md p-3 bg-muted">
+              <Info size={16} className="text-muted-foreground" />
+              <Text className="flex-1 text-sm text-muted-foreground" testID="billing-overage-prepay">
+                {OVERAGE_PREPAY_MESSAGE}
               </Text>
             </View>
           ) : null}
@@ -1152,6 +1218,14 @@ export default observer(function BillingPage() {
           </View>
         </CardContent>
       </Card>
+
+      {hostedOn ? (
+        <HostedWorkspaceBillingNotice
+          hostName={hostedOn}
+          presence={workspaceInView?.hostPresence}
+          payerName={billingWorkspace?.name ?? null}
+        />
+      ) : null}
 
       {/* Plans. A Free workspace gets the sales layout (Solo Founder + the three
           cards); a paid one gets a comparison with its current plan marked. */}
@@ -1676,6 +1750,8 @@ export default observer(function BillingPage() {
     <SetSpendLimitDialog
       visible={spendLimitOpen}
       onClose={() => setSpendLimitOpen(false)}
+      blockedMessage={overageBlockedText}
+      prepayMessage={overagePrepayRequired ? OVERAGE_PREPAY_MESSAGE : null}
       workspaceId={currentWorkspace.id}
       currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
       accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd}

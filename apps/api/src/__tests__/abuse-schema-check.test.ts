@@ -21,6 +21,9 @@ mock.module('../services/abuse/clusters', () => ({
 
 mock.module('../services/abuse/candidates', () => ({
   gatherCandidates: mock(() => Promise.resolve([])),
+  // SHO-693: the job asks the same module whether a candidate has a paying
+  // subscription; nothing in this schema check reaches it.
+  hasPayingSubscription: mock(() => Promise.resolve(false)),
 }))
 
 mock.module('../services/abuse/judge', () => ({

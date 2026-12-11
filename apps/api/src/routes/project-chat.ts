@@ -41,7 +41,7 @@ import {
   deliverChatMentions,
   isChatHandoff,
 } from "../services/chat-mention-delivery.service"
-import { trackEvent } from "../services/loops.service"
+import { trackChatMessageEvent } from "../lib/product-events"
 import { parseProjectSettings } from "../lib/project-settings"
 import { recordClientTurn, isRecentClientTurn } from "../lib/chat-turn-idempotency"
 import { sendPushToUser } from "../lib/push-notifications"
@@ -62,6 +62,7 @@ import {
 import { historySeedForTurn, lastUserPromptText } from "../services/chat-history-seed.service"
 import { deleteTurnFrames, TurnJournalWriter } from "../services/chat-turn-journal"
 import { persistUserMessageForTurn } from "../services/chat-user-message"
+import { resolveConversionSourceUrl } from "../lib/conversion-source-url"
 import { readClientIp } from "../services/signup-risk.service"
 import { createJournalledForwarder } from "../lib/journalled-forwarder"
 import { compactChatSession } from "../services/chat-compact.service"
@@ -2249,6 +2250,12 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           userId: requesterUserId ?? null,
           clientIp: readClientIp(c.req.raw.headers),
           userAgent: c.req.header('user-agent') ?? null,
+          // The page this turn came from, for the Meta conversions below
+          // (SHO-708). Resolved here because only the route has the request.
+          sourceUrl: resolveConversionSourceUrl({
+            pageUrl: (parsedBody as Record<string, unknown>).pageUrl,
+            referer: c.req.header('referer') ?? null,
+          }),
         },
       )
 
@@ -2574,10 +2581,9 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           chatSpan.setStatus({ code: SpanStatusCode.OK })
           chatSpan.end()
 
-          // FIRE-AND-FORGET: track chat message sent for drip campaign activation
-          if (billingUserId && billingUserId !== 'system') {
-            trackEvent(billingUserId, 'chat_message_sent', { project_id: projectId }).catch(() => {})
-          }
+          // FIRE-AND-FORGET: Loops (drip campaigns) and PostHog both see the
+          // turn; a `system` billing user sends nothing.
+          void trackChatMessageEvent(billingUserId, projectId)
 
           return new Response(wrapSseStreamWithKeepalive(clientStream), {
             status: response.status,

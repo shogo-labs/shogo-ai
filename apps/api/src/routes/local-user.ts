@@ -246,6 +246,7 @@ export function userProfileRoutes(): Hono {
         signupIntent = JSON.stringify({
           plan: carried.plan,
           ...(carried.trial === true ? { trial: true } : {}),
+          ...(carried.offer ? { offer: carried.offer } : {}),
         })
       }
     }

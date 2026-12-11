@@ -26,6 +26,7 @@ import { prisma } from '../lib/prisma'
 import { canInviteToWorkspace } from '../lib/workspace-invite-policy'
 import { assertTrialSeatRoom } from '../services/billing.service'
 import { trialSeatLimitMessage } from '../config/usage-plans'
+import { INVITE_EVENTS, trackInviteEvent } from '../lib/product-events'
 
 export interface InviteLinkCreated {
   link: { id: string; token: string; role: string; projectId: string | null; workspaceId: string | null }
@@ -164,6 +165,14 @@ export function inviteLinkRoutes(config: InviteLinkRoutesConfig = {}): Hono {
 
     const link = await prisma.inviteLink.create({
       data: { projectId: scope.projectId, workspaceId: scope.workspaceId, role, createdBy: userId, expiresAt },
+    })
+    void trackInviteEvent(userId, INVITE_EVENTS.LINK_CREATED, {
+      method: 'link',
+      workspaceId: scope.workspaceId,
+      projectId: scope.projectId,
+      role,
+      inviteLinkId: link.id,
+      emailed: !!body.email,
     })
 
     if (body.email) {

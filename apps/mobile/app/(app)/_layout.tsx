@@ -34,6 +34,7 @@ import {
   usePlatformConfig,
 } from "../../lib/platform-config";
 import { api, API_URL, createHttpClient } from "../../lib/api";
+import { afterFirstPaint, markFirstPaint } from "../../lib/first-paint";
 import {
   discardPendingSignupAttribution,
   flushFunnelClaim,
@@ -41,7 +42,7 @@ import {
   getPendingSignupAttribution,
   shouldRecordSignupAttribution,
 } from "../../lib/attribution";
-import { trackSignUp, trackLogin } from "../../lib/tracking";
+import { trackSignUp, trackLogin, isNewAccount } from "../../lib/tracking";
 import { clearCometTokenCookie, consumeNewSignupEvent, markNewSignup } from "../../lib/cometly";
 import { usePostHogIdentify, usePostHogSafe } from "../../contexts/posthog";
 import { DomainProvider, useWorkspaceCollection } from "../../contexts/domain";
@@ -443,6 +444,18 @@ function AppLayoutInner() {
     if (!isLoading) csMark("app:layout:auth-resolved", { isAuthenticated });
   }, [isLoading, isAuthenticated]);
 
+  // A boot that never opens a conversation (Home, a project, Settings) mounts no
+  // timeline, so nothing would ever mark first paint and the shell's decoration
+  // — billing, mail, invitations — would wait forever. On those routes the
+  // shell is the first screen: release the queue once the boot redirects have
+  // settled. A conversation route keeps the timeline as its marker (SHO-705).
+  const onConversationRoute = /(^|\/)c\/[^/]+\/?$/.test(pathname ?? "");
+  useEffect(() => {
+    if (!isAuthenticated || onConversationRoute) return;
+    const timer = setTimeout(() => markFirstPaint(), 1_000);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, onConversationRoute]);
+
   useEffect(() => {
     if (!isAuthenticated || !workspaces) return;
     workspaces.loadAll().catch((error: unknown) => {
@@ -463,13 +476,16 @@ function AppLayoutInner() {
       known = ids;
     });
     const refresh = (sync = false) => refreshCloudWorkspaces(API_URL!, { sync });
-    void refresh();
+    // The cloud workspace list feeds the switcher, not the message list: ask
+    // for it once the first screen has painted (SHO-705).
+    const stopFirstRefresh = afterFirstPaint(() => void refresh());
     const timer = setInterval(() => void refresh(), 5 * 60_000);
     const onFocus = () => void refresh(true);
     // `window` exists on native but has no `addEventListener`.
     const hasWindowEvents = typeof window !== "undefined" && typeof window.addEventListener === "function";
     if (hasWindowEvents) window.addEventListener("focus", onFocus);
     return () => {
+      stopFirstRefresh();
       unsubscribe();
       clearInterval(timer);
       if (hasWindowEvents) window.removeEventListener("focus", onFocus);
@@ -496,10 +512,7 @@ function AppLayoutInner() {
       const pending = sessionStorage.getItem("oauth_pending");
       if (pending) {
         sessionStorage.removeItem("oauth_pending");
-        const accountAge = user.createdAt
-          ? Date.now() - new Date(user.createdAt).getTime()
-          : Infinity;
-        if (accountAge < 60_000) {
+        if (isNewAccount(user.createdAt)) {
           trackSignUp(pending as "google", user.id);
           // A brand-new Google account: the Cometly `custom_event_2` below is
           // this page's.

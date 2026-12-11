@@ -854,6 +854,31 @@ export const auth = betterAuth({
           }
           return { data: session }
         },
+        /**
+         * Record the network this sign-in came from (SHO-693).
+         *
+         * `sessions.ipAddress` is not enough: signing out deletes the row, and
+         * the trial link check has to see the addresses an account used *after*
+         * signup — the Belarus ring signed each account up from a fresh VPS and
+         * then logged every one of them in from the same two addresses.
+         *
+         * Best-effort by contract: `recordAccountNetworkSighting` swallows its
+         * own failures, and local mode has no trials so it writes nothing.
+         */
+        after: async (session, ctx?: any) => {
+          if (isLocalMode || !session?.userId) return
+          try {
+            const { readSignupRequestInfo } = await import('./services/signup-risk.service')
+            const { recordAccountNetworkSighting } = await import('./services/trial-identity.service')
+            await recordAccountNetworkSighting({
+              userId: session.userId,
+              request: readSignupRequestInfo(ctx?.request?.headers ?? ctx?.headers ?? null),
+              source: 'session',
+            })
+          } catch (err) {
+            console.warn('[trial-identity] session sighting failed; sign-in continues', err)
+          }
+        },
       },
     },
     user: {
@@ -1081,6 +1106,7 @@ export const auth = betterAuth({
             const signupRiskParams = {
               userId: user.id,
               email: user.email,
+              name: user.name,
               provider: signupProviderFromPath(ctx?.path),
               emailVerified: Boolean(user.emailVerified),
               headers: ctx?.request?.headers ?? ctx?.headers ?? null,

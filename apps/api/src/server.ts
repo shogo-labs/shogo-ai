@@ -14,14 +14,23 @@ import { fileURLToPath } from 'url'
 import { readdir, stat, mkdir, appendFile } from 'fs/promises'
 import { existsSync, mkdirSync, cpSync, rmSync, writeFileSync, readFileSync, realpathSync } from 'fs'
 import { auth } from './auth'
-import { resolveSubscriptionContext, selectPlanItem } from './services/stripe-subscription-sync.service'
+import {
+  billingIntervalOf,
+  resolveSubscriptionContext,
+  selectPlanItem,
+  subscriptionPeriodOf,
+  warnIfUnresolvedSubscription,
+} from './services/stripe-subscription-sync.service'
 import { resolveCheckoutPriceId, normalizeCheckoutPlanId } from './services/stripe-price-lookup.service'
 import { refreshStorageHealthInBackground, storageHealth } from './services/storage-health.service'
 import { buildHealthPayload } from './lib/health-payload'
 // processInterleavedStream no longer needed — V2 SDK handles streaming natively
 import type { InstanceSizeName } from './config/instance-sizes'
-import { resolveWorkspaceDiskMiB, workspaceDiskIncludedGiB } from './config/instance-sizes'
-import { diskAddonMonthlyUsd } from './config/disk-pricing'
+import {
+  resolveWorkspaceDiskMiB,
+  workspaceDiskCeilingGiB,
+  workspaceDiskIncludedGiB,
+} from './config/instance-sizes'
 import * as workspaceService from './services/workspace.service'
 import * as workspaceModelsService from './services/workspace-models.service'
 import { REGION_ID, REGION_LABEL, REGION_PEERS, getPeer, RAW_REGION_ID } from './lib/region'
@@ -43,6 +52,7 @@ import { workspaceChatRoutes } from './routes/workspace-chat'
 import { workspaceRootRoutes } from './routes/workspace-root'
 import { workspaceAgentRoutes, sessionAuthorize } from './routes/workspace-agent'
 import { workspaceExportRoutes } from './routes/workspace-export'
+import { workspaceDeletionRoutes } from './routes/workspace-deletion'
 import { workspaceMoveRoutes } from './routes/workspace-moves'
 import { computeUsageRoutes } from './routes/compute-usage'
 import { workspaceMeetingRoutes, sharedMeetingRoutes } from './routes/workspace-meetings'
@@ -241,6 +251,7 @@ import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
 import { checkoutAttributionMetadata } from './lib/signup-attribution'
+import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent } from './lib/product-events'
 import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
@@ -260,12 +271,14 @@ import { decide, getAccess, loadAccess } from './lib/authz'
 import { whatsappEmbeddedSignupFeatureFlag } from './lib/whatsapp-platform'
 import {
   describeProjectDisk,
-  instanceMinScale,
+  diskBilledTo,
+  diskSpendPreflight,
   planDiskChange,
   readRuntimeDiskUsage,
   readWorkspaceRuntimeDiskUsage,
   resolveDiskAddonEligibility,
 } from './services/project-disk.service'
+import { applyDiskSize, diskSubstrateFor } from './services/disk-auto-grow.service'
 import {
   describeProjectMachine,
   planMachineChange,
@@ -325,6 +338,7 @@ const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async
 const trialService: any = cloud.trialService ?? {}
 const signupCreditService: any = cloud.signupCreditService ?? {}
 const soloFounderService: any = cloud.soloFounderService ?? {}
+const basicIntroOfferService: any = cloud.basicIntroOfferService ?? {}
 const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
 const sendProjectInviteEmail: any = cloud.sendProjectInviteEmail ?? (async () => {})
 const sendMemberRemovedEmail: any = cloud.sendMemberRemovedEmail ?? (async () => {})
@@ -375,6 +389,7 @@ const metalRoutes: any = cloud.metalRoutes ?? emptyRouter
 const metalE2eRoutes: any = cloud.metalE2eRoutes ?? emptyRouter
 const externalPreviewRoutes: any = cloud.externalPreviewRoutes ?? emptyRouter
 const createAdminRoutes: any = cloud.createAdminRoutes ?? emptyRouter
+const adminWorkspaceDeleteRoutes: any = cloud.adminWorkspaceDeleteRoutes ?? emptyRouter
 const adminModelCatalogRoutes: any = cloud.adminModelCatalogRoutes ?? emptyRouter
 const checkRedisHealth: any = cloud.checkRedisHealth ?? (async () => ({ healthy: true, latencyMs: 0 }))
 const isTunnelRedisDegraded: any = cloud.isTunnelRedisDegraded ?? (() => false)
@@ -1945,6 +1960,10 @@ app.route('/api', workspaceAgentRoutes({
 // files). Mounted before the rest of the `/api/workspaces` routes so
 // `POST /api/workspaces/import` is never shadowed by a `:workspaceId` route.
 app.route('/api/workspaces', workspaceExportRoutes())
+// The delete dialog's "what disappears" payload (SHO-688). Same handler as the
+// desktop's; cloud's host has no workspace directories, so it reports the DB
+// counts and the live billing subscriptions, not paths.
+app.route('/api/workspaces', workspaceDeletionRoutes({ includeFiles: false }))
 // Desktop <-> cloud workspace move: the driver's own endpoints plus the
 // `/serve` and `/receive` halves the other side of the link calls. Mounted on
 // both composers so a move can never work in one direction only.
@@ -2962,6 +2981,13 @@ const publishedApiHandler = async (c: any) => {
 }
 app.all('/api/published/:subdomain/api', publishedApiHandler)
 app.all('/api/published/:subdomain/api/*', publishedApiHandler)
+// A `custom` project's own server can declare any route (`/signin`, `/signout`,
+// `/share/*`, `/ingest/*`), and the edge forwards exactly those paths here. The
+// handler strips the prefix and proxies them like `/api/*` — with
+// `redirect: 'manual'`, so an SSO hand-off keeps its own `Location`. Registered
+// after `/wake` and the `/api/*` handlers, which win for their own paths.
+app.all('/api/published/:subdomain', publishedApiHandler)
+app.all('/api/published/:subdomain/*', publishedApiHandler)
 
 // =============================================================================
 // Thumbnail routes
@@ -4501,15 +4527,7 @@ app.delete('/api/projects/:projectId/preferred-instance', async (c) => {
 
 /** Which substrate owns this project's runtime, for the Disk panel. */
 async function projectDiskSubstrate(projectId: string): Promise<'local' | 'metal' | 'knative'> {
-  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
-  try {
-    const { getProjectSubstrate } = await import('./lib/substrate/router')
-    const substrate = await getProjectSubstrate(projectId)
-    return substrate.kind === 'metal' ? 'metal' : 'knative'
-  } catch (err: any) {
-    console.warn(`[ProjectDisk] substrate probe failed for ${projectId}:`, err?.message ?? err)
-    return 'knative'
-  }
+  return diskSubstrateFor({ kind: 'project', id: projectId })
 }
 
 app.get('/api/projects/:projectId/disk', async (c) => {
@@ -4525,7 +4543,13 @@ app.get('/api/projects/:projectId/disk', async (c) => {
 
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { workspaceDiskGiB: true, workspace: { select: { instanceSize: true } } },
+    select: {
+      workspaceDiskGiB: true,
+      diskAutoGrewAt: true,
+      workspace: {
+        select: { instanceSize: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+      },
+    },
   })
   if (!project) {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -4545,6 +4569,11 @@ app.get('/api/projects/:projectId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: project.workspace?.diskAutoGrow !== false,
+      autoGrowMaxGiB: project.workspace?.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: project.diskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
   )
 })
@@ -4580,7 +4609,13 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     .catch(() => ({}) as { sizeGiB?: number | string })
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { workspaceDiskGiB: true, workspace: { select: { instanceSize: true } } },
+    select: {
+      workspaceDiskGiB: true,
+      diskAutoGrewAt: true,
+      workspace: {
+        select: { instanceSize: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+      },
+    },
   })
   if (!project) {
     return c.json({ error: { code: 'not_found', message: 'Project not found' } }, 404)
@@ -4596,62 +4631,33 @@ app.put('/api/projects/:projectId/disk', async (c) => {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
   }
 
-  // Wallet pre-flight: growing the add-on must be affordable for a month. A
-  // shrink is refused above, so the delta is never negative. Local mode has no
-  // wallet and no charge.
-  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
-    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
-    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
-    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
-    if (deltaMonthlyUsd > 0) {
-      const { getUsdBalance } = await import('./lib/voice-cost')
-      const balance = await getUsdBalance(workspaceId).catch(() => 0)
-      if (balance < deltaMonthlyUsd) {
-        return c.json(
-          {
-            error: {
-              code: 'usage_limit_reached',
-              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
-              requiredUsd: deltaMonthlyUsd,
-              availableUsd: balance,
-            },
-          },
-          402,
-        )
-      }
-    }
-  }
-
-  await prisma.project.update({
-    where: { id: projectId },
-    data: { workspaceDiskGiB: plan.sizeGiB },
+  // Spend pre-flight: the workspace that PAYS must be able to afford the delta
+  // (SHO-697). It gates on one day's accrual, because the add-on is billed
+  // daily to the family wallet — an Enterprise child is uncapped, and a purchase
+  // beyond a spend cap is refused with the fix that applies.
+  const spend = await diskSpendPreflight(workspaceId, {
+    fromGiB: currentEffectiveGiB,
+    toGiB: plan.sizeGiB,
+    instanceSize,
   })
-
-  // Grow a running VM right away. A project that isn't running picks the size
-  // up on its next open (the assign env carries it). `minScale` is passed
-  // through so this never downgrades an always-on project.
-  const substrate = await projectDiskSubstrate(projectId)
-  let growError: string | undefined
-  if (substrate === 'metal') {
-    try {
-      const { resizeProjectRuntime } = await import('./lib/substrate/router')
-      const outcomes = await resizeProjectRuntime(projectId, {
-        disk: `${plan.sizeGiB}Gi`,
-        minScale: instanceMinScale(instanceSize),
-      })
-      // A live runtime that answered 'unsupported' (or whose host call failed)
-      // never saw the new size — report it instead of a silent 200 (SHO-401).
-      const failed = (outcomes ?? []).find((o) => o.error || o.disk === 'unsupported')
-      if (failed) {
-        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
-        console.warn(`[ProjectDisk] live grow for ${projectId} did not apply:`, growError)
-      }
-    } catch (err: any) {
-      growError = err?.message ?? String(err)
-      console.warn(`[ProjectDisk] live grow for ${projectId} failed:`, growError)
-    }
+  if (!spend.ok) {
+    return c.json(
+      {
+        error: {
+          code: spend.code,
+          message: spend.message,
+          requiredUsd: spend.requiredUsd,
+        },
+      },
+      spend.status,
+    )
   }
+
+  const substrate = await projectDiskSubstrate(projectId)
+  const { growError, pending } = await applyDiskSize(
+    { kind: 'project', id: projectId },
+    { sizeGiB: plan.sizeGiB, instanceSize, substrate },
+  )
 
   const usage = substrate === 'metal' ? await readRuntimeDiskUsage(projectId, workspaceId) : null
   return c.json({
@@ -4662,9 +4668,16 @@ app.put('/api/projects/:projectId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: project.workspace?.diskAutoGrow !== false,
+      autoGrowMaxGiB: project.workspace?.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: project.diskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
-    // The column is saved either way; a failed live grow retries on next open.
+    // The column is saved either way; a failed live grow retries on next open,
+    // and `pending` says the size was only saved (nothing was live to grow).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -4677,14 +4690,8 @@ app.put('/api/projects/:projectId/disk', async (c) => {
 // (see generated/workspace.hooks.ts). Owner/admin only, like the project route.
 // =============================================================================
 
-async function workspaceDiskSubstrate(): Promise<'local' | 'metal' | 'knative'> {
-  if (process.env.SHOGO_LOCAL_MODE === 'true' || !process.env.KUBERNETES_SERVICE_HOST) return 'local'
-  try {
-    const { isMetalEnabled } = await import('./lib/metal-eligibility')
-    return isMetalEnabled() ? 'metal' : 'knative'
-  } catch {
-    return 'knative'
-  }
+async function workspaceDiskSubstrate(workspaceId: string): Promise<'local' | 'metal' | 'knative'> {
+  return diskSubstrateFor({ kind: 'workspace', id: workspaceId })
 }
 
 app.get('/api/workspaces/:workspaceId/disk', async (c) => {
@@ -4702,13 +4709,19 @@ app.get('/api/workspaces/:workspaceId/disk', async (c) => {
   }
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { runtimeDiskGiB: true, instanceSize: true },
+    select: {
+      runtimeDiskGiB: true,
+      runtimeDiskAutoGrewAt: true,
+      instanceSize: true,
+      diskAutoGrow: true,
+      diskAutoGrowMaxGiB: true,
+    },
   })
   if (!workspace) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
   }
   const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
-  const substrate = await workspaceDiskSubstrate()
+  const substrate = await workspaceDiskSubstrate(workspaceId)
   const eligibility = await resolveDiskAddonEligibility(workspaceId)
   const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
   return c.json(
@@ -4719,6 +4732,11 @@ app.get('/api/workspaces/:workspaceId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: workspace.diskAutoGrow !== false,
+      autoGrowMaxGiB: workspace.diskAutoGrowMaxGiB ?? null,
+      lastGrewAt: workspace.runtimeDiskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
   )
 })
@@ -4733,7 +4751,8 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
   if (!access.exists) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
   }
-  // Raising disk is a spend decision: workspace owners/admins only.
+  // Raising disk is a spend decision: workspace owners/admins only. So is
+  // turning auto-grow off — it is the same bill.
   if (!governsAllProjects(access.workspaceRole)) {
     return c.json(
       { error: { code: 'forbidden', message: 'Only workspace owners and admins can change disk size' } },
@@ -4741,11 +4760,17 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     )
   }
   const body = await c.req
-    .json<{ sizeGiB?: number | string }>()
-    .catch(() => ({}) as { sizeGiB?: number | string })
+    .json<{ sizeGiB?: number | string; autoGrow?: boolean; autoGrowMaxGiB?: number | string | null }>()
+    .catch(() => ({}) as { sizeGiB?: number | string; autoGrow?: boolean; autoGrowMaxGiB?: number | string | null })
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { runtimeDiskGiB: true, instanceSize: true },
+    select: {
+      runtimeDiskGiB: true,
+      runtimeDiskAutoGrewAt: true,
+      instanceSize: true,
+      diskAutoGrow: true,
+      diskAutoGrowMaxGiB: true,
+    },
   })
   if (!workspace) {
     return c.json({ error: { code: 'not_found', message: 'Workspace not found' } }, 404)
@@ -4753,6 +4778,85 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
   const instanceSize = (workspace.instanceSize ?? 'micro') as InstanceSizeName
   const eligibility = await resolveDiskAddonEligibility(workspaceId)
   const currentEffectiveGiB = resolveWorkspaceDiskMiB(workspace.runtimeDiskGiB, instanceSize) / 1024
+
+  // Auto-grow settings (§D). Validated here like the size is: a cap below the
+  // size already in force would be a shrink, and one above the ceiling can
+  // never be reached.
+  let settings: { diskAutoGrow?: boolean; diskAutoGrowMaxGiB?: number | null } = {}
+  if (body.autoGrow !== undefined) {
+    if (typeof body.autoGrow !== 'boolean') {
+      return c.json({ error: { code: 'invalid_request', message: 'autoGrow must be true or false' } }, 400)
+    }
+    settings.diskAutoGrow = body.autoGrow
+  }
+  if ('autoGrowMaxGiB' in body) {
+    const raw = body.autoGrowMaxGiB
+    if (raw === null) {
+      settings.diskAutoGrowMaxGiB = null
+    } else {
+      const value = typeof raw === 'string' ? Number(raw) : raw
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return c.json({ error: { code: 'invalid_request', message: 'autoGrowMaxGiB must be a number' } }, 400)
+      }
+      const whole = Math.floor(value)
+      if (whole < currentEffectiveGiB) {
+        return c.json(
+          {
+            error: {
+              code: 'cannot_shrink',
+              message: `The auto-grow limit can't be below the current size (${currentEffectiveGiB} GiB).`,
+            },
+          },
+          422,
+        )
+      }
+      const ceilingGiB = workspaceDiskCeilingGiB(instanceSize, {
+        canBuyAddon: eligibility.canBuyAddon,
+      })
+      if (whole > ceilingGiB) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.canBuyAddon ? 'plan_ceiling' : 'plan_required',
+              message: eligibility.canBuyAddon
+                ? `Workspace disks can be at most ${ceilingGiB} GiB.`
+                : `This workspace's plan includes ${workspaceDiskIncludedGiB(instanceSize)} GiB. Upgrade to grow past it.`,
+            },
+          },
+          eligibility.canBuyAddon ? 422 : 402,
+        )
+      }
+      settings.diskAutoGrowMaxGiB = whole
+    }
+  }
+
+  const hasSettings = Object.keys(settings).length > 0
+  if (body.sizeGiB === undefined) {
+    if (!hasSettings) {
+      return c.json({ error: { code: 'invalid_request', message: 'sizeGiB or autoGrow is required' } }, 400)
+    }
+    const updated = await prisma.workspace.update({
+      where: { id: workspaceId },
+      data: settings,
+      select: { runtimeDiskGiB: true, runtimeDiskAutoGrewAt: true, diskAutoGrow: true, diskAutoGrowMaxGiB: true },
+    })
+    return c.json(
+      describeProjectDisk({
+        requestedGiB: updated.runtimeDiskGiB,
+        instanceSize,
+        substrate: await workspaceDiskSubstrate(workspaceId),
+        canBuyAddon: eligibility.canBuyAddon,
+        buyBlockedReason: eligibility.buyBlockedReason,
+        usage: null,
+        autoGrow: updated.diskAutoGrow !== false,
+        autoGrowMaxGiB: updated.diskAutoGrowMaxGiB ?? null,
+        lastGrewAt: updated.runtimeDiskAutoGrewAt,
+        billedTo: await diskBilledTo(workspaceId),
+        workspaceId,
+      }),
+    )
+  }
+
   const plan = planDiskChange(body.sizeGiB, instanceSize, {
     canBuyAddon: eligibility.canBuyAddon,
     currentEffectiveGiB,
@@ -4761,51 +4865,28 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     return c.json({ error: { code: plan.code, message: plan.message } }, plan.status)
   }
 
-  if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-    const includedGiB = workspaceDiskIncludedGiB(instanceSize)
-    const newAddonGiB = Math.max(0, plan.sizeGiB - includedGiB)
-    const currentAddonGiB = Math.max(0, currentEffectiveGiB - includedGiB)
-    const deltaMonthlyUsd = diskAddonMonthlyUsd(newAddonGiB) - diskAddonMonthlyUsd(currentAddonGiB)
-    if (deltaMonthlyUsd > 0) {
-      const { getUsdBalance } = await import('./lib/voice-cost')
-      const balance = await getUsdBalance(workspaceId).catch(() => 0)
-      if (balance < deltaMonthlyUsd) {
-        return c.json(
-          {
-            error: {
-              code: 'usage_limit_reached',
-              message: `Not enough available usage to buy ${newAddonGiB} GiB of extra disk. It costs $${deltaMonthlyUsd.toFixed(2)}/mo. Add funds or upgrade your plan.`,
-              requiredUsd: deltaMonthlyUsd,
-              availableUsd: balance,
-            },
-          },
-          402,
-        )
-      }
-    }
-  }
-
-  await prisma.workspace.update({
-    where: { id: workspaceId },
-    data: { runtimeDiskGiB: plan.sizeGiB },
+  // Spend pre-flight: the workspace that pays, not the one that owns the drive
+  // (SHO-697). One day's accrual, because the add-on is billed daily.
+  const spend = await diskSpendPreflight(workspaceId, {
+    fromGiB: currentEffectiveGiB,
+    toGiB: plan.sizeGiB,
+    instanceSize,
   })
-
-  const substrate = await workspaceDiskSubstrate()
-  let growError: string | undefined
-  if (substrate === 'metal') {
-    try {
-      const { resizeWorkspaceRuntime } = await import('./lib/substrate/router')
-      const outcomes = await resizeWorkspaceRuntime(workspaceId, { disk: `${plan.sizeGiB}Gi` })
-      const failed = outcomes.find((o) => o.error || o.disk === 'unsupported')
-      if (failed) {
-        growError = failed.error ?? `the live runtime did not grow (${failed.disk})`
-        console.warn(`[WorkspaceDisk] live grow for ${workspaceId} did not apply:`, growError)
-      }
-    } catch (err: any) {
-      growError = err?.message ?? String(err)
-      console.warn(`[WorkspaceDisk] live grow for ${workspaceId} failed:`, growError)
-    }
+  if (!spend.ok) {
+    return c.json(
+      { error: { code: spend.code, message: spend.message, requiredUsd: spend.requiredUsd } },
+      spend.status,
+    )
   }
+
+  if (hasSettings) {
+    await prisma.workspace.update({ where: { id: workspaceId }, data: settings })
+  }
+  const substrate = await workspaceDiskSubstrate(workspaceId)
+  const { growError, pending } = await applyDiskSize(
+    { kind: 'workspace', id: workspaceId },
+    { sizeGiB: plan.sizeGiB, instanceSize, substrate },
+  )
 
   const usage = substrate === 'metal' ? await readWorkspaceRuntimeDiskUsage(workspaceId) : null
   return c.json({
@@ -4816,8 +4897,18 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
       canBuyAddon: eligibility.canBuyAddon,
       buyBlockedReason: eligibility.buyBlockedReason,
       usage,
+      autoGrow: (settings.diskAutoGrow ?? workspace.diskAutoGrow) !== false,
+      autoGrowMaxGiB:
+        settings.diskAutoGrowMaxGiB !== undefined
+          ? settings.diskAutoGrowMaxGiB
+          : (workspace.diskAutoGrowMaxGiB ?? null),
+      lastGrewAt: workspace.runtimeDiskAutoGrewAt,
+      billedTo: await diskBilledTo(workspaceId),
+      workspaceId,
     }),
+    // Saved either way; `pending` when nothing was live to grow (SHO-701).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -8404,6 +8495,43 @@ function planDisplayName(planId: string): string {
 }
 
 /**
+ * The workspace's live subscription, if it has one (SHO-451, widened in SHO-687).
+ *
+ * The row answers the common case in one query. When it holds nothing live,
+ * Stripe is asked too, because two live statuses have nowhere to live in our
+ * row: `unpaid` is stored as `past_due` and `incomplete` is never written at
+ * all (the subscription is not provisioned until Stripe says it is paid). A
+ * liveness check that only read the row would let either start a second
+ * Checkout. A workspace that has never reached Stripe makes no API call.
+ */
+async function findLiveSubscription(
+  billingWorkspaceId: string,
+): Promise<{ planId: string | null } | null> {
+  const row = await prisma.subscription.findFirst({
+    where: {
+      workspaceId: billingWorkspaceId,
+      status: { in: billingService.LIVE_DB_SUBSCRIPTION_STATUSES },
+    },
+    select: { planId: true },
+  })
+  if (row) return row
+  if (!stripe) return null
+  try {
+    const live = await billingService.findLiveStripeSubscription({
+      stripe,
+      workspaceId: billingWorkspaceId,
+    })
+    return live ? { planId: live.planId } : null
+  } catch (err: any) {
+    // Stripe being unreachable must not block a purchase. The provisioning
+    // paths supersede a duplicate once the session completes, so a second
+    // Checkout that slips through here is still caught before it doubles a bill.
+    console.error('[Billing] live-subscription lookup at checkout failed, continuing:', err?.message ?? err)
+    return null
+  }
+}
+
+/**
  * Fire-and-forget: the trial checkout was cancelled (duplicate card/user, or a
  * prepaid card); tell the owner why.
  */
@@ -8475,24 +8603,95 @@ app.post('/api/billing/checkout', async (c) => {
     // so the new row overwrote the old one and the original kept billing.
     // Grant-only workspaces have no Stripe subscription and keep Checkout.
     const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId)
-    const existingSubscription = await prisma.subscription.findFirst({
-      where: {
-        workspaceId: billingWorkspaceId,
-        status: { in: ['active', 'trialing', 'past_due'] },
-      },
-      select: { planId: true },
-    })
+    const existingSubscription = await findLiveSubscription(billingWorkspaceId)
     if (existingSubscription) {
       return c.json({
         error: {
           code: 'already_subscribed',
           message: 'This workspace already has a subscription. Use Change plan to switch plans.',
-          planId: existingSubscription.planId,
+          planId: existingSubscription.planId ?? undefined,
         },
       }, 409)
     }
 
     const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
+
+    // The Basic intro offer: $5 off for 3 months, no trial, Basic by default
+    // and Business when the offer page's upsell asked for it.
+    if (requestedOffer && requestedOffer === basicIntroOfferService.BASIC_INTRO_OFFER) {
+      const introPlan = basicIntroOfferService.basicIntroPlan(planId)
+      if (!introPlan) {
+        return c.json({ error: { code: 'invalid_plan', message: `The intro offer is not available on ${planId}` } }, 400)
+      }
+      const eligibility = await basicIntroOfferService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
+      if (!eligibility.eligible) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.code,
+              message: basicIntroOfferService.eligibilityMessage(eligibility.reason),
+              reason: eligibility.reason,
+            },
+          },
+          basicIntroOfferService.BASIC_INTRO_ERROR_STATUS[eligibility.reason] as any,
+        )
+      }
+      const introPriceId = await resolveCheckoutPriceId(stripe, introPlan, 'monthly')
+      if (!introPriceId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: `The ${introPlan} monthly price has not been created in Stripe yet` } }, 503)
+      }
+      const couponId = await basicIntroOfferService.ensureIntroCouponId(stripe)
+      if (!couponId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: 'The intro offer coupon is not available' } }, 503)
+      }
+      const frontendUrl = getFrontendUrl()
+      const offerTag = basicIntroOfferService.BASIC_INTRO_OFFER
+      const affiliate = await affiliateCheckoutOverrides(userId)
+      const reuseCustomer = await billingService.findStripeCustomerId(billingWorkspaceId)
+      if (reuseCustomer && affiliate.metadata) {
+        try {
+          await stripe.customers.update(reuseCustomer, { metadata: affiliate.metadata })
+        } catch (err: any) {
+          console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+        }
+      }
+      // Attribution first so it never overrides the offer's own keys.
+      const attribution = await checkoutAttributionMetadata(userId)
+      const session = await stripe.checkout.sessions.create(
+        basicIntroOfferService.buildBasicIntroCheckoutParams({
+          plan: introPlan,
+          priceId: introPriceId,
+          couponId,
+          successUrl: clientSuccessUrl
+            || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=${offerTag}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: clientCancelUrl || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled&offer=${offerTag}`,
+          metadata: {
+            ...attribution,
+            workspaceId: billingWorkspaceId,
+            planId: introPlan,
+            billingInterval: 'monthly',
+            seats: '1',
+            ...(userId ? { userId } : {}),
+            ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+            ...(affiliate.metadata ?? {}),
+          },
+          userEmail,
+          referralId,
+          customerCreation: affiliate.customer_creation ?? null,
+          customerId: reuseCustomer,
+        }),
+      )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: offerTag,
+        plan: introPlan,
+        billing_interval: 'monthly',
+        trial: false,
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
+      return c.json({ sessionId: session.id, url: session.url, offer: offerTag }, 200)
+    }
 
     if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
       return c.json({ error: { code: 'invalid_plan', message: `Unknown plan: ${planId}` } }, 400)
@@ -8510,7 +8709,7 @@ app.post('/api/billing/checkout', async (c) => {
     const seats = checkoutPlanId === 'basic' || isSoloFounder ? 1 : Math.max(1, Math.floor(Number(rawSeats) || 1))
 
     if (isSoloFounder) {
-      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId })
+      const eligibility = await soloFounderService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
       if (!eligibility.eligible) {
         const status = soloFounderService.SOLO_FOUNDER_ERROR_STATUS[eligibility.reason]
         return c.json(
@@ -8551,7 +8750,11 @@ app.post('/api/billing/checkout', async (c) => {
     }
 
     const metadata: Record<string, string> = {
-      workspaceId,
+      // The workspace that actually pays (SHO-689). A hosted workspace's
+      // entitlements come from `resolveBillingWorkspaceId`, so a subscription
+      // written to the hosted workspace id was charged to the buyer and then
+      // ignored — his desktop's workspace never saw the plan.
+      workspaceId: billingWorkspaceId,
       planId: checkoutPlanId,
       billingInterval,
       seats: String(seats),
@@ -8572,12 +8775,28 @@ app.post('/api/billing/checkout', async (c) => {
     const successUrl = clientSuccessUrl
       || (isSoloFounder
         // Land the buyer in #course, not on a generic billing page.
-        ? `${frontendUrl}/?workspace=${workspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
-        : `${frontendUrl}/?workspace=${workspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
+        ? `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=solo_founder&session_id={CHECKOUT_SESSION_ID}`
+        : `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&session_id={CHECKOUT_SESSION_ID}`)
     const cancelUrl = clientCancelUrl
-      || `${frontendUrl}/?workspace=${workspaceId}&checkout=canceled`
+      || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled`
 
     const affiliateOverrides = await affiliateCheckoutOverrides(userId)
+
+    // Reuse the workspace's Stripe customer (SHO-687). Every checkout used to
+    // send `customer_email`, which makes a *new* customer each time — including a
+    // re-subscribe after a cancel — so invoices, the billing portal and refunds
+    // were split across records for one workspace. Any customer we have billed
+    // it on works, a canceled subscription's included.
+    const reuseCustomerId = await billingService.findStripeCustomerId(billingWorkspaceId)
+    if (reuseCustomerId && affiliateOverrides.metadata) {
+      // Checkout cannot create or tag a customer it did not make, so an affiliate
+      // attribution is written onto the existing customer instead.
+      try {
+        await stripe.customers.update(reuseCustomerId, { metadata: affiliateOverrides.metadata })
+      } catch (err: any) {
+        console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+      }
+    }
 
     if (isSoloFounder) {
       // The course line and the first-year discount are provisioned objects,
@@ -8622,15 +8841,27 @@ app.post('/api/billing/checkout', async (c) => {
           userEmail,
           referralId,
           customerCreation: affiliateOverrides.customer_creation ?? null,
+          customerId: reuseCustomerId,
         }),
       )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: soloFounderService.SOLO_FOUNDER_OFFER,
+        plan: 'business',
+        billing_interval: 'annual',
+        trial: false,
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
       return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
     }
 
     const trialFields = await trialService.buildCheckoutTrialFields({
       trialMode,
       userId,
-      workspaceId,
+      // The subscription lands on the paying workspace, so trial eligibility is
+      // its history — not the hosted workspace's, which can never have any.
+      workspaceId: billingWorkspaceId,
       planId: checkoutPlanId,
       metadata,
       request: readSignupRequestInfo(c.req.raw.headers),
@@ -8642,13 +8873,20 @@ app.post('/api/billing/checkout', async (c) => {
       line_items: [{ price: priceId, quantity: seats }],
       success_url: successUrl,
       cancel_url: cancelUrl,
-      ...(userEmail && { customer_email: userEmail }),
+      // One customer per workspace (SHO-687). Stripe rejects `customer` together
+      // with `customer_email`/`customer_creation`, so those only apply when this
+      // workspace has never been billed and Checkout has to make the customer.
+      ...(reuseCustomerId
+        ? { customer: reuseCustomerId }
+        : {
+            ...(userEmail && { customer_email: userEmail }),
+            ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
+          }),
       // `referralId` was the Rewardful query parameter. Kept for one
       // release so in-flight mobile clients don't 500; ignored server-side
       // when the native affiliate flag is on (affiliateCheckoutOverrides
       // is authoritative).
       ...(referralId && { client_reference_id: referralId }),
-      ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
       // trial, card-only payment collection.
       ...trialFields,
@@ -8657,6 +8895,16 @@ app.post('/api/billing/checkout', async (c) => {
       after_expiration: { recovery: { enabled: true } },
     })
 
+    trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+      offer: 'none',
+      plan: checkoutPlanId,
+      billing_interval: billingInterval,
+      seats,
+      trial: trialFields.metadata?.trial === 'true',
+      checkout_session_id: session.id,
+      workspace_id: billingWorkspaceId,
+      ...billingAttributionProperties(trialFields.metadata),
+    })
     return c.json({ sessionId: session.id, url: session.url }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -8787,6 +9035,15 @@ app.get('/api/billing/workspace-plan', async (c) => {
     // owner's team workspace, because that is the credit it spends.
     const now = new Date()
     const creditBillingWorkspaceId = await billingService.resolveBillingWorkspaceId(workspaceId).catch(() => workspaceId)
+    // A hosted workspace is billed through the workspace that pays for it, and
+    // the billing page says which one that is (SHO-689). Null for the common
+    // case, where the workspace pays for itself.
+    const payer = creditBillingWorkspaceId !== workspaceId
+      ? await prisma.workspace.findUnique({
+          where: { id: creditBillingWorkspaceId },
+          select: { name: true },
+        }).catch(() => null)
+      : null
     const ownShogoCreditUsd = await shogoCreditService.availableShogoCredit(prisma, creditBillingWorkspaceId, now).catch(() => 0)
     const creditSource = await shogoCreditService.resolveShogoCreditSource(
       prisma,
@@ -8822,6 +9079,9 @@ app.get('/api/billing/workspace-plan', async (c) => {
       status: sub?.status ?? (source === 'grant' ? 'active' : null),
       billingInterval: sub?.billingInterval ?? null,
       seats: (sub as any)?.seats ?? 1,
+      // The workspace this one's plan and wallet come from, when it is not
+      // itself (a hosted workspace under its host owner's paid workspace).
+      billingWorkspace: payer?.name ? { id: creditBillingWorkspaceId, name: payer.name } : null,
       monthlyIncludedUsd: wallet?.monthlyIncludedUsd ?? 0,
       dailyIncludedUsd: wallet?.dailyIncludedUsd ?? 0,
       monthlyIncludedAllocationUsd: wallet?.monthlyIncludedAllocationUsd ?? 0,
@@ -8843,10 +9103,12 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // has since expired — surface a reactivate prompt instead of "enable
       // usage-based pricing".
       paidTier: overageStatus.paidTier,
-      // Whether the card has paid a real invoice. A trialing workspace is a
-      // paid tier but has never been charged, so overage is not trusted yet —
-      // surface this so the UI can explain why on-demand usage is paused.
-      overageTrusted: overageStatus.overageTrusted,
+      // Why a paid workspace cannot spend overage right now (SHO-694):
+      // `trialing`, `subscription_not_active`, `no_paid_invoice`,
+      // `no_payment_method` or `unpaid_overage_invoice`. `null` means overage is
+      // eligible; the UI shows one line of copy per reason next to the
+      // on-demand control instead of letting it be switched on.
+      overageBlockedReason: overageStatus.overageBlockedReason,
       overageHardLimitUsd: wallet?.overageHardLimitUsd ?? null,
       overageAccumulatedUsd: wallet?.overageAccumulatedUsd ?? 0,
       // Current overage block: the most unpaid overage the workspace can
@@ -8857,6 +9119,10 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Stripe's hosted invoice page for the pending block: pay it or confirm
       // a bank-required authentication there.
       overageOutstandingInvoiceUrl: wallet?.overageOutstandingInvoiceUrl ?? null,
+      // The first block is prepaid (SHO-694 §E): overage is on and eligible but
+      // no block has ever been paid, so the next dollar past the limits is
+      // charged as a $25 block up front. The UI says so before it happens.
+      overagePrepayRequired: overageStatus.overagePrepayRequired,
       // Rolling usage windows (time-gated "unlimited"). `limitUsd: null`
       // means the window is uncapped (enterprise).
       usageWindows,
@@ -9173,14 +9439,12 @@ app.post('/api/billing/verify-checkout', async (c) => {
         amountPaid,
         currency,
         trialing: existing.status === 'trialing',
+        offer: session.metadata?.offer ?? null,
         alreadyProvisioned: true,
       }, 200)
     }
 
-    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-      current_period_start?: number
-      current_period_end?: number
-    }
+    const stripeSubscription = await stripe.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
 
     // Trial seat cap (SHO-422): a session opened before the deploy, or one made
     // in the Stripe dashboard, can arrive here with more seats than a trial may
@@ -9203,13 +9467,10 @@ app.post('/api/billing/verify-checkout', async (c) => {
       if (cap.action !== 'none') return trialSeatLimitResponse(c)
     }
 
-    const now = Date.now()
-    const currentPeriodStart = stripeSubscription.current_period_start
-      ? stripeSubscription.current_period_start * 1000
-      : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-    const currentPeriodEnd = stripeSubscription.current_period_end
-      ? stripeSubscription.current_period_end * 1000
-      : now + (30 * 24 * 60 * 60 * 1000)
+    // Stripe puts the real period on the subscription's items since
+    // 2025-03-31.basil, so read it through the shared helper (SHO-686).
+    const { start: currentPeriodStart, end: currentPeriodEnd } =
+      subscriptionPeriodOf(stripeSubscription as any)
 
     // The buyer's return trip provisions the same subscription the webhooks do,
     // so the prepaid refusal has to hold here too (SHO-428) — otherwise landing
@@ -9236,6 +9497,36 @@ app.post('/api/billing/verify-checkout', async (c) => {
       }
     }
 
+    // A session paid after another one completed would add a second live
+    // subscription; retire the older one before it is written (SHO-687).
+    const supersede = await billingService.supersedeDuplicateSubscription({
+      stripe,
+      workspaceId,
+      incoming: {
+        id: stripeSubscription.id,
+        customer: (session.customer as string) ?? null,
+        created: Number(stripeSubscription.created) || Math.floor(Date.now() / 1000),
+        status: stripeSubscription.status,
+        planId,
+      },
+    })
+    if (supersede.action === 'kept-existing') {
+      // This session's subscription is the older one: the workspace already has
+      // the plan it should follow, so provision nothing and say so plainly.
+      return c.json({
+        ok: true,
+        workspaceId,
+        planId,
+        seats,
+        billingInterval,
+        amountPaid,
+        currency,
+        trialing: false,
+        offer: session.metadata?.offer ?? null,
+        alreadyProvisioned: true,
+      }, 200)
+    }
+
     await billingService.syncFromStripe({
       stripeSubscriptionId: stripeSubscription.id,
       stripeCustomerId: session.customer as string,
@@ -9247,7 +9538,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       currentPeriodStart: new Date(currentPeriodStart),
       currentPeriodEnd: new Date(currentPeriodEnd),
       cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
-    })
+    }, { supersedes: supersede.supersededSubscriptionId })
 
     await billingService.allocateMonthlyIncluded(workspaceId, planId, seats)
     console.log('[Billing] Verify-checkout: subscription provisioned for workspace:', workspaceId, 'plan:', planId, 'seats:', seats)
@@ -9273,6 +9564,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       amountPaid,
       currency,
       trialing: stripeSubscription.status === 'trialing',
+      offer: session.metadata?.offer ?? null,
     }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
@@ -9341,6 +9633,16 @@ app.post('/api/billing/usage-based-pricing', async (c) => {
       overageAccumulatedUsd: wallet.overageAccumulatedUsd,
     })
   } catch (error: any) {
+    if (error?.message === billingService.OVERAGE_REQUIRES_PAID_PLAN) {
+      const reason = error instanceof billingService.OverageRequiresPaidPlanError ? error.reason : null
+      return c.json({
+        error: {
+          code: billingService.OVERAGE_REQUIRES_PAID_PLAN,
+          reason,
+          message: billingService.overageBlockedReasonMessage(reason),
+        },
+      }, 409)
+    }
     if (error?.message === billingService.OVERAGE_REQUIRES_SUBSCRIPTION) {
       return c.json({
         error: {
@@ -10077,10 +10379,7 @@ app.post('/api/webhooks/stripe', async (c) => {
     switch (event.type) {
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
-        const subscription = event.data.object as StripeTypes.Subscription & {
-          current_period_start?: number
-          current_period_end?: number
-        }
+        const subscription = event.data.object as StripeTypes.Subscription
         console.log('[Webhook] Subscription event:', {
           type: event.type,
           subscriptionId: subscription.id,
@@ -10094,15 +10393,25 @@ app.post('/api/webhooks/stripe', async (c) => {
         // Shogo plan. Resolution is price-first (see
         // `resolveSubscriptionContext`) so a scheduled price flip reaches a
         // subscription whose metadata is stale or missing.
+        const existingRowRef: {
+          value: { workspaceId: string; planId: string | null; billingInterval: string | null } | null
+        } = { value: null }
         const resolved = await resolveSubscriptionContext(subscription, async (stripeSubscriptionId) => {
           const row = await prisma.subscription.findUnique({
             where: { stripeSubscriptionId },
-            select: { workspaceId: true, planId: true },
+            select: { workspaceId: true, planId: true, billingInterval: true },
           })
+          existingRowRef.value = row
           return row
         })
         const wsId = resolved?.workspaceId
         const metaPlanId = resolved?.planId
+        if (!resolved) {
+          await warnIfUnresolvedSubscription(subscription as any, {
+            hadDbRow: existingRowRef.value !== null,
+            findInstanceSubscription: (id) => instanceService.findInstanceSubscriptionByStripeId(id),
+          })
+        }
         // Solo Founder (SHO-428): a prepaid card is refused here as well as in
         // `checkout.session.completed`, because Stripe may deliver this event
         // first. Without this the plan and its allowance would be provisioned
@@ -10124,7 +10433,13 @@ app.post('/api/webhooks/stripe', async (c) => {
         if (wsId && metaPlanId) {
           try {
             let quantity = resolved.seats
-            const billingInterval = (subscription.metadata?.billingInterval as 'monthly' | 'annual') || 'monthly'
+            // The price's own `recurring.interval` is the truth; metadata is only
+            // a fallback (an annual sub without `metadata.billingInterval` used to
+            // be saved as monthly), then the row we already have, then monthly.
+            const billingInterval = billingIntervalOf(
+              subscription as any,
+              existingRowRef.value?.billingInterval ?? 'monthly',
+            )
 
             // Free trial: enforce one trial per card/user before provisioning.
             // A blocked card's subscription is cancelled inside recordTrialStart.
@@ -10170,13 +10485,27 @@ app.post('/api/webhooks/stripe', async (c) => {
               if (cap.action === 'clamped') quantity = cap.seats
             }
 
-            const now = Date.now()
-            const currentPeriodStart = subscription.current_period_start
-              ? subscription.current_period_start * 1000
-              : (subscription.billing_cycle_anchor || subscription.start_date) * 1000 || now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(subscription as any)
+
+            // A late event for a subscription we already retired must never flip
+            // the row back (SHO-687): the newest live sub wins, and the older one
+            // is cancelled and refunded rather than written.
+            const supersede = await billingService.supersedeDuplicateSubscription({
+              stripe,
+              workspaceId: wsId,
+              incoming: {
+                id: subscription.id,
+                customer: (subscription.customer as string) ?? null,
+                created: Number(subscription.created) || Math.floor(Date.now() / 1000),
+                status: subscription.status,
+                planId: metaPlanId,
+              },
+            })
+            if (supersede.action === 'kept-existing') {
+              console.log('[Webhook] Subscription event is for a superseded subscription:', subscription.id)
+              break
+            }
 
             await billingService.syncFromStripe({
               stripeSubscriptionId: subscription.id,
@@ -10190,7 +10519,7 @@ app.post('/api/webhooks/stripe', async (c) => {
               currentPeriodStart: new Date(currentPeriodStart),
               currentPeriodEnd: new Date(currentPeriodEnd),
               cancelAtPeriodEnd: subscription.cancel_at_period_end ?? false,
-            })
+            }, { supersedes: supersede.supersededSubscriptionId })
 
             // Recompute the wallet's monthly included USD when seats / plan
             // changed mid-cycle. `allocateMonthlyIncluded` resets overage; for
@@ -10238,13 +10567,8 @@ app.post('/api/webhooks/stripe', async (c) => {
         try {
           const instanceSub = await instanceService.findInstanceSubscriptionByStripeId(subscription.id)
           if (instanceSub) {
-            const now = Date.now()
-            const currentPeriodStart = subscription.current_period_start
-              ? subscription.current_period_start * 1000
-              : now
-            const currentPeriodEnd = subscription.current_period_end
-              ? subscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(subscription as any)
             await instanceService.syncInstanceSubscriptionStatus(
               subscription.id,
               subscription.status as any,
@@ -10366,17 +10690,9 @@ app.post('/api/webhooks/stripe', async (c) => {
           const { workspaceId, billingInterval } = session.metadata
           if (workspaceId && normalizedSize && billingInterval && session.subscription && session.customer) {
             try {
-              const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-                current_period_start?: number
-                current_period_end?: number
-              }
-              const now = Date.now()
-              const currentPeriodStart = stripeSubscription.current_period_start
-                ? stripeSubscription.current_period_start * 1000
-                : now
-              const currentPeriodEnd = stripeSubscription.current_period_end
-                ? stripeSubscription.current_period_end * 1000
-                : now + (30 * 24 * 60 * 60 * 1000)
+              const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
+              const { start: currentPeriodStart, end: currentPeriodEnd } =
+                subscriptionPeriodOf(stripeSubscription as any)
 
               await instanceService.syncInstanceFromStripe(
                 workspaceId,
@@ -10405,10 +10721,7 @@ app.post('/api/webhooks/stripe', async (c) => {
         const { workspaceId, planId, billingInterval, seats: seatsRaw } = session.metadata || {}
         if (workspaceId && planId && billingInterval && session.subscription && session.customer) {
           try {
-            const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription & {
-              current_period_start?: number
-              current_period_end?: number
-            }
+            const stripeSubscription = await stripe!.subscriptions.retrieve(session.subscription as string) as StripeTypes.Subscription
             // The licensed (plan) item's price — never the metered overage
             // item. Stored on the Subscription row so `getPlanAllowance`
             // knows whether this seat was sold before or after v2.5.0.
@@ -10418,13 +10731,8 @@ app.post('/api/webhooks/stripe', async (c) => {
               : (typeof planItem?.price === 'string' ? planItem.price : null)
             const checkoutSeats = Math.max(1, Math.floor(Number(seatsRaw) || planItem?.quantity || 1))
 
-            const now = Date.now()
-            const currentPeriodStart = stripeSubscription.current_period_start
-              ? stripeSubscription.current_period_start * 1000
-              : (stripeSubscription.billing_cycle_anchor || stripeSubscription.start_date) * 1000 || now
-            const currentPeriodEnd = stripeSubscription.current_period_end
-              ? stripeSubscription.current_period_end * 1000
-              : now + (30 * 24 * 60 * 60 * 1000)
+            const { start: currentPeriodStart, end: currentPeriodEnd } =
+              subscriptionPeriodOf(stripeSubscription as any)
 
             // Solo Founder (SHO-428): the cheap year of Business must not be a
             // prepaid card. Checkout cannot filter by funding type, so the card
@@ -10491,6 +10799,27 @@ app.post('/api/webhooks/stripe', async (c) => {
               if (cap.action === 'already_blocked') break
             }
 
+            // Two sessions completed for one workspace (two tabs, two checkout
+            // attempts, or a recovered abandoned session): the newest subscription
+            // wins and the older one is cancelled and refunded (SHO-687).
+            const supersede = await billingService.supersedeDuplicateSubscription({
+              stripe,
+              workspaceId,
+              incoming: {
+                id: stripeSubscription.id,
+                customer: (session.customer as string) ?? null,
+                created: Number(stripeSubscription.created)
+                  || Number(session.created)
+                  || Math.floor(Date.now() / 1000),
+                status: stripeSubscription.status,
+                planId,
+              },
+            })
+            if (supersede.action === 'kept-existing') {
+              console.log('[Webhook] Checkout completed for a superseded subscription:', stripeSubscription.id)
+              break
+            }
+
             await billingService.syncFromStripe({
               stripeSubscriptionId: stripeSubscription.id,
               stripeCustomerId: session.customer as string,
@@ -10503,7 +10832,7 @@ app.post('/api/webhooks/stripe', async (c) => {
               currentPeriodStart: new Date(currentPeriodStart),
               currentPeriodEnd: new Date(currentPeriodEnd),
               cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end ?? false,
-            })
+            }, { supersedes: supersede.supersededSubscriptionId })
 
             if (trialing) {
               // No paid invoice yet: keep the free allowance. The monthly
@@ -10572,6 +10901,36 @@ app.post('/api/webhooks/stripe', async (c) => {
               } catch (conversionErr: any) {
                 console.warn('[Webhook] ad conversion lookup failed:', conversionErr?.message ?? conversionErr)
               }
+            }
+
+            // The checkout_started → subscription_started funnel in PostHog,
+            // split by offer. Keyed on the session and stamped with the
+            // subscription's own time, so a redelivery is the same event.
+            try {
+              const startedBy = session.metadata?.userId
+                || (await prisma.member.findFirst({
+                  where: { workspaceId, projectId: null, role: 'owner' },
+                  select: { userId: true },
+                }))?.userId
+              const currency = (session.currency ?? 'usd').toUpperCase()
+              const divisor = STRIPE_ZERO_DECIMAL_CURRENCIES.has(currency) ? 1 : 100
+              trackBillingEvent(startedBy, BILLING_EVENTS.SUBSCRIPTION_STARTED, {
+                offer: session.metadata?.offer || 'none',
+                plan: planId,
+                billing_interval: session.metadata?.billingInterval,
+                seats: checkoutSeats,
+                trial: trialing,
+                value: (session.amount_total ?? 0) / divisor,
+                currency,
+                checkout_session_id: session.id,
+                workspace_id: workspaceId,
+                ...billingAttributionProperties(session.metadata as Record<string, string> | null),
+              }, {
+                dedupeKey: session.id,
+                timestamp: new Date((Number(stripeSubscription.created) || Math.floor(Date.now() / 1000)) * 1000),
+              })
+            } catch (eventErr: any) {
+              console.warn('[Webhook] subscription_started event failed:', eventErr?.message ?? eventErr)
             }
 
             // Solo Founder fulfilment (SHO-428): the plan is provisioned above,
@@ -10904,12 +11263,16 @@ app.post('/api/webhooks/stripe', async (c) => {
         const invoice = event.data.object as StripeTypes.Invoice
         const wsId = invoice.metadata?.kind === 'overage_block' ? invoice.metadata?.workspaceId : undefined
         if (wsId && invoice.id) {
-          try {
-            const released = await billingService.releaseOverageInvoice(wsId, invoice.id)
-            console.log('[Webhook] Overage invoice released:', { workspaceId: wsId, invoiceId: invoice.id, type: event.type, released })
-          } catch (err: any) {
-            console.error('[Webhook] Failed to release overage invoice:', err.message)
-          }
+          // The hold stays (SHO-694): a void or uncollectible block is a
+          // default, and releasing it would let the workspace run up another
+          // one. An `uncollectible` invoice paid later clears it through
+          // `invoice.payment_succeeded`; a voided one is released by a
+          // super-admin (`POST /api/admin/workspaces/:id/overage/release`).
+          console.warn('[Webhook] Overage invoice defaulted; hold kept, overage stays paused:', {
+            workspaceId: wsId,
+            invoiceId: invoice.id,
+            type: event.type,
+          })
         }
         break
       }
@@ -11098,6 +11461,63 @@ app.post(
     })
   },
 )
+
+// Release a paused overage hold without treating the block as paid (SHO-694).
+// A voided invoice can never be paid, so this is the only way overage resumes
+// for it; a defaulted (uncollectible) block clears itself if it is paid later.
+// Super-admin only, and deliberately not an agent tool.
+app.post(
+  '/api/admin/workspaces/:id/overage/release',
+  authMiddleware,
+  requireAuth,
+  requireSuperAdmin,
+  async (c) => {
+    const requestedWorkspaceId = c.req.param('id')
+    const body = (await c.req.json().catch(() => ({}))) as { invoiceId?: string }
+    const billingWorkspaceId = await billingService.resolveBillingWorkspaceId(requestedWorkspaceId)
+    const wallet = await prisma.usageWallet.findUnique({
+      where: { workspaceId: billingWorkspaceId },
+      select: { overageOutstandingInvoiceId: true, overageOutstandingUsd: true },
+    })
+    if (!wallet) {
+      return c.json({ error: { code: 'not_found', message: 'No usage wallet for this workspace' } }, 404)
+    }
+    const invoiceId = typeof body?.invoiceId === 'string' && body.invoiceId
+      ? body.invoiceId
+      : wallet.overageOutstandingInvoiceId
+    if (!invoiceId) {
+      return c.json({ error: { code: 'no_hold', message: 'This workspace has no overage hold to release.' } }, 404)
+    }
+    if (wallet.overageOutstandingInvoiceId && wallet.overageOutstandingInvoiceId !== invoiceId) {
+      return c.json(
+        {
+          error: {
+            code: 'invoice_mismatch',
+            message: `The hold is on invoice ${wallet.overageOutstandingInvoiceId}.`,
+          },
+        },
+        409,
+      )
+    }
+    const released = await billingService.releaseOverageInvoice(billingWorkspaceId, invoiceId)
+    const auth = c.get('auth') as any
+    console.warn('[admin] overage hold released:', {
+      workspaceId: billingWorkspaceId,
+      invoiceId,
+      released,
+      actor: auth?.user?.id ?? auth?.userId ?? null,
+    })
+    return c.json({ ok: true, released, invoiceId, overageOutstandingUsd: wallet.overageOutstandingUsd })
+  },
+)
+
+// Ops workspace delete: the same teardown as the user delete (SHO-690). The
+// generated router below runs no model hooks, so its bare `prisma.workspace.delete`
+// skipped the child guard, the Stripe cancel and the bucket purge. Mounted
+// FIRST — Hono's first match wins — so a regenerate cannot take it back.
+// Desktop keeps no admin surface: `adminWorkspaceDeleteRoutes` is an empty
+// router in local mode (its delete is `local-workspaces.ts`, which cancels first).
+app.route('/api/admin', adminWorkspaceDeleteRoutes())
 
 // Generated admin CRUD routes - full model CRUD with pagination/search/sorting.
 // Protected by auth + super_admin. NOTE: createAdminRoutes applies these as
