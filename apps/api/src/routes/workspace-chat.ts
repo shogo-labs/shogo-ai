@@ -346,6 +346,8 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
     if (ifRangeHeader) headers.set('if-range', ifRangeHeader)
     headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
 
+    const { runtimeFetch, isRuntimeMisroutedError } = await import('../lib/runtime-fetch')
+
     try {
       const method = c.req.method
       // A body that is a file — a chat attachment or an IDE file write — is
@@ -376,12 +378,30 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
         : method === 'GET' || method === 'HEAD'
           ? undefined
           : await c.req.arrayBuffer()
-      const response = await fetch(`${runtimeRes.url}${path}${qs}`, {
-        method,
-        headers,
-        body,
-        ...(streamUpload ? { duplex: 'half' } : {}),
-      } as RequestInit)
+      // Guarded (SHO-699): this route relays a page/asset body to the caller, so
+      // it must never hand back one a different runtime answered. A misroute is
+      // re-resolved once per attempt; a second refusal is a retryable 503 below,
+      // never the other runtime's body.
+      let proxyTarget = runtimeRes
+      let reResolved = false
+      const response = await runtimeFetch({
+        logTag: 'workspace-agent-proxy',
+        runtimeKey: runtimeRes.runtimeKey ?? null,
+        init: {
+          method,
+          headers,
+          body,
+          ...(streamUpload ? { duplex: 'half' } : {}),
+        } as RequestInit,
+        resolve: async () => {
+          if (reResolved) {
+            const fresh = await resolveOr501(c, workspaceId, [], 'WorkspaceAgentProxy', undefined, auth.kind)
+            if (!('res' in fresh)) proxyTarget = fresh
+          }
+          reResolved = true
+          return { url: `${proxyTarget.url}${path}${qs}`, runtimeKey: proxyTarget.runtimeKey ?? null }
+        },
+      })
       // Every upstream header the client needs, like the project sibling
       // (`server.ts` agent-proxy): dropping `content-range`/`accept-ranges`
       // turns a 206 into an unusable one and hides the file's size from the
@@ -395,6 +415,15 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       })
       return new Response(response.body, { status: response.status, headers: responseHeaders })
     } catch (err: any) {
+      if (isRuntimeMisroutedError(err)) {
+        console.error(
+          `[WorkspaceAgentProxy] runtime refused ${workspaceId}${path} as misrouted — not relaying its body`,
+        )
+        return c.json(
+          { error: { code: 'runtime_misrouted', message: 'Couldn’t reach your agent — retrying', retryable: true } },
+          503,
+        )
+      }
       console.warn(`[WorkspaceAgentProxy] proxy error for ${workspaceId}${path}:`, err?.message || err)
       return c.json({ error: { code: 'proxy_error', message: 'Failed to reach the workspace runtime' } }, 502)
     }

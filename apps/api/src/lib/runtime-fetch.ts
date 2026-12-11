@@ -226,25 +226,31 @@ export async function judgeRuntimeResponse(
   return { misrouted: false }
 }
 
-/** The caller's headers plus our identity header, keeping their shape (a plain
- * object stays a plain object — several call sites thread it into code that
- * reads it as one). */
-function withRuntimeKey(headers: HeadersInit | undefined, runtimeKey: string): Record<string, string> {
+/** The caller's headers plus our identity header, keeping their shape: a
+ * `Headers` stays a `Headers` (several call sites hand one in and read it back
+ * afterwards), a plain object stays a plain object. */
+function withRuntimeKey(headers: HeadersInit | undefined, runtimeKey: string): HeadersInit {
+  const headerBag = headers as { forEach?: unknown } | undefined
+  const isHeaders =
+    headers instanceof Headers ||
+    (typeof headerBag?.forEach === 'function' && !Array.isArray(headers))
+  if (isHeaders) {
+    const out = new Headers(headers as HeadersInit)
+    // Ours wins: a caller must not be able to address a runtime other than the
+    // one it is asking for.
+    out.set(RUNTIME_FOR_HEADER, runtimeKey)
+    return out
+  }
   const out: Record<string, string> = {}
   if (!headers) return { [RUNTIME_FOR_HEADER]: runtimeKey }
-  if (typeof (headers as Headers).forEach === 'function' && !Array.isArray(headers)) {
-    ;(headers as Headers).forEach((value, key) => {
-      out[key] = value
-    })
-  } else if (Array.isArray(headers)) {
+  if (Array.isArray(headers)) {
     for (const [key, value] of headers) out[key] = value
   } else {
     for (const [key, value] of Object.entries(headers as Record<string, string>)) {
       if (value !== undefined) out[key] = value
     }
   }
-  // Ours wins: a caller must not be able to address a runtime other than the one
-  // it is asking for.
+  // Ours wins, for the reason above.
   out[RUNTIME_FOR_HEADER] = runtimeKey
   return out
 }

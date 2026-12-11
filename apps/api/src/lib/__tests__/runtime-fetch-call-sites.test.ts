@@ -69,9 +69,10 @@ const ALLOWED_RAW: Array<{ file: string; match: string; reason: string }> = [
 const RUNTIME_URL_EXPR =
   /(?:podUrl|runtimeUrl|publishedServiceUrl|hostTunnelRuntimeUrl|resolved\.url|resolution\.url|target\.url|podTarget\.url)/
 
-/** A call that resolves a runtime's URL. */
+/** A call that resolves a runtime's URL. `resolveOr501` is `routes/workspace-chat.ts`'s
+ * wrapper around `resolveWorkspaceRuntimeUrl` — it hands back `{ url, runtimeKey }`. */
 const RUNTIME_RESOLVER =
-  /(?:resolveProjectPodUrl|resolvePodUrl|resolveKnativePodUrl|getProjectPodUrl|getProjectPodTarget|getMetalProjectUrl|getMetalPublishedUrl|resolveWorkspaceRuntimeUrl|resolveAgentRuntimeUrl|resolveAgentRuntimeTarget)\b/
+  /(?:resolveProjectPodUrl|resolvePodUrl|resolveKnativePodUrl|getProjectPodUrl|getProjectPodTarget|getMetalProjectUrl|getMetalPublishedUrl|resolveWorkspaceRuntimeUrl|resolveAgentRuntimeUrl|resolveAgentRuntimeTarget|resolveOr501)\b/
 
 function walk(dir: string): string[] {
   const out: string[] = []
@@ -137,6 +138,16 @@ function isRuntimeUrl(expr: ts.Node, sf: ts.SourceFile, depth = 0): boolean {
   if (depth > 6) return false // a cycle (`A = B, B = A`) says nothing
   const text = expr.getText(sf)
   if (RUNTIME_URL_EXPR.test(text) || RUNTIME_RESOLVER.test(text)) return true
+  // `X.url` (or `X.runtimeKey`) where X is what a resolver handed back. A route
+  // that keeps the whole `{ url, mode, runtimeKey }` object and fetches
+  // `X.url` is the same call as one that destructured it, and the first version
+  // of this check read only the property name and moved on.
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    (expr.name.text === 'url' || expr.name.text === 'runtimeKey')
+  ) {
+    return isRuntimeUrl(expr.expression, sf, depth + 1)
+  }
   if (ts.isIdentifier(expr)) {
     const decl = declarationOf(expr, sf)
     return decl?.initializer ? isRuntimeUrl(decl.initializer, sf, depth + 1) : false
