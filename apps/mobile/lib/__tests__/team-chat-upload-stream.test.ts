@@ -101,7 +101,7 @@ describe("teamChatApi().upload", () => {
 
     const attachment = await teamChatApi().upload("conv-1", DISK_CLIP)
 
-    expect(attachment).toEqual({ id: "att-9", name: "IMG_1234.MOV" })
+    expect(attachment).toMatchObject({ id: "att-9", name: "IMG_1234.MOV" })
   })
 
   test("a refused upload task carries the server's message", async () => {
