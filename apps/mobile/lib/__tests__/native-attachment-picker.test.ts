@@ -34,12 +34,17 @@ mock.module("expo-file-system/legacy", () => ({
 
 const {
   NATIVE_MEDIA_TYPES,
+  NATIVE_VIDEO_EXPORT_MB_PER_MINUTE,
+  NATIVE_VIDEO_EXPORT_PRESET,
   attachmentFromAsset,
   cameraPickerOptions,
   libraryPickerOptions,
   mimeFromName,
   withPassthroughVideo,
 } = await import("../native-media-attachment")
+
+const { VideoExportPreset } = await import("expo-image-picker")
+const { clientUploadLimit } = await import("../upload-limits")
 
 type Asset = Parameters<typeof attachmentFromAsset>[0]
 
@@ -88,19 +93,39 @@ describe("SHO-386 — pickers ask for photos and videos", () => {
 })
 
 describe("SHO-702 — videos are exported small enough to attach", () => {
-  test("both pickers ask for a 1080p H.264 export", () => {
-    expect(libraryPickerOptions(2).videoExportPreset).toBe(7)
-    expect(cameraPickerOptions().videoExportPreset).toBe(7)
+  test("both pickers ask for the chosen 540p H.264 export", () => {
+    expect(NATIVE_VIDEO_EXPORT_PRESET).toBe(VideoExportPreset.H264_960x540)
+    expect(libraryPickerOptions(2).videoExportPreset).toBe(
+      NATIVE_VIDEO_EXPORT_PRESET
+    )
+    expect(cameraPickerOptions().videoExportPreset).toBe(
+      NATIVE_VIDEO_EXPORT_PRESET
+    )
   })
 
   test("the fallback keeps every other option and drops only the export", () => {
     const options = libraryPickerOptions(3)
     const fallback = withPassthroughVideo(options)
 
-    expect(fallback.videoExportPreset).toBe(0)
+    expect(fallback.videoExportPreset).toBe(VideoExportPreset.Passthrough)
     expect(fallback.mediaTypes).toEqual(options.mediaTypes)
     expect(fallback.selectionLimit).toBe(3)
-    expect(options.videoExportPreset).toBe(7)
+    expect(options.videoExportPreset).toBe(NATIVE_VIDEO_EXPORT_PRESET)
+  })
+
+  /**
+   * The preset is a resolution, not a promise about bytes: 1080p measured
+   * 77 MB and 720p 54.5 MB for the same 60 s clip (QA, #2495), so the only
+   * guard that stops a silent re-break is the export's real size against the
+   * ceiling the composer enforces. A new preset needs a fresh measurement.
+   */
+  test("a minute of exported video measurably fits the team-chat ceiling", () => {
+    const cap = clientUploadLimit("team-chat")
+    expect(cap).toBe(50 * 1024 * 1024)
+
+    const mbPerMinute = NATIVE_VIDEO_EXPORT_MB_PER_MINUTE[NATIVE_VIDEO_EXPORT_PRESET]
+    expect(mbPerMinute).toBeGreaterThan(0)
+    expect(mbPerMinute! * 1024 * 1024).toBeLessThan(cap!)
   })
 })
 

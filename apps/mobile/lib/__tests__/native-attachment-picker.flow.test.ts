@@ -262,19 +262,19 @@ describe("SHO-386 — the camera records video too", () => {
   })
 })
 
-describe("SHO-702 — a phone video is exported at 1080p so it fits the cap", () => {
-  test("the library asks for a 1080p export, not the 4K original", async () => {
+describe("SHO-702 — a phone video is exported at 540p so a minute fits the cap", () => {
+  test("the library asks for the 540p export, not the 4K original", async () => {
     runAction("library")
     await settle()
 
-    expect(libraryOptions?.videoExportPreset).toBe(7)
+    expect(libraryOptions?.videoExportPreset).toBe(5)
   })
 
-  test("the camera asks for a 1080p export too", async () => {
+  test("the camera asks for the 540p export too", async () => {
     runAction("camera")
     await settle()
 
-    expect(cameraOptions?.videoExportPreset).toBe(7)
+    expect(cameraOptions?.videoExportPreset).toBe(5)
   })
 
   test("a clip iOS will not export falls back to the original, not an error", async () => {
@@ -288,7 +288,7 @@ describe("SHO-702 — a phone video is exported at 1080p so it fits the cap", ()
     expect(files).toHaveLength(1)
     expect(files[0]!.uri).toBe(VIDEO.uri)
     expect(libraryLaunches).toHaveLength(2)
-    expect(libraryLaunches[0]?.videoExportPreset).toBe(7)
+    expect(libraryLaunches[0]?.videoExportPreset).toBe(5)
     expect(libraryLaunches[1]?.videoExportPreset).toBe(0)
   })
 
@@ -304,10 +304,10 @@ describe("SHO-702 — a phone video is exported at 1080p so it fits the cap", ()
 
     expect(errors).toEqual([])
     expect(files).toHaveLength(1)
-    expect(cameraLaunches.map((o) => o.videoExportPreset)).toEqual([7, 0])
+    expect(cameraLaunches.map((o) => o.videoExportPreset)).toEqual([5, 0])
   })
 
-  test("the exported file's own type wins over the asset's original report", async () => {
+  test("the exported file's own name and type win over the asset's report", async () => {
     libraryResult = {
       canceled: false,
       assets: [
@@ -323,7 +323,7 @@ describe("SHO-702 — a phone video is exported at 1080p so it fits the cap", ()
     const { files } = runAction("library")
     await settle()
 
-    expect(files[0]!.name).toBe("IMG_1234.MOV")
+    expect(files[0]!.name).toBe("IMG_1234.mp4")
     expect(files[0]!.type).toBe("video/mp4")
     expect(files[0]!.uri).toBe("file:///var/mobile/tmp/IMG_1234.mp4")
   })

@@ -26,10 +26,31 @@ export const NATIVE_MEDIA_TYPES: MediaType[] = ["images", "videos"]
 /**
  * Without a preset iOS hands over the untouched original: a 20 s 4K HEVC clip
  * is 60–200 MB, over the team-chat ceiling and slow to page through on the
- * phone. 1080p H.264 puts a normal clip in the tens of megabytes and plays in
- * every client (SHO-702).
+ * phone.
+ *
+ * 540p H.264 is what measurably clears that ceiling: measured on real iPhone
+ * clips with `AVAssetExportPreset960x540` (QA, #2495), a 60 s export is
+ * 35.6 MB — 1080p is 77.1 MB and 720p 54.5 MB, both still refused at 50 MB.
+ *
+ * **iOS only.** Android has no transcode in expo-image-picker (`videoQuality`
+ * and `videoExportPreset` are iOS options), so an Android clip still uploads
+ * as recorded and a 4K one is still refused by the ceiling.
  */
-export const NATIVE_VIDEO_EXPORT_PRESET = VideoExportPreset.H264_1920x1080
+export const NATIVE_VIDEO_EXPORT_PRESET = VideoExportPreset.H264_960x540
+
+/**
+ * What each iOS preset actually produces for a 60 s clip, in MB — measured on
+ * a real 1080p HEVC iPhone recording (QA, #2495), not taken from a bitrate
+ * table. Kept beside the preset so the choice can be re-checked against the
+ * upload ceiling without a device (see `native-attachment-picker.test.ts`).
+ */
+export const NATIVE_VIDEO_EXPORT_MB_PER_MINUTE: Partial<
+  Record<VideoExportPreset, number>
+> = {
+  [VideoExportPreset.H264_1920x1080]: 77.1,
+  [VideoExportPreset.H264_1280x720]: 54.5,
+  [VideoExportPreset.H264_960x540]: 35.6,
+}
 
 export function newAttachmentId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -106,6 +127,11 @@ function isVideoAsset(asset: ImagePickerAsset): boolean {
 }
 
 const VIDEO_FILE_NAME = /\.(mp4|mov|m4v|webm)$/i
+
+function extensionOf(name: string): string | null {
+  const dot = name.lastIndexOf(".")
+  return dot > 0 ? name.slice(dot).toLowerCase() : null
+}
 
 /**
  * The name of the file the picker actually wrote. A 1080p export lands next to
@@ -185,10 +211,17 @@ export async function attachmentFromAsset(
     }
     const diskName = pickedVideoFileName(asset.uri)
     const diskExt = diskName ? diskName.slice(diskName.lastIndexOf(".")) : ".mov"
+    // The export writes a different file next to the original, and the
+    // attachment's name is the download filename clients show — so when the
+    // bytes and the name disagree, the bytes win (SHO-702).
+    const exportedCopy =
+      name !== undefined &&
+      diskName !== null &&
+      extensionOf(name) !== extensionOf(diskName)
     // A capture has no name of its own, so it gets one; a library pick keeps
-    // the asset's, falling back to the file the picker wrote (SHO-702).
+    // the asset's.
     const videoName =
-      name ??
+      (exportedCopy ? diskName : name) ??
       (source === "library" ? diskName : null) ??
       `video_${newAttachmentId()}${diskExt}`
     return {
