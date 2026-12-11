@@ -49,13 +49,16 @@ class TestPool extends MetalWarmPool {
   protected override async fetchHomeExport(): Promise<any> {
     return null
   }
-  protected override async uploadBackupGuarded(): Promise<any> {
+  protected override async uploadBackupGuarded(projectId: string): Promise<any> {
+    this.events.push(`source ${projectId}`)
     return { status: 'written', etag: '"s"' }
   }
-  protected override async uploadRepoGuarded(): Promise<any> {
+  protected override async uploadRepoGuarded(projectId: string): Promise<any> {
+    this.events.push(`repo ${projectId}`)
     return { status: 'written', etag: '"r"' }
   }
-  protected override async uploadDataGuarded(): Promise<any> {
+  protected override async uploadDataGuarded(projectId: string): Promise<any> {
+    this.events.push(`data ${projectId}`)
     return { status: 'written', etag: '"d"' }
   }
   protected override async fetchDataExport(): Promise<any> {
@@ -77,9 +80,25 @@ class TestPool extends MetalWarmPool {
     })
   }
 
+  thaws: string[] = []
+  destroyFails = false
+
+  /** A destroy that throws leaves a frozen VM behind — the one abort we must undo. */
+  override async destroy(projectId: string) {
+    this.events.push(`destroy ${projectId}`)
+    if (this.destroyFails) throw new Error('fc destroy failed')
+    return super.destroy(projectId)
+  }
+
+  /** A thaw is only ever called by the pool when IT holds the quiesce. */
+  protected override async thawGuest(_a: AssignedVm, how: HostCaptureReport['quiesce']): Promise<void> {
+    this.thaws.push(String(how))
+  }
+
   /** The host capture, driven directly: these tests are about the gate. */
   override async captureDataFromDisks(): Promise<HostCaptureReport> {
     this.captureCalls++
+    this.events.push('capture')
     const base: HostCaptureReport = {
       runtimeKey: 'p1',
       ok: true,
@@ -244,5 +263,69 @@ describe('recycle refuses a stale durable archive', () => {
       detail: 'operator accepted the stale archive "real-etag" (is 480h old)',
     })
     expect(stopped).toEqual(['vm-1'])
+  })
+})
+
+/**
+ * The capture has to be the LAST thing that touches the guest (SHO-710 review).
+ *
+ * It used to run before `home`, `published-data`, `stop-tasks` and `source`, all
+ * of which work on the LIVE VM — so a rotation dropped everything written
+ * between the capture point and `destroy()`, while the commit message and the
+ * runbook claimed "pause → capture → destroy without ever resuming". Two things
+ * make the claim true: `data` runs last, and a successful capture HOLDS the
+ * freeze so the destroy is the next thing that happens to that VM.
+ */
+describe('the data capture is the last thing that touches the guest', () => {
+  test('a held capture destroys without ever thawing, and nothing runs after it', async () => {
+    const pool = makePool()
+    pool.add('p1')
+    pool.guestDataFails = true
+    pool.captured = { ok: true, quiesceHeld: 'guest-freeze' }
+    pool.archive = { at: Date.now() - 60 * 60 * 1000, etag: '"fresh"' }
+
+    const r = await pool.recycle('p1')
+
+    expect(r.aborted).toBe(false)
+    // The capture is the last thing before the destroy: every other step that
+    // works on the live VM (repo, home, source) already ran, so there is no
+    // window in which the guest can write past the captured point.
+    expect(pool.events).toEqual(['repo p1', 'source p1', 'capture', 'destroy p1'])
+    expect(pool.thaws).toEqual([])
+    expect(stopped).toEqual(['vm-1'])
+    expect(step(r, 'thaw')).toBeUndefined()
+  })
+
+  test('a destroy that fails hands the guest back, or it stays frozen forever', async () => {
+    const pool = makePool()
+    pool.add('p1')
+    pool.guestDataFails = true
+    pool.captured = { ok: true, quiesceHeld: 'guest-freeze' }
+    pool.archive = { at: Date.now() - 60_000, etag: '"fresh"' }
+    // The only way to reach the destroy with the guest still frozen — and then
+    // fail at it — is a bad teardown. The VM is still there and still frozen, so
+    // this is the one abort that MUST thaw.
+    pool.destroyFails = true
+
+    await expect(pool.recycle('p1')).rejects.toThrow('fc destroy failed')
+
+    expect(pool.thaws).toEqual(['guest-freeze'])
+  })
+
+  test('a capture that failed holds nothing, so the pool does not double-thaw', async () => {
+    const pool = makePool()
+    pool.add('p1')
+    pool.guestDataFails = true
+    // `ok: false` never sets `quiesceHeld`: the capture already thawed itself in
+    // its own `finally`, and thawing again would thaw a guest that may have been
+    // re-frozen for the next attempt.
+    pool.captured = { ok: false, error: 'no_workspace_drive' }
+    pool.archive = { at: Date.now() - 20 * DAY, etag: '"old"' }
+
+    const r = await pool.recycle('p1')
+
+    expect(r.aborted).toBe(true)
+    expect(pool.thaws).toEqual([])
+    expect(step(r, 'thaw')).toBeUndefined()
   })
 })

@@ -45,8 +45,6 @@ export const CAPTURE_UPLOAD_DIRS = ['uploads', 'public/uploads', 'storage'] as c
 
 /** The guest workspace root inside a mounted clone. */
 export const DRIVE_WORKSPACE_REL = 'workspace'
-/** The same root inside a mounted rootfs clone (a VM with no drive). */
-export const ROOTFS_WORKSPACE_REL = 'app/workspace'
 
 /**
  * One backup target: a whole VM (`dirRel: ''`) or one member of a merged-root
@@ -87,7 +85,12 @@ export interface CaptureOptions {
   sqlite3?: string | null
   /** Capture + integrity + row counts only; write no archives. */
   dryRun?: boolean
-  /** Hard cap on the whole capture, so a pathological DB cannot pin the host. */
+  /**
+   * Hard cap on the whole capture, so a pathological database cannot pin the
+   * host (or the recycle waiting on it). Enforced as a DEADLINE checked before
+   * every expensive phase, so it bounds total work rather than any one call:
+   * `vacuum` on a 3 GB database is exactly the step that needs to be cut short.
+   */
   timeoutMs?: number
   run?: CommandRunner
 }
@@ -201,6 +204,12 @@ export async function captureWorkspaceRoot(opts: CaptureOptions): Promise<Captur
   const run = opts.run ?? runCommand
   const results: CaptureTargetResult[] = []
   mkdirSync(opts.scratchDir, { recursive: true })
+  // A deadline, not a per-call timeout: the cap is about total work on one
+  // pathological database, and `VACUUM INTO` is a single call that can be most
+  // of it. Checked before each phase so a capture that has already blown the
+  // budget writes nothing further and says `capture_timeout`.
+  const deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : Infinity
+  const overDeadline = () => Date.now() > deadline
 
   for (const [index, target] of opts.targets.entries()) {
     const dir = join(opts.root, target.dirRel)
@@ -213,6 +222,10 @@ export async function captureWorkspaceRoot(opts: CaptureOptions): Promise<Captur
       bytes: 0,
     }
     results.push(result)
+    if (overDeadline()) {
+      result.error = `capture_timeout: no budget left for ${target.storageId} after ${opts.timeoutMs}ms`
+      continue
+    }
     if (!existsSync(dbPath)) {
       result.error = `no ${CAPTURE_DB_REL} under ${target.dirRel || '.'}`
       continue
@@ -233,6 +246,10 @@ export async function captureWorkspaceRoot(opts: CaptureOptions): Promise<Captur
         result.tables = tableCounts(dbPath)
         continue
       }
+      if (overDeadline()) {
+        result.error = `${result.error}; capture_timeout: no budget left for the raw/.recover copies`
+        continue
+      }
       await captureLossy(opts, run, dir, dbPath, target, result, stage)
       continue
     }
@@ -241,6 +258,10 @@ export async function captureWorkspaceRoot(opts: CaptureOptions): Promise<Captur
     if (opts.dryRun) {
       result.tables = tableCounts(snapshotPath)
       result.bytes = statSync(snapshotPath).size
+      continue
+    }
+    if (overDeadline()) {
+      result.error = `capture_timeout: no budget left to pack ${target.storageId} after ${opts.timeoutMs}ms`
       continue
     }
 
@@ -327,6 +348,42 @@ export function captureTargetsFor(runtimeKey: string, memberIds: string[]): Capt
 // --- host-side disk plumbing -------------------------------------------------
 
 /**
+ * `runCommand` with a hard cap, used for the one command that runs while the
+ * guest is frozen.
+ *
+ * `METAL_HOST_DATA_CAPTURE_QUIESCE_MS` was documented as the cap on the frozen
+ * window and then never read, so a `cp` that hung on a wedged device left the
+ * guest frozen until the host was rebooted — the opposite of the bound the
+ * config promised. This kills the process at the cap so the caller can thaw
+ * immediately and report `quiesce_timeout`.
+ *
+ * Spawn-and-kill rather than a `Promise.race` alone: abandoning the promise
+ * would leave the copy running against a guest that is serving again.
+ */
+export function runCommandBounded(ms: number): CommandRunner {
+  return async (cmd) => {
+    const proc = Bun.spawn(cmd, { stdout: 'ignore', stderr: 'pipe' })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        try {
+          proc.kill()
+        } catch {}
+        reject(new Error(`timed out after ${ms}ms`))
+      }, ms)
+    })
+    try {
+      return await Promise.race([
+        Promise.all([proc.exited, new Response(proc.stderr).text()]).then(([code, stderr]) => ({ code, stderr })),
+        timedOut,
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+}
+
+/**
  * Reflink-clone `src` → `dest`, or say why not.
  *
  * `--reflink=always` so a filesystem without reflink support fails here instead
@@ -339,8 +396,12 @@ export async function reflinkClone(
   dest: string,
   run: CommandRunner = runCommand,
 ): Promise<string | null> {
-  const r = await run(['cp', '--reflink=always', '--preserve=mode', src, dest])
+  const r = await run(['cp', '--reflink=always', '--preserve=mode', src, dest]).catch((err: unknown) => ({
+    code: -1,
+    stderr: String((err as Error)?.message ?? err),
+  }))
   if (r.code === 0) return null
+  if (/timed out after/.test(r.stderr)) return `quiesce_timeout: ${r.stderr.trim()}`
   return `no_reflink: ${r.stderr.trim().slice(0, 200) || `cp exited ${r.code}`}`
 }
 

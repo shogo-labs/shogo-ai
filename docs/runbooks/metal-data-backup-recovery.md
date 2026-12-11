@@ -55,6 +55,19 @@ Two things changed (SHO-710):
    database every cycle while its home and its `.git` had not been written for
    a week, and a data-only signal called that healthy.
 
+   Which kinds a given runtime is ASKED about, because asking the wrong one is a
+   false alarm rather than a missing signal: `data` only for a single-project
+   runtime, `member_data` only for a `ws:` runtime (its database is per member),
+   `repo` only once it has a repo archive or a HEAD, and `home` only for a
+   non-published runtime (`~/.ssh`, `~/.oci`, `~/.kube` live there). A kind that
+   does not apply reports nothing at all.
+
+   During a recycle the data step runs **last**, and a host capture that
+   succeeds leaves the guest frozen until `destroy()` — so nothing can be
+   written between the captured point and the VM going away. Any path that ends
+   the recycle without destroying (a refusal, a failed teardown) thaws it first;
+   `thaw` appears as a step in the recycle report when that happens.
+
 ## Reading a VM's state
 
 On the host that runs it (`/vms` lists them; the `metal.host.id` on the journal
@@ -106,6 +119,17 @@ Response shape:
 bad), `unreadable` (could not even open it) or `missing` (no `prisma/dev.db`).
 `quiesce` says how the guest was held still: `guest-freeze` (SHO-349 drive
 freeze), `firecracker-pause`, or `stopped` for a dead VM.
+
+**Named stop conditions — these mean the host cannot take this backup, and no
+amount of retrying will change that:**
+
+| `error` | what it means | what to do |
+|---|---|---|
+| `no_workspace_drive` | the VM keeps its files on the rootfs rather than a separate workspace drive, and a rootfs clone cannot be reflinked on these hosts. **The rootfs fallback is not implemented.** | the guest's own exporter is the only reader for this VM: fix or rotate it by another route. Report it here rather than retrying. |
+| `no_reflink` | the host's filesystem cannot clone (not XFS/btrfs/ext4-with-reflink) | the capture is skipped by design: a full multi-GB copy with the guest frozen is an outage. Report the host. |
+| `quiesce_timeout` | `cp` did not finish inside `METAL_HOST_DATA_CAPTURE_QUIESCE_MS` (default 5 s) and was killed, guest thawed | the drive is abnormally large or the device is slow/wedged. The guest is fine; do NOT raise the cap without a storage fix. |
+| `capture_timeout` | the whole capture passed `METAL_HOST_DATA_CAPTURE_TIMEOUT_MS` (default 10 min) | the database is pathological. Nothing was written; compare a dry run's row counts before deciding. |
+| `could not freeze or pause the guest` | neither the drive freeze nor the Firecracker pause succeeded | the VM is already wedged; `rescueFromDisk` reads a dead VM's disks without quiescing. |
 
 Without `dryRun` the same call **uploads**: a clean database goes to the
 canonical `{id}/project-data.tar.gz` under the slot's lineage guard; a damaged

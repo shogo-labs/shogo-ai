@@ -42,7 +42,7 @@ import {
   DRIVE_WORKSPACE_REL,
   looksCorrupt,
   reflinkClone,
-  ROOTFS_WORKSPACE_REL,
+  runCommandBounded,
   withMount,
   type CaptureTargetResult,
 } from './host-data-capture'
@@ -717,6 +717,12 @@ export interface HostCaptureReport {
   lossy?: boolean
   dryRun: boolean
   quiesce: 'guest-freeze' | 'firecracker-pause' | 'stopped' | 'none'
+  /**
+   * Set when `keepQuiesced` asked the capture to leave the guest frozen for the
+   * destroy that follows. Present = the caller now owns the thaw if it does not
+   * destroy (SHO-710 review).
+   */
+  quiesceHeld?: 'guest-freeze' | 'firecracker-pause'
   reason: string
   error?: string
   targets: HostCaptureTargetReport[]
@@ -5772,15 +5778,6 @@ export class MetalWarmPool {
   }
 
   /**
-   * The durable archive is current for this VM again: written, or confirmed
-   * unchanged (304) / empty (204). An idle database that changes nothing is
-   * still covered, which is the whole reason a 304 counts.
-   */
-  private noteDataCovered(a: AssignedVm, at = Date.now()): void {
-    this.noteBackupCovered(a, 'data', at)
-  }
-
-  /**
    * One durable artifact for this VM is current again.
    *
    * Also ends the uncovered streak for that kind, INCLUDING its tick gate, so
@@ -5823,6 +5820,20 @@ export class MetalWarmPool {
   private backupCoveredAt(a: AssignedVm, kind: BackupKind): number | undefined {
     switch (kind) {
       case 'data':
+        // Not every runtime HAS a `data` archive, and asking one that does not
+        // is a false alarm, not a missing signal:
+        //   - `ws:` runtimes keep their database per member, and
+        //     `saveProjectDataToStore` hands them straight to
+        //     `saveWorkspaceMemberDataToStore` (pool.ts, the `ws:` early return),
+        //     so they answer this question as `member_data` and never set
+        //     `dataLastCoveredAt` themselves.
+        //   - `published:` runtimes return false from `saveProjectDataToStore`
+        //     before any slot work; their user data is the published-data path.
+        // Without this, every workspace and every published site ticks
+        // `{kind="data"}` an hour after assign, every 10 min, on every host,
+        // forever — which pages the fleet and buries the four runtimes this
+        // card exists for.
+        if (a.projectId.startsWith('ws:') || publishedSourceId(a.projectId)) return undefined
         return a.dataLastCoveredAt ?? a.assignedAt
       case 'member_data': {
         if (!a.projectId.startsWith('ws:')) return undefined
@@ -5971,13 +5982,25 @@ export class MetalWarmPool {
    * capture goes through `uploadDataGuarded` like any other export (so lineage
    * still protects it); a damaged one lands on `raw/` and `recovered/` side
    * keys and leaves the durable archive alone.
+   *
+   * Both waits are bounded: `hostDataCaptureQuiesceMs` caps the frozen window (a
+   * `cp` that cannot finish in it is killed and reported `quiesce_timeout`
+   * rather than holding the guest frozen), and `hostDataCaptureTimeoutMs` caps
+   * the whole capture, whose expensive steps run with the guest serving.
+   *
+   * `keepQuiesced` is for the recycle path only, where the VM is destroyed
+   * immediately after: the guest stays frozen so nothing can be written between
+   * the captured point and `destroy()`. The caller MUST thaw if it does not
+   * destroy — see `recycleInner`.
    */
   async captureDataFromDisks(
     a: AssignedVm,
-    opts: { reason: string; dryRun?: boolean; quiesce?: boolean },
+    opts: { reason: string; dryRun?: boolean; quiesce?: boolean; keepQuiesced?: boolean },
   ): Promise<HostCaptureReport> {
     const started = Date.now()
     const scratch = mkdtempSync(join(this.cfg.runDir, 'capture-'))
+    // A dry run never destroys anything, so it must never hold the guest.
+    const keepQuiesced = !!opts.keepQuiesced && !opts.dryRun
     const report: HostCaptureReport = {
       runtimeKey: a.projectId,
       ok: false,
@@ -5992,6 +6015,7 @@ export class MetalWarmPool {
       // A VM with no workspace drive keeps its files on the rootfs, which is a
       // dm device on some hosts and cannot be reflinked. The guest's own
       // exporter is the only reader for those, and it is what failed here.
+      // Named stop condition, see the runbook (`no_workspace_drive`).
       report.error = 'no_workspace_drive'
       report.durationMs = Date.now() - started
       disposeCapture(scratch)
@@ -5999,6 +6023,7 @@ export class MetalWarmPool {
     }
 
     let clone: string | null = null
+    let holdQuiesce = false
     const quiesced = opts.quiesce !== false
     try {
       if (quiesced) {
@@ -6009,14 +6034,16 @@ export class MetalWarmPool {
         }
       }
       clone = join(scratch, 'workspace-ws.ext4')
-      const why = await reflinkClone(drive, clone)
+      const why = await reflinkClone(drive, clone, runCommandBounded(this.cfg.hostDataCaptureQuiesceMs))
       if (why) {
         report.error = why
         return report
       }
+      holdQuiesce = keepQuiesced
     } finally {
-      // ALWAYS, and before any slow work: a guest left frozen is an outage.
-      if (quiesced && report.quiesce !== 'none' && report.quiesce !== 'stopped') {
+      // ALWAYS, except on the one path that destroys the VM next: a guest left
+      // frozen is an outage.
+      if (!holdQuiesce && quiesced && report.quiesce !== 'none' && report.quiesce !== 'stopped') {
         await this.thawGuest(a, report.quiesce).catch((err: any) => {
           console.error(`[pool] THAW FAILED for ${a.projectId} after a data capture: ${err?.message ?? err}`)
         })
@@ -6041,6 +6068,7 @@ export class MetalWarmPool {
             scratchDir: join(scratch, 'out'),
             sqlite3: this.cfg.sqlite3Path || null,
             dryRun: opts.dryRun,
+            timeoutMs: this.cfg.hostDataCaptureTimeoutMs,
           }),
       )
       report.targets = results.map((r) => this.reportTarget(r))
@@ -6050,17 +6078,29 @@ export class MetalWarmPool {
         return { ...report, durationMs: Date.now() - started }
       }
       await this.uploadHostCapture(a, results, report)
+      // Only a capture that actually produced a durable archive may hold the
+      // guest quiesced for the caller's destroy.
+      if (keepQuiesced && report.ok && (report.quiesce === 'guest-freeze' || report.quiesce === 'firecracker-pause')) {
+        report.quiesceHeld = report.quiesce
+      }
       return { ...report, durationMs: Date.now() - started }
     } catch (err: any) {
       report.error = String(err?.message ?? err).slice(0, 500)
       return { ...report, durationMs: Date.now() - started }
     } finally {
+      if (holdQuiesce && !report.quiesceHeld && quiesced && report.quiesce !== 'none' && report.quiesce !== 'stopped') {
+        // The capture failed after the clone: the VM is not going to be
+        // destroyed by us, so hand it back.
+        await this.thawGuest(a, report.quiesce).catch((err: any) => {
+          console.error(`[pool] THAW FAILED for ${a.projectId} after a failed data capture: ${err?.message ?? err}`)
+        })
+      }
       disposeCapture(scratch)
     }
   }
 
   /** Freeze the guest's filesystem if it supports it, else pause the VM. */
-  private async quiesceGuest(a: AssignedVm): Promise<HostCaptureReport['quiesce']> {
+  protected async quiesceGuest(a: AssignedVm): Promise<HostCaptureReport['quiesce']> {
     try {
       if ((await this.guestDriveOp(a, 'freeze')) === 'ok') return 'guest-freeze'
     } catch (err: any) {
@@ -6075,7 +6115,7 @@ export class MetalWarmPool {
     }
   }
 
-  private async thawGuest(a: AssignedVm, how: HostCaptureReport['quiesce']): Promise<void> {
+  protected async thawGuest(a: AssignedVm, how: HostCaptureReport['quiesce']): Promise<void> {
     if (how === 'guest-freeze') {
       await this.guestDriveOp(a, 'thaw')
       return
@@ -10606,22 +10646,47 @@ export class MetalWarmPool {
     }
 
     if (a) {
-      const ok = await this.backupForRecycle(a, steps, {
-        stopBackgroundTasks: opts.stopBackgroundTasks,
-        reason: opts.reason,
-        noteTmp,
-        force,
-      })
-      // A recycle that lands on an archive older than retention restores stale
-      // data with a successful exit code — the failure SHO-710 exists for.
-      // This runs for `force` too, because force is exactly how it would have
-      // happened; the only way past it is an operator naming the archive they
-      // accept (SHO-710).
-      const stale = await this.staleDataRefusal(a, steps, opts)
-      if (stale) return report(true, { resumed })
-      if (!ok && !force) {
-        console.error(`[pool] recycle ${runtimeKey} ABORTED — a backup step failed; nothing removed`)
-        return report(true, { resumed })
+      // Set when the data step's host capture left the guest frozen for the
+      // destroy that should follow. Anything that ends this recycle without a
+      // completed destroy has to hand the VM back: a frozen guest nobody
+      // destroys is an outage (SHO-710 review).
+      let heldQuiesce: 'guest-freeze' | 'firecracker-pause' | null = null
+      let destroyed = false
+      try {
+        const ok = await this.backupForRecycle(a, steps, {
+          stopBackgroundTasks: opts.stopBackgroundTasks,
+          reason: opts.reason,
+          noteTmp,
+          force,
+          holdQuiesce: (how) => {
+            heldQuiesce = how
+          },
+        })
+        // A recycle that lands on an archive older than retention restores stale
+        // data with a successful exit code — the failure SHO-710 exists for.
+        // This runs for `force` too, because force is exactly how it would have
+        // happened; the only way past it is an operator naming the archive they
+        // accept (SHO-710).
+        const stale = await this.staleDataRefusal(a, steps, opts)
+        if (stale) return report(true, { resumed })
+        if (!ok && !force) {
+          console.error(`[pool] recycle ${runtimeKey} ABORTED — a backup step failed; nothing removed`)
+          return report(true, { resumed })
+        }
+        const gone = await this.destroy(runtimeKey)
+        destroyed = true
+        steps.push({ step: 'destroy', ok: true, detail: JSON.stringify(gone) })
+        console.log(`[pool] recycled ${runtimeKey} (force=${force}): ${JSON.stringify(steps)}`)
+        return report(false, { resumed, destroyed: gone })
+      } finally {
+        // Only on a path that did NOT destroy: `destroy()` throwing is one of
+        // them, and that is exactly when a frozen VM is left behind.
+        if (heldQuiesce && !destroyed) {
+          await this.thawGuest(a, heldQuiesce).catch((err: any) => {
+            console.error(`[pool] THAW FAILED for ${a.projectId} after an aborted recycle: ${err?.message ?? err}`)
+          })
+          steps.push({ step: 'thaw', ok: true, detail: `resumed after an aborted recycle (${heldQuiesce})` })
+        }
       }
     }
 
@@ -10746,6 +10811,13 @@ export class MetalWarmPool {
       reason?: string
       noteTmp?: (tmp: DroppedTmpReport) => void
       /**
+       * Called when the data step's host capture left the guest FROZEN, which it
+       * does so nothing can be written between the captured point and the
+       * destroy that follows. Whoever receives this must thaw the VM unless it
+       * really is about to destroy it (SHO-710 review).
+       */
+      holdQuiesce?: (how: 'guest-freeze' | 'firecracker-pause') => void
+      /**
        * Run every step even after one fails, keeping today's behaviour for an
        * operator-initiated force recycle. A non-forced recycle STOPS at the
        * first failure (SHO-584): it is going to abort, and each remaining export
@@ -10832,64 +10904,6 @@ export class MetalWarmPool {
       return out === 'written' || out === 'empty' ? null : `repo ${out}`
     })
 
-    await run('data', async () => {
-      // Twice: the first may join an in-flight periodic export (possibly
-      // throttled). The second is a cheap 304 when the first already landed.
-      // Caught rather than thrown: a snapshot failure has to be classified
-      // before it can be named, and `run` would otherwise record the raw
-      // SQLite message as the reason.
-      let saveError: unknown
-      try {
-        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
-        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
-      } catch (err) {
-        saveError = err
-      }
-      const guestFailed =
-        !!a.dataExportUnsupported ||
-        !!a.dataSnapshotFailure ||
-        !!a.dataBackupFailure ||
-        !!saveError ||
-        (isWorkspace
-          ? Object.values(a.memberData ?? {}).some((s) => s.untrustedReason)
-          : !!a.dataUntrustedReason)
-      if (guestFailed) {
-        // The guest cannot get its own database out — the deadlock SHO-710 is
-        // about: this VM can only reach fixed guest code through a recycle, and
-        // a recycle needs this backup. So the HOST takes it, off the disks, and
-        // the rotation proceeds (a clean capture goes through the same lineage
-        // guard; a damaged one lands on the raw/recovered keys and this step
-        // still fails, because a cold boot must not silently pick a lossy copy).
-        const captured = await this.captureDataFromDisks(a, { reason: 'recycle' })
-        if (captured.ok && !captured.lossy) {
-          console.warn(
-            `[pool] recycle data step satisfied by a host capture for ${a.projectId}: the guest's exporter failed (${captured.reason})`,
-          )
-          return null
-        }
-        const untrusted = isWorkspace
-          ? Object.entries(a.memberData ?? {})
-              .filter(([, s]) => s.untrustedReason)
-              .map(([id, s]) => `${id}: ${s.untrustedReason}`)
-          : a.dataUntrustedReason
-            ? [a.dataUntrustedReason]
-            : []
-        // Named before generic: "the database is malformed" explains why the
-        // host capture could not rescue it, and "no_workspace_drive" on its own
-        // says nothing about the database at all.
-        if (a.dataExportUnsupported) return 'guest cannot export its database (predates /pool/export-data)'
-        if (a.dataSnapshotFailure) {
-          return `database not persisted — ${a.dataSnapshotFailure.message}`
-        }
-        if (a.dataBackupFailure) return `database not persisted — ${a.dataBackupFailure.message}`
-        if (untrusted.length) return `database not persisted — ${untrusted.join('; ')}`
-        if (captured.error) return `host capture failed — ${captured.error}`
-        if (saveError) throw saveError
-      }
-      // `guestFailed` is false, so there is no untrusted reason left to report.
-      return null
-    })
-
     if (homeStateEligible(a.publishedSubdomain)) {
       await run('home', async () => {
         await this.saveHomeStateToStore(a, { final: true, reason: 'recycle' })
@@ -10934,6 +10948,74 @@ export class MetalWarmPool {
       }
       const out = await this.saveBackupToStore(a)
       return out === 'written' || out === 'empty' ? null : `source ${out}`
+    })
+
+    // Data goes LAST (SHO-710 review). It is the step that can fall back to a
+    // host capture, and a capture taken while the guest is still running is a
+    // capture the guest can write past: `home`, `published-data`, `stop-tasks`
+    // and `source` all work on the live VM and used to run after it, so a
+    // rotation lost everything written in between. Being last, and holding the
+    // quiesce when the capture succeeds, is what makes "pause → capture →
+    // destroy without ever resuming" literally true — `recycleInner` thaws only
+    // if it does not destroy.
+    await run('data', async () => {
+      // Twice: the first may join an in-flight periodic export (possibly
+      // throttled). The second is a cheap 304 when the first already landed.
+      // Caught rather than thrown: a snapshot failure has to be classified
+      // before it can be named, and `run` would otherwise record the raw
+      // SQLite message as the reason.
+      let saveError: unknown
+      try {
+        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
+        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
+      } catch (err) {
+        saveError = err
+      }
+      const guestFailed =
+        !!a.dataExportUnsupported ||
+        !!a.dataSnapshotFailure ||
+        !!a.dataBackupFailure ||
+        !!saveError ||
+        (isWorkspace
+          ? Object.values(a.memberData ?? {}).some((s) => s.untrustedReason)
+          : !!a.dataUntrustedReason)
+      if (guestFailed) {
+        // The guest cannot get its own database out — the deadlock SHO-710 is
+        // about: this VM can only reach fixed guest code through a recycle, and
+        // a recycle needs this backup. So the HOST takes it, off the disks, and
+        // the rotation proceeds (a clean capture goes through the same lineage
+        // guard; a damaged one lands on the raw/recovered keys and this step
+        // still fails, because a cold boot must not silently pick a lossy copy).
+        const captured = await this.captureDataFromDisks(a, { reason: 'recycle', keepQuiesced: true })
+        if (captured.quiesceHeld) opts.holdQuiesce?.(captured.quiesceHeld)
+        if (captured.ok && !captured.lossy) {
+          console.warn(
+            `[pool] recycle data step satisfied by a host capture for ${a.projectId}: the guest's exporter failed (${captured.reason})` +
+              (captured.quiesceHeld ? ' (guest held frozen for destroy)' : ''),
+          )
+          return null
+        }
+        const untrusted = isWorkspace
+          ? Object.entries(a.memberData ?? {})
+              .filter(([, s]) => s.untrustedReason)
+              .map(([id, s]) => `${id}: ${s.untrustedReason}`)
+          : a.dataUntrustedReason
+            ? [a.dataUntrustedReason]
+            : []
+        // Named before generic: "the database is malformed" explains why the
+        // host capture could not rescue it, and "no_workspace_drive" on its own
+        // says nothing about the database at all.
+        if (a.dataExportUnsupported) return 'guest cannot export its database (predates /pool/export-data)'
+        if (a.dataSnapshotFailure) {
+          return `database not persisted — ${a.dataSnapshotFailure.message}`
+        }
+        if (a.dataBackupFailure) return `database not persisted — ${a.dataBackupFailure.message}`
+        if (untrusted.length) return `database not persisted — ${untrusted.join('; ')}`
+        if (captured.error) return `host capture failed — ${captured.error}`
+        if (saveError) throw saveError
+      }
+      // `guestFailed` is false, so there is no untrusted reason left to report.
+      return null
     })
 
     return steps.every((s) => s.ok)

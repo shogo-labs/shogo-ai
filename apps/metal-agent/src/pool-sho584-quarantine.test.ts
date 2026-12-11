@@ -166,7 +166,9 @@ describe('SHO-584 · a recycle that cannot succeed stops exporting', () => {
     const r = await pool.recycle('p1', { reason: 'operator', force: true })
 
     expect(r.forced).toBe(true)
-    expect(pool.events).toEqual(['repo p1', 'data p1', 'home p1', 'source p1'])
+    // Data is LAST (SHO-710 review): it can fall back to a host capture of the
+    // disks, and a capture the guest can still write past is not a backup.
+    expect(pool.events).toEqual(['repo p1', 'home p1', 'source p1', 'data p1'])
   })
 })
 

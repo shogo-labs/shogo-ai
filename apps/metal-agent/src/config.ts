@@ -641,6 +641,15 @@ export const config = {
    * rather than extended.
    */
   hostDataCaptureQuiesceMs: parseInt(env('METAL_HOST_DATA_CAPTURE_QUIESCE_MS', '5000'), 10),
+  /**
+   * Hard cap on the whole capture, not only the frozen window.
+   *
+   * Ten minutes is generous for a few-GB `VACUUM INTO` and a tar, and small
+   * enough that a pathological database cannot hold a recycle open or leave a
+   * capture scratch directory growing forever. Hitting it reports
+   * `capture_timeout` and writes nothing further.
+   */
+  hostDataCaptureTimeoutMs: parseInt(env('METAL_HOST_DATA_CAPTURE_TIMEOUT_MS', String(10 * 60 * 1000)), 10),
   /** `sqlite3` binary used for the `.recover` rebuild of a damaged database. */
   sqlite3Path: env('METAL_SQLITE3_PATH', 'sqlite3'),
   /**

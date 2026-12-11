@@ -20,6 +20,7 @@ import {
   captureWorkspaceRoot,
   looksCorrupt,
   reflinkClone,
+  runCommandBounded,
   withMount,
   CAPTURE_DB_REL,
 } from './host-data-capture'
@@ -204,6 +205,26 @@ describe('captureWorkspaceRoot', () => {
     expect(results.every((r) => r.integrity === 'ok' && r.ok)).toBe(true)
   })
 
+  test('a capture past its deadline writes nothing and says capture_timeout', async () => {
+    const { ws, writer } = seedWorkspace(5)
+    try {
+      const results = await captureWorkspaceRoot({
+        root: ws,
+        targets: [{ storageId: 'proj-1', dirRel: '' }],
+        scratchDir: join(dir, 'out'),
+        sqlite3: null,
+        // A zero budget: the cap is checked before the first phase, so nothing
+        // is snapshotted and no archive exists to be mistaken for a backup.
+        timeoutMs: -1,
+      })
+      expect(results[0].ok).toBe(false)
+      expect(results[0].error).toContain('capture_timeout')
+      expect(results[0].archive).toBeUndefined()
+    } finally {
+      writer.close()
+    }
+  })
+
   test('a dry run reports integrity and row counts and writes no archive', async () => {
     const { ws, writer } = seedWorkspace(3)
     try {
@@ -265,6 +286,25 @@ describe('mount + clone plumbing', () => {
       stderr: 'cp: failed to clone: Invalid argument',
     }))
     expect(why).toContain('no_reflink')
+  })
+
+  test('a clone killed at the quiesce cap is quiesce_timeout, not no_reflink', async () => {
+    // The guest is frozen for this one command, so a `cp` that cannot finish is
+    // a different failure from a filesystem without reflink — and the caller
+    // must not retry it as if the host simply could not clone.
+    const why = await reflinkClone('/a', '/b', async () => {
+      throw new Error('timed out after 5000ms')
+    })
+    expect(why).toContain('quiesce_timeout')
+    expect(why).not.toContain('no_reflink')
+  })
+
+  test('runCommandBounded kills a command that outlives its cap', async () => {
+    const started = Date.now()
+    // `sleep 5` cannot finish inside 30 ms: without the kill this test would
+    // take five seconds and the guest would be frozen for all of them.
+    await expect(runCommandBounded(30)(['sh', '-c', 'sleep 5'])).rejects.toThrow('timed out after 30ms')
+    expect(Date.now() - started).toBeLessThan(2000)
   })
 
   test('looksCorrupt names the SQLite messages an old guest sends', () => {

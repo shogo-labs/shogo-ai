@@ -236,6 +236,44 @@ describe('backup coverage per kind', () => {
     expect(unknown).toBe(0)
   })
 
+  /**
+   * QA round 1's blocker, straight from their spec: `data` used to be asked of
+   * EVERY runtime, but nothing ever writes a `data` archive for a `ws:` runtime
+   * (its database is per member — `saveProjectDataToStore` hands it to
+   * `saveWorkspaceMemberDataToStore`) or for a `published:` one (that method
+   * returns before any slot work; its user data is the published-data path).
+   * So an hour after assign every workspace and every published site ticked
+   * `{kind="data"}` every 10 minutes, on every host — a fleet-wide page that
+   * buries the four runtimes this card exists for.
+   */
+  test('a ws: or published: runtime is never asked the data question', () => {
+    const pool = makePool(dir)
+    const ws = pool.add('ws:proj:m1', {
+      workspaceMemberIds: ['m1'],
+      assignedAt: Date.now() - 30 * 24 * HOUR,
+      memberData: { m1: { parentEtag: '"m1-arch"', lastUploadAt: Date.now() } },
+    })
+    const published = pool.add('published:p2', {
+      assignedAt: Date.now() - 30 * 24 * HOUR,
+      publishedSubdomain: 'samsara-app',
+    })
+
+    const [data, member] = ticksDuring(() => pool.publish(), [DATA_UNKNOWN, ['member_data', 'unknown']])
+
+    expect(data).toBe(0)
+    expect(member).toBe(0) // its member archive is current, so nothing is uncovered
+    expect(ws.backupUncovered?.data).toBeUndefined()
+    expect(published.backupUncovered?.data).toBeUndefined()
+  })
+
+  test('a single-project runtime that never saved is still caught — the fix is not a mute', () => {
+    const pool = makePool(dir)
+    const a = pool.add('plain-project', { assignedAt: Date.now() - 30 * 24 * HOUR })
+
+    expect(ticksDuring(() => pool.publish(), [DATA_UNKNOWN])[0]).toBe(1)
+    expect(a.backupUncovered?.data).toBeDefined()
+  })
+
   test('a VM the guest cannot export is uncovered with its own reason', () => {
     const pool = makePool(dir)
     pool.add('p1', { assignedAt: Date.now() - 3 * HOUR, dataExportUnsupported: true })
