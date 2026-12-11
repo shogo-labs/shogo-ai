@@ -291,7 +291,7 @@ const ComposerImpl = forwardRef<ComposerHandle, ComposerProps>(function Composer
                 api.upload(conversationId, await composerUploadSource(f, Platform.OS === 'web'), {
                   durationMs: f.durationMs ?? null,
                   peaks: f.peaks ?? null,
-                }, { workspaceId }),
+                }),
               ),
             )
             attachmentIds = uploaded.map((a) => a.id)

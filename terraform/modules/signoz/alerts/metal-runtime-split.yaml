@@ -60,7 +60,16 @@ labels:
 notificationSettings:
   renotify:
     enabled: true
-    interval: 1h
+    # 6h, not 1h. A split is a standing condition whose repair is a human
+    # data-safety call (SHO-666): at 1h it paged ~22 times a day for a fault
+    # that does not change between pages, and every page was ignored.
+    #
+    # NOTE: renotify is bound when the rule is CREATED. Updating a rule stores
+    # the new interval and keeps the old notifier, so changing this value does
+    # nothing until the rule is recreated (POST the new one, verify, DELETE the
+    # old). Measured after the 2026-12-04T21:33:27Z recreate: 6h05m32s then
+    # 6h05m00s between consecutive pages, ~4/day.
+    interval: 6h
     alertStates: [firing]
 annotations:
   summary: "Metal split-brain: {{$value}} runtime(s) running on two hosts"

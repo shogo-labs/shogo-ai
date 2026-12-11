@@ -1,0 +1,135 @@
+# SigNoz alert: a project database the guest cannot snapshot
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts --apply --only pool-db`.
+# Schema notes: see the module README (builder queries not PromQL, v2alpha1,
+# a real channel).
+#
+# Why: `/pool/export-data` snapshots the workspace database with `VACUUM INTO`
+# and deliberately refuses to ship the raw files, because a torn copy restores
+# as a healthy-looking database with wrong contents. When the database's own
+# pages are corrupt BOTH readers fail (`live`, then a staged copy) and the guest
+# answers 500. That single 500 is the whole signal, and it means:
+#
+#   * the project's writable state is NOT being backed up — this is a
+#     data-loss-risk condition, not a slow path;
+#   * every rotation of that workspace aborts at the `data` backup step, so the
+#     VM can never leave a superseded rootfs.
+#
+# Measured 2026-12-08: 1 256 rows / 24 h of `/pool/export-data failed (500):
+# database disk image is malformed` across 4 workspace members and 3 hosts,
+# 426 rotation aborts carrying it, and **no alert existed** — the condition was
+# visible only to whoever grepped. Of the 6 990 `recycle … ABORTED` rows in that
+# window, these are the ones that need a person; the rest are the other backup
+# steps' own noise.
+#
+# WHY THE LOG LINE AND NOT A GAUGE: `metal_data_snapshot_failed_vms` is the
+# intended signal (apps/metal-agent/src/metrics.ts) but it rides the agent
+# heartbeat's `gauges` map into `metal.host.gauge`, and that metric has NEVER
+# been received by SigNoz ("metric metal.host.gauge has never been received"),
+# so a gauge rule would be born dead. `metal.host.counter` does arrive; gauges
+# do not. Same falsification as metal-no-host-fallback.yaml — alert on the line
+# an operator would grep.
+#
+# CLEARING: this fires only while a corrupt database is still being exported.
+# It clears when the workspace is repaired or replaced, which is what a person
+# has to decide anyway.
+#
+# WINDOW SIZING (measured 2026-12-09, 24h of 5-minute evaluations, per host):
+#   evalWindow 15m -> the window reads count<=2 on 22.6% / 16.7% / 21.5% of
+#                     evaluations, so the rule resolved and re-fired on a
+#                     metronomic 30.0-minute cycle — 17 firing episodes in 8 h,
+#                     11-14 notifications/hour, ~300/day from one condition.
+#   evalWindow 1h  -> 0.7% on all three hosts (about 2 evaluations/day).
+#   evalWindow >1h -> identical (0.7%); the residual is a single stretch where
+#                     no export was attempted at all.
+# Raising `target` does NOT help and moves the wrong way: clearing happens when
+# count <= target, so a higher target clears MORE often (target 5 = 1.7% vs
+# target 2 = 0.7% at a 1h window). Keep target 2 and fix the window.
+
+alert: MetalPoolDbUnsnapshottable
+alertType: LOGS_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: logs
+          aggregations:
+            - expression: count()
+          filter:
+            expression: "body LIKE '%database disk image is malformed%'"
+          groupBy:
+            - name: host.name
+              fieldContext: resource
+              fieldDataType: string
+          legend: "{{host.name}} unsnapshottable_dbs"
+          stepInterval: 300s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: critical
+        op: above
+        # Two failures anywhere in the window, not a rate: one corrupt database
+        # is already a project with no backup, but the periodic exporter retries
+        # on its own backoff and a single retry should not page.
+        matchType: in_total
+        target: 2
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    # 1h, not 15m: measured 2026-12-09. See "CLEARING" above — a 15m window
+    # over this signal clears on 17-23% of evaluations with the condition fully
+    # present, because the `stale-rootfs` sweep drives all three fra hosts in
+    # 30-minute bursts and a 15m window catches the gap between them.
+    evalWindow: 1h
+    frequency: 5m
+labels:
+  severity: critical
+  team: platform
+  incident_class: metal_pool
+notificationSettings:
+  groupBy: [host.name]
+  renotify:
+    enabled: true
+    interval: 12h
+    alertStates: [firing]
+annotations:
+  summary: "A workspace database cannot be snapshotted — no writable-state backup, and its VM cannot rotate"
+  description: |
+    `/pool/export-data` answered 500 for a workspace member. Both snapshot
+    readers failed (`VACUUM INTO` on the live file, then on a staged copy of
+    dev.db + -wal), so the guest refused to ship a copy — correct, because the
+    alternative is restoring a database that looks healthy and is not.
+
+    Consequences, in order of severity:
+      1. That project's writable state is not durable. If its VM is destroyed,
+         the cold boot hydrates the last GOOD archive (possibly days old).
+      2. Every recycle of that workspace aborts at the `data` backup step, so it
+         never leaves a superseded rootfs. It is one of the ~82 runtimes in the
+         `[pool] recycle … ABORTED` loop.
+
+    Triage:
+      1. `SELECT name FROM pragma_integrity_check` is not available over the wire;
+         instead read the guest line: `[pool/export-data] failed (…)`. The SQLite
+         message says which reader failed and how.
+      2. From the host, find the workspace: the log line names the member id
+         (`ws:proj:<id>` or `published:<id>`).
+      3. Decide with the owner: restore the last good `project-data.tar.gz`
+         (loses writes since that archive), or accept the loss and force the
+         recycle (`POST /pool/recycle` with `force`), or repair the file.
+         `force` DROPS the unreadable database — never do it without that call.
+
+    This is the condition SHO-541 was written for and could not see: the
+    rotation path escalates to `stale_rootfs_blocked` only when the guest's 500
+    carries `code: sqlite_snapshot_failed`, and the guests stuck in this state
+    are older than that tagging — so they retry every 10 minutes instead.
+
+    Runbook: docs/runbooks/metal-fleet.md
