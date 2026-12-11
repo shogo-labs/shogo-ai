@@ -9,7 +9,7 @@
 
 import type { ReactNode } from 'react'
 import { Platform } from 'react-native'
-import * as Sentry from '@sentry/react-native'
+import { captureException } from '../lib/telemetry'
 import { AuthProvider as SharedAuthProvider, useAuth, AuthRequestError, type AuthErrorContext, type AuthUser } from '@shogo/shared-app/auth'
 import { authClient } from '../lib/auth-client'
 import { markHadSession } from '../lib/auth-device-history'
@@ -60,7 +60,7 @@ function reportAuthError(error: unknown, context: AuthErrorContext): void {
     if (error.status !== undefined) tags['auth.status'] = String(error.status)
     if (error.code) tags['auth.code'] = error.code
   }
-  Sentry.captureException(error, { tags })
+  captureException(error, { tags })
 }
 
 /** The account the mirrored `/api/me` answer belongs to, once one is known. */

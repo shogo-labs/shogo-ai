@@ -234,3 +234,33 @@ The probe reaches the sign-in screen in both runs (the harness serves static
 files with no API), so these are shell numbers rather than Home-with-data
 numbers; the parse saving is the part that carries over. Neither metric
 regressed.
+
+## Update 2026-12-11 — the error reporter left the eager graph (SHO-705 §D)
+
+`@sentry/react-native` was importing its whole module graph at module load, from
+`app/_layout.tsx` and seven other files, so core + browser + conventions +
+replay + feedback were all eager: **~1.5 MB** of a 9.3 MB `__common`, for an SDK
+that nothing on the first screen writes to.
+
+It is now imported on demand (`lib/telemetry.ts`), one idle window into the
+boot, and a report made before it arrives is buffered and replayed — so an
+early failure is still reported rather than lost. A build with no DSN never
+downloads it at all. `Sentry.wrap()` is gone; `RootErrorBoundary` already
+renders the crash screen, and the SDK's global handlers come with `init`.
+
+Measured with `node scripts/perf/payload-report.mjs` on the same tree:
+
+| | before | after |
+|---|---:|---:|
+| web eager set | 12,155,905 B (11.59 MB), 19 files, 4,719 modules | **10,581,545 B (10.09 MB), 19 files, 4,226 modules** |
+| `__common` | 9,303,016 B (8.87 MB) | **7.35 MB** |
+| `@sentry/*` in the eager set | ~1.49 MB | **0** |
+
+Still eager, and what is left to get under 6.8 MB of `__common` (by source-map
+attribution — `posthog-react-native` + `@posthog/core` ≈ 200 KB,
+`@mediapipe/tasks-vision` 134 KB reached only through
+`lib/huddle-camera-effects.ts`, and the admin/settings/analytics screens ≈
+350 KB, all of which live in `__common` because a common module imports them
+statically). `livekit-client` is **not** in `__common` — it is in the
+`app/(app)/projects/[id]/_layout` chunk, so trimming it shortens a project-home
+boot, not every boot.
