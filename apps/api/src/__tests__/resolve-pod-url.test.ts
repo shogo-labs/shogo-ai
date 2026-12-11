@@ -57,6 +57,7 @@ describe('resolveProjectPodUrl — anchored workspace runtime', () => {
     await expect(resolveProjectPodUrl('project-1', opts)).resolves.toEqual({
       mode: 'k8s',
       url: 'http://workspace.svc',
+      runtimeKey: 'ws:proj:project-1',
     })
     expect(opts.leaseKeys).toEqual(['proj:project-1'])
     expect(resolver).toHaveBeenCalledTimes(1)
@@ -174,6 +175,7 @@ describe('resolveProjectPodUrl — anchored workspace runtime', () => {
     await expect(resolveProjectPodUrl('project-1', opts)).resolves.toEqual({
       mode: 'metal',
       url: 'http://metal-runtime',
+      runtimeKey: 'ws:proj:project-1',
     })
     expect(opts.leaseKeys).toEqual(['proj:project-1'])
     expect(metalResolver).toHaveBeenCalledTimes(1)

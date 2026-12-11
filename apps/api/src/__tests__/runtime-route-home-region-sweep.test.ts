@@ -43,7 +43,7 @@ const serverSrc = readFileSync(join(SRC, 'server.ts'), 'utf8')
 // --- discovery ------------------------------------------------------------------
 
 const RESOLVER =
-  /resolveProjectPodUrl\(|getProjectPodUrl\(|resolveWorkspaceRuntimeUrl\(|new MetalSubstrate\(\)|getMetalPublishedUrl\(|getMetalProjectUrl\(/
+  /resolveProjectPodUrl\(|getProjectPodUrl\(|getProjectPodTarget\(|resolveWorkspaceRuntimeUrl\(|new MetalSubstrate\(\)|getMetalPublishedUrl\(|getMetalProjectUrl\(/
 
 function stripComments(code: string): string {
   return code
