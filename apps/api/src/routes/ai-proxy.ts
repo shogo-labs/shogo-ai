@@ -891,13 +891,6 @@ const MAX_PROXY_ERROR_MESSAGE_CHARS = 400
 const MAX_LOGGED_UPSTREAM_BODY_CHARS = 600
 
 /**
- * Statuses relayed from the provider to the caller. These are all "the request
- * is wrong, do not retry it as-is": the caller needs the real status to stop
- * retrying. Everything else (5xx, network, unhandled) stays a 500.
- */
-const RELAYED_UPSTREAM_STATUSES = new Set([400, 402, 404, 409, 413, 415, 422, 429])
-
-/**
  * Provider status carried by a caught error, when it carries one. Handles our
  * own {@link UpstreamProviderError} and the AI SDK's `APICallError`, which
  * exposes the same number as `statusCode`.
@@ -936,6 +929,12 @@ function extractUpstreamMessage(raw: string): string | null {
  * `invalid_request`.
  */
 function classifyUpstreamErrorType(status: number, message: string): string {
+  // A 401 is the platform's own provider key being rejected (relayed as a 502);
+  // a 403 is the provider refusing this model or account, e.g. an OpenRouter
+  // moderation block or a workspace guardrail flagging the input.
+  if (status === 401) return 'authentication_error'
+  if (status === 403) return 'permission_denied'
+  if (status === 408) return 'request_timeout'
   if (status === 429) return 'rate_limit_exceeded'
   if (status === 413) return 'payload_too_large'
   if (status === 402) return 'billing_error'
@@ -969,7 +968,13 @@ export function buildProxyErrorResponse(error: any): ProxyErrorResponse {
   )
   const provider = error instanceof UpstreamProviderError ? error.provider : undefined
 
-  const isRelayed = upstreamStatus !== null && RELAYED_UPSTREAM_STATUSES.has(upstreamStatus)
+  // Every upstream 4xx means "this request, as sent, cannot succeed" — the
+  // caller has to see the real status or it retries a config error forever.
+  // An allow-list missed statuses the providers actually use (403 for an
+  // OpenRouter moderation block, 408, a guardrail 404 on a BYOK slug), so the
+  // whole 4xx range is relayed. 5xx, network failures and errors with no
+  // status stay a 500: those are ours, and a retry may work.
+  const isRelayed = upstreamStatus !== null && upstreamStatus >= 400 && upstreamStatus < 500
 
   if (!isRelayed) {
     console.error(
@@ -997,7 +1002,16 @@ export function buildProxyErrorResponse(error: any): ProxyErrorResponse {
     error: {
       // Never the echoed body: a provider's `metadata.raw` is its own request,
       // and production answered one rejected call with 2 MB of it.
-      message: truncateMessage(detail || `Upstream provider rejected the request (${upstreamStatus}).`),
+      //
+      // A 401 is the deployment's provider key being rejected, not the caller's
+      // (it is relayed as a 502, see relayStatusForProviderError), so the
+      // provider's "invalid api key" text names a credential the caller never
+      // sent and would read as its own key having been revoked.
+      message: truncateMessage(
+        upstreamStatus === 401
+          ? 'Upstream provider rejected the credentials used for this request.'
+          : detail || `Upstream provider rejected the request (${upstreamStatus}).`,
+      ),
       type,
       code: 'proxy_error',
       ...(provider ? { provider } : {}),
@@ -1013,7 +1027,7 @@ export function buildProxyErrorResponse(error: any): ProxyErrorResponse {
       upstreamBody.slice(0, MAX_LOGGED_UPSTREAM_BODY_CHARS),
   )
 
-  return { status: upstreamStatus, body }
+  return { status: relayStatusForProviderError(upstreamStatus), body }
 }
 
 /** Keep an echoed message under the cap. */

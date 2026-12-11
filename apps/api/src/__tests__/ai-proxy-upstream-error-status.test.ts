@@ -22,6 +22,8 @@ delete process.env.SHOGO_API_KEY
 delete process.env.SHOGO_CLOUD_URL
 process.env.ANTHROPIC_API_KEY = 'sk-ant-upstream-status-test'
 process.env.OPENAI_API_KEY = 'sk-openai-upstream-status-test'
+process.env.GOOGLE_API_KEY = 'google-upstream-status-test'
+process.env.OPENROUTER_API_KEY = 'sk-or-upstream-status-test'
 
 mock.module('../lib/prisma', () => withPrismaExports({
   prisma: {
@@ -85,11 +87,14 @@ const originalFetch = globalThis.fetch
 type FetchHandler = (url: string, init?: RequestInit) => Response | Promise<Response>
 let upstream: FetchHandler | null = null
 let upstreamCalls = 0
+/** Every request the proxy sent upstream, so a test can prove which path ran. */
+let upstreamRequests: Array<{ url: string; body: string }> = []
 
 beforeAll(() => {
   globalThis.fetch = (async (input: any, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.url
     upstreamCalls += 1
+    upstreamRequests.push({ url, body: typeof init?.body === 'string' ? init.body : '' })
     if (upstream) return upstream(url, init) as Response
     return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
   }) as any
@@ -100,6 +105,7 @@ afterAll(() => { globalThis.fetch = originalFetch })
 beforeEach(() => {
   upstream = null
   upstreamCalls = 0
+  upstreamRequests = []
 })
 
 /** A provider answer, freshly constructed per call so retries can re-read it. */
@@ -118,7 +124,7 @@ const { buildProxyErrorResponse, UpstreamProviderError } = aiProxyMod as any
 const app = new Hono()
 app.route('/api', aiProxyRoutes())
 
-function chatCompletion(model = 'claude-haiku-4-5') {
+function chatRequest(body: Record<string, unknown>) {
   return app.fetch(new Request('http://localhost/api/ai/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -126,11 +132,15 @@ function chatCompletion(model = 'claude-haiku-4-5') {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model,
       max_tokens: 16,
       messages: [{ role: 'user', content: 'hello' }],
+      ...body,
     }),
   }))
+}
+
+function chatCompletion(model = 'claude-haiku-4-5') {
+  return chatRequest({ model })
 }
 
 /** The provider body Anthropic really returns for an over-long prompt. */
@@ -227,6 +237,177 @@ describe('POST /ai/v1/chat/completions — provider 4xx is relayed', () => {
 })
 
 // ============================================================================
+// The four #ops cases — streaming and non-streaming
+// ============================================================================
+
+/**
+ * A Google turn only takes the native `generateContent` endpoint when it
+ * carries video; every other Google turn keeps the compat endpoint. This is
+ * the shape that reaches `fetchGeminiNative`.
+ */
+const VIDEO_TURN = [
+  {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'what happens in this clip?' },
+      { type: 'image_url', image_url: { url: 'data:video/mp4;base64,AAAAIGZ0eXBpc29t' } },
+    ],
+  },
+]
+
+interface OpsCase {
+  label: string
+  model: string
+  provider: string
+  status: number
+  type: string
+  /** One phrase the provider put in its own message, which must survive. */
+  reason: string
+  upstreamBody: string
+  messages?: unknown[]
+}
+
+/**
+ * Each of these is a configuration error — the identical request can never
+ * succeed — so the caller has to see the provider's status. Answered as a 500,
+ * every client retries it forever and the failure counts against this
+ * endpoint's 5xx SLO (#ops, Dec 4–11).
+ */
+const OPS_CASES: OpsCase[] = [
+  {
+    label: 'Anthropic 400 — `temperature` is deprecated',
+    model: 'claude-haiku-4-5',
+    provider: 'anthropic',
+    status: 400,
+    type: 'invalid_request',
+    reason: '`temperature` is deprecated',
+    upstreamBody: JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        message: '`temperature` is deprecated for this model; remove it from the request.',
+      },
+    }),
+  },
+  {
+    label: 'Gemini native 400 — the request ends with a model turn',
+    model: 'gemini-4-carbon',
+    provider: 'google',
+    status: 400,
+    type: 'invalid_request',
+    reason: 'end with a user turn',
+    upstreamBody: JSON.stringify({
+      error: {
+        code: 400,
+        message: 'Please ensure that multiturn requests end with a user turn.',
+        status: 'INVALID_ARGUMENT',
+      },
+    }),
+    messages: VIDEO_TURN,
+  },
+  {
+    label: "OpenAI 400 — Unknown parameter: 'thinking'",
+    model: 'gpt-5.4-mini',
+    provider: 'openai',
+    status: 400,
+    type: 'invalid_request',
+    reason: "Unknown parameter: 'thinking'",
+    upstreamBody: JSON.stringify({
+      error: {
+        message: "Unknown parameter: 'thinking'.",
+        type: 'invalid_request_error',
+        param: 'thinking',
+        code: 'unknown_parameter',
+      },
+    }),
+  },
+  {
+    label: 'OpenRouter 404 — a workspace guardrail blocked the model',
+    model: 'openrouter:z-ai/glm-5.3-flash',
+    provider: 'openrouter',
+    status: 404,
+    type: 'model_not_found',
+    reason: 'No endpoints found',
+    upstreamBody: JSON.stringify({
+      error: {
+        message: "No endpoints found matching your data policy (workspace guardrail 'no-prohibited-models' blocked this request).",
+        code: 404,
+      },
+    }),
+  },
+]
+
+describe('the four #ops 4xx cases reach the caller with the provider status', () => {
+  for (const c of OPS_CASES) {
+    for (const stream of [false, true]) {
+      test(`${c.label} — ${stream ? 'streaming' : 'non-streaming'} → ${c.status}`, async () => {
+        upstream = providerStatus(c.status, c.upstreamBody)
+
+        const res = await chatRequest({
+          model: c.model,
+          stream,
+          ...(c.messages ? { messages: c.messages } : {}),
+        })
+        const body = await res.json() as any
+
+        expect(res.status).toBe(c.status)
+        expect(body.error.type).toBe(c.type)
+        expect(body.error.message).toContain(c.reason)
+        expect(body.error.provider).toBe(c.provider)
+
+        // Prove the case ran down the path it claims: Google takes the native
+        // endpoint for a video turn, everything else carries `stream` upstream.
+        const sent = upstreamRequests.at(-1)!
+        if (c.provider === 'google') {
+          expect(sent.url).toContain(stream ? 'streamGenerateContent' : ':generateContent')
+          expect(sent.url).not.toContain('/openai/chat/completions')
+        } else {
+          expect(Boolean(JSON.parse(sent.body).stream)).toBe(stream)
+        }
+      })
+    }
+  }
+})
+
+// ============================================================================
+// Credential and permission rejections
+// ============================================================================
+
+describe('a rejected platform credential never echoes the provider key', () => {
+  for (const stream of [false, true]) {
+    test(`401 → 502 with a neutral message (${stream ? 'streaming' : 'non-streaming'})`, async () => {
+      upstream = providerStatus(401, JSON.stringify({
+        type: 'error',
+        error: { type: 'authentication_error', message: 'invalid x-api-key: sk-ant-should-never-be-echoed' },
+      }))
+
+      const res = await chatRequest({ model: 'claude-haiku-4-5', stream })
+      const text = await res.text()
+      const body = JSON.parse(text) as any
+
+      expect(res.status).toBe(502)
+      expect(body.error.type).toBe('authentication_error')
+      expect(body.error.message).toContain('credentials')
+      expect(text).not.toContain('x-api-key')
+      expect(text).not.toContain('should-never-be-echoed')
+    })
+  }
+
+  test('403 (moderation block) relays as 403 permission_denied', async () => {
+    upstream = providerStatus(403, JSON.stringify({
+      error: { message: 'Input was flagged by moderation' },
+    }))
+
+    const res = await chatRequest({ model: 'gpt-5.4-mini' })
+    const body = await res.json() as any
+
+    expect(res.status).toBe(403)
+    expect(body.error.type).toBe('permission_denied')
+    expect(body.error.message).toContain('flagged by moderation')
+  })
+})
+
+// ============================================================================
 // buildProxyErrorResponse — the classification itself
 // ============================================================================
 
@@ -255,12 +436,34 @@ describe('buildProxyErrorResponse', () => {
   })
 
   test('every relayed 4xx body is under 4 KB even with a huge upstream message', () => {
-    for (const status of [400, 402, 404, 409, 413, 415, 422, 429]) {
+    for (const status of [400, 402, 403, 404, 408, 409, 413, 415, 422, 429]) {
       const body = JSON.stringify({ error: { message: 'y'.repeat(500_000) } })
       const failure = buildProxyErrorResponse(new UpstreamProviderError('custom', status, body))
       expect(failure.status).toBe(status)
       expect(Buffer.byteLength(JSON.stringify(failure.body))).toBeLessThan(4096)
     }
+  })
+
+  test('relays a 401 as 502 without the provider key text, and a 403 as 403', () => {
+    const unauthorized = buildProxyErrorResponse(
+      new UpstreamProviderError('anthropic', 401, JSON.stringify({
+        type: 'error',
+        error: { type: 'authentication_error', message: 'invalid x-api-key: sk-ant-leaked' },
+      })),
+    )
+    expect(unauthorized.status).toBe(502)
+    expect(unauthorized.body.error.type).toBe('authentication_error')
+    expect(unauthorized.body.error.message).not.toContain('x-api-key')
+    expect(unauthorized.body.error.message).not.toContain('sk-ant-leaked')
+
+    const forbidden = buildProxyErrorResponse(
+      new UpstreamProviderError('openrouter', 403, JSON.stringify({
+        error: { message: 'Input was flagged by moderation' },
+      })),
+    )
+    expect(forbidden.status).toBe(403)
+    expect(forbidden.body.error.type).toBe('permission_denied')
+    expect(forbidden.body.error.message).toContain('flagged by moderation')
   })
 
   test('caps the server log line instead of printing the whole upstream body', () => {
