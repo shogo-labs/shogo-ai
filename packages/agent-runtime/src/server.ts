@@ -166,6 +166,14 @@ import {
   SQLITE_SIDECAR_ENTRY,
 } from './writable-state'
 import { logLeakedSpoolDescriptors, spoolDir, spoolPath, spooledFileResponse, sweepSpool } from './spool'
+import {
+  appDatabasePath,
+  freezeAppWrites,
+  isAppWriteFrozen,
+  isSqliteFile,
+  snapshotAppDatabase,
+  thawAppWrites,
+} from './app-data-transfer'
 import { sweepExecCwdMarkers } from './exec-cwd'
 import { extractTarFromUrl, extractTarStream, redactUrls } from './tar-stream'
 import { createPublishedArtifactFilter } from './publish-artifact-filter'
@@ -6126,6 +6134,48 @@ app.get('/agent/skill-server/status', async (c) => {
   return c.json(await getRootPreviewManager().apiServerStatus())
 })
 
+// =============================================================================
+// App database transfer (see app-data-transfer.ts). A host replacing this
+// runtime with a fresh one snapshots `prisma/dev.db` here (`?freeze=1` refuses
+// later `/api/*` writes, so none is lost) and restores it into the new runtime.
+// =============================================================================
+
+app.get('/agent/data/snapshot', async (c) => {
+  const pm = getRootPreviewManager()
+  if (c.req.query('freeze') === '1') freezeAppWrites()
+  try {
+    const path = await snapshotAppDatabase(appDatabasePath(pm.bundlerCwd), spoolDir())
+    if (!path) return c.body(null, 204)
+    return await spooledFileResponse(path, { 'Content-Type': 'application/octet-stream' }, { signal: c.req.raw.signal })
+  } catch (err: any) {
+    return c.json({ error: 'snapshot_failed', message: err?.message ?? String(err) }, 500)
+  }
+})
+
+app.post('/agent/data/thaw', (c) => {
+  thawAppWrites()
+  return c.json({ ok: true })
+})
+
+app.put('/agent/data/restore', async (c) => {
+  const body = c.req.raw.body
+  if (!body) return c.json({ error: 'empty_body', message: 'Expected the database bytes' }, 400)
+  const path = spoolPath('app-db-restore.sqlite')
+  try {
+    await Bun.write(path, new Response(body))
+    if (!(await isSqliteFile(path))) {
+      return c.json({ error: 'not_sqlite', message: 'The body is not a SQLite database' }, 400)
+    }
+    const result = await getRootPreviewManager().restoreDatabase(path)
+    if (!result.ok) return c.json({ error: 'schema_push_failed', message: result.error }, 409)
+    return c.json({ ok: true })
+  } catch (err: any) {
+    return c.json({ error: 'restore_failed', message: err?.message ?? String(err) }, 500)
+  } finally {
+    rmSync(path, { force: true })
+  }
+})
+
 app.post('/agent/api-server/sync', async (c) => {
   if (!agentGateway) return c.json({ ok: false, error: 'gateway not running' }, 503)
   try {
@@ -6273,6 +6323,10 @@ app.all('/api/*', async (c) => {
       return c.json({ error: 'No API server for this project', phase: 'none' }, 404)
     }
     return proxyDeclaredCustomServerRoute(c, pm, url.pathname)
+  }
+
+  if (isAppWriteFrozen(c.req.method)) {
+    return c.json({ error: 'App data is being moved; try again in a moment' }, 503, { 'Retry-After': '10' })
   }
 
   const target = await resolveApiProxyTarget(pm)

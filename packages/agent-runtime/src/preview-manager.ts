@@ -19,7 +19,7 @@ import { spawn, execSync, type ChildProcess } from '@shogo/shared-runtime/child-
 import { createHash } from 'crypto'
 import { join } from 'path'
 import { homedir } from 'os'
-import { existsSync, writeFileSync, readFileSync, readdirSync, readlinkSync, realpathSync, mkdirSync, appendFileSync, unlinkSync, rmSync, watch, type FSWatcher } from 'fs'
+import { existsSync, writeFileSync, readFileSync, readdirSync, readlinkSync, realpathSync, mkdirSync, appendFileSync, unlinkSync, rmSync, renameSync, copyFileSync, watch, type FSWatcher } from 'fs'
 import {
   BUILD_OUTPUT_MANIFEST,
   buildOutputManifestPluginSource,
@@ -2099,6 +2099,45 @@ export class PreviewManager {
       return models
     } catch {
       return []
+    }
+  }
+
+  /**
+   * Replace the project's SQLite database with the file at `sourcePath`, then
+   * push the current schema onto it. The push is additive (no
+   * `--accept-data-loss`): a schema that would drop data is refused, and the
+   * previous database is put back, so a restore never loses rows silently.
+   * The API server is down for the swap and restarted either way.
+   */
+  async restoreDatabase(sourcePath: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    const cwd = this.bundlerCwd
+    const devDb = join(cwd, 'prisma', 'dev.db')
+    const backup = `${devDb}.pre-restore`
+    const dropSidecars = () => {
+      for (const suffix of ['-wal', '-shm', '-journal']) rmSync(`${devDb}${suffix}`, { force: true })
+    }
+    this.regenerating = true
+    try {
+      await this.killApiServer()
+      mkdirSync(join(cwd, 'prisma'), { recursive: true })
+      dropSidecars()
+      if (existsSync(devDb)) renameSync(devDb, backup)
+      copyFileSync(sourcePath, devDb)
+      try {
+        await pkg.prismaDbPushAsync(cwd, {
+          env: await this.projectProcessEnv({ DATABASE_URL: `file:${devDb}` }),
+        })
+      } catch (err: any) {
+        rmSync(devDb, { force: true })
+        dropSidecars()
+        if (existsSync(backup)) renameSync(backup, devDb)
+        return { ok: false, error: (err?.message ?? String(err)).slice(0, 2000) }
+      }
+      rmSync(backup, { force: true })
+      return { ok: true }
+    } finally {
+      this.regenerating = false
+      await this.startApiServer()
     }
   }
 
