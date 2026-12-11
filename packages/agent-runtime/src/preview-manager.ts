@@ -113,6 +113,57 @@ export function publishedBootPlan(env: NodeJS.ProcessEnv = process.env): {
 }
 
 /**
+ * Which source a published pod boots from, and why.
+ *
+ * The `published/<subdomain>` tag is authoritative: a publish writes it from the
+ * commit it ships BEFORE the revision rolls, so the pod that revision creates
+ * checks out exactly that commit. The S3 project archive is a fallback for a pod
+ * that cannot restore the repo — and a *silent* fallback is how a republish kept
+ * serving the previous commit for hours (SHO-707 §A). The decision is therefore a
+ * value, `warning` is the reason logged when the fallback is taken, and hydration
+ * is reported as `'none'` (with a warning) when neither path has source.
+ */
+export function publishedSourcePlan(input: {
+  subdomain: string
+  /** A per-commit image carries the source; nothing to hydrate. */
+  fromImage: boolean
+  repoConfigured: boolean
+  repoRestored: boolean
+  /** Why the git restore threw, when it did. */
+  gitError?: string | null
+  /** Whether an S3 archive can be downloaded at all (bucket env present). */
+  archiveAvailable: boolean
+}): { hydrate: 'none' | 'git' | 's3'; tag: string | null; warning: string | null } {
+  if (input.fromImage) return { hydrate: 'none', tag: null, warning: null }
+
+  const tag = `published/${input.subdomain}`
+  if (input.repoConfigured && input.repoRestored) return { hydrate: 'git', tag, warning: null }
+
+  const why = !input.repoConfigured
+    ? 'no repo store is configured for this pod'
+    : input.gitError
+      ? `the git restore failed: ${input.gitError}`
+      : 'the repo store returned no repo to restore'
+
+  if (input.archiveAvailable) {
+    return {
+      hydrate: 's3',
+      tag,
+      warning:
+        `[agent-runtime] Published mode: falling back to the S3 project archive for subdomain=${input.subdomain} — ` +
+        `${why} — this boot serves the archived source, NOT the ${tag} tag (SHO-707 §A)`,
+    }
+  }
+  return {
+    hydrate: 'none',
+    tag,
+    warning:
+      `[agent-runtime] Published mode: NO source hydrated for subdomain=${input.subdomain} — ${why}, ` +
+      `and no archive bucket is configured — the published app will not serve correctly`,
+  }
+}
+
+/**
  * What a Metro/Expo boot has to do for itself.
  *
  * A published pod is not a preview. The publish flow already exported the web
