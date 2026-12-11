@@ -34,7 +34,7 @@ import {
   usePlatformConfig,
 } from "../../lib/platform-config";
 import { api, API_URL, createHttpClient } from "../../lib/api";
-import { afterFirstPaint } from "../../lib/first-paint";
+import { afterFirstPaint, markFirstPaint } from "../../lib/first-paint";
 import {
   discardPendingSignupAttribution,
   flushFunnelClaim,
@@ -443,6 +443,18 @@ function AppLayoutInner() {
   useEffect(() => {
     if (!isLoading) csMark("app:layout:auth-resolved", { isAuthenticated });
   }, [isLoading, isAuthenticated]);
+
+  // A boot that never opens a conversation (Home, a project, Settings) mounts no
+  // timeline, so nothing would ever mark first paint and the shell's decoration
+  // — billing, mail, invitations — would wait forever. On those routes the
+  // shell is the first screen: release the queue once the boot redirects have
+  // settled. A conversation route keeps the timeline as its marker (SHO-705).
+  const onConversationRoute = /(^|\/)c\/[^/]+\/?$/.test(pathname ?? "");
+  useEffect(() => {
+    if (!isAuthenticated || onConversationRoute) return;
+    const timer = setTimeout(() => markFirstPaint(), 1_000);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, onConversationRoute]);
 
   useEffect(() => {
     if (!isAuthenticated || !workspaces) return;

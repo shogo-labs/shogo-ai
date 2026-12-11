@@ -175,7 +175,17 @@ async function seed(page, origin, workspaceId, channelId, cards) {
 async function step(page, cdp, name, run, ready) {
   const requests = []
   const pending = new Map()
-  const onSent = (event) => pending.set(event.requestId, { url: event.request.url, method: event.request.method, start: event.timestamp })
+  const onSent = (event) =>
+    pending.set(event.requestId, {
+      url: event.request.url,
+      method: event.request.method,
+      start: event.timestamp,
+      // Wall-clock offset from this step's start, so a request can be compared
+      // with `readyMs`: the boot budget counts what was asked for *before* the
+      // message list painted, not the two seconds of tail this step watches to
+      // let the page settle (SHO-705).
+      at: Date.now() - started,
+    })
   const onDone = (event) => {
     const request = pending.get(event.requestId)
     if (!request) return
@@ -229,7 +239,10 @@ async function step(page, cdp, name, run, ready) {
   // shape but different work, and only an exact repeat is a duplicate.
   const byPath = {}
   for (const request of api) {
-    const route = `${request.method} ${new URL(request.url).pathname}`
+    // Keyed on the full URL (path + query): one key per resource actually asked
+    // for, so `/agent-tasks?workspaceId=a` and `…=b` are not read as a repeat.
+    const parsed = new URL(request.url)
+    const route = `${request.method} ${parsed.pathname}${parsed.search}`
     byPath[route] = (byPath[route] ?? 0) + 1
   }
   const biggest = (list) =>
@@ -245,6 +258,8 @@ async function step(page, cdp, name, run, ready) {
     error,
     readyMs,
     apiRequests: api.length,
+    // What the boot budget is about: requests started before the ready marker.
+    prePaintApiRequests: api.filter((request) => (request.at ?? 0) <= readyMs).length,
     apiKb: Math.round(api.reduce((sum, request) => sum + (request.bytes ?? 0), 0) / 1024),
     jsFiles: js.length,
     jsKb: Math.round(js.reduce((sum, request) => sum + (request.bytes ?? 0), 0) / 1024),
@@ -316,7 +331,7 @@ async function main() {
   for (const result of results) {
     console.log(
       `${result.name.padEnd(22)} ${String(result.readyMs).padStart(6)} ms · ` +
-        `${String(result.apiRequests).padStart(3)} api (${result.apiKb} KB) · ` +
+        `${String(result.apiRequests).padStart(3)} api (${result.prePaintApiRequests} before ready, ${result.apiKb} KB) · ` +
         `dom ${result.domNodes} · worst task ${result.worstLongTaskMs} ms` +
         (result.ok ? '' : ` · FAILED: ${result.error}`),
     )
@@ -329,7 +344,9 @@ async function main() {
   const overBudget = [
     boardStep && boardStep.domNodes > BOARD_NODE_BUDGET ? `board mounted ${boardStep.domNodes} DOM nodes (budget ${BOARD_NODE_BUDGET})` : null,
     boardStep && boardStep.readyMs > BOARD_READY_BUDGET_MS ? `board ready in ${boardStep.readyMs} ms (budget ${BOARD_READY_BUDGET_MS})` : null,
-    coldStep && coldStep.apiRequests > BOOT_REQUEST_BUDGET ? `cold boot made ${coldStep.apiRequests} API calls (budget ${BOOT_REQUEST_BUDGET})` : null,
+    coldStep && coldStep.prePaintApiRequests > BOOT_REQUEST_BUDGET
+      ? `cold boot made ${coldStep.prePaintApiRequests} API calls before the message list (budget ${BOOT_REQUEST_BUDGET})`
+      : null,
   ].filter(Boolean)
   if (budget && overBudget.length) {
     console.error(`over budget: ${overBudget.join('; ')}`)
