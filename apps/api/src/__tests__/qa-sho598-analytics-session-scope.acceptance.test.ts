@@ -328,8 +328,10 @@ describe('SHO-598: the scope shape cannot regress', () => {
     // Nothing binds the ids any more — the failing query is not even issued.
     expect(counts).toHaveLength(0)
 
+    // At least one count per call; with the day cache warm, a call reads only
+    // the open edges of its window (one statement each), never the ids.
     const countStatements = statements.filter((s) => s.sql.includes('FROM "tool_call_logs" tc'))
-    expect(countStatements).toHaveLength(2)
+    expect(countStatements.length).toBeGreaterThanOrEqual(2)
     const scoped = new Set([ids.direct, ids.viaProject, ids.both])
     for (const { sql, args } of countStatements) {
       expect(sql).toContain('COUNT(*) AS "count"')

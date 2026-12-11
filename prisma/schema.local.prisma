@@ -5889,3 +5889,21 @@ model AccountNetworkSighting {
   @@index([deviceId])
   @@map("account_network_sightings")
 }
+
+/// Analytics answers for closed UTC days (lib/analytics-day-cache.ts).
+///
+/// A day that has ended does not change, so each analytics aggregate stores its
+/// grouped rows per (query key, day) the first time it reads that day and only
+/// scans the still-open edges of a window afterwards. `key` is a hash of the
+/// query name, its version and every parameter that changes the rows; `rows`
+/// is the JSON array the query returned for that day.
+model AnalyticsDayCache {
+  key        String
+  day        String
+  rows       String
+  computedAt DateTime @default(now())
+
+  @@id([key, day])
+  @@index([computedAt])
+  @@map("analytics_day_cache")
+}
