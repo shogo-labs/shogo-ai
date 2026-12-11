@@ -139,6 +139,22 @@ export async function primePublicModels(): Promise<void> {
   await refresh()
 }
 
+/**
+ * Await the first load when nothing has been loaded yet. Mirrors
+ * `ensureModelRegistryLoaded`: the desktop entry point never calls
+ * `primePublicModels`, so a snapshot-dependent decision on the very first
+ * request (Shogo credit's Hoshi check) would otherwise see an empty map.
+ */
+export async function ensurePublicModelsLoaded(): Promise<void> {
+  if (snapshot.loadedAt > 0) return
+  if (!inflight) {
+    inflight = refresh().finally(() => {
+      inflight = null
+    })
+  }
+  await inflight
+}
+
 /** Drop the cache and reload. Call from the admin write route. */
 export async function invalidatePublicModels(): Promise<void> {
   await refresh()
