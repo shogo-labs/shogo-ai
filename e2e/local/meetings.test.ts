@@ -55,6 +55,18 @@ async function seedMeeting(page: Page, workspaceId: string, title: string) {
 }
 
 test.describe("meetings", () => {
+  test.afterEach(async ({ page }) => {
+    // A failed assertion must not leave a recording running. The server keeps a
+    // browser recording alive while its recorder checks in, and the floating
+    // indicator then sits on every page for that user — so a red here used to
+    // fail the next two specs (SHO-718). `page.request` shares the page's
+    // cookies and still works if the page itself is already gone.
+    const status = await page.request.get(`${API_BASE}/api/local/meetings/recording/status`).catch(() => null)
+    if (!status?.ok()) return
+    if (!((await status.json().catch(() => ({}))) as { isRecording?: boolean }).isRecording) return
+    await page.request.post(`${API_BASE}/api/local/meetings/recording/stop`).catch(() => {})
+  })
+
   test("browse, search and edit a meeting", async ({ page }) => {
     test.setTimeout(180_000)
     const workspaceId = await personalWorkspaceId(page)
@@ -117,7 +129,12 @@ test.describe("meetings", () => {
     await expect(page.getByText("Your notes", { exact: true })).toBeVisible()
     await expect(page.getByText("Let everyone know you're recording")).toBeVisible()
     const live = page.getByLabel("Live transcript")
-    await expect(live).toContainText("Listening")
+    // The panel must say which live path is carrying the meeting, not sit blank.
+    // "Listening" is the streamed path; the other sentence is the deliberate
+    // fallback when this host has no streaming recognizer — ci and a developer
+    // machine differ there, and asserting only the first encoded a capability
+    // the stack does not promise (SHO-718).
+    await expect(live).toContainText(/Listening|Live streaming is unavailable/)
     await page.getByLabel("Meeting notes").fill("Follow up on pricing.")
 
     // The fake mic's tone is loud enough to send a chunk after ~8 s. Locally
