@@ -92,6 +92,12 @@ export interface ResizeOutcome {
   key: string
   disk?: { fromMiB: number; toMiB: number } | 'unchanged' | 'unsupported'
   error?: string
+  /**
+   * The runtime is not live on any host, so there is nothing to resize now: the
+   * requested size is saved and the next open applies it. Explicit so a caller
+   * (and the Settings panel) never reads a bare `{ key }` as success.
+   */
+  pending?: 'next_open'
 }
 
 /** One project's runtime, for admin listing + infra metrics. */

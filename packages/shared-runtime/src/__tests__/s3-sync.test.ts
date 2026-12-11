@@ -23,7 +23,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
-import { mkdirSync, writeFileSync, existsSync, rmSync } from 'fs'
+import { chmodSync, mkdirSync, writeFileSync, existsSync, readdirSync, readlinkSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { createHash } from 'crypto'
@@ -676,6 +676,72 @@ describe('packProjectArchive (metal host-side export)', () => {
     const sync = mkSync({ localDir: emptyDir })
     const res = await sync.packProjectArchive(join(TEST_DIR, 'empty.tar.gz'))
     expect(res).toBeNull()
+  })
+
+  /** Open descriptors this process still holds on `path` (Linux only: 0 elsewhere). */
+  function fdsOn(path: string): number {
+    if (process.platform !== 'linux') return 0
+    let found = 0
+    for (const entry of readdirSync('/proc/self/fd')) {
+      try {
+        if (readlinkSync(`/proc/self/fd/${entry}`) === path) found++
+      } catch {
+        /* fd closed under us */
+      }
+    }
+    return found
+  }
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a pack that fails mid-stream leaves no open descriptor and no partial archive',
+    async () => {
+      // SHO-701: tar's own cleanup leaked the destination handle when packing
+      // threw mid-stream, and the guest held a write fd on a deleted spool file
+      // until the disk was full with nothing to `du`. Packing now owns that
+      // handle, so a failed pack leaves neither an fd nor a truncated archive —
+      // a half-written tar would be exported as if it were the whole workspace.
+      //
+      // The failure is an UNREADABLE file rather than a vanished one: tar 7
+      // throws ENOENT when a listed file is gone, tar 8 (what CI installs)
+      // only warns, so "it vanished" cannot pin this on every version. A read
+      // error is a stream error on both. Skipped as root, where 000 is no
+      // obstacle and the pack would legitimately succeed.
+      writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+      const unreadable = join(TEST_DIR, 'unreadable.bin')
+      writeFileSync(unreadable, Buffer.alloc(64 * 1024, 7))
+      chmodSync(unreadable, 0o000)
+      const sync = mkSync({ suppressProjectArchive: true })
+      const dest = join(TEST_DIR, 'failed-pack.tar.gz')
+      try {
+        await expect(sync.packProjectArchive(dest)).rejects.toThrow()
+        expect(existsSync(dest)).toBe(false)
+        expect(fdsOn(dest)).toBe(0)
+      } finally {
+        chmodSync(unreadable, 0o600)
+      }
+    },
+  )
+
+  test('a pack whose destination cannot be written rejects with no descriptor left', async () => {
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+    const dest = join(TEST_DIR, 'no-such-dir', 'out.tar.gz')
+
+    await expect(sync.packProjectArchive(dest)).rejects.toThrow()
+    expect(existsSync(dest)).toBe(false)
+    expect(fdsOn(dest)).toBe(0)
+  })
+
+  test('a successful pack leaves no descriptor open on its destination', async () => {
+    writeFileSync(join(TEST_DIR, 'a.ts'), 'export const a = 1\n')
+    const sync = mkSync({ suppressProjectArchive: true })
+    const dest = join(TEST_DIR, 'ok-pack.tar.gz')
+
+    const res = await sync.packProjectArchive(dest)
+
+    expect(res).not.toBeNull()
+    expect(existsSync(dest)).toBe(true)
+    expect(fdsOn(dest)).toBe(0)
   })
 })
 

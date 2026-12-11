@@ -393,6 +393,206 @@ describe('pool GC', () => {
   })
 })
 
+describe('pool GC: a live VM\'s drive is never reaped (SHO-701)', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'metal-pool-drive-gc-'))
+  })
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  /** Hold every /pool/assign until the test releases it. */
+  function holdAssign(url: string): { waitForCall: () => Promise<void>; release: () => void } {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let called = false
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: any, init: any = {}) => {
+      const u = String(input)
+      if (u.endsWith('/pool/assign') && (init.method ?? '').toUpperCase() === 'POST') {
+        called = true
+        await gate
+        return new Response('ok', { status: 200 })
+      }
+      return new Response('ok', { status: 200 })
+    }) as any
+    return {
+      waitForCall: async () => {
+        for (let i = 0; i < 500 && !called; i++) await Bun.sleep(2)
+        if (!called) throw new Error('assign never reached /pool/assign')
+      },
+      release: () => {
+        release()
+        globalThis.fetch = realFetch
+      },
+    }
+  }
+
+  function makeAssignPool(cfgOver: Partial<typeof config> = {}, mgrOver: Partial<FirecrackerVMManager> = {}) {
+    const cfg = {
+      ...config,
+      work: dir,
+      snapDir: join(dir, 'snap'),
+      runDir: join(dir, 'run'),
+      poolSize: 0,
+      workspaceDriveMiB: 0,
+      evictMemReserveMiB: 0,
+      maxResidentVmsPerHost: 0,
+      healthRetries: 1,
+      healthIntervalMs: 1,
+      ...cfgOver,
+    }
+    mkdirSync(cfg.snapDir, { recursive: true })
+    mkdirSync(cfg.runDir, { recursive: true })
+    const mgr = {
+      async startVM(): Promise<any> {
+        throw new Error('a warm VM must be claimed, not booted')
+      },
+      async stopVM(): Promise<void> {},
+      isRunning: () => true,
+      procCount: () => 0,
+      reapOrphans: () => 0,
+      releaseRootfs: async (p: string) => rmSync(p, { force: true }),
+      releaseDataDrive: (p: string) => rmSync(p, { force: true }),
+      rootfsDeviceMapped: async () => false,
+      durableRootfs: (p: string) => ({ path: p, mode: 'full' }),
+      restoreRootfsArtifactPath: (p: string) => p,
+      // Nothing has the drive open in this fake host.
+      driveOpenByRunningVm: () => false,
+      ...mgrOver,
+    } as unknown as FirecrackerVMManager
+    const pool = new MetalWarmPool(mgr, cfg, new FakeStore('test-id'))
+    for (const m of [
+      'waitForHealth',
+      'hydrateFromBackup',
+      'hydrateProjectData',
+      'hydrateRepoAtAssign',
+      'hydrateHomeState',
+      'hydratePublishedData',
+      'saveBackupToStore',
+      'saveProjectDataToStore',
+      'saveRepoToStore',
+      'saveHomeStateToStore',
+      'callGuestHook',
+      'confirmNewMembers',
+      'withConfirmedNewMembers',
+    ]) {
+      ;(pool as any)[m] = async () => ({ hydrated: false })
+    }
+    return { pool, cfg, mgr }
+  }
+
+  /** A warm VM with the drives/rootfs a real boot would have created. */
+  function seedWarm(pool: MetalWarmPool, cfg: any, id = 'fcvm-888-tok') {
+    const rootfs = join(cfg.runDir, `${id}.rootfs.ext4`)
+    const workspaceDrive = join(cfg.runDir, `${id}.ws.ext4`)
+    const dataDrive = join(cfg.runDir, `${id}.data.ext4`)
+    const old = new Date(Date.now() - 10 * 60_000)
+    for (const p of [rootfs, workspaceDrive, dataDrive]) {
+      writeFileSync(p, 'x')
+      utimesSync(p, old, old) // older than ORPHAN_GRACE_MS: the age gate can't help
+    }
+    const handle = {
+      id,
+      agentUrl: 'http://127.0.0.1:1',
+      guestIp: '127.0.0.1',
+      pid: 4242,
+      platform: 'linux' as const,
+      net: net as any,
+      rootfs,
+      socketPath: join(cfg.runDir, `${id}.sock`),
+      serialLog: join(cfg.runDir, `${id}.serial`),
+      vcpus: 2,
+      memoryMB: 1024,
+      vmClass: 'standard' as const,
+      dataDrive,
+      workspaceDrive,
+    }
+    ;(pool as any).available.push({ handle, ready: true, createdAt: Date.now() })
+    return { handle, rootfs, workspaceDrive, dataDrive }
+  }
+
+  test('a claimed VM\'s drives survive a sweep held open through the whole assign', async () => {
+    // The incident: `claim()` splices the warm VM out of `available`, and it
+    // reaches `assigned` only once `/pool/assign` returns (84 s on prod). Its
+    // drive was created when the warm VM booted, so it was already past the age
+    // gate — the sweep unlinked it under the running guest, the project's files
+    // went with it, and the next suspend had no drive to snapshot.
+    const { pool, cfg } = makeAssignPool()
+    const drives = seedWarm(pool, cfg)
+    const hold = holdAssign(drives.handle.agentUrl)
+
+    const assigned = pool.assign('ws:proj-1', {})
+    await hold.waitForCall()
+
+    // Mid-assign: in no map, but live. Nothing may be reaped.
+    const removed = await pool.reclaimOrphans()
+    expect(removed).toBe(0)
+    expect(existsSync(drives.workspaceDrive)).toBe(true)
+    expect(existsSync(drives.dataDrive)).toBe(true)
+
+    hold.release()
+    await assigned
+
+    // Later the VM is destroyed; the now-unreferenced drives are genuine
+    // garbage and the next sweep takes them.
+    ;(pool as any).assigned.delete('ws:proj-1')
+    expect(await pool.reclaimOrphans()).toBe(3) // rootfs + ws drive + data drive
+    expect(existsSync(drives.workspaceDrive)).toBe(false)
+    expect(existsSync(drives.dataDrive)).toBe(false)
+  })
+
+  test('a drive no map names is spared while a running firecracker has it open', async () => {
+    // Belt and braces, independent of the bookkeeping: the kernel knows. Same
+    // file, same age — only the open handle differs.
+    let openPath: string | null = null
+    const { pool, cfg } = makeAssignPool({}, { driveOpenByRunningVm: (p: string) => p === openPath })
+    const runDir = cfg.runDir
+    const held = join(runDir, 'fcvm-900-held.ws.ext4')
+    const loose = join(runDir, 'fcvm-901-loose.ws.ext4')
+    const old = new Date(Date.now() - 10 * 60_000)
+    for (const p of [held, loose]) {
+      writeFileSync(p, 'x')
+      utimesSync(p, old, old)
+    }
+    openPath = held
+
+    expect(await pool.reclaimOrphans()).toBe(1)
+    expect(existsSync(held)).toBe(true)
+    expect(existsSync(loose)).toBe(false)
+  })
+
+  test('deleteLocalArtifacts keeps a stale entry\'s drive while a live VM holds it', async () => {
+    // A resumed project can still carry a `suspended` entry pointing at the
+    // drive its RUNNING VM restored onto. Dropping the entry must not take the
+    // live VM's drive (vmstate/mem are still the entry's own to delete).
+    const { pool, cfg } = makeAssignPool()
+    const liveDrive = join(cfg.runDir, 'vm-live.ws.ext4')
+    writeFileSync(liveDrive, 'x')
+    const snap = {
+      snapshotPath: join(cfg.snapDir, 'stale.vmstate'),
+      memFilePath: join(cfg.snapDir, 'stale.mem'),
+      rootfs: join(cfg.runDir, 'stale.rootfs.ext4'),
+      workspaceDrive: liveDrive,
+      net: net as any,
+    }
+    for (const p of [snap.snapshotPath, snap.memFilePath, snap.rootfs]) writeFileSync(p, 'x')
+    // The project is ASSIGNED on that same drive.
+    ;(pool as any).assigned.set('live', {
+      projectId: 'live',
+      handle: { id: 'vm-live', net, workspaceDrive: liveDrive } as any,
+    })
+
+    await (pool as any).deleteLocalArtifacts(snap)
+
+    expect(existsSync(liveDrive)).toBe(true) // spared
+    expect(existsSync(snap.snapshotPath)).toBe(false) // still deleted
+    expect(existsSync(snap.memFilePath)).toBe(false)
+    expect(existsSync(snap.rootfs)).toBe(false)
+  })
+})
+
 describe('pool resume rootfs-identity gate', () => {
   let dir: string
   /**

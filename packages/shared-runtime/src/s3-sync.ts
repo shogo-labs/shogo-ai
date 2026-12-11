@@ -1204,8 +1204,16 @@ export class S3Sync {
       'chat-files',
     ])
     if (filesToInclude.length === 0) return null
-    await this.createArchive(destPath, filesToInclude)
-    return { bytes: statSync(destPath).size }
+    try {
+      await this.createArchive(destPath, filesToInclude, { ownDestination: true })
+      return { bytes: statSync(destPath).size }
+    } catch (err) {
+      // Never leave a half-written archive where the caller expects a complete
+      // one: the metal host pulls these bytes, and a truncated tar looks like a
+      // valid export of an empty project (SHO-701).
+      await unlink(destPath).catch(() => {})
+      throw err
+    }
   }
 
   /**
@@ -1218,22 +1226,44 @@ export class S3Sync {
    * every save and every cold start (SHO-478). Otherwise the bytes are packed
    * normally, because dropping them would leave the content durable nowhere.
    */
-  private async createArchive(destPath: string, filesToInclude: string[]): Promise<void> {
+  private async createArchive(
+    destPath: string,
+    filesToInclude: string[],
+    opts: { ownDestination?: boolean } = {},
+  ): Promise<void> {
     const rels = filesToInclude.map((f) => relative(this.config.localDir, f))
     const pointers = this.lfsObjectsDurable
       ? await this.lfsPointerContents(rels)
       : new Map<string, string>()
 
+    /**
+     * Pack `rels` at `cwd` into `destPath`.
+     *
+     * With `ownDestination` we open the destination ourselves and stream into
+     * it, so no outcome can leave a write handle behind: tar's own cleanup
+     * leaked one when packing threw mid-stream (a file vanishing under the
+     * walk), and the guest then held a write fd on a deleted spool file until
+     * it ran out of space (SHO-701). A `tar.create` that throws happens before
+     * the file is even opened.
+     */
+    const pack = async (cwd: string): Promise<void> => {
+      if (!opts.ownDestination) {
+        await tar.create({ gzip: true, file: destPath, cwd, portable: true }, rels)
+        return
+      }
+      const packer = await tar.create({ gzip: true, cwd, portable: true }, rels)
+      const dest = createWriteStream(destPath)
+      try {
+        await pipeline(packer, dest)
+      } finally {
+        // `pipeline` destroys both sides on success and on failure; this covers
+        // a destination that was never handed to it.
+        if (!dest.destroyed) dest.destroy()
+      }
+    }
+
     if (pointers.size === 0) {
-      await tar.create(
-        {
-          gzip: true,
-          file: destPath,
-          cwd: this.config.localDir,
-          portable: true,
-        },
-        rels,
-      )
+      await pack(this.config.localDir)
       return
     }
 
@@ -1262,15 +1292,7 @@ export class S3Sync {
           await copyFile(join(this.config.localDir, rel), dst)
         }
       }
-      await tar.create(
-        {
-          gzip: true,
-          file: destPath,
-          cwd: staging,
-          portable: true,
-        },
-        rels,
-      )
+      await pack(staging)
     } finally {
       await rm(staging, { recursive: true, force: true }).catch(() => {})
     }
