@@ -424,6 +424,9 @@ describe('SHO-451 checkout never creates a second subscription', () => {
         planId: 'business',
         billingInterval: 'monthly',
         seats: 2,
+        // Declined: this suite is about the second-subscription refusal, and an
+        // omitted flag would ask the server for a trial (SHO-692).
+        trial: false,
       }),
     )
 
@@ -445,6 +448,9 @@ describe('SHO-451 checkout never creates a second subscription', () => {
         planId: 'business',
         billingInterval: 'monthly',
         seats: 2,
+        // Declined: this suite is about the second-subscription refusal, and an
+        // omitted flag would ask the server for a trial (SHO-692).
+        trial: false,
       }),
     )
 

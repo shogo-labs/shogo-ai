@@ -448,6 +448,19 @@ export interface SavedItem {
   conversation: ConversationRef
 }
 
+/** A thread pinned to the viewer's own sidebar (per user, synced). */
+export interface ThreadPinItem {
+  conversationId: string
+  conversation: ConversationRef
+  threadRootId: string
+  /** A card thread's `KEY title`, otherwise the root's first line. */
+  title: string
+  replyCount: number
+  lastReplyAt: string | null
+  unread: boolean
+  pinnedAt: string
+}
+
 export interface Draft {
   conversationId: string
   threadRootId: string | null
@@ -554,8 +567,9 @@ export type TeamChatEvent =
   | { type: 'settings.changed'; settings: ChatSettings }
   | { type: 'status.changed'; userId: string; status: UserStatus | null }
   | { type: 'inbox.created'; item: InboxItem }
-  | { type: 'inbox.read'; unread: number; unreadThreads?: number }
+  | { type: 'inbox.read'; unread: number; unreadThreads?: number; threadRootId?: string }
   | { type: 'saved.changed'; messageId: string; saved: boolean }
+  | { type: 'thread_pin.changed'; threadRootId: string; pinned: boolean; pin: ThreadPinItem | null }
   | { type: 'draft.changed'; draft: Draft }
   | { type: 'scheduled.failed'; id: string; error: string | null }
   | { type: 'groups.changed' }
@@ -1077,6 +1091,12 @@ export function teamChatApi() {
     },
     async saved(workspaceId: string): Promise<SavedItem[]> {
       return (await http.get<{ items: SavedItem[] }>(`${ws(workspaceId)}/saved`)).data.items ?? []
+    },
+    async threadPin(messageId: string, on: boolean): Promise<{ pinned: boolean; threadRootId: string; pin: ThreadPinItem | null }> {
+      return (await http.post<{ pinned: boolean; threadRootId: string; pin: ThreadPinItem | null }>(`${msg(messageId)}/thread-pin`, { on })).data
+    },
+    async threadPins(workspaceId: string): Promise<ThreadPinItem[]> {
+      return (await http.get<{ items: ThreadPinItem[] }>(`${ws(workspaceId)}/thread-pins`)).data.items ?? []
     },
     async drafts(workspaceId: string): Promise<Draft[]> {
       return (await http.get<{ drafts: Draft[] }>(`${ws(workspaceId)}/drafts`)).data.drafts ?? []

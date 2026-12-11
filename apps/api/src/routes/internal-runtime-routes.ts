@@ -4293,5 +4293,101 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     return c.json(await listWorkItemBranches(workspaceId))
   })
 
+  /**
+   * POST /api/internal/runtime/disk/auto-grow (SHO-697)
+   *
+   * A metal guest samples its own drive and asks the API to grow it. The API
+   * owns every decision (plan, wallet, ceiling, cooldown); the request only
+   * carries what the guest measured.
+   *
+   * The token's scope decides which drive it may grow: a project runtime only
+   * its own project, a `ws:` workspace runtime only that workspace's runtime
+   * drive. A runtime token is readable by the agent inside that runtime, so a
+   * body that names another drive is refused rather than trusted.
+   */
+  app.post('/runtime/disk/auto-grow', async (c) => {
+    const identity = await authenticate(c)
+    if (!identity) return c.json({ error: 'Unauthorized' }, 401)
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      usedBytes?: unknown
+      totalBytes?: unknown
+      enospc?: unknown
+      projectId?: unknown
+      workspaceId?: unknown
+      scope?: unknown
+    }
+    const usedBytes = Number(body.usedBytes)
+    const totalBytes = Number(body.totalBytes)
+    if (!Number.isFinite(usedBytes) || !Number.isFinite(totalBytes) || usedBytes < 0 || totalBytes < 0) {
+      return c.json(
+        { error: { code: 'invalid_request', message: 'usedBytes and totalBytes must be non-negative numbers' } },
+        400,
+      )
+    }
+
+    const forbidden = (message: string) =>
+      c.json({ error: { code: 'token_scope_mismatch', message } }, 403)
+
+    // Same shape as `DiskAutoGrowScope`; spelled out so this file (shared with
+    // the slim desktop bundle) never pulls the service in for a type.
+    let scope: { kind: 'project'; id: string } | { kind: 'workspace'; id: string }
+    if (identity.kind === 'project') {
+      if (typeof body.projectId === 'string' && body.projectId !== identity.projectId) {
+        return forbidden(
+          `This runtime holds the token for project ${identity.projectId}, so it can only grow that project's drive.`,
+        )
+      }
+      if (typeof body.workspaceId === 'string' || body.scope === 'workspace') {
+        return forbidden("A project runtime can only grow its own project's drive, not a workspace runtime drive.")
+      }
+      scope = { kind: 'project', id: identity.projectId }
+    } else if (identity.kind === 'workspace') {
+      if (typeof body.workspaceId === 'string' && body.workspaceId !== identity.workspaceId) {
+        return forbidden(
+          `This runtime holds the token for workspace ${identity.workspaceId}, so it can only grow that workspace's drive.`,
+        )
+      }
+      if (typeof body.projectId === 'string' || body.scope === 'project') {
+        return forbidden("A workspace runtime can only grow the workspace runtime drive, not a project's drive.")
+      }
+      scope = { kind: 'workspace', id: identity.workspaceId }
+    } else {
+      // A cluster ServiceAccount is cluster-scoped: it must name the drive.
+      if (typeof body.workspaceId === 'string') {
+        scope = { kind: 'workspace', id: body.workspaceId }
+      } else if (typeof body.projectId === 'string') {
+        scope = { kind: 'project', id: body.projectId }
+      } else {
+        return c.json(
+          { error: { code: 'scope_required', message: 'A service-account call must name projectId or workspaceId.' } },
+          400,
+        )
+      }
+    }
+
+    // Desktop has no wallet, no billing job and no separate drive. The cloud
+    // service is imported inside a constant guard so the packaging build folds
+    // the branch away and the metal warm-pool controller it reaches never lands
+    // in `resources/bundle/api.js`; the opaque specifier keeps a `.ts` path from
+    // surviving into that bundle. See
+    // `lib/runtime/__tests__/local-bundle-integrity.test.ts`.
+    type AutoGrowResult = { grew: boolean; fromGiB: number; toGiB: number; reason?: string }
+    let result: AutoGrowResult
+    if (process.env.SHOGO_LOCAL_MODE !== 'true') {
+      const { autoGrowDisk } = (await import(
+        new URL('../services/disk-auto-grow.service.ts', import.meta.url).href
+      )) as typeof import('../services/disk-auto-grow.service')
+      result = await autoGrowDisk(scope, {
+        usedBytes,
+        totalBytes,
+        enospc: body.enospc === true,
+      })
+    } else {
+      result = { grew: false, fromGiB: 0, toGiB: 0, reason: 'disabled' }
+    }
+    return c.json(result)
+  })
+
   return app
 }

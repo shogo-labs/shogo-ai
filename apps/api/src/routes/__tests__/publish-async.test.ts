@@ -212,6 +212,7 @@ mock.module('../../services/publish-git.service', () => ({
   // No durable repo on this side: no tag, no checkpoint, no pointer to drop.
   flushGitSync: async () => ({}),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({
   recordCheckpointForCommit: async () => {},

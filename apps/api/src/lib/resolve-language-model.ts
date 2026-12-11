@@ -28,6 +28,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import type { LanguageModel } from 'ai'
 import { getMergedModelEntrySync } from '../services/model-registry.service'
 import { resolvePublicModelSync } from '../services/public-models.service'
+import { getFreshInternalProxyToken } from './internal-proxy-config'
 
 /**
  * Default model used by the in-app assistant surfaces (project chat, voice
@@ -87,12 +88,16 @@ export function resolveLanguageModel(
 
   const proxyUrl = opts?.proxy?.url ?? process.env.AI_PROXY_URL
   const proxyToken = opts?.proxy?.token ?? process.env.AI_PROXY_TOKEN
+  // The server's own token is re-read right before each request, so a model
+  // resolved before a refresh (or after a missed timer tick) never sends an
+  // expired one. A caller-supplied token is used as given.
+  const fetch = opts?.proxy?.token ? undefined : withFreshServerToken(proxyToken)
 
   if (looksAnthropic) {
     if (proxyUrl && proxyToken) {
       // e.g. http://.../api/ai/v1 -> http://.../api/ai/anthropic/v1
       const anthropicProxyUrl = proxyUrl.replace('/ai/v1', '/ai/anthropic/v1')
-      const anthropic = createAnthropic({ baseURL: anthropicProxyUrl, apiKey: proxyToken, headers })
+      const anthropic = createAnthropic({ baseURL: anthropicProxyUrl, apiKey: proxyToken, headers, fetch })
       return { model: anthropic(apiModel), billingModelId: backingId, provider: 'anthropic' }
     }
     // Local-dev fallback — talk to Anthropic directly.
@@ -115,9 +120,24 @@ export function resolveLanguageModel(
       apiKey: proxyToken,
       includeUsage: true,
       headers,
+      fetch,
     })
     return { model: openai(backingId), billingModelId: backingId, provider: 'custom' }
   }
 
   return null
+}
+
+/** Swap the token baked into a provider for the current server token on every request. */
+function withFreshServerToken(bakedToken: string | undefined): typeof globalThis.fetch | undefined {
+  if (!bakedToken) return undefined
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const current = await getFreshInternalProxyToken()
+    if (!current || current === bakedToken) return globalThis.fetch(input, init)
+    const headers = new Headers(init?.headers)
+    for (const [name, value] of [...headers]) {
+      if (value.includes(bakedToken)) headers.set(name, value.replace(bakedToken, current))
+    }
+    return globalThis.fetch(input, { ...init, headers })
+  }) as typeof globalThis.fetch
 }

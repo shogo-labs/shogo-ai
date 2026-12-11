@@ -59,6 +59,8 @@ mock.module('../lib/prisma', () => withPrismaExports({
     },
     subscription: {
       findFirst: async () => subStub,
+      // The debug `PUT /ai/v1/subscription` names the row it replaces (SHO-687).
+      findUnique: async () => subStub,
       upsert: async () => subStub,
     },
   },

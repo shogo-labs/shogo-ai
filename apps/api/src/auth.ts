@@ -432,6 +432,13 @@ async function sendDeferredSignupOnboarding(userId: string): Promise<void> {
   )
 }
 
+/** OTP password-reset routes the emailOTP plugin mounts; disabled (SEC-37). */
+export const EMAIL_OTP_RESET_PATHS = [
+  "/email-otp/request-password-reset",
+  "/forget-password/email-otp",
+  "/email-otp/reset-password",
+] as const
+
 /**
  * Passwordless email sign-in (SHO-613).
  *
@@ -749,6 +756,11 @@ export const auth = betterAuth({
 
   plugins: [expo(), expoAuthorizationProxyGuard, projectAuthPlugin, signupRateLimitPlugin, deviceIdCookiePlugin, emailOtpPlugin],
 
+  // emailOTP also mounts an OTP password-reset flow. Shogo resets passwords
+  // through the emailed link only; these routes sat outside the SHO-416
+  // per-address limits and let anyone mail codes to any address (SEC-37).
+  disabledPaths: [...EMAIL_OTP_RESET_PATHS],
+
   rateLimit: {
     window: 60,
     max: 1000,
@@ -847,6 +859,31 @@ export const auth = betterAuth({
             }
           }
           return { data: session }
+        },
+        /**
+         * Record the network this sign-in came from (SHO-693).
+         *
+         * `sessions.ipAddress` is not enough: signing out deletes the row, and
+         * the trial link check has to see the addresses an account used *after*
+         * signup — the Belarus ring signed each account up from a fresh VPS and
+         * then logged every one of them in from the same two addresses.
+         *
+         * Best-effort by contract: `recordAccountNetworkSighting` swallows its
+         * own failures, and local mode has no trials so it writes nothing.
+         */
+        after: async (session, ctx?: any) => {
+          if (isLocalMode || !session?.userId) return
+          try {
+            const { readSignupRequestInfo } = await import('./services/signup-risk.service')
+            const { recordAccountNetworkSighting } = await import('./services/trial-identity.service')
+            await recordAccountNetworkSighting({
+              userId: session.userId,
+              request: readSignupRequestInfo(ctx?.request?.headers ?? ctx?.headers ?? null),
+              source: 'session',
+            })
+          } catch (err) {
+            console.warn('[trial-identity] session sighting failed; sign-in continues', err)
+          }
         },
       },
     },
@@ -1075,6 +1112,7 @@ export const auth = betterAuth({
             const signupRiskParams = {
               userId: user.id,
               email: user.email,
+              name: user.name,
               provider: signupProviderFromPath(ctx?.path),
               emailVerified: Boolean(user.emailVerified),
               headers: ctx?.request?.headers ?? ctx?.headers ?? null,

@@ -318,16 +318,27 @@ export async function prepareEnvironmentDatabase(
     )
   }
 
-  // Seed only a database that has never had one: republishing must never
-  // overwrite what the live site has written (Q4 seeds staging from dev.db, not
-  // from production, and this is the same rule for both environments).
+  // Seed until the environment is actually SERVING on Postgres.
+  //
+  // `dbSchema` alone only says a schema was pushed, and a first attempt that
+  // pushed it and then died before its revision rolled leaves that flag set
+  // forever: KIF CRM seeded 35,744 rows on 30 Nov, never got a serving Postgres
+  // revision, and `dbProvider` stayed null — so every retry since decided
+  // "already seeded", rolled Postgres, and served rows that stopped moving on
+  // the day the attempt failed, with no error to show for it.
   //
   // Deliberately NOT tied to `allowDataLoss`: the seed is a plain INSERT with the
   // seeded ids, so reloading it into a populated database can only fail on a
   // duplicate key — after the destructive push it was meant to rescue has already
   // dropped the column. Accepting data loss accepts the drop; it does not refill
   // the table.
-  const seed = !env?.dbSchema && !startEmpty
+  const seed = env?.dbProvider !== 'postgres' && !startEmpty
+
+  // Tables left behind by a failed attempt at this same move are not data: an
+  // environment that has never served on Postgres has never taken a write that
+  // is not in the SQLite archive being copied right now. They are cleared before
+  // the seed loads, or the INSERT collides with its own previous run.
+  const resetBeforeSeed = seed && Boolean(env?.dbSchema)
 
   // A first deploy of an environment that is ALREADY LIVE ON SQLITE must seed
   // from what that site is serving, not from the builder's `prisma/dev.db`
@@ -432,6 +443,7 @@ export async function prepareEnvironmentDatabase(
     const pushed = await pushPublishedSchema({
       schema: schema.content,
       seedSql,
+      resetBeforeSeed,
       databaseUrl: provisioned.value.directUrl,
     })
     if (!pushed.ok) {

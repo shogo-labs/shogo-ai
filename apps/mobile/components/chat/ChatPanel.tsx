@@ -91,6 +91,7 @@ import {
   buildChatStreamErrorReport,
   isReactUpdateDepthError,
   shouldInterruptStuckToolsOnStreamError,
+  type QueuedChatTurn,
 } from "@shogo/shared-app/chat"
 import {
   useChatTransportConfig,
@@ -2750,6 +2751,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // The send the API refused, recorded by `onError` because the SDK resolves a
   // refused send instead of throwing it (see session-refusal.ts).
   const refusedSendRef = useRef<RefusedSend | null>(null)
+  // A send the server queued for an offline desktop (SHO-689). The transport
+  // reports it right after the POST, but the queue hook is created later in this
+  // render, so the report lands in a ref that the wiring below fills in.
+  const queuedTurnHandlerRef = useRef<((turn: QueuedChatTurn) => void) | null>(null)
+  const handleQueuedTurn = useCallback((turn: QueuedChatTurn) => {
+    queuedTurnHandlerRef.current?.(turn)
+  }, [])
+
   const reauthorizeChat = useCallback(async (): Promise<boolean> => {
     // A direct-to-runtime request carries no platform session to refresh: a
     // 401 there is the runtime's own token, not the person's sign-in.
@@ -2788,6 +2797,9 @@ const ChatPanelContent = observer(function ChatPanelContent({
     // Anthropic TTFB).
     onChunk: bumpChatProgress,
     getClientTurnId,
+    // A send to a hosted workspace whose desktop is away is queued, not run
+    // (SHO-689): say so on the row instead of leaving an empty turn.
+    onQueuedTurn: handleQueuedTurn,
     // Reopening a live turn gets the message so far in one chunk instead of
     // the whole stream replayed; `withResumeReplayReset` applies it below.
     resumeSnapshot: true,
@@ -4383,6 +4395,31 @@ const ChatPanelContent = observer(function ChatPanelContent({
     onTurnAvailable: resumeQueuedTurn,
   })
 
+  // A queued send has no turn to attach to, so the queue is the only place it
+  // can be shown (SHO-689). Remember which machine each one waits for, so its
+  // dock row says so, and re-read the queue now — the row already exists
+  // server-side, and nothing else would reload it until a turn ends.
+  const [queuedHostByMessage, setQueuedHostByMessage] = useState<Record<string, string>>({})
+  // The hook's returned object is rebuilt every render; its `reload` is stable.
+  const reloadQueue = serverQueue.reload
+  useEffect(() => {
+    queuedTurnHandlerRef.current = (turn: QueuedChatTurn) => {
+      const id = turn.queuedMessageId
+      const hostName = turn.hostName
+      if (id && hostName) {
+        setQueuedHostByMessage((previous) => ({ ...previous, [id]: hostName }))
+      }
+      // A still-queued message belongs to the dock alone (see
+      // `queued-user-message.ts`): the transcript copy of this send comes back
+      // from the dock's row when the machine returns and the turn runs.
+      if (id) setMessages((previous) => previous.filter((message) => message.id !== id))
+      void reloadQueue()
+    }
+    return () => {
+      queuedTurnHandlerRef.current = null
+    }
+  }, [reloadQueue, setMessages])
+
   // Watch messages for tool-invocation state transitions during a live
   // turn and emit `tool-activity` events so the EZ Mode overlay can
   // (a) keep a fresh activity buffer for mid-turn summaries, and
@@ -4962,9 +4999,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
     clearTrialOfferEverywhere()
     router.push({
       pathname: "/(app)/billing",
-      params: withTrial
-        ? { trial: trialOffer.plan }
-        : { checkout: trialOffer.plan },
+      params: trialOffer.offer
+        ? { checkout: trialOffer.plan, offer: trialOffer.offer }
+        : withTrial
+          ? { trial: trialOffer.plan }
+          : { checkout: trialOffer.plan },
     } as any)
   }, [trialOffer, trialEligible, clearTrialOfferEverywhere, router])
 
@@ -9221,10 +9260,16 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
   const displayedQueue = useMemo(
     () =>
-      [...serverQueue.queuedMessages, ...messageQueue].filter(
-        (message) => !sentNowIds.has(message.id),
-      ),
-    [messageQueue, sentNowIds, serverQueue.queuedMessages],
+      [...serverQueue.queuedMessages, ...messageQueue]
+        .filter((message) => !sentNowIds.has(message.id))
+        // A row the server queued because the workspace's desktop is away says
+        // which machine it waits for (SHO-689) — the dock's rows carry it.
+        .map((message) =>
+          queuedHostByMessage[message.id]
+            ? { ...message, waitsFor: queuedHostByMessage[message.id] }
+            : message,
+        ),
+    [messageQueue, sentNowIds, serverQueue.queuedMessages, queuedHostByMessage],
   )
 
   /**
@@ -11799,6 +11844,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
                       {showTrialOffer && trialOffer ? (
                         <TrialOfferCard
                           plan={trialOffer.plan}
+                          offer={trialOffer.offer}
                           trial={trialOfferOffersTrial(trialOffer, trialEligible)}
                           onStart={handleTrialOfferStart}
                           onDismiss={handleTrialOfferDismiss}

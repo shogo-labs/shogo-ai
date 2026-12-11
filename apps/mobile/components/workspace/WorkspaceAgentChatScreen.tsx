@@ -62,6 +62,7 @@ import { chatMentionMetaFor } from "../../lib/chat-mention-meta"
 import { agentSessionSource } from "../../lib/root-destination"
 import { ensureLandingSession, LANDING_SESSION_NAME } from "../../lib/landing-session"
 import { ChatPanel } from "../chat/ChatPanel"
+import { HostedWorkspaceOfflineBanner } from "../settings/HostedWorkspaceOfflineBanner"
 import type { OpenProjectPaneRequest } from "../chat/ChatContext"
 import type { PlanData } from "../chat/PlanCard"
 import { PlanStreamProvider } from "../chat/PlanStreamContext"
@@ -1171,6 +1172,20 @@ export const WorkspaceAgentChatScreen = observer(
             style={{ height: insets.top + 112 }}
           />
         ) : null}
+        {/* A workspace hosted on a desktop runs its agents on that machine, so
+            the landing screen has to say when the machine is away — this is the
+            screen the customer sat on for ten hours while it was (SHO-689).
+            `insetTop` clears the same floating phone header the welcome card
+            above clears; desktop and web put the header in flow. */}
+        <HostedWorkspaceOfflineBanner
+          insetTop={
+            usesMobileWorkspaceChrome &&
+            !header &&
+            !(isPersonalWorkspace && showWelcome)
+              ? insets.top + 112
+              : 0
+          }
+        />
         {linkError ? (
           <View
             className="mx-auto mt-3 w-full max-w-2xl flex-row items-start gap-2 px-4"

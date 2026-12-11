@@ -519,7 +519,11 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         })
         return Response.json({
           ok: true,
-          applied: { alwaysOn: applied.alwaysOn ?? !!alwaysOn, disk: applied.disk },
+          applied: {
+            alwaysOn: applied.alwaysOn ?? !!alwaysOn,
+            disk: applied.disk,
+            ...(applied.diskError ? { diskError: applied.diskError } : {}),
+          },
           live: applied.applied,
         })
       }

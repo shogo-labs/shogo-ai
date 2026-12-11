@@ -22,6 +22,7 @@ import * as nodeMetricsService from './services/node-metrics.service'
 import * as affiliateService from './services/affiliate.service'
 import * as trialService from './services/trial.service'
 import * as soloFounderService from './services/solo-founder.service'
+import * as basicIntroOfferService from './services/basic-intro-offer.service'
 import * as signupCreditService from './services/signup-credit.service'
 import * as shogoCreditService from './services/shogo-credit.service'
 import {
@@ -48,6 +49,7 @@ import { publicApiRoutes } from './routes/public-api'
 import { voiceRoutes } from './routes/voice'
 import { adminRoutes, userAttributionRoute } from './routes/admin'
 import { adminMarketplaceRoutes } from './routes/admin-marketplace'
+import { adminWorkspaceDeleteRoutes } from './routes/admin-workspace-delete'
 import { licenseKeyAdminRoutes, licenseKeyRoutes } from './routes/license-keys'
 import { affiliateRoutes } from './routes/affiliates'
 import { marketplaceRoutes } from './routes/marketplace'
@@ -94,6 +96,7 @@ export {
   affiliateService,
   trialService,
   soloFounderService,
+  basicIntroOfferService,
   signupCreditService,
   shogoCreditService,
   sendPlanUpgradedEmail,
@@ -123,6 +126,7 @@ export {
   adminRoutes,
   userAttributionRoute,
   adminMarketplaceRoutes,
+  adminWorkspaceDeleteRoutes,
   licenseKeyAdminRoutes,
   licenseKeyRoutes,
   affiliateRoutes,

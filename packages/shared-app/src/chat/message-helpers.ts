@@ -53,10 +53,13 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
   // free allowance at all (see `lib/signup-trust.ts` in the API).
   email_verification_required: "Verify your email to start using AI. Check your inbox for the verification link, or resend it from Settings.",
   account_review_required: "Your account is under review. Contact support if you think this is a mistake.",
-  // Overage is on and the plan is paid, but the card has never been charged
-  // (a trialing subscription whose first invoice is $0). Overage starts after
-  // the first real payment.
-  overage_requires_payment: "On-demand usage starts after your first payment. Your trial includes your plan's usage limits and Shogo credit — add or verify a payment method to enable on-demand usage now.",
+  // Overage is on and the plan is paid, but the account cannot be billed for it
+  // yet (SHO-694): the subscription is still trialing, it has never paid an
+  // invoice, or no payment method is on file. Overage is a paid-account feature.
+  overage_requires_paid_plan: "On-demand usage needs an active paid plan with a payment method on file. It starts once your trial ends and your first payment clears — add or verify a payment method in Billing to enable it now.",
+  // Legacy pre-SHO-694 code for the same refusal. Kept so an older server (or
+  // an older desktop build) still renders friendly copy instead of the raw code.
+  overage_requires_payment: "On-demand usage needs an active paid plan with a payment method on file. It starts once your trial ends and your first payment clears — add or verify a payment method in Billing to enable it now.",
   // Windows are spent, overage does not apply, and the workspace still holds
   // Shogo credit — but the refused call was not a Hoshi model, and credit pays
   // for Hoshi only (SHO-572). The way out is a free model switch, not a plan.
@@ -466,6 +469,8 @@ export type UsageLimitCode =
   | 'overage_payment_pending'
   | 'email_verification_required'
   | 'account_review_required'
+  | 'overage_requires_paid_plan'
+  /** @deprecated Pre-SHO-694 code for the same refusal. */
   | 'overage_requires_payment'
   | 'shogo_credit_hoshi_only'
 
@@ -477,7 +482,8 @@ const USAGE_LIMIT_CODES: Record<string, UsageLimitCode> = {
   overage_payment_pending: 'overage_payment_pending',
   email_verification_required: 'email_verification_required',
   account_review_required: 'account_review_required',
-  overage_requires_payment: 'overage_requires_payment',
+  overage_requires_paid_plan: 'overage_requires_paid_plan',
+  overage_requires_payment: 'overage_requires_paid_plan',
   shogo_credit_hoshi_only: 'shogo_credit_hoshi_only',
 }
 

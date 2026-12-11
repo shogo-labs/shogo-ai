@@ -50,10 +50,16 @@ export interface MetalBackend {
   refreshPublished(projectId: string): Promise<{ found: boolean; ok: boolean; hostId?: string; error?: string; report?: { steps?: Array<{ step: string; ok: boolean; detail?: string }> } }>
 }
 
-/** Edge-KV control for the Worker's /api/* routing (DI for tests). */
+/** Edge-KV control for the Worker's routing (DI for tests). */
 export interface ServerBackedKv {
   setServerBackedFlag(subdomain: string, backend?: 'knative' | 'metal'): Promise<boolean>
   clearServerBackedFlag(subdomain: string): Promise<boolean>
+  /**
+   * The routes a `custom` project's own server answers, plus the build's 404
+   * page. Optional so an older injected fake keeps compiling; the real module
+   * always provides it.
+   */
+  setPublishedRoutes?(subdomain: string, routes: string[], notFound?: string | null): Promise<boolean>
 }
 
 /**
@@ -70,7 +76,11 @@ export class PublishedSourceStaleError extends Error {
 
 async function defaultServerBackedKv(): Promise<ServerBackedKv> {
   const mod = await import('../cloudflare-server-backed-kv')
-  return { setServerBackedFlag: mod.setServerBackedFlag, clearServerBackedFlag: mod.clearServerBackedFlag }
+  return {
+    setServerBackedFlag: mod.setServerBackedFlag,
+    clearServerBackedFlag: mod.clearServerBackedFlag,
+    setPublishedRoutes: mod.setPublishedRoutes,
+  }
 }
 
 export class MetalSubstrate implements ProjectSubstrate {
@@ -181,6 +191,9 @@ export class MetalSubstrate implements ProjectSubstrate {
     // edge to proxy `/api/*` to the API published endpoint (backend='metal').
     const { url } = await this.backend.getMetalPublishedUrl(projectId, subdomain, { alwaysOn })
     await kv.setServerBackedFlag(subdomain, 'metal')
+    if (opts.routes?.length) {
+      await kv.setPublishedRoutes?.(subdomain, opts.routes, opts.notFound ?? null)
+    }
     return {
       serverBacked: true,
       substrate: this.kind,

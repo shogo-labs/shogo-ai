@@ -8,7 +8,7 @@
  */
 
 import type { PrismaModel } from './prisma-generator'
-import { toCamelCase, getIdField, getScalarFields } from './prisma-generator'
+import { toCamelCase, getIdField, getIdTsType, getScalarFields } from './prisma-generator'
 import { GENERATED_FILE_LICENSE_HEADER } from './generated-file-license-header'
 
 /**
@@ -166,6 +166,7 @@ function generateModelClient(model: PrismaModel): string[] {
   const nameLower = toCamelCase(name)
   const routePath = toRoutePath(name)
   const idField = getIdField(model)
+  const idTs = getIdTsType(model)
 
   if (!idField) {
     return [`// Skipped ${name} - no @id field found`, '']
@@ -218,7 +219,7 @@ function generateModelClient(model: PrismaModel): string[] {
     `  /**`,
     `   * Get a single ${name} by ID`,
     `   */`,
-    `  async get(id: string): Promise<ApiResponse<${name}Type>> {`,
+    `  async get(id: ${idTs}): Promise<ApiResponse<${name}Type>> {`,
     `    return request<${name}Type>('GET', \`/${routePath}/\${id}\`)`,
     `  },`,
     '',
@@ -233,14 +234,14 @@ function generateModelClient(model: PrismaModel): string[] {
     `  /**`,
     `   * Update an existing ${name}`,
     `   */`,
-    `  async update(id: string, input: ${name}UpdateInput): Promise<ApiResponse<${name}Type>> {`,
+    `  async update(id: ${idTs}, input: ${name}UpdateInput): Promise<ApiResponse<${name}Type>> {`,
     `    return request<${name}Type>('PATCH', \`/${routePath}/\${id}\`, input)`,
     `  },`,
     '',
     `  /**`,
     `   * Delete a ${name}`,
     `   */`,
-    `  async delete(id: string): Promise<ApiResponse<void>> {`,
+    `  async delete(id: ${idTs}): Promise<ApiResponse<void>> {`,
     `    return request<void>('DELETE', \`/${routePath}/\${id}\`)`,
     `  },`,
     `}`,

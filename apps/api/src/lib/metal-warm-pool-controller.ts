@@ -2116,7 +2116,10 @@ export class MetalWarmPoolController {
     return Promise.all(
       keys.map(async (key): Promise<ResizeOutcome> => {
         const host = await this.hostForProject(key)
-        if (!host) return { key }
+        // Not live anywhere: nothing to grow now. Say so explicitly rather than
+        // returning a bare key that reads as success — the size is saved and the
+        // next open applies it (SHO-701).
+        if (!host) return { key, pending: 'next_open' }
         try {
           const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/resize`, {
             method: 'POST',
@@ -2133,8 +2136,14 @@ export class MetalWarmPoolController {
             return { key, error: body?.error ?? `host answered ${res.status}` }
           }
           // The host reports the drive grow result per key; 'unsupported' means
-          // the live VM never saw the new size (SHO-401).
-          return { key, ...(body?.disk !== undefined ? { disk: body.disk } : {}) }
+          // this host cannot grow drives live (drives off, or a guest without
+          // the endpoint), and `diskError` is a grow that failed — the guest did
+          // not grow, or the drive file was missing (SHO-401, SHO-701).
+          return {
+            key,
+            ...(body?.disk !== undefined ? { disk: body.disk } : {}),
+            ...(body?.applied?.diskError ? { error: body.applied.diskError } : {}),
+          }
         } catch (err: any) {
           const message = err?.message ?? String(err)
           console.warn(`[MetalPool] resize ${key} on ${host.hostId} failed: ${message}`)
@@ -2156,7 +2165,8 @@ export class MetalWarmPoolController {
     const key = workspaceRuntimeKey(workspaceId)
     const workspaceDriveMiB = diskStringToMiB(resources.disk)
     const host = await this.hostForProject(key)
-    if (!host) return [{ key }]
+    // Not live: saved, applied on the next open (SHO-701).
+    if (!host) return [{ key, pending: 'next_open' }]
     try {
       const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/resize`, {
         method: 'POST',
@@ -2169,7 +2179,13 @@ export class MetalWarmPoolController {
       })
       const body: any = await res.json().catch(() => ({}))
       if (!res.ok) return [{ key, error: body?.error ?? `host answered ${res.status}` }]
-      return [{ key, ...(body?.disk !== undefined ? { disk: body.disk } : {}) }]
+      return [
+        {
+          key,
+          ...(body?.disk !== undefined ? { disk: body.disk } : {}),
+          ...(body?.applied?.diskError ? { error: body.applied.diskError } : {}),
+        },
+      ]
     } catch (err: any) {
       const message = err?.message ?? String(err)
       console.warn(`[MetalPool] resize ${key} on ${host.hostId} failed: ${message}`)

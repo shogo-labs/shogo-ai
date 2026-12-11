@@ -64,6 +64,10 @@ model User {
   // Normalized email (lowercased; Gmail dots and plus tags removed) used by the
   // signup risk scorer to detect duplicate accounts. Cloud-only.
   emailCanonical              String?
+  // Normalized display name (SHO-693): NFKC, lowercased, whitespace collapsed.
+  // Two accounts with no shared network but the same name are the same person.
+  // Kept as text so both tracks share one read/write path.
+  nameCanonical               String?
   // Activation funnel timestamps (SHO-258 §§2,7). `firstCapHitAt` is the first
   // time a usage gate answered 402 for this user; `firstPreviewSeenAt` is the
   // first time they opened one of their own project previews. Both are written
@@ -119,6 +123,7 @@ model User {
   @@index([createdAt])
   @@index([homeRegion])
   @@index([emailCanonical])
+  @@index([nameCanonical])
   @@index([bannedAt])
   @@map("users")
 }
@@ -278,6 +283,17 @@ model Workspace {
   // daily `disk_addon` job advances it in the same transaction as the debit, so
   // a rerun the same day charges nothing.
   diskAddonBilledThrough DateTime?
+  // Auto-grow (SHO-697): a drive at 90% full grows itself and the workspace is
+  // charged, the way Supabase does. Off means every drive in this workspace
+  // stays put until someone clicks Settings → Disk. Route-only, like the disk
+  // sizes: written by PUT /api/workspaces/:id/disk.
+  diskAutoGrow Boolean @default(true)
+  // Optional cap on auto-grow, in GiB. Null = the tier ceiling. Never below the
+  // size already in force.
+  diskAutoGrowMaxGiB Int?
+  // When auto-grow last grew this workspace's runtime drive (SHO-697). The 1 h
+  // cooldown reads it, and Settings shows "Last grew …".
+  runtimeDiskAutoGrewAt DateTime?
   // Who may invite people to this workspace (SHO-454). "members" (the default
   // when null) lets any Editor invite as Editor or Viewer, like Slack and
   // Linear; "admins" restricts inviting to owners and admins. Viewers can
@@ -762,6 +778,9 @@ model Project {
   // the workspace role and the tier ceiling (apps/api/src/config/instance-sizes.ts)
   // — the generic project PATCH drops the field.
   workspaceDiskGiB Int?
+  // When auto-grow last grew THIS project's drive (SHO-697). The 1 h cooldown
+  // reads it, and Settings → Disk shows "Last grew …".
+  diskAutoGrewAt DateTime?
   // Guest memory (MiB) for this project's metal microVM; null = the fleet's
   // standard VM size (METAL_MEM_MIB). Operator-set only (no route writes it;
   // the generic project PATCH drops the field). A workspace runtime takes the
@@ -1671,9 +1690,9 @@ model Subscription {
   currentPeriodEnd     DateTime
   // When this subscription's card first paid a real (amount_paid > 0) invoice.
   // Null while trialing: a trial's first invoice is $0, so the card has never
-  // been charged. Overage is gated on this (`resolveEffectivePlan`'s
-  // `overageTrusted`) so the first real charge on a card is never our overage
-  // block invoice — the fraud trials of Nov 2026 all failed exactly there.
+  // been charged. Overage is gated on this (`resolveOverageEligibility`) so the
+  // first real charge on a card is never our overage block invoice — the fraud
+  // trials of Nov 2026 all failed exactly there.
   // Set from `invoice.payment_succeeded`; never cleared by `syncFromStripe`.
   firstPaidAt          DateTime?
   cancelAtPeriodEnd    Boolean            @default(false)
@@ -1894,6 +1913,36 @@ model SignupRiskAssessment {
   @@map("signup_risk_assessments")
 }
 
+/// Every network an account has been seen on (SHO-693). `sessions.ipAddress`
+/// is not enough on its own — signing out deletes the session row — and
+/// `signup_risk_assessments` only holds the network at signup, which a farm
+/// rotates for each account while reusing the same later-login IPs.
+///
+/// Written best-effort at sign-up, at every session creation and at checkout.
+/// One row per (user, ipPrefix, deviceId), so a repeat sighting only moves
+/// `lastSeenAt`.
+model AccountNetworkSighting {
+  id          String   @id @default(uuid())
+  userId      String
+  /// The exact address as seen. Informational; matching uses `ipPrefix`.
+  ip          String?
+  /// `ipPrefixFor(ip)` — the IPv4 address, or the IPv6 /64. Indexed: the
+  /// linked-identity check looks accounts up by it.
+  ipPrefix    String?
+  deviceId    String?
+  /// The address belongs to a hosting/VPS provider (config/hosting-ip.ts).
+  hosting     Boolean  @default(false)
+  /// signup | session | checkout
+  source      String
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  @@unique([userId, ipPrefix, deviceId])
+  @@index([ipPrefix])
+  @@index([deviceId])
+  @@map("account_network_sightings")
+}
+
 /// Records each workspace (and card fingerprint) that has used its one free
 /// trial. Rows are written from the checkout webhook, not at checkout time, so
 /// an abandoned checkout does not consume the trial.
@@ -1906,11 +1955,21 @@ model TrialRedemption {
   /// Stripe `card.fingerprint`. Unique so one physical card can only fund one
   /// free trial, across all accounts.
   cardFingerprint      String?  @unique
+  /// The card's `billing_details.name`, normalised (SHO-693). Two accounts
+  /// paying with cards in the same cardholder name at the same postal code are
+  /// the same person even when the fingerprints differ.
+  cardholderName       String?
+  billingCountry       String?
+  billingPostal        String?
   planId               String
   /// trialing | converted | ended | blocked_duplicate_card | blocked_duplicate_user
   /// | blocked_duplicate_network | blocked_prepaid_card | blocked_seat_limit
+  /// | blocked_linked_identity
   /// (see `TRIAL_STATUS` in services/trial.service.ts)
   status               String
+  /// Why a `blocked_linked_identity` row was blocked: the link kinds that
+  /// fired and the account/workspace each one matched (SHO-693).
+  linkEvidence         Json?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
@@ -5116,6 +5175,7 @@ model ConversationMessage {
   attachments  ConversationAttachment[]
   pin          ConversationPin?
   savedBy      SavedMessage[]
+  threadPins   ThreadSidebarPin[]
   embedding    ConversationMessageEmbedding?
 
   @@unique([conversationId, seq])
@@ -5382,6 +5442,25 @@ model SavedMessage {
   @@unique([userId, messageId])
   @@index([userId, createdAt])
   @@map("saved_messages")
+}
+
+/// A team-chat thread a person pinned to their own Channels sidebar. Per user
+/// and synced across devices; the channel-wide ConversationPin is unrelated.
+model ThreadSidebarPin {
+  id             String   @id @default(uuid())
+  userId         String
+  workspaceId    String
+  conversationId String
+  threadRootId   String
+  /// Reserved for drag-to-reorder.
+  position       Int?
+  createdAt      DateTime @default(now())
+
+  threadRoot ConversationMessage @relation(fields: [threadRootId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, threadRootId])
+  @@index([userId, workspaceId, createdAt])
+  @@map("thread_sidebar_pins")
 }
 
 /// Unsent composer text, synced across devices. `threadRootId` is "" for the channel composer.

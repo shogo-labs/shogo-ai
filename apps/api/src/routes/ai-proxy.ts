@@ -10251,6 +10251,13 @@ export function aiProxyRoutes() {
     const now = new Date()
     const periodEnd = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000)
 
+    // A local dev override deliberately replaces whatever this workspace has,
+    // including a live cloud subscription — say so explicitly, because
+    // `syncFromStripe` refuses a silent swap of a live subscription (SHO-687).
+    const currentSubscription = await prisma.subscription.findUnique({
+      where: { workspaceId: tokenPayload.workspaceId },
+      select: { stripeSubscriptionId: true },
+    })
     await billingService.syncFromStripe({
       stripeSubscriptionId: `debug_${tokenPayload.workspaceId}`,
       stripeCustomerId: `debug_cus_${tokenPayload.workspaceId}`,
@@ -10261,7 +10268,7 @@ export function aiProxyRoutes() {
       currentPeriodStart: now,
       currentPeriodEnd: periodEnd,
       cancelAtPeriodEnd: false,
-    })
+    }, { supersedes: currentSubscription?.stripeSubscriptionId ?? null })
 
     await billingService.allocateMonthlyIncluded(tokenPayload.workspaceId, planId)
 

@@ -116,6 +116,16 @@ describe('AC1 checkout session params', () => {
     expect(p.customer_creation).toBe('always')
   })
 
+  // SHO-687: a workspace that has been billed before keeps its Stripe customer,
+  // so invoices, the portal and refunds stay on one record. Stripe refuses
+  // `customer` alongside `customer_email`/`customer_creation`, so both go.
+  test('an existing customer is reused, and the email/creation fields are dropped', () => {
+    const p = params({ customerId: 'cus_existing', customerCreation: 'always' })
+    expect(p.customer).toBe('cus_existing')
+    expect(p).not.toHaveProperty('customer_email')
+    expect(p).not.toHaveProperty('customer_creation')
+  })
+
   // SHO-683: the route merges the sign-up attribution into `metadata` before
   // calling this builder, so the funnel arm has to land on the session and on
   // the subscription for the Solo Founder checkout too.

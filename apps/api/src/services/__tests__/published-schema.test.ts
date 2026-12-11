@@ -43,7 +43,7 @@ let ensureCalls: Array<{ environment: string; exposeToPod: boolean }>
 let runtimeCalls: Array<{ mode: string; databaseUrl?: string; seed?: boolean; expectedHash?: string }>
 let runtimeDescribe: any
 let runtimeExport: { ok: boolean; status: number; data: any }
-let pushCalls: Array<{ schema: string; seedSql: string | null; databaseUrl: string }>
+let pushCalls: Array<{ schema: string; seedSql: string | null; resetBeforeSeed?: boolean; databaseUrl: string }>
 let pushResult: { ok: true } | { ok: false; code: 'schema_push_failed' | 'seed_failed'; message: string }
 
 function resetEnv() {
@@ -115,7 +115,7 @@ mock.module('../published-database.service', () => ({
 }))
 
 mock.module('../published-schema-push', () => ({
-  pushPublishedSchema: async (input: { schema: string; seedSql: string | null; databaseUrl: string }) => {
+  pushPublishedSchema: async (input: { schema: string; seedSql: string | null; resetBeforeSeed?: boolean; databaseUrl: string }) => {
     pushCalls.push(input)
     return pushResult
   },
@@ -259,6 +259,45 @@ model User {
     // leaving the column gone and the publish reporting seed_failed.
     expect(runtimeCalls[1]!.seed).toBe(false)
     expect(pushCalls[0]!.seedSql).toBeNull()
+  })
+
+  it('re-seeds, and clears what a failed first Postgres deploy left, until the env serves on Postgres', async () => {
+    // KIF CRM on 30 Nov: schema pushed, 35,744 rows seeded, then the revision
+    // never rolled — so `dbProvider` is still null while `dbSchema` is set.
+    // Seeding is decided by whether the environment SERVES on Postgres, not by
+    // whether a schema exists; otherwise the retry rolls Postgres over rows that
+    // stopped moving on the day of the failure and reports success.
+    envRow.dbProvider = null
+    envRow.dbSchema = POSTGRES_SCHEMA
+    envRow.dbSchemaHash = 'hash-1'
+
+    const res = await prepareEnvironmentDatabase(PROJECT, 'production')
+    expect(res.ok).toBe(true)
+    if (res.ok) expect(res.value.seeded).toBe(true)
+
+    expect(runtimeCalls.map((call) => call.mode)).toEqual(['describe', 'export'])
+    expect(runtimeCalls[1]!.seed).toBe(true)
+    // The rows from the dead attempt are cleared before the seed loads, or the
+    // INSERT collides with its own previous run.
+    expect(pushCalls[0]!.seedSql).toContain('INSERT INTO "User"')
+    expect(pushCalls[0]!.resetBeforeSeed).toBe(true)
+  })
+
+  it('never resets a database the environment is already serving from', async () => {
+    envRow.dbProvider = 'postgres'
+    envRow.dbSchema = POSTGRES_SCHEMA
+    envRow.dbSchemaHash = 'hash-9'
+
+    const res = await prepareEnvironmentDatabase(PROJECT, 'production')
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.value.applied).toBe(true)
+      expect(res.value.seeded).toBe(false)
+    }
+    // A schema change on a serving environment is an additive push, never a reset.
+    expect(pushCalls).toHaveLength(1)
+    expect(pushCalls[0]!.seedSql).toBeNull()
+    expect(pushCalls[0]!.resetBeforeSeed).toBe(false)
   })
 
   it('surfaces a push failure as schema_push_failed and does not expose the database', async () => {
