@@ -272,9 +272,11 @@ function exportDeadline(ms: number): { signal: AbortSignal; abort: (reason?: unk
 }
 
 /**
- * Result of growing a workspace drive (SHO-349).
- *   - `{ fromMiB, toMiB }` — the drive grew (host mirror; the guest's own ext4
- *      size is what `df` reports after the following resize2fs).
+ * Result of growing a workspace drive (SHO-349, SHO-701).
+ *   - `{ fromMiB, toMiB }` — the drive grew. `toMiB` is the size the GUEST
+ *      reports after its resize (read back from the VM, not the host file), so a
+ *      grow the guest never saw throws instead of returning a false success;
+ *      `fromMiB` is the guest's size before.
  *   - `'unchanged'` — already at least that big, nothing to do.
  *   - `'unsupported'` — this host/guest has no workspace drive to grow.
  */
