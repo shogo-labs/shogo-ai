@@ -22,6 +22,7 @@ import { captureWake } from "../lib/wake-capture"
 
 import { prisma } from "../lib/prisma"
 import { CHAT_SESSION_NOT_FOUND, isChatSessionBound } from "../lib/chat-session-binding"
+import { signupTrustHoldResponse } from "../lib/signup-trust"
 import { loadAccess } from "../lib/authz"
 import type { IRuntimeManager } from "../lib/runtime"
 import * as billingService from "../services/billing-runtime"
@@ -1816,20 +1817,20 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
         { shogoCredit: 'turn' },
       )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
           shogoCreditUsd: balanceCheck.shogoCreditUsd,
         })
         chatSpan.setAttribute("error.type", code)
         chatSpan.end()
         // The cap is recorded by buildUsageLimitInfo (firstCapHitAt + hit_cap),
-        // the single place every 402 goes through.
+        // the single place every usage-limit response goes through.
         const { resetsAt, window } = await buildUsageLimitInfo(project.workspaceId, {
           userId: limitUserId,
           source: 'project-chat',
         })
         return c.json(
           { error: { code, message, resetsAt, window } },
-          402
+          status
         )
       }
 
@@ -1858,6 +1859,14 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           }
         })
       } catch (err: any) {
+        // A banned workspace owner is a refusal, not a runtime failure
+        // (SHO-713): 403 `account_banned`, never a retryable 503.
+        const holdResponse = signupTrustHoldResponse(err)
+        if (holdResponse) {
+          chatSpan.setStatus({ code: SpanStatusCode.ERROR, message: "account_banned" })
+          chatSpan.end()
+          return holdResponse
+        }
         // The project was deleted between the validateProject check above and
         // the runtime resolve. Never report that as retryable: the client would
         // poll a project that can never come back.

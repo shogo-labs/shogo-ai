@@ -19,6 +19,7 @@ import { join } from "path"
 import { prisma } from "../lib/prisma"
 import type { IRuntimeManager, IProjectRuntime } from "../lib/runtime"
 import { clientRuntimeUrl } from "../lib/host-tunnel"
+import { signupTrustHoldResponse } from "../lib/signup-trust"
 
 /**
  * Configuration for runtime routes.
@@ -131,6 +132,9 @@ export function runtimeRoutes(config: RuntimeRoutesConfig) {
       }
       return c.json({ success: true, projectId, status: 'running', url: clientRuntimeUrl(res) ?? undefined, mode: res.mode, port: 0 })
     } catch (error: any) {
+      // A banned owner is a refusal, not a start failure (SHO-713).
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       console.error("[Runtime] Start error:", error)
       return c.json(
         { error: { code: "start_failed", message: error.message || "Failed to start runtime" } },
@@ -319,6 +323,8 @@ export function runtimeRoutes(config: RuntimeRoutesConfig) {
         message: `Runtime ready (${modeLabel})`,
       })
     } catch (error: any) {
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       console.error("[Runtime] Sandbox URL error:", error)
       return c.json(
         { 
@@ -426,6 +432,8 @@ export function runtimeRoutes(config: RuntimeRoutesConfig) {
       }
       return c.json({ success: true, projectId, status: 'running', url: clientRuntimeUrl(res) ?? undefined, mode: res.mode, port: 0 })
     } catch (error: any) {
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       console.error("[Runtime] Restart error:", error)
       return c.json(
         { error: { code: "restart_failed", message: error.message || `Failed to restart runtime for project ${projectId}` } },

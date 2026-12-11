@@ -39,6 +39,7 @@ import {
   getAttachedProjects,
 } from '../services/workspace-session.service'
 import { memberCallFailure, resolveWhileStarting } from '../lib/workspace-member-call'
+import { signupTrustHoldResponse } from '../lib/signup-trust'
 import { resolveWorkspaceRuntimeUrl } from '../lib/resolve-workspace-runtime-url'
 import { isMetalEnabled } from '../lib/metal-eligibility'
 import { projectPreviewUrl } from '../lib/project-preview-url'
@@ -1394,6 +1395,9 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       )
       return c.json({ ok: true, attached: attachedRow, project, runtime: runtimeBody })
     } catch (error: any) {
+      // A banned owner is a refusal, not a mount failure (SHO-713).
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       const failure = memberCallFailure(error, 'mount')
       console.error(
         `[WorkspaceMembers] mount ${projectId} into ${workspaceId} (session ${sessionId}) failed (${failure.status}):`,
@@ -1430,6 +1434,8 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       )
       return c.json({ ok: true, removed, runtime: runtimeBody })
     } catch (error: any) {
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       const failure = memberCallFailure(error, 'unmount')
       console.error(
         `[WorkspaceMembers] unmount ${projectId} from ${workspaceId} (session ${sessionId}) failed (${failure.status}):`,
@@ -1511,6 +1517,8 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
         const { resolveProjectPodUrl } = await import('../lib/resolve-pod-url')
         runtimeUrl = (await resolveProjectPodUrl(projectId, { logTag: 'WorkspacePreview' })).url
       } catch (err: any) {
+        const holdResponse = signupTrustHoldResponse(err)
+        if (holdResponse) return holdResponse
         return c.json(
           {
             error: {

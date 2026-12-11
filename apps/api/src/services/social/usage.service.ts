@@ -389,7 +389,7 @@ export async function assertSocialBudget(
   }
   if (check.ok) return
   const payload = usageLimitErrorPayload(check.reason)
-  throw new SocialError(402, payload.code, payload.message, { projectedBilledUsd })
+  throw new SocialError(payload.status, payload.code, payload.message, { projectedBilledUsd })
 }
 
 /** What a broadcast to these targets will cost on X (0 on every other platform). */

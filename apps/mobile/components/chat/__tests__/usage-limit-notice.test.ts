@@ -101,6 +101,39 @@ describe("usageLimitNoticeFor", () => {
     expect(notice!.body.toLowerCase()).not.toContain('type "continue"')
   })
 
+  // SHO-713: a ban is a hard stop — the API answers 403 account_banned on every
+  // path, so the notice offers support and no retry (a retry earns another 403).
+  describe("a banned account (SHO-713)", () => {
+    test("offers Contact support only, never an upgrade or a retry", () => {
+      const notice = usageLimitNoticeFor({
+        error: JSON.stringify({
+          error: {
+            code: "account_banned",
+            message: "Account suspended. Contact support@shogo.ai.",
+          },
+        }),
+        errorDismissed: false,
+        stoppedTurn: null,
+        currentSessionId: "s-1",
+        trialEligible: true,
+        promoPendingUsd: 8,
+        emailVerified: false,
+        formatResetsAt,
+      })
+      expect(notice).toMatchObject({
+        variant: "blocked",
+        title: "Account suspended",
+        primaryLabel: "Contact support",
+        secondaryLabel: null,
+      })
+      expect(notice!.body).toContain("suspended")
+      expect(notice!.body).toContain("support@shogo.ai")
+      expect(notice!.body).not.toMatch(/upgrade/i)
+      expect(notice!.body).not.toMatch(/trial/i)
+      expect(notice!.body).not.toMatch(/verify your email/i)
+    })
+  })
+
   test("nothing for other errors, dismissed errors, or another session's limit", () => {
     const base = { stoppedTurn: null, currentSessionId: "s-1", formatResetsAt }
     expect(usageLimitNoticeFor({ ...base, error: '{"error":{"code":"pod_unavailable"}}', errorDismissed: false })).toBeNull()

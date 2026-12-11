@@ -1478,8 +1478,14 @@ const ChatPanelContent = observer(function ChatPanelContent({
     )
   }, [router])
 
-  const handleContactSupportClick = useCallback(() => {
-    void openExternalLink("mailto:support@shogo.ai?subject=Account%20under%20review")
+  // The subject follows the refusal: a suspended account is not "under review",
+  // and support triages by that subject line (SHO-713).
+  const handleContactSupportClick = useCallback((title?: string) => {
+    void openExternalLink(
+      `mailto:support@shogo.ai?subject=${encodeURIComponent(
+        title === "Account suspended" ? "Account suspended" : "Account under review",
+      )}`,
+    )
   }, [])
 
   // Panel state
@@ -11278,7 +11284,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
                 : usageLimitView.primaryLabel === "Verify email"
                   ? handleVerifyEmailClick
                   : usageLimitView.primaryLabel === "Contact support"
-                    ? handleContactSupportClick
+                    ? () => handleContactSupportClick(usageLimitView.title)
                     : handleUpgradeClick
             }
             accessibilityRole="button"
@@ -11299,25 +11305,28 @@ const ChatPanelContent = observer(function ChatPanelContent({
               {usageLimitView.primaryLabel}
             </Text>
           </Pressable>
-          <Pressable
-            onPress={() => {
-              if (blocked) {
-                handleRetry()
-                return
+          {/* A suspended account has no retry: the notice sets it to null. */}
+          {usageLimitView.secondaryLabel ? (
+            <Pressable
+              onPress={() => {
+                if (blocked) {
+                  handleRetry()
+                  return
+                }
+                setUsageLimitNotice(null)
+                void handleSendMessage("continue")
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={
+                blocked ? "Retry sending the message" : "Continue the task"
               }
-              setUsageLimitNotice(null)
-              void handleSendMessage("continue")
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={
-              blocked ? "Retry sending the message" : "Continue the task"
-            }
-            className="shrink-0 rounded-md bg-orange-500/15 px-2 py-1"
-          >
-            <Text className="text-xs font-medium text-orange-700 dark:text-orange-300">
-              {usageLimitView.secondaryLabel}
-            </Text>
-          </Pressable>
+              className="shrink-0 rounded-md bg-orange-500/15 px-2 py-1"
+            >
+              <Text className="text-xs font-medium text-orange-700 dark:text-orange-300">
+                {usageLimitView.secondaryLabel}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ),
       render: () => (

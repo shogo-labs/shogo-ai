@@ -61,9 +61,12 @@ mock.module('../services/social-content', () => ({
 
 const checkUsageBalanceMock = mock(async (_workspaceId: string) => ({ ok: true }))
 const consumeUsageMock = mock(async (_params: any) => ({ success: true, remainingIncludedUsd: 1 }))
+// Mirrors `usageLimitErrorPayload`'s real contract, `status` included: the
+// route returns that status, so a stub without it answers 200 (SHO-713).
 const usageLimitErrorPayloadMock = mock((reason?: string) => ({
   code: reason || 'usage_limit_reached',
   message: "You've reached your usage limit.",
+  status: reason === 'account_banned' ? 403 : 402,
 }))
 
 mock.module('../services/billing.service', () => ({
@@ -110,6 +113,7 @@ beforeEach(() => {
   usageLimitErrorPayloadMock.mockImplementation((reason?: string) => ({
     code: reason || 'usage_limit_reached',
     message: "You've reached your usage limit.",
+    status: reason === 'account_banned' ? 403 : 402,
   }))
 })
 

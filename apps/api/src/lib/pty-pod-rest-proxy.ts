@@ -19,6 +19,8 @@
  *   - invalid projectId at the gateway → 400 `invalid_project_id`
  */
 
+import { signupTrustHoldResponse } from './signup-trust'
+
 const HOP_BY_HOP = new Set(['transfer-encoding', 'connection'])
 
 export interface ProxyDeps {
@@ -101,6 +103,9 @@ export async function proxyTerminalSessionsToPod(
       headers: filteredHeaders(response.headers),
     })
   } catch (err: unknown) {
+    // A banned owner is a refusal, not an unreachable pod (SHO-713).
+    const holdResponse = signupTrustHoldResponse(err)
+    if (holdResponse) return holdResponse
     const msg = err instanceof Error ? err.message : String(err)
     logger.error(`[TerminalProxy] sessions ${method} ${pathSuffix || '/'} pod-unreachable:`, msg)
     return Response.json({ error: { code: 'pod_unavailable', message: msg } }, { status: 503 })

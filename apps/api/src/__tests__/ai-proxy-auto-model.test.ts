@@ -72,6 +72,7 @@ mock.module('../services/billing.service', () => ({
   usageLimitErrorPayload: (reason?: string) => ({
     code: reason ?? 'usage_limit_reached',
     message: 'usage limit reached',
+    status: reason === 'account_banned' ? 403 : 402,
   }),
   consumeUsage: async (args: any) => {
     consumedUsage.push(args)
