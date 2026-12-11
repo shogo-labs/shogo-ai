@@ -13,6 +13,8 @@ const subscriptions: Row[] = []
 const assessments = new Map<string, Row>()
 const members: Row[] = []
 const users: Row[] = []
+/** SHO-693: every network an account has been seen on. */
+const sightings: Row[] = []
 const cancelled: string[] = []
 /** `signupAttributions` rows by userId (SHO-683). */
 const attributions = new Map<string, Row>()
@@ -29,10 +31,13 @@ function matches(row: Row, where: Row): boolean {
     if (k === 'NOT') return !matches(row, v as Row)
     const actual = row[k] ?? null
     if (v && typeof v === 'object' && !(v instanceof Date)) {
-      if ('not' in v) return actual !== (v as Row).not
-      if ('in' in v) return ((v as Row).in as unknown[]).includes(actual)
-      if ('gte' in v) return actual != null && new Date(actual) >= new Date((v as Row).gte)
-      if ('lte' in v) return actual != null && new Date(actual) <= new Date((v as Row).lte)
+      const cond = v as Row
+      let ok = true
+      if ('not' in cond) ok = ok && actual !== cond.not
+      if ('in' in cond) ok = ok && (cond.in as unknown[]).includes(actual)
+      if ('gte' in cond) ok = ok && actual != null && new Date(actual) >= new Date(cond.gte)
+      if ('lte' in cond) ok = ok && actual != null && new Date(actual) <= new Date(cond.lte)
+      return ok
     }
     return actual === v
   })
@@ -58,7 +63,7 @@ const prismaDouble = {
         Object.assign(existing, update)
         return existing
       }
-      const row = { ...create }
+      const row = { createdAt: new Date(), ...create }
       redemptions.push(row)
       return row
     },
@@ -67,13 +72,17 @@ const prismaDouble = {
       rows.forEach((r) => Object.assign(r, data))
       return { count: rows.length }
     },
+    update: async ({ where, data }: { where: Row; data: Row }) => {
+      const row = redemptions.find((r) => matches(r, where))
+      if (row) Object.assign(row, data)
+      return row
+    },
   },
   subscription: {
     findFirst: async ({ where }: { where: Row }) => subscriptions.find((s) => matches(s, where)) ?? null,
   },
   signupRiskAssessment: {
-    // SHO-459: banned-linked count resolves linked ids first.
-    findMany: async () => [],
+    findMany: async ({ where }: { where: Row }) => assessmentRows().filter((r) => matches(r, where)),
     findUnique: async ({ where }: { where: Row }) => assessments.get(where.userId) ?? null,
     findFirst: async ({ where }: { where: Row }) => assessmentRows().find((r) => matches(r, where)) ?? null,
     count: async ({ where }: { where: Row }) => assessmentRows().filter((r) => matches(r, where)).length,
@@ -84,7 +93,22 @@ const prismaDouble = {
   },
   user: {
     findUnique: async ({ where }: { where: Row }) => users.find((u) => matches(u, where)) ?? null,
+    findMany: async ({ where }: { where: Row }) => users.filter((u) => matches(u, where)),
     count: async ({ where }: { where: Row }) => users.filter((u) => matches(u, where)).length,
+  },
+  accountNetworkSighting: {
+    findFirst: async ({ where }: { where: Row }) => sightings.find((r) => matches(r, where)) ?? null,
+    findMany: async ({ where }: { where: Row }) => sightings.filter((r) => matches(r, where)),
+    create: async ({ data }: { data: Row }) => {
+      const row = { id: `sight_${sightings.length + 1}`, ...data }
+      sightings.push(row)
+      return row
+    },
+    update: async ({ where, data }: { where: Row; data: Row }) => {
+      const row = sightings.find((r) => matches(r, where))
+      if (row) Object.assign(row, data)
+      return row
+    },
   },
   signupAttribution: {
     findUnique: async ({ where }: { where: Row }) => {
@@ -96,13 +120,25 @@ const prismaDouble = {
 
 mock.module('../../lib/prisma', () => ({ prisma: prismaDouble }))
 
+let billingOf: Record<string, { name?: string | null; country?: string | null; postal?: string | null }> = {}
+/** A whole PaymentMethod, when a test needs a shape `cardOf` cannot build (SHO-709). */
+let pmOf: Record<string, any> = {}
+
 const stripe: any = {
   subscriptions: {
     retrieve: async (id: string) => ({
       id,
-      default_payment_method: cardOf[id]
-        ? { id: `pm_${id}`, type: 'card', card: { fingerprint: cardOf[id], funding: fundingOf[id] ?? 'credit' } }
-        : null,
+      default_payment_method: pmOf[id] ?? (cardOf[id]
+        ? {
+            id: `pm_${id}`,
+            type: 'card',
+            card: { fingerprint: cardOf[id], funding: fundingOf[id] ?? 'credit' },
+            billing_details: {
+              name: billingOf[id]?.name ?? null,
+              address: { country: billingOf[id]?.country ?? null, postal_code: billingOf[id]?.postal ?? null },
+            },
+          }
+        : null),
     }),
     cancel: async (id: string) => {
       cancelled.push(id)
@@ -119,12 +155,15 @@ beforeEach(() => {
   assessments.clear()
   members.length = 0
   users.length = 0
+  sightings.length = 0
   cancelled.length = 0
   attributions.clear()
   attributionReadFails = false
   redemptionReads = 0
   cardOf = {}
   fundingOf = {}
+  billingOf = {}
+  pmOf = {}
   failNextUpsertWithUniqueViolation = false
   members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
 })
@@ -157,11 +196,11 @@ describe('trialCheckoutParams', () => {
     expect(p.payment_method_collection).toBeUndefined()
   })
 
-  test('7 days requires a card, cancels if the trial ends without one, and tags the subscription', () => {
+  test('7 days takes a card or Link, cancels if the trial ends without one, and tags the subscription', () => {
     const p = trial.trialCheckoutParams(7, { workspaceId: 'ws-1', planId: 'business' })
     expect(p.payment_method_collection).toBe('always')
-    // Cards only: the one-trial-per-card rule needs a card fingerprint.
-    expect(p.payment_method_types).toEqual(['card'])
+    // Card plus Link (SHO-709). Bank debits stay out: they carry no identity.
+    expect(p.payment_method_types).toEqual(['card', 'link'])
     expect(p.subscription_data).toMatchObject({
       trial_period_days: 7,
       trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
@@ -169,9 +208,11 @@ describe('trialCheckoutParams', () => {
     })
   })
 
-  test('7 days requests 3D Secure on the card (SHO-409)', () => {
+  // `automatic` is risk-based (SHO-709): forcing a challenge on every card
+  // (`any`, SHO-409) cost 14 of the 16 buyers who reached the card form.
+  test('7 days asks Stripe to decide on 3D Secure (SHO-709)', () => {
     const p = trial.trialCheckoutParams(7, { workspaceId: 'ws-1' })
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 })
 
@@ -182,7 +223,7 @@ describe('buildCheckoutTrialFields', () => {
     metadata: { affiliateId: 'aff-1' },
   }
 
-  test('eligible trial: merges affiliate and trial subscription data, card-only', async () => {
+  test('eligible trial: merges affiliate and trial subscription data, card + Link', async () => {
     const f = await trial.buildCheckoutTrialFields({
       trialMode: 'requested', userId: 'u-1', workspaceId: 'ws-1', planId: 'business', metadata, affiliate,
     })
@@ -191,7 +232,7 @@ describe('buildCheckoutTrialFields', () => {
       trial_period_days: 7,
       metadata: { ...metadata, affiliateId: 'aff-1', trial: 'true' },
     })
-    expect(f.payment_method_types).toEqual(['card'])
+    expect(f.payment_method_types).toEqual(['card', 'link'])
   })
 
   test('ineligible or not requested: a normal checkout that keeps the affiliate tag', async () => {
@@ -252,7 +293,7 @@ describe('buildCheckoutTrialFields', () => {
         trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
       })
       expect(f.payment_method_collection).toBe('always')
-      expect(f.payment_method_types).toEqual(['card'])
+      expect(f.payment_method_types).toEqual(['card', 'link'])
       expect(f.metadata.trialOffer).toBe('default')
     })
 
@@ -916,7 +957,11 @@ describe('trialEligibility: one trial per network (SHO-440)', () => {
     })).toMatchObject({ eligible: false, reason: 'risk_review', detail: 'network_trial_used' })
   })
 
-  test('a trial older than the window does not block the network', async () => {
+  // SHO-693 widened the link window from 30 days (SIGNUP_RISK_WINDOW_DAYS) to
+  // 90 (TRIAL_LINK_WINDOW_DAYS): the ring re-used its logins months after each
+  // signup. A trial from 31 days ago therefore now blocks, and one from 91
+  // days ago does not.
+  test('a trial older than the link window does not block the network', async () => {
     users.push({ id: 'u-old', email: 'old@example.com', emailVerified: true, emailCanonical: 'old@example.com' })
     users.push({ id: 'u-new', email: 'new@example.com', emailVerified: true, emailCanonical: 'new@example.com' })
     assessments.set('u-old', {
@@ -932,7 +977,7 @@ describe('trialEligibility: one trial per network (SHO-440)', () => {
       userId: 'u-old',
       workspaceId: 'ws-old',
       status: 'ended',
-      createdAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000),
+      createdAt: new Date(Date.now() - 91 * 24 * 60 * 60 * 1000),
     })
 
     expect((await trial.trialEligibility({
@@ -1045,5 +1090,520 @@ describe('recordTrialStart: network backstop (SHO-440)', () => {
     })
     expect(outcome).toBe('recorded')
     expect(cancelled).toHaveLength(0)
+  })
+})
+
+// ===========================================================================
+// SHO-693: one trial per person
+// ===========================================================================
+
+/**
+ * The ring's shape: every account signed up from a fresh VPS and the card was
+ * new for each one, but the *later logins* shared an address. Only a sighting
+ * written at sign-in can catch that — the signup assessment never will.
+ */
+describe('trialEligibility: linked identity (SHO-693)', () => {
+  const LOGIN_IP = '37.215.33.97'
+  const SIGNUP_IP = '203.0.113.21'
+
+  function seedRedeemer(over: Partial<Row> = {}) {
+    users.push({ id: 'u-redeemer', email: 'first@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    assessments.set('u-redeemer', {
+      band: 'low',
+      ipPrefix: SIGNUP_IP,
+      deviceId: null,
+      signals: { provider: 'social' },
+      reviewDecision: null,
+      createdAt: new Date(),
+    })
+    members.push({ userId: 'u-redeemer', workspaceId: 'ws-redeemer', role: 'owner', projectId: null, createdAt: new Date(0) })
+    redemptions.push({
+      userId: 'u-redeemer',
+      workspaceId: 'ws-redeemer',
+      status: 'trialing',
+      createdAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+      ...over,
+    })
+  }
+
+  function seedBuyer(over: { name?: string; email?: string } = {}) {
+    users.push({
+      id: 'u-buyer',
+      email: over.email ?? 'second@example.com',
+      name: over.name ?? 'Second Person',
+      emailVerified: true,
+    })
+    assessments.set('u-buyer', {
+      band: 'low',
+      ipPrefix: '192.0.2.44',
+      deviceId: null,
+      signals: { provider: 'credential' },
+      reviewDecision: null,
+      createdAt: new Date(),
+    })
+    members.push({ userId: 'u-buyer', workspaceId: 'ws-buyer', role: 'owner', projectId: null, createdAt: new Date(0) })
+  }
+
+  test('a later login on a redeemer’s address refuses the trial (AC1)', async () => {
+    seedRedeemer()
+    seedBuyer()
+    // Written at sign-in, not at signup: neither account signed up from this IP.
+    sightings.push({ userId: 'u-redeemer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+    sightings.push({ userId: 'u-buyer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+
+    const result = await trial.trialEligibility({
+      userId: 'u-buyer',
+      workspaceId: 'ws-buyer',
+      planId: 'business',
+      request: request({ ip: '192.0.2.44', ipPrefix: '192.0.2.44' }),
+    })
+    expect(result).toMatchObject({ eligible: false, reason: 'risk_review', detail: 'network_trial_used' })
+  })
+
+  test('a checkout with a trial that cannot start has no trial_period_days (AC1)', async () => {
+    seedRedeemer()
+    seedBuyer()
+    sightings.push({ userId: 'u-redeemer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+    sightings.push({ userId: 'u-buyer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+
+    const fields = await trial.buildCheckoutTrialFields({
+      trialMode: 'requested',
+      userId: 'u-buyer',
+      workspaceId: 'ws-buyer',
+      planId: 'business',
+      metadata: { workspaceId: 'ws-buyer', planId: 'business', billingInterval: 'monthly', seats: '1' },
+      request: request({ ip: '192.0.2.44', ipPrefix: '192.0.2.44' }),
+      affiliate: {},
+    })
+    expect(fields.subscription_data?.trial_period_days).toBeUndefined()
+    expect(fields.payment_method_types).toBeUndefined()
+  })
+
+  test('same display name plus a hosting signup address is refused (2 weak kinds, AC2)', async () => {
+    seedRedeemer()
+    seedBuyer({ name: 'Vadim Chudin' })
+    // A rented server, no shared address or device with the redeemer.
+    const hostingIp = '137.184.0.1'
+    const result = await trial.trialEligibility({
+      userId: 'u-buyer',
+      workspaceId: 'ws-buyer',
+      planId: 'business',
+      request: request({ ip: hostingIp, ipPrefix: hostingIp }),
+    })
+    expect(result).toMatchObject({ eligible: false, reason: 'risk_review', detail: 'linked_identity' })
+  })
+
+  test('the same display name alone is allowed (AC2)', async () => {
+    seedRedeemer()
+    seedBuyer({ name: 'Vadim Chudin' })
+    const result = await trial.trialEligibility({
+      userId: 'u-buyer',
+      workspaceId: 'ws-buyer',
+      planId: 'business',
+      request: request({ ip: '198.51.100.60', ipPrefix: '198.51.100.60' }),
+    })
+    expect(result.eligible).toBe(true)
+  })
+
+  test('a Gmail dot/plus variant of the redeemer’s address is refused (AC3)', async () => {
+    seedRedeemer()
+    // Same mailbox, different string.
+    seedBuyer({ email: 'f.i.r.s.t+trial@gmail.com' })
+    const result = await trial.trialEligibility({
+      userId: 'u-buyer',
+      workspaceId: 'ws-buyer',
+      planId: 'business',
+      request: request({ ip: '198.51.100.61', ipPrefix: '198.51.100.61' }),
+    })
+    expect(result).toMatchObject({ eligible: false, reason: 'risk_review', detail: 'linked_identity' })
+  })
+
+  test('a different address with the same stem and display name is refused (AC3)', async () => {
+    seedRedeemer()
+    users.find((u) => u.id === 'u-redeemer')!.email = 'vadim.chudin91@example.com'
+    seedBuyer({ email: 'vadimchudin2000@example.org', name: 'Vadim Chudin' })
+    const result = await trial.trialEligibility({
+      userId: 'u-buyer',
+      workspaceId: 'ws-buyer',
+      planId: 'business',
+      request: request({ ip: '198.51.100.62', ipPrefix: '198.51.100.62' }),
+    })
+    expect(result).toMatchObject({ eligible: false, reason: 'risk_review', detail: 'linked_identity' })
+  })
+})
+
+describe('recordTrialStart: card identity (SHO-693)', () => {
+  test('the same cardholder name at the same postal code blocks a different card (AC4)', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'vadim@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    // An earlier trial, paid with a different card in the same name/address.
+    redemptions.push({
+      userId: 'u-redeemer',
+      workspaceId: 'ws-redeemer',
+      cardFingerprint: 'fp_old',
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'converted',
+      createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+    })
+    cardOf['sub_new'] = 'fp_new'
+    billingOf['sub_new'] = { name: 'Vadim  CHUDIN', country: 'by', postal: '220000' }
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_new', stripeCustomerId: 'cus_new',
+    })
+    expect(outcome).toBe('blocked')
+    expect(cancelled).toEqual(['sub_new'])
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row.status).toBe('blocked_linked_identity')
+    expect(row.linkEvidence).toMatchObject({ strong: ['same_cardholder_postal'] })
+    expect(row.linkEvidence.matches[0]).toMatchObject({ userId: 'u-redeemer', workspaceId: 'ws-redeemer' })
+  })
+
+  test('a re-delivered webhook for a linked-identity block stays already_blocked (AC4)', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'vadim@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    redemptions.push({
+      userId: 'u-redeemer',
+      workspaceId: 'ws-redeemer',
+      cardFingerprint: 'fp_old',
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'converted',
+      createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+    })
+    cardOf['sub_new'] = 'fp_new'
+    billingOf['sub_new'] = { name: 'Vadim Chudin', country: 'BY', postal: '220000' }
+
+    await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_new', stripeCustomerId: 'cus_new',
+    })
+    const again = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_new', stripeCustomerId: 'cus_new',
+    })
+    expect(again).toBe('already_blocked')
+    expect(cancelled).toEqual(['sub_new'])
+  })
+
+  test('a card in the same name at a different postal code is recorded (AC4)', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'vadim@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    redemptions.push({
+      userId: 'u-redeemer',
+      workspaceId: 'ws-redeemer',
+      cardFingerprint: 'fp_old',
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'converted',
+      createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+    })
+    cardOf['sub_new'] = 'fp_new'
+    billingOf['sub_new'] = { name: 'Vadim Chudin', country: 'BY', postal: '101000' }
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_new', stripeCustomerId: 'cus_new',
+    })
+    expect(outcome).toBe('recorded')
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row).toMatchObject({ cardholderName: 'vadim chudin', billingCountry: 'BY', billingPostal: '101000' })
+  })
+})
+
+describe('readSubscriptionCard: any payment method type (SHO-709)', () => {
+  test('a card exposes its fingerprint, funding and billing details', async () => {
+    cardOf['sub_card'] = 'fp_card'
+    fundingOf['sub_card'] = 'debit'
+    billingOf['sub_card'] = { name: 'Vadim Chudin', country: 'BY', postal: '220000' }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_card')
+    expect(pm).toMatchObject({
+      paymentMethodType: 'card',
+      fingerprint: 'fp_card',
+      funding: 'debit',
+      cardholderName: 'Vadim Chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      linkEmail: null,
+    })
+  })
+
+  // Apple Pay and Google Pay are `card` payment methods with a wallet marker,
+  // so a trial paid with one keeps a fingerprint and the one-trial rule works
+  // exactly as before.
+  test('a wallet card (Apple Pay) still exposes the card identity', async () => {
+    pmOf['sub_wallet'] = {
+      id: 'pm_wallet',
+      type: 'card',
+      card: { fingerprint: 'fp_wallet', funding: 'credit', wallet: { type: 'apple_pay' } },
+      billing_details: { name: 'Vadim Chudin', email: 'vadim@icloud.com', address: { country: 'BY', postal_code: '220000' } },
+    }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_wallet')
+    expect(pm).toMatchObject({ paymentMethodType: 'card', fingerprint: 'fp_wallet', funding: 'credit', linkEmail: null })
+  })
+
+  // Link can settle a trial with no card behind it: a bare `link` payment
+  // method. It has no fingerprint and no funding, so the billing details and
+  // the Link account email are what recognise the buyer.
+  test('a Link payment method returns billing details and the Link email, and no card identity', async () => {
+    pmOf['sub_link'] = {
+      id: 'pm_link',
+      type: 'link',
+      link: { email: 'vadim@gmail.com' },
+      billing_details: { name: 'Vadim Chudin', email: 'vadim@gmail.com', address: { country: 'BY', postal_code: '220000' } },
+    }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_link')
+    expect(pm).toMatchObject({
+      paymentMethodType: 'link',
+      fingerprint: null,
+      funding: null,
+      brand: null,
+      last4: null,
+      cardholderName: 'Vadim Chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      linkEmail: 'vadim@gmail.com',
+    })
+  })
+
+  test('a card that came through Link keeps the card identity and borrows the Link email', async () => {
+    pmOf['sub_link_card'] = {
+      id: 'pm_link_card',
+      type: 'card',
+      card: { fingerprint: 'fp_link_card', funding: 'credit', wallet: { type: 'link' } },
+      billing_details: { name: 'Vadim Chudin', email: 'vadim@gmail.com', address: { country: 'BY', postal_code: '220000' } },
+    }
+
+    const pm = await trial.readSubscriptionCard(stripe, 'sub_link_card')
+    expect(pm).toMatchObject({ fingerprint: 'fp_link_card', funding: 'credit', linkEmail: 'vadim@gmail.com' })
+  })
+
+  test('a subscription with no payment method at all is null', async () => {
+    expect(await trial.readSubscriptionCard(stripe, 'sub_none')).toBeNull()
+  })
+})
+
+describe('recordTrialStart: a Link-funded trial (SHO-709)', () => {
+  const linkPm = (name: string, postal: string, email: string) => ({
+    id: 'pm_link',
+    type: 'link',
+    link: { email },
+    billing_details: { name, email, address: { country: 'BY', postal_code: postal } },
+  })
+
+  test('records a trial with no fingerprint, keeping the name, postal and Link email', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    pmOf['sub_link'] = linkPm('Vadim Chudin', '220000', 'vadim@gmail.com')
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_link', stripeCustomerId: 'cus_link',
+    })
+
+    expect(outcome).toBe('recorded')
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row).toMatchObject({
+      cardFingerprint: null,
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'trialing',
+    })
+    // The one identity a Link trial leaves behind, read back by the next check.
+    expect(row.linkEvidence).toEqual({ linkEmail: 'vadim@gmail.com' })
+  })
+
+  test('a second Link trial in the same name at the same postal code is blocked', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-2', email: 'two@example.com', emailVerified: true })
+    pmOf['sub_first'] = linkPm('Vadim Chudin', '220000', 'vadim@gmail.com')
+    await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-first', userId: 'u-2', planId: 'business',
+      subscriptionId: 'sub_first', stripeCustomerId: 'cus_first',
+    })
+
+    members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
+    pmOf['sub_second'] = linkPm('VADIM  CHUDIN', '220000', 'other@gmail.com')
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_second', stripeCustomerId: 'cus_second',
+    })
+
+    expect(outcome).toBe('blocked')
+    expect(cancelled).toEqual(['sub_second'])
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row.status).toBe('blocked_linked_identity')
+    expect(row.linkEvidence).toMatchObject({ strong: ['same_cardholder_postal'] })
+  })
+
+  // The blocked-trial evidence describes the *matching* attempt, so writing it
+  // over the column would drop the Link email this workspace's own trial left
+  // there — the one weak key the next attempt is judged by (QA round 1).
+  test('blocking a workspace that already ran a Link trial keeps its Link email', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'vadim@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    redemptions.push({
+      userId: 'u-1',
+      workspaceId: 'ws-1',
+      cardFingerprint: null,
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      stripeSubscriptionId: 'sub_old',
+      status: 'trialing',
+      linkEvidence: { linkEmail: 'vadim@gmail.com' },
+      createdAt: new Date(),
+    })
+    redemptions.push({
+      userId: 'u-redeemer',
+      workspaceId: 'ws-redeemer',
+      cardFingerprint: 'fp_old',
+      cardholderName: 'vadim chudin',
+      billingCountry: 'BY',
+      billingPostal: '220000',
+      status: 'converted',
+      createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+    })
+    pmOf['sub_new'] = linkPm('Vadim Chudin', '220000', 'vadim@gmail.com')
+
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_new', stripeCustomerId: 'cus_new',
+    })
+
+    expect(outcome).toBe('blocked')
+    const row = redemptions.find((r) => r.workspaceId === 'ws-1')!
+    expect(row.status).toBe('blocked_linked_identity')
+    expect(row.linkEvidence.linkEmail).toBe('vadim@gmail.com')
+    expect(row.linkEvidence.strong).toContain('same_cardholder_postal')
+  })
+
+  // A shared Link email is a weak key (like the account email's stem), so it
+  // never blocks on its own — it counts with one more weak match, exactly as
+  // the plan's §A3 asks. The same address as another account's *account* email
+  // is a strong `same_email` match and is covered below.
+  test('the same Link email plus the same display name blocks, and records the Link email', async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', name: 'Vadim Chudin', emailVerified: true })
+    users.push({ id: 'u-2', email: 'two@example.com', name: 'Vadim Chudin', emailVerified: true })
+    pmOf['sub_first'] = linkPm('Somebody Else', '220000', 'vadim@gmail.com')
+    await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-first', userId: 'u-2', planId: 'business',
+      subscriptionId: 'sub_first', stripeCustomerId: 'cus_first',
+    })
+
+    members.push({ userId: 'u-1', workspaceId: 'ws-1', role: 'owner', projectId: null, createdAt: new Date(0) })
+    pmOf['sub_second'] = linkPm('Other Person', '101000', 'Vadim@Gmail.com')
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_second', stripeCustomerId: 'cus_second',
+    })
+
+    expect(outcome).toBe('blocked')
+    expect(redemptions.find((r) => r.workspaceId === 'ws-1')!.linkEvidence).toMatchObject({
+      weak: ['shared_link_email', 'shared_display_name'],
+    })
+  })
+
+  test('a Link trial whose email is another account' + "\'s account email is blocked", async () => {
+    users.push({ id: 'u-1', email: 'one@example.com', emailVerified: true })
+    // An account whose own email is the address the new Link trial pays with.
+    users.push({ id: 'u-2', email: 'vadim@gmail.com', emailVerified: true })
+    redemptions.push({
+      userId: 'u-2', workspaceId: 'ws-redeemer', cardFingerprint: null,
+      cardholderName: null, billingCountry: null, billingPostal: null,
+      status: 'converted', createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+    })
+
+    pmOf['sub_link'] = linkPm('Somebody Else', '101000', 'vadim@gmail.com')
+    const outcome = await trial.recordTrialStart({
+      stripe, workspaceId: 'ws-1', userId: 'u-1', planId: 'business',
+      subscriptionId: 'sub_link', stripeCustomerId: 'cus_link',
+    })
+
+    expect(outcome).toBe('blocked')
+    expect(redemptions.find((r) => r.workspaceId === 'ws-1')!.linkEvidence).toMatchObject({
+      strong: ['same_email'],
+    })
+  })
+})
+
+describe('trialCheckoutParams: billing address (SHO-693)', () => {
+  test('a trial checkout requires a billing address (AC5)', () => {
+    expect(trial.trialCheckoutParams(7, { workspaceId: 'ws-1' }).billing_address_collection).toBe('required')
+  })
+
+  test('a paid checkout still sets no billing-address requirement (AC5)', () => {
+    const p = trial.trialCheckoutParams(0, { workspaceId: 'ws-1' })
+    expect(p.billing_address_collection).toBeUndefined()
+    expect(p.payment_method_types).toBeUndefined()
+  })
+})
+
+describe('endLinkedTrials: the daily re-link (SHO-693 §C)', () => {
+  const LOGIN_IP = '172.236.195.172'
+  test('ends a running trial that became linked, and leaves an unlinked one alone (AC8)', async () => {
+    users.push({ id: 'u-linked', email: 'a@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'b@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    users.push({ id: 'u-clean', email: 'clean@example.com', name: 'Someone Else', emailVerified: true })
+    redemptions.push({
+      userId: 'u-linked', workspaceId: 'ws-linked', status: 'trialing', planId: 'business',
+      stripeSubscriptionId: 'sub_linked', createdAt: new Date(Date.now() - 60 * 60 * 1000),
+    })
+    redemptions.push({
+      userId: 'u-clean', workspaceId: 'ws-clean', status: 'trialing', planId: 'business',
+      stripeSubscriptionId: 'sub_clean', createdAt: new Date(Date.now() - 60 * 60 * 1000),
+    })
+    // The redeemer's completed trial is what the running one turns out to link to.
+    redemptions.push({
+      userId: 'u-redeemer', workspaceId: 'ws-redeemer', status: 'converted',
+      cardFingerprint: 'fp_shared', createdAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+    })
+    // Both accounts logged in from the same address after signing up.
+    sightings.push({ userId: 'u-linked', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+    sightings.push({ userId: 'u-redeemer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+
+    const notified: string[] = []
+    const sweep = await trial.endLinkedTrials({
+      stripe,
+      dryRun: false,
+      notify: ({ workspaceId }) => { notified.push(workspaceId) },
+    })
+
+    expect(sweep.scanned).toBe(2)
+    expect(sweep.ended).toBe(1)
+    expect(cancelled).toEqual(['sub_linked'])
+    expect(redemptions.find((r) => r.workspaceId === 'ws-linked')!.status).toBe('blocked_linked_identity')
+    expect(redemptions.find((r) => r.workspaceId === 'ws-linked')!.linkEvidence).toMatchObject({ strong: ['shared_ip'] })
+    expect(redemptions.find((r) => r.workspaceId === 'ws-clean')!.status).toBe('trialing')
+    expect(notified).toEqual(['ws-linked'])
+  })
+
+  test('a dry run writes nothing (AC8)', async () => {
+    users.push({ id: 'u-linked', email: 'a@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    users.push({ id: 'u-redeemer', email: 'b@gmail.com', name: 'Vadim Chudin', emailVerified: true })
+    redemptions.push({
+      userId: 'u-linked', workspaceId: 'ws-linked', status: 'trialing', planId: 'business',
+      stripeSubscriptionId: 'sub_linked', createdAt: new Date(Date.now() - 60 * 60 * 1000),
+    })
+    redemptions.push({
+      userId: 'u-redeemer', workspaceId: 'ws-redeemer', status: 'converted',
+      createdAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+    })
+    sightings.push({ userId: 'u-linked', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+    sightings.push({ userId: 'u-redeemer', ipPrefix: LOGIN_IP, deviceId: null, source: 'session', firstSeenAt: new Date() })
+
+    const sweep = await trial.endLinkedTrials({ stripe, dryRun: true })
+
+    expect(sweep.ended).toBe(1)
+    expect(cancelled).toEqual([])
+    expect(redemptions.find((r) => r.workspaceId === 'ws-linked')!.status).toBe('trialing')
   })
 })

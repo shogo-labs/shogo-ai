@@ -25,12 +25,19 @@ import {
   TRIAL_SEAT_LIMIT_CODE,
   trialSeatLimitMessage,
 } from '../config/usage-plans'
-import { SIGNUP_RISK_WINDOW_DAYS } from '../config/signup-risk-config'
 import {
   collectSignupRiskFeatures,
   type SignupRequestInfo,
 } from './signup-risk.service'
 import { scoreSignupRisk, type SignupProvider } from './signup-risk-scoring'
+import {
+  findTrialIdentityLink,
+  normalizeBillingPostal,
+  normalizeCardholderName,
+  recordAccountNetworkSighting,
+  type TrialCardIdentity,
+  type TrialIdentityVerdict,
+} from './trial-identity.service'
 
 /** Values stored on `trial_redemptions.status`. */
 export const TRIAL_STATUS = {
@@ -42,6 +49,7 @@ export const TRIAL_STATUS = {
   blockedDuplicateNetwork: 'blocked_duplicate_network',
   blockedPrepaidCard: 'blocked_prepaid_card',
   blockedSeatLimit: 'blocked_seat_limit',
+  blockedLinkedIdentity: 'blocked_linked_identity',
 } as const
 
 const BLOCKED_STATUSES: readonly string[] = [
@@ -50,6 +58,7 @@ const BLOCKED_STATUSES: readonly string[] = [
   TRIAL_STATUS.blockedDuplicateNetwork,
   TRIAL_STATUS.blockedPrepaidCard,
   TRIAL_STATUS.blockedSeatLimit,
+  TRIAL_STATUS.blockedLinkedIdentity,
 ]
 
 /**
@@ -72,60 +81,38 @@ export interface TrialEligibility {
    * Which risk rule refused the trial. The public `reason` stays `risk_review`
    * so the client shows one message; this is for logs and admin.
    */
-  detail?: 'member_high_risk' | 'checkout_high_risk' | 'network_trial_used'
+  detail?:
+    | 'member_high_risk'
+    | 'checkout_high_risk'
+    | 'network_trial_used'
+    | 'linked_identity'
   /** The checkout re-score, when one ran. Surfaced in the Stripe session metadata. */
   checkoutRiskScore?: number
-}
-
-/** A network a trial can be tied to: the signup IP prefix and/or device id. */
-interface TrialNetwork {
-  ipPrefix: string | null
-  deviceId: string | null
 }
 
 function daysAgo(now: Date, days: number): Date {
   return new Date(now.getTime() - days * 24 * 60 * 60 * 1000)
 }
 
+/** Plain JSON for Prisma `Json` columns (interfaces lack an index signature). */
+function toJsonValue(value: unknown): any {
+  return JSON.parse(JSON.stringify(value))
+}
+
 /**
- * Whether another account on one of these networks already started a trial in
- * the window (SHO-440).
- *
- * The network comes from the redeemers' `signup_risk_assessments` rows, which
- * already carry `ipPrefix` and `deviceId` with indexes, so this needs no schema
- * change. Every status counts: an ended or blocked attempt still means the
- * network has had its trial.
+ * Keep the Link email a redemption already carries when a later attempt blocks
+ * it. A recorded Link trial stores `{ linkEmail }` in `linkEvidence`; the
+ * blocking evidence describes the *matching* attempt instead (strong/weak keys),
+ * so replacing the column would drop the weak key the next attempt is matched
+ * against (SHO-709).
  */
-async function networkTrialUsed(params: {
-  userId: string
-  networks: Array<TrialNetwork | null | undefined>
-  now?: Date
-}): Promise<boolean> {
-  const ipPrefixes = [...new Set(params.networks.map((n) => n?.ipPrefix).filter((v): v is string => !!v))]
-  const deviceIds = [...new Set(params.networks.map((n) => n?.deviceId).filter((v): v is string => !!v))]
-  if (ipPrefixes.length === 0 && deviceIds.length === 0) return false
-
-  const recent = await prisma.trialRedemption.findMany({
-    where: {
-      userId: { not: params.userId },
-      createdAt: { gte: daysAgo(params.now ?? new Date(), SIGNUP_RISK_WINDOW_DAYS) },
-    },
-    select: { userId: true },
-  })
-  const otherUserIds = [...new Set(recent.map((r) => r.userId))]
-  if (otherUserIds.length === 0) return false
-
-  const match = await prisma.signupRiskAssessment.findFirst({
-    where: {
-      userId: { in: otherUserIds },
-      OR: [
-        ...(ipPrefixes.length ? [{ ipPrefix: { in: ipPrefixes } }] : []),
-        ...(deviceIds.length ? [{ deviceId: { in: deviceIds } }] : []),
-      ],
-    },
-    select: { userId: true },
-  })
-  return !!match
+function mergeLinkEvidence(
+  existing: unknown,
+  evidence: TrialIdentityVerdict['evidence'],
+): Record<string, unknown> {
+  const stored = (existing as { linkEmail?: unknown } | null)?.linkEmail
+  const carried = typeof stored === 'string' && stored ? { linkEmail: stored } : {}
+  return { ...carried, ...(toJsonValue(evidence) as Record<string, unknown>) }
 }
 
 /** The provider a signup was scored with, from the stored assessment signals. */
@@ -255,18 +242,29 @@ export async function trialEligibility(params: {
     }
   }
 
-  // One trial per network per window, whichever account or card it uses. The
-  // buyer's own signup network counts even when the caller passed no request.
-  const used = await networkTrialUsed({
+  // One trial per person (SHO-693): a shared address or device from any
+  // sighting on either side — signup, a later login or this checkout — plus
+  // email, name and card identity. The buyer's own signup network counts even
+  // when the caller passed no request; the request's does too, before any
+  // sighting for it exists.
+  const link = await findTrialIdentityLink({
     userId: params.userId,
-    networks: [params.request, assessment],
+    workspaceId: params.workspaceId,
+    requests: [params.request],
   })
-  if (used) {
-    console.warn('[trial] refused: this network already used a trial', {
+  if (link.linked) {
+    console.warn('[trial] refused: this buyer is linked to an account that already had a trial', {
       userId: params.userId,
       workspaceId: params.workspaceId,
+      strong: link.evidence.strong,
+      weak: link.evidence.weak,
     })
-    return { eligible: false, reason: 'risk_review', detail: 'network_trial_used', checkoutRiskScore }
+    return {
+      eligible: false,
+      reason: 'risk_review',
+      detail: link.networkOnly ? 'network_trial_used' : 'linked_identity',
+      checkoutRiskScore,
+    }
   }
 
   return { eligible: true, ...(checkoutRiskScore !== undefined && { checkoutRiskScore }) }
@@ -281,13 +279,21 @@ export async function trialEligibility(params: {
  * (see the invoice refill path), so a trial subscription has to be identifiable
  * the same way a paid one is.
  *
- * Cards only: the one-trial-per-card rule keys on the card fingerprint, which
- * wallets such as Link or bank debits don't expose.
+ * Cards and Link (SHO-709): the one-trial-per-card rule keys on the card
+ * fingerprint. Link arrives either as a `card` with `wallet.type: 'link'`
+ * (fingerprint available) or as a `link` payment method with no card behind it
+ * — `readSubscriptionCard` and the linked-identity check handle both, so Link
+ * no longer has to be excluded. Bank debits stay out: they carry no card
+ * identity at all, so a trial funded by one could never be deduped.
+ *
+ * 3D Secure is `automatic` (risk-based) rather than `any`: forcing a challenge
+ * on every trial card cancelled 14 of the 16 buyers who reached the card form
+ * (SHO-409 → SHO-709).
  *
  * A PAID checkout (trialDays 0) deliberately returns `{}` — no
  * `payment_method_types` — so Stripe uses dynamic payment methods: Link, Apple
  * Pay and Google Pay appear there once enabled in the Dashboard (growth plan §0
- * G10). Only the trial narrows the list to `['card']`; do not "fix" the missing
+ * G10). Only the trial narrows the list to `['card', 'link']`; do not "fix" the missing
  * `payment_method_types` on a paid checkout by setting it.
  */
 export function trialCheckoutParams(
@@ -297,18 +303,28 @@ export function trialCheckoutParams(
   payment_method_collection?: 'always'
   payment_method_types?: Stripe.Checkout.SessionCreateParams.PaymentMethodType[]
   payment_method_options?: Stripe.Checkout.SessionCreateParams.PaymentMethodOptions
+  billing_address_collection?: 'required'
   subscription_data?: Partial<Stripe.Checkout.SessionCreateParams.SubscriptionData>
   metadata?: Record<string, string>
 } {
   if (trialDays <= 0) return {}
   return {
     payment_method_collection: 'always',
-    payment_method_types: ['card'],
-    // Make the issuer authenticate the cardholder whenever the card supports
-    // 3D Secure. Fake numbers (`incorrect_number`) and stolen cards fail at
-    // checkout instead of at our first overage invoice. Trial checkouts only;
-    // paid checkouts are unchanged.
-    payment_method_options: { card: { request_three_d_secure: 'any' } },
+    // Card plus Link (SHO-709). Apple Pay and Google Pay still arrive as
+    // `card` (with `card.wallet`) when `card` is listed, so they keep a
+    // fingerprint. A Link payment method that stands alone exposes no card —
+    // the linked-identity check covers that case (see readSubscriptionCard).
+    payment_method_types: ['card', 'link'],
+    // A trial needs the card's billing country and postal code (SHO-693): two
+    // accounts whose cards carry the same cardholder name at the same postal
+    // code are the same person even when the fingerprints differ. Trial
+    // checkouts only — paid checkouts stay exactly as they were.
+    billing_address_collection: 'required',
+    // `automatic` lets Stripe decide from its own risk signals (SHO-709):
+    // requesting 3DS on every card (`any`, SHO-409) made 14 of 16 buyers who
+    // reached the card form abandon at the challenge. Stripe still challenges
+    // a card it considers risky.
+    payment_method_options: { card: { request_three_d_secure: 'automatic' } },
     subscription_data: {
       trial_period_days: trialDays,
       trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
@@ -366,8 +382,20 @@ export async function buildCheckoutTrialFields(params: {
   payment_method_collection?: 'always'
   payment_method_types?: Stripe.Checkout.SessionCreateParams.PaymentMethodType[]
   payment_method_options?: Stripe.Checkout.SessionCreateParams.PaymentMethodOptions
+  billing_address_collection?: 'required'
 }> {
   const { affiliate } = params
+  // This checkout's own network is a sighting (SHO-693): a buyer who never
+  // signed in again still has their checkout address on the account. Written
+  // before the check so the request's network is recorded even when the trial
+  // is refused; best-effort inside.
+  if (params.userId && params.request) {
+    await recordAccountNetworkSighting({
+      userId: params.userId,
+      request: params.request,
+      source: 'checkout',
+    })
+  }
   const eligibility: TrialEligibility = params.trialMode === 'declined'
     ? { eligible: false }
     : await trialEligibility({
@@ -432,32 +460,75 @@ export async function buildCheckoutTrialFields(params: {
     ...(trial.payment_method_collection && { payment_method_collection: trial.payment_method_collection }),
     ...(trial.payment_method_types && { payment_method_types: trial.payment_method_types }),
     ...(trial.payment_method_options && { payment_method_options: trial.payment_method_options }),
+    ...(trial.billing_address_collection && { billing_address_collection: trial.billing_address_collection }),
   }
 }
 
+/** The payment method behind a subscription, as the trial code needs it. */
+export interface SubscriptionPaymentMethod {
+  /** Stripe PaymentMethod `type`: `card`, `link`, `us_bank_account`, … */
+  paymentMethodType: string | null
+  fingerprint: string | null
+  funding: string | null
+  brand: string | null
+  last4: string | null
+  /** `billing_details.name` — the person or company on the card (SHO-693). */
+  cardholderName: string | null
+  billingCountry: string | null
+  billingPostal: string | null
+  /**
+   * The Link account's email when this payment method came through Link —
+   * either a `card` PM with `card.wallet.type: 'link'` or a `link` PM
+   * (`link.email`) (SHO-709).
+   */
+  linkEmail: string | null
+}
+
 /**
- * The payment card behind a subscription, read through its default payment
+ * The payment method behind a subscription, read through its default payment
  * method. Shared by the trial dedupe (one trial per card) and the Solo Founder
  * prepaid check (SHO-428) so both read the same field the same way.
  *
- * Returns `null` when the subscription has no attached card — the caller
- * decides whether that is a block or a warning.
+ * Any payment method type is read (SHO-709): billing details exist on all of
+ * them, and a trial paid through Link must still record a cardholder name and
+ * postal code for the linked-identity check. `fingerprint` and `funding` are
+ * only set when Stripe exposes a card — a `card` PM, including one that came
+ * through a wallet (Apple Pay, Google Pay, Link's saved card), carries both; a
+ * bare `link` PM carries neither, so those stay `null` and the name + postal
+ * (plus the Link email) is what identifies the buyer.
+ *
+ * Returns `null` when the subscription has no attached payment method at all —
+ * the caller decides whether that is a block or a warning.
  */
 export async function readSubscriptionCard(
   stripe: Stripe,
   subscriptionId: string,
-): Promise<{ fingerprint: string | null; funding: string | null; brand: string | null; last4: string | null } | null> {
+): Promise<SubscriptionPaymentMethod | null> {
   const sub = await stripe.subscriptions.retrieve(subscriptionId, {
     expand: ['default_payment_method'],
   })
   const pm = sub.default_payment_method
-  const card = pm && typeof pm === 'object' && pm.type === 'card' ? pm.card : null
-  if (!card) return null
+  if (!pm || typeof pm !== 'object') return null
+
+  const billing = pm.billing_details
+  const card = pm.type === 'card' ? pm.card : null
+  // A `card` PM that came through Link carries `card.wallet.type === 'link'`
+  // and no email of its own, so it inherits `billing_details.email` (which
+  // Checkout fills with the Link account's address).
+  const viaLink = card?.wallet?.type === 'link' || pm.type === 'link'
+  const linkEmail =
+    (viaLink ? (pm.type === 'link' ? pm.link?.email : null) ?? billing?.email ?? null : null) || null
+
   return {
-    fingerprint: card.fingerprint ?? null,
-    funding: card.funding ?? null,
-    brand: card.brand ?? null,
-    last4: card.last4 ?? null,
+    paymentMethodType: pm.type ?? null,
+    fingerprint: card?.fingerprint ?? null,
+    funding: card?.funding ?? null,
+    brand: card?.brand ?? null,
+    last4: card?.last4 ?? null,
+    cardholderName: billing?.name ?? null,
+    billingCountry: billing?.address?.country ?? null,
+    billingPostal: billing?.address?.postal_code ?? null,
+    linkEmail,
   }
 }
 
@@ -508,24 +579,26 @@ export async function recordTrialStart(params: {
     return blockTrial(params, userId, TRIAL_STATUS.blockedDuplicateUser, sameUser.workspaceId)
   }
 
-  // Same race, one level out: two checkouts on the same network (different
-  // accounts, different cards) both pass the checkout network check before
-  // either completes. The owner's signup network is checked against other
-  // workspaces' redemptions, exactly as `trialEligibility` does (SHO-440).
-  const ownerNetwork = await prisma.signupRiskAssessment.findUnique({
-    where: { userId },
-    select: { ipPrefix: true, deviceId: true },
-  })
-  if (await networkTrialUsed({ userId, networks: [ownerNetwork] })) {
-    return blockTrial(params, userId, TRIAL_STATUS.blockedDuplicateNetwork, null)
-  }
-
   const card = await readSubscriptionCard(params.stripe, params.subscriptionId)
   const fingerprint = card?.fingerprint ?? null
   if (!fingerprint) {
     console.warn('[trial] trial started without a card fingerprint; card dedupe skipped', {
       workspaceId: params.workspaceId,
       subscriptionId: params.subscriptionId,
+      paymentMethodType: card?.paymentMethodType ?? null,
+      linkEmail: card?.linkEmail ?? null,
+    })
+  }
+
+  // A Link payment method exposes no card, so its funding is unknown and the
+  // prepaid block below cannot run (SHO-709). Accepted: the first overage block
+  // is already prepaid (SHO-694 §E), so a trial cannot run up an uncollectable
+  // balance. Logged the same way as the missing fingerprint.
+  if (card && card.funding == null) {
+    console.warn('[trial] trial started without card funding (link)', {
+      workspaceId: params.workspaceId,
+      subscriptionId: params.subscriptionId,
+      paymentMethodType: card.paymentMethodType ?? null,
     })
   }
 
@@ -547,6 +620,40 @@ export async function recordTrialStart(params: {
     }
   }
 
+  // The full linked-identity check, now with the card's billing details in
+  // hand (SHO-693). Two checkouts opened side by side both pass the checkout
+  // check before either completes, so this is also the race backstop the
+  // signup-network comparison used to be. A pure address/device match keeps
+  // the old `blocked_duplicate_network` label; anything else is the new one.
+  const link = await findTrialIdentityLink({
+    userId,
+    workspaceId: params.workspaceId,
+    card: card
+      ? {
+          fingerprint,
+          cardholderName: card.cardholderName,
+          billingCountry: card.billingCountry,
+          billingPostal: card.billingPostal,
+          linkEmail: card.linkEmail,
+        }
+      : { fingerprint, cardholderName: null, billingCountry: null, billingPostal: null },
+  })
+  if (link.linked) {
+    return blockTrial(
+      params,
+      userId,
+      link.networkOnly ? TRIAL_STATUS.blockedDuplicateNetwork : TRIAL_STATUS.blockedLinkedIdentity,
+      null,
+      link.evidence,
+    )
+  }
+
+  // A Link-funded trial has no fingerprint, so the one identity it leaves is
+  // the Link account email; the linked-identity check reads it back from here
+  // on the next attempt (SHO-709). Recorded on create only, so a later
+  // re-delivery never overwrites a blocked row's evidence.
+  const linkEmailEvidence = card?.linkEmail ? { linkEmail: card.linkEmail } : null
+
   try {
     await prisma.trialRedemption.upsert({
       where: { workspaceId: params.workspaceId },
@@ -556,12 +663,19 @@ export async function recordTrialStart(params: {
         stripeCustomerId: params.stripeCustomerId,
         stripeSubscriptionId: params.subscriptionId,
         cardFingerprint: fingerprint,
+        cardholderName: normalizeCardholderName(card?.cardholderName) ?? null,
+        billingCountry: card?.billingCountry ?? null,
+        billingPostal: normalizeBillingPostal(card?.billingPostal) ?? null,
         planId: params.planId,
         status: TRIAL_STATUS.trialing,
+        ...(linkEmailEvidence && { linkEvidence: linkEmailEvidence }),
       },
       update: {
         stripeSubscriptionId: params.subscriptionId,
         cardFingerprint: fingerprint,
+        cardholderName: normalizeCardholderName(card?.cardholderName) ?? null,
+        billingCountry: card?.billingCountry ?? null,
+        billingPostal: normalizeBillingPostal(card?.billingPostal) ?? null,
         planId: params.planId,
         status: TRIAL_STATUS.trialing,
       },
@@ -590,8 +704,10 @@ async function blockTrial(
     | typeof TRIAL_STATUS.blockedDuplicateUser
     | typeof TRIAL_STATUS.blockedDuplicateNetwork
     | typeof TRIAL_STATUS.blockedPrepaidCard
-    | typeof TRIAL_STATUS.blockedSeatLimit,
+    | typeof TRIAL_STATUS.blockedSeatLimit
+    | typeof TRIAL_STATUS.blockedLinkedIdentity,
   matchedWorkspaceId: string | null,
+  evidence?: TrialIdentityVerdict['evidence'],
 ): Promise<'blocked'> {
   try {
     await params.stripe.subscriptions.cancel(params.subscriptionId)
@@ -600,6 +716,18 @@ async function blockTrial(
     // Stripe fires for one checkout. The block still has to be recorded.
     console.warn('[trial] cancel failed while blocking:', err?.message ?? err)
   }
+  // A blocked row may already carry the Link email recorded when this
+  // workspace's trial began. `evidence` describes the *matching* attempt, so
+  // writing it alone would erase the one weak key a future attempt is matched
+  // against (SHO-709).
+  const prior = evidence
+    ? await prisma.trialRedemption.findUnique({
+        where: { workspaceId: params.workspaceId },
+        select: { linkEvidence: true },
+      })
+    : null
+  const linkEvidence = evidence ? mergeLinkEvidence(prior?.linkEvidence, evidence) : undefined
+
   await prisma.trialRedemption.upsert({
     where: { workspaceId: params.workspaceId },
     create: {
@@ -610,13 +738,19 @@ async function blockTrial(
       cardFingerprint: null,
       planId: params.planId,
       status,
+      linkEvidence: linkEvidence ? toJsonValue(linkEvidence) : undefined,
     },
-    update: { status, stripeSubscriptionId: params.subscriptionId },
+    update: {
+      status,
+      stripeSubscriptionId: params.subscriptionId,
+      ...(linkEvidence ? { linkEvidence: toJsonValue(linkEvidence) } : {}),
+    },
   })
   console.warn('[trial] blocked trial', {
     status,
     workspaceId: params.workspaceId,
     matchedWorkspaceId,
+    ...(evidence && { links: { strong: evidence.strong, weak: evidence.weak } }),
   })
   return 'blocked'
 }
@@ -624,7 +758,7 @@ async function blockTrial(
 /**
  * The status written for a blocked trial (`blocked_duplicate_card`,
  * `blocked_duplicate_user`, `blocked_duplicate_network`, `blocked_prepaid_card`,
- * `blocked_seat_limit`), or null. `recordTrialStart` returns only `'blocked'`;
+ * `blocked_seat_limit`, `blocked_linked_identity`), or null. `recordTrialStart` returns only `'blocked'`;
  * the webhook reads this to tell the owner *why*.
  */
 export async function getTrialBlockStatus(workspaceId: string): Promise<string | null> {
@@ -758,6 +892,111 @@ export async function markTrialConverted(workspaceId: string): Promise<void> {
     where: { workspaceId, status: TRIAL_STATUS.trialing },
     data: { status: TRIAL_STATUS.converted },
   })
+}
+
+export interface LinkedTrialSweep {
+  scanned: number
+  /** Trials that ended (or, in a dry run, would end) because they are linked. */
+  ended: number
+  /** Every link found, for the job log. */
+  samples: Array<{
+    workspaceId: string
+    userId: string
+    strong: string[]
+    weak: string[]
+  }>
+}
+
+/**
+ * The daily re-link (SHO-693 §C). A trial can become linked *after* it starts:
+ * the ring signs each account up from its own VPS and only later logs them all
+ * in from one address. Nothing catches that at checkout, so the abuse job runs
+ * this over every running trial and ends the linked ones with no charge —
+ * cancel, `blocked_linked_identity` with the evidence, then the owner email.
+ *
+ * Honours `dryRun`: nothing is cancelled, recorded or emailed; the result says
+ * what would have happened.
+ */
+export async function endLinkedTrials(params: {
+  stripe: Stripe | null
+  dryRun: boolean
+  now?: Date
+  /** Called for each ended trial, so the caller owns the email copy. */
+  notify?: (params: {
+    workspaceId: string
+    userId: string
+    planId: string
+    evidence: TrialIdentityVerdict['evidence']
+  }) => void | Promise<void>
+}): Promise<LinkedTrialSweep> {
+  const result: LinkedTrialSweep = { scanned: 0, ended: 0, samples: [] }
+  const running = await prisma.trialRedemption.findMany({
+    where: { status: TRIAL_STATUS.trialing },
+    select: {
+      userId: true,
+      workspaceId: true,
+      planId: true,
+      stripeSubscriptionId: true,
+    },
+  })
+  result.scanned = running.length
+
+  for (const trial of running) {
+    const link = await findTrialIdentityLink({
+      userId: trial.userId,
+      workspaceId: trial.workspaceId,
+      now: params.now,
+    })
+    if (!link.linked) continue
+
+    result.samples.push({
+      workspaceId: trial.workspaceId,
+      userId: trial.userId,
+      strong: link.evidence.strong,
+      weak: link.evidence.weak,
+    })
+    if (params.dryRun) {
+      result.ended++
+      continue
+    }
+
+    if (params.stripe && trial.stripeSubscriptionId) {
+      try {
+        await params.stripe.subscriptions.cancel(trial.stripeSubscriptionId, {
+          // Nothing is invoiced: the trial is ended, not converted.
+          invoice_now: false,
+          prorate: false,
+        })
+      } catch (err: any) {
+        // Already cancelled or gone. The block is still recorded so a retry
+        // cannot hand the workspace its trial back.
+        console.warn('[trial] re-link: cancel failed', trial.stripeSubscriptionId, err?.message ?? err)
+      }
+    }
+
+    await prisma.trialRedemption.update({
+      where: { workspaceId: trial.workspaceId },
+      data: {
+        status: TRIAL_STATUS.blockedLinkedIdentity,
+        linkEvidence: toJsonValue(link.evidence),
+      },
+    })
+    result.ended++
+    console.warn('[trial] re-link ended a trial', {
+      workspaceId: trial.workspaceId,
+      userId: trial.userId,
+      strong: link.evidence.strong,
+      weak: link.evidence.weak,
+    })
+    await params.notify?.({
+      workspaceId: trial.workspaceId,
+      userId: trial.userId,
+      planId: trial.planId,
+      evidence: link.evidence,
+    })
+  }
+
+  return result
 }
 
 /** Subscription deleted while still trialing (cancelled before the first charge). */

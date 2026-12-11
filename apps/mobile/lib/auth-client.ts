@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { Linking, Platform } from 'react-native'
-import * as Sentry from '@sentry/react-native'
+import { addBreadcrumb } from '../lib/telemetry'
 import { createAuthClient } from '@shogo/shared-app/auth'
 import { createAuthClient as createBetterAuthClient } from 'better-auth/react'
 import type { BetterFetch } from 'better-auth/react'
@@ -111,7 +111,7 @@ function createMobileAuthClient() {
     // A dismissal, not a failure: a breadcrumb keeps the trail for the next
     // real error without filing an issue for someone tapping back.
     onSheetClosed: ({ platform, sheetMs }) => {
-      Sentry.addBreadcrumb({
+      addBreadcrumb({
         category: 'auth',
         level: 'info',
         message: 'auth.oauth_sheet_closed',

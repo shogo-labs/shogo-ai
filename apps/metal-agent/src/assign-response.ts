@@ -12,9 +12,12 @@ import type { OpenResult } from './pool'
  * here (`repo`, `lateWake`, `phases`) silently blinds the API's wake metrics
  * and the alerts built on them.
  */
-export function assignResponseBody(r: OpenResult, url: string) {
+export function assignResponseBody(r: OpenResult, url: string, runtimeKey?: string) {
   return {
     url,
+    // The identity this URL serves, echoed back so the control plane can refuse
+    // a URL that names a runtime other than the one it asked for (SHO-699).
+    runtimeKey,
     mode: r.mode,
     source: r.source,
     readyMs: r.readyMs,

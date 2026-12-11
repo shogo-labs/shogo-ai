@@ -203,6 +203,7 @@ describe('teardownPublishedSite + the real delete path', () => {
     clearServerBackedFlag: async () => {},
     clearCustomDomains: async () => {},
     deletePublishPointer: async () => {},
+    restorePublishPointer: async () => {},
   }
 
   test('a delete that did not take effect is ok:false, not ok:true', async () => {

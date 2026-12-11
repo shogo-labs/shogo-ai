@@ -45,6 +45,13 @@ export interface SignupRiskFeatures {
   burstSignups: number
   /** Banned accounts sharing the new signup's ipPrefix, deviceId, or emailCanonical. */
   bannedLinkedAccounts: number
+  /** The signup address belongs to a hosting / VPS provider (SHO-693). */
+  hostingIp?: boolean
+  /**
+   * Other accounts with the same normalised display name in the window
+   * (SHO-693). The account being scored is not counted.
+   */
+  sharedDisplayNameAccounts?: number
 }
 
 export interface SignupRiskSignal {
@@ -142,6 +149,9 @@ const LINKING_SIGNALS: ReadonlySet<string> = new Set([
   'ip_cluster_2plus',
   'ip_cluster_4plus',
   'signup_burst_10m',
+  'hosting_ip',
+  'shared_display_name_2plus',
+  'shared_display_name_4plus',
 ])
 
 export function scoreSignupRisk(f: SignupRiskFeatures): SignupRiskResult {
@@ -173,6 +183,12 @@ export function scoreSignupRisk(f: SignupRiskFeatures): SignupRiskResult {
   if (ipWeight === SIGNUP_RISK_WEIGHTS.ipCluster4) add('ip_cluster_4plus', ipWeight)
   else if (ipWeight === SIGNUP_RISK_WEIGHTS.ipCluster2) add('ip_cluster_2plus', ipWeight)
   if (f.burstSignups > 0) add('signup_burst_10m', SIGNUP_RISK_WEIGHTS.signupBurst10m)
+  // SHO-693: a rented address and a repeated Google display name are linking
+  // signals a farm cannot avoid without changing who it is.
+  if (f.hostingIp) add('hosting_ip', SIGNUP_RISK_WEIGHTS.hostingIp)
+  const sharedNames = f.sharedDisplayNameAccounts ?? 0
+  if (sharedNames + 1 >= 4) add('shared_display_name_4plus', SIGNUP_RISK_WEIGHTS.sharedDisplayName4)
+  else if (sharedNames + 1 >= 2) add('shared_display_name_2plus', SIGNUP_RISK_WEIGHTS.sharedDisplayName2)
   if (randomLocalPart) add('random_local_part', SIGNUP_RISK_WEIGHTS.randomLookingLocalPart)
   // SHO-459: a new signup linked to a banned account is high risk — hold it.
   // Weight 60 pushes the score to the 'high' band regardless of other signals.

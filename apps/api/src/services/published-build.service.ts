@@ -31,6 +31,7 @@ import {
   publishedImageTagRef,
 } from '@shogo/shared-runtime/published-image-ref'
 import { prisma } from '../lib/prisma'
+import { runtimeFetch } from '../lib/runtime-fetch'
 import {
   publishedBuildPollIntervalMs,
   publishedBuildSetup,
@@ -128,6 +129,16 @@ export interface PublishedBuildDeps {
     logTail?: string | null
   }>
   deleteJob: (name: string, namespace: string) => Promise<void>
+  /**
+   * Whether the registry push Secret the build Job mounts exists.
+   *
+   * It is a documented per-region operator step, not something the repo can
+   * create (`docs/runbooks/published-images.md` §1). A missing Secret does not
+   * fail the build — the pod never starts, so the Job sits until
+   * `activeDeadlineSeconds` fires and the publish reports the useless
+   * "the build exceeded its deadline" (SHO-551 AC 9, prod-us 2026-12-10).
+   */
+  pushSecretExists: (name: string, namespace: string) => Promise<boolean>
   sleep: (ms: number) => Promise<void>
   log: (message: string) => void
 }
@@ -205,6 +216,21 @@ export async function ensurePublishedImage(
   }
 
   const imageRef = publishedImageTagRef({ ...config, projectId: input.projectId, commitSha, variant })
+  // A build whose push Secret is missing never starts a pod: the Job waits out
+  // `activeDeadlineSeconds` and the publish reports "the build exceeded its
+  // deadline", which names neither the Secret nor the namespace. Say what to do
+  // instead — checked here, after the reuse path, so an image that already
+  // exists still publishes in a region whose credentials were rotated away.
+  if (!(await deps.pushSecretExists(config.registrySecret, config.k8sNamespace))) {
+    return {
+      ok: false,
+      code: 'build_not_configured',
+      message:
+        `Per-commit image builds are not configured for this region: the registry push Secret ` +
+        `"${config.registrySecret}" does not exist in namespace "${config.k8sNamespace}". ` +
+        'Create it from the region’s pull secret (docs/runbooks/published-images.md §1).',
+    }
+  }
   const jobName = buildJobName(input.projectId, commitSha, variant)
   const job = buildPublishedImageJob({
     projectId: input.projectId,
@@ -322,6 +348,20 @@ function defaultDeps(): PublishedBuildDeps {
       await api.createNamespacedJob({ namespace: job.metadata.namespace, body: job as any })
     },
     readJob: async (name, namespace) => readJobStatus(name, namespace),
+    pushSecretExists: async (name, namespace) => {
+      const k8s = await import('@kubernetes/client-node')
+      const api = kubeConfig(k8s).makeApiClient(k8s.CoreV1Api)
+      try {
+        await api.readNamespacedSecret({ name, namespace })
+        return true
+      } catch (err: any) {
+        // 404 is the case this exists for: the Job would never start.
+        if (err?.response?.statusCode === 404 || err?.code === 404 || err?.statusCode === 404) return false
+        // Anything else (RBAC, API hiccup) must not refuse a build that may work:
+        // the Job's own outcome is still the authority.
+        return true
+      }
+    },
     deleteJob: async (name, namespace) => {
       const api = await batchApi()
       await api.deleteNamespacedJob({
@@ -492,10 +532,10 @@ export async function uploadPublishedArtifact(input: {
 
     const bucket = (process.env.PUBLISH_BUCKET || '').trim()
     if (!bucket) return { error: 'PUBLISH_BUCKET is not configured' }
-    const { getProjectPodUrl } = await import('../lib/knative-project-manager')
+    const { getProjectPodTarget } = await import('../lib/knative-project-manager')
     const { deriveProjectRuntimeToken } = await import('../lib/project-runtime-token')
     const { getS3Client } = await import('../lib/s3')
-    const podUrl = await getProjectPodUrl(input.projectId)
+    const target = await getProjectPodTarget(input.projectId)
     // The variant is part of the key: a SQLite context and a Postgres one are
     // different build inputs for the same commit, and reusing the SQLite tar in
     // a Postgres environment is how a LibSQL client ended up talking to
@@ -518,9 +558,16 @@ export async function uploadPublishedArtifact(input: {
     const requestArtifact = async (projectId: string) => {
       const query = new URLSearchParams({ projectId, bucket, key, putUrl })
       if (input.dbProvider === 'postgres') query.set('db', 'postgres')
-      const res = await fetch(`${podUrl}/agent/publish-artifact?${query.toString()}`, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: AbortSignal.timeout(publishArtifactUploadTimeoutMs()),
+      const res = await runtimeFetch({
+        logTag: 'publish/artifact',
+        init: {
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: AbortSignal.timeout(publishArtifactUploadTimeoutMs()),
+        },
+        resolve: async () => ({
+          url: `${target.url}/agent/publish-artifact?${query.toString()}`,
+          runtimeKey: target.runtimeKey ?? null,
+        }),
       })
       if (!res.ok) {
         const body = await res.text().catch(() => '')

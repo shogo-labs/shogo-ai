@@ -42,11 +42,19 @@ function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
     },
   }
   const kvStore = new Map<string, string>()
+  /** Declared-route writes: `[subdomain, routes, notFound]`. */
+  const routeWrites: Array<[string, string[], string | null | undefined]> = []
   const kv: ServerBackedKv = {
     async setServerBackedFlag(subdomain, b) { kvStore.set(subdomain, b ?? 'knative'); return true },
-    async clearServerBackedFlag(subdomain) { kvStore.delete(subdomain); return true },
+    // Mirrors the real helper: the flag and the declared routes go together.
+    async clearServerBackedFlag(subdomain) { kvStore.delete(subdomain); kvStore.delete(`routes:${subdomain}`); return true },
+    async setPublishedRoutes(subdomain, routes, notFound) {
+      routeWrites.push([subdomain, routes, notFound])
+      kvStore.set(`routes:${subdomain}`, JSON.stringify({ routes, ...(notFound ? { notFound } : {}) }))
+      return true
+    },
   }
-  return { calls, kvStore, substrate: new MetalSubstrate(backend, kv) }
+  return { calls, kvStore, routeWrites, substrate: new MetalSubstrate(backend, kv) }
 }
 
 describe('MetalSubstrate.publish boots the code being published', () => {
@@ -91,5 +99,42 @@ describe('MetalSubstrate.publish boots the code being published', () => {
     const { calls, substrate } = harness()
     await substrate.publish('p1', { subdomain: 'funnels', serverBacked: false })
     expect(calls).toEqual([])
+  })
+})
+
+/**
+ * SHO-696 §D: a `custom` project's own server declares its routes; the publish
+ * hands them to the edge so those paths (not only `/api/*`) reach the backend.
+ */
+describe('MetalSubstrate.publish writes the declared routes', () => {
+  it('writes routes + notFound next to the server-backed flag', async () => {
+    const { kvStore, routeWrites, substrate } = harness()
+    await substrate.publish('p1', {
+      subdomain: 'learn',
+      serverBacked: true,
+      routes: ['/api/*', '/signin', '/share/*'],
+      notFound: '/404.html',
+    })
+    expect(kvStore.get('learn')).toBe('metal')
+    expect(routeWrites).toEqual([['learn', ['/api/*', '/signin', '/share/*'], '/404.html']])
+    expect(JSON.parse(kvStore.get('routes:learn')!)).toEqual({
+      routes: ['/api/*', '/signin', '/share/*'],
+      notFound: '/404.html',
+    })
+  })
+
+  it('writes no routes key for an app that declares none (a plain Shogo app)', async () => {
+    const { kvStore, routeWrites, substrate } = harness()
+    await substrate.publish('p1', { subdomain: 'app', serverBacked: true })
+    expect(routeWrites).toEqual([])
+    expect([...kvStore.keys()]).toEqual(['app'])
+  })
+
+  it('a static publish clears the flag and the routes entry', async () => {
+    const { kvStore, substrate } = harness()
+    kvStore.set('learn', 'metal')
+    kvStore.set('routes:learn', '{"routes":["/signin"]}')
+    await substrate.publish('p1', { subdomain: 'learn', serverBacked: false })
+    expect(kvStore.size).toBe(0)
   })
 })

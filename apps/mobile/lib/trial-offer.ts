@@ -17,7 +17,7 @@
  * clears for the other devices).
  */
 import { Platform } from 'react-native'
-import type { SignupPlan } from '@shogo/shared-app/signup-intent'
+import type { SignupOffer, SignupPlan } from '@shogo/shared-app/signup-intent'
 import { safeGetItem, safeRemoveItem, safeSetItem } from './safe-storage'
 import { SIGNUP_INTENT_MAX_AGE_MS } from './signup-intent'
 
@@ -33,6 +33,8 @@ export interface TrialOffer {
    * every eligible seat-plan checkout anyway.
    */
   trial: boolean
+  /** `basic_intro` when the link was an offer: the card sells it, not the trial. */
+  offer?: SignupOffer
   /** The chat session onboarding created for the first build. */
   chatSessionId: string
 }
@@ -56,6 +58,7 @@ export function saveTrialOffer(offer: TrialOffer): void {
   const stored: StoredTrialOffer = {
     plan: offer.plan,
     trial: offer.trial === true,
+    ...(offer.offer === 'basic_intro' ? { offer: offer.offer } : {}),
     chatSessionId: offer.chatSessionId,
     capturedAt: Date.now(),
   }
@@ -98,7 +101,12 @@ export function readTrialOffer(now: number = Date.now()): TrialOffer | null {
     safeRemoveItem(TRIAL_OFFER_STORAGE_KEY)
     return null
   }
-  return { plan: record.plan, trial: record.trial === true, chatSessionId }
+  return {
+    plan: record.plan,
+    trial: record.trial === true,
+    ...(record.offer === 'basic_intro' ? { offer: 'basic_intro' as const } : {}),
+    chatSessionId,
+  }
 }
 
 /** Forget it: the trial was started, the paid plan bought, or "Not now" tapped. */

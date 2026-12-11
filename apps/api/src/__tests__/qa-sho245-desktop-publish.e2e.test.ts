@@ -222,6 +222,7 @@ mock.module('../lib/substrate/router', () => ({
 }))
 mock.module('../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.invalid',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.invalid', runtimeKey: `ws:proj:${projectId}` }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))
@@ -234,6 +235,7 @@ mock.module('../services/billing.service', () => ({
 mock.module('../services/publish-git.service', () => ({
   flushGitSync: async () => {},
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
   syncProjectToGit: async () => {},
 }))
 mock.module('../services/conversation-activity', () => ({

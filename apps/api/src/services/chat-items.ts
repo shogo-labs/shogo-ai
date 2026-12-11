@@ -126,6 +126,117 @@ export async function listSaved(workspaceId: string, userId: string, opts: { lim
   return out
 }
 
+// ─── Thread sidebar pins ─────────────────────────────────────────────────────
+
+const MAX_THREAD_PINS = 50
+const THREAD_PIN_TITLE_CHARS = 80
+
+function threadPinTitle(text: string, card: { key: string; title: string } | null): string {
+  if (card) return `${card.key} ${card.title}`.trim()
+  const first = (text ?? '').split('\n').map((line) => line.trim()).find(Boolean) ?? 'Thread'
+  return first.length > THREAD_PIN_TITLE_CHARS ? `${first.slice(0, THREAD_PIN_TITLE_CHARS - 1)}…` : first
+}
+
+function serializeThreadPin(row: any, card: { key: string; title: string } | null, unread: boolean) {
+  const root = row.threadRoot
+  return {
+    conversationId: row.conversationId,
+    conversation: conversationRef(root.conversation),
+    threadRootId: row.threadRootId,
+    title: threadPinTitle(root.text, card),
+    replyCount: root.replyCount ?? 0,
+    lastReplyAt: root.lastReplyAt ? new Date(root.lastReplyAt).toISOString() : null,
+    unread,
+    pinnedAt: new Date(row.createdAt).toISOString(),
+  }
+}
+
+/**
+ * Shapes pins for the client: a card thread is titled by its key, everything
+ * else by the root's first line, and `unread` comes from the same thread items
+ * the activity inbox reads (a reply creates one, opening the thread clears it).
+ */
+async function shapeThreadPins(rows: any[], workspaceId: string, userId: string) {
+  if (!rows.length) return []
+  const rootIds = rows.map((r: any) => r.threadRootId)
+  const [cards, unreadItems] = await Promise.all([
+    db.workItem.findMany({
+      where: { workspaceId, threadRootMessageId: { in: rootIds } },
+      select: { threadRootMessageId: true, key: true, title: true },
+    }),
+    db.chatInboxItem.findMany({
+      where: { workspaceId, userId, readAt: null, kind: 'thread', messageId: { not: null } },
+      select: { messageId: true },
+    }),
+  ])
+  const cardByRoot = new Map<string, { key: string; title: string }>(cards.map((c: any) => [c.threadRootMessageId, { key: c.key, title: c.title }]))
+  const unreadRoots = new Set<string>()
+  if (unreadItems.length) {
+    const replies = await db.conversationMessage.findMany({
+      where: { id: { in: unreadItems.map((i: any) => i.messageId) }, threadRootId: { in: rootIds } },
+      select: { threadRootId: true },
+    })
+    for (const r of replies) if (r.threadRootId) unreadRoots.add(r.threadRootId)
+  }
+  return rows.map((row: any) => serializeThreadPin(row, cardByRoot.get(row.threadRootId) ?? null, unreadRoots.has(row.threadRootId)))
+}
+
+async function loadThreadPin(workspaceId: string, userId: string, threadRootId: string) {
+  const row = await db.threadSidebarPin.findFirst({
+    where: { userId, threadRootId },
+    include: { threadRoot: { include: { conversation: true } } },
+  })
+  if (!row) return null
+  return (await shapeThreadPins([row], workspaceId, userId))[0] ?? null
+}
+
+/** Pin (or unpin) a thread to the caller's own sidebar. A reply id resolves to its root. */
+export async function setThreadPinned(messageId: string, userId: string, on: boolean) {
+  const row = await loadMessage(messageId)
+  const threadRootId = row.threadRootId ?? row.id
+  const root = threadRootId === row.id ? row : await loadMessage(threadRootId)
+  const access = await loadAccess(root.conversationId, userId)
+  if (!canRead(access)) throw new ConversationError(403, 'forbidden', 'No access to this conversation')
+  const workspaceId = access.conversation.workspaceId
+  if (on) {
+    const existing = await db.threadSidebarPin.findFirst({ where: { userId, threadRootId }, select: { id: true } })
+    if (!existing) {
+      const count = await db.threadSidebarPin.count({ where: { userId, workspaceId } })
+      if (count >= MAX_THREAD_PINS) {
+        throw new ConversationError(400, 'too_many_thread_pins', `You can pin at most ${MAX_THREAD_PINS} threads`)
+      }
+      try {
+        await db.threadSidebarPin.create({ data: { userId, workspaceId, conversationId: root.conversationId, threadRootId } })
+      } catch {
+        // Concurrent pin; the unique index already holds it.
+      }
+    }
+  } else {
+    await db.threadSidebarPin.deleteMany({ where: { userId, threadRootId } })
+  }
+  const pin = on ? await loadThreadPin(workspaceId, userId, threadRootId) : null
+  publishConversationEvent(workspaceId, { type: 'thread_pin.changed', threadRootId, pinned: on, pin }, [userId])
+  return { pinned: on, threadRootId, pin }
+}
+
+/** Thread pins the viewer can still read, newest pin first. */
+export async function listThreadPins(workspaceId: string, userId: string) {
+  const rows = await db.threadSidebarPin.findMany({
+    where: { userId, workspaceId },
+    orderBy: { createdAt: 'desc' },
+    take: 200,
+    include: { threadRoot: { include: { conversation: true } } },
+  })
+  const live = []
+  for (const row of rows) {
+    if (!row.threadRoot || row.threadRoot.deletedAt) continue
+    const access = await loadAccess(row.conversationId, userId).catch(() => null)
+    if (!access || !canRead(access)) continue
+    live.push(row)
+  }
+  return shapeThreadPins(live, workspaceId, userId)
+}
+
 // ─── Drafts ──────────────────────────────────────────────────────────────────
 
 export async function putDraft(conversationId: string, userId: string, text: string, threadRootId?: string | null) {

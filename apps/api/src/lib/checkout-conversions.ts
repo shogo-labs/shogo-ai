@@ -23,9 +23,11 @@ import {
   purchaseEventId,
   trialEventId,
   invoicePurchaseEventId,
+  initiateCheckoutEventId,
   META_FBC_COOKIE,
   META_FBP_COOKIE,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
+import { REGIONAL_PLAN_USD_BASE } from '../config/regional-plan-pricing'
 import type { CometlyEventInput } from './cometly'
 import { buildMetaEvent, type MetaServerEvent } from './meta-capi'
 import { parseCookieHeader } from './signup-attribution'
@@ -77,6 +79,67 @@ export function metaBrowserCookies(
  * instance/capacity add-on, and not a $0 session (a free trial's card
  * setup has charged nothing, so there is no purchase to report).
  */
+/**
+ * The USD list value of a checkout, computed the same way the app computes it
+ * (`lookupPlanValue` in `apps/mobile/lib/tracking.ts`) so the browser pixel and
+ * the server copy of `InitiateCheckout` report one number. `undefined` for a
+ * plan we no longer sell.
+ */
+export function checkoutValueUsd(
+  planId: string | null | undefined,
+  billingInterval: string | null | undefined,
+  seats: number | null | undefined = 1,
+): number | undefined {
+  const key = (planId ?? '').split('_')[0] as keyof typeof REGIONAL_PLAN_USD_BASE
+  const base = REGIONAL_PLAN_USD_BASE[key]
+  if (!base) return undefined
+  const unit = billingInterval === 'annual' ? base.annual : base.monthly
+  // Basic is one seat; Business (and the retired Pro) are per seat.
+  const quantity = key === 'basic' ? 1 : Math.max(1, Math.floor(seats || 1))
+  return unit * quantity
+}
+
+/**
+ * The `InitiateCheckout` a created Checkout session produces (SHO-709).
+ *
+ * The app used to fire this on the plan-button tap, before Stripe had a session
+ * — 97 events against 146 sessions actually opened, and every refused trial and
+ * 4xx counted. Now the browser fires it with `event_id = session.id`, and this
+ * server event carries the same id, so Meta dedupes the two into one checkout.
+ *
+ * Everything comes off the session the route just built: `fbc`/`fbp` were put
+ * in its metadata from the request cookies (like `Purchase`), and
+ * `planId`/`billingInterval`/`seats`/`userId` are already there for the webhook.
+ */
+export function buildInitiateCheckoutEvent(
+  session: CheckoutSessionLike,
+  options: { email?: string | null } = {},
+  now: number = Date.now(),
+): MetaServerEvent {
+  const metadata = session.metadata ?? {}
+  const planId = metadata.planId ?? undefined
+  const value = checkoutValueUsd(planId, metadata.billingInterval, Number(metadata.seats ?? 1))
+
+  return buildMetaEvent({
+    eventName: 'InitiateCheckout',
+    eventId: initiateCheckoutEventId(session.id),
+    email: options.email ?? session.customer_details?.email ?? null,
+    externalId: metadata.userId ?? null,
+    fbc: metadata.fbc ?? null,
+    fbp: metadata.fbp ?? null,
+    eventTime: session.created ? session.created * 1000 : now,
+    customData: {
+      value,
+      currency: 'USD',
+      ...(planId ? { content_ids: [planId], content_name: planId } : {}),
+      ...(metadata.offer ? { offer: metadata.offer } : {}),
+      content_category: 'subscription',
+      content_type: 'product',
+      num_items: 1,
+    },
+  }, now)
+}
+
 export function isPaidSubscriptionCheckout(session: CheckoutSessionLike): boolean {
   if (session.mode && session.mode !== 'subscription') return false
   const checkoutType = session.metadata?.checkoutType
@@ -96,6 +159,12 @@ interface ConversionFacts {
   valueCents: number
   currency?: string | null
   planId?: string | null
+  /**
+   * `metadata.offer` (`basic_intro`, `solo_founder`). Sent as `custom_data.offer`
+   * so a Meta custom conversion can count one offer's purchases. The browser
+   * pixel sends the same key, because Meta keeps whichever copy arrives first.
+   */
+  offer?: string | null
   email?: string | null
   externalId?: string | null
   fbc?: string | null
@@ -123,6 +192,7 @@ function buildConversionEvents(
     value,
     currency,
     ...(planId ? { content_ids: [planId], content_name: planId } : {}),
+    ...(facts.offer ? { offer: facts.offer } : {}),
     content_type: 'product',
     num_items: 1,
   }
@@ -168,6 +238,7 @@ export function buildCheckoutConversionEvents(
     valueCents: session.amount_total as number,
     currency: session.currency,
     planId: metadata.planId ?? null,
+    offer: metadata.offer ?? null,
     email: session.customer_details?.email ?? null,
     externalId: attribution?.userId ?? metadata.userId ?? null,
     fbc: metadata.fbc ?? attribution?.fbc ?? null,

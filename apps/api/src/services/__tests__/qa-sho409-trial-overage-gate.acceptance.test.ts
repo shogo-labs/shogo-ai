@@ -11,7 +11,9 @@
  * (~$370 unrecoverable).
  *
  * The fix has three parts, each covered here:
- *   1. overage is gated on `Subscription.firstPaidAt` (`overageTrusted`),
+ *   1. overage is gated on `Subscription.firstPaidAt` (now one of the checks in
+ *      `resolveOverageEligibility`, SHO-694: it must also be `active` and have a
+ *      payment method on file),
  *   2. `invoice.payment_succeeded` sets it for a real (amount_paid > 0) invoice,
  *   3. trial checkout asks for 3D Secure and refuses prepaid cards.
  *
@@ -326,6 +328,19 @@ const prismaApi: any = {
     findUnique: async () => null,
     findFirst: async () => null,
   },
+  accountNetworkSighting: {
+    // SHO-693: no sightings in this fixture, so no identity link fires.
+    findFirst: async () => null,
+    findMany: async () => [],
+    create: async ({ data }: any) => data,
+    update: async ({ data }: any) => data,
+  },
+  user: {
+    findUnique: async () => null,
+    findMany: async () => [],
+    count: async () => 0,
+  },
+
   shogoCreditGrant: {
     findFirst: async ({ where }: any) => {
       const now = where?.OR?.[1]?.expiresAt?.gt ?? new Date()
@@ -440,6 +455,12 @@ mock.module('../../config/stripe-prices', () => ({
 
 const stripeCalls: Array<{ method: string; args: any[] }> = []
 let cardOf: Record<string, { fingerprint: string | null; funding: string }> = {}
+/**
+ * Default payment method per subscription. By default every subscription has a
+ * card on file (`pm_default`) because overage eligibility now requires one
+ * (SHO-694); a test that needs the cardless state sets `null` here.
+ */
+let defaultPmBySub: Record<string, string | null> = {}
 
 class FakeStripe {
   constructor(public key: string) {}
@@ -467,11 +488,14 @@ class FakeStripe {
     retrieve: async (id: string) => {
       stripeCalls.push({ method: 'subscriptions.retrieve', args: [id] })
       const card = cardOf[id]
+      const fallbackPm = id in defaultPmBySub ? defaultPmBySub[id] : 'pm_default'
       return {
         id,
         default_payment_method: card
           ? { id: `pm_${id}`, type: 'card', card: { fingerprint: card.fingerprint, funding: card.funding } }
-          : null,
+          : fallbackPm
+            ? { id: fallbackPm, type: 'card', card: { fingerprint: null, funding: 'credit' } }
+            : null,
         items: { data: [{ id: 'si_seat', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] },
       }
     },
@@ -578,10 +602,12 @@ beforeEach(() => {
   usageEvents.length = 0
   stripeCalls.length = 0
   cardOf = {}
+  defaultPmBySub = {}
+  process.env.STRIPE_SECRET_KEY = 'sk_test_409'
+  billing?.clearOverageEligibilityCache?.()
   console.log = () => {}
   console.warn = () => {}
   console.error = () => {}
-  delete (process.env as any).STRIPE_SECRET_KEY
 })
 
 afterEach(() => {
@@ -596,12 +622,12 @@ afterEach(() => {
 // ============================================================================
 
 describe('AC1: a trial cannot run up overage', () => {
-  it('checkUsageBalance refuses with overage_requires_payment', async () => {
+  it('checkUsageBalance refuses with overage_requires_paid_plan', async () => {
     setTrialSub()
     wallets.set('w1', freshWallet(exhausted))
     expect(await billing.checkUsageBalance('w1', 1)).toEqual({
       ok: false,
-      reason: 'overage_requires_payment',
+      reason: 'overage_requires_paid_plan',
     })
   })
 
@@ -616,7 +642,7 @@ describe('AC1: a trial cannot run up overage', () => {
       billedUsd: 5,
     })
     expect(r.success).toBe(false)
-    expect(r.reason).toBe('overage_requires_payment')
+    expect(r.reason).toBe('overage_requires_paid_plan')
     const w = wallets.get('w1')!
     expect(w.overageAccumulatedUsd).toBe(0)
     // The user's setting is not healed away: it switches on after the first payment.
@@ -639,15 +665,24 @@ describe('AC1: a trial cannot run up overage', () => {
     expect(await billing.getOverageStatus('w1')).toEqual({
       overageEnabled: true,
       paidTier: true,
-      overageTrusted: false,
       overageActive: false,
+      overageBlockedReason: 'trialing',
+      overageOutstandingInvoiceUrl: null,
+      // A trial cannot be prepaid either: no card has ever been charged.
+      overagePrepayRequired: false,
     })
   })
 
   it('the refusal carries a message the client can show', () => {
-    const payload = billing.usageLimitErrorPayload('overage_requires_payment')
-    expect(payload.code).toBe('overage_requires_payment')
-    expect(payload.message).toContain('On-demand usage starts after your first payment')
+    const payload = billing.usageLimitErrorPayload('overage_requires_paid_plan')
+    expect(payload.code).toBe('overage_requires_paid_plan')
+    expect(payload.message).toMatch(/active paid plan with a payment method on file/i)
+  })
+
+  it('still recognises the legacy pre-SHO-694 code with the same copy', () => {
+    expect(billing.usageLimitErrorPayload('overage_requires_payment')).toEqual(
+      billing.usageLimitErrorPayload('overage_requires_paid_plan'),
+    )
   })
 })
 
@@ -756,19 +791,29 @@ describe('AC3: firstPaidAt comes from a real invoice', () => {
     expect(subs.get('w1')![0].firstPaidAt).toBe(first)
   })
 
-  it('overage works once the card has paid', async () => {
+  it('overage works once the trial has ended and the card has paid', async () => {
     setTrialSub()
-    wallets.set('w1', freshWallet(exhausted))
+    // The first block is prepaid (§E); this test is about the trial gate, so the
+    // workspace already has one paid block behind it.
+    wallets.set('w1', freshWallet({ ...exhausted, overagePaidBlocks: 1 }))
     await billing.markSubscriptionFirstPaid('cus_w1', 2500)
-    const r = await billing.consumeUsage({
-      workspaceId: 'w1',
-      projectId: null,
-      memberId: 'u1',
-      actionType: 'chat_message',
-      billedUsd: 5,
+
+    // Paid, but still trialing: the first real charge is still ours to make.
+    const during = await billing.consumeUsage({
+      workspaceId: 'w1', projectId: null, memberId: 'u1', actionType: 'chat_message', billedUsd: 5,
     })
-    expect(r.success).toBe(true)
-    expect(r.source).toBe('overage')
+    expect(during.success).toBe(false)
+    expect(during.reason).toBe('overage_requires_paid_plan')
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+
+    // Trial ends → active: overage applies with no user action.
+    subs.get('w1')![0].status = 'active'
+    billing.clearOverageEligibilityCache()
+    const after = await billing.consumeUsage({
+      workspaceId: 'w1', projectId: null, memberId: 'u1', actionType: 'chat_message', billedUsd: 5,
+    })
+    expect(after.success).toBe(true)
+    expect(after.source).toBe('overage')
     expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(5)
   })
 })
@@ -780,7 +825,7 @@ describe('AC3: firstPaidAt comes from a real invoice', () => {
 describe('AC4: existing payers behave exactly as today', () => {
   it('an active subscription with a backfilled firstPaidAt keeps overage', async () => {
     setSub({ status: 'active', firstPaidAt: today })
-    wallets.set('w1', freshWallet(exhausted))
+    wallets.set('w1', freshWallet({ ...exhausted, overagePaidBlocks: 1 }))
     expect(await billing.checkUsageBalance('w1', 1)).toEqual({ ok: true })
     const r = await billing.consumeUsage({
       workspaceId: 'w1',
@@ -806,7 +851,9 @@ describe('AC4: existing payers behave exactly as today', () => {
       },
     ])
     wallets.set('w1', freshWallet(exhausted))
-    expect(await billing.getOverageStatus('w1')).toMatchObject({ paidTier: true, overageTrusted: true })
+    expect(await billing.getOverageStatus('w1')).toMatchObject({
+      paidTier: true, overageActive: true, overageBlockedReason: null,
+    })
     const r = await billing.consumeUsage({
       workspaceId: 'w1',
       projectId: null,
@@ -875,13 +922,13 @@ describe('AC5: prepaid cards are refused at trial start', () => {
 })
 
 // ============================================================================
-// AC6 — trial checkout asks the issuer to authenticate the card
+// AC6 — trial checkout asks for 3D Secure, risk-based (SHO-709)
 // ============================================================================
 
 describe('AC6: 3D Secure on trial checkout only', () => {
-  it('a trial checkout requests 3DS', () => {
+  it('a trial checkout asks Stripe to decide on 3DS', () => {
     const p = trial.trialCheckoutParams(7, { workspaceId: 'w1' })
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 
   it('a paid checkout is unchanged', () => {
@@ -896,6 +943,6 @@ describe('AC6: 3D Secure on trial checkout only', () => {
       userId: 'u1',
       affiliate: { subscription_data: { metadata: {} } },
     } as any)
-    expect(fields.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(fields.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 })

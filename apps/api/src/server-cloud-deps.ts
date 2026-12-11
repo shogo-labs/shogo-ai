@@ -12,7 +12,7 @@ import Stripe from 'stripe'
 import { getPriceId, getInstancePriceId } from './config/stripe-prices'
 import { getCurrencyForCountry, formatPrice, SUPPORTED_CURRENCIES } from './config/currencies'
 import { getExchangeRates, convertPrice } from './services/exchange-rate.service'
-import { buildRegionalPlans } from './config/regional-plan-pricing'
+import { buildRegionalPlans, regionalNotices } from './config/regional-plan-pricing'
 import * as billingService from './services/billing.service'
 import * as billingSummaryService from './services/billing-summary.service'
 import * as appleIap from './services/apple-iap.service'
@@ -22,6 +22,7 @@ import * as nodeMetricsService from './services/node-metrics.service'
 import * as affiliateService from './services/affiliate.service'
 import * as trialService from './services/trial.service'
 import * as soloFounderService from './services/solo-founder.service'
+import * as basicIntroOfferService from './services/basic-intro-offer.service'
 import * as signupCreditService from './services/signup-credit.service'
 import * as shogoCreditService from './services/shogo-credit.service'
 import {
@@ -48,6 +49,7 @@ import { publicApiRoutes } from './routes/public-api'
 import { voiceRoutes } from './routes/voice'
 import { adminRoutes, userAttributionRoute } from './routes/admin'
 import { adminMarketplaceRoutes } from './routes/admin-marketplace'
+import { adminWorkspaceDeleteRoutes } from './routes/admin-workspace-delete'
 import { licenseKeyAdminRoutes, licenseKeyRoutes } from './routes/license-keys'
 import { affiliateRoutes } from './routes/affiliates'
 import { marketplaceRoutes } from './routes/marketplace'
@@ -85,6 +87,7 @@ export {
   getExchangeRates,
   convertPrice,
   buildRegionalPlans,
+  regionalNotices,
   billingService,
   billingSummaryService,
   appleIap,
@@ -94,6 +97,7 @@ export {
   affiliateService,
   trialService,
   soloFounderService,
+  basicIntroOfferService,
   signupCreditService,
   shogoCreditService,
   sendPlanUpgradedEmail,
@@ -123,6 +127,7 @@ export {
   adminRoutes,
   userAttributionRoute,
   adminMarketplaceRoutes,
+  adminWorkspaceDeleteRoutes,
   licenseKeyAdminRoutes,
   licenseKeyRoutes,
   affiliateRoutes,

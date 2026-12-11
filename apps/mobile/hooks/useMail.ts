@@ -7,6 +7,7 @@
  * Settings → Email tab to manage both. One fetch serves every reader.
  */
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
+import { useFirstPaint } from '../lib/first-paint'
 import { mailApi, type Mailbox, type MailOverview } from '../lib/mail-api'
 
 const api = mailApi()
@@ -99,9 +100,13 @@ function useEntry(workspaceId: string | null | undefined): Entry {
   )
   const snapshot = useCallback(() => (workspaceId ? entries.get(workspaceId) ?? EMPTY : EMPTY), [workspaceId])
   const entry = useSyncExternalStore(subscribe, snapshot, snapshot)
+  // Mail is not part of the first screen: its overview is fetched once the chat
+  // screen has painted, so on a slow machine it no longer competes with the
+  // message list for the first round trips (SHO-705).
+  const painted = useFirstPaint()
   useEffect(() => {
-    if (workspaceId) void load(workspaceId)
-  }, [workspaceId])
+    if (workspaceId && painted) void load(workspaceId)
+  }, [workspaceId, painted])
   return entry
 }
 

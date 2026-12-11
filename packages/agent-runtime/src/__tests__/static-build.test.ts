@@ -11,8 +11,16 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { resolveStaticBuildPlan, runStaticBuild, readStaticBuildConfig } from '../static-build'
-import { PreviewManager } from '../preview-manager'
+import {
+  readStaticBuildConfig,
+  isReservedRuntimePath,
+  matchServerRoute,
+  parseServerConfig,
+  resolveStaticBuildPlan,
+  runStaticBuild,
+  touchesStaticServerSource,
+} from '../static-build'
+import { PreviewManager, publishedBootPlan } from '../preview-manager'
 import { _resetUnixNodeCache } from '@shogo/shared-runtime'
 
 const dirs: string[] = []
@@ -348,4 +356,282 @@ describe('PreviewManager with the custom stack', () => {
     expect(await pm.buildForPublish()).toEqual({ ok: true })
     expect(readFileSync(join(dir, 'dist.publish.staging/index.html'), 'utf8')).toBe('<p>pub|/</p>')
   })
+})
+
+/**
+ * SHO-696 §A — the optional `server` block: the project's OWN server beside its
+ * static build, and the ONE matcher for the paths that reach it (the published
+ * edge Worker mirrors it in `publish-hosting-oci/main.tf`).
+ */
+describe('shogo.preview.json server block', () => {
+  test('parses a command and its routes, and reports a bad block by name', () => {
+    const ok = readStaticBuildConfig(
+      project({
+        'shogo.preview.json': JSON.stringify({
+          build: 'astro build',
+          outDir: 'dist',
+          server: { command: 'bun server/serve.ts', routes: ['/api/*', '/signin', '/share/*'] },
+        }),
+      }),
+    )
+    expect(ok).toMatchObject({
+      build: 'astro build',
+      outDir: 'dist',
+      server: { command: 'bun server/serve.ts', routes: ['/api/*', '/signin', '/share/*'] },
+    })
+
+    const noServer = readStaticBuildConfig(project({ 'shogo.preview.json': '{"build":"astro build"}' }))
+    expect(noServer).toEqual({ build: 'astro build', outDir: undefined })
+  })
+
+  test('rejects an empty command, a relative route and any glob but a trailing /*', () => {
+    const bad = (server: unknown) => (parseServerConfig(server) as { error?: string }).error ?? ''
+    expect(bad({ command: '', routes: ['/signin'] })).toContain('server".command')
+    expect(bad({ command: 'bun x' })).toContain('server".routes')
+    expect(bad({ command: 'bun x', routes: [] })).toContain('server".routes')
+    expect(bad({ command: 'bun x', routes: ['signin'] })).toContain('not a path')
+    expect(bad({ command: 'bun x', routes: ['/share/**'] })).toContain('not a path')
+    expect(bad({ command: 'bun x', routes: ['/share/*.json'] })).toContain('not a path')
+    expect(bad({ command: 'bun x', routes: ['/../etc'] })).toContain('not a path')
+    expect(parseServerConfig(null)).toMatchObject({ error: expect.stringContaining('must be an object') })
+  })
+
+  test('matchServerRoute: an exact path is exact, a /* prefix covers itself and below', () => {
+    const routes = ['/api/*', '/signin', '/share/*']
+    expect(matchServerRoute(routes, '/api/me')).toBe(true)
+    expect(matchServerRoute(routes, '/api')).toBe(true)
+    expect(matchServerRoute(routes, '/apiary')).toBe(false)
+    expect(matchServerRoute(routes, '/signin')).toBe(true)
+    expect(matchServerRoute(routes, '/signin/')).toBe(true)
+    expect(matchServerRoute(routes, '/signin/oauth')).toBe(false)
+    expect(matchServerRoute(routes, '/share')).toBe(true)
+    expect(matchServerRoute(routes, '/share/c/123')).toBe(true)
+    expect(matchServerRoute(routes, '/shared')).toBe(false)
+    expect(matchServerRoute(routes, '/')).toBe(false)
+    expect(matchServerRoute(routes, '/lessons/intro?x=1')).toBe(false)
+  })
+
+  test('the runtime keeps /agent/* and /diagnostics whatever the site declares', () => {
+    // A fully-SSR site declares `/*`; the runtime's control plane (canvas SSE,
+    // dist-files, publish-artifact, publish-build, server-info, LSP) and the
+    // diagnostics surface are registered AFTER the declared-route middleware,
+    // so a match here would proxy them into the project's server.
+    expect(matchServerRoute(['/*'], '/agent/dist-files')).toBe(false)
+    expect(matchServerRoute(['/*'], '/agent/canvas/stream')).toBe(false)
+    expect(matchServerRoute(['/*'], '/agent/server-info')).toBe(false)
+    expect(matchServerRoute(['/*'], '/agent/lsp/ready')).toBe(false)
+    expect(matchServerRoute(['/*'], '/diagnostics')).toBe(false)
+    expect(matchServerRoute(['/*'], '/diagnostics/health')).toBe(false)
+    expect(matchServerRoute(['/agent/*'], '/agent/publish-build')).toBe(false)
+    expect(matchServerRoute(['/agent'], '/agent')).toBe(false)
+    expect(isReservedRuntimePath('/agent')).toBe(true)
+    expect(isReservedRuntimePath('/agent/dist-files')).toBe(true)
+    expect(isReservedRuntimePath('/diagnostics')).toBe(true)
+    // Everything outside the reserved prefixes still belongs to the site.
+    expect(matchServerRoute(['/*'], '/agentx')).toBe(true)
+    expect(matchServerRoute(['/*'], '/diagnostics-foo')).toBe(true)
+    expect(matchServerRoute(['/*'], '/signin')).toBe(true)
+    expect(matchServerRoute(['/*'], '/api/me')).toBe(true)
+    expect(isReservedRuntimePath('/agency')).toBe(false)
+  })
+
+  test('only the config and server/** make the running server stale', () => {
+    expect(touchesStaticServerSource('shogo.preview.json')).toBe(true)
+    expect(touchesStaticServerSource('server/serve.ts')).toBe(true)
+    expect(touchesStaticServerSource('server')).toBe(true)
+    expect(touchesStaticServerSource('src/pages/index.astro')).toBe(false)
+    expect(touchesStaticServerSource('serverside.txt')).toBe(false)
+  })
+})
+
+/** A build script that writes both a page and a 404 page, so the static serve can use it. */
+const BUILD_WITH_404 = [
+  "const fs = require('fs')",
+  "const out = process.argv[2] || 'dist'",
+  'fs.mkdirSync(out, { recursive: true })',
+  "fs.writeFileSync(out + '/index.html', '<p>home</p>')",
+  "fs.writeFileSync(out + '/404.html', '<p>missing</p>')",
+].join('\n')
+
+/** The project's OWN server: `/signin` redirects, everything else 404s (no /health). */
+const SERVE_SCRIPT = (label: string) =>
+  [
+    "const http = require('http')",
+    'http',
+    '  .createServer((req, res) => {',
+    "    if (req.url === '/signin') {",
+    `      res.writeHead(302, { Location: 'https://studio.example/api/learn/sso', 'Set-Cookie': 'session=${label}; Path=/' })`,
+    '      res.end()',
+    '      return',
+    '    }',
+    "    res.writeHead(404, { 'content-type': 'text/plain' })",
+    `    res.end('${label} not found')`,
+    '  })',
+    '  .listen(Number(process.env.PORT))',
+  ].join('\n')
+
+async function waitForAsync(check: () => Promise<boolean>, ms = 30_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (!(await check().catch(() => false))) {
+    if (Date.now() > deadline) throw new Error('timed out')
+    await new Promise((r) => setTimeout(r, 150))
+  }
+}
+
+describe('PreviewManager runs the custom stack\u2019s own server', () => {
+  test('starts the command after the build, treats a 404 on the port as healthy, and restarts it on a server change', async () => {
+    const dir = project({
+      '.tech-stack': 'custom',
+      'build.cjs': BUILD_WITH_404,
+      'shogo.preview.json': JSON.stringify({
+        build: 'bun build.cjs',
+        server: { command: 'bun server/serve.cjs', routes: ['/signin', '/share/*'] },
+      }),
+      'server/serve.cjs': SERVE_SCRIPT('first'),
+    })
+    const pm = new PreviewManager({ workspaceDir: dir, runtimePort: 0 })
+    try {
+      const started = await pm.start()
+      expect(started.mode).toBe('static-build+server (background)')
+
+      await waitForAsync(async () => pm.apiServerPhase === 'healthy', 40_000)
+      const port = pm.apiServerPort
+      expect(port).not.toBeNull()
+
+      // The site itself is built, and it ships a 404 page the static serve uses.
+      expect(readFileSync(join(dir, 'dist/index.html'), 'utf8')).toBe('<p>home</p>')
+      await waitForAsync(async () => pm.staticNotFoundDocument === '404.html')
+
+      expect(pm.matchesCustomServerRoute('/signin')).toBe(true)
+      expect(pm.matchesCustomServerRoute('/share/c/123')).toBe(true)
+      expect(pm.matchesCustomServerRoute('/about')).toBe(false)
+      expect(pm.matchesCustomServerRoute('/api/me')).toBe(false)
+      expect(await pm.fetchActiveRoutes()).toEqual({ routes: ['/signin', '/share/*'], routesSource: 'server' })
+
+      // The runtime's proxy contract: a redirect is NOT followed and the
+      // project's own Set-Cookie survives verbatim.
+      const signin = await fetch(`http://127.0.0.1:${port}/signin`, { redirect: 'manual' })
+      expect(signin.status).toBe(302)
+      expect(signin.headers.get('location')).toBe('https://studio.example/api/learn/sso')
+      expect(signin.headers.get('set-cookie')).toContain('session=first')
+
+      // The server's own source changed: the running process is replaced.
+      writeFileSync(join(dir, 'server/serve.cjs'), SERVE_SCRIPT('second'))
+      await waitForAsync(async () => {
+        const res = await fetch(`http://127.0.0.1:${pm.apiServerPort}/signin`, { redirect: 'manual' })
+        return (res.headers.get('set-cookie') ?? '').includes('session=second')
+      }, 40_000)
+    } finally {
+      pm.stop()
+    }
+  }, 120_000)
+
+  test('a bad server block fails the preview with a shogo.preview.json error and never crashes the runtime', async () => {
+    const dir = project({
+      '.tech-stack': 'custom',
+      'build.cjs': BUILD_WITH_404,
+      'shogo.preview.json': JSON.stringify({
+        build: 'bun build.cjs',
+        server: { command: '', routes: ['/signin'] },
+      }),
+    })
+    const pm = new PreviewManager({ workspaceDir: dir, runtimePort: 0 })
+    try {
+      await pm.start()
+      await waitFor(() => pm.getStatus().phase === 'failed')
+      const status = pm.getStatus()
+      expect(status.errors.setup).toContain('shogo.preview.json: "server".command')
+      // No sidecar was spawned for a config that could not be honoured.
+      expect(status.apiServerPhase).toBe('idle')
+      expect(pm.customServer).toBeNull()
+    } finally {
+      pm.stop()
+    }
+  }, 60_000)
+
+  test('a published image boots its own server without rebuilding dist/', async () => {
+    const dir = project({
+      '.tech-stack': 'custom',
+      'build.cjs': [
+        "const fs = require('fs')",
+        "fs.writeFileSync('built.marker', 'the build ran')",
+        BUILD_WITH_404,
+      ].join('\n'),
+      'shogo.preview.json': JSON.stringify({
+        build: 'bun build.cjs',
+        server: { command: 'bun server/serve.cjs', routes: ['/signin'] },
+      }),
+      'server/serve.cjs': SERVE_SCRIPT('image'),
+      // Baked in at image build time (SHO-308 §2) — boot must serve it as-is.
+      'dist/index.html': '<p>baked</p>',
+    })
+    const previous = process.env.SHOGO_PREBUILT_IMAGE
+    process.env.SHOGO_PREBUILT_IMAGE = 'true'
+    const pm = new PreviewManager({ workspaceDir: dir, runtimePort: 0 })
+    try {
+      expect(publishedBootPlan().fromImage).toBe(true)
+      await pm.start()
+      expect(pm.getStatus().phase).toBe('ready')
+
+      await waitForAsync(async () => pm.apiServerPhase === 'healthy', 40_000)
+      expect(pm.apiServerPort).not.toBeNull()
+      const signin = await fetch(`http://127.0.0.1:${pm.apiServerPort}/signin`, { redirect: 'manual' })
+      expect(signin.status).toBe(302)
+
+      // No install, no rebuild, no watcher: the artifact is the one the image
+      // carries, and the build command never ran.
+      expect(readFileSync(join(dir, 'dist/index.html'), 'utf8')).toBe('<p>baked</p>')
+      expect(existsSync(join(dir, 'built.marker'))).toBe(false)
+    } finally {
+      pm.stop()
+      if (previous === undefined) delete process.env.SHOGO_PREBUILT_IMAGE
+      else process.env.SHOGO_PREBUILT_IMAGE = previous
+    }
+  }, 120_000)
+
+  test('an image that carries no dist/ still builds, like any preview', async () => {
+    const dir = project({
+      '.tech-stack': 'custom',
+      'build.cjs': BUILD_WITH_404,
+      'shogo.preview.json': JSON.stringify({
+        build: 'bun build.cjs',
+        server: { command: 'bun server/serve.cjs', routes: ['/signin'] },
+      }),
+      'server/serve.cjs': SERVE_SCRIPT('noartifact'),
+    })
+    const previous = process.env.SHOGO_PREBUILT_IMAGE
+    process.env.SHOGO_PREBUILT_IMAGE = 'true'
+    const pm = new PreviewManager({ workspaceDir: dir, runtimePort: 0 })
+    try {
+      await pm.start()
+      await waitForAsync(async () => pm.getStatus().phase === 'ready', 40_000)
+      expect(readFileSync(join(dir, 'dist/index.html'), 'utf8')).toBe('<p>home</p>')
+      await waitForAsync(async () => pm.apiServerPhase === 'healthy', 40_000)
+    } finally {
+      pm.stop()
+      if (previous === undefined) delete process.env.SHOGO_PREBUILT_IMAGE
+      else process.env.SHOGO_PREBUILT_IMAGE = previous
+    }
+  }, 120_000)
+
+  test('a custom project with a valid server block is server-backed; a missing or bad one is not', async () => {
+    const dir = project({
+      '.tech-stack': 'custom',
+      'build.cjs': BUILD_WITH_404,
+      'shogo.preview.json': '{"build":"bun build.cjs"}',
+    })
+    const pm = new PreviewManager({ workspaceDir: dir, runtimePort: 0 })
+    try {
+      expect(pm.hasCustomServer).toBe(false)
+      expect(pm.customServer).toBeNull()
+      expect(pm.staticNotFoundDocument).toBeNull()
+      await pm.start()
+      // No `server` block: exactly today's static build, no sidecar.
+      await waitForAsync(async () => pm.getStatus().phase === 'ready')
+      expect(pm.getStatus().apiServerPhase).toBe('idle')
+      expect(pm.getStatus().apiReady).toBe(true)
+    } finally {
+      pm.stop()
+    }
+  }, 60_000)
 })

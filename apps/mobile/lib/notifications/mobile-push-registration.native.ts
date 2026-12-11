@@ -6,7 +6,7 @@ import Constants from 'expo-constants'
 import * as Notifications from 'expo-notifications'
 import { useEffect } from 'react'
 import { api, createHttpClient } from '../api'
-import * as Sentry from '@sentry/react-native'
+import { addBreadcrumb } from '../../lib/telemetry'
 import {
   ensureNotificationPermission,
   getNotificationPermissionState,
@@ -32,7 +32,7 @@ let registrationInFlight: Promise<void> | null = null
 
 function reportRegistrationProblem(message: string) {
   console.warn(`[push] ${message}`)
-  Sentry.addBreadcrumb({ category: 'push', level: 'warning', message })
+  addBreadcrumb({ category: 'push', level: 'warning', message })
 }
 
 async function unregisterRegisteredDevice(): Promise<void> {

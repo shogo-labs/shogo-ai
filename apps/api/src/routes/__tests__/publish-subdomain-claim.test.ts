@@ -122,6 +122,7 @@ mock.module('../../services/billing.service', () => ({
 mock.module('../../lib/knative-project-manager', () => ({
   getKnativeProjectManager: () => ({}),
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.local', runtimeKey: `ws:proj:${projectId}` }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'tok',

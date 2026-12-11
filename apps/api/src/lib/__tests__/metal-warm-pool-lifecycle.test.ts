@@ -196,6 +196,52 @@ describe('MetalWarmPoolController lifecycle', () => {
     expect(calls.some((x) => x.path === '/resize')).toBe(false)
   })
 
+  it('an unplaced runtime answers `pending: next_open`, not a bare key', async () => {
+    // A bare `{ key }` is indistinguishable from "grew". The size is only SAVED
+    // when the runtime is live nowhere, and the caller has to be able to say so
+    // (SHO-701).
+    const { impl } = recordingFetch()
+    const c = new MetalWarmPoolController(fakeEnv(), impl)
+    c.registerHost(REG)
+
+    const project = await c.resizeProject('never-opened', { minScale: 1, disk: '40Gi' })
+    expect(project.length).toBeGreaterThan(0)
+    expect(project.every((o) => o.pending === 'next_open')).toBe(true)
+
+    const workspace = await c.resizeWorkspaceRuntime('w-never-opened', { disk: '40Gi' })
+    expect(workspace).toEqual([{ key: expect.any(String), pending: 'next_open' }])
+  })
+
+  it('surfaces the host\'s drive grow error as the outcome error', async () => {
+    // The host answers `applied.diskError` when the guest did not grow or its
+    // drive file was missing. That reason must reach applyDiskSize (and so
+    // Settings), not be flattened into 'unsupported' (SHO-701).
+    const impl = (async (url: string) => {
+      const path = new URL(url).pathname
+      if (path === '/assign') return new Response(JSON.stringify({ url: 'http://10.8.0.2:8080', mode: 'assigned' }), { status: 200 })
+      if (path === '/resize')
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            applied: {
+              alwaysOn: false,
+              disk: 'unchanged',
+              diskError: 'workspace drive for fcvm-888 is 40960MiB on the host but the guest is still 20480MiB',
+            },
+          }),
+          { status: 200 },
+        )
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as any
+    const c = new MetalWarmPoolController(fakeEnv(), impl)
+    c.registerHost(REG)
+    await c.getMetalProjectUrl('p1')
+
+    const outcomes = await c.resizeProject('p1', { minScale: 0, disk: '40Gi' })
+    const live = outcomes.find((o) => o.error)
+    expect(live?.error).toContain('the guest is still 20480MiB')
+  })
+
   it('destroyProject fans out /destroy to every live host and clears stickiness', async () => {
     const { impl, calls } = recordingFetch()
     const c = new MetalWarmPoolController(fakeEnv(), impl)

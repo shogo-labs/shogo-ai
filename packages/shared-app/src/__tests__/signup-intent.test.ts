@@ -33,6 +33,17 @@ describe('parseSignupIntent', () => {
     expect(fromQuery('plan=basic&trial=true')).toEqual({ plan: 'basic', trial: true })
   })
 
+  test('reads an offer link, and only a known offer', () => {
+    expect(fromQuery('plan=basic&offer=basic_intro')).toEqual({ plan: 'basic', offer: 'basic_intro' })
+    expect(fromQuery('plan=basic&offer=Basic-Intro')?.offer).toBe('basic_intro')
+    expect(fromQuery('plan=basic&offer=free_forever')).toEqual({ plan: 'basic' })
+  })
+
+  test('an offer survives the cookie round-trip', () => {
+    const intent = { plan: 'basic' as const, offer: 'basic_intro' as const }
+    expect(deserializeSignupIntent(serializeSignupIntent(intent))).toEqual(intent)
+  })
+
   test('knows nothing when the link carried nothing valid', () => {
     expect(fromQuery('')).toBeNull()
     expect(fromQuery('mode=signup&utm_source=x')).toBeNull()

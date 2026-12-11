@@ -73,7 +73,13 @@ mock.module('../services/workspace-models.service', () => ({
 // cases). A set restricts it, standing in for a model an admin has deleted.
 let knownModels: Set<string> | null = null
 
+// Spread the real module so a new export (e.g. the credit gate's
+// `ensureModelRegistryLoaded`, SHO-706) cannot break this file with a
+// "Export named … not found" at import time.
+const realModelRegistry = await import('../services/model-registry.service')
+
 mock.module('../services/model-registry.service', () => ({
+  ...realModelRegistry,
   getMergedModelEntrySync: (id: string) =>
     id && (knownModels === null || knownModels.has(id)) ? { id, displayName: id } : undefined,
   resolveModelLabel: async (id: string) => id,

@@ -71,7 +71,7 @@ describe('AC1 checkout session params', () => {
   test('cards only, with 3DS requested on every payment', () => {
     const p = params()
     expect(p.payment_method_types).toEqual(['card'])
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 
   test('the offer metadata lands on the session and on the subscription', () => {
@@ -114,6 +114,16 @@ describe('AC1 checkout session params', () => {
     const p = params({ referralId: 'aff_42', customerCreation: 'always' })
     expect(p.client_reference_id).toBe('aff_42')
     expect(p.customer_creation).toBe('always')
+  })
+
+  // SHO-687: a workspace that has been billed before keeps its Stripe customer,
+  // so invoices, the portal and refunds stay on one record. Stripe refuses
+  // `customer` alongside `customer_email`/`customer_creation`, so both go.
+  test('an existing customer is reused, and the email/creation fields are dropped', () => {
+    const p = params({ customerId: 'cus_existing', customerCreation: 'always' })
+    expect(p.customer).toBe('cus_existing')
+    expect(p).not.toHaveProperty('customer_email')
+    expect(p).not.toHaveProperty('customer_creation')
   })
 
   // SHO-683: the route merges the sign-up attribution into `metadata` before

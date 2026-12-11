@@ -1054,3 +1054,82 @@ describe('POST /projects/:projectId/chat/wake', () => {
     expect(res.status).toBe(500)
   })
 })
+
+// =========================================================================
+// A chat POST that lands on the wrong runtime (SHO-699 §D / AC10)
+// =========================================================================
+
+describe('POST /projects/:projectId/chat — a misrouted turn (SHO-699)', () => {
+  /** The runtime that answered was not the one the call was addressed to. */
+  const authMismatch = () =>
+    new Response(
+      JSON.stringify({
+        error: 'Unauthorized — missing or invalid runtime token',
+        code: 'auth_mismatch',
+        tokenScope: 'wrt_v1_4c8530e9',
+        apiVerdict: 'not_checked',
+      }),
+      { status: 401, headers: { 'Content-Type': 'application/json' } },
+    )
+  const completeTurn = () =>
+    new Response('data: {"type":"data-turn-complete","data":{"status":"completed"}}\n', {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+
+  beforeEach(() => {
+    // A key on the resolution, so the cache-drop path is the one under test.
+    resolvePodUrlResult = { url: 'http://runtime-p-1.local', runtimeKey: 'ws:proj:p-1' }
+    metalInvalidated.length = 0
+  })
+
+  test('421 from the guard: one re-resolve, then the turn lands', async () => {
+    const answers: Array<() => Response> = [
+      () =>
+        new Response(JSON.stringify({ error: { code: 'runtime_misrouted' } }), {
+          status: 421,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      completeTurn,
+    ]
+    nextFetchResponse = () => (answers.shift() ?? completeTurn)()
+    const app = buildApp()
+    const res = await app.fetch(new Request('http://x/api/projects/p-1/chat', {
+      method: 'POST',
+      body: JSON.stringify({ chatSessionId: 's-1', message: 'hi' }),
+    }))
+
+    expect(res.status).toBe(200)
+    await res.text()
+    // The cached address was dropped before the retry.
+    expect(metalInvalidated).toEqual(['ws:proj:p-1'])
+  })
+
+  test('a runtime 401 auth_mismatch is a misroute, not an expired session', async () => {
+    const answers: Array<() => Response> = [authMismatch, completeTurn]
+    nextFetchResponse = () => (answers.shift() ?? completeTurn)()
+    const app = buildApp()
+    const res = await app.fetch(new Request('http://x/api/projects/p-1/chat', {
+      method: 'POST',
+      body: JSON.stringify({ chatSessionId: 's-1', message: 'hi' }),
+    }))
+
+    expect(res.status).toBe(200)
+    await res.text()
+    expect(metalInvalidated).toEqual(['ws:proj:p-1'])
+  })
+
+  test('a second refusal is a retryable 503 — never the runtime 401', async () => {
+    nextFetchResponse = authMismatch
+    const app = buildApp()
+    const res = await app.fetch(new Request('http://x/api/projects/p-1/chat', {
+      method: 'POST',
+      body: JSON.stringify({ chatSessionId: 's-1', message: 'hi' }),
+    }))
+
+    expect(res.status).toBe(503)
+    const body = (await res.json()) as any
+    expect(body.error.code).toBe('runtime_misrouted')
+    expect(body.error.retryable).toBe(true)
+  })
+})

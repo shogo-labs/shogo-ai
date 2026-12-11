@@ -13,6 +13,7 @@ import { workspaceHttp } from './workspace-http'
 import { authClient } from './auth-client'
 import { usePlatformConfig } from './platform-config'
 import { localFilePart } from './upload-part'
+import { useFirstPaint } from './first-paint'
 
 export type MeetingStatus = 'recording' | 'transcribing' | 'ready' | 'error'
 export type EnhanceStatus = 'idle' | 'running' | 'ready' | 'error' | 'skipped'
@@ -78,9 +79,13 @@ export function usePersonalMeetingsWorkspaceId(): string | null {
   const fromCollection =
     ((workspaces?.all ?? []) as Array<{ id: string; kind?: string }>).find((w) => w.kind === 'personal')?.id ?? null
   const [fromLocal, setFromLocal] = useState<string | null>(null)
+  // The install's own meeting scope is not part of the first screen; ask once
+  // the message list has painted so it stops taking an early round trip
+  // (SHO-705).
+  const painted = useFirstPaint()
 
   useEffect(() => {
-    if (fromCollection || !localMode) return
+    if (fromCollection || !localMode || !painted) return
     let cancelled = false
     // `/api/local/*` is this computer's own API, never a workspace's, so it
     // stays on the bare client.
@@ -93,7 +98,7 @@ export function usePersonalMeetingsWorkspaceId(): string | null {
     return () => {
       cancelled = true
     }
-  }, [fromCollection, localMode])
+  }, [fromCollection, localMode, painted])
 
   return fromCollection ?? fromLocal
 }

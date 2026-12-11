@@ -52,6 +52,20 @@ export function purchaseEventId(checkoutSessionId: string): string {
 }
 
 /**
+ * `InitiateCheckout`'s id: the checkout session id (SHO-709).
+ *
+ * The browser fires the pixel event with the value `createCheckoutSession`
+ * returned and the server fires the Conversions API event when it creates that
+ * same session, so the two collapse into one conversion instead of counting the
+ * button tap — which is what used to happen, 97 times, before any session
+ * existed. No prefix: Meta treats `event_name` + `event_id` as one pair, and a
+ * session can never also be a `Purchase` for a different event name.
+ */
+export function initiateCheckoutEventId(checkoutSessionId: string): string {
+  return checkoutSessionId
+}
+
+/**
  * A free trial's id, anchored to the *checkout session* (SHO-635).
  *
  * The browser reaches the success page with `session_id` and the server sees
@@ -71,6 +85,28 @@ export function trialEventId(checkoutSessionId: string): string {
  */
 export function activatedEventId(userId: string): string {
   return `activated_${userId}`
+}
+
+/**
+ * The server-only `Engaged` custom event's id (SHO-708): one per user, ever.
+ *
+ * `Engaged` is the 5th typed message inside the first 24 hours — the point where
+ * a sign-up has actually started a conversation rather than answered one
+ * message. Anchoring on the user means a retried send, or two turns racing each
+ * other, still dedupe in Meta.
+ */
+export function engagedEventId(userId: string): string {
+  return `engaged_${userId}`
+}
+
+/**
+ * The server-only `Returned` custom event's id (SHO-708): one per user, ever.
+ *
+ * `Returned` is a typed message 20h–7d after sign-up — someone who came back on
+ * their own the next day, which on the ad account converts ~6× the base rate.
+ */
+export function returnedEventId(userId: string): string {
+  return `returned_${userId}`
 }
 
 /**

@@ -622,6 +622,7 @@ describe('checkoutAttributionMetadata', () => {
     utmSource: 'meta',
     utmCampaign: 'fun-b',
     utmContent: 'adstudio_static_04',
+    utmTerm: 'visual',
     sourceTag: 'facebook-ads',
   }
 
@@ -635,10 +636,12 @@ describe('checkoutAttributionMetadata', () => {
       utmSource: 'meta',
       utmCampaign: 'fun-b',
       utmContent: 'adstudio_static_04',
+      utmTerm: 'visual',
       sourceTag: 'facebook-ads',
     })
     expect((findUnique.mock.calls[0]![0] as any).where).toEqual({ userId: 'user-1' })
     expect((findUnique.mock.calls[0]![0] as any).select.utmContent).toBe(true)
+    expect((findUnique.mock.calls[0]![0] as any).select.utmTerm).toBe(true)
   })
 
   test('a tag that is not a funnel has no `funnel` key', async () => {

@@ -26,30 +26,46 @@ import { deriveProjectRuntimeToken } from '../lib/project-runtime-token'
 export async function flushGitSync(
   projectId: string,
   opts: {
-    tags?: Array<{ name: string; message?: string; force?: boolean }>
+    tags?: Array<{ name: string; message?: string; force?: boolean; ref?: string }>
     deleteTags?: string[]
+    /** Also write the S3 project archive from the pod's live workspace. */
+    snapshotArchive?: boolean
   } = {},
-): Promise<{ sha: string | null } | null> {
+): Promise<{ sha: string | null; archive?: { written: boolean; bytes: number; reason?: string } | null } | null> {
   const { gitFlushMs } = publishStepTimeouts()
   try {
-    const { getProjectPodUrl } = await import('../lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    const response = await fetch(`${podUrl}/agent/git-flush`, {
-      method: 'POST',
-      headers: {
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
-        'content-type': 'application/json',
+    const { getProjectPodTarget } = await import('../lib/knative-project-manager')
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const response = await runtimeFetch({
+      logTag: 'publish/git-flush',
+      init: {
+        method: 'POST',
+        headers: {
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          tags: opts.tags,
+          deleteTags: opts.deleteTags,
+          ...(opts.snapshotArchive ? { snapshotArchive: true } : {}),
+        }),
+        signal: AbortSignal.timeout(gitFlushMs),
       },
-      body: JSON.stringify({ tags: opts.tags, deleteTags: opts.deleteTags }),
-      signal: AbortSignal.timeout(gitFlushMs),
+      resolve: async () => {
+        const resolved = await getProjectPodTarget(projectId)
+        return { url: `${resolved.url}/agent/git-flush`, runtimeKey: resolved.runtimeKey }
+      },
     })
     if (!response.ok) {
       console.warn(`[Publish] git-flush returned ${response.status} for ${projectId} (continuing)`)
       return null
     }
-    const result = (await response.json().catch(() => ({}))) as { sha?: string }
+    const result = (await response.json().catch(() => ({}))) as {
+      sha?: string
+      archive?: { written: boolean; bytes: number; reason?: string }
+    }
     console.log(`[Publish] git-flush for ${projectId}:`, result)
-    return { sha: result.sha ?? null }
+    return { sha: result.sha ?? null, archive: result.archive ?? null }
   } catch (err: any) {
     console.warn(`[Publish] git-flush failed for ${projectId} (continuing):`, err?.message ?? err)
     return null
@@ -63,4 +79,35 @@ export async function flushGitSync(
  */
 export async function deletePublishPointer(projectId: string, subdomain: string): Promise<void> {
   await flushGitSync(projectId, { deleteTags: [`published/${subdomain}`] })
+}
+
+/**
+ * Move `published/<subdomain>` back to the commit that was live before a publish
+ * that tagged it and then failed to roll.
+ *
+ * A publish has to tag BEFORE the revision rolls (SHO-707 §A), because the pod
+ * the roll creates checks the pointer out on boot. That makes the pointer a
+ * promise about a deploy that has not happened yet, so a failure has to put it
+ * back — otherwise a pod restarting after a refused publish would boot a commit
+ * nothing ever deployed. `previousSha === null` (a first publish) deletes it.
+ */
+export async function restorePublishPointer(
+  projectId: string,
+  subdomain: string,
+  previousSha: string | null,
+): Promise<void> {
+  if (!previousSha) {
+    await flushGitSync(projectId, { deleteTags: [`published/${subdomain}`] })
+    return
+  }
+  await flushGitSync(projectId, {
+    tags: [
+      {
+        name: `published/${subdomain}`,
+        message: `Live: ${subdomain} (publish failed, restored)`,
+        force: true,
+        ref: previousSha,
+      },
+    ],
+  })
 }

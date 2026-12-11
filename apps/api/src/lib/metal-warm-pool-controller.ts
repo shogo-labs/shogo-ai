@@ -26,6 +26,7 @@
 import { trace, SpanStatusCode, metrics } from '@opentelemetry/api'
 import { buildProjectEnv, buildPublishedProjectEnv } from './runtime/build-project-env'
 import { buildWorkspaceEnv } from './runtime/build-workspace-env'
+import { workspaceRuntimeKey, publishedRuntimeKey } from './runtime-key'
 import { workspaceRuntimeMembers } from './runtime/workspace-runtime-members'
 import {
   getMetalPlacementRegistry,
@@ -47,23 +48,12 @@ import {
 } from './workspace-compute-budget'
 
 /**
- * The controller keys every runtime by an opaque string. A dev/preview runtime
- * uses the bare `projectId`; a LIVE published site uses a distinct
- * `published:{projectId}` key so its always-on, published-mode microVM never
- * collides with the same project's editing VM (different env, different
- * snapshot). Keep this the single source of the convention.
+ * The controller keys every runtime by an opaque string — see `runtime-key.ts`,
+ * which is the single source of the convention (the API's proxied calls name
+ * runtimes with the same keys, SHO-699). Re-exported so every existing importer
+ * keeps working.
  */
-export function publishedRuntimeKey(projectId: string): string {
-  return `published:${projectId}`
-}
-
-/**
- * Workspace-session runtimes are keyed by workspace. Project canvases instead
- * get an anchored merged-root runtime, isolated by their anchor project.
- */
-export function workspaceRuntimeKey(workspaceId: string, anchorProjectId?: string): string {
-  return anchorProjectId ? `ws:proj:${anchorProjectId}` : `ws:${workspaceId}`
-}
+export { workspaceRuntimeKey, publishedRuntimeKey }
 
 /**
  * Parse a Kubernetes-style storage quantity into MiB, for the workspace-drive
@@ -712,6 +702,12 @@ export interface MetalHostDrainReport {
 
 interface AssignResult {
   url: string
+  /**
+   * The identity the URL serves, echoed by an agent on the SHO-699 release. A
+   * key that differs from the one we asked for is a misroute: the URL is refused
+   * and never cached.
+   */
+  runtimeKey?: string
   mode?: 'assigned' | 'resumed' | 'prewarmed'
   /** Set with `mode:'prewarmed'`: the staged snapshot already held for this runtime. */
   stagedSnapshotIdentity?: string
@@ -2120,7 +2116,10 @@ export class MetalWarmPoolController {
     return Promise.all(
       keys.map(async (key): Promise<ResizeOutcome> => {
         const host = await this.hostForProject(key)
-        if (!host) return { key }
+        // Not live anywhere: nothing to grow now. Say so explicitly rather than
+        // returning a bare key that reads as success — the size is saved and the
+        // next open applies it (SHO-701).
+        if (!host) return { key, pending: 'next_open' }
         try {
           const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/resize`, {
             method: 'POST',
@@ -2137,8 +2136,14 @@ export class MetalWarmPoolController {
             return { key, error: body?.error ?? `host answered ${res.status}` }
           }
           // The host reports the drive grow result per key; 'unsupported' means
-          // the live VM never saw the new size (SHO-401).
-          return { key, ...(body?.disk !== undefined ? { disk: body.disk } : {}) }
+          // this host cannot grow drives live (drives off, or a guest without
+          // the endpoint), and `diskError` is a grow that failed — the guest did
+          // not grow, or the drive file was missing (SHO-401, SHO-701).
+          return {
+            key,
+            ...(body?.disk !== undefined ? { disk: body.disk } : {}),
+            ...(body?.applied?.diskError ? { error: body.applied.diskError } : {}),
+          }
         } catch (err: any) {
           const message = err?.message ?? String(err)
           console.warn(`[MetalPool] resize ${key} on ${host.hostId} failed: ${message}`)
@@ -2160,7 +2165,8 @@ export class MetalWarmPoolController {
     const key = workspaceRuntimeKey(workspaceId)
     const workspaceDriveMiB = diskStringToMiB(resources.disk)
     const host = await this.hostForProject(key)
-    if (!host) return [{ key }]
+    // Not live: saved, applied on the next open (SHO-701).
+    if (!host) return [{ key, pending: 'next_open' }]
     try {
       const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/resize`, {
         method: 'POST',
@@ -2173,7 +2179,13 @@ export class MetalWarmPoolController {
       })
       const body: any = await res.json().catch(() => ({}))
       if (!res.ok) return [{ key, error: body?.error ?? `host answered ${res.status}` }]
-      return [{ key, ...(body?.disk !== undefined ? { disk: body.disk } : {}) }]
+      return [
+        {
+          key,
+          ...(body?.disk !== undefined ? { disk: body.disk } : {}),
+          ...(body?.applied?.diskError ? { error: body.applied.diskError } : {}),
+        },
+      ]
     } catch (err: any) {
       const message = err?.message ?? String(err)
       console.warn(`[MetalPool] resize ${key} on ${host.hostId} failed: ${message}`)
@@ -2462,6 +2474,14 @@ export class MetalWarmPoolController {
     const body = (await res.json()) as AssignResult
     if (body?.mode === 'prewarmed') throw new RuntimePrewarmedError(projectId, body.stagedSnapshotIdentity)
     if (!body?.url) throw new Error('metal /assign returned no url')
+    // A host that hands back a URL naming another runtime is misrouting us
+    // (SHO-699). Refuse it here, before it can be cached or proxied: older
+    // agents send no `runtimeKey`, and the runtime's own 421 is the guard then.
+    if (body.runtimeKey && body.runtimeKey !== projectId) {
+      throw new Error(
+        `metal /assign for ${projectId} returned a URL for ${body.runtimeKey} — refusing the placement`,
+      )
+    }
     return body
   }
 

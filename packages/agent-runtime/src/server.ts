@@ -64,7 +64,12 @@ import {
   writePoolPreseedManifest,
 } from './workspace-pool-adopt'
 import { LiveTurnGate } from './live-turn-wait'
-import { handleWorkspaceDriveOp, readWorkspaceDriveUsage, type DriveOp } from './workspace-drive'
+import {
+  handleWorkspaceDriveOp,
+  readWorkspaceDriveUsage,
+  startWorkspaceDriveAutoGrowSampler,
+  type DriveOp,
+} from './workspace-drive'
 import type { TurnOrigin } from './gateway'
 import type { Context } from 'hono'
 import {
@@ -272,6 +277,8 @@ import { maxRequestBodyBytes } from './request-body-limit'
 import { buildIdeContext, buildReferencedContext } from './reference-context'
 import { maybeRunInteractive } from './interactive/entry'
 import { evaluateServerBacked } from './published-detect'
+import { readStaticBuildConfig } from './static-build'
+import { proxyCustomServer } from './custom-server-proxy'
 
 // Interactive CLI mode. When this binary is invoked as `agent-runtime
 // interactive` (or with SHOGO_INTERACTIVE=1) it runs the in-process REPL and
@@ -3042,7 +3049,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // Preview Manager (app mode — lazy init)
 // ---------------------------------------------------------------------------
 
-import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { PreviewManager, publishedBootPlan, publishedSourcePlan } from './preview-manager'
 import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
@@ -6221,15 +6228,62 @@ async function resolveApiProxyTarget(pm: PreviewManager): Promise<ApiProxyTarget
   return { ok: false, status: noServer ? 404 : 503, body }
 }
 
+/**
+ * Bring `pm`'s own server up and forward this request to it — the one path for
+ * every route a `custom` project declares (`/signin`, `/share/*`, `/api/*`).
+ * Redirects are not followed and the project's response headers go through
+ * untouched, so an SSO `Location` and a sign-in `Set-Cookie` reach the browser.
+ */
+async function proxyDeclaredCustomServerRoute(c: Context, pm: PreviewManager, path: string): Promise<Response> {
+  const target = await resolveApiProxyTarget(pm)
+  if (!target.ok) return c.json(target.body, target.status)
+  const url = new URL(c.req.url)
+  return proxyCustomServer({
+    port: target.port,
+    path,
+    search: url.search,
+    method: c.req.method,
+    headers: c.req.raw.headers,
+    body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : null,
+  })
+}
+
+/**
+ * The project whose own server owns `pathname`, or null when the path is
+ * static. `/p/<id>/…` strips the prefix and matches the member project; any
+ * other path is the root (anchor) project's.
+ */
+function customServerRouteTarget(pathname: string): { pm: PreviewManager; path: string } | null {
+  const parsed = parseWorkspacePreviewPath(pathname)
+  if (parsed) {
+    const pm = getWorkspacePreviewManager(parsed.projectId)
+    if (!pm) return null
+    return pm.matchesCustomServerRoute(parsed.rest) ? { pm, path: parsed.rest } : null
+  }
+  const pm = getRootPreviewManager()
+  return pm.matchesCustomServerRoute(pathname) ? { pm, path: pathname } : null
+}
+
 app.all('/api/*', async (c) => {
   // Must match `/preview/status` and the root static serve: in workspace mode
   // the anchor's manager owns the sidecar; the root-rooted one never starts.
   const pm = getRootPreviewManager()
+  const url = new URL(c.req.url)
+
+  // A `custom`-stack project runs its OWN server, and only the routes it
+  // declares reach it (`shogo.preview.json`). `/api/*` it did not declare is
+  // the same 404 a static project gets, not a proxy to a server whose router
+  // has never heard of it.
+  if (pm.hasCustomServer) {
+    if (!pm.matchesCustomServerRoute(url.pathname)) {
+      return c.json({ error: 'No API server for this project', phase: 'none' }, 404)
+    }
+    return proxyDeclaredCustomServerRoute(c, pm, url.pathname)
+  }
 
   const target = await resolveApiProxyTarget(pm)
   if (!target.ok) return c.json(target.body, target.status)
 
-  const url = new URL(c.req.url)
   const { port } = target
   const upstream = `http://127.0.0.1:${port}${url.pathname}${url.search}`
 
@@ -6362,13 +6416,23 @@ app.get('/agent/ports/listening', async (c) => {
     const pm = getWorkspacePreviewManager(projectId)
     if (!pm) return projectNotAttached(c, projectId)
 
+    const url = new URL(c.req.url)
+    const parsed = parseWorkspacePreviewPath(url.pathname)
+    const sidecarPath = parsed ? parsed.rest : '/'
+
+    // Same rule as the root proxy: a custom project's own server only answers
+    // the routes it declared.
+    if (pm.hasCustomServer) {
+      if (!pm.matchesCustomServerRoute(sidecarPath)) {
+        return c.json({ error: 'No API server for this project', phase: 'none' }, 404)
+      }
+      return proxyDeclaredCustomServerRoute(c, pm, sidecarPath)
+    }
+
     const target = await resolveApiProxyTarget(pm)
     if (!target.ok) return c.json(target.body, target.status)
 
-    const url = new URL(c.req.url)
     const { port } = target
-    const parsed = parseWorkspacePreviewPath(url.pathname)
-    const sidecarPath = parsed ? parsed.rest : '/'
     const upstream = `http://127.0.0.1:${port}${sidecarPath}${url.search}`
     try {
       const res = await fetch(upstream, {
@@ -6385,6 +6449,17 @@ app.get('/agent/ports/listening', async (c) => {
     }
   })
 
+  // A `custom` project's OWN server answers the routes it declares, on any
+  // method and any path (`/signin`, `/signout`, `/share/*`, `/ingest/*`) — for
+  // the root project and, with the `/p/<id>` prefix stripped, a member one.
+  // Everything else falls through to the static serve below, so a path that is
+  // not declared never costs a sidecar round-trip.
+  app.all('*', async (c, next) => {
+    const target = customServerRouteTarget(new URL(c.req.url).pathname)
+    if (!target) return next()
+    return proxyDeclaredCustomServerRoute(c, target.pm, target.path)
+  })
+
   // Canonicalise the bare project root to the trailing-slash form so the
   // browser resolves relative URLs against `/p/<id>/` (and `/p/:projectId/*`
   // matches). Vite builds use absolute `--base` asset URLs regardless, but
@@ -6397,7 +6472,7 @@ app.get('/agent/ports/listening', async (c) => {
     const projectId = c.req.param('projectId')
     if (!IS_WORKSPACE_RUNTIME) {
       const urlPath = new URL(c.req.url).pathname
-      return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
+      return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight(), undefined, getRootPreviewManager().staticNotFoundDocument)) ?? markedNotFound()
     }
     if (!getWorkspacePreviewManager(projectId)) return projectNotAttached(c, projectId)
     return c.redirect(`/p/${projectId}/`)
@@ -6415,7 +6490,7 @@ app.get('/agent/ports/listening', async (c) => {
     if (!pm) return projectNotAttached(c, parsed.projectId)
     const distDir = join(WORKSPACE_DIR, parsed.projectId, 'dist')
     const inFlight = BUILDING_PHASES.has(pm.phase)
-    return (await serveDist(c, distDir, parsed.rest, inFlight, parsed.projectId)) ?? markedNotFound()
+    return (await serveDist(c, distDir, parsed.rest, inFlight, parsed.projectId, pm.staticNotFoundDocument)) ?? markedNotFound()
   })
 }
 
@@ -6831,10 +6906,13 @@ app.get('/agent/schema-fingerprint', (c) => {
  * between a static publish (Object Storage only) and a server-backed publish
  * (a running `server.tsx` pod fronting `/api/*`).
  *
- * Heuristic — an app is server-backed when EITHER:
+ * Heuristic — an app is server-backed when ANY of:
  *   - `prisma/schema.prisma` declares at least one `model` (it has a DB the
  *     app reads/writes at runtime), OR
- *   - `custom-routes.ts` registers any route (`app.get/post/put/...`).
+ *   - `custom-routes.ts` registers any route (`app.get/post/put/...`), OR
+ *   - a `custom`-stack project declares its own `server` in
+ *     `shogo.preview.json` (it answers the routes it lists next to the static
+ *     build, in the preview and when published).
  *
  * `server.tsx` alone is NOT a signal: the template always ships one, so a
  * purely-static app (no models, no custom routes) stays on the static path.
@@ -6852,10 +6930,14 @@ app.get('/agent/server-info', (c) => {
       return null
     }
   }
+  const previewConfig = readStaticBuildConfig(projectDir)
+  const staticServer = previewConfig && !('error' in previewConfig) ? previewConfig.server ?? null : null
   const result = evaluateServerBacked({
     schemaSource: readIfExists(join('prisma', 'schema.prisma')),
     customRoutesSource: readIfExists('custom-routes.ts'),
     hasServerFile: existsSync(join(projectDir, 'server.tsx')),
+    staticServer,
+    hasNotFoundPage: existsSync(join(projectDir, 'dist', '404.html')),
   })
   return c.json(result)
 })
@@ -6992,6 +7074,12 @@ app.post('/agent/published-schema', async (c) => {
  * picks the tag up on its next read-hydrate. Also flushes the S3 large-file
  * offload first so the durable repo stays source-only. No-op (flushed=false)
  * when git sync isn't active for this pod (e.g. legacy `s3` mode).
+ *
+ * `snapshotArchive: true` additionally writes the S3 project archive from the
+ * live workspace in the same round trip (see `S3Sync.uploadProjectArchiveNow`).
+ * A publish asks for it so BOTH hydrate paths a published pod can take — the
+ * `published/<subdomain>` tag and the S3 fallback — are current before the
+ * revision rolls (SHO-707 §A).
  */
 app.post('/agent/git-flush', async (c) => {
   if (!gitSyncInstance) {
@@ -7003,8 +7091,9 @@ app.post('/agent/git-flush', async (c) => {
   // on subdomain change / unpublish).
   let tag: string | undefined
   let tagMessage: string | undefined
-  let tags: Array<{ name: string; message?: string; force?: boolean }> = []
+  let tags: Array<{ name: string; message?: string; force?: boolean; ref?: string }> = []
   let deleteTags: string[] = []
+  let snapshotArchive = false
   try {
     const body = await c.req.json().catch(() => ({}))
     tag = typeof body?.tag === 'string' ? body.tag : undefined
@@ -7016,11 +7105,13 @@ app.post('/agent/git-flush', async (c) => {
           name: t.name as string,
           message: typeof t.message === 'string' ? t.message : undefined,
           force: t.force === true,
+          ...(typeof t.ref === 'string' && t.ref ? { ref: t.ref as string } : {}),
         }))
     }
     if (Array.isArray(body?.deleteTags)) {
       deleteTags = body.deleteTags.filter((t: any) => typeof t === 'string')
     }
+    snapshotArchive = body?.snapshotArchive === true
   } catch {
     /* no body */
   }
@@ -7045,7 +7136,11 @@ app.post('/agent/git-flush', async (c) => {
     }
     let taggedSha: string | null = null
     for (const t of tags) {
-      taggedSha = await createTagLocal(WORKSPACE_DIR, t.name, { message: t.message, force: t.force })
+      taggedSha = await createTagLocal(WORKSPACE_DIR, t.name, {
+        message: t.message,
+        force: t.force,
+        ...(t.ref ? { ref: t.ref } : {}),
+      })
       didTagOp = true
     }
     if (didTagOp) {
@@ -7054,8 +7149,30 @@ app.post('/agent/git-flush', async (c) => {
       await persistDurableRepo()
     }
 
+    // The S3 project archive is the published pod's fallback hydrate path, so a
+    // publish asks for a snapshot here — in the same round trip as the tag —
+    // rather than leaving the archive at the editing session's last evict
+    // (SHO-707 §A). `written:false` with a `reason` is reported, not swallowed.
+    let archive: { written: boolean; bytes: number; reason?: string } | null = null
+    if (snapshotArchive) {
+      archive = s3SyncInstance
+        ? await s3SyncInstance.uploadProjectArchiveNow()
+        : { written: false, bytes: 0, reason: 'no-s3-sync' }
+      console.log(
+        `[agent-runtime] git-flush: project archive snapshot ${archive.written ? 'written' : `NOT written (${archive.reason})`}` +
+          ` (${archive.bytes} bytes)`,
+      )
+    }
+
     const sha = taggedSha ?? (await getHeadSha(WORKSPACE_DIR))
-    return c.json({ ok: true, flushed: true, sha, tag: tag ?? null, tags: tags.map((t) => t.name) })
+    return c.json({
+      ok: true,
+      flushed: true,
+      sha,
+      tag: tag ?? null,
+      tags: tags.map((t) => t.name),
+      ...(archive ? { archive } : {}),
+    })
   } catch (err: any) {
     console.error('[agent-runtime] /agent/git-flush failed:', err?.message ?? err)
     return c.json({ ok: false, error: err?.message ?? 'git-flush failed' }, 500)
@@ -7211,12 +7328,14 @@ function serveDist(
   requestPath: string,
   buildInFlight: boolean,
   projectId?: string,
+  notFoundDocument?: string | null,
 ): Promise<Response | null> {
   return serveDistResponse(
     {
       distDir,
       requestPath,
       buildInFlight,
+      notFoundDocument: notFoundDocument ?? null,
       method: c.req.method,
       range: c.req.header('range'),
       ifNoneMatch: c.req.header('if-none-match'),
@@ -7293,7 +7412,9 @@ app.get('*', async (c) => {
     return markedNotFound()
   }
 
-  return (await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight())) ?? markedNotFound()
+  return (
+    await serveDist(c, getDistDir(), urlPath, isBuildLikelyInFlight(), undefined, getRootPreviewManager().staticNotFoundDocument)
+  ) ?? markedNotFound()
 })
 
 // =============================================================================
@@ -8168,21 +8289,34 @@ async function initializePublished(): Promise<void> {
     //    published source is immutable for the life of the pod.
     let hydrated = false
     let hydratedFromGit = false
+    let gitError: string | null = null
     const repoCfg = repoStoreConfigFromEnv()
     if (repoCfg) {
       try {
         const res = await restoreRepoFromStore(WORKSPACE_DIR, repoCfg)
         hydrated = res.restored
-        if (hydrated) {
-          hydratedFromGit = true
-          await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
-          logTiming('Published mode: source restored from git repo store')
-        }
+        hydratedFromGit = hydrated
       } catch (err: any) {
-        console.error('[agent-runtime] Published mode: git restore failed:', err?.message ?? err)
+        gitError = err?.message ?? String(err)
+        console.error('[agent-runtime] Published mode: git restore failed:', gitError)
       }
     }
-    if (!hydrated && (process.env.S3_WORKSPACES_BUCKET || process.env.S3_BUCKET)) {
+    // The git path is authoritative; the archive is a fallback whose reason is
+    // logged, never silent (SHO-707 §A). The publish writes both before the
+    // revision rolls, so either path serves the commit this pod was rolled for.
+    const sourcePlan = publishedSourcePlan({
+      subdomain: PUBLISHED_SUBDOMAIN,
+      fromImage: false,
+      repoConfigured: repoCfg != null,
+      repoRestored: hydrated,
+      gitError,
+      archiveAvailable: !!(process.env.S3_WORKSPACES_BUCKET || process.env.S3_BUCKET),
+    })
+    if (sourcePlan.hydrate === 'git') {
+      await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
+      logTiming('Published mode: source restored from git repo store')
+    } else if (sourcePlan.hydrate === 's3') {
+      if (sourcePlan.warning) console.warn(sourcePlan.warning)
       try {
         const sync = createS3SyncForProject(WORKSPACE_DIR, process.env.PROJECT_ID || '', {
           watchEnabled: false,
@@ -8197,6 +8331,8 @@ async function initializePublished(): Promise<void> {
       } catch (err: any) {
         console.error('[agent-runtime] Published mode: S3 restore failed:', err?.message ?? err)
       }
+    } else if (sourcePlan.warning) {
+      console.error(sourcePlan.warning)
     }
     if (hydratedFromGit && boot.materializeLfs) {
       // Smudge is skipped in the pod image, so the git path leaves every
@@ -8211,7 +8347,7 @@ async function initializePublished(): Promise<void> {
       })
       await lfsSync?.materializeLfsObjects()
     }
-    if (!hydrated) {
+    if (!hydrated && sourcePlan.hydrate !== 'none') {
       console.error('[agent-runtime] Published mode: NO source hydrated — the published app will not serve correctly')
     }
   } else {
@@ -8560,6 +8696,11 @@ if (process.env.SHOGO_PERF_LOG === '1') {
 // `.tmp` hygiene (SHO-607): prune stale agent worktrees off the readiness
 // path — first sweep 10 min after boot, then every 6 h, only while idle.
 if (!IS_PUBLISHED_MODE) scheduleTmpHygiene()
+
+// Disk auto-grow (SHO-697): a workspace drive at 90% full asks the API to grow
+// it. Metal guests only — every other substrate has no separate drive and the
+// sampler returns without sampling.
+if (!IS_PUBLISHED_MODE) startWorkspaceDriveAutoGrowSampler()
 
 export default {
   port: PORT,

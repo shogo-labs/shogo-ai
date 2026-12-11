@@ -91,6 +91,10 @@ import {
 } from "../../lib/api";
 import { useUsageLogCsvUrl } from "../../lib/usage-log-csv";
 import {
+  WorkspaceDeletionBillingNotice,
+  workspaceDeletionConfirmLabel,
+} from "../../components/settings/workspace-deletion-billing";
+import {
   workspaceDeleteErrorMessage,
   workspaceErrorMessage,
 } from "../../lib/workspace-errors";
@@ -99,6 +103,8 @@ import {
   formatUsd,
   getWindowDisplays,
   getUsageLimitNotice,
+  overageBlockedMessage,
+  OVERAGE_PREPAY_MESSAGE,
   PLAN_PRICING,
 } from "../../lib/billing-config";
 import { usePlatformConfig } from "../../lib/platform-config";
@@ -1026,6 +1032,7 @@ const WorkspaceSettingsTab = observer(function WorkspaceSettingsTab() {
               workspace "{currentWorkspace?.name}"
               {localMode ? " and the project files listed below." : "."}
             </Text>
+            <WorkspaceDeletionBillingNotice billing={deletePreview?.billing} />
             {isLoadingPreview && (
               <Text className="text-xs text-muted-foreground">
                 Checking what will be removed…
@@ -1105,7 +1112,7 @@ const WorkspaceSettingsTab = observer(function WorkspaceSettingsTab() {
                 onPress={handleDeleteWorkspace}
                 disabled={!isDeleteConfirmed || isDeleting}
               >
-                {isDeleting ? "Deleting..." : "Delete workspace"}
+                {isDeleting ? "Deleting..." : workspaceDeletionConfirmLabel(deletePreview?.billing)}
               </Button>
             </View>
           </Pressable>
@@ -3251,7 +3258,9 @@ function BillingTab() {
       ? {
           enabled: effectiveBalance.overageEnabled,
           active: effectiveBalance.overageActive,
+          reason: effectiveBalance.overageBlockedReason,
           accumulatedUsd: effectiveBalance.overageAccumulatedUsd,
+          prepayRequired: effectiveBalance.overagePrepayRequired,
         }
       : undefined,
     countdown: billingWindowDisplays.weekly.atLimit
@@ -3259,10 +3268,19 @@ function BillingTab() {
       : billingWindowDisplays.fiveHour.countdown,
   });
   // Surface the expired-entitlement state even before a window is exhausted,
-  // so the user isn't only told about it once they hit the wall.
+  // so the user isn't only told about it once they hit the wall. A reported
+  // reason (SHO-694) means the plan is paid but cannot be billed for overage
+  // yet; no reason means the entitlement itself lapsed.
   const overageEntitlementExpired =
     !!effectiveBalance?.overageEnabled &&
     effectiveBalance.overageActive === false;
+  const overageBlockedText = effectiveBalance?.overageBlockedReason
+    ? overageBlockedMessage(effectiveBalance.overageBlockedReason)
+    : null;
+  // The first block is still prepaid (SHO-694 §E): say the $25 charge is
+  // coming before the user goes past their limits, not after it lands.
+  const overagePrepayRequired =
+    !!effectiveBalance?.overagePrepayRequired && !overageBlockedText;
 
   useEffect(() => {
     if (!workspace?.id) return;
@@ -3406,10 +3424,17 @@ function BillingTab() {
             ) : null}
             {!billingUsageLimitNotice && overageEntitlementExpired && (
               <Text className="text-xs text-foreground font-medium">
-                Your on-demand billing entitlement has expired. Reactivate your
-                subscription or license to keep using on-demand usage.
+                {overageBlockedText ??
+                  "Your on-demand billing entitlement has expired. Reactivate your subscription or license to keep using on-demand usage."}
               </Text>
             )}
+            {!billingUsageLimitNotice &&
+              !overageEntitlementExpired &&
+              overagePrepayRequired && (
+                <Text className="text-xs text-muted-foreground">
+                  {OVERAGE_PREPAY_MESSAGE}
+                </Text>
+              )}
             {Platform.OS !== "ios" &&
               !billingUsageLimitNotice &&
               effectiveBalance?.overageEnabled &&
@@ -3526,6 +3551,8 @@ function BillingTab() {
         <SetSpendLimitDialog
           visible={spendLimitOpen}
           onClose={() => setSpendLimitOpen(false)}
+          blockedMessage={overageBlockedText}
+          prepayMessage={overagePrepayRequired ? OVERAGE_PREPAY_MESSAGE : null}
           workspaceId={workspace.id}
           currentLimitUsd={effectiveBalance?.overageHardLimitUsd ?? null}
           accumulatedUsageUsd={effectiveBalance?.overageAccumulatedUsd ?? 0}

@@ -2,18 +2,13 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { Platform } from 'react-native'
 import { PLAN_PRICING } from './billing-config'
-import { signupEventId, trialEventId } from '@shogo/shared-app/conversion-events'
+import { initiateCheckoutEventId, signupEventId, trialEventId } from '@shogo/shared-app/conversion-events'
 
 declare global {
   interface Window {
     fbq?: (...args: unknown[]) => void
     gtag?: (...args: unknown[]) => void
   }
-}
-
-let eventCounter = 0
-function generateEventId(prefix: string) {
-  return `${prefix}_${Date.now()}_${++eventCounter}`
 }
 
 function isWeb() {
@@ -44,6 +39,34 @@ export function trackSignUp(method: 'email' | 'google' | 'apple', userId: string
   }, { eventID: signupEventId(userId) })
 
   gtag('event', 'sign_up', { method })
+}
+
+/** An account this young was created by the sign-in that just finished. */
+export const NEW_ACCOUNT_WINDOW_MS = 60_000
+
+export function isNewAccount(createdAt: string | Date | null | undefined, now = Date.now()): boolean {
+  if (!createdAt) return false
+  const created = new Date(createdAt).getTime()
+  return Number.isFinite(created) && now - created < NEW_ACCOUNT_WINDOW_MS
+}
+
+/**
+ * The email-code sign-in creates the account when the address is new, so the
+ * tab the person is on says nothing about whether they signed up. Ad traffic
+ * lands on the Sign up tab, and judging by the tab reported every returning
+ * user there as a CompleteRegistration — without a user id, so Meta could not
+ * dedupe it against the server's `signup_<userId>` either.
+ */
+export function trackEmailCodeAuth(
+  user: { id: string; createdAt?: string | Date | null } | null,
+  now = Date.now(),
+): 'signup' | 'login' {
+  if (user && isNewAccount(user.createdAt, now)) {
+    trackSignUp('email', user.id)
+    return 'signup'
+  }
+  trackLogin('email')
+  return 'login'
 }
 
 /**
@@ -77,15 +100,25 @@ export function lookupPlanValue(
   return unit * safeSeats
 }
 
+/**
+ * A Checkout session now exists (SHO-709). Call this only with the `sessionId`
+ * the checkout route returned — never on the plan-button tap, which is
+ * `trackPlanClick`. Firing it at the tap counted 97 "checkouts" in December
+ * against 146 sessions actually opened, and every refused trial inflated it.
+ *
+ * The id is the session id, which is also what the server's Conversions API
+ * `InitiateCheckout` uses, so the two are one conversion in Meta.
+ */
 export function trackInitiateCheckout(params: {
   planId: string
   billingInterval: string
   seats?: number
   value?: number
   workspaceId?: string
+  sessionId: string
 }) {
   const value = params.value ?? lookupPlanValue(params.planId, params.billingInterval, params.seats)
-  const eventId = generateEventId('checkout')
+  const eventId = initiateCheckoutEventId(params.sessionId)
 
   fbq('track', 'InitiateCheckout', {
     content_ids: [params.planId],
@@ -130,6 +163,8 @@ export function trackPurchase(params: {
   currency?: string
   workspaceId?: string
   sessionId?: string
+  /** `metadata.offer` from verify-checkout; the server's Purchase carries it too. */
+  offer?: string | null
 }) {
   const hasChargedValue = params.value != null
   const value = params.value ??
@@ -149,6 +184,7 @@ export function trackPurchase(params: {
       currency,
       value,
       num_items: 1,
+      ...(params.offer ? { offer: params.offer } : {}),
     }, { eventID: eventId })
   }
 
@@ -221,7 +257,7 @@ export function trackBillingView(params: {
  */
 export function trackPlanClick(params: {
   planId: string
-  action: 'checkout' | 'trial' | 'change' | 'contact'
+  action: 'checkout' | 'trial' | 'offer' | 'change' | 'contact'
   billingInterval?: string
   seats?: number
   workspaceId?: string

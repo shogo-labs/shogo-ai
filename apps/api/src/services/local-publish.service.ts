@@ -202,9 +202,17 @@ function cloudError(
 /** Ask the project's local runtime whether its published app needs a server. */
 async function isServerBacked(projectId: string, runtimeUrl: string, token: string, f: typeof fetch): Promise<boolean> {
   try {
-    const res = await f(`${runtimeUrl}/agent/server-info?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': token },
-      signal: AbortSignal.timeout(LOCAL_PUBLISH_PROBE_TIMEOUT_MS),
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const { projectRuntimeKey } = await import('../lib/runtime-key')
+    const res = await runtimeFetch({
+      logTag: 'local-publish/server-info',
+      runtimeKey: projectRuntimeKey(projectId),
+      fetchImpl: f,
+      init: {
+        headers: { 'x-runtime-token': token },
+        signal: AbortSignal.timeout(LOCAL_PUBLISH_PROBE_TIMEOUT_MS),
+      },
+      resolve: async () => `${runtimeUrl}/agent/server-info?projectId=${encodeURIComponent(projectId)}`,
     })
     if (!res.ok) return false
     const info = (await res.json().catch(() => null)) as { serverBacked?: boolean } | null
@@ -236,8 +244,8 @@ async function buildBundle(
       status: 400,
       code: 'server_backed_requires_cloud_project',
       message:
-        'This app has a server (server.tsx / custom-routes.ts), which the desktop cannot host on a subdomain. ' +
-        'Sync the project to Shogo Cloud and publish it from there.',
+        'This app has a server (server.tsx, custom-routes.ts, or a "server" block in shogo.preview.json), ' +
+        'which the desktop cannot host on a subdomain. Sync the project to Shogo Cloud and publish it from there.',
     }
   }
 
@@ -245,10 +253,18 @@ async function buildBundle(
 
   let build: Response
   try {
-    build = await deps.fetch(`${runtimeUrl}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-runtime-token': token },
-      signal: AbortSignal.timeout(LOCAL_PUBLISH_BUILD_TIMEOUT_MS),
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const { projectRuntimeKey } = await import('../lib/runtime-key')
+    build = await runtimeFetch({
+      logTag: 'local-publish/build',
+      runtimeKey: projectRuntimeKey(projectId),
+      fetchImpl: deps.fetch,
+      init: {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-runtime-token': token },
+        signal: AbortSignal.timeout(LOCAL_PUBLISH_BUILD_TIMEOUT_MS),
+      },
+      resolve: async () => `${runtimeUrl}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`,
     })
   } catch (err: any) {
     await setLocalPublishStatus(projectId, 'failed', timedOut(err) ? 'build_timeout' : 'build_failed')
@@ -281,10 +297,16 @@ async function buildBundle(
 
   let dist: Response
   try {
-    dist = await deps.fetch(
-      `${runtimeUrl}/agent/dist-files?projectId=${encodeURIComponent(projectId)}&publish=true`,
-      { headers: { 'x-runtime-token': token }, signal: AbortSignal.timeout(LOCAL_PUBLISH_DOWNLOAD_TIMEOUT_MS) },
-    )
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const { projectRuntimeKey } = await import('../lib/runtime-key')
+    dist = await runtimeFetch({
+      logTag: 'local-publish/dist-files',
+      runtimeKey: projectRuntimeKey(projectId),
+      fetchImpl: deps.fetch,
+      init: { headers: { 'x-runtime-token': token }, signal: AbortSignal.timeout(LOCAL_PUBLISH_DOWNLOAD_TIMEOUT_MS) },
+      resolve: async () =>
+        `${runtimeUrl}/agent/dist-files?projectId=${encodeURIComponent(projectId)}&publish=true`,
+    })
   } catch (err: any) {
     await setLocalPublishStatus(projectId, 'failed', timedOut(err) ? 'download_timeout' : 'download_failed')
     return {

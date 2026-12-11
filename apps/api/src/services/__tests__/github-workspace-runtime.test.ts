@@ -25,7 +25,7 @@ function setup(statuses: number[]) {
     return new Response(JSON.stringify(body), { status })
   }) as any
   const workspace = runtimeGitHubWorkspace('p1', {
-    resolveUrl: async () => `http://vm-${++resolves}`,
+    resolveTarget: async () => ({ url: `http://vm-${++resolves}`, runtimeKey: 'ws:proj:p1' }),
     runtimeToken: async () => 'wrt_v1_ws',
     dropCachedUrl: async (id) => { drops.push(id) },
   })
