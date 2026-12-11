@@ -25,7 +25,8 @@ import { join } from 'node:path'
 
 const src = readFileSync(join(import.meta.dir, '..', 'server.ts'), 'utf8')
 
-const RESOLVERS = /resolveProjectPodUrl\(|getProjectPodUrl\(|new MetalSubstrate\(\)\.getStatus\(|projectChatRoutes\(/
+const RESOLVERS =
+  /resolveProjectPodUrl\(|getProjectPodUrl\(|getProjectPodTarget\(|new MetalSubstrate\(\)\.getStatus\(|projectChatRoutes\(/
 
 function handlerBody(start: string): string {
   const from = src.indexOf(start)

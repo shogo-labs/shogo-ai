@@ -87,14 +87,8 @@ function walk(dir: string): string[] {
   return out
 }
 
-function parse(file: string): ts.SourceFile {
-  return ts.createSourceFile(
-    file,
-    readFileSync(file, 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  )
+function parse(file: string, source: string): ts.SourceFile {
+  return ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 }
 
 /**
@@ -168,97 +162,84 @@ interface Finding {
   detail: string
 }
 
-describe('API→runtime call sites (SHO-699)', () => {
-  test('every runtimeFetch call names the runtime it is addressed to', () => {
-    const offenders: Finding[] = []
-    for (const file of walk(SRC)) {
-      const rel = relative(SRC, file).replace(/\\/g, '/')
-      const sf = parse(file)
-      const visit = (node: ts.Node) => {
-        if (
-          ts.isCallExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          node.expression.text === 'runtimeFetch'
-        ) {
-          const arg = node.arguments[0]
-          if (!arg || !/\bruntimeKey\b/.test(arg.getText(sf))) {
-            offenders.push({
+interface Scan {
+  /** `runtimeFetch` calls that name no runtime. */
+  keyless: Finding[]
+  /** Files passing a literal `runtimeKey: null`, and how many times. */
+  nullKey: Record<string, number>
+  /** Raw fetches of a runtime URL, minus the pinned exceptions. */
+  raw: Finding[]
+  /** Pinned exceptions that were actually used — a stale pin fails. */
+  usedExceptions: string[]
+}
+
+/**
+ * One pass over `apps/api/src`, run once at load: parsing the tree with the
+ * TypeScript compiler costs seconds, and a per-test timeout is five.
+ */
+function scan(): Scan {
+  const out: Scan = { keyless: [], nullKey: {}, raw: [], usedExceptions: [] }
+  const usedExceptions = new Set<string>()
+  for (const file of walk(SRC)) {
+    const rel = relative(SRC, file).replace(/\\/g, '/')
+    const source = readFileSync(file, 'utf8')
+    // A file with no fetch in it needs no tree.
+    if (!source.includes('fetch(') && !source.includes('runtimeFetch')) continue
+    const sf = parse(file, source)
+    const lineOf = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart()).line + 1
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        const callee = node.expression.text
+        const arg = node.arguments[0]
+        const argText = arg?.getText(sf) ?? ''
+        if (callee === 'runtimeFetch') {
+          if (!/\bruntimeKey\b/.test(argText)) {
+            out.keyless.push({
               file: rel,
-              line: sf.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+              line: lineOf(node),
               detail: 'runtimeFetch call names no runtime',
             })
           }
+          if (/\bruntimeKey\s*:\s*null\b/.test(argText)) {
+            out.nullKey[rel] = (out.nullKey[rel] ?? 0) + 1
+          }
+        } else if (callee === 'fetch' && arg && !(rel in ALLOWED_PROBES) && isRuntimeUrl(arg, sf)) {
+          const oneLine = argText.replace(/\s+/g, ' ')
+          if (ALLOWED_RAW.some((e) => e.file === rel && e.match === oneLine)) {
+            usedExceptions.add(`${rel}:${oneLine}`)
+          } else {
+            out.raw.push({ file: rel, line: lineOf(node), detail: oneLine.slice(0, 80) })
+          }
         }
-        ts.forEachChild(node, visit)
       }
-      visit(sf)
+      ts.forEachChild(node, visit)
     }
-    expect(offenders).toEqual([])
+    visit(sf)
+  }
+  out.usedExceptions = [...usedExceptions].sort()
+  return out
+}
+
+const RESULT = scan()
+
+describe('API→runtime call sites (SHO-699)', () => {
+  test('every runtimeFetch call names the runtime it is addressed to', () => {
+    expect(RESULT.keyless).toEqual([])
   })
 
   test('no call site goes unguarded without being listed', () => {
-    const unnamed: Record<string, number> = {}
-    for (const file of walk(SRC)) {
-      const rel = relative(SRC, file).replace(/\\/g, '/')
-      const sf = parse(file)
-      let count = 0
-      const visit = (node: ts.Node) => {
-        if (
-          ts.isCallExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          node.expression.text === 'runtimeFetch'
-        ) {
-          const arg = node.arguments[0]
-          if (arg && /\bruntimeKey\s*:\s*null\b/.test(arg.getText(sf))) count++
-        }
-        ts.forEachChild(node, visit)
-      }
-      visit(sf)
-      if (count > 0) unnamed[rel] = count
-    }
-    expect(unnamed).toEqual(
+    expect(RESULT.nullKey).toEqual(
       Object.fromEntries(Object.entries(ALLOWED_UNNAMED).map(([rel, reason]) => [rel, reason ? 1 : 0])),
     )
   })
 
   test('no raw fetch against a resolved runtime URL outside the documented probes', () => {
-    const offenders: Finding[] = []
-    const usedExceptions = new Set<string>()
-    for (const file of walk(SRC)) {
-      const rel = relative(SRC, file).replace(/\\/g, '/')
-      if (rel in ALLOWED_PROBES) continue
-      const sf = parse(file)
-      const visit = (node: ts.Node) => {
-        if (
-          ts.isCallExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          node.expression.text === 'fetch'
-        ) {
-          const arg = node.arguments[0]
-          if (arg && isRuntimeUrl(arg, sf)) {
-            const argText = arg.getText(sf).replace(/\s+/g, ' ')
-            const exception = ALLOWED_RAW.find((e) => e.file === rel && e.match === argText)
-            if (exception) {
-              usedExceptions.add(`${exception.file}:${exception.match}`)
-              return
-            }
-            offenders.push({
-              file: rel,
-              line: sf.getLineAndCharacterOfPosition(node.getStart()).line + 1,
-              detail: argText.slice(0, 80),
-            })
-          }
-        }
-        ts.forEachChild(node, visit)
-      }
-      visit(sf)
-    }
     // An exception is for a call that exists, not for a hole that might open:
     // a listed site that no longer fetches anything must be re-decided.
-    expect([...usedExceptions].sort()).toEqual(
+    expect(RESULT.usedExceptions).toEqual(
       ALLOWED_RAW.map((e) => `${e.file}:${e.match}`).sort(),
     )
-    expect(offenders).toEqual([])
+    expect(RESULT.raw).toEqual([])
   })
 
   test('every allowlisted probe still only reads a liveness path', () => {
