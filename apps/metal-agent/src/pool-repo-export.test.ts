@@ -298,7 +298,7 @@ describe('fetchRepoExport spools to disk', () => {
       await Bun.sleep(250)
       return new Response('repo-bytes')
     }
-    const cfg = { ...makeCfg(dir), hydrateTimeoutMs: 50, repoExportTimeoutMs: 5_000 } as typeof config
+    const cfg = { ...makeCfg(dir), hydrateTimeoutMs: 50, exportTimeoutMs: 5_000 } as typeof config
     const fakeMgr = { procCount: () => 0, isRunning: () => true } as unknown as FirecrackerVMManager
     const pool = new SpoolPool(fakeMgr, cfg, { kind: 'none' } as unknown as SnapshotStore)
     const a = pool.add('p1', { handle: handle(), repoParentEtag: '"old"' })
@@ -352,5 +352,69 @@ describe('fetchRepoExport spools to disk', () => {
     const fakeMgr = { procCount: () => 0, isRunning: () => true } as unknown as FirecrackerVMManager
     new SpoolPool(fakeMgr, cfg, { kind: 'none' } as unknown as SnapshotStore)
     expect(existsSync(stale)).toBe(false)
+  })
+})
+
+/**
+ * Every guest `/pool/export*` route was billed to the hydrate clock (60 s). Export is fail-closed,
+ * so a workspace whose export missed that clock could never be backed up or rotated — the largest
+ * ones were permanently stuck. Member source and writable state are the two that lose data, so
+ * they get their own cover here; the repo route is covered above.
+ */
+describe('export clock covers every export route', () => {
+  let dir: string
+  let server: ReturnType<typeof Bun.serve>
+  let reply: () => Response | Promise<Response>
+
+  class ExposePool extends MetalWarmPool {
+    callExport(h: FcVmHandle, token?: string, d?: string) {
+      return (MetalWarmPool.prototype as any).fetchExport.call(this, h, token, d)
+    }
+    callDataExport(h: FcVmHandle, token?: string) {
+      return (MetalWarmPool.prototype as any).fetchDataExport.call(this, h, token)
+    }
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'metal-export-clock-'))
+    server = Bun.serve({ port: 0, fetch: () => reply() })
+  })
+  afterEach(() => {
+    server.stop(true)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const handle = () => ({ ...HANDLE, agentUrl: `http://127.0.0.1:${server.port}` })
+  const slowPool = () => {
+    const cfg = { ...makeCfg(dir), hydrateTimeoutMs: 50, exportTimeoutMs: 5_000 } as typeof config
+    const fakeMgr = { procCount: () => 0, isRunning: () => true } as unknown as FirecrackerVMManager
+    return new ExposePool(fakeMgr, cfg, { kind: 'none' } as unknown as SnapshotStore)
+  }
+
+  test('a slow member-source export survives a hydrate-short clock', async () => {
+    reply = async () => {
+      await Bun.sleep(200)
+      return new Response('source-bytes')
+    }
+    const pool = slowPool()
+
+    const body = await pool.callExport(handle(), 'tok', '/app/workspace/p1')
+    expect(body).not.toBeNull()
+    expect(await (body as any).text()).toBe('source-bytes')
+  })
+
+  test('a slow writable-state export survives a hydrate-short clock', async () => {
+    reply = async () => {
+      await Bun.sleep(200)
+      const payload = 'db-bytes'
+      return new Response(payload, { headers: { etag: '"db1"', 'content-length': String(payload.length) } })
+    }
+    const pool = slowPool()
+
+    const res = await pool.callDataExport(handle(), 'tok')
+    expect(res).not.toBe('unchanged')
+    expect(res).not.toBeNull()
+    expect(await (res as any).body.text()).toBe('db-bytes')
+    expect((res as any).tag).toBe('"db1"')
   })
 })
