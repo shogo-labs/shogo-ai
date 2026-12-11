@@ -2225,6 +2225,31 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
         : parseInt(process.env.CHAT_UPSTREAM_FETCH_TIMEOUT_MS || '14400000', 10)
       let lastError: Error | null = null
       let consecutiveConnectionErrors = 0
+      // A runtime that refuses this POST as addressed to someone else gets ONE
+      // fresh address (SHO-699) — not the 30 retries of the same one that turned
+      // a routing fault into "your session has expired".
+      const MAX_MISROUTE_RETRIES = 1
+      let misrouteRetries = 0
+      const {
+        runtimeFetch,
+        isRuntimeMisrouteRefusal,
+        invalidateRuntimeUrlCache,
+        isRuntimeMisroutedError,
+        recordRuntimeMisroute,
+      } = await import('../lib/runtime-fetch')
+      /** Re-resolve the project's runtime, keeping the key that came with the URL. */
+      const refreshProjectTarget = async (logTag: string) => {
+        try {
+          const refreshed = await getProjectTarget(projectId)
+          podUrl = refreshed.url
+          podRuntimeKey = refreshed.runtimeKey ?? null
+        } catch (err: any) {
+          console.warn(
+            `[${logTag}] Could not re-resolve the runtime for ${projectId}:`,
+            err?.message ?? err,
+          )
+        }
+      }
       // Threshold for forcing a runtime restart when the same URL keeps
       // refusing connections (likely the runtime process died but the
       // RuntimeManager hasn't observed it yet via health checks).
@@ -2305,7 +2330,6 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
               // Guarded (SHO-699): the loop below already re-resolves after a
               // transient/connection error, so a misroute is surfaced as a
               // throw and handled there — never as a foreign body.
-              const { runtimeFetch } = await import('../lib/runtime-fetch')
               const r = await runtimeFetch({
                 logTag: 'project-chat',
                 retryOnMisroute: false,
@@ -2330,6 +2354,36 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
 
           // Check for errors
           if (!response.ok) {
+            // "This is not my call" is a routing fault, not an auth failure
+            // (SHO-699). Drop the body unread, forget the cached address, try
+            // ONE fresh target; a second refusal is a retryable 503 — never the
+            // runtime's 401, which the panel shows as an expired session.
+            if (await isRuntimeMisrouteRefusal(response)) {
+              await response.body?.cancel().catch(() => {})
+              console.error(
+                `[ProjectChat] runtime refused ${projectId} as misrouted ` +
+                  `(${response.status}, meant for ${podRuntimeKey ?? 'an unnamed runtime'})`,
+              )
+              recordRuntimeMisroute(podRuntimeKey, `chat_${response.status}`)
+              if (podRuntimeKey) await invalidateRuntimeUrlCache(podRuntimeKey)
+              if (misrouteRetries < MAX_MISROUTE_RETRIES) {
+                misrouteRetries++
+                await refreshProjectTarget('ProjectChatMisroute')
+                continue
+              }
+              chatSpan.setStatus({ code: SpanStatusCode.ERROR, message: "runtime_misrouted" })
+              chatSpan.end()
+              return c.json(
+                {
+                  error: {
+                    code: "runtime_misrouted",
+                    message: "Couldn't reach your agent — retrying",
+                    retryable: true,
+                  },
+                },
+                503 as any,
+              )
+            }
             const errorText = await response.text()
             console.error(`[ProjectChat] Pod returned error: ${response.status} ${errorText}`)
 
@@ -2602,6 +2656,29 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           })
         } catch (fetchError: any) {
           lastError = fetchError
+
+          // The guard dropped a foreign body and the cached address for it: one
+          // fresh target, then a retryable answer the panel retries — never the
+          // other runtime's error (SHO-699).
+          if (isRuntimeMisroutedError(fetchError)) {
+            if (misrouteRetries < MAX_MISROUTE_RETRIES) {
+              misrouteRetries++
+              await refreshProjectTarget('ProjectChatMisroute')
+              continue
+            }
+            chatSpan.setStatus({ code: SpanStatusCode.ERROR, message: "runtime_misrouted" })
+            chatSpan.end()
+            return c.json(
+              {
+                error: {
+                  code: "runtime_misrouted",
+                  message: "Couldn't reach your agent — retrying",
+                  retryable: true,
+                },
+              },
+              503 as any,
+            )
+          }
 
           // Detect connection-level failures (pod not reachable). Bun reports
           // these with Bun-specific codes ("ConnectionRefused",

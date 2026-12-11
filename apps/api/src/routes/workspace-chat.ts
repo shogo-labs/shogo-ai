@@ -1106,6 +1106,29 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       const MAX_RETRIES = 30
       const BASE_DELAY_MS = 500
       const MAX_DELAY_MS = 4000
+      // A runtime that refuses this call as addressed to someone else gets ONE
+      // fresh address (SHO-699). Retrying the same one 30 times is what turned a
+      // routing fault into "your session has expired" for 35 workspaces.
+      const MAX_MISROUTE_RETRIES = 1
+      let misrouteRetries = 0
+      /** Re-resolve the session's runtime, keeping the key that came with the URL. */
+      const refreshRuntimeTarget = async (logTag: string) => {
+        try {
+          const refreshed = await resolveWorkspaceRuntimeUrl(workspaceId, {
+            attachedProjectIds: runtimeMembers(attachedProjectIds),
+            logTag,
+            runtimeManager,
+            ...runtimeExtra,
+          })
+          podUrl = refreshed.url
+          podRuntimeKey = refreshed.runtimeKey ?? null
+        } catch (err: any) {
+          console.warn(
+            `[${logTag}] Could not re-resolve the runtime for ${workspaceId}:`,
+            err?.message ?? err,
+          )
+        }
+      }
       const FETCH_TIMEOUT_MS = parseInt(
         process.env.CHAT_UPSTREAM_FETCH_TIMEOUT_MS || '14400000',
         10,
@@ -1116,6 +1139,16 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       const clientSignal = c.req.raw.signal
       const fetchSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
       let lastError: Error | null = null
+      // The guard's two answers a chat POST has to act on (SHO-699): the
+      // runtime's refusal, and the error raised when the guard dropped a foreign
+      // body.
+      const {
+        runtimeFetch,
+        isRuntimeMisrouteRefusal,
+        invalidateRuntimeUrlCache,
+        isRuntimeMisroutedError,
+        recordRuntimeMisroute,
+      } = await import('../lib/runtime-fetch')
 
       for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         if (clientSignal?.aborted) {
@@ -1130,7 +1163,6 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
                 propagation.inject(context.active(), headers)
                 // Guarded (SHO-699) — a misroute throws into the retry loop,
                 // which re-resolves `podUrl` and tries again.
-                const { runtimeFetch } = await import('../lib/runtime-fetch')
                 const r = await runtimeFetch({
                   logTag: 'workspace-chat',
                   retryOnMisroute: false,
@@ -1151,6 +1183,35 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
           )
 
           if (!upstream.ok) {
+            // A refusal that says "this is not my call" is a routing fault, not
+            // an auth failure (SHO-699). Drop the body unread, forget the cached
+            // address and try ONE fresh target; a second refusal is a retryable
+            // 503 the client can retry — never the runtime's 401, which the
+            // panel would show as "your session has expired".
+            if (await isRuntimeMisrouteRefusal(upstream)) {
+              await upstream.body?.cancel().catch(() => {})
+              console.error(
+                `[WorkspaceChat] runtime refused ${workspaceId}/${sessionId} as misrouted ` +
+                  `(${upstream.status}, meant for ${podRuntimeKey ?? 'an unnamed runtime'})`,
+              )
+              recordRuntimeMisroute(podRuntimeKey, `chat_${upstream.status}`)
+              if (podRuntimeKey) await invalidateRuntimeUrlCache(podRuntimeKey)
+              if (misrouteRetries < MAX_MISROUTE_RETRIES) {
+                misrouteRetries++
+                await refreshRuntimeTarget('WorkspaceChatMisroute')
+                continue
+              }
+              return c.json(
+                {
+                  error: {
+                    code: 'runtime_misrouted',
+                    message: "Couldn't reach your agent — retrying",
+                    retryable: true,
+                  },
+                },
+                503,
+              )
+            }
             const errorText = await upstream.text()
             console.error(
               `[WorkspaceChat] Runtime returned error: ${upstream.status} ${errorText}`,
@@ -1164,18 +1225,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
               const delay = Math.min(BASE_DELAY_MS * Math.pow(2, attempt - 1), MAX_DELAY_MS)
               await new Promise((r) => setTimeout(r, delay))
               // Re-resolve in case the runtime port/host changed mid-retry.
-              try {
-                const refreshed = await resolveWorkspaceRuntimeUrl(workspaceId, {
-                  attachedProjectIds: runtimeMembers(attachedProjectIds),
-                  logTag: 'WorkspaceChat',
-                  runtimeManager,
-                  ...runtimeExtra,
-                })
-                podUrl = refreshed.url
-                podRuntimeKey = refreshed.runtimeKey ?? null
-              } catch {
-                /* keep old url */
-              }
+              await refreshRuntimeTarget('WorkspaceChat')
               continue
             }
             return c.json(
@@ -1464,6 +1514,27 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
           const isClientAbort = fetchError.name === 'AbortError' && clientSignal?.aborted
           if (isClientAbort) return new Response(null, { status: 499 })
 
+          // The guard dropped a foreign body and the cached address for it: one
+          // fresh target, then a retryable answer the panel retries — never the
+          // other runtime's error (SHO-699).
+          if (isRuntimeMisroutedError(fetchError)) {
+            if (misrouteRetries < MAX_MISROUTE_RETRIES) {
+              misrouteRetries++
+              await refreshRuntimeTarget('WorkspaceChatMisroute')
+              continue
+            }
+            return c.json(
+              {
+                error: {
+                  code: 'runtime_misrouted',
+                  message: "Couldn't reach your agent — retrying",
+                  retryable: true,
+                },
+              },
+              503,
+            )
+          }
+
           const isTransient =
             fetchError.code === 'ECONNREFUSED' ||
             fetchError.code === 'ECONNRESET' ||
@@ -1474,18 +1545,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
             fetchError.name === 'TimeoutError'
           if (isTransient && attempt < MAX_RETRIES) {
             const delay = Math.min(BASE_DELAY_MS * Math.pow(2, attempt - 1), MAX_DELAY_MS)
-            try {
-              const refreshed = await resolveWorkspaceRuntimeUrl(workspaceId, {
-                attachedProjectIds: runtimeMembers(attachedProjectIds),
-                logTag: 'WorkspaceChat',
-                runtimeManager,
-                ...runtimeExtra,
-              })
-              podUrl = refreshed.url
-              podRuntimeKey = refreshed.runtimeKey ?? null
-            } catch {
-              /* keep old url */
-            }
+            await refreshRuntimeTarget('WorkspaceChat')
             await new Promise((r) => setTimeout(r, delay))
             continue
           }

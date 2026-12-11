@@ -19,6 +19,8 @@ import {
 } from '@shogo/shared-runtime/runtime-identity'
 import {
   RuntimeMisroutedError,
+  isRuntimeMisrouteRefusal,
+  isRuntimeMisroutedError,
   judgeRuntimeResponse,
   runtimeFetch,
   setRuntimeUrlInvalidator,
@@ -231,5 +233,62 @@ describe('runtimeFetch', () => {
       resolve: async () => 'http://runtime-a/',
     })
     expect(calls[0].header).toBe('ws:proj:a')
+  })
+})
+
+/**
+ * The two shapes a runtime uses to say "this call is not for me" (SHO-699 §D).
+ *
+ * The chat routes act on this predicate, so it has to be narrow: a 401 that is
+ * a genuine auth problem of a correctly-addressed call must NOT be read as a
+ * misroute (the chat would re-resolve forever instead of reporting it), and a
+ * 200 must never be.
+ */
+describe('isRuntimeMisrouteRefusal', () => {
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+
+  test('reads the guard refusal, with or without a code in the body', async () => {
+    expect(
+      await isRuntimeMisrouteRefusal(json(RUNTIME_MISROUTED_STATUS, { error: { code: RUNTIME_MISROUTED_CODE } })),
+    ).toBe(true)
+    expect(await isRuntimeMisrouteRefusal(new Response('', { status: 421 }))).toBe(true)
+  })
+
+  test('reads the 401 an older image answers a foreign token with', async () => {
+    expect(
+      await isRuntimeMisrouteRefusal(
+        json(401, {
+          error: 'Unauthorized — missing or invalid runtime token',
+          code: 'auth_mismatch',
+          tokenScope: 'wrt_v1_4c8530e9',
+          apiVerdict: 'not_checked',
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('leaves every other answer alone', async () => {
+    // A 401 for another reason is the caller's to report, not a routing fault.
+    expect(await isRuntimeMisrouteRefusal(new Response('Unauthorized', { status: 401 }))).toBe(false)
+    expect(await isRuntimeMisrouteRefusal(json(401, { error: 'nope' }))).toBe(false)
+    expect(await isRuntimeMisrouteRefusal(json(500, { code: 'auth_mismatch' }))).toBe(false)
+    expect(await isRuntimeMisrouteRefusal(json(200, { ok: true }))).toBe(false)
+  })
+
+  test('does not consume the body it inspects', async () => {
+    // The route still reads the refusal for its log line.
+    const response = json(401, { code: 'auth_mismatch' })
+    await isRuntimeMisrouteRefusal(response)
+    expect(await response.text()).toContain('auth_mismatch')
+  })
+
+  test('isRuntimeMisroutedError only matches the guard error', () => {
+    expect(isRuntimeMisroutedError(new RuntimeMisroutedError('ws:proj:a', 'ws:proj:b', 'test'))).toBe(true)
+    expect(isRuntimeMisroutedError(new Error('ECONNRESET'))).toBe(false)
+    expect(isRuntimeMisroutedError(undefined)).toBe(false)
   })
 })

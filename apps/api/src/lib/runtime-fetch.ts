@@ -75,6 +75,59 @@ export function setRuntimeUrlInvalidator(fn: RuntimeUrlInvalidator | null): void
   invalidateOverride = fn
 }
 
+/**
+ * Drop the cached URL for `runtimeKey`, so the next resolve asks the substrate
+ * again instead of handing back the address that just misrouted.
+ *
+ * Exported for callers that detect a misroute themselves — the chat routes see
+ * the runtime's own `401 auth_mismatch` and must re-resolve, which is only a
+ * new address if this ran first.
+ */
+export async function invalidateRuntimeUrlCache(runtimeKey: string): Promise<void> {
+  await invalidateRuntimeUrl(runtimeKey)
+}
+
+/**
+ * True when an error came out of `runtimeFetch`'s own judgement — the runtime
+ * that answered was not the one the call was addressed to. The cache entry is
+ * already dropped and the foreign body already discarded.
+ */
+export function isRuntimeMisroutedError(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === RUNTIME_MISROUTED_CODE
+}
+
+/**
+ * The runtime's own answer, when it says "this call is not for me".
+ *
+ * Two shapes mean the same thing: the `421 runtime_misrouted` a runtime built
+ * with the SHO-699 guard answers, and the `401 auth_mismatch` an older image
+ * answers a token minted for a different workspace or project. The second is
+ * not an auth failure of the caller's session: the token was minted for the
+ * runtime the API meant to reach, and the runtime that refused it is someone
+ * else's. A chat POST that lands on one has to be re-resolved and retried, not
+ * reported to the browser as an expired sign-in.
+ */
+export async function isRuntimeMisrouteRefusal(response: Response): Promise<boolean> {
+  if (response.status === RUNTIME_MISROUTED_STATUS) return true
+  if (response.status !== 401) return false
+  try {
+    const body = (await response.clone().json()) as { error?: { code?: string }; code?: string }
+    return (body?.error?.code ?? body?.code) === 'auth_mismatch'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Count a misroute a caller detected itself, on the same counter the guard
+ * increments — a runtime's own `401 auth_mismatch` is caught in the chat route,
+ * not in `runtimeFetch`'s judgement, and it must land on one series so one alert
+ * covers both shapes.
+ */
+export function recordRuntimeMisroute(runtimeKey: string | null, reason: string): void {
+  misrouteCounter.add(1, { runtime_key: runtimeKey ?? 'unnamed', reason })
+}
+
 async function invalidateRuntimeUrl(runtimeKey: string): Promise<void> {
   const fn =
     invalidateOverride ??
