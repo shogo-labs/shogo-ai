@@ -36,7 +36,14 @@ mock.module("../../lib/platform-config", () => ({
     needsSetup: false,
   }),
 }))
-mock.module("../../lib/api", () => ({ API_URL: "http://api.test" }))
+mock.module("../../lib/api", () => ({
+  API_URL: "http://api.test",
+  // `/` asks `/api/me` whether onboarding is done, through the shared cache
+  // (SHO-705); this is the answer it gets.
+  createHttpClient: () => ({
+    get: async () => ({ data: { ok: true, data: { onboardingCompleted: true } } }),
+  }),
+}))
 mock.module("../../lib/auth-client", () => ({ autoSignInLocally: async () => {} }))
 
 const { render, cleanup, waitFor } = await import("@testing-library/react")

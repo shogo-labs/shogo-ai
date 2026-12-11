@@ -10,6 +10,7 @@ import { autoSignInLocally } from '../lib/auth-client'
 import { appRedirectHref, onboardingRedirectHref } from '../lib/root-redirect'
 import { peekLearnReturn, resumeLearnReturn } from '../lib/learn-return'
 import { readCachedOnboardingCompleted, rememberOnboardingCompleted } from '../lib/auth-session-cache'
+import { loadMe } from '../lib/me-cache'
 import { Spinner } from '@/components/ui/spinner'
 
 export default function RootIndex() {
@@ -55,9 +56,8 @@ export default function RootIndex() {
 
   useEffect(() => {
     if (!isAuthenticated || authLoading) return
-    fetch(`${API_URL}/api/me`, { credentials: 'include' })
-      .then(r => r.json())
-      .then((data: any) => {
+    loadMe(user?.id ?? null)
+      .then((data) => {
         // Only a well-formed `false` sends the user to onboarding; anything
         // else (error body, missing field) fails open like a network error.
         const completed = data?.data?.onboardingCompleted !== false

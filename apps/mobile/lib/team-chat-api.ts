@@ -17,6 +17,7 @@ import type { Question } from './team-chat-kinds'
 import type { UploadPart } from './upload-part'
 import { clientUploadLimit } from './upload-limits'
 import { routeUrl } from './workspace-route'
+import { sharedRead } from './shared-read'
 
 export type ConversationKind = 'public' | 'private' | 'dm' | 'group_dm' | 'activity'
 
@@ -917,8 +918,14 @@ export function teamChatApi() {
   const file = (id: string) => `/api/conversation-files/${encodeURIComponent(id)}`
   return {
     async list(workspaceId: string): Promise<ConversationSummary[]> {
-      return (await http.get<{ conversations: ConversationSummary[] }>(`${ws(workspaceId)}/conversations`)).data
-        .conversations ?? []
+      // The sidebar and the `#channel` directory both ask for this on mount; at
+      // 6× CPU the second lands before the first answers, so share one request
+      // instead of two (SHO-705). Sequential re-mounts still refetch — the hooks
+      // read `listCache` first.
+      return sharedRead(`conv-list:${workspaceId}`, async () =>
+        (await http.get<{ conversations: ConversationSummary[] }>(`${ws(workspaceId)}/conversations`)).data
+          .conversations ?? [],
+      )
     },
     /**
      * Reconnect/foreground catch-up: the conversations that changed since the
@@ -993,7 +1000,12 @@ export function teamChatApi() {
       await http.delete(`${ws(workspaceId)}/chat-installations/${provider}`)
     },
     async chatSettings(workspaceId: string): Promise<ChatSettings> {
-      return (await http.get<{ settings: ChatSettings }>(`${ws(workspaceId)}/chat-settings`)).data.settings
+      // Five components mount `useChatSettings` on a chat screen; share the one
+      // in-flight read (SHO-705). `settings.changed` and `updateChatSettings`
+      // keep the store current afterwards.
+      return sharedRead(`chat-settings:${workspaceId}`, async () =>
+        (await http.get<{ settings: ChatSettings }>(`${ws(workspaceId)}/chat-settings`)).data.settings,
+      )
     },
     async updateChatSettings(workspaceId: string, patch: Partial<ChatSettings>): Promise<ChatSettings> {
       return (await http.patch<{ settings: ChatSettings }>(`${ws(workspaceId)}/chat-settings`, patch)).data.settings
@@ -1090,7 +1102,12 @@ export function teamChatApi() {
       await http.post(`${msg(messageId)}/save`, { on })
     },
     async saved(workspaceId: string): Promise<SavedItem[]> {
-      return (await http.get<{ items: SavedItem[] }>(`${ws(workspaceId)}/saved`)).data.items ?? []
+      // The saved feed, the Later badge and the Later panel each ask on mount;
+      // share the one in-flight request (SHO-705). `saved.changed` keeps the
+      // stores current afterwards.
+      return sharedRead(`saved:${workspaceId}`, async () =>
+        (await http.get<{ items: SavedItem[] }>(`${ws(workspaceId)}/saved`)).data.items ?? [],
+      )
     },
     async threadPin(messageId: string, on: boolean): Promise<{ pinned: boolean; threadRootId: string; pin: ThreadPinItem | null }> {
       return (await http.post<{ pinned: boolean; threadRootId: string; pin: ThreadPinItem | null }>(`${msg(messageId)}/thread-pin`, { on })).data
@@ -1144,7 +1161,11 @@ export function teamChatApi() {
       await http.delete(`/api/user-groups/${encodeURIComponent(id)}`)
     },
     async emoji(workspaceId: string): Promise<CustomEmoji[]> {
-      return (await http.get<{ emoji: CustomEmoji[] }>(`${ws(workspaceId)}/emoji`)).data.emoji ?? []
+      // Two mounts ask for the workspace's emoji in the same boot; share the
+      // in-flight request (SHO-705). `emoji.changed` reloads it.
+      return sharedRead(`emoji:${workspaceId}`, async () =>
+        (await http.get<{ emoji: CustomEmoji[] }>(`${ws(workspaceId)}/emoji`)).data.emoji ?? [],
+      )
     },
     async uploadEmoji(workspaceId: string, name: string, file: File | UploadPart): Promise<CustomEmoji> {
       const form = new FormData()
@@ -1372,7 +1393,11 @@ export function teamChatApi() {
       return (await http.post<{ message: ChatMessage; question: Question }>(`${msg(messageId)}/questions/${encodeURIComponent(questionId)}/dismiss`, {})).data
     },
     async huddles(workspaceId: string): Promise<{ enabled: boolean; huddles: ActiveHuddle[] }> {
-      return (await http.get<{ enabled: boolean; huddles: ActiveHuddle[] }>(`${ws(workspaceId)}/huddles`)).data
+      // The huddle banner and the incoming-call ringer both fetch on mount and
+      // on every reconnect; share the one in-flight read (SHO-705).
+      return sharedRead(`huddles:${workspaceId}`, async () =>
+        (await http.get<{ enabled: boolean; huddles: ActiveHuddle[] }>(`${ws(workspaceId)}/huddles`)).data,
+      )
     },
     async joinHuddle(id: string): Promise<HuddleJoin> {
       return (await http.post<HuddleJoin>(`${conv(id)}/huddle/join`, {})).data

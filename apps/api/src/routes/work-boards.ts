@@ -26,6 +26,7 @@ import {
   createWorkItem,
   deleteColumn,
   getBoardView,
+  getBoardColumnPage,
   getItemRow,
   getWorkItemDetail,
   getWorkItemHistory,
@@ -321,6 +322,23 @@ export function workBoardRoutes(config: WorkBoardRoutesConfig): Hono {
         assigneeUserId: c.req.query('assignee') === 'me' ? userId : undefined,
         priority: c.req.query('priority'),
         q: c.req.query('q'),
+        view: c.req.query('view') === 'full' ? 'full' : 'summary',
+      }))
+    } catch (err) {
+      return errorResponse(c, err)
+    }
+  })
+
+  /** The next page of a finished column (SHO-705): `cursor` is the last card id the board already has. */
+  router.get('/boards/:boardId/columns/:columnId/items', async (c) => {
+    const userId = await requireUser(c)
+    if (userId instanceof Response) return userId
+    try {
+      const board = await boardFor(c, userId)
+      return c.json(await getBoardColumnPage(board, c.req.param('columnId'), {
+        cursor: c.req.query('cursor'),
+        limit: Number(c.req.query('limit')) || undefined,
+        includeArchived: c.req.query('includeArchived') === 'true',
       }))
     } catch (err) {
       return errorResponse(c, err)
@@ -706,7 +724,7 @@ export function agentBoardRoutes(config: AgentBoardRoutesConfig): Hono {
     if (ctx instanceof Response) return ctx
     try {
       const row = await board(c, ctx.auth.workspaceId, ctx.projectId, c.req.param('board'))
-      return c.json(await getBoardView(row, { q: c.req.query('q'), priority: c.req.query('priority') }))
+      return c.json(await getBoardView(row, { q: c.req.query('q'), priority: c.req.query('priority'), view: 'full', pageClosed: false }))
     } catch (err) {
       return errorResponse(c, err)
     }

@@ -168,11 +168,48 @@ this is where native launch cost actually lives.
 ## What could not leave, and why
 
 - **`livekit-client` (508 KB) and `@mediapipe/tasks-vision` (134 KB) on web** —
-  both are reached through `lib/huddle-media.ts`, which every screen imports (it
-  backs `HuddleDock`), and Metro promotes the static dependencies of that dynamic
-  target into `__common`. Moving them needs the huddle media factory to hang off
-  a module that is only reachable from a lazy chunk — a change to the huddle
-  wiring, not a build tweak, so it belongs on its own card.
+  reached through `lib/huddle-media.ts`, whose `import('./huddle-room')` is folded
+  into whichever chunk `huddle-media` itself lands in (the rule above: the hop has
+  to be one module away, in a module that is already async). The eager entry is a
+  **value** import of the whole call module:
+
+      app/(app)/projects/[id]/_layout.tsx
+        → components/team-chat/TeamChatSidebarProvider.tsx
+        → components/team-chat/NewConversationModal.tsx
+        → components/team-chat/NewMessagePicker.tsx      (imports huddleMediaSupported + joinHuddleCall)
+        → lib/huddle-call.ts
+        → lib/huddle-media.ts  →  import('./huddle-room') → livekit-client, @livekit/track-processors
+
+  Not “every screen imports it for `HuddleDock`” (an earlier draft of this note
+  said that; the chunk attribution below disproves it). Two levers, both on that
+  chain rather than on the build: move the three support flags to a
+  livekit-free module, and load `joinHuddleCall` lazily in the picker instead of
+  importing the call module for its value.
+
+  **Measured 2026-12-11 on `2e3898ad7`** (fresh `expo export`, chunk → route via
+  its `.js.map` sources, `livekit` case-insensitive hits in the chunk body):
+
+  | chunk | route | bytes | livekit hits |
+  |---|---|---:|---:|
+  | `__common` | shared (1,115 app sources) | 9,303,016 | **0** |
+  | `_layout-209ed4c…` | `app/(app)/projects/[id]/_layout.tsx` | 1,375,150 | **193** |
+  | `index-e8e4ce…` | entry | 1,125,796 | 0 |
+  | `_layout-bbbdb3…` | `app/(app)/_layout.tsx` | 187,790 | 0 |
+  | `[conversationId]-…` | `app/(app)/c/[conversationId].tsx` | 100,730 | 0 |
+
+  Two consequences. **The chat channel boot carries no livekit at all** — cold
+  opening `/c/<id>` fetches `__common`, the entry, `(app)/_layout` and the
+  conversation chunk, and every one of them is clean; livekit is eager only when
+  the boot route is a project workspace (the local-mode home). And all livekit
+  bytes sit in one route chunk, so trimming them moves ~0.5–1.3 MB off the
+  project-home boot, not off every boot.
+
+  A `huddle-capabilities` split plus a dynamic `connectHuddleMedia` at the two
+  join sites was written and reverted: it cut the static edge from `huddle-call`
+  to `huddle-media` but left the payload where it was, because `huddle-media` was
+  still reachable *synchronously* from the eager graph, so its `huddle-room` hop
+  stayed folded in. Both levers above have to land together, which is why this is
+  its own card rather than a line in this one.
 - **Sentry (~1.0 MB)** — `Sentry.init()` runs in the root layout before the first
   frame, and `@sentry/react-native` pulls `@sentry/conventions`,
   `@sentry/replay` and `@sentry/feedback` as one graph. Splitting it means losing
@@ -197,3 +234,118 @@ The probe reaches the sign-in screen in both runs (the harness serves static
 files with no API), so these are shell numbers rather than Home-with-data
 numbers; the parse saving is the part that carries over. Neither metric
 regressed.
+
+## Update 2026-12-11 — the error reporter left the eager graph (SHO-705 §D)
+
+`@sentry/react-native` was importing its whole module graph at module load, from
+`app/_layout.tsx` and seven other files, so core + browser + conventions +
+replay + feedback were all eager: **~1.5 MB** of a 9.3 MB `__common`, for an SDK
+that nothing on the first screen writes to.
+
+It is now imported on demand (`lib/telemetry.ts`), one idle window into the
+boot, and a report made before it arrives is buffered and replayed — so an
+early failure is still reported rather than lost. A build with no DSN never
+downloads it at all. `Sentry.wrap()` is gone; `RootErrorBoundary` already
+renders the crash screen, and the SDK's global handlers come with `init`.
+
+Measured with `node scripts/perf/payload-report.mjs` on the same tree:
+
+| | before | after |
+|---|---:|---:|
+| web eager set | 12,155,905 B (11.59 MB), 19 files, 4,719 modules | **10,581,545 B (10.09 MB), 19 files, 4,226 modules** |
+| `__common` | 9,303,016 B (8.87 MB) | **7.35 MB** |
+| `@sentry/*` in the eager set | ~1.49 MB | **0** |
+
+Still eager, and what is left to get under 6.8 MB of `__common` (by source-map
+attribution — `posthog-react-native` + `@posthog/core` ≈ 200 KB,
+`@mediapipe/tasks-vision` 134 KB reached only through
+`lib/huddle-camera-effects.ts`, and the admin/settings/analytics screens ≈
+350 KB, all of which live in `__common` because a common module imports them
+statically). `livekit-client` is **not** in `__common` — it is in the
+`app/(app)/projects/[id]/_layout` chunk, so trimming it shortens a project-home
+boot, not every boot.
+
+## Update 2026-12-11 — AC5, AC6 and AC8 measured; what is left of AC7 (SHO-705)
+
+### The page is asked for while the shell is still resolving (§A → AC5)
+
+A `/c/<id>` boot knew the conversation from the URL but waited for
+`GET /api/conversations/:id` before mounting the timeline, so `/messages`
+started a round trip late. `lib/team-chat-prefetch.ts` starts the first page in
+the same tick as the conversation detail and `useConversationTimeline` takes
+that promise exactly once instead of asking again (`loadInitial`). A prefetch is
+skipped when the device already has the channel (the warm path paints that slice
+and only asks for a delta), and one nobody takes is dropped after a minute.
+
+On the walkthrough (6× CPU, Slow 4G, exported build, local-mode API): cold load
+of a channel **19.3 s → 17.0 s**, and the request list has exactly one
+`/messages?limit=50` — the timeline consumed the prefetch rather than repeating
+it. Boot requests before the message list: **25** (budget 25), no duplicate URL.
+
+### The channel switch no longer blocks input (§E → AC8)
+
+Switching channels — the interaction Russell reported as a 450–536 ms long task —
+is **900 ms to the new channel's composer with a 90 ms worst long task**, against
+a 250 ms budget. Two settings make it measurable: `--active-workspace <id>` pins
+the workspace a desktop install would remember (local mode boots into the
+personal one, whose chat can be off, so the sidebar lists nothing), and
+`--other-channel <id> --other-channel-name <name>` names the channel to click in
+it.
+
+`click-messages-tab` (board → timeline) is likewise **232 ms with a 139 ms worst
+task** (was 408 ms). The harness used to report a per-step "worst task" that was
+really the page's whole lifetime (`PerformanceObserver` with `buffered: true`),
+so every later step inherited the board's task; each step now observes only its
+own window, which is why these numbers are attributable.
+
+The AC8 run boots with the project workspace pinned, which fans out three more
+requests than the local-mode default (28 before the message list, against the
+default path's 25); AC3 is measured on that default path.
+
+### Warm reload is 2.36 s, and the last 570 ms is auth (§C → AC6)
+
+`warm-reload-channel` is **2,357 ms** (was 3,058 ms before §C, 4.3 s at the
+report). The remaining gap does not close from the request side:
+
+- **~570 ms is `GET /api/auth/get-session`**, and the shell genuinely waits for
+  it. `(app)/_layout` returns null while `useAuth().isLoading`, and the ready
+  marker (the composer) is inside that layout. The device-side session cache
+  (`lib/auth-session-cache.ts`) is passed to the shared provider **on native
+  only** — deliberately (SHO-580): on web the browser's cookie jar answers
+  synchronously, so web keeps network-gated auth. Painting web from a cached
+  user would show a signed-out account's chat for as long as `get-session` takes,
+  which is why it is not done here.
+- **~700 ms is route mount at 6×** (1.7 s of the 2.36 s at 1× CPU is CPU, not
+  network), so this part moves only with less eager JS (§D).
+
+### AC7: 9.30 MB → 7.29 MB; 6.8 MB needs the shared-module graph broken
+
+`app/(app)/ai-models.tsx` imported the super-admin model catalog statically, and
+that screen is also a route of its own, so Metro hoisted it — and
+`ModelsCard`, `EmailSettingsTab`, `WorkspaceAccessTab` — into `__common` for
+every boot. It is now `lazy()`.
+
+| | start of card | now |
+|---|---:|---:|
+| `__common` | 9,303,016 B (9.30 MB) | **7,644,414 B (7.29 MB)** |
+| web eager set | 12,155,905 B (11.59 MB) | **~10.0 MB** |
+| mapped modules in `__common` | — | 3,201 |
+
+What is left, by source-map attribution of `__common` alone:
+
+| module | bytes | why it is in `__common` |
+|---|---:|---|
+| `ai/dist/index.mjs` + `@ai-sdk/*` | ~404 KB | `ChatPanel` needs `DefaultChatTransport`; `packages/sdk`'s barrel re-exports its LLM provider |
+| `posthog-react-native` + `@posthog/core` | 44 KB | the shell's analytics provider wraps every screen (Planner estimated ~200 KB; measured 44 KB) |
+| `@mediapipe/tasks-vision` | 134 KB | `@livekit/track-processors` → `huddle-camera-effects` → `huddle-room`, folded in because `huddle-media` (a `__common` module) dynamically imports `huddle-room` — Metro inlines a dynamic import written inside `__common` |
+| `components/analytics/SharedAnalytics` | 59 KB | imported by 4+ admin routes, so shared-by-two-routes hoists it |
+| `app/(app)/settings.tsx` + `app/(admin)/admin/settings.tsx` | 112 KB | more than one route reaches each |
+
+`__common` is the shared chunk: a module used by two route chunks lands there,
+so the remaining ~0.5 MB is not a stale import to delete but the cost of sharing
+screens and SDK barrels across routes. Getting under 6.8 MB means moving the
+huddle media factory behind an async boundary that is *not itself in
+`__common`* (a registration seam mounted by the huddle host, not a line edit),
+and doing the same for the admin analytics screens. Both are plumbing changes
+with real regression surface (huddles, admin analytics), so they are left as a
+measured table rather than rushed.

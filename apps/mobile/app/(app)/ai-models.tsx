@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
+import { Suspense, lazy } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { ArrowLeft, BrainCircuit } from "lucide-react-native";
-import AdminSettingsPage from "../(admin)/admin/settings";
+import { Spinner } from "@/components/ui/spinner";
+
+// The super-admin model catalog is opened from here and from `/(admin)`. Shared
+// by two routes it would be hoisted into `__common`, so every boot would parse
+// it (SHO-705 AC7): importing it lazily keeps it in a chunk of its own.
+const AdminSettingsPage = lazy(() => import("../(admin)/admin/settings"));
 
 /**
  * Mobile entry point for the super-admin model catalog. It deliberately
@@ -37,7 +43,9 @@ export default function AIModelsPage() {
           </Text>
         </View>
       </View>
-      <AdminSettingsPage />
+      <Suspense fallback={<View className="flex-1 items-center justify-center"><Spinner /></View>}>
+        <AdminSettingsPage />
+      </Suspense>
     </View>
   );
 }

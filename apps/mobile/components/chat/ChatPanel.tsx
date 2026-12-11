@@ -36,7 +36,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react"
-import * as Sentry from "@sentry/react-native"
+import { captureException, captureMessage } from '../../lib/telemetry'
 import {
   Alert,
   AppState,
@@ -2627,7 +2627,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
     try {
       const report = buildChatStreamErrorReport(pending.err, { ...pending.ctx, recovered })
       if (report) {
-        Sentry.captureException(pending.err, {
+        captureException(pending.err, {
           level: report.level,
           tags: report.tags,
           extra: report.extra,
@@ -2898,7 +2898,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // enough — with no throw to catch, the restore never ran (QA round 1).
         refusedSendRef.current = refusedSendFor(pendingClientTurnIdRef.current)
         setSessionExpired(true)
-        Sentry.captureException(err, {
+        captureException(err, {
           level: "warning",
           tags: {
             [SHOGO_TELEMETRY_TAG]: "chat_session_expired",
@@ -4095,7 +4095,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         `[ChatPanel] Refused to attach the live turn (${context}, reason=${reason}); reloading history first`,
       )
       try {
-        Sentry.captureMessage("chat_live_turn_attach_blocked", {
+        captureMessage("chat_live_turn_attach_blocked", {
           level: "warning",
           tags: { context, reason },
           extra: {
@@ -4162,7 +4162,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             "giving up on auto-recovery and falling back to the manual Retry banner",
         )
         try {
-          Sentry.captureMessage("chat_auto_resume_circuit_breaker_tripped", {
+          captureMessage("chat_auto_resume_circuit_breaker_tripped", {
             level: "warning",
             tags: { reason },
             extra: {
@@ -5343,7 +5343,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `historyTailRole=${historyTailRole}, historyRows=${history.length})`,
       )
       try {
-        Sentry.captureMessage("chat_history_paint_dropped_reply", {
+        captureMessage("chat_history_paint_dropped_reply", {
           level: "warning",
           tags: { context, reason },
           extra: {
@@ -5383,7 +5383,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `rows=${previous.length}->${next.length}, tail=${tailRole(previous)}->${tailRole(next)})`,
       )
       try {
-        Sentry.captureMessage("chat_reply_removed_by_paint", {
+        captureMessage("chat_reply_removed_by_paint", {
           level: "error",
           tags: { context },
           extra: {
@@ -5668,7 +5668,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           `${secondsSinceLastByte}s since the last byte (lastSeq=${turnLastSeqRef.current})`,
       )
       try {
-        Sentry.captureMessage("chat_foreground_resume", {
+        captureMessage("chat_foreground_resume", {
           level: "info",
           tags: { outcome, platform: Platform.OS },
           extra: {
@@ -8772,7 +8772,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           )
           lastChatProgressAtRef.current = Date.now()
           try {
-            Sentry.captureMessage("chat_stall_probe_kept_alive", {
+            captureMessage("chat_stall_probe_kept_alive", {
               level: "warning",
               tags: {
                 projectId: projectId ?? "(none)",
@@ -8801,7 +8801,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
             `[ChatPanel] stall watchdog: turn ${stalledTurnId} is active but this stream delivered nothing for ${elapsedMs}ms — dropping the dead body to reattach`,
           )
           try {
-            Sentry.captureMessage("chat_stall_probe_reattached", {
+            captureMessage("chat_stall_probe_reattached", {
               level: "warning",
               tags: {
                 projectId: projectId ?? "(none)",
@@ -8887,7 +8887,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         // blocked, but every trip is still a missed-progress signal
         // we want to investigate.
         try {
-          Sentry.captureMessage("chat_stall_watchdog_tripped", {
+          captureMessage("chat_stall_watchdog_tripped", {
             level: "warning",
             tags: {
               projectId: projectId ?? "(none)",
@@ -10126,7 +10126,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               flushStreamErrorReportRef.current(!replyMissing)
               if (replyMissing && currentSessionIdRef.current === recoverySessionId) {
                 try {
-                  Sentry.captureMessage("chat_stall_recovery_gave_up", {
+                  captureMessage("chat_stall_recovery_gave_up", {
                     level: "warning",
                     tags: {
                       projectId: projectId ?? "(none)",
@@ -10155,7 +10155,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
               // (stream ended without turn-complete and could not be
               // reattached) shows the same banner, so report it separately.
               try {
-                Sentry.captureMessage("chat_stall_recovery_gave_up", {
+                captureMessage("chat_stall_recovery_gave_up", {
                   level: "warning",
                   tags: {
                     projectId: projectId ?? "(none)",
