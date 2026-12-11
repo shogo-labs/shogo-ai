@@ -5396,69 +5396,59 @@ export async function getToolCallAnalytics(
   }
   const from_ = fromFor(!!internal && internal.size > 0)
 
-  const totals = await (async () => {
+  // One pass over the window, grouped by (day, tool). Classifying a call reads
+  // its `result` JSON, which is the expensive part of every row, so the totals,
+  // the tool table and the daily series are all folded from this one result
+  // instead of three scans that each re-read every row. A month is ~1M rows in
+  // production; the grouped result is days × tools (a few thousand).
+  const cells = await (async () => {
     const d = sqlDialect()
-    const [row] = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT COUNT(*) AS "calls", COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors",`
-        + ' COUNT(DISTINCT tc."toolName") AS "tools"'
-        + ` ${from_} WHERE ${conditionsFor(d).join(' AND ')}`,
-      ...d.params,
-    )
-    return {
-      totalCalls: toNum(row?.calls),
-      totalErrors: toNum(row?.errors),
-      toolCount: toNum(row?.tools),
-    }
-  })()
-
-  const paged = await (async () => {
-    const d = sqlDialect()
-    const where = conditionsFor(d).join(' AND ')
-    // Bound after the filters so the `?` order matches the statement.
-    const seen = d.bind(limit)
-    const skip = d.bind((page - 1) * limit)
     return prisma.$queryRawUnsafe<any[]>(
-      `SELECT tc."toolName" AS "toolName", COUNT(*) AS "total",`
+      `SELECT ${d.day('tc."createdAt"')} AS "day", tc."toolName" AS "toolName", COUNT(*) AS "calls",`
         + ` COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors",`
         + ' COALESCE(SUM(tc."duration"), 0) AS "durationSum",'
         + ' COUNT(tc."duration") AS "durationCount"'
-        + ` ${from_} WHERE ${where}`
-        + ' GROUP BY 1 ORDER BY "total" DESC, "toolName" ASC'
-        + ` LIMIT ${seen} OFFSET ${skip}`,
+        + ` ${from_} WHERE ${conditionsFor(d).join(' AND ')} GROUP BY 1, 2`,
       ...d.params,
     )
   })()
 
-  const perDay = await (async () => {
-    const d = sqlDialect()
-    const rowsOut = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT ${d.day('tc."createdAt"')} AS "day", COUNT(*) AS "calls",`
-        + ` COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors"`
-        + ` ${from_} WHERE ${conditionsFor(d).join(' AND ')} GROUP BY 1`,
-      ...d.params,
-    )
-    const byDay = new Map<string, { calls: number; errors: number }>()
-    for (const row of rowsOut) {
-      byDay.set(asDay(row.day), { calls: toNum(row.calls), errors: toNum(row.errors) })
-    }
-    return byDay
-  })()
-
-  const totalCalls = totals.totalCalls
-  const totalErrors = totals.totalErrors
-
-  const tools: ToolCallStat[] = paged.map((row) => {
-    const total = toNum(row.total)
+  const perTool = new Map<string, { total: number; errors: number; durationSum: number; durationCount: number }>()
+  const perDay = new Map<string, { calls: number; errors: number }>()
+  let totalCalls = 0
+  let totalErrors = 0
+  for (const row of cells) {
+    const calls = toNum(row.calls)
     const errors = toNum(row.errors)
-    const durationCount = toNum(row.durationCount)
-    return {
-      toolName: String(row.toolName),
-      total,
-      errors,
-      successRate: total > 0 ? ((total - errors) / total) * 100 : 100,
-      avgDurationMs: durationCount > 0 ? Math.round(toNum(row.durationSum) / durationCount) : 0,
-    }
-  })
+    totalCalls += calls
+    totalErrors += errors
+
+    const name = String(row.toolName)
+    const tool = perTool.get(name) ?? { total: 0, errors: 0, durationSum: 0, durationCount: 0 }
+    tool.total += calls
+    tool.errors += errors
+    tool.durationSum += toNum(row.durationSum)
+    tool.durationCount += toNum(row.durationCount)
+    perTool.set(name, tool)
+
+    const day = asDay(row.day)
+    const bucket = perDay.get(day) ?? { calls: 0, errors: 0 }
+    bucket.calls += calls
+    bucket.errors += errors
+    perDay.set(day, bucket)
+  }
+
+  // Ranked by call count, ties by name — the order the paged SQL used to apply.
+  const ranked = [...perTool.entries()].sort(
+    ([nameA, a], [nameB, b]) => b.total - a.total || (nameA < nameB ? -1 : nameA > nameB ? 1 : 0),
+  )
+  const tools: ToolCallStat[] = ranked.slice((page - 1) * limit, page * limit).map(([toolName, t]) => ({
+    toolName,
+    total: t.total,
+    errors: t.errors,
+    successRate: t.total > 0 ? ((t.total - t.errors) / t.total) * 100 : 100,
+    avgDurationMs: t.durationCount > 0 ? Math.round(t.durationSum / t.durationCount) : 0,
+  }))
 
   const daily: { date: string; calls: number; errors: number; successRate: number }[] = []
   const cursor = new Date(from)
@@ -5487,7 +5477,7 @@ export async function getToolCallAnalytics(
       successRate: totalCalls > 0 ? ((totalCalls - totalErrors) / totalCalls) * 100 : 100,
     },
     daily,
-    total: totals.toolCount,
+    total: perTool.size,
     page,
     limit,
   }
