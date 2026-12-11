@@ -110,4 +110,36 @@ describe('the attachment ceiling', () => {
     expect(body?.error?.code).toBe('too_large')
     expect(body?.error?.message).toContain('streamed upload')
   })
+
+  test('a 60 MB streamed PUT actually lands, byte for byte', async () => {
+    // Over the multipart bound, far under the ceiling: the size a phone video
+    // reaches once it is no longer downscaled, and the case the 413 tests left
+    // uncovered (the route's own cap must not refuse it).
+    const bytes = new Uint8Array(60 * MB)
+    bytes.fill(7, 0, 1024)
+
+    const res = await app.request(
+      `/api/conversations/${channelId}/attachments?name=clip.mp4&type=video/mp4&durationMs=60000`,
+      {
+        method: 'PUT',
+        headers: {
+          'x-user': seed.owner,
+          'content-type': 'video/mp4',
+          'content-length': String(bytes.byteLength),
+        },
+        body: bytes,
+      },
+    )
+
+    expect(res.status).toBe(201)
+    const body = await res.json()
+    expect(body.attachment.name).toBe('clip.mp4')
+    expect(body.attachment.mimeType).toBe('video/mp4')
+    expect(body.attachment.durationMs).toBe(60000)
+    // The size is what the stream counted, not what the client claimed.
+    expect(body.attachment.size).toBe(60 * MB)
+
+    const row = await db.conversationAttachment.findUnique({ where: { id: body.attachment.id } })
+    expect(row?.size).toBe(60 * MB)
+  })
 })

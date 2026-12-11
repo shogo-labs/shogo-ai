@@ -101,11 +101,13 @@ describe("SHO-702 — a phone video can be picked at all", () => {
     expect(cameraPickerOptions().videoExportPreset).toBeUndefined()
   })
 
-  test("the app's ceiling is the 500 MB the API enforces", async () => {
+  test("agent chat has no client constant: its cap is the workspace plan's", async () => {
     const { CLIENT_ATTACHMENT_LIMIT, clientUploadLimit } = await import("../upload-limits")
     expect(CLIENT_ATTACHMENT_LIMIT).toBe(500 * 1024 * 1024)
     expect(clientUploadLimit("team-chat")).toBe(CLIENT_ATTACHMENT_LIMIT)
-    expect(clientUploadLimit("agent-chat")).toBe(CLIENT_ATTACHMENT_LIMIT)
+    // The API resolves 100 MB (free) / 500 MB (paid); a 500 here would promise
+    // a free workspace a size its runtime refuses (SHO-370, SHO-702).
+    expect(clientUploadLimit("agent-chat")).toBeUndefined()
   })
 })
 

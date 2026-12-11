@@ -12,26 +12,25 @@
 export type UploadPart = { name: string; type: string; bytes: () => Promise<Uint8Array> }
 
 /**
- * A file that is still on disk, as the raw body of a streamed upload.
+ * A file that is still on disk, uploaded by path rather than by bytes.
  *
- * `bytes()` on a phone means reading the whole video into the JS heap — 300 MB
- * of 4K clip, which the OS kills rather than uploads. The streamed route
- * (`PUT /conversations/:id/attachments`) takes the body as it comes, so the
- * part hands back the on-device file and lets the native fetch read it
- * (SHO-702).
+ * Neither `bytes()` nor a `File` body can carry a phone video: `bytes()` reads
+ * the whole clip into the JS heap, and the native global `fetch` (which is
+ * `expo/fetch`) turns every Blob-like — including an `expo-file-system` `File`
+ * — into a `Uint8Array` before the request starts, so both are the same 300 MB
+ * allocation. Only the upload task streams from the path (SHO-702).
  */
-export type StreamPart = { name: string; type: string; body: () => Promise<Blob> }
+export type StreamPart = { name: string; type: string; uri: string }
 
-/** A local file as a streamed upload body. */
+/** A local file as a streamed upload source, addressed by its path. */
 export function localFileStream(uri: string, name: string, type: string): StreamPart {
-  return {
-    name,
-    type,
-    body: async () => {
-      const { File } = await import('expo-file-system')
-      return new File(uri) as unknown as Blob
-    },
-  }
+  return { name, type, uri }
+}
+
+/** True when a source is a file on disk rather than bytes already in memory. */
+export function isStreamPart(source: unknown): source is StreamPart {
+  return typeof (source as StreamPart | null)?.uri === 'string' &&
+    typeof (source as StreamPart).name === 'string'
 }
 
 /** A local file as a multipart part the native global fetch (expo/fetch) can encode. */

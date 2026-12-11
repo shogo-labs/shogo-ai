@@ -47,8 +47,8 @@ describe("composerUploadSource", () => {
 
     expect(out.name).toBe("clip.mov")
     expect(out.type).toBe("video/quicktime")
-    expect(typeof out.body).toBe("function")
-    // A 300 MB video must not come back as an in-memory part (SHO-702).
+    // The path, not the bytes: the upload task streams from it (SHO-702).
+    expect(out.uri).toBe("file:///tmp/clip.mov")
     expect((out as unknown as UploadPart).bytes).toBeUndefined()
   })
 
