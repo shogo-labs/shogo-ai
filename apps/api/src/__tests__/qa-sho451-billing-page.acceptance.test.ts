@@ -150,6 +150,9 @@ class StripeStub {
     },
     list: async (params: any) => {
       stripeCalls.push({ method: 'prices.list', args: [params] })
+      // The India price lives only once an operator provisions it; until then a
+      // lookup by its key finds nothing, exactly as in production today.
+      if (params?.lookup_keys?.includes('india_basic_monthly_v1')) return { data: [] }
       return { data: [{ id: 'price_business_monthly' }] }
     },
   }
@@ -631,5 +634,53 @@ describe('SHO-451 cancel and resume', () => {
 
     expect(res.status).toBe(403)
     expect(callsTo('subscriptions.update')).toHaveLength(0)
+  })
+})
+
+// ============================================================================
+// Offer guard — an `offer` the server does not know never bills list price
+// ============================================================================
+
+describe('checkout refuses an offer it does not know', () => {
+  test('an unknown offer string is a 400, not a full-price Checkout', async () => {
+    const { owner, workspace } = await makeWorkspace({ withSubscription: false })
+
+    const res = await server.fetch(
+      post(owner.id, '/api/billing/checkout', {
+        workspaceId: workspace.id,
+        planId: 'basic',
+        billingInterval: 'monthly',
+        // A typo in the page→API contract used to fall through to an ordinary
+        // Checkout, charging ₹699 under a page that promised ₹99.
+        offer: 'india_intro_typo',
+      }),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('invalid_offer')
+    expect(callsTo('checkout.sessions.create')).toHaveLength(0)
+  })
+
+  test('a known offer still takes the offer path and stops when unprovisioned', async () => {
+    const { owner, workspace } = await makeWorkspace({ withSubscription: false })
+
+    const res = await server.fetch(
+      post(owner.id, '/api/billing/checkout', {
+        workspaceId: workspace.id,
+        planId: 'basic',
+        billingInterval: 'monthly',
+        offer: 'india_intro',
+      }),
+    )
+
+    // The guard must not swallow a real offer: the request passes it and reaches
+    // the offer's own logic, which in this harness stops on its eligibility query
+    // (the test database has no signupRiskAssessment table) — never a full-price
+    // Checkout. `invalid_offer` here would mean the guard ate the real offer.
+    expect(res.status).not.toBe(400)
+    const body = await res.json()
+    expect(body.error?.code).not.toBe('invalid_offer')
+    expect(callsTo('checkout.sessions.create')).toHaveLength(0)
   })
 })
