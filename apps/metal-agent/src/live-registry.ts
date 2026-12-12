@@ -169,6 +169,8 @@ export interface LiveVmEntry {
   sourceUntrustedReason?: string
   /** See AssignedVm.lastBackupAt — survives a restart so staleness is not reset by a deploy. */
   lastBackupAt?: number
+  /** See AssignedVm.holdsUndurableWork — a resumed VM keeps its mark across a restart. */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
   /** See AssignedVm.stateSince. */
   stateSince?: number
   /** See AssignedVm.repoLinked. */

@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { findDuplicateOpens, parseLog } from '../ops/metal-duplicate-opens'
+import { findDuplicateOpens, findEvictedUndurableSnapshots, parseLog } from '../ops/metal-duplicate-opens'
 
 const LOG = [
   // Before the restart: the last time the member was ever saved.
@@ -65,6 +65,23 @@ describe('metal-duplicate-opens', () => {
     ].join('\n')
     expect(findDuplicateOpens(parseLog(late), 10 * 60_000)).toEqual([])
     expect(findDuplicateOpens(parseLog(late), 4 * 60 * 60_000).length).toBe(1)
+  })
+
+  test('finds path-2 keys: a refused retire whose snapshot was then evicted (SHO-720 section E)', () => {
+    const log = [
+      '2026-12-12T06:23:45Z dal-2 metal-agent[1]: [pool] retiring e058f60b aborted ({"step":"data","ok":false,"detail":"data_untrusted"}) — suspending instead',
+      '2026-12-12T06:25:15Z dal-2 metal-agent[1]: [pool] local snapshot for e058f60b is stale (rootfs sz1-mt2 != sz9-mt9) — evicting and cold-booting for fresh guest code',
+      // A key whose work DID reach durable storage between the two lines is safe.
+      '2026-12-12T07:00:00Z dal-1 metal-agent[1]: [pool] retiring be7448b6 aborted ({"step":"source","ok":false}) — suspending instead',
+      '2026-12-12T07:01:00Z dal-1 metal-agent[1]: [pool] saved source backup for be7448b6 (1200 bytes)',
+      '2026-12-12T07:02:00Z dal-1 metal-agent[1]: [pool] local snapshot for be7448b6 is stale (rootfs sz1-mt2 != sz9-mt9) — evicting and cold-booting for fresh guest code',
+    ].join('\n')
+
+    const found = findEvictedUndurableSnapshots(parseLog(log))
+
+    expect(found.map((f) => f.key)).toEqual(['e058f60b'])
+    expect(found[0].suspendedAt).toBe(Date.parse('2026-12-12T06:23:45Z'))
+    expect(found[0].evictedAt).toBe(Date.parse('2026-12-12T06:25:15Z'))
   })
 
   test('reads journald` short-iso lines', () => {

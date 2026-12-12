@@ -54,6 +54,10 @@ export interface DuplicateOpen {
 
 /** `[pool] adopted 47 live microVM(s) across restart: k1, k2, …` (and its sibling shapes). */
 const ADOPT_RE = /adopted \d+ live (?:micro)?VM\(s\)(?: across restart)?: (.*)$/
+/** `[pool] retiring <key> aborted (…) — suspending instead`. */
+const SUSPEND_INSTEAD_RE = /\[pool\] retiring (\S+) aborted .*suspending instead/
+/** `[pool] local snapshot for <key> is stale (rootfs …) — evicting …` (and the behind-durable twin). */
+const SNAPSHOT_EVICT_RE = /\[pool\] local snapshot for (\S+) is .*— evicting/
 /** `[pool] opened <key> mode=assigned stale=member_data …`. */
 const OPEN_RE = /\[pool\] opened (\S+) mode=(\S+)(.*)$/
 const STALE_RE = /\bstale=([^\s]+)/
@@ -189,6 +193,67 @@ export function findDuplicateOpens(lines: LogLine[], windowMs = 10 * 60_000): Du
   return out
 }
 
+/** A path-2 case: a refused retire's snapshot evicted before anything durable held it. */
+export interface EvictedUndurableSnapshot {
+  key: string
+  /** When the retire fell back to a plain suspend. */
+  suspendedAt: number | null
+  /** When the next open threw that snapshot away for fresh guest code. */
+  evictedAt: number | null
+  /** Last durable backup for the key before the eviction, if the log says. */
+  lastBackupAt: number | null
+  suspendLine: string
+  evictLine: string
+}
+
+/**
+ * Path 2 (SHO-720 section E): a stale-rootfs retire ABORTS because the work is
+ * not durable, `suspendOrRetire` falls back to a plain suspend, and the next open
+ * evicts that snapshot as stale-rootfs and cold-boots from older durable state —
+ * throwing away the only copy. Before the fix nothing logged a connection between
+ * the two lines, so the whole class was invisible.
+ */
+export function findEvictedUndurableSnapshots(lines: LogLine[], windowMs = 7 * 24 * 60 * 60_000): EvictedUndurableSnapshot[] {
+  const suspended = new Map<string, { at: number | null; line: string; backupsAt: Array<number | null> }>()
+  const out: EvictedUndurableSnapshot[] = []
+
+  for (const line of lines) {
+    const backed = SAVED_SOURCE_RE.exec(line.text) ?? SAVED_MEMBER_RE.exec(line.text)
+    if (backed) {
+      // Remember backups AFTER each suspend, so "no backup in between" is checkable.
+      for (const entry of suspended.values()) entry.backupsAt.push(line.at)
+      continue
+    }
+    const suspend = SUSPEND_INSTEAD_RE.exec(line.text)
+    if (suspend) {
+      suspended.set(suspend[1], { at: line.at, line: line.text.trim(), backupsAt: [] })
+      continue
+    }
+    const evict = SNAPSHOT_EVICT_RE.exec(line.text)
+    if (!evict) continue
+    const entry = suspended.get(evict[1])
+    if (!entry) continue
+    const within = entry.at == null || line.at == null ? true : Math.abs(line.at - entry.at) <= windowMs
+    if (!within) continue
+    // A successful backup after the suspend means the work was durable, so the
+    // eviction was safe and this is not a path-2 case.
+    if (entry.backupsAt.some((at) => at != null)) {
+      suspended.delete(evict[1])
+      continue
+    }
+    out.push({
+      key: evict[1],
+      suspendedAt: entry.at,
+      evictedAt: line.at,
+      lastBackupAt: null,
+      suspendLine: entry.line,
+      evictLine: line.text.trim(),
+    })
+    suspended.delete(evict[1])
+  }
+  return out
+}
+
 function fmt(at: number | null): string {
   return at == null ? '?' : new Date(at).toISOString().replace('T', ' ').replace('.000Z', 'Z')
 }
@@ -277,16 +342,17 @@ async function main(argv: string[]): Promise<void> {
     usage()
   }
 
-  const dupes = findDuplicateOpens(parseLog(text), windowMs)
+  const parsed = parseLog(text)
+  const dupes = findDuplicateOpens(parsed, windowMs)
+  const evicted = findEvictedUndurableSnapshots(parsed)
   if (asJson) {
-    console.log(JSON.stringify({ windowMs, duplicates: dupes }, null, 2))
+    console.log(JSON.stringify({ windowMs, duplicates: dupes, evictedUndurableSnapshots: evicted }, null, 2))
     return
   }
   if (!dupes.length) {
-    console.log('No duplicate opens: no cold boot overlapped adoption of its own key in this window.')
-    return
+    console.log('Path 1: no cold boot overlapped adoption of its own key in this window.')
   }
-  console.log(`${dupes.length} key(s) cold-booted while their live VM was being adopted:\n`)
+  if (dupes.length) console.log(`${dupes.length} key(s) cold-booted while their live VM was being adopted:\n`)
   for (const d of dupes) {
     console.log(`  ${d.key}`)
     console.log(`    adopted at        ${fmt(d.adoptedAt)}`)
@@ -294,10 +360,26 @@ async function main(argv: string[]): Promise<void> {
     console.log(`    last backup before ${fmt(d.lastBackupAt)}`)
     if (d.repointLine) console.log(`    orphaned:         ${d.repointLine}`)
   }
-  console.log(
-    '\nEvery key above may have lost the work its adopted VM had not saved. ' +
-      'Check each one against its durable backup before assuming the newer tree is right.',
-  )
+  if (dupes.length) {
+    console.log(
+      '\nEvery key above may have lost the work its adopted VM had not saved. ' +
+        'Check each one against its durable backup before assuming the newer tree is right.',
+    )
+  }
+  if (!evicted.length) {
+    console.log('Path 2: no refused-retire snapshot was evicted for fresh guest code in this window.')
+  } else {
+    console.log(`\n${evicted.length} key(s) parked unsaved work in a snapshot and then evicted it (path 2):\n`)
+    for (const e of evicted) {
+      console.log(`  ${e.key}`)
+      console.log(`    retire aborted    ${fmt(e.suspendedAt)}`)
+      console.log(`    snapshot evicted  ${fmt(e.evictedAt)}   (no successful backup in between)`)
+    }
+    console.log(
+      '\nThose snapshots were the only copy of the work at the time; the cold boot that followed wrote older ' +
+        'durable state back as the newest archive.',
+    )
+  }
 }
 
 if (import.meta.main) {

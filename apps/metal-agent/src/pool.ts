@@ -49,6 +49,7 @@ import {
 import { hostMemory } from './host-memory'
 import { hostKsm, type KsmCounters } from './host-ksm'
 import { classifyRecycleFailure, type RecycleAbortClass } from './recycle-classify'
+import { prevRootfsPath, stackCachePathFor } from './self-update'
 import { LiveRegistry, pidAlive, type LiveVmEntry, type MemberDataState } from './live-registry'
 import type { BunFile } from 'bun'
 import { archiveBodySize, type ArchiveBody } from './archive-body'
@@ -307,6 +308,21 @@ export function exportDeadlineMs(baseMs: number, knownBytes?: number): number {
   if (!knownBytes || knownBytes <= 0) return baseMs
   const extra = Math.ceil(knownBytes / EXPORT_DEADLINE_BYTES_STEP) * EXPORT_DEADLINE_STEP_MS
   return Math.min(baseMs + extra, EXPORT_DEADLINE_CEILING_MS)
+}
+
+/**
+ * The "only copy of non-durable work" mark a NEW snapshot keeps.
+ *
+ * It survives a suspend only while the final backup (source, writable data,
+ * home, published data) still failed — that backup succeeding IS the proof the
+ * work is durable now, and the moment the mark must clear so the snapshot can be
+ * evicted normally again (SHO-720, path 2).
+ */
+export function markAfterSuspend(
+  mark: { step: string; reason: string; since: number } | undefined,
+  finalBackupFailed: boolean,
+): { step: string; reason: string; since: number } | undefined {
+  return finalBackupFailed ? mark : undefined
 }
 
 /** Per-chunk allowance for {@link exportDeadlineMs}: 1 s per 20 MB. */
@@ -1244,6 +1260,12 @@ export interface AssignedVm {
   /** Last time the stale-backup alert was logged for this VM (throttle). */
   backupStaleLoggedAt?: number
   /**
+   * Carried from a suspended snapshot that holds non-durable work (SHO-720,
+   * path 2), so a resumed VM stays protected — its next suspend may only drop
+   * the protection once a full backup has actually succeeded.
+   */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
+  /**
    * Workspace runtimes (`ws:` keys): writable-state lineage per MEMBER project,
    * keyed by member id. Each member's database lives in its own subfolder and
    * is backed up to `{memberId}/project-data.tar.gz`, so each needs its own
@@ -1705,6 +1727,14 @@ export interface SuspendedVm {
    * durable snapshot store.
    */
   durableBackupIncomplete?: boolean
+  /**
+   * The VM was suspended as the FALLBACK for a retire that refused because its
+   * work is not durable (`suspendOrRetire`), so this snapshot may be the only
+   * copy of that work (SHO-720, path 2). It is resumed on its own rootfs rather
+   * than evicted as stale, the two GCs leave it and its rootfs alone, and only a
+   * full successful backup clears the mark.
+   */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
 }
 
 export interface GcReport {
@@ -2735,6 +2765,7 @@ export class MetalWarmPool {
       sourceUntrustedReason: e.sourceUntrustedReason,
       stateSince: e.stateSince ?? e.assignedAt,
       lastBackupAt: e.lastBackupAt,
+      holdsUndurableWork: e.holdsUndurableWork,
       repoLinked: e.repoLinked,
       lastHealthOk: healthy,
       quarantine: e.quarantine,
@@ -2913,6 +2944,7 @@ export class MetalWarmPool {
       sourceUntrustedReason: a.sourceUntrustedReason,
       stateSince: a.stateSince,
       lastBackupAt: a.lastBackupAt,
+      holdsUndurableWork: a.holdsUndurableWork,
       repoLinked: a.repoLinked,
       quarantine: a.quarantine,
       openState: a.openState,
@@ -7532,6 +7564,11 @@ export class MetalWarmPool {
         workspaceOrigin: a.workspaceOrigin,
         suspendReason: opts.reason,
         durableBackupIncomplete: finalBackupFailed || undefined,
+        // A mark carried in from a refused retire survives ONLY while the final
+        // backups still fail: this suspend's full backup succeeding is exactly
+        // what clears it, so the snapshot can be evicted normally afterwards
+        // (SHO-720, path 2).
+        holdsUndurableWork: markAfterSuspend(a.holdsUndurableWork, finalBackupFailed),
       }
       const untrustedSource = this.sourceUntrustedReason(a)
 
@@ -7680,6 +7717,8 @@ export class MetalWarmPool {
    */
   async suspendOrRetire(projectId: string, opts: { reason?: SuspendReason } = {}): Promise<SuspendOutcome> {
     const a = this.assigned.get(projectId)
+    /** The step that refused the retire, when we fell back to a plain suspend. */
+    let fallbackFromRefusedRetire: RecycleStep | undefined
     if (a && this.rootfsGeneration(this.bootRootfsIdentity(a), a.handle.vmClass) === 'stale') {
       const r = await this.recycle(projectId, { reason: 'stale-rootfs' })
       if (!r.aborted) {
@@ -7688,9 +7727,15 @@ export class MetalWarmPool {
         return { kind: 'retired' }
       }
       console.warn(`[pool] retiring ${projectId} aborted (${JSON.stringify(r.steps.at(-1))}) — suspending instead`)
+      // The retire refused because the work is not durable, so this snapshot may
+      // become the ONLY copy of it. Mark it (persisted with the index) so nothing
+      // evicts it and an open resumes it on its own rootfs instead of throwing it
+      // away for fresh guest code (SHO-720, path 2).
+      fallbackFromRefusedRetire = r.steps.at(-1)
     }
     try {
       const s = await this.suspend(projectId, opts)
+      if (fallbackFromRefusedRetire) this.markHoldsUndurableWork(projectId, fallbackFromRefusedRetire)
       return { kind: 'suspended', s, staged: this.stagedSuspended.get(projectId) === s }
     } catch (err) {
       // A refused stop is an answer, not an error: the VM keeps running and the
@@ -7870,6 +7915,7 @@ export class MetalWarmPool {
       workspaceOrigin: s.workspaceOrigin,
       durablePending: s.durablePending,
       suspendReason: s.suspendReason,
+      holdsUndurableWork: s.holdsUndurableWork,
       v: 1,
     }
     index.put(e)
@@ -7892,6 +7938,69 @@ export class MetalWarmPool {
    */
   private localSnapshotIsStale(s: SuspendedVm): boolean {
     return !!s.rootfsIdentity && s.rootfsIdentity !== this.classRootfsIdentity(s.snapshot.vmClass ?? 'standard')
+  }
+
+  /**
+   * Where this host can still boot the image `identity` from, or null.
+   *
+   * A snapshot that holds non-durable work can only be resumed on the image it
+   * was frozen against, and a rebuild renames the outgoing image to
+   * `<base>.prev` (see self-update) — one generation back is what we can honour.
+   * The image GC keeps that file while a marked snapshot references it, so this
+   * is the path a path-2 resume uses (SHO-720).
+   */
+  private rootfsPathForIdentity(identity: string | undefined, vmClass: VmClass): string | null {
+    if (!identity) return null
+    const base = classConfig(this.cfg, vmClass).baseRootfs
+    if (identity === this.classRootfsIdentity(vmClass)) return base
+    const staged = this.stagedRootfs(vmClass)
+    if (staged && staged.identity === identity) return staged.path
+    const prev = prevRootfsPath(base)
+    if (existsSync(prev) && computeRootfsIdentity(this.cfg, prev) === identity) return prev
+    return null
+  }
+
+  /**
+   * Is `rootfsPath` the image some snapshot that holds non-durable work can only
+   * be resumed on? Registered with the image GC (`setPrevRootfsKeepGuard`), so
+   * the previous generation is not deleted out from under that snapshot.
+   */
+  rootfsReferencedByMarkedSnapshot(rootfsPath: string): boolean {
+    const identity = computeRootfsIdentity(this.cfg, rootfsPath)
+    if (identity === 'unknown') return false
+    for (const s of [...this.suspended.values(), ...this.stagedSuspended.values()]) {
+      if (s.holdsUndurableWork && s.rootfsIdentity === identity) return true
+    }
+    return false
+  }
+
+  /**
+   * Mark a just-suspended snapshot as the only copy of work that never reached
+   * durable storage. Persisted with the cache index, so the protection survives
+   * an agent restart, and read back everywhere that could throw it away.
+   */
+  private markHoldsUndurableWork(projectId: string, step: RecycleStep | undefined): void {
+    const mark = {
+      step: step?.step ?? 'unknown',
+      reason: step?.detail ?? 'retire aborted: the work is not durable',
+      since: Date.now(),
+    }
+    const s = this.suspended.get(projectId)
+    if (s) {
+      s.holdsUndurableWork = mark
+      this.writeIndex(s)
+    }
+    const staged = this.stagedSuspended.get(projectId)
+    if (staged) {
+      staged.holdsUndurableWork = mark
+      this.writeIndex(staged, this.stagedIndex)
+    }
+    if (!s && !staged) return
+    metrics.inc(M.undurableSnapshotMarked)
+    console.warn(
+      `[pool] snapshot of ${projectId} marked as the only copy of non-durable work (${mark.step}: ${mark.reason}) — ` +
+        `it will be resumed on its own rootfs and never evicted until a full backup succeeds (SHO-720)`,
+    )
   }
 
   /**
@@ -8067,13 +8176,52 @@ export class MetalWarmPool {
     // so drop it — reclaiming NVMe — and fall through to the durable pull (also
     // identity-gated) / cold boot, which brings the project up on new guest code.
     if (s && this.localSnapshotIsStale(s)) {
-      console.log(
-        `[pool] local snapshot for ${projectId} is stale (rootfs ${s.rootfsIdentity} != ` +
-          `${this.classRootfsIdentity(s.snapshot.vmClass ?? 'standard')}) — evicting and cold-booting for fresh guest code`,
-      )
-      this.lastStaleReason.set(projectId, 'rootfs')
-      await this.evictLocal(projectId)
-      s = undefined
+      const vmClass = s.snapshot.vmClass ?? 'standard'
+      // A snapshot that holds the only copy of unsaved work is never thrown away
+      // for fresh guest code. Resume it on the image it was taken on instead
+      // (the self-update path parks the outgoing generation at `<base>.prev`,
+      // and the image GC keeps that file while this mark exists) — then its own
+      // backups can drain the work out, and only then does the mark clear and
+      // normal stale-rootfs eviction apply again (SHO-720, path 2).
+      const keptRootfs = s.holdsUndurableWork ? this.rootfsPathForIdentity(s.rootfsIdentity, vmClass) : null
+      if (keptRootfs) {
+        metrics.inc(M.undurableSnapshotResumedOldRootfs)
+        console.warn(
+          `[pool] resuming ${projectId} on its OLD rootfs (${s.rootfsIdentity}) instead of evicting the snapshot — ` +
+            `it is the only copy of work that never reached durable storage (${s.holdsUndurableWork!.reason})`,
+        )
+        s.snapshot.rootfs = keptRootfs
+        // The old generation's stack cache moved with its image when the new one
+        // was activated (`<live>.prev` and its cache are parked together), so a
+        // resume that keeps the old rootfs must point at the old cache or the
+        // guest comes back with the new generation's dependencies under the old
+        // userspace.
+        const baseRootfs = classConfig(this.cfg, vmClass).baseRootfs
+        const prevCache = stackCachePathFor(keptRootfs)
+        if (keptRootfs === prevRootfsPath(baseRootfs) && existsSync(prevCache) && s.snapshot.stackCache) {
+          s.snapshot.stackCache = prevCache
+        }
+      } else if (s.holdsUndurableWork) {
+        // The image it needs is gone from this host, so it cannot be resumed —
+        // but it is NOT deleted: the marker (and the entry) stay, the files stay,
+        // and an operator can still harvest the work. Cold-boot from durable
+        // storage, which holds strictly older state (SHO-720).
+        metrics.inc(M.undurableSnapshotUnresumable)
+        console.error(
+          `[pool] KEEPING the local snapshot of ${projectId}: it holds work that never reached durable storage ` +
+            `(${s.holdsUndurableWork.reason}) and its rootfs ${s.rootfsIdentity} is no longer on this host, so it ` +
+            `cannot be resumed here. Cold-booting from durable state; the snapshot is untouched.`,
+        )
+        return null
+      } else {
+        console.log(
+          `[pool] local snapshot for ${projectId} is stale (rootfs ${s.rootfsIdentity} != ` +
+            `${this.classRootfsIdentity(vmClass)}) — evicting and cold-booting for fresh guest code`,
+        )
+        this.lastStaleReason.set(projectId, 'rootfs')
+        await this.evictLocal(projectId)
+        s = undefined
+      }
     }
 
     if (s) {
@@ -8096,9 +8244,23 @@ export class MetalWarmPool {
         console.log(`[pool] local snapshot for ${projectId} drifted (${drift.map((d) => d.detail).join('; ')}) — resuming and re-applying`)
       } else if (drift.length) {
         skipStale(drift[0].kind)
-        console.warn(`[pool] local snapshot for ${projectId} is behind durable storage — ${drift[0].detail}; evicting it`)
-        await this.evictLocal(projectId)
-        s = undefined
+        if (local.holdsUndurableWork) {
+          // Never evict the only copy of non-durable work, whatever the drift
+          // says. It is kept (and protected from both GCs) rather than resumed
+          // over newer durable state, and the open falls through to the durable
+          // pull/cold boot so nothing overwrites that state either (SHO-720).
+          metrics.inc(M.undurableSnapshotEvictRefused)
+          console.error(
+            `[pool] KEEPING the local snapshot of ${projectId} (behind durable storage — ${drift[0].detail}): it holds ` +
+              `work that never reached durable storage (${local.holdsUndurableWork.reason}). Not resuming it over the ` +
+              `newer durable state, and not evicting it.`,
+          )
+          s = undefined
+        } else {
+          console.warn(`[pool] local snapshot for ${projectId} is behind durable storage — ${drift[0].detail}; evicting it`)
+          await this.evictLocal(projectId)
+          s = undefined
+        }
       }
     }
 
@@ -8281,6 +8443,9 @@ export class MetalWarmPool {
       // The restored guest runs the image its snapshot was taken on (already
       // gated fresh above); unstamped legacy snapshots count as current.
       bootRootfsIdentity: s.rootfsIdentity ?? this.classRootfsIdentity(s.snapshot.vmClass ?? 'standard'),
+      // A resumed VM keeps the "this is the only copy" mark until one of its own
+      // suspends completes a full backup (SHO-720, path 2).
+      holdsUndurableWork: s.holdsUndurableWork,
       // Carry the runtime token so /pool/export (source backup on suspend) and
       // adopt-on-restart keep working after a resume, not just after an assign.
       runtimeToken: env.RUNTIME_AUTH_SECRET || undefined,
@@ -10108,6 +10273,11 @@ export class MetalWarmPool {
     if (this.openFlight.has(projectId) || this.suspendFlight.has(projectId) || this.recycleFlight.has(projectId)) {
       return false // in-flight
     }
+    if (s.holdsUndurableWork && !opts.alsoDurable) {
+      // Same rule as evictLocal: the snapshot is the only copy (SHO-720).
+      metrics.inc(M.undurableSnapshotEvictRefused)
+      return false
+    }
 
     if (!opts.alsoDurable) {
       if (this.store.kind === 'none') {
@@ -10851,6 +11021,17 @@ export class MetalWarmPool {
   async evictLocal(projectId: string): Promise<boolean> {
     const s = this.suspended.get(projectId)
     if (!s) return false
+    // Never destroy the only copy of work that never reached durable storage,
+    // whichever path asked (stale-rootfs, behind-durable, GC): it is resumed on
+    // its old rootfs instead, and only a full backup clears the mark (SHO-720).
+    if (s.holdsUndurableWork) {
+      metrics.inc(M.undurableSnapshotEvictRefused)
+      console.warn(
+        `[pool] refusing to evict the local snapshot of ${projectId}: it holds the only copy of non-durable work ` +
+          `(${s.holdsUndurableWork.reason})`,
+      )
+      return false
+    }
     await this.deleteLocalArtifacts(s.snapshot)
     this.suspended.delete(projectId)
     this.index.remove(projectId)

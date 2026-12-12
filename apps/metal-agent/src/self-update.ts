@@ -290,7 +290,7 @@ export function failedRootfsPath(base: string): string {
 // rollback would pair the restored image with the cache of the build that failed.
 
 /** The stack-cache file that pairs with a rootfs image (see `stackCacheGeneration`). */
-function stackCachePathFor(image: string): string {
+export function stackCachePathFor(image: string): string {
   if (config.stackCache) return stackCacheGeneration(config.stackCache, image)
   return join(dirname(image), `${STACK_CACHE_FILE}${rootfsGenerationSuffix(image)}`)
 }
@@ -426,6 +426,21 @@ export function reportColdBoot(ok: boolean, error?: string, serial?: string): vo
  * to lose — and keeping 20 GB of a bad image on the disk whose being full is what
  * kills the host is not a trade worth making (SHO-563).
  */
+let prevRootfsKeepGuard: ((path: string) => boolean) | null = null
+
+/**
+ * Register "must this spare image be kept?".
+ *
+ * The pool owns the answer: a snapshot that holds the only copy of unsaved work
+ * can only be resumed on the image it was frozen against, and that image is
+ * exactly the `.prev` generation this GC frees (SHO-720, path 2). Registering a
+ * guard (rather than importing the pool here) keeps the image GC free of the
+ * pool's whole dependency graph.
+ */
+export function setPrevRootfsKeepGuard(guard: ((path: string) => boolean) | null): void {
+  prevRootfsKeepGuard = guard
+}
+
 export function dropSpareGenerations(usedPct: number): void {
   const bases = [config.baseRootfs, config.dockerClass.baseRootfs].filter((b): b is string => !!b)
   const drop = (path: string, label: string): void => {
@@ -448,9 +463,23 @@ export function dropSpareGenerations(usedPct: number): void {
   dropStackCache(stackCachePathFor(failedRootfsPath(config.baseRootfs)), 'failed generation')
   clearFailed(config.agentDir)
   if (getRootfsWatch()) return
-  for (const base of bases) drop(prevRootfsPath(base), 'previous generation')
-  dropStackCache(stackCachePathFor(prevRootfsPath(config.baseRootfs)), 'previous generation')
-  clearPrevious(config.agentDir)
+  let keptPrevious = 0
+  for (const base of bases) {
+    const prev = prevRootfsPath(base)
+    if (prevRootfsKeepGuard?.(prev)) {
+      // A snapshot that never reached durable storage boots from this image, so
+      // dropping it would make that work unresumable (SHO-720, path 2). The disk
+      // pressure is real, but so is the only copy.
+      keptPrevious++
+      console.warn(
+        `[self-update] keeping the previous generation ${prev}: a snapshot holding the only copy of unsaved work boots from it`,
+      )
+      continue
+    }
+    drop(prev, 'previous generation')
+    dropStackCache(stackCachePathFor(prev), 'previous generation')
+  }
+  if (!keptPrevious) clearPrevious(config.agentDir)
 }
 
 /**

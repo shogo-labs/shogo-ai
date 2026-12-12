@@ -61,6 +61,7 @@ import {
   maybeImageGc,
   restartAgent,
   rollbackRootfs,
+  setPrevRootfsKeepGuard,
   type KeptImageName,
 } from './self-update'
 import { SerialWatcher } from './serial-watcher'
@@ -199,6 +200,11 @@ const drain = new RequestDrain()
  * the project elsewhere.
  */
 const startupGate = new StartupGate(() => pool.adoptionComplete)
+
+// The image GC must not free the previous golden rootfs out from under a
+// snapshot that holds the only copy of unsaved work (SHO-720, path 2): that
+// snapshot can only be resumed on the image it was frozen against.
+setPrevRootfsKeepGuard((path) => pool.rootfsReferencedByMarkedSnapshot(path))
 
 /** Routes whose normal duration is minutes, not milliseconds (an open). */
 function isLongControlCall(path: string, method: string): boolean {
