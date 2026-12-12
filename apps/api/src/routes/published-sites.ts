@@ -209,7 +209,13 @@ export function publishedSitesRoutes() {
     }
 
     const { addCustomDomain } = await import('./publish')
-    const result = await addCustomDomain(host.hostProjectId, typeof body?.hostname === 'string' ? body.hostname : '')
+    // The API key's user is the caller (SHO-721): a Shogo-owned workspace can
+    // attach a `<label>.shogo.ai` name, a customer's still cannot.
+    const result = await addCustomDomain(
+      host.hostProjectId,
+      typeof body?.hostname === 'string' ? body.hostname : '',
+      { resolveActorUserId: async () => auth.userId },
+    )
     return c.json(result.body, result.status as any)
   })
 
