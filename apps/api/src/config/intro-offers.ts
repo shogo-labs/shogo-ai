@@ -62,7 +62,10 @@ export interface IntroOfferSpec {
   couponDuration: 'once' | 'repeating'
   /** Fixed id, so creating it is idempotent across pods and deploys. */
   couponId: string
-  /** Rendered as the discount line at checkout: it must say the price goes up. */
+  /**
+   * Rendered as the discount line at checkout: it must say the price goes up,
+   * in at most 40 characters (Stripe rejects a longer coupon name).
+   */
   couponName: string
   /**
    * Stripe product a dedicated price belongs to, with a fixed id so the
@@ -95,7 +98,7 @@ export const INTRO_OFFERS: Record<IntroOfferKey, IntroOfferSpec> = {
     discountMinor: 500,
     couponDuration: 'repeating',
     couponId: 'basic-intro-5-off-3mo',
-    couponName: 'Intro: $5 off for 3 months, then regular price',
+    couponName: 'Intro: $5 off 3 months, then list price',
     product: null,
     // The USD plan prices already exist; no price of the offer's own.
     priceLookupKey: {},
@@ -117,7 +120,7 @@ export const INTRO_OFFERS: Record<IntroOfferKey, IntroOfferSpec> = {
     discountMinor: 60_000,
     couponDuration: 'once',
     couponId: 'india-intro-600-off-1mo',
-    couponName: 'Intro: ₹600 off the first month, then regular price',
+    couponName: 'Intro: ₹600 off first month, then ₹699',
     product: { id: 'shogo_basic_india', name: 'Shogo Basic (India)' },
     priceLookupKey: { basic: 'india_basic_monthly_v1' },
     plans: {
