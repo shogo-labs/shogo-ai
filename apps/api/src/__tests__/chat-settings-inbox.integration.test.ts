@@ -67,7 +67,7 @@ describe('settings', () => {
   test('defaults, validation, and status expiry', async () => {
     expect(await settings.getChatSettings(seed.workspaceId, seed.member)).toMatchObject({
       notifyDefault: 'mentions', keywords: [], emailDigest: 'off', statusText: null,
-      messageSound: 'default', messageTone: 'knock', huddleSound: 'ring',
+      messageSound: 'default', messageTone: 'drift', huddleSound: 'ring',
     })
     await expect(settings.updateChatSettings(seed.workspaceId, seed.member, { quietHours: '25:00-08:00' }))
       .rejects.toThrow('quietHours')
@@ -96,14 +96,23 @@ describe('settings', () => {
     expect(await settings.getChatSettings(seed.workspaceId, seed.viewer)).toMatchObject({ messageSound: 'default', huddleSound: 'ring' })
   })
 
-  test('message tone is validated and saved per person, defaulting to Soft Knock', async () => {
+  test('message tone is validated and saved per person, defaulting to Drift', async () => {
     await expect(settings.updateChatSettings(seed.workspaceId, seed.member, { messageTone: 'airhorn' }))
       .rejects.toThrow('messageTone')
 
-    const saved = await settings.updateChatSettings(seed.workspaceId, seed.member, { messageTone: 'glass' })
-    expect(saved.messageTone).toBe('glass')
+    // Drift is the default; Ember and Soft Knock are both still accepted.
+    expect((await settings.getChatSettings(seed.workspaceId, seed.viewer)).messageTone).toBe('drift')
+    for (const tone of ['ember', 'knock'] as const) {
+      const saved = await settings.updateChatSettings(seed.workspaceId, seed.member, { messageTone: tone })
+      expect(saved.messageTone).toBe(tone)
+      expect((await settings.getChatSettings(seed.workspaceId, seed.member)).messageTone).toBe(tone)
+    }
+
+    const glass = await settings.updateChatSettings(seed.workspaceId, seed.member, { messageTone: 'glass' })
+    expect(glass.messageTone).toBe('glass')
     expect((await settings.getChatSettings(seed.workspaceId, seed.member)).messageTone).toBe('glass')
-    expect((await settings.getChatSettings(seed.workspaceId, seed.viewer)).messageTone).toBe('knock')
+    // Another person still reads the default.
+    expect((await settings.getChatSettings(seed.workspaceId, seed.viewer)).messageTone).toBe('drift')
   })
 
   test('quiet hours handle windows that cross midnight', () => {

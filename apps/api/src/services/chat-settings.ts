@@ -18,7 +18,7 @@ export const DIGEST_MODES = ['off', 'daily'] as const
 export const MESSAGE_SOUNDS = ['default', 'subtle', 'off'] as const
 export type MessageSound = (typeof MESSAGE_SOUNDS)[number]
 /** Which sound a chat message plays on web and desktop. */
-export const MESSAGE_TONES = ['knock', 'chirp', 'pristine', 'definite', 'juntos', 'confirmation', 'question', 'glass'] as const
+export const MESSAGE_TONES = ['drift', 'ember', 'knock', 'chirp', 'pristine', 'definite', 'juntos', 'confirmation', 'question', 'glass'] as const
 export type MessageTone = (typeof MESSAGE_TONES)[number]
 export const HUDDLE_SOUNDS = ['ring', 'chime', 'off'] as const
 export type HuddleSound = (typeof HUDDLE_SOUNDS)[number]
@@ -65,7 +65,7 @@ const DEFAULTS: ChatSettings = {
   keywords: [],
   emailDigest: 'off',
   messageSound: 'default',
-  messageTone: 'knock',
+  messageTone: 'drift',
   huddleSound: 'ring',
   dmInActivity: false,
   threadRepliesInBadge: true,
@@ -102,7 +102,7 @@ export function serializeSettings(row: any, now = new Date()): ChatSettings {
     keywords: parseKeywords(row.keywords),
     emailDigest: row.emailDigest === 'daily' ? 'daily' : 'off',
     messageSound: (MESSAGE_SOUNDS as readonly string[]).includes(row.messageSound) ? row.messageSound : 'default',
-    messageTone: (MESSAGE_TONES as readonly string[]).includes(row.messageTone) ? row.messageTone : 'knock',
+    messageTone: (MESSAGE_TONES as readonly string[]).includes(row.messageTone) ? row.messageTone : 'drift',
     huddleSound: (HUDDLE_SOUNDS as readonly string[]).includes(row.huddleSound) ? row.huddleSound : 'ring',
     dmInActivity: row.dmInActivity === true,
     threadRepliesInBadge: row.threadRepliesInBadge !== false,

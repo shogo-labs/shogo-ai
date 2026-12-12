@@ -46,7 +46,7 @@ export function TeamChatNotifier() {
   const { settings } = useChatSettings(Platform.OS === 'web' ? workspaceId : null)
   const messageSoundRef = useRef(settings?.messageSound ?? 'default')
   messageSoundRef.current = settings?.messageSound ?? 'default'
-  const messageTone = settings?.messageTone ?? 'knock'
+  const messageTone = settings?.messageTone ?? 'drift'
   const messageToneRef = useRef(messageTone)
   messageToneRef.current = messageTone
 
