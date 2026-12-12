@@ -115,7 +115,7 @@ describe('coupon', () => {
   // line and the step-up reads as fine print.
   test('coupon name states the price returns to list after the intro months', () => {
     const p = offer.introCouponParams()
-    expect(p.name).toBe('Intro: $5 off for 3 months, then regular price')
+    expect(p.name).toBe('Intro: $5 off 3 months, then list price')
   })
 
   test('reuses an existing coupon without creating one', async () => {

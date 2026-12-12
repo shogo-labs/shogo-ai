@@ -140,7 +140,7 @@ describe('coupon', () => {
     // plan change like every other offer coupon.
     expect(params.duration_in_months).toBeUndefined()
     expect(params).not.toHaveProperty('applies_to')
-    expect(params.name).toContain('₹600 off the first month')
+    expect(params.name).toBe('Intro: ₹600 off first month, then ₹699')
   })
 
   test('reuses the provisioned coupon without creating one', async () => {
