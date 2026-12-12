@@ -16,7 +16,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { useDomainHttp } from '../contexts/domain'
-import { api, type RegionalPricingResponse } from './api'
+import { api, type RegionalIntroOffer, type RegionalPricingResponse } from './api'
 import { formatCurrencyPrice, formatUsd } from './billing-config'
 
 /**
@@ -74,6 +74,14 @@ export interface RegionalPricing {
   formatPrice: (usd: number) => string
   /** Country-driven copy to show before Checkout; `null` when there is none. */
   recurringCardWarning: string | null
+  /**
+   * The paid intro offers this country may buy (today: the India-only ₹99 first
+   * month). Empty where there is none, so an offer surface renders from server
+   * data instead of a price the app guessed.
+   */
+  offers: RegionalIntroOffer[]
+  /** The offer with this key, or null when it is not sold here. */
+  offer: (key: string) => RegionalIntroOffer | null
 }
 
 export function useRegionalPricing(): RegionalPricing {
@@ -92,15 +100,17 @@ export function useRegionalPricing(): RegionalPricing {
     }
   }, [http])
 
-  return useMemo(
-    () => ({
+  return useMemo(() => {
+    const offers = pricing?.offers ?? []
+    return {
       pricing,
       isLocalCurrency: !!pricing?.currency?.code && pricing.currency.code !== 'USD',
       formatPrice: (usd: number) => formatRegionalPrice(usd, pricing),
       recurringCardWarning: pricing?.notices?.recurringCardWarning ?? null,
-    }),
-    [pricing],
-  )
+      offers,
+      offer: (key: string) => offers.find((o) => o.key === key) ?? null,
+    }
+  }, [pricing])
 }
 
 export function _resetRegionalPricingCacheForTests(): void {

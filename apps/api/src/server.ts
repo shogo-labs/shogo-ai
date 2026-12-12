@@ -333,6 +333,7 @@ const getExchangeRates: any = cloud.getExchangeRates ?? (async () => ({}))
 const convertPrice: any = cloud.convertPrice ?? ((value: unknown) => value)
 const buildRegionalPlans: any = cloud.buildRegionalPlans ?? (() => [])
 const regionalNotices: any = cloud.regionalNotices ?? (() => ({ recurringCardWarning: null }))
+const regionalOffers: any = cloud.regionalOffers ?? (() => [])
 const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {})
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
@@ -8948,12 +8949,37 @@ app.post('/api/billing/checkout', async (c) => {
 
     const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
 
-    // The Basic intro offer: $5 off for 3 months, no trial, Basic by default
-    // and Business when the offer page's upsell asked for it.
-    if (requestedOffer && requestedOffer === basicIntroOfferService.BASIC_INTRO_OFFER) {
-      const introPlan = basicIntroOfferService.basicIntroPlan(planId)
+    // The intro offers: a cheap first period on a real paid subscription, no
+    // trial. `basic_intro` is the USD Meta offer ($3/mo for 3 months, then
+    // $8/mo); `india_intro` is the India-only ₹99 first month, then ₹699/mo.
+    // One branch for both — the specs, the coupon and the session shape live in
+    // `basic-intro-offer.service`, so a third offer is data, not code.
+    // `isIntroOfferKey` is absent on a desktop/local API with no cloud deps.
+    const introOffer = typeof basicIntroOfferService.isIntroOfferKey === 'function'
+      && basicIntroOfferService.isIntroOfferKey(requestedOffer)
+      ? requestedOffer
+      : null
+    if (introOffer) {
+      const offerSpec = basicIntroOfferService.introOfferSpec(introOffer)
+      const introPlan = basicIntroOfferService.introOfferPlan(introOffer, planId)
       if (!introPlan) {
         return c.json({ error: { code: 'invalid_plan', message: `The intro offer is not available on ${planId}` } }, 400)
+      }
+      // A country-scoped offer is sold in its own country. Checkout refuses a
+      // buyer we can place somewhere else; a request with no country header
+      // (desktop, local dev) is let through, since the offer page already
+      // gated it and the session is otherwise identical.
+      const requestCountry = c.req.header('cf-ipcountry') || c.req.header('x-forwarded-country') || null
+      if (!basicIntroOfferService.isIntroOfferAvailableIn(introOffer, requestCountry)) {
+        return c.json(
+          {
+            error: {
+              code: 'offer_not_available_in_country',
+              message: `The ${introOffer} offer is only sold in ${offerSpec.country}.`,
+            },
+          },
+          403,
+        )
       }
       const eligibility = await basicIntroOfferService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
       if (!eligibility.eligible) {
@@ -8968,16 +8994,20 @@ app.post('/api/billing/checkout', async (c) => {
           basicIntroOfferService.BASIC_INTRO_ERROR_STATUS[eligibility.reason] as any,
         )
       }
-      const introPriceId = await resolveCheckoutPriceId(stripe, introPlan, 'monthly')
+      // An offer with its own price (India's INR price) is resolved by its
+      // lookup key; the USD one bills the plan's ordinary monthly price.
+      const introPriceId = await basicIntroOfferService.resolveIntroOfferPriceId(stripe, introOffer, introPlan)
       if (!introPriceId) {
         return c.json({ error: { code: 'price_not_provisioned', message: `The ${introPlan} monthly price has not been created in Stripe yet` } }, 503)
       }
-      const couponId = await basicIntroOfferService.ensureIntroCouponId(stripe)
+      const couponId = await basicIntroOfferService.ensureIntroCouponId(stripe, introOffer)
       if (!couponId) {
         return c.json({ error: { code: 'price_not_provisioned', message: 'The intro offer coupon is not available' } }, 503)
       }
       const frontendUrl = getFrontendUrl()
-      const offerTag = basicIntroOfferService.BASIC_INTRO_OFFER
+      const offerTag = introOffer
+      const offerCurrency = String(offerSpec.currency).toUpperCase()
+      const offerValue = basicIntroOfferService.introOfferPrices(introOffer).plans[introPlan]?.intro
       const affiliate = await affiliateCheckoutOverrides(userId)
       const reuseCustomer = await billingService.findStripeCustomerId(billingWorkspaceId)
       if (reuseCustomer && affiliate.metadata) {
@@ -8990,7 +9020,8 @@ app.post('/api/billing/checkout', async (c) => {
       // Attribution first so it never overrides the offer's own keys.
       const attribution = await checkoutAttributionMetadata(userId)
       const session = await stripe.checkout.sessions.create(
-        basicIntroOfferService.buildBasicIntroCheckoutParams({
+        basicIntroOfferService.buildIntroCheckoutParams({
+          offer: introOffer,
           plan: introPlan,
           priceId: introPriceId,
           couponId,
@@ -9018,12 +9049,25 @@ app.post('/api/billing/checkout', async (c) => {
         plan: introPlan,
         billing_interval: 'monthly',
         trial: false,
+        // The currency and the first-period value, so an offer that is not USD
+        // is not summed into the dollar revenue in a report.
+        currency: offerCurrency,
+        ...(offerValue !== undefined ? { value: offerValue } : {}),
         checkout_session_id: session.id,
         workspace_id: billingWorkspaceId,
         ...billingAttributionProperties(attribution),
       })
       await reportInitiateCheckout(session, userEmail)
-      return c.json({ sessionId: session.id, url: session.url, offer: offerTag }, 200)
+      return c.json(
+        {
+          sessionId: session.id,
+          url: session.url,
+          offer: offerTag,
+          currency: offerCurrency,
+          ...(offerValue !== undefined ? { amount: offerValue } : {}),
+        },
+        200,
+      )
     }
 
     if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
@@ -10384,6 +10428,11 @@ app.get('/api/billing/regional-pricing', async (c) => {
       // Country-driven copy the app shows before Checkout (SHO-709): the app
       // has no country list of its own.
       notices: regionalNotices(country),
+      // The paid offers this country may buy, priced in that country's
+      // currency. Only country-scoped offers are listed (today: the India-only
+      // ₹99 first month), so the app renders an offer page from server data
+      // instead of hardcoding a price we might change.
+      offers: regionalOffers(country),
     })
   } catch (error: any) {
     console.error('[Billing] Regional pricing error:', error)

@@ -33,8 +33,12 @@ export interface TrialOffer {
    * every eligible seat-plan checkout anyway.
    */
   trial: boolean
-  /** `basic_intro` when the link was an offer: the card sells it, not the trial. */
-  offer?: SignupOffer
+  /**
+   * `basic_intro` when the link was an offer: the card sells it, not the trial.
+   * The India offer is not carried here — its copy and price are INR, and it is
+   * sold on the billing page from `GET /api/billing/regional-pricing`.
+   */
+  offer?: Extract<SignupOffer, 'basic_intro'>
   /** The chat session onboarding created for the first build. */
   chatSessionId: string
 }

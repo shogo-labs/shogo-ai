@@ -28,6 +28,7 @@ import {
   META_FBP_COOKIE,
 } from '../../../../packages/shared-app/src/lib/conversion-events'
 import { REGIONAL_PLAN_USD_BASE } from '../config/regional-plan-pricing'
+import { minorToMajor } from '../config/currencies'
 import type { CometlyEventInput } from './cometly'
 import { buildMetaEvent, type MetaServerEvent } from './meta-capi'
 import { parseCookieHeader } from './signup-attribution'
@@ -118,7 +119,16 @@ export function buildInitiateCheckoutEvent(
 ): MetaServerEvent {
   const metadata = session.metadata ?? {}
   const planId = metadata.planId ?? undefined
-  const value = checkoutValueUsd(planId, metadata.billingInterval, Number(metadata.seats ?? 1))
+  // The session knows what it is actually charging and in which currency — an
+  // INR offer session is ₹99, not $8 — so prefer that over the USD list price.
+  // The list price stays as the fallback for a session created without an
+  // amount (older fixtures, a customer-portal session).
+  const chargedMinor = session.amount_total
+  const hasCharge = typeof chargedMinor === 'number' && Number.isFinite(chargedMinor) && chargedMinor > 0
+  const currency = (hasCharge ? session.currency ?? 'usd' : 'usd').toUpperCase()
+  const value = hasCharge
+    ? minorToMajor(chargedMinor, currency)
+    : checkoutValueUsd(planId, metadata.billingInterval, Number(metadata.seats ?? 1))
 
   return buildMetaEvent({
     eventName: 'InitiateCheckout',
@@ -130,7 +140,7 @@ export function buildInitiateCheckoutEvent(
     eventTime: session.created ? session.created * 1000 : now,
     customData: {
       value,
-      currency: 'USD',
+      currency,
       ...(planId ? { content_ids: [planId], content_name: planId } : {}),
       ...(metadata.offer ? { offer: metadata.offer } : {}),
       content_category: 'subscription',
