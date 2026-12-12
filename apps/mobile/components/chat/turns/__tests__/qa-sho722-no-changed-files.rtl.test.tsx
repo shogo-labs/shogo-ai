@@ -19,7 +19,7 @@ import { createReactNativeMock } from "../../../../test/react-native-mock"
 mock.module("react-native", () =>
   createReactNativeMock({
     Platform: { OS: "web", select: (s: any) => s.web ?? s.default },
-  }),
+  } as any),
 )
 mock.module("@shogo/shared-ui/primitives", () => ({
   cn: (...a: unknown[]) => a.filter(Boolean).join(" "),
