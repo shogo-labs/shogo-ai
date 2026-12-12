@@ -19,6 +19,7 @@ import { Hono } from "hono"
 import type { Context } from "hono"
 import { PutObjectCommand, CopyObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3"
 import { prisma } from "../lib/prisma"
+import { getAdminAccess } from "../lib/admin-scopes"
 import { removePublishedCustomDomainMapping } from "../lib/published-custom-domain-mapping"
 import { deriveProjectRuntimeToken } from "../lib/project-runtime-token"
 import { runtimeFetch } from "../lib/runtime-fetch"
@@ -213,19 +214,74 @@ function validateSubdomain(subdomain: string): { valid: boolean; reason?: string
 // suffix so `foo.shogo.ai` and `shogo.one` are both rejected.
 const RESERVED_DOMAIN_SUFFIXES = ["shogo.ai", "shogo.one", "shogo.app", "shogo.dev"]
 
+// The one zone a Shogo-owned project may attach a *free* first-level name
+// under (`learn.shogo.ai`). `shogo.one` is the publish wildcard, `shogo.app`
+// and `shogo.dev` are platform zones — none of them accept a custom hostname
+// at any depth, not even from us.
+const PLATFORM_HOSTNAME_ZONE = "shogo.ai"
+
+// Names we serve ourselves; add here before serving a new one. A Shogo-owned
+// project may claim any unused first-level `<label>.shogo.ai`, but never one of
+// these: they already route to a platform service, so attaching one as a custom
+// hostname would hijack or collide with it. (Zone-wide rules — bare zones,
+// `shogo.one`/`shogo.app`/`shogo.dev`, deeper names — are enforced separately.)
+export const PLATFORM_HOSTNAME_LABELS = new Set([
+  ...RESERVED_SUBDOMAINS,
+  "tunnel", // runtime tunnels
+  "releases", // release artifacts
+  "preview", // preview hosts (`x.preview.shogo.ai` also fails as a deeper name)
+  "ai", // ai.shogo.app
+  "cdn", // cdn.shogo.one
+])
+
 // RFC 1123 hostname: 1-63 char labels, alphanumeric + hyphen (not at the
 // ends), at least two labels (must be a FQDN, not a bare label).
 const HOSTNAME_PATTERN =
   /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
 
+/** Lowercase, trim and drop a trailing dot: the form everything else compares. */
+function normalizeHostname(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.$/, "")
+}
+
+/** Does this hostname live under a Shogo-operated zone? */
+function isReservedHostname(hostname: string): boolean {
+  return RESERVED_DOMAIN_SUFFIXES.some((s) => hostname === s || hostname.endsWith(`.${s}`))
+}
+
+/**
+ * Why a Shogo-owned project still can't have this reserved hostname, or `null`
+ * when it may. Allowed is exactly one label directly under `shogo.ai` that is
+ * not a name the platform already serves (SHO-721).
+ */
+function platformReservedHostnameReason(hostname: string): string | null {
+  const suffix = `.${PLATFORM_HOSTNAME_ZONE}`
+  if (!hostname.endsWith(suffix)) {
+    return `Only a name under ${PLATFORM_HOSTNAME_ZONE} can be attached; shogo.one, shogo.app and shogo.dev are served by Shogo's publish and platform zones`
+  }
+  const label = hostname.slice(0, -suffix.length)
+  if (!label || label.includes(".")) {
+    return `Only a single-level name directly under ${PLATFORM_HOSTNAME_ZONE} can be attached, like learn.${PLATFORM_HOSTNAME_ZONE}`
+  }
+  if (label.startsWith("staging") || PLATFORM_HOSTNAME_LABELS.has(label)) {
+    return `"${label}.${PLATFORM_HOSTNAME_ZONE}" is a hostname Shogo serves itself`
+  }
+  return null
+}
+
 /**
  * Validate a user-supplied custom hostname (e.g. "app.acme.com"). Returns a
  * normalised (lowercased, trimmed, no trailing dot) hostname on success.
+ *
+ * `allowPlatformReserved` is only set for a request from Shogo's own projects
+ * (see `isPlatformRequester`); for everyone else a hostname under a
+ * Shogo-operated zone is rejected exactly as it always was.
  */
-function validateCustomHostname(
+export function validateCustomHostname(
   raw: string,
+  opts: { allowPlatformReserved?: boolean } = {},
 ): { valid: true; hostname: string } | { valid: false; reason: string } {
-  const hostname = raw.trim().toLowerCase().replace(/\.$/, "")
+  const hostname = normalizeHostname(raw)
   if (!hostname) {
     return { valid: false, reason: "Domain is required" }
   }
@@ -238,12 +294,14 @@ function validateCustomHostname(
   if (!HOSTNAME_PATTERN.test(hostname)) {
     return { valid: false, reason: "Enter a valid domain like app.example.com" }
   }
-  if (
-    RESERVED_DOMAIN_SUFFIXES.some(
-      (s) => hostname === s || hostname.endsWith(`.${s}`),
-    )
-  ) {
-    return { valid: false, reason: "This domain is managed by Shogo" }
+  if (isReservedHostname(hostname)) {
+    if (!opts.allowPlatformReserved) {
+      return { valid: false, reason: "This domain is managed by Shogo" }
+    }
+    const platformReason = platformReservedHostnameReason(hostname)
+    if (platformReason) {
+      return { valid: false, reason: platformReason }
+    }
   }
   return { valid: true, hostname }
 }
@@ -2951,10 +3009,12 @@ export interface DomainRouteResult {
  */
 async function requirePublishedProject(
   projectId: string,
-): Promise<{ ok: true; publishedSubdomain: string } | { ok: false; result: DomainRouteResult }> {
+): Promise<
+  { ok: true; publishedSubdomain: string; workspaceId: string } | { ok: false; result: DomainRouteResult }
+> {
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { publishedSubdomain: true },
+    select: { publishedSubdomain: true, workspaceId: true },
   })
   if (!project) {
     return {
@@ -2976,7 +3036,42 @@ async function requirePublishedProject(
       },
     }
   }
-  return { ok: true, publishedSubdomain: project.publishedSubdomain }
+  return { ok: true, publishedSubdomain: project.publishedSubdomain, workspaceId: project.workspaceId }
+}
+
+/**
+ * Is this request from Shogo itself rather than a customer? The reserved-zone
+ * guard stays for customers; Shogo's own projects may attach a free
+ * first-level `<label>.shogo.ai` (SHO-721). Two rules, both from data we
+ * already have — no env var, no schema flag:
+ *
+ *   1. the caller is a platform super-admin (someone using the Publishing
+ *      panel), or
+ *   2. the project's workspace is owned by one — the agent path authenticates
+ *      with a runtime token and carries no user id, so there is no caller to
+ *      check.
+ *
+ * `actorUserId` is undefined on the agent/internal and desktop paths.
+ */
+async function isPlatformRequester(opts: {
+  workspaceId: string
+  actorUserId?: string | null
+}): Promise<boolean> {
+  if (opts.actorUserId && (await getAdminAccess(opts.actorUserId)).isSuperAdmin) {
+    return true
+  }
+  const owner = await prisma.member.findFirst({
+    where: {
+      workspaceId: opts.workspaceId,
+      // Workspace-scope membership: the row that makes someone the owner of the
+      // workspace, not a project-scoped grant.
+      projectId: null,
+      role: "owner",
+      user: { role: "super_admin" },
+    },
+    select: { id: true },
+  })
+  return !!owner
 }
 
 /**
@@ -3062,7 +3157,30 @@ export async function listCustomDomains(projectId: string): Promise<DomainRouteR
  * The other variant 308-redirects to it at the edge. Deeper subdomains
  * (`app.acme.com`) are added standalone. Returns the full group.
  */
-export async function addCustomDomain(projectId: string, rawHostname: string): Promise<DomainRouteResult> {
+export interface AddCustomDomainOptions {
+  /**
+   * The signed-in caller, as a thunk so it is only awaited when the hostname
+   * needs it: a reserved-zone hostname costs a session lookup, an ordinary
+   * customer domain costs nothing extra. Omitted on machine-to-machine paths.
+   */
+  resolveActorUserId?: () => Promise<string | null | undefined>
+}
+
+/**
+ * Attach a custom domain. Registers a Cloudflare custom hostname and returns
+ * the DNS records the user must add.
+ *
+ * For a bare apex (`acme.com`) or its `www` (`www.acme.com`) we also register
+ * the companion so the user gets both halves of the pair in one step, linked
+ * by a shared `groupId`, with the `www` variant marked primary (canonical).
+ * The other variant 308-redirects to it at the edge. Deeper subdomains
+ * (`app.acme.com`) are added standalone. Returns the full group.
+ */
+export async function addCustomDomain(
+  projectId: string,
+  rawHostname: string,
+  opts: AddCustomDomainOptions = {},
+): Promise<DomainRouteResult> {
   try {
     const guard = await requirePublishedProject(projectId)
     if (!guard.ok) return guard.result
@@ -3072,7 +3190,16 @@ export async function addCustomDomain(projectId: string, rawHostname: string): P
       return { status: 501, body: { error: { code: "not_enabled", message: "Custom domains are not enabled on this deployment" } } }
     }
 
-    const validation = validateCustomHostname(rawHostname ?? "")
+    // A Shogo-operated zone is allowed only for Shogo's own projects, so the
+    // caller is resolved first — and only when the hostname is one of ours.
+    const allowPlatformReserved = isReservedHostname(normalizeHostname(rawHostname ?? ""))
+      ? await isPlatformRequester({
+          workspaceId: guard.workspaceId,
+          actorUserId: opts.resolveActorUserId ? await opts.resolveActorUserId() : undefined,
+        })
+      : false
+
+    const validation = validateCustomHostname(rawHostname ?? "", { allowPlatformReserved })
     if (!validation.valid) {
       return { status: 400, body: { error: { code: "invalid_hostname", message: validation.reason } } }
     }
@@ -3438,10 +3565,19 @@ export function publishStartResponse(c: Context, started: StartPublishResult) {
   )
 }
 
+export interface PublishRoutesOptions {
+  /**
+   * Resolve the signed-in user. Only the custom-domain add uses it today (to
+   * decide whether the caller is Shogo itself, SHO-721), and only when the
+   * hostname is in a Shogo-operated zone. Omitted on machine-only mounts.
+   */
+  resolveUserId?: (c: Context) => Promise<string | null>
+}
+
 /**
  * Create publish routes
  */
-export function publishRoutes() {
+export function publishRoutes(opts: PublishRoutesOptions = {}) {
   const router = new Hono()
 
   /**
@@ -3832,7 +3968,10 @@ export function publishRoutes() {
     } catch {
       return c.json({ error: { code: "invalid_body", message: "Invalid JSON body" } }, 400)
     }
-    const result = await addCustomDomain(c.req.param("projectId"), body?.hostname ?? "")
+    const resolveUserId = opts.resolveUserId
+    const result = await addCustomDomain(c.req.param("projectId"), body?.hostname ?? "", {
+      resolveActorUserId: resolveUserId ? () => resolveUserId(c) : undefined,
+    })
     return c.json(result.body, result.status as any)
   })
 

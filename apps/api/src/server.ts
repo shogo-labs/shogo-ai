@@ -2392,7 +2392,9 @@ app.get('/api/projects/:projectId/domains', async (c) => {
 })
 
 app.post('/api/projects/:projectId/domains', async (c) => {
-  const router = publishRoutes()
+  // The caller decides whether a Shogo-operated hostname is allowed (SHO-721);
+  // every other domain-add answers the same with or without a session.
+  const router = publishRoutes({ resolveUserId: getAuthUserId })
   const url = new URL(c.req.url)
   url.pathname = `/projects/${c.req.param('projectId')}/domains`
   const newReq = new Request(url.toString(), {
