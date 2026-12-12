@@ -80,7 +80,9 @@ const MESSAGE_SOUNDS: Array<{ value: MessageSound; label: string }> = [
   { value: 'off', label: 'Off' },
 ]
 
-const MESSAGE_TONES: Array<{ value: MessageTone; label: string }> = [
+const MESSAGE_TONES: Array<{ value: MessageTone; label: string; hint?: string }> = [
+  { value: 'drift', label: 'Drift', hint: 'Default · two kalimba taps, rising' },
+  { value: 'ember', label: 'Ember', hint: 'One marimba note' },
   { value: 'knock', label: 'Soft Knock' },
   { value: 'chirp', label: 'Chirp' },
   { value: 'pristine', label: 'Pristine' },
@@ -333,7 +335,7 @@ export function ChatPreferencesTab({ highlightSection }: { highlightSection?: st
   })
   const quietValid = /^([01]\d|2[0-3]):[0-5]\d$/.test(quietStart) && /^([01]\d|2[0-3]):[0-5]\d$/.test(quietEnd)
   const messageSound = settings?.messageSound ?? 'default'
-  const messageTone = settings?.messageTone ?? 'knock'
+  const messageTone = settings?.messageTone ?? 'drift'
   const huddleSound = settings?.huddleSound ?? 'ring'
 
   return (
@@ -522,6 +524,7 @@ export function ChatPreferencesTab({ highlightSection }: { highlightSection?: st
               <ChoiceRow
                 key={t.value}
                 label={t.label}
+                hint={t.hint}
                 checked={messageTone === t.value}
                 onPress={() => {
                   void update({ messageTone: t.value })

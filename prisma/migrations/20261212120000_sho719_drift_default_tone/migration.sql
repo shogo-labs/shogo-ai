@@ -1,0 +1,27 @@
+-- Migration: Drift is the default chat message tone (SHO-719)
+--
+-- Drift (two kalimba taps, D5 -> A5) replaces Soft Knock as the tone a chat
+-- message plays on web and desktop. Soft Knock stays selectable, and Ember (one
+-- marimba note on A4) is added — both are new values for `messageTone`, not new
+-- columns, so the column default is the only schema change.
+--
+-- DDL only. Existing `knock` rows move to `drift` (Russell, 2026-12-12): any
+-- settings write — status, DND, keywords — upserts the row stamped with the
+-- default of the time, so a `knock` row is overwhelmingly "never chose" rather
+-- than a deliberate pick. But `chat_user_settings` is a published table, so an
+-- UPDATE here would write the same logical rows in both regions (the SHO-344
+-- outage shape — RUNBOOK §3, and `bun run check:migration-ids` rejects it). The
+-- data change is an idempotent, primary-region-only post-deploy step instead:
+--
+--   bun scripts/backfill-message-tone-drift.ts            # dry run
+--   bun scripts/backfill-message-tone-drift.ts --apply    # US primary only
+--
+-- Until it runs, an existing `knock` row keeps playing Soft Knock: a new column
+-- default only applies to rows written from now on. The desktop SQLite tree is a
+-- single writer per machine, so its migration carries the same UPDATE directly
+-- (apps/desktop/prisma/migrations/20261212055820_sho719_drift_default_tone).
+--
+-- Generated with `prisma migrate diff` from the schema before and after.
+
+-- AlterTable
+ALTER TABLE "chat_user_settings" ALTER COLUMN "messageTone" SET DEFAULT 'drift';
