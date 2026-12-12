@@ -5,13 +5,19 @@
 -- marimba note on A4) is added — both are new values for `messageTone`, not new
 -- columns, so the column default is the only schema change.
 --
--- The default is all that moves. Existing rows keep whatever they hold: a
--- `knock` row cannot be told apart from someone who picked Soft Knock on
--- purpose (any settings write, including status or DND, stamps the row with the
--- default of the time), and rewriting it would silently change the sound of a
--- person who chose it deliberately.
+-- Existing `knock` rows move to `drift` (Russell, 2026-12-12). Any settings
+-- write — status, DND, keywords — upserts the row stamped with the default of
+-- the time, so a `knock` row is overwhelmingly "never chose" rather than a
+-- deliberate pick, and without this UPDATE the new default would be invisible
+-- to everyone who already has a row. Soft Knock stays in the picker, so anyone
+-- who wants it back can choose it; a tone someone did choose is never touched.
 --
--- Generated with `prisma migrate diff` from the schema before and after.
+-- Generated with `prisma migrate diff` from the schema before and after; the
+-- data statement at the end is hand-written and mirrored in the desktop track
+-- (apps/desktop/prisma/migrations/20261212055820_sho719_drift_default_tone).
 
 -- AlterTable
 ALTER TABLE "chat_user_settings" ALTER COLUMN "messageTone" SET DEFAULT 'drift';
+
+-- Data: rows still holding the old default never chose a tone.
+UPDATE "chat_user_settings" SET "messageTone" = 'drift' WHERE "messageTone" = 'knock';

@@ -15,11 +15,12 @@
 -- (one marimba note on A4) is added — both are new values for `messageTone`, not
 -- new columns, so the column default is the only schema change.
 --
--- The default is all that moves. Existing rows keep whatever they hold: a `knock`
--- row cannot be told apart from someone who picked Soft Knock on purpose (any
--- settings write, including status or DND, stamps the row with the default of the
--- time), and rewriting it would silently change the sound of a person who chose
--- it deliberately.
+-- Existing `knock` rows move to `drift` (Russell, 2026-12-12). Any settings write
+-- — status, DND, keywords — upserts the row stamped with the default of the time,
+-- so a `knock` row is overwhelmingly "never chose" rather than a deliberate pick,
+-- and without the UPDATE at the end the new default would be invisible to
+-- everyone who already has a row. Soft Knock stays in the picker, so anyone who
+-- wants it back can choose it; a tone someone did choose is never touched.
 --
 -- The `signup_attributions_userId_key` index rewrite the generator also emitted is
 -- pre-existing drift on `main` (from SHO-708's table) and is left to its own card
@@ -54,6 +55,9 @@ CREATE TABLE "new_chat_user_settings" (
 INSERT INTO "new_chat_user_settings" ("createdAt", "dmInActivity", "dndUntil", "emailDigest", "huddleSound", "id", "keywords", "lastDigestAt", "messageSound", "messageTone", "mobilePushDelay", "notifyDefault", "quietHours", "statusEmoji", "statusExpiresAt", "statusText", "threadRepliesInBadge", "timezone", "updatedAt", "userId", "workspaceId") SELECT "createdAt", "dmInActivity", "dndUntil", "emailDigest", "huddleSound", "id", "keywords", "lastDigestAt", "messageSound", "messageTone", "mobilePushDelay", "notifyDefault", "quietHours", "statusEmoji", "statusExpiresAt", "statusText", "threadRepliesInBadge", "timezone", "updatedAt", "userId", "workspaceId" FROM "chat_user_settings";
 DROP TABLE "chat_user_settings";
 ALTER TABLE "new_chat_user_settings" RENAME TO "chat_user_settings";
+
+-- Data: rows still holding the old default never chose a tone.
+UPDATE "chat_user_settings" SET "messageTone" = 'drift' WHERE "messageTone" = 'knock';
 CREATE INDEX "chat_user_settings_emailDigest_idx" ON "chat_user_settings"("emailDigest");
 CREATE UNIQUE INDEX "chat_user_settings_workspaceId_userId_key" ON "chat_user_settings"("workspaceId", "userId");
 PRAGMA foreign_keys=ON;
