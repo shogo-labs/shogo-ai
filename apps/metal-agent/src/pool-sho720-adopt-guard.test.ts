@@ -28,6 +28,7 @@ import { LiveRegistry, type LiveVmEntry } from './live-registry'
 import { M, metrics } from './metrics'
 import { DuplicateOpenError, MetalWarmPool, exportDeadlineMs, type AssignedVm } from './pool'
 import type { SnapshotStore } from './snapshot-store'
+import { heartbeatRestarting, payload as registerPayload } from './register'
 import { StartupGate } from './startup-gate'
 
 const dirs: string[] = []
@@ -167,6 +168,73 @@ describe('startup gate: no placement call before adopt()', () => {
     expect(r.reused).toBe(true)
     expect(r.handle.pid).toBe(child.pid)
     expect(pool.peek('c7d51ded')?.handle.id).toBe('fcvm-c7d51ded')
+  })
+})
+
+describe('a restart stays marked restarting until it has adopted (round 2)', () => {
+  test('the heartbeat keeps `restarting: true` until adopt() finishes, then clears it', async () => {
+    const cfg = makeCfg()
+    const pool = makePool(cfg)
+
+    // Before adoption the heartbeat must keep the flag the shutting-down process
+    // set: the controller then retries /assign into this host for its 60 s
+    // restart budget instead of the 20 s it gives an ordinary failure. Clearing
+    // it early is what lets a placement move to another host while this one is
+    // still refusing calls (SHO-720).
+    expect(heartbeatRestarting(pool)).toBe(true)
+    const before = await registerPayload(pool, { restarting: heartbeatRestarting(pool) })
+    expect(before.restarting).toBe(true)
+
+    await pool.adopt()
+
+    expect(heartbeatRestarting(pool)).toBe(false)
+    const after = await registerPayload(pool, { restarting: heartbeatRestarting(pool) })
+    expect('restarting' in after).toBe(false)
+  })
+
+  test('an adopted VM carries the SHO-710/711 state that adopt() must not forget', async () => {
+    const cfg = makeCfg()
+    const child = Bun.spawn(['sleep', '30'])
+    cleanups.push(() => child.kill('SIGKILL'))
+    const guest = Bun.serve({ port: 0, fetch: () => new Response('ok') })
+    cleanups.push(() => guest.stop(true))
+
+    // Everything main's adopt() reads off the live registry after SHO-710/711:
+    // coverage clocks, the host-capture cursor, uncovered backups, the refused
+    // stale-data marker and the rotation streak/failure. A resolution that took
+    // the branch side of pool.ts would silently drop them and every adopted VM
+    // would restart its rotation and coverage from zero.
+    const entry = {
+      ...liveEntry(cfg, 'nada', child.pid, `http://localhost:${guest.port}`),
+      dataBackupFailure: {
+        reason: 'unknown' as const,
+        message: 'export timed out after 60000ms',
+        since: 1234,
+        attempts: 7,
+      },
+      dataLastCoveredAt: 1111,
+      dataHostCaptureAt: 2222,
+      dataHostCaptureRetryAt: 3333,
+      homeLastCoveredAt: 4444,
+      backupUncovered: { data: { firstSeenAt: 5000 } },
+      staleDataRefused: { since: 5555, archiveAt: 6666, etag: 'abc' },
+      rotationFailure: { step: 'stop', class: 'transient' as any, detail: 'guest busy', since: 7777, attempts: 3 },
+    }
+    new LiveRegistry(cfg.runDir).put(entry)
+
+    const pool = makePool(cfg)
+    await pool.adopt()
+
+    const a = pool.peek('nada')!
+    expect(a).toBeDefined()
+    expect(a.dataBackupFailure?.attempts).toBe(7)
+    expect(a.dataLastCoveredAt).toBe(1111)
+    expect(a.dataHostCaptureAt).toBe(2222)
+    expect(a.dataHostCaptureRetryAt).toBe(3333)
+    expect(a.homeLastCoveredAt).toBe(4444)
+    expect(a.backupUncovered?.data?.firstSeenAt).toBe(5000)
+    expect(a.staleDataRefused?.etag).toBe('abc')
+    expect(a.rotationFailure?.attempts).toBe(3)
   })
 })
 

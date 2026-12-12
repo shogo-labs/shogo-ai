@@ -623,16 +623,26 @@ pool.start().then(
       (err) => console.error('[metal-agent] promoted-snapshot push failed:', err?.message ?? err),
     )
   },
-  (err) =>
+  (err) => {
     // Adoption did not finish, so this host does NOT know which microVMs are
-    // running and keeps refusing every placement call (503 x-metal-restarting)
-    // rather than let an /assign cold-boot a second VM over one of them. That is
-    // deliberate: a host that takes no work is visible and gets redeployed, a
-    // host that silently replaces a running VM loses user work (SHO-720).
-    console.error(
-      '[metal-agent] pool warmup failed — this host will NOT accept placement calls until it restarts:',
-      err?.message ?? err,
-    ),
+    // running. It keeps refusing every placement call (503 x-metal-restarting)
+    // rather than let an /assign cold-boot a second VM over one of them — but
+    // staying up in that state is worse than going down: it keeps heartbeating
+    // as a healthy host that will never take work, so projects are parked on it
+    // forever. Exit instead and let the supervisor start us again with a fresh
+    // adopt() (the live registry is what makes that restart safe).
+    if (!pool.adoptionComplete) {
+      console.error(
+        '[metal-agent] pool warmup failed before this host finished adopting its live VMs — exiting so the ' +
+          'supervisor restarts us and adopt() runs again:',
+        err?.message ?? err,
+      )
+      process.exit(1)
+    }
+    // Adoption DID finish; this was only the warm-pool fill, which is not worth
+    // taking a working host down for.
+    console.error('[metal-agent] warm-pool fill failed after adoption:', err?.message ?? err)
+  },
 )
 
 // Announce this host to the control plane over the mesh (no-op if unconfigured).
