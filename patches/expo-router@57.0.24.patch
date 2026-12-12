@@ -1,0 +1,32 @@
+diff --git a/build/views/SuspenseFallback.js b/build/views/SuspenseFallback.js
+index 7335ea06f9479b334d4f7b140f39bb37a910b46e..a1c32bd5639f4bdcdd75c2f28828cbdf374f156d 100644
+--- a/build/views/SuspenseFallback.js	
++++ b/build/views/SuspenseFallback.js
+@@ -2,11 +2,26 @@
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.SuspenseFallback = SuspenseFallback;
+ const jsx_runtime_1 = require("react/jsx-runtime");
++const react_1 = require("react");
++const react_native_1 = require("react-native");
+ const Toast_1 = require("./Toast");
++// Shogo patch (SHO-717): upstream renders `null` in production while a lazy
++// route's chunk downloads, so the screen area sits blank and reads as broken.
++// Show a centred spinner instead, after a short delay so a chunk that is
++// already cached never flashes one.
++const SPINNER_DELAY_MS = 150;
+ function SuspenseFallback({ route }) {
+     if (__DEV__) {
+         return ((0, jsx_runtime_1.jsx)(Toast_1.ToastWrapper, { children: (0, jsx_runtime_1.jsx)(Toast_1.Toast, { filename: route, children: "Bundling..." }) }));
+     }
+-    return null;
++    return (0, jsx_runtime_1.jsx)(RouteLoading, {});
++}
++function RouteLoading() {
++    const [visible, setVisible] = (0, react_1.useState)(false);
++    (0, react_1.useEffect)(() => {
++        const timer = setTimeout(() => setVisible(true), SPINNER_DELAY_MS);
++        return () => clearTimeout(timer);
++    }, []);
++    return ((0, jsx_runtime_1.jsx)(react_native_1.View, { testID: "route-loading", accessibilityLabel: "Loading", accessibilityRole: "progressbar", style: { flex: 1, alignItems: "center", justifyContent: "center" }, children: visible ? (0, jsx_runtime_1.jsx)(react_native_1.ActivityIndicator, { size: "large", color: "#8a8a8a" }) : null }));
+ }
+ //# sourceMappingURL=SuspenseFallback.js.map

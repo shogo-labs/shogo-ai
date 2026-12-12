@@ -38,6 +38,13 @@ apt-get install -y -qq \
   iproute2 iptables \
   e2fsprogs mdadm \
   dmsetup lvm2 xfsprogs zstd pigz >/dev/null
+# sqlite3 is what the host-side data capture uses to rebuild a DAMAGED database
+# (`.recover` → a fresh file) when a guest cannot snapshot its own (SHO-710).
+# The clean path (VACUUM INTO) runs through bun, which is always present; without
+# this binary a corrupt database still gets its raw files saved, but the capture
+# reports `recover_unavailable` and no readable copy is produced. Also handy for
+# `POST /data-capture {dryRun:true}` during an incident.
+apt-get install -y -qq sqlite3 >/dev/null
 log "base packages ok"
 
 # --- Data disk: put $WORK on the big local NVMe, not the OS drive ------------

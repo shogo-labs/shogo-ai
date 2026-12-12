@@ -39,6 +39,11 @@ import {
   writeTranscriptToProject,
 } from '../services/meeting.service'
 import { handleLiveChunk, handleLiveEvents, handleStreamTicket } from './workspace-meetings'
+import {
+  browserRecordingStatus,
+  startBrowserRecording,
+  stopBrowserRecording,
+} from '../lib/browser-recording-state'
 import { describeStreamAvailability, runHttpAudioStream } from '../services/meeting-live-stream'
 import { mkdirSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -374,12 +379,8 @@ meetingRoutes.post('/api/local/meetings/install-sherpa', async (c) => {
 // Recording (server-side, for dev mode without Electron)
 // =============================================================================
 
-// In-memory state for browser-based recordings (no Electron bridge needed).
-let browserRecordingState: { isRecording: boolean; id: string | null; startedAt: number } = {
-  isRecording: false,
-  id: null,
-  startedAt: 0,
-}
+// In-memory state for browser-based recordings lives in its own module: it
+// clears itself when the recorder stops checking in (see the file's header).
 
 function getRecordingsDir(): string {
   const home = process.env.HOME || process.env.USERPROFILE || require('os').homedir()
@@ -396,14 +397,12 @@ meetingRoutes.get('/api/local/meetings/recording/status', async (c) => {
     if (bridgeStatus.isRecording) return c.json(bridgeStatus)
   } catch {}
 
-  const duration = browserRecordingState.isRecording
-    ? Math.round((Date.now() - browserRecordingState.startedAt) / 1000)
-    : 0
+  const status = browserRecordingStatus()
 
   return c.json({
-    isRecording: browserRecordingState.isRecording,
-    id: browserRecordingState.id,
-    duration,
+    isRecording: status.isRecording,
+    id: status.id,
+    duration: status.duration,
     audioPath: null,
   })
 })
@@ -423,12 +422,12 @@ meetingRoutes.post('/api/local/meetings/recording/start', async (c) => {
 
   // Fallback: browser-based recording. The actual audio capture happens in the
   // browser via MediaRecorder; the API just tracks state so polling works.
-  if (browserRecordingState.isRecording) {
+  if (browserRecordingStatus().isRecording) {
     return c.json({ error: 'Already recording' }, 400)
   }
 
   const id = `brec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  browserRecordingState = { isRecording: true, id, startedAt: Date.now() }
+  startBrowserRecording(id)
 
   return c.json({ id, audioPath: null, mode: 'browser' })
 })
@@ -456,13 +455,11 @@ meetingRoutes.post('/api/local/meetings/recording/stop', async (c) => {
   }
 
   // Fallback: browser-based recording stop (audio upload handled by /upload)
-  if (!browserRecordingState.isRecording) {
+  if (!browserRecordingStatus().isRecording) {
     return c.json({ error: 'Not recording' }, 400)
   }
 
-  const duration = Math.round((Date.now() - browserRecordingState.startedAt) / 1000)
-  const id = browserRecordingState.id
-  browserRecordingState = { isRecording: false, id: null, startedAt: 0 }
+  const { id, duration } = stopBrowserRecording()
 
   return c.json({ id, duration, mode: 'browser' })
 })

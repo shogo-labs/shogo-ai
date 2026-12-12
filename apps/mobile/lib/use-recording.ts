@@ -74,6 +74,19 @@ const getLiveTranscript = () => liveTranscript
 /** Must stay well under the server's stale-draft window (10 minutes). */
 const RECORDING_HEARTBEAT_MS = 60_000
 
+/**
+ * How long a recording waits for the personal workspace id before it gives up
+ * and uploads chunks instead. The id comes from a lookup that runs behind the
+ * first screen (SHO-705), so it can land after the person has pressed record;
+ * on a cold stack that used to mean the live transcript never even asked for a
+ * ticket. Long enough to cover that lookup, short enough that a genuinely
+ * missing workspace still falls back rather than hanging the recorder.
+ */
+const WORKSPACE_ID_WAIT_MS = 20_000
+
+/** Callers parked until the hook above sees a workspace id for the first time. */
+const workspaceWaiters = new Set<(id: string) => void>()
+
 function newRecordingId(): string {
   return `wrec-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
@@ -115,12 +128,50 @@ export function useRecording() {
   const workspaceId = usePersonalMeetingsWorkspaceId()
   const workspaceIdRef = useRef(workspaceId)
   workspaceIdRef.current = workspaceId
+  // Callers that need the id the moment it exists (the live-transcript ticket
+  // does) wait here instead of failing; see `resolveWorkspaceId`.
+  useEffect(() => {
+    if (!workspaceId) return
+    for (const resolve of workspaceWaiters) resolve(workspaceId)
+    workspaceWaiters.clear()
+  }, [workspaceId])
   const notes = useSyncExternalStore(subscribeRecordingNotes, getRecordingNotes, getRecordingNotes)
   const live = useSyncExternalStore(subscribeLive, getLiveTranscript, getLiveTranscript)
   const [error, setError] = useState<string | null>(null)
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const liveCaptureRef = useRef<LiveCapture | null>(null)
   const liveNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /**
+   * The recording this window started. Only it may renew the recording's
+   * server-side lease: the floating indicator runs this hook in another window,
+   * adopts the id from the status poll, and its draft heartbeat used to renew a
+   * recording nobody was recording — so a tab closed mid-recording kept the
+   * indicator (and its stop control) on screen for the life of the process.
+   */
+  const ownedRecordingIdRef = useRef<string | null>(null)
+
+  /**
+   * The personal workspace id, waiting for it when the lookup behind first paint
+   * has not landed yet. Recording can start before it does, and the ticket
+   * request cannot be minted without it — so ask for a few more seconds instead
+   * of declaring the live transcript unavailable.
+   */
+  const resolveWorkspaceId = useCallback((): Promise<string> => {
+    const current = workspaceIdRef.current
+    if (current) return Promise.resolve(current)
+    return new Promise<string>((resolve, reject) => {
+      const wait = (id: string) => {
+        clearTimeout(timer)
+        workspaceWaiters.delete(wait)
+        resolve(id)
+      }
+      const timer = setTimeout(() => {
+        workspaceWaiters.delete(wait)
+        reject(new Error('Personal workspace not loaded'))
+      }, WORKSPACE_ID_WAIT_MS)
+      workspaceWaiters.add(wait)
+    })
+  }, [])
 
   /**
    * Transcribe the browser's mic stream into the draft meeting: streamed in
@@ -152,10 +203,9 @@ export function useRecording() {
       tap,
       wsBase: toWsBase(API_URL),
       getTicket: async () => {
-        // Read at connect time: recording can start before the workspace id loads.
-        const wsId = workspaceIdRef.current
-        if (!wsId) throw new Error('Personal workspace not loaded')
-        return requestStreamTicket(wsId, liveRecordingId)
+        // The workspace lookup runs behind the first screen (SHO-705), so wait
+        // for it rather than throwing and silently dropping to chunk upload.
+        return requestStreamTicket(await resolveWorkspaceId(), liveRecordingId)
       },
       onMode: (mode) => {
         if (mode === 'chunks') {
@@ -426,10 +476,12 @@ export function useRecording() {
   const cloudBrowser = Platform.OS === 'web' && !isDesktop && configLoaded && !localMode
 
   // Keep the draft alive: the server closes drafts that stop checking in.
-  // Desktop's main process heartbeats for itself.
+  // Desktop's main process heartbeats for itself, and a window that only shows
+  // the indicator for someone else's recording must not renew the lease (see
+  // `ownedRecordingIdRef`).
   const browserRecording = (nativeMode ? native.isRecording : isRecording) && !isDesktop && (localMode || cloudBrowser || nativeMode)
   useEffect(() => {
-    if (!browserRecording || !recordingId) return
+    if (!browserRecording || !recordingId || ownedRecordingIdRef.current !== recordingId) return
     const beat = () => {
       const wsId = workspaceIdRef.current
       if (wsId) meetingsApi(wsId).saveRecordingDraft(recordingId, {}).catch(() => {})
@@ -442,16 +494,41 @@ export function useRecording() {
   const updateNotes = useCallback(
     (next: string) => {
       setRecordingNotes(next)
-      const wsId = workspaceIdRef.current
-      if (!wsId || !recordingId || !(isDesktop || localMode || cloudBrowser || nativeMode)) return
+      if (!recordingId || !(isDesktop || localMode || cloudBrowser || nativeMode)) return
       if (draftTimer.current) clearTimeout(draftTimer.current)
       draftTimer.current = setTimeout(() => {
-        meetingsApi(wsId)
-          .saveRecordingDraft(recordingId, { notes: next })
+        // Wait for the workspace id instead of dropping the write: notes typed
+        // in the first seconds of a recording used to be lost silently when the
+        // lookup (which runs behind the first screen, SHO-705) had not landed.
+        void resolveWorkspaceId()
+          .then((wsId) => meetingsApi(wsId).saveRecordingDraft(recordingId, { notes: next }))
           .catch((err: any) => console.warn('[Recording] Could not save notes:', err?.message ?? err))
       }, 600)
     },
-    [recordingId, isDesktop, localMode, cloudBrowser, nativeMode],
+    [recordingId, isDesktop, localMode, cloudBrowser, nativeMode, resolveWorkspaceId],
+  )
+
+  /**
+   * Write the recording's notes now instead of waiting for the debounce. Called
+   * on Stop, where the last few hundred milliseconds of typing would otherwise
+   * be dropped because the upload finishes the meeting first.
+   */
+  const flushRecordingNotes = useCallback(
+    async (liveRecordingId: string | null) => {
+      if (!liveRecordingId) return
+      if (draftTimer.current) {
+        clearTimeout(draftTimer.current)
+        draftTimer.current = null
+      }
+      const notes = getRecordingNotes()
+      if (!notes.trim()) return
+      const wsId = await resolveWorkspaceId().catch(() => null)
+      if (!wsId) return
+      await meetingsApi(wsId)
+        .saveRecordingDraft(liveRecordingId, { notes })
+        .catch((err: any) => console.warn('[Recording] Could not save notes:', err?.message ?? err))
+    },
+    [resolveWorkspaceId],
   )
 
   const uploadToWorkspace = useCallback(
@@ -462,7 +539,7 @@ export function useRecording() {
       liveRecordingId?: string | null,
       liveChunks?: number,
     ) => {
-      const wsId = workspaceIdRef.current
+      const wsId = await resolveWorkspaceId().catch(() => null)
       if (!wsId) {
         setError('Your personal workspace is still loading. Try again in a moment.')
         return null
@@ -487,7 +564,7 @@ export function useRecording() {
         notifyMeetingsChanged()
       }
     },
-    [],
+    [resolveWorkspaceId],
   )
 
   return {
@@ -521,6 +598,7 @@ export function useRecording() {
           return
         }
         const liveRecordingId = newRecordingId()
+        ownedRecordingIdRef.current = liveRecordingId
         setRecordingId(liveRecordingId)
         void startNativeLive(liveRecordingId)
         return
@@ -532,6 +610,9 @@ export function useRecording() {
         // still valid; made after getUserMedia the context can stay suspended
         // and the live transcript never hears anything.
         const liveContext = createLiveAudioContext()
+        // Set once the API has been told a recording started, so a failure
+        // after that point can undo it (see the catch below).
+        let registeredRecordingId: string | null = null
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
           streamRef.current = stream
@@ -564,9 +645,13 @@ export function useRecording() {
                 '/api/local/meetings/recording/start',
                 {},
               )
-              if (data && 'id' in data) liveRecordingId = data.id
+              if (data && 'id' in data) {
+                liveRecordingId = data.id
+                registeredRecordingId = data.id
+              }
             } catch {}
           }
+          ownedRecordingIdRef.current = liveRecordingId
           setRecordingId(liveRecordingId)
           startLive(stream, liveRecordingId, liveContext)
 
@@ -582,6 +667,15 @@ export function useRecording() {
         } catch (err: any) {
           void liveContext?.close().catch(() => {})
           console.error('Failed to access microphone:', err)
+          // The API was already told this recording had started: undo it, or
+          // the floating indicator keeps a stop control for a recording that
+          // never began until the lease goes stale.
+          if (registeredRecordingId) {
+            ownedRecordingIdRef.current = null
+            void createHttpClient()
+              .post('/api/local/meetings/recording/stop', {})
+              .catch(() => {})
+          }
           if (!localMode) {
             setError('Microphone access was blocked. Allow it in your browser to record.')
             return
@@ -630,6 +724,7 @@ export function useRecording() {
         if (!recording) {
           void liveCaptureRef.current?.stop({ discard: true })
           liveCaptureRef.current = null
+          ownedRecordingIdRef.current = null
           setRecordingId(null)
           setLiveTranscript(null)
           setError('The recording could not be saved.')
@@ -644,6 +739,7 @@ export function useRecording() {
           liveRecordingId,
           coveredChunks,
         )
+        ownedRecordingIdRef.current = null
         setRecordingId(null)
         setLiveTranscript(null)
         return
@@ -673,6 +769,7 @@ export function useRecording() {
             }
 
             setIsRecording(false)
+            ownedRecordingIdRef.current = null
             setRecordingId(null)
             setDuration(0)
             setIsUploading(true)
@@ -693,6 +790,10 @@ export function useRecording() {
 
             // Notify API of stop — if the bridge handled it, audio is already
             // on disk and a meeting record was created server-side; skip upload.
+            // Notes typed in the last moments are still inside the 600 ms
+            // debounce, so write them before the upload finishes the meeting;
+            // otherwise pressing Stop loses them (SHO-718).
+            await flushRecordingNotes(localRecordingId)
             let bridgeHandled = false
             try {
               const http = createHttpClient()
@@ -720,12 +821,13 @@ export function useRecording() {
         const http = createHttpClient()
         await http.post('/api/local/meetings/recording/stop', {})
         setIsRecording(false)
+        ownedRecordingIdRef.current = null
         setRecordingId(null)
         setDuration(0)
       } catch (err: any) {
         console.error('Failed to stop recording:', err)
       }
-    }, [uploadAudio, uploadToWorkspace, nativeMode, native, localMode, recordingId, stopLive]),
+    }, [uploadAudio, uploadToWorkspace, nativeMode, native, localMode, recordingId, stopLive, flushRecordingNotes]),
     isDesktop,
     isLocal: localMode,
     isNative: nativeMode,

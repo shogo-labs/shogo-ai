@@ -33,6 +33,7 @@ import {
   checkTarExit,
   clearSqliteSidecars,
   closeWritableStateHandles,
+  dataExportFailure,
   packWritableState,
   snapshotSqlite,
   SqliteSnapshotError,
@@ -398,9 +399,10 @@ async function realDataArchive(rows: number): Promise<string> {
 /**
  * A database nobody can snapshot, and the two ways that happens (SHO-541).
  *
- * The metal host treats a 500 from `/pool/export-data` as a transient guest
- * problem, so a database it can never read has to fail as a NAMED condition:
- * one VM retried this for four days and 336 attempts with nothing surfacing it.
+ * A 500 from `/pool/export-data` reads as a transient guest problem, so a
+ * database the guest can never read has to fail as a NAMED condition — for one
+ * VM this was retried for four days and 336 attempts with nothing surfacing it,
+ * until the guest started answering 422 for it.
  */
 describe('checkTarExit (SHO-720)', () => {
   /**
@@ -577,5 +579,69 @@ describe('stale sidecar handling on restore', () => {
 
   test('clearSqliteSidecars is a no-op when there is nothing to clear', () => {
     expect(clearSqliteSidecars(scratch())).toEqual([])
+  })
+})
+
+/**
+ * The status `/pool/export-data` answers with, decided by a pure helper so it is
+ * testable without a server or a database (SHO-541).
+ *
+ * A database nobody can `VACUUM INTO` is not going to heal on its own, and the
+ * host's block-on-it rule keys off the NAMED code — but a 500 also said
+ * "transient", which is how one VM retried 336 times in four days. 422 says
+ * permanent, and the body still carries everything the host and the VM's status
+ * line need.
+ */
+describe('dataExportFailure', () => {
+  test('a snapshot failure is 422, named, with what each reader said', () => {
+    const err = new SqliteSnapshotError([
+      { reader: 'live', message: 'database disk image is malformed' },
+      { reader: 'staged copy', message: 'database disk image is malformed' },
+    ])
+
+    const out = dataExportFailure(err)
+
+    expect(out.status).toBe(422)
+    expect(out.body.code).toBe('sqlite_snapshot_failed')
+    expect(out.body.error).toContain('database disk image is malformed')
+    expect(out.body.attempts).toEqual([
+      { reader: 'live', message: 'database disk image is malformed' },
+      { reader: 'staged copy', message: 'database disk image is malformed' },
+    ])
+  })
+
+  test('bounds what it echoes back', () => {
+    const long = 'x'.repeat(500)
+    const out = dataExportFailure(
+      new SqliteSnapshotError(Array.from({ length: 9 }, (_, i) => ({ reader: `r${i}${long}`, message: long }))),
+    )
+
+    expect(out.body.attempts).toHaveLength(4)
+    for (const a of out.body.attempts!) {
+      expect(a.reader.length).toBeLessThanOrEqual(200)
+      expect(a.message.length).toBeLessThanOrEqual(200)
+    }
+  })
+
+  test('anything else stays a 500 with its own code', () => {
+    // A full disk is NOT "anything else": it is the failure that answered
+    // `No space left on device` for seven days while no alert could see it, so
+    // it is named — with the spool's free bytes, which the route passes (SHO-710).
+    expect(dataExportFailure(new Error('ENOSPC: no space left on device'), { freeBytes: 4096 })).toEqual({
+      status: 500,
+      body: { error: 'ENOSPC: no space left on device', code: 'disk_full', spoolFreeBytes: 4096 },
+    })
+    // A code the guest does know but that is not a snapshot failure is kept, so
+    // the host still sees what happened.
+    const coded = Object.assign(new Error('pack failed'), { code: 'tar_failed' })
+    expect(dataExportFailure(coded)).toEqual({
+      status: 500,
+      body: { error: 'pack failed', code: 'tar_failed' },
+    })
+    // A thrown non-Error must not throw again on the error path.
+    expect(dataExportFailure('boom')).toEqual({
+      status: 500,
+      body: { error: 'boom', code: 'export_failed' },
+    })
   })
 })

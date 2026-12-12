@@ -39,6 +39,7 @@ import {
   renameSync,
   cpSync,
   appendFileSync,
+  statfsSync,
 } from 'fs'
 import { hydrateWorkspaceMembers, type MemberSync } from './workspace-hydration'
 import {
@@ -160,12 +161,22 @@ import {
 import {
   archiveNeedsSidecarClear,
   clearSqliteSidecars,
+  dataExportFailure,
   packWritableState,
   writableStateTag,
   WRITABLE_STATE_PATHS,
   SQLITE_SIDECAR_ENTRY,
 } from './writable-state'
-import { logLeakedSpoolDescriptors, spoolDir, spoolPath, spooledFileResponse, sweepSpool } from './spool'
+import {
+  logLeakedSpoolDescriptors,
+  spoolDir,
+  spoolFreeBytes,
+  spoolPath,
+  spoolUsage,
+  spooledFileResponse,
+  sweepSpool,
+} from './spool'
+import { classifyExportFailure, withDiskFullRetry } from './export-failure'
 import { sweepExecCwdMarkers } from './exec-cwd'
 import { extractTarFromUrl, extractTarStream, redactUrls } from './tar-stream'
 import { createPublishedArtifactFilter } from './publish-artifact-filter'
@@ -3668,6 +3679,30 @@ async function flushGitBeforeExport(dir: string): Promise<void> {
   }
 }
 
+/**
+ * Pack an export into the spool, giving a full disk one chance to fix itself.
+ *
+ * The spool is the only writable place big enough to stage these archives, so
+ * it is also the first thing to run out — and a staged archive abandoned by a
+ * request that died is often exactly the space that is missing. `92caf1cd`
+ * answered `No space left on device` for seven days while its last good backup
+ * aged out (SHO-710), so an ENOSPC now sweeps, asks the control plane to grow
+ * the drive and tries once more before it reports `disk_full` to the host.
+ */
+function packIntoSpool<T>(label: string, attempt: () => Promise<T>, onRetry?: () => Promise<void>): Promise<T> {
+  return withDiskFullRetry({
+    attempt,
+    sweep: (maxAgeMs) => sweepSpool(maxAgeMs),
+    grow: async () => {
+      const { requestDiskAutoGrow } = await import('./disk-auto-grow-client')
+      return requestDiskAutoGrow({ usage: spoolUsage(), enospc: true, waitMs: 20_000 })
+    },
+    freeBytes: () => spoolFreeBytes(),
+    log: (message) => console.warn(`[pool/${label}] ${message} (spool ${spoolDir()})`),
+    onRetry,
+  }).then((r) => r.value)
+}
+
 // Metal write-side backup (host-driven). On stop/suspend the metal-agent calls
 // this to pull the project's LATEST source, then uploads it to the durable S3
 // backup ITSELF — the metal guest deliberately holds no S3 credentials. This is
@@ -3707,7 +3742,11 @@ app.post('/pool/export', async (c) => {
         sync.setLfsObjectsDurable((await lfsPushRunner.settle(push, 0)) === 'done')
       }
     }
-    const packed = await sync.packProjectArchive(tmp)
+    const packed = await packIntoSpool('export', () => sync.packProjectArchive(tmp), async () => {
+      try {
+        unlinkSync(tmp)
+      } catch {}
+    })
     if (!packed) return c.body(null, 204) // empty/new workspace — nothing to back up
     const size = statSync(tmp).size
     console.log(`[pool/export] packed workspace source for durable backup (${size} bytes)`)
@@ -3723,7 +3762,7 @@ app.post('/pool/export', async (c) => {
     return res
   } catch (err: any) {
     console.error('[pool/export] failed:', err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed' }, 500)
+    return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
   } finally {
     // The streaming response already unlinked it and owns the descriptor.
     if (!handedOff) {
@@ -3791,7 +3830,15 @@ app.post('/pool/export-repo', async (c) => {
       // otherwise the bytes would be durable nowhere.
       excludeLfsObjects = push?.state === 'done'
     }
-    const packed = await packRepoArchive(destinationDir, tmp, { excludeLfsObjects })
+    const packed = await packIntoSpool('export-repo', () =>
+      packRepoArchive(destinationDir, tmp, { excludeLfsObjects }),
+      // The partial tarball is the ENOSPC casualty: retrying into it re-fails.
+      async () => {
+        try {
+          unlinkSync(tmp)
+        } catch {}
+      },
+    )
     if (!packed) return c.body(null, 204)
     const size = statSync(tmp).size
     console.log(`[pool/export-repo] packed .git for durable backup (${size} bytes)`)
@@ -3808,7 +3855,7 @@ app.post('/pool/export-repo', async (c) => {
     return res
   } catch (err: any) {
     console.error('[pool/export-repo] failed:', err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export-repo failed' }, 500)
+    return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
   } finally {
     if (!handedOff) {
       try {
@@ -4169,16 +4216,28 @@ app.post('/pool/export-data', async (c) => {
   // Under the spool, not os.tmpdir(): this stages a VACUUM INTO copy of the
   // database AND the tar built from it, so in the guest it would be paying for
   // the writable state twice over in RAM. See spool.ts.
-  const stage = await fsp.mkdtemp(join(spoolDir(), 'shogo-data-export-'))
-  const out = join(stage, 'data.tar.gz')
-  try {
-    const pack = await packWritableState({
+  let stage = await fsp.mkdtemp(join(spoolDir(), 'shogo-data-export-'))
+  let out = join(stage, 'data.tar.gz')
+  const packOnce = () =>
+    packWritableState({
       workspaceDir: destinationDir,
       stageDir: join(stage, 'db'),
       outPath: out,
       // Reuse the tag from the 304 check above: it was taken before any of the
       // work below, which is the safe side of the ordering to err on.
       tag,
+    })
+  try {
+    // A full disk is the one export failure the guest can sometimes fix itself:
+    // sweep the spool hard, ask for a grow, retry once. `92caf1cd` answered
+    // `No space left on device` from a 2 KB tar write for a week while a disk
+    // auto-grow sat available and unused (SHO-710).
+    const pack = await packIntoSpool('export-data', packOnce, async () => {
+      // A fresh stage dir for the retry: the first one may hold the half-written
+      // archive that caused the failure.
+      await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
+      stage = await fsp.mkdtemp(join(spoolDir(), 'shogo-data-export-'))
+      out = join(stage, 'data.tar.gz')
     })
     if (!pack) return c.body(null, 204)
 
@@ -4204,14 +4263,16 @@ app.post('/pool/export-data', async (c) => {
     // restores as a healthy-looking database with wrong contents, which is
     // worse than no new backup at all (the last good archive stays intact).
     //
-    // A snapshot failure carries a NAMED code so the host can tell a database
-    // it cannot read from a guest that is merely unhappy: it records the code
-    // on the VM, alerts once, and backs the retry off to hours instead of
+    // The status carries the decision. A snapshot failure is PERMANENT — the
+    // database needs a fixed guest or a human — so it answers 422 with its named
+    // code and what each reader said; anything else is a 500. The host reads the
+    // code out of the body either way and backs the retry off to hours instead of
     // re-exporting a backup that keeps failing every few minutes (SHO-541).
-    // Everything else stays a plain 500.
-    const code = typeof err?.code === 'string' ? err.code : 'export_failed'
-    console.error(`[pool/export-data] failed (${code}):`, err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed', code }, 500)
+    // A full disk carries `disk_full` with the free bytes for the same reason
+    // (SHO-710) — an unidentified ENOSPC is a backup nobody knows is missing.
+    const failure = dataExportFailure(err, { freeBytes: spoolFreeBytes() })
+    console.error(`[pool/export-data] failed (${failure.body.code}):`, err?.message ?? err)
+    return c.json(failure.body, failure.status)
   } finally {
     await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
   }
@@ -4300,8 +4361,13 @@ app.post('/pool/checkpoint-commit', async (c) => {
   try {
     const result = await gitSyncInstance.checkpoint()
     console.log(
-      `[pool/checkpoint-commit] ${result.committed ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}` : 'working tree already committed'}` +
-        `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
+      `[pool/checkpoint-commit] ${
+        result.skipped
+          ? `skipped (${result.skipped})`
+          : result.committed
+            ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}`
+            : 'working tree already committed'
+      }` + `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
     )
     return c.json({ ok: true, ...result, ...(tmp ? { tmp } : {}) })
   } catch (err: any) {

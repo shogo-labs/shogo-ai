@@ -626,6 +626,72 @@ export const config = {
   projectDataLargeMinIntervalMs: parseInt(env('METAL_PROJECT_DATA_LARGE_MIN_INTERVAL_MS', '900000'), 10),
 
   /**
+   * How stale a runtime's durable writable-state archive may be before a
+   * recycle REFUSES to replace the runtime (SHO-710).
+   *
+   * Rotation is the only way a VM reaches new guest code, and the cold boot
+   * that follows a recycle hydrates whatever the durable archive holds. If the
+   * archive is older than the retention window it is no longer a backup of the
+   * data — restoring it is a data loss event with a successful exit code, which
+   * is exactly what a `force` recycle would have done to Samsara. Refusing and
+   * escalating is the only option that cannot lose writes.
+   */
+  dataArchiveMaxStaleMs: parseInt(env('METAL_DATA_ARCHIVE_MAX_STALE_MS', String(7 * 24 * 60 * 60 * 1000)), 10),
+  /**
+   * Host-side writable-state capture from a VM's own disks (SHO-710).
+   *
+   * The only recovery path that reaches a guest whose exporter is broken — and
+   * the only way a VM on pre-#2204 guest code can ever rotate onto a fixed
+   * rootfs. `enabled: false` leaves the periodic sweep off (the recycle and
+   * rescue paths still use it: they are the deadlock breaker).
+   */
+  hostDataCaptureEnabled: env('METAL_HOST_DATA_CAPTURE', '1') !== '0',
+  /** An export failing for at least this long makes a VM eligible for a host capture. */
+  hostDataCaptureAfterMs: parseInt(env('METAL_HOST_DATA_CAPTURE_AFTER_MS', String(60 * 60 * 1000)), 10),
+  /** Never capture the same VM more often than this, per successful capture. */
+  hostDataCaptureMinIntervalMs: parseInt(env('METAL_HOST_DATA_CAPTURE_MIN_INTERVAL_MS', String(6 * 60 * 60 * 1000)), 10),
+  /** Retry delay after a FAILED capture, so a wedged disk is not re-cloned every pass. */
+  hostDataCaptureRetryMs: parseInt(env('METAL_HOST_DATA_CAPTURE_RETRY_MS', String(30 * 60 * 1000)), 10),
+  /**
+   * Hard cap on the quiesce window (guest freeze / Firecracker pause) around the
+   * reflink clone. Everything in that window is guest downtime, so it is
+   * seconds, not minutes — and a clone that cannot finish inside it is skipped
+   * rather than extended.
+   */
+  hostDataCaptureQuiesceMs: parseInt(env('METAL_HOST_DATA_CAPTURE_QUIESCE_MS', '5000'), 10),
+  /**
+   * Hard cap on the whole capture, not only the frozen window.
+   *
+   * Ten minutes is generous for a few-GB `VACUUM INTO` and a tar, and small
+   * enough that a pathological database cannot hold a recycle open or leave a
+   * capture scratch directory growing forever. Hitting it reports
+   * `capture_timeout` and writes nothing further.
+   */
+  hostDataCaptureTimeoutMs: parseInt(env('METAL_HOST_DATA_CAPTURE_TIMEOUT_MS', String(10 * 60 * 1000)), 10),
+  /** `sqlite3` binary used for the `.recover` rebuild of a damaged database. */
+  sqlite3Path: env('METAL_SQLITE3_PATH', 'sqlite3'),
+  /**
+   * How long one durable artifact (database, member database, `.git`, home) may
+   * go without a successful save before it counts as UNCOVERED (SHO-710).
+   *
+   * One hour is the window #2470 measured for this fleet: a 15-minute window
+   * resolved and re-fired on a metronomic 30-minute cycle (17 episodes in 8 h,
+   * ~300 notifications/day) because the stale-rootfs rotation sweep bursts on
+   * :20 and :50, while a 1 h window flapped 0.7% of evaluations. Transient 60 s
+   * export timeouts recover well inside it, so they never raise the signal.
+   */
+  backupUncoveredAfterMs: parseInt(env('METAL_BACKUP_UNCOVERED_AFTER_MS', String(60 * 60 * 1000)), 10),
+  /**
+   * How often an uncovered kind re-ticks `metal_backup_uncovered_total`.
+   *
+   * The alert reads `increase(...[15m]) > 0`, so the tick has to be comfortably
+   * shorter than that window and longer than a rotation sweep: 10 minutes fires
+   * within one window of the threshold crossing and stops within one window of
+   * the backup landing.
+   */
+  backupUncoveredTickMs: parseInt(env('METAL_BACKUP_UNCOVERED_TICK_MS', String(10 * 60 * 1000)), 10),
+
+  /**
    * Parallel ranged GET for large durable artifacts (the ~400 MiB compressed
    * mem image dominates an S3 hydration). A single stream to OCI's S3-compat
    * endpoint caps at ~27 MB/s (~15s for the mem); splitting the object into

@@ -4,19 +4,22 @@ The 12 rendered Shogo buddies live in `apps/mobile/assets/buddy/<preset>/`:
 
 | File | What it is |
 |---|---|
-| `<anim>.webp` | one of the 8 loops (`idle busy needs-you celebrate uh-oh surprised love sleeping`), transparent, 12 fps: 1080 px for `classic`, 256 px for the other presets |
+| `<anim>.webp` | one of the 8 loops (`idle busy needs-you celebrate uh-oh surprised love sleeping`), transparent, 12 fps: 1080 px for `classic`, 512 px for the other presets |
 | `still.webp` | the resting pose (frame 0 of `idle`, same size as the loops), for reduced motion and first paint |
-| `avatar.webp` | 128 px head-and-shoulders crop, for list avatars (never animated) |
+| `avatar.webp` | 256 px head-and-shoulders crop, for list avatars (never animated) |
 
 `lib/buddy-assets.ts` maps them to `require()`s, because Metro needs a literal
 path per file. `lib/__tests__/buddy-assets.test.ts` fails if a preset × anim is
 missing, if the map and the folder disagree, if the main buddy (`classic`, 1080 px)
-passes **14 MB** (it is about 11 MB) or the other 11 presets pass **30 MB** together
+passes **14 MB** (it is about 11 MB) or the other 11 presets pass **65 MB** together
 (about 25 MB).
 
 Only `classic` is exported at 1080 px (SHO-646): it is the buddy the app and shogo.ai
 show large, so it is upscaled 4× with Real-ESRGAN and keyed at the 2080 px crop. The
-other presets are the 256 px SHO-642 export.
+other presets are exported the same way at 512 px: shogo.ai draws them on a 150 px
+picker stage, which an iPhone (3×) renders at 450 px, so the old 256 px export was
+stretched ~1.8× and looked pixelated in Safari. Avatars are 256 px for the same reason
+(48 px chips × 3). The test also fails if a loop, still or avatar drops below those sizes.
 
 ## Re-exporting
 
@@ -31,7 +34,7 @@ keying. Download `realesrgan-ncnn-vulkan-20220424-macos.zip` from the
 ```bash
 rm -rf apps/mobile/assets/buddy/classic   # existing clips are skipped
 SR=<unzipped>/realesrgan-ncnn-vulkan ./apps/mobile/scripts/buddy-assets/export.sh <unzipped>/source-clips apps/mobile/assets/buddy
-# PRESETS="fox kitty" SIZE=256 ... re-exports other presets instead
+# PRESETS="fox kitty" SIZE=512 ... re-exports other presets instead
 python3 apps/mobile/scripts/buddy-assets/stills.py apps/mobile/assets/buddy   # after changing the crop
 ```
 

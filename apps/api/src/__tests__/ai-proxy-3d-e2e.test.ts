@@ -42,7 +42,7 @@ const billingStub = () => ({
   SYSTEM_WORKSPACE_ID: 'system',
   hasBalance: async () => true,
   checkUsageBalance: async () => ({ ok: true }),
-  usageLimitErrorPayload: () => ({ code: 'usage_limit_reached', message: 'limit' }),
+  usageLimitErrorPayload: () => ({ code: 'usage_limit_reached', message: 'limit', status: 402 }),
   hasAdvancedModelAccess: async () => true,
   consumeUsage: async (args: any) => {
     consumeCalls.push(args)

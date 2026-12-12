@@ -155,6 +155,14 @@ export function isWorkspaceRootLfs(
   return projectId === workspaceRootLfsId(auth.workspaceId)
 }
 
+/**
+ * The outcome of resolving a verified runtime token to an owner:
+ *   AuthContext — the project/workspace exists and has a resolvable owner;
+ *   `'gone'`    — the token is valid but its owner row no longer exists (410);
+ *   null        — anything else (falls through, as before).
+ */
+type RuntimeTokenAuthResult = AuthContext | 'gone' | null
+
 function workspaceTokenLfsScope(
   path: string,
   token: string,
@@ -174,11 +182,14 @@ function workspaceTokenLfsScope(
  * workspace itself — the same "representation, not identity" rule as
  * `runtimeTokenAuth`: `userId` is the workspace's owner Member, `via` stays
  * `runtimeToken`, and the capability is still scoped to `ws:<workspaceId>`.
+ *
+ * `'gone'` means the token verified but its workspace no longer exists — the
+ * caller answers 410 instead of falling through to session auth (SHO-554).
  */
 async function workspaceRootTokenAuth(
   path: string,
   workspaceId: string,
-): Promise<AuthContext | null> {
+): Promise<RuntimeTokenAuthResult> {
   const workspace = await prisma.workspace.findUnique({
     where: { id: workspaceId },
     select: {
@@ -190,7 +201,7 @@ async function workspaceRootTokenAuth(
       },
     },
   })
-  if (!workspace) return null
+  if (!workspace) return 'gone'
   const ownerUserId = workspace.members[0]?.userId
   if (!ownerUserId) {
     console.warn(
@@ -210,7 +221,11 @@ async function workspaceRootTokenAuth(
 
 /**
  * Runtime-token auth for `scope.projectId`, or null when the project is
- * missing, outside `scope.workspaceId` (workspace tokens), or has no owner.
+ * outside `scope.workspaceId` (workspace tokens) or has no owner.
+ *
+ * `'gone'` means the token verified but its project row no longer exists: the
+ * capability was issued for that id, so the request is for a deleted project,
+ * not an unauthenticated one (SHO-554).
  *
  * Resolves a real owner userId in the same round-trip as the project
  * existence check. See ../lib/runtime-token.md §3: AuthContext.userId for
@@ -222,7 +237,7 @@ async function workspaceRootTokenAuth(
 async function runtimeTokenAuth(
   path: string,
   scope: { projectId: string; workspaceId?: string },
-): Promise<AuthContext | null> {
+): Promise<RuntimeTokenAuthResult> {
   const project = await prisma.project.findUnique({
     where: { id: scope.projectId },
     select: {
@@ -245,7 +260,14 @@ async function runtimeTokenAuth(
       },
     },
   })
-  if (!project) return null
+  if (!project) {
+    // A `ws:*` / `published:*` scope is a runtime key, never a `projects.id`, so
+    // a miss in the project table says nothing about deletion — those fall
+    // through exactly as before. Only a project-shaped id can answer `gone`.
+    const projectShaped =
+      !scope.projectId.startsWith('ws:') && !scope.projectId.startsWith('published:')
+    return projectShaped ? 'gone' : null
+  }
   if (scope.workspaceId && project.workspaceId !== scope.workspaceId) return null
   const ownerUserId =
     project.members[0]?.userId ??
@@ -268,6 +290,35 @@ async function runtimeTokenAuth(
     isAuthenticated: true,
     via: 'runtimeToken',
   }
+}
+
+/** The LFS routes, which read a `{ message }` body under the LFS media type. */
+const LFS_OBJECT_ROUTE = /^\/api\/projects\/[^/]+\/git\/info\/lfs\/objects\/(?:batch|verify)$/
+
+/**
+ * 410 for a request authenticated by a verified runtime token whose project (or
+ * workspace) row is gone. Answering 401 here made a deleted project look like a
+ * bad credential: its host retried the LFS push forever and could not tell the
+ * two apart (SHO-554). The HMAC already proves the caller was issued this id, so
+ * naming the state leaks nothing.
+ */
+export function runtimeGoneResponse(c: Context): Response {
+  if (LFS_OBJECT_ROUTE.test(c.req.path)) {
+    // git-lfs reads `message` from the body; match ./routes/git-lfs.ts `lfsError`.
+    return new Response(JSON.stringify({ message: 'project deleted' }), {
+      status: 410,
+      headers: { 'Content-Type': 'application/vnd.git-lfs+json' },
+    })
+  }
+  return c.json(
+    {
+      error: {
+        code: 'project_gone',
+        message: 'This project has been deleted — its runtime is being torn down',
+      },
+    },
+    410,
+  ) as Response
 }
 
 /**
@@ -356,11 +407,21 @@ export async function authMiddleware(c: Context, next: Next) {
         : workspaceTokenLfsScope(c.req.path, runtimeToken)
       // A bare workspace runtime pushes its root repo as `ws:<workspaceId>`,
       // which has no `project` row — resolve the owner from the workspace.
-      const runtimeAuth = scope
+      const runtimeAuth: RuntimeTokenAuthResult = scope
         ? scope.workspaceId && scope.projectId === workspaceRootLfsId(scope.workspaceId)
           ? await workspaceRootTokenAuth(c.req.path, scope.workspaceId)
           : await runtimeTokenAuth(c.req.path, scope)
         : null
+      // The token verified, but the project (or workspace) it was issued for is
+      // deleted. Say so instead of falling through to "Authentication required":
+      // a 401 reads as a bad credential, so the host retried a deleted project's
+      // LFS push forever and could never tell the two apart (SHO-554).
+      if (runtimeAuth === 'gone') {
+        console.warn('[authMiddleware] runtime-token for a deleted project — 410', {
+          path: c.req.path,
+        })
+        return runtimeGoneResponse(c)
+      }
       if (runtimeAuth) {
         c.set("auth", runtimeAuth)
         await next()

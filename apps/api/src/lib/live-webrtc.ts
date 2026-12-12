@@ -60,8 +60,8 @@ export async function createLiveWebRtcSession(
       tokenPayload.userId ?? undefined,
     )
     if (!balance.ok) {
-      const { code, message } = billingService.usageLimitErrorPayload(balance.reason)
-      return Response.json(liveErrorBody(message, code), { status: 402 })
+      const { code, message, status } = billingService.usageLimitErrorPayload(balance.reason)
+      return Response.json(liveErrorBody(message, code), { status })
     }
   }
 

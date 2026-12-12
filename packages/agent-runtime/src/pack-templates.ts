@@ -18,7 +18,7 @@
 
 import { stringify as stringifyYaml } from 'yaml'
 import { bundleManifest, DEPARTMENTS } from './work-templates'
-import type { SystemManifest, SetupQuestion } from './system-manifest'
+import { parseSystemManifest, type SystemManifest, type SetupQuestion } from './system-manifest'
 
 export interface PackTemplate {
   id: string
@@ -778,7 +778,25 @@ export function renderAllPackFiles(): Record<string, string> {
   return files
 }
 
-/** Type guard used by the API: a parsed object is a pack manifest, not a bundle. */
+const parsedPackManifests = new WeakMap<PackTemplate, SystemManifest>()
+
+/**
+ * A pack's manifest as a real `SystemManifest`.
+ *
+ * `PackTemplate.manifest` is the authored source, and it leaves out every
+ * section a pack does not use — a department pack has no `triggers`, a
+ * specialist has no `schedules`, a channel has no `boards`. Those defaults
+ * (`triggers: []`, `schedules: []`, …) only exist after `SystemManifestSchema`
+ * parses it, so anything reading a pack (install, preview, catalogue) must go
+ * through here instead of the raw object.
+ */
 export function packManifestOf(pack: PackTemplate): SystemManifest {
-  return pack.manifest as unknown as SystemManifest
+  const cached = parsedPackManifests.get(pack)
+  if (cached) return cached
+  const parsed = parseSystemManifest(pack.manifest)
+  if (!parsed.ok || !parsed.manifest) {
+    throw new Error(`Pack "${pack.id}" does not parse: ${parsed.errors.join('; ')}`)
+  }
+  parsedPackManifests.set(pack, parsed.manifest)
+  return parsed.manifest
 }

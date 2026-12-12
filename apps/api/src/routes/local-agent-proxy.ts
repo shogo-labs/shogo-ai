@@ -5,6 +5,7 @@ import { Hono } from 'hono'
 import type { IRuntimeManager } from '../lib/runtime'
 import { prisma } from '../lib/prisma'
 import { resolveProjectPodUrl } from '../lib/resolve-pod-url'
+import { signupTrustHoldResponse } from '../lib/signup-trust'
 import { deriveProjectRuntimeToken } from '../lib/project-runtime-token'
 import { isFileUpload } from '../lib/chat-attachment-upload'
 
@@ -138,6 +139,9 @@ export function localAgentProxyRoutes(config: { runtimeManager: IRuntimeManager 
         headers: copyResponseHeaders(upstream.headers, c.req.header('origin')),
       })
     } catch (error: any) {
+      // A banned owner is a refusal, not an unavailable runtime (SHO-713).
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       const message = error?.message || 'Project runtime is unavailable'
       console.warn(`[LocalAgentProxy] ${projectId}: ${message}`)
       return c.json({

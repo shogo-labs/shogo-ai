@@ -70,6 +70,11 @@ mock.module('../lib/stripe', () => ({ getStripe: () => null }))
 mock.module('../lib/signup-trust', () => ({
   invalidateSignupTrustHold: mock(() => {}),
   getSignupTrustHold: mock(async () => null),
+  SIGNUP_TRUST_MESSAGES: {
+    email_verification_required: 'Verify your email to start using AI.',
+    account_review_required: 'Your account is under review.',
+    account_banned: 'Account suspended. Contact support@shogo.ai.',
+  },
 }))
 mock.module('../services/abuse/judge', () => ({
   judgeCandidate: mock(async () => null), // overridden per test

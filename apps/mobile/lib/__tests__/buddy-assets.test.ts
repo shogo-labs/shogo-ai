@@ -12,11 +12,17 @@ const MAP_FILE = join(import.meta.dir, '../buddy-assets.ts')
 /**
  * The set must stay comfortably inside the app download. The main buddy is exported at 1080 px
  * (SHO-646; ~11 MB) because the app and shogo.ai show it large, so it has its own allowance; the
- * other presets stay on the 256 px export.
+ * other presets are exported at 512 px.
  */
 const MAIN_PRESET = 'classic'
 const MAIN_BUDGET_BYTES = 14 * 1024 * 1024
-const BUDGET_BYTES = 30 * 1024 * 1024
+const BUDGET_BYTES = 65 * 1024 * 1024
+/**
+ * Smallest edge each file may have. shogo.ai draws the other presets on a 150 px stage and the
+ * avatars as 48 px chips; an iPhone renders those at 3x (450 px / 144 px), so the old 256 px
+ * loops and 128 px avatars were stretched and looked pixelated in Safari.
+ */
+const MIN_EDGE = { main: 1080, preset: 512, avatar: 256 }
 /**
  * How far the transparent rim may sit above the body beside it, in luminance (median over every
  * partly transparent pixel). The keyer keys off a light studio backdrop, so backdrop left in the
@@ -31,6 +37,20 @@ function size(file: string): number {
 }
 
 type Pixels = { width: number; height: number; data: Uint8Array }
+
+/** Canvas size from the WebP header, so animated loops (which Bun.Image cannot decode) are checked too. */
+function webpSize(file: string): { width: number; height: number } {
+  const b = readFileSync(file)
+  if (b.toString('ascii', 0, 4) !== 'RIFF' || b.toString('ascii', 8, 12) !== 'WEBP') throw new Error(`${file} is not a WebP`)
+  const chunk = b.toString('ascii', 12, 16)
+  if (chunk === 'VP8X') return { width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) }
+  if (chunk === 'VP8L') {
+    const bits = b.readUInt32LE(21)
+    return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }
+  }
+  if (chunk === 'VP8 ') return { width: b.readUInt16LE(26) & 0x3fff, height: b.readUInt16LE(28) & 0x3fff }
+  throw new Error(`${file}: unknown WebP chunk ${chunk}`)
+}
 
 /** Bun.Image can only decode still WebPs, so the still/avatar stand in for the animated loops. */
 async function webpPixels(file: string): Promise<Pixels> {
@@ -152,13 +172,29 @@ describe('buddy assets', () => {
     expect(readdirSync(ROOT).sort()).toEqual([...BUDDY_PRESET_IDS].sort())
   })
 
+  test('every loop, still and avatar is big enough to stay sharp on a 3x screen', () => {
+    const small: string[] = []
+    for (const preset of BUDDY_PRESET_IDS) {
+      const edge = preset === MAIN_PRESET ? MIN_EDGE.main : MIN_EDGE.preset
+      for (const name of [...BUDDY_ANIMS, 'still']) {
+        const { width, height } = webpSize(join(ROOT, preset, `${name}.webp`))
+        if (Math.min(width, height) < edge) small.push(`${preset}/${name}.webp ${width}x${height} < ${edge}`)
+      }
+      const avatar = webpSize(join(ROOT, preset, 'avatar.webp'))
+      if (Math.min(avatar.width, avatar.height) < MIN_EDGE.avatar) {
+        small.push(`${preset}/avatar.webp ${avatar.width}x${avatar.height} < ${MIN_EDGE.avatar}`)
+      }
+    }
+    expect(small).toEqual([])
+  })
+
   test('the main buddy stays under its 14 MB budget', () => {
     let total = 0
     for (const file of readdirSync(join(ROOT, MAIN_PRESET))) total += size(join(ROOT, MAIN_PRESET, file))
     expect(total).toBeLessThan(MAIN_BUDGET_BYTES)
   })
 
-  test('the other presets stay under the 30 MB budget', () => {
+  test('the other presets stay under the 65 MB budget', () => {
     let total = 0
     for (const preset of BUDDY_PRESET_IDS) {
       if (preset === MAIN_PRESET) continue

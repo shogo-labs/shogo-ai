@@ -137,17 +137,20 @@ const billingMock = {
       return {
         code: 'entitlement_expired',
         message: 'Your on-demand billing entitlement has expired. Reactivate your subscription or license key to continue using on-demand usage.',
+        status: 402,
       }
     }
     if (reason === 'overage_cap_reached') {
       return {
         code: 'overage_cap_reached',
         message: "You've reached your on-demand spending cap for this period. Raise your cap in Billing settings to continue.",
+        status: 402,
       }
     }
     return {
       code: 'usage_limit_reached',
       message: "You've reached your usage limit. Enable usage-based pricing or upgrade your plan to continue.",
+      status: 402,
     }
   },
   hasAdvancedModelAccess: async () => hasAdvancedModelAccessResult,

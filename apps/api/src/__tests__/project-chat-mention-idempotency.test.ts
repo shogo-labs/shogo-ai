@@ -123,7 +123,7 @@ mock.module('../services/billing.service', () => ({
   hasBalance: async () => true,
   checkUsageBalance: async () => ({ ok: true }),
   getEffectivePlanId: async () => 'free',
-  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit' }),
+  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit', status: reason === 'account_banned' ? 403 : 402 }),
   hasAdvancedModelAccess: async () => true,
 }))
 
