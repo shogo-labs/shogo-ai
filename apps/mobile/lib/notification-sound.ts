@@ -9,15 +9,16 @@
  * message sounds stay silent instead of queueing up. Phones use the system
  * push sound, so the native build uses `notification-sound.native.ts`.
  *
- * Messages play the tone the user picked in Settings > Chat. Soft Knock
- * (`assets/sounds/soft-knock.mp3`) is the default; every tone except Chirp is
- * a recording, decoded once after the first gesture. Until it has loaded, or
- * where it can't be fetched or decoded, the synthesized Chirp cues below play.
+ * Messages play the tone the user picked in Settings > Chat. Drift
+ * (`assets/sounds/drift.mp3`) is the default and Soft Knock is still a choice;
+ * every tone except Chirp is a recording, decoded once after the first
+ * gesture. Until it has loaded, or where it can't be fetched or decoded, the
+ * synthesized Chirp cues below play.
  */
 
 export type MessageSoundKind = 'dm' | 'mention' | 'thread' | 'other'
 export type MessageSoundLevel = 'default' | 'subtle' | 'off'
-export type MessageTone = 'knock' | 'chirp' | 'pristine' | 'definite' | 'juntos' | 'confirmation' | 'question' | 'glass'
+export type MessageTone = 'drift' | 'ember' | 'knock' | 'chirp' | 'pristine' | 'definite' | 'juntos' | 'confirmation' | 'question' | 'glass'
 type RecordedTone = Exclude<MessageTone, 'chirp'>
 
 export interface Tone {
@@ -57,7 +58,7 @@ type AudioCtor = typeof AudioContext
 let context: AudioContext | null = null
 let lastMessageSoundAt = Number.NEGATIVE_INFINITY
 let unlockInstalled = false
-let preferredTone: MessageTone = 'knock'
+let preferredTone: MessageTone = 'drift'
 const toneBuffers = new Map<RecordedTone, AudioBuffer>()
 const toneLoads = new Map<RecordedTone, Promise<AudioBuffer | null>>()
 
@@ -186,7 +187,7 @@ function playRecording(ctx: AudioContext, buffer: AudioBuffer, gainValue: number
 export function playMessageSound(
   kind: MessageSoundKind,
   level: MessageSoundLevel,
-  tone: MessageTone = 'knock',
+  tone: MessageTone = 'drift',
   now: number = Date.now(),
 ): boolean {
   if (level === 'off') return false
@@ -244,7 +245,7 @@ export function messageSoundRecentlyPlayed(now: number = Date.now()): boolean {
  * Plays the message cue for the settings preview. It ignores the throttle, and
  * it's only called from a click, so resuming the context here is allowed.
  */
-export function previewMessageSound(level: MessageSoundLevel, tone: MessageTone = 'knock'): boolean {
+export function previewMessageSound(level: MessageSoundLevel, tone: MessageTone = 'drift'): boolean {
   if (level === 'off') return false
   const ctx = sharedAudioContext()
   if (!ctx) return false
@@ -277,7 +278,7 @@ export function _resetNotificationAudioForTests(): void {
   context = null
   lastMessageSoundAt = Number.NEGATIVE_INFINITY
   unlockInstalled = false
-  preferredTone = 'knock'
+  preferredTone = 'drift'
   toneBuffers.clear()
   toneLoads.clear()
 }
