@@ -8949,6 +8949,16 @@ app.post('/api/billing/checkout', async (c) => {
 
     const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
 
+    // An offer this server does not know must not slide into a full-price
+    // Checkout: the page that sent it promised a discount, so paying list price
+    // is the one outcome worse than an error. Refuse instead. A desktop/local
+    // API has no `isIntroOfferKey` (no cloud deps) and keeps its old behaviour.
+    const isKnownIntroOffer = typeof basicIntroOfferService.isIntroOfferKey === 'function'
+      && basicIntroOfferService.isIntroOfferKey(requestedOffer)
+    if (requestedOffer && !isSoloFounder && typeof basicIntroOfferService.isIntroOfferKey === 'function' && !isKnownIntroOffer) {
+      return c.json({ error: { code: 'invalid_offer', message: `Unknown offer: ${requestedOffer}` } }, 400)
+    }
+
     // The intro offers: a cheap first period on a real paid subscription, no
     // trial. `basic_intro` is the USD Meta offer ($3/mo for 3 months, then
     // $8/mo); `india_intro` is the India-only ₹99 first month, then ₹699/mo.
