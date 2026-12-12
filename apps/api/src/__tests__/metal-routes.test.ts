@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { metalRoutes } from '../routes/metal'
-import { _setMetalWarmPoolController, MetalWarmPoolController } from '../lib/metal-warm-pool-controller'
+import { _setMetalWarmPoolController, getMetalWarmPoolController, MetalWarmPoolController } from '../lib/metal-warm-pool-controller'
 
 const app = metalRoutes()
 
@@ -109,6 +109,22 @@ describe('metalRoutes', () => {
     const status = await req('/status', { token: 'secret-tok' })
     const detail = ((await status.json()) as any).hosts.detail[0]
     expect(detail.load.liveness).toBeUndefined()
+  })
+
+  // The gauge half of the node-agent snapshot was dropped here while the counter
+  // half went through, so `metal.host.gauge` (and with it `metal_cache_local_bytes`
+  // and the durability gauges) had never been received at all. A gauge is state,
+  // not a total, so it cannot be reconstructed from `metrics`.
+  it('ingests the node-agent gauges so metal.host.gauge has data', async () => {
+    const gauges = { metal_cache_local_bytes: 4_242_000_000, metal_data_snapshot_failed_vms: 2 }
+    const reg = await req('/register', { method: 'POST', body: { ...REG, gauges }, token: 'secret-tok' })
+    expect(reg.status).toBe(200)
+    expect(getMetalWarmPoolController().liveHosts()[0].gauges).toEqual(gauges)
+  })
+
+  it('leaves gauges undefined for an older agent that omits them', async () => {
+    await req('/register', { method: 'POST', body: REG, token: 'secret-tok' })
+    expect(getMetalWarmPoolController().liveHosts()[0].gauges).toBeUndefined()
   })
 
   // A misprovisioned box (no METAL_HOST_ID, or a copy of another host's env)
