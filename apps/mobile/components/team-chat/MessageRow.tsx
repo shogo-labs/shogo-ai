@@ -852,10 +852,8 @@ function MessageRowImpl(props: MessageRowProps) {
   }, [message.authorType, message.authorUserId, props.onOpenProfile])
   const running = message.authorType === 'agent' && message.agentStatus === 'running'
   const rawBody = running ? streaming?.text ?? '' : message.text
-  // A link to another message renders as a quote of it and is taken out of the
-  // text; the quote itself is fetched per viewer and never stored on the row.
-  // A link whose author declined a preview is the one exception: it stays in the
-  // text, so the link is still there for anyone who can open it.
+  // In-app message links also get quote cards; keep the original link in the
+  // body so readers can still see and open it. Quotes are fetched per viewer.
   const optOut = useMemo(() => previewOptOutMatcher(message.blocks), [message.blocks])
   const { body, quotes } = useMemo(
     () => extractMessageQuotes(rawBody ?? '', undefined, { skip: optOut }),
