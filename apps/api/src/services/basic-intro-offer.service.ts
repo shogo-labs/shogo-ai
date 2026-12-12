@@ -145,7 +145,7 @@ export function eligibilityMessage(reason: BasicIntroIneligibleReason): string {
 export function introCouponParams(): Stripe.CouponCreateParams {
   return {
     id: BASIC_INTRO_COUPON_ID,
-    name: `Intro: $${BASIC_INTRO_DISCOUNT_USD} off for ${BASIC_INTRO_MONTHS} months`,
+    name: `Intro: $${BASIC_INTRO_DISCOUNT_USD} off for ${BASIC_INTRO_MONTHS} months, then regular price`,
     amount_off: BASIC_INTRO_DISCOUNT_USD * 100,
     currency: 'usd',
     duration: 'repeating',

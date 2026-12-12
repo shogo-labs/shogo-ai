@@ -110,6 +110,14 @@ describe('coupon', () => {
     expect(p).not.toHaveProperty('applies_to')
   })
 
+  // The name is rendered as the discount line at checkout. It has to say the price
+  // goes back up, otherwise the page only shows the regular price as a separate
+  // line and the step-up reads as fine print.
+  test('coupon name states the price returns to list after the intro months', () => {
+    const p = offer.introCouponParams()
+    expect(p.name).toBe('Intro: $5 off for 3 months, then regular price')
+  })
+
   test('reuses an existing coupon without creating one', async () => {
     const create = mock(async () => ({ id: 'x' }))
     const id = await offer.ensureIntroCouponId({ coupons: {
