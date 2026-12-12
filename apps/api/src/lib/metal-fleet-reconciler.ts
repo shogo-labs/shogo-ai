@@ -36,7 +36,7 @@ import { getMetalWarmPoolController, MAX_VMS_PER_HOST, type MetalWarmPoolControl
 import { getMetalPlacementRegistry, type BurstHostRecord, type MetalPlacementRegistry } from './metal-placement-registry'
 import { getLatitudeClient, type LatitudeClient } from './latitude-client'
 import { buildBurstUserData } from './metal-cloud-init'
-import { auditMetalRuntimes, repairSplitViolations } from './metal-runtime-audit'
+import { auditMetalRuntimes, repairOrphanedRuntimes, repairSplitViolations } from './metal-runtime-audit'
 
 const meter = metrics.getMeter('shogo-metal-fleet')
 const scaleActionsCounter = meter.createCounter('metal.fleet.scale_actions', {
@@ -344,6 +344,21 @@ export class MetalFleetReconciler {
       } catch (err: any) {
         reconcileErrorsCounter.add(1, { phase: 'split_repair' })
         console.error('[metal-fleet] split repair failed:', err?.message ?? err)
+      }
+
+      // Reap runtimes whose project/workspace row is gone (SHO-554). A deleted
+      // project's VM otherwise runs forever: its backups 401 (a verified runtime
+      // token for a missing row fell through to session auth), so it is refused
+      // idle suspend, and nothing ever tears it down. Two sightings 15 minutes
+      // apart, at most 20 per tick; the backlog drains over a few ticks.
+      try {
+        await repairOrphanedRuntimes(audit, {
+          destroyProject: (key) => this.controller.destroyProject(key),
+          now: () => this.now(),
+        })
+      } catch (err: any) {
+        reconcileErrorsCounter.add(1, { phase: 'orphan_repair' })
+        console.error('[metal-fleet] orphan reap failed:', err?.message ?? err)
       }
     }
 

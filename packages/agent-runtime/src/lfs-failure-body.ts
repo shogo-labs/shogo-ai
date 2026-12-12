@@ -10,6 +10,10 @@
  * and re-quarantined 525 MB every ten minutes for six days (SHO-584); the host
  * blocks rotation on this code instead.
  *
+ * A DELETED project keeps `lfs-push-failed` but carries `reason: 'gone'`
+ * (SHO-554): the runtime is being reaped, and an operator reading the metric
+ * must not see it as a credential failure.
+ *
  * Lives in its own module with no side effects — `server.ts` boots the runtime
  * and refuses to load without `PROJECT_ID`, so importing it just to check the
  * body shape made the contract untestable (and turned CI red).
