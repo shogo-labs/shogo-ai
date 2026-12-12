@@ -3,8 +3,8 @@
 /**
  * Regression coverage for `createChatDockStore`'s `registerPanel` — a
  * missing "did anything observable actually change" guard here let a
- * component re-registering the same panel on every render (e.g.
- * `ChangesDockPanel` before it cached its file list) notify subscribers
+ * component re-registering the same panel on every render (its body rebuilt
+ * from a getter returning a fresh array) notify subscribers
  * unconditionally. Combined with `ChatPanel` resubscribing to this store's
  * version to keep `dockHeight` current, that produced an unbroken
  * `render -> registerPanel -> notify -> render` cycle that crashed the
@@ -22,12 +22,12 @@ function baseDescriptor(
   overrides: Partial<DockPanelDescriptor> = {},
 ): DockPanelDescriptor {
   return {
-    id: "changes",
+    id: "sample",
     kind: "status",
     order: 30,
-    title: "Changed files",
+    title: "Sample panel",
     icon: Files,
-    summary: "1 file changed",
+    summary: "1 item",
     render: () => null,
     ...overrides,
   }
@@ -42,7 +42,7 @@ describe("createChatDockStore registerPanel", () => {
     store.registerPanel(baseDescriptor())
 
     expect(calls).toBe(1)
-    expect(store.isVisible("changes")).toBe(true)
+    expect(store.isVisible("sample")).toBe(true)
   })
 
   test("re-registering with an observably-identical descriptor does not notify", () => {
@@ -77,12 +77,12 @@ describe("createChatDockStore registerPanel", () => {
 
   test("changing the summary does notify subscribers", () => {
     const store = createChatDockStore()
-    store.registerPanel(baseDescriptor({ summary: "1 file changed" }))
+    store.registerPanel(baseDescriptor({ summary: "1 item" }))
 
     let calls = 0
     store.subscribe(() => calls++)
 
-    store.registerPanel(baseDescriptor({ summary: "2 files changed" }))
+    store.registerPanel(baseDescriptor({ summary: "2 items" }))
 
     expect(calls).toBe(1)
   })

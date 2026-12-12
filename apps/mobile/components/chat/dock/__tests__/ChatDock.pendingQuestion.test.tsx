@@ -25,7 +25,7 @@
  * inline blocking/status descriptors (permission, question, connectivity,
  * tool-error, error) — see `useDockPanel`'s doc comment for the fix
  * (`storeOverride`, passed as `chatDockStore` from all five call sites).
- * The other dock panels (`PlanDockPanel`, `ChangesDockPanel`, …) were never
+ * The other dock panels (`PlanDockPanel`, `ChecklistDockPanel`, …) were never
  * affected: they're separate components rendered as JSX children INSIDE
  * the Provider, so their own `useContext` call correctly sees it.
  */

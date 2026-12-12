@@ -306,10 +306,6 @@ import {
   TodoStateStoreContext,
 } from "../../lib/todo-state-store"
 import {
-  createFileChangeStore,
-  FileChangeStoreContext,
-} from "../../lib/file-change-store"
-import {
   createChatDockStore,
   ChatDockStoreContext,
   useChatDockStore,
@@ -324,7 +320,6 @@ import { RunningDockPanel, type TaskWaitState } from "./dock/panels/RunningDockP
 import { isFinishedProcess } from "./dock/finished-rows"
 import { BrowserDockPanel } from "./dock/panels/BrowserDockPanel"
 import { WorktreeDockPanel } from "./dock/panels/WorktreeDockPanel"
-import { ChangesDockPanel } from "./dock/panels/ChangesDockPanel"
 import {
   loadModelPreference,
   saveModelPreference,
@@ -2221,10 +2216,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // for the panel's lifetime; the clear() below is a defensive
   // reset for the rare case where a panel switches sessions.
   const todoStateStore = useMemo(() => createTodoStateStore(), [])
-  // Per-chat store for the files-changed dock panel — see file-change-store.ts.
-  const fileChangeStore = useMemo(() => createFileChangeStore(), [])
   // The chat dock's panel registry (context breakdown, plan, checklist,
-  // changed files, live browser, running tasks, queue, worktree, plus the
+  // live browser, running tasks, queue, worktree, plus the
   // blocking permission/question/connectivity panels). One per ChatPanel —
   // see chat-dock-store.ts.
   useEffect(() => {
@@ -2233,9 +2226,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
     setConfirmedPlan(null)
     confirmedPlanRef.current = null
     todoStateStore.clear()
-    fileChangeStore.clear()
     chatDockStore.reset()
-  }, [currentSessionId, todoStateStore, fileChangeStore, chatDockStore])
+  }, [currentSessionId, todoStateStore, chatDockStore])
 
   // Dock panels handed down by the host screen (SHO-484). Declared *after* the
   // reset above so a session switch clears the dock and re-registers them in
@@ -11627,8 +11619,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
   return (
     <TodoStateStoreContext.Provider value={todoStateStore}>
-      <FileChangeStoreContext.Provider value={fileChangeStore}>
-        <ChatContextProvider value={contextValue}>
+      <ChatContextProvider value={contextValue}>
           {/* In-place message edit (SHO-263) has no modal host any more: the
           revert/keep choice lives inline in the editor footer. */}
           {/* Dock panels that don't need a fixed spot in the JSX tree — each
@@ -11671,7 +11662,6 @@ const ChatPanelContent = observer(function ChatPanelContent({
             isStreaming={isStreaming}
             onSendMessage={(text) => handleInputSubmit(text)}
           />
-          <ChangesDockPanel />
           <View
             ref={surfaceRef}
             onLayout={measureSurfaceBottom ? measureSurface : undefined}
@@ -12128,7 +12118,6 @@ const ChatPanelContent = observer(function ChatPanelContent({
             </ChatSurface>
           </View>
         </ChatContextProvider>
-      </FileChangeStoreContext.Provider>
     </TodoStateStoreContext.Provider>
   )
 })
