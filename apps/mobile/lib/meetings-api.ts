@@ -89,14 +89,31 @@ export function usePersonalMeetingsWorkspaceId(): string | null {
     let cancelled = false
     // `/api/local/*` is this computer's own API, never a workspace's, so it
     // stays on the bare client.
-    createHttpClient()
-      .get<{ workspaceId: string | null }>('/api/local/meetings/workspace')
-      .then((res) => {
-        if (!cancelled) setFromLocal(res.data.workspaceId ?? null)
-      })
-      .catch(() => {})
+    // Retried: this runs during a cold boot, and a single failed call used to
+    // leave the id null for the whole session (no live transcript, no notes
+    // that save, no upload) because the effect never ran again.
+    const RETRY_MS = [0, 500, 1_500, 4_000]
+    const timers: Array<ReturnType<typeof setTimeout>> = []
+    const retry = (attempt: number) => {
+      timers.push(setTimeout(() => ask(attempt), RETRY_MS[attempt]))
+    }
+    const ask = (attempt: number) => {
+      createHttpClient()
+        .get<{ workspaceId: string | null }>('/api/local/meetings/workspace')
+        .then((res) => {
+          if (cancelled) return
+          const id = res.data.workspaceId ?? null
+          if (id) setFromLocal(id)
+          else if (attempt + 1 < RETRY_MS.length) retry(attempt + 1)
+        })
+        .catch(() => {
+          if (!cancelled && attempt + 1 < RETRY_MS.length) retry(attempt + 1)
+        })
+    }
+    ask(0)
     return () => {
       cancelled = true
+      for (const t of timers) clearTimeout(t)
     }
   }, [fromCollection, localMode, painted])
 

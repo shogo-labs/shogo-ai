@@ -14,6 +14,7 @@ import { randomBytes } from 'crypto'
 import { generateText } from 'ai'
 import { prisma, type Meeting, type MeetingTemplate, type Prisma } from '../lib/prisma'
 import { publishMeetingLive } from '../lib/meeting-live-bus'
+import { touchBrowserRecording } from '../lib/browser-recording-state'
 import { transcribe, isLocalTranscriptionAvailable, type CloudTranscriptionAuth } from './transcription.service'
 import {
   isDiarizationAvailable,
@@ -958,6 +959,10 @@ export async function upsertRecordingDraft(
   recordingId: string,
   input: { notes?: unknown; app?: unknown; title?: unknown },
 ) {
+  // Every draft save is a heartbeat from the recorder, so it also keeps the
+  // browser recording's server-side status alive (and lets it expire when the
+  // tab goes away). See lib/browser-recording-state.ts.
+  touchBrowserRecording(recordingId)
   const notes = cleanMeetingNotes(input.notes)
   const app = typeof input.app === 'string' && input.app.trim() ? input.app.trim().slice(0, 80) : undefined
   const title = typeof input.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 200) : undefined

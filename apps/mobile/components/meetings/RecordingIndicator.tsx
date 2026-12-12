@@ -39,8 +39,17 @@ export function RecordingIndicator() {
 
   return (
     <View
-      className="absolute top-3 right-3 z-50"
-      style={Platform.OS === 'web' ? { position: 'fixed' as any } : { top: insets.top + 4 }}
+      className="absolute z-50 items-end"
+      style={
+        Platform.OS === 'web'
+          ? // `fixed` over the whole app, so the app header's action cluster is
+            // the one place it must not be: top-right is where every screen puts
+            // its own controls (thread pin, copy link, close), and a recording
+            // that leaked used to sit on them. It sits just below that band
+            // instead, clear of the header and of the composer at the bottom.
+            { position: 'fixed' as any, top: 64, right: 12, alignItems: 'flex-end' }
+          : { top: insets.top + 4, right: 12 }
+      }
     >
       <View className="flex-row items-center bg-red-600 rounded-full px-3 py-1.5 gap-2 shadow-lg">
         <Pressable
