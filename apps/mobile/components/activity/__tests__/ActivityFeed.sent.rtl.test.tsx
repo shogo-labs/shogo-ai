@@ -67,6 +67,18 @@ mock.module('expo-router', () => ({
   },
 }))
 
+let networkState = { isConnected: true, isInternetReachable: true }
+
+mock.module('expo-network', () => ({
+  useNetworkState: () => networkState,
+  addNetworkStateListener: () => ({ remove: () => {} }),
+}))
+
+mock.module('../../../lib/team-chat-connection', () => ({
+  useTeamChatEvents: () => 'open',
+  useTeamChatSelfUserId: () => null,
+}))
+
 const runningTask = {
   id: 'task-1',
   userId: 'u1',
@@ -86,6 +98,15 @@ const runningTask = {
   createdAt: '2026-10-20T11:00:00.000Z',
   updatedAt: '2026-10-20T11:30:00.000Z',
   status: 'running',
+}
+
+const agentRefresh = mock(async () => {})
+let agentState = {
+  tasks: [runningTask] as typeof runningTask[],
+  activeChats: [] as any[],
+  loading: false,
+  refreshing: false,
+  error: null as string | null,
 }
 
 const sentRows = [
@@ -133,6 +154,7 @@ const inboxRow = (id: string, createdAt: string) => ({
 })
 
 const inboxLoadMore = mock(() => {})
+const inboxRefresh = mock(() => {})
 const baseInbox = {
   items: [] as ReturnType<typeof inboxRow>[],
   hasMore: false,
@@ -141,7 +163,7 @@ const baseInbox = {
   error: null as string | null,
   markRead: mock(() => {}),
   loadMore: inboxLoadMore,
-  refresh: mock(() => {}),
+  refresh: inboxRefresh,
 }
 let inboxState = { ...baseInbox }
 /** What the feed asks the hook for — the unread filter has to reach the server. */
@@ -149,14 +171,7 @@ let inboxArgs: { workspaceId: string | null; unreadOnly: boolean }[] = []
 
 mock.module('../../../hooks/useActiveWorkspace', () => ({ useActiveWorkspace: () => ({ id: 'ws-1' }) }))
 mock.module('../../../hooks/useAgentActivity', () => ({
-  useAgentActivity: () => ({
-    tasks: [runningTask],
-    activeChats: [],
-    loading: false,
-    refreshing: false,
-    error: null,
-    refresh: mock(() => {}),
-  }),
+  useAgentActivity: () => ({ ...agentState, refresh: agentRefresh }),
 }))
 mock.module('../../../hooks/useChatPrefs', () => ({
   // Bun's mock registry is process-wide: a file that mocks this module only for
@@ -189,9 +204,19 @@ beforeEach(() => {
   sent.loadMore.mockClear()
   sent.refresh.mockClear()
   inboxLoadMore.mockClear()
+  inboxRefresh.mockClear()
+  agentRefresh.mockClear()
   inboxState = { ...baseInbox }
+  agentState = {
+    tasks: [runningTask],
+    activeChats: [],
+    loading: false,
+    refreshing: false,
+    error: null,
+  }
   sentEnabledCalls = []
   inboxArgs = []
+  networkState = { isConnected: true, isInternetReachable: true }
 })
 
 afterEach(cleanup)
@@ -361,5 +386,76 @@ describe('Activity · inbound paging', () => {
     expect(screen.queryByText('Show older')).toBeNull()
     fireEvent.click(screen.getByTestId('list-end'))
     expect(inboxLoadMore).not.toHaveBeenCalled()
+  })
+})
+
+describe('Activity · network errors', () => {
+  test('shows immediately while offline and refreshes only the active filter on recovery', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = { ...baseInbox, loading: true }
+    networkState = { isConnected: false, isInternetReachable: false }
+
+    const view = render(createElement(ActivityFeed))
+    fireEvent.click(screen.getByText('DMs'))
+
+    expect(screen.getByText('Activity unavailable')).toBeTruthy()
+    expect(screen.getByText(/Check your connection/)).toBeTruthy()
+    expect(screen.queryByRole('progressbar')).toBeNull()
+
+    networkState = { isConnected: true, isInternetReachable: true }
+    view.rerender(createElement(ActivityFeed))
+
+    expect(inboxRefresh).toHaveBeenCalledTimes(1)
+    expect(agentRefresh).not.toHaveBeenCalled()
+  })
+
+  test('keeps cached activity visible with a connection-lost notice while offline', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = { ...baseInbox, items: [inboxRow('cached', '2026-10-20T11:00:00.000Z')] }
+    networkState = { isConnected: false, isInternetReachable: false }
+
+    render(createElement(ActivityFeed))
+
+    expect(screen.getByText('preview cached')).toBeTruthy()
+    expect(screen.getByText('Connection lost. Showing last updated activity.')).toBeTruthy()
+  })
+
+  test('an inbox timeout in DMs shows retry and only refreshes the inbox', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = { ...baseInbox, error: 'The request timed out after 20000 ms' }
+
+    render(createElement(ActivityFeed))
+    fireEvent.click(screen.getByText('DMs'))
+
+    expect(screen.getByText('Activity unavailable')).toBeTruthy()
+    expect(screen.getByText(/Check your connection/)).toBeTruthy()
+    fireEvent.click(screen.getByText('Try again'))
+    expect(inboxRefresh).toHaveBeenCalledTimes(1)
+    expect(agentRefresh).not.toHaveBeenCalled()
+  })
+
+  test('an inbox error does not mark the Agents filter unavailable', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = { ...baseInbox, error: 'The request timed out after 20000 ms' }
+
+    render(createElement(ActivityFeed))
+    fireEvent.click(screen.getByText('Agents'))
+
+    expect(screen.getByText('Agent work shows up here.')).toBeTruthy()
+    expect(screen.queryByText('Activity unavailable')).toBeNull()
+  })
+
+  test('a failed refresh keeps cached activity visible with a subdued notice', () => {
+    agentState = { ...agentState, tasks: [] }
+    inboxState = {
+      ...baseInbox,
+      items: [inboxRow('old', '2026-10-20T11:00:00.000Z')],
+      error: 'timeout',
+    }
+
+    render(createElement(ActivityFeed))
+
+    expect(screen.getByText('preview old')).toBeTruthy()
+    expect(screen.getByText(/Showing last updated activity/)).toBeTruthy()
   })
 })
