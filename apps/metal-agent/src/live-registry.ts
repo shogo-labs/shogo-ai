@@ -136,6 +136,8 @@ export interface LiveVmEntry {
   repoUntrustedReason?: string
   /** Sticky: source tree cannot be vouched for. See AssignedVm.sourceUntrustedReason. */
   sourceUntrustedReason?: string
+  /** See AssignedVm.lastBackupAt — survives a restart so staleness is not reset by a deploy. */
+  lastBackupAt?: number
   /** See AssignedVm.stateSince. */
   stateSince?: number
   /** See AssignedVm.repoLinked. */

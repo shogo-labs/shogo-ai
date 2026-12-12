@@ -39,6 +39,7 @@ import { readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
 
 import { config } from './config'
+import { M, metrics } from './metrics'
 
 interface Forward {
   port: number
@@ -330,12 +331,17 @@ export class PortForward {
    * what it did; the numbers are the alert signal (a host that keeps repairing
    * is a host whose lifecycle is racing).
    */
-  reconcile(assigned: Map<string, string>): { kept: number; removed: number; installed: number; duplicated: number } {
-    if (!this.enabled) return { kept: 0, removed: 0, installed: 0, duplicated: 0 }
+  reconcile(
+    assigned: Map<string, string>,
+    opts: { liveGuestIps?: Set<string> } = {},
+  ): { kept: number; removed: number; installed: number; duplicated: number; refused: number } {
+    if (!this.enabled) return { kept: 0, removed: 0, installed: 0, duplicated: 0, refused: 0 }
     let removed = 0
     let installed = 0
     let duplicated = 0
     let kept = 0
+    let refused = 0
+    const liveGuestIps = opts.liveGuestIps
 
     // A forward whose VM is gone is stale: forget it (and quarantine the port).
     for (const [projectId, f] of [...this.byProject.entries()]) {
@@ -388,6 +394,23 @@ export class PortForward {
         continue
       }
       if (f.guestIp !== guestIp) {
+        // Never move a key's traffic off a guest that is still a RUNNING VM.
+        //
+        // A second live VM for one key means something upstream started a VM it
+        // should not have (an /assign that beat adoption). Re-pointing at the
+        // newer one strands the first — which is the VM that holds the unsaved
+        // work, and how Nada App lost 33 minutes (SHO-720). Keep serving the VM
+        // the port already points at and make the duplicate loud; the pool's
+        // own guard stops the duplicate from being created in the first place.
+        if (liveGuestIps?.has(f.guestIp)) {
+          refused++
+          metrics.inc(M.fwdRepointRefused)
+          console.error(
+            `[fwd] reconcile: REFUSING to re-point ${projectId} from ${f.guestIp} to ${guestIp} — ` +
+              `${f.guestIp} is still a RUNNING VM, so the key has two live VMs (SHO-720)`,
+          )
+          continue
+        }
         console.warn(`[fwd] reconcile: ${projectId} forward points at ${f.guestIp}, VM is ${guestIp} — re-pointing`)
         try {
           this.removeRules(f.port, f.guestIp)
@@ -402,13 +425,14 @@ export class PortForward {
       kept++
     }
 
-    if (removed || installed || duplicated) {
+    if (removed || installed || duplicated || refused) {
       console.warn(
-        `[fwd] reconcile: kept=${kept} removed=${removed} installed=${installed} duplicated=${duplicated}`,
+        `[fwd] reconcile: kept=${kept} removed=${removed} installed=${installed} duplicated=${duplicated}` +
+          `${refused ? ` refused_repoint=${refused}` : ''}`,
       )
       this.save()
     }
-    return { kept, removed, installed, duplicated }
+    return { kept, removed, installed, duplicated, refused }
   }
 
   /** Strip a leading ['-t','nat','CHAIN'] / ['CHAIN'] marker to reusable rule args. */

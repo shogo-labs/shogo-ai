@@ -3,6 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import {
+  MetalAgentRestartingError,
   MetalHostUnreachableError,
   MetalWarmPoolController,
   NoMetalHostError,
@@ -361,6 +362,31 @@ describe('MetalWarmPoolController', () => {
     await expect(c.getMetalProjectUrl('p-owned')).rejects.toBeInstanceOf(MetalHostUnreachableError)
     expect(assigns).toEqual([])
     expect((await getMetalPlacementRegistry().getPlacement('p-owned'))?.hostId).toBe('ash-1')
+  })
+
+  it('does NOT fail over when the agent is still adopting its VMs (503 x-metal-restarting) (SHO-720)', async () => {
+    // The startup gate: the owner is up and re-adopting the microVMs that
+    // survived its restart, so it refuses /assign with the drain's retryable 503.
+    // Its VMs are alive, so a second host must never be booted for this key —
+    // that is exactly how the adopted VM (and its unsaved work) got orphaned.
+    _setAgentRestartRetry({ shortMs: 0, longMs: 0 })
+    const assigns: string[] = []
+    const fetchImpl = (async (url: string) => {
+      const host = new URL(url).host
+      if (host === '10.8.0.2:9900') {
+        return new Response('restarting', { status: 503, headers: { 'x-metal-restarting': '1' } })
+      }
+      assigns.push(host)
+      return new Response(JSON.stringify({ url: 'http://guest:8080', mode: 'assigned' }), { status: 200 })
+    }) as any
+    const c = new MetalWarmPoolController(fakeEnv(), fetchImpl)
+    c.registerHost({ ...REG, hostId: 'ash-1', meshIp: '10.8.0.2' })
+    c.registerHost({ ...REG, hostId: 'ash-2', meshIp: '10.8.0.3' })
+    await getMetalPlacementRegistry().setPlacement('p-adopting', 'ash-1', 'local')
+
+    await expect(c.getMetalProjectUrl('p-adopting')).rejects.toBeInstanceOf(MetalAgentRestartingError)
+    expect(assigns).toEqual([]) // the other host was never asked
+    expect((await getMetalPlacementRegistry().getPlacement('p-adopting'))?.hostId).toBe('ash-1')
   })
 
   it('without a placement, asks the hosts and lands on the one already running the key', async () => {
