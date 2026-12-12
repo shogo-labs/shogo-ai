@@ -20,8 +20,13 @@ import { seedWorkspace, setupChannelsTestDb, waitFor, type SeededWorkspace } fro
 
 const { dir } = setupChannelsTestDb()
 
+// Requester tickets are signed with this; without it `requesterTicketHeader`
+// returns nothing and the ask_agent assertion below would pass for the wrong reason.
+process.env.BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET || 'test-mcp-server-integration-requester-ticket'
+
 const { prisma } = await import('../lib/prisma')
 const { generateApiKey } = await import('../lib/api-keys-mint')
+const { readRequesterTicket } = await import('../lib/requester-ticket')
 const { mcpRoutes } = await import('../routes/mcp')
 const { MCP_TOOL_NAMES } = await import('../services/mcp-server')
 const { createBoard, createWorkItem, getItemRow } = await import('../services/work-boards.service')
@@ -42,6 +47,8 @@ let base: string
 let stub: ReturnType<typeof Bun.serve>
 /** Every agent run the channel dispatcher started, without a model behind it. */
 const wakes: Array<{ projectId: string | null; prompt: string }> = []
+/** The requester ticket the forwarded project call arrived with, per call. */
+const pipelineTickets: Array<string | null> = []
 
 /** Tool results are JSON text; this is what a client's model reads. */
 function payload(result: any): any {
@@ -81,6 +88,7 @@ beforeAll(async () => {
     fetch: async (req) => {
       const url = new URL(req.url)
       if (url.pathname === '/agent/pipeline/call') {
+        pipelineTickets.push(req.headers.get('x-requester-ticket'))
         const body = await req.json().catch(() => ({}))
         if (body.wait === false) return Response.json({ status: 'started', sessionId: body.sessionId })
         return Response.json({ status: 'completed', reply: 'Stub agent reply', sessionId: 'stub-session', runId: body.runId })
@@ -281,6 +289,12 @@ describe('the MCP endpoint', () => {
       const chat = await db.chatSession.findUnique({ where: { id: asked.body.chat_session_id } })
       expect(chat?.contextType).toBe('project')
       expect(chat?.contextId).toBe(seed.projectId)
+
+      // The runtime got a ticket for the key's user on this project, so the turn
+      // runs with that person's abilities and integrations, not unattended.
+      const ticket = readRequesterTicket(pipelineTickets.at(-1))
+      expect(ticket?.projectId).toBe(seed.projectId)
+      expect(ticket?.userId).toBe(seed.owner)
     })
   })
 

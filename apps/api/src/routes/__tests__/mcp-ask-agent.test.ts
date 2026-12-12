@@ -21,6 +21,10 @@ import { rmSync } from 'fs'
 import { Hono } from 'hono'
 import { seedWorkspace, setupChannelsTestDb, type SeededWorkspace } from '../../__tests__/helpers/channels-test-db'
 
+// Signing the requester ticket needs a secret; without one `requesterTicketHeader`
+// returns nothing and these assertions would pass for the wrong reason.
+process.env.BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET || 'test-mcp-ask-agent-requester-ticket'
+
 const { dir } = setupChannelsTestDb()
 
 interface RuntimeCall {
@@ -50,6 +54,7 @@ mock.module('../../lib/chat-runtime-fetch', () => ({
 
 const { prisma } = await import('../../lib/prisma')
 const { generateApiKey } = await import('../../lib/api-keys-mint')
+const { readRequesterTicket } = await import('../../lib/requester-ticket')
 const { mcpRoutes, withKeepAlive } = await import('../mcp')
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
 const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
@@ -132,6 +137,13 @@ describe('ask_agent on the workspace agent', () => {
       message: 'What is on my board today?',
       wait: true,
     })
+
+    // The turn runs as the key's user, not unattended: the workspace agent reads
+    // the person from this signed ticket on the pipeline call.
+    const headers = new Headers(call.init?.headers)
+    const ticket = readRequesterTicket(headers.get('x-requester-ticket'))
+    expect(ticket?.projectId).toBe(`ws:${seed.workspaceId}`)
+    expect(ticket?.userId).toBe(seed.owner)
   })
 
   test('wait:false is refused, because the workspace agent has no project chat to poll', async () => {

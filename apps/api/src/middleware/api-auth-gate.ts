@@ -61,10 +61,6 @@ export const GATE_PUBLIC_PREFIXES = [
   // with a challenge-less 401, so an MCP client would never learn it needs a
   // `shogo_sk_` key. Exempt from this gate only, exactly like the entries above.
   '/api/mcp',
-  // The MCP server (SHO-724). routes/mcp.ts runs `authMiddleware` itself and
-  // answers 401 with `WWW-Authenticate: Bearer`; the gate would answer first
-  // with a challenge-less 401, so an MCP client would never learn it needs a
-  // `shogo_sk_` key. Exempt from this gate only, exactly like the entries above.
   // The project bucket's CDN stand-in (`GET /api/bucket/<projectId>/<visibility>/<key>`,
   // SHO-491). There is no CDN on desktop, so the local API serves the bytes:
   // public objects to anyone (they are public — that is what the CDN does on

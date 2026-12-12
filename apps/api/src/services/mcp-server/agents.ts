@@ -19,6 +19,7 @@ import { z } from 'zod'
 import { waitForAgentCall } from '../../lib/agent-call-store'
 import { loadAccess } from '../../lib/authz'
 import { prisma } from '../../lib/prisma'
+import { REQUESTER_TICKET_HEADER, requesterTicketHeader, workspaceTicketKey } from '../../lib/requester-ticket'
 import { callProjectAgentAsChat } from '../agent-call.service'
 import { ConversationError } from '../conversation.service'
 import { listVisibleProjects, resolveProjectRef } from './projects'
@@ -41,7 +42,9 @@ const DEFAULT_POLL_MS = 60_000
  * workspace runtime token, names the runtime (SHO-699), re-resolves on a
  * misroute and retries while the runtime is still being assigned. No attached
  * projects are passed — this call carries no project context, exactly like the
- * workspace agent-proxy route.
+ * workspace agent-proxy route. It does carry the key user's requester ticket,
+ * so the turn runs as that person (their abilities, their integrations) rather
+ * than unattended.
  */
 async function callWorkspaceAgent(
   ctx: McpContext,
@@ -52,6 +55,7 @@ async function callWorkspaceAgent(
   const res = await fetchFromWorkspaceRuntime(ctx.workspaceId, [], '/agent/pipeline/call', {
     method: 'POST',
     body: JSON.stringify({ message, wait: true }),
+    headers: requesterTicketHeader(workspaceTicketKey(ctx.workspaceId), ctx.userId, { kind: 'chat' }),
     signal: AbortSignal.timeout(timeoutMs + 5_000),
   })
   const body = (await res.json().catch(() => null)) as
@@ -127,6 +131,9 @@ export function registerAgentTools(server: McpServer, ctx: McpContext): void {
           wait,
           timeoutMs,
           track: !wait,
+          requesterTicket: requesterTicketHeader(project.id, ctx.userId, { kind: 'chat' })[
+            REQUESTER_TICKET_HEADER
+          ],
         })
         if (outcome.status < 200 || outcome.status >= 300) throw outcomeError(outcome)
 
