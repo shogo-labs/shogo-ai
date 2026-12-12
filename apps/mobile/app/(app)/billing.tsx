@@ -174,6 +174,16 @@ function StartTrialButton({
   )
 }
 
+/**
+ * The offer a link asked for (`?offer=basic_intro`, `?offer=india_intro`).
+ * Dashes are accepted because an ad or an email may spell it either way; an
+ * unknown value is not an offer, so a crafted link cannot invent a discount.
+ */
+function offerFromParam(raw: string | null | undefined): 'basic_intro' | 'india_intro' | null {
+  const key = (raw ?? '').trim().toLowerCase().replace(/-/g, '_')
+  return key === 'basic_intro' || key === 'india_intro' ? key : null
+}
+
 export default observer(function BillingPage() {
   const router = useRouter()
   const {
@@ -636,7 +646,7 @@ export default observer(function BillingPage() {
     setEndTrialConfirmOpen(false)
   }, [])
 
-  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' }) => {
+  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' | 'india_intro' }) => {
     if (!currentWorkspace?.id) return
     // A workspace that already pays changes its existing subscription in place.
     // Opening a second Checkout would create a second Stripe subscription and
@@ -752,6 +762,12 @@ export default observer(function BillingPage() {
           planId,
           billingInterval: opts?.offer ? 'monthly' : billingInterval,
           seats: safeSeats,
+          // The session's own money and currency: the India offer charges ₹99,
+          // and reporting it as $8 (the USD list price) overstates nothing in
+          // the right currency at all.
+          ...(data.amount !== undefined ? { value: data.amount } : {}),
+          ...(data.currency ? { currency: data.currency } : {}),
+          offer: data.offer ?? opts?.offer ?? null,
           workspaceId: currentWorkspace.id,
           sessionId: data.sessionId,
         })
@@ -830,9 +846,10 @@ export default observer(function BillingPage() {
   useEffect(() => {
     const trialPlan = trialParam === 'basic' || trialParam === 'business' ? trialParam : null
     const checkoutPlan = checkoutParam === 'basic' || checkoutParam === 'business' ? checkoutParam : null
-    // `?offer=basic_intro` (from an offer ad, carried through sign-up) opens
-    // the intro checkout: Basic unless the link named Business.
-    const offer = offerParam === 'basic_intro' || offerParam === 'basic-intro' ? 'basic_intro' as const : null
+    // `?offer=basic_intro` / `?offer=india_intro` (from an offer ad, carried
+    // through sign-up) opens that intro checkout: Basic unless the link named
+    // Business, and the India offer's price/currency comes from the server.
+    const offer = offerFromParam(offerParam)
     const plan = trialPlan ?? checkoutPlan ?? (offer ? 'basic' : null)
     if (!plan) return
     if (isBillingLoading || !currentWorkspace?.id) return

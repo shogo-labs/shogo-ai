@@ -30,8 +30,17 @@ export interface BillingSummaryNextInvoice {
 }
 
 export interface BillingSummaryPastDue {
-  reason: "subscription_past_due" | "overage_unpaid"
-  amountUsd: number
+  /**
+   * `subscription_past_due`: a charge failed and the card is the fix.
+   * `payment_action_required`: the bank wants the buyer to authenticate the
+   * charge (3-D Secure / an RBI e-mandate) — the hosted invoice is the fix.
+   * `overage_unpaid`: an on-demand usage invoice is unpaid.
+   */
+  reason: "subscription_past_due" | "payment_action_required" | "overage_unpaid"
+  /** Amount due, in `currency`'s own unit (₹99 is 99, not 0.99). */
+  amount: number
+  /** ISO currency the invoice was issued in (`INR`, `USD`). */
+  currency: string
   invoiceUrl: string | null
 }
 

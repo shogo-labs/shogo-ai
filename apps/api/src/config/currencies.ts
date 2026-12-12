@@ -129,3 +129,23 @@ export function formatPrice(amount: number, currency: CurrencyInfo): string {
     ? `${currency.symbol}${formatted}`
     : `${formatted} ${currency.symbol}`
 }
+
+/**
+ * Currencies Stripe charges in whole units (no minor unit). A `unit_amount` /
+ * `amount_due` in one of these is already the money a buyer sees.
+ */
+export const ZERO_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  'BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
+])
+
+/**
+ * A Stripe minor amount (`amount_due`, ₹99 → 9900) as the money a buyer reads,
+ * in the currency's own unit. The currency is never assumed: an invoice can be
+ * issued in INR, and ₹99 is not $99.
+ */
+export function minorToMajor(amountMinor: number | null | undefined, currency: string | null | undefined): number {
+  const code = (currency ?? 'USD').toUpperCase()
+  const value = Number(amountMinor ?? 0)
+  if (!Number.isFinite(value)) return 0
+  return ZERO_DECIMAL_CURRENCIES.has(code) ? Math.round(value) : Math.round(value) / 100
+}

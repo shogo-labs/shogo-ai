@@ -69,6 +69,41 @@ describe('buildInitiateCheckoutEvent', () => {
     expect(event.custom_data?.value).toBeUndefined()
     expect(event.custom_data?.currency).toBe('USD')
   })
+
+  // The India-only intro offer charges ₹99, not the $8 USD list price. Reporting
+  // the list price in dollars made every Indian checkout a $8 conversion.
+  test("the India offer's session reports ₹99 in INR, tagged with the offer", () => {
+    const event = buildInitiateCheckoutEvent({
+      id: 'cs_in_1',
+      created: 1_767_000_000,
+      amount_total: 9_900,
+      currency: 'inr',
+      metadata: {
+        planId: 'basic',
+        billingInterval: 'monthly',
+        seats: '1',
+        offer: 'india_intro',
+        userId: 'u-2',
+      },
+    })
+    expect(event.custom_data).toMatchObject({
+      value: 99,
+      currency: 'INR',
+      offer: 'india_intro',
+      content_ids: ['basic'],
+      num_items: 1,
+    })
+  })
+
+  test('a USD session reports what it charged, in USD', () => {
+    const event = buildInitiateCheckoutEvent({
+      id: 'cs_us_1',
+      amount_total: 1_100,
+      currency: 'usd',
+      metadata: { planId: 'basic', billingInterval: 'monthly', seats: '1', offer: 'basic_intro' },
+    })
+    expect(event.custom_data).toMatchObject({ value: 11, currency: 'USD', offer: 'basic_intro' })
+  })
 })
 
 describe('regionalNotices', () => {

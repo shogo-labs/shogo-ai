@@ -378,7 +378,10 @@ export const CloudOnboarding = observer(function CloudOnboarding({ localMode = f
         saveTrialOffer({
           plan: carriedPlan,
           trial: carriedTrial,
-          ...(carriedOffer ? { offer: carriedOffer } : {}),
+          // The chat card sells the USD intro offer (`$3/mo`); the India offer
+          // is INR and is sold from the billing page's offer data, so it is not
+          // carried into a card whose copy is in dollars.
+          ...(carriedOffer === 'basic_intro' ? { offer: carriedOffer } : {}),
           chatSessionId: createdSessionId.current,
         })
       } else {

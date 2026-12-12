@@ -22,6 +22,7 @@
 import { prisma } from '../lib/prisma'
 import * as billingService from './billing.service'
 import { getOveragePriceConfig } from '../config/stripe-prices'
+import { minorToMajor } from '../config/currencies'
 import { normalizeCheckoutPlanId, resolveCheckoutPriceId } from './stripe-price-lookup.service'
 import { subscriptionPeriodOf } from './stripe-subscription-sync.service'
 import {
@@ -48,8 +49,20 @@ export interface BillingSummaryNextInvoice {
 }
 
 export interface BillingSummaryPastDue {
-  reason: 'subscription_past_due' | 'overage_unpaid'
-  amountUsd: number
+  /**
+   * What the banner is about:
+   *  - `subscription_past_due`: the last charge failed; the card is the fix.
+   *  - `payment_action_required`: the bank wants the buyer to authenticate the
+   *    charge (3-D Secure, or the RBI mandate every Indian recurring card
+   *    needs). Nothing is wrong with the card — the hosted invoice is the fix.
+   *  - `overage_unpaid`: an on-demand usage invoice is unpaid and overage is
+   *    paused.
+   */
+  reason: 'subscription_past_due' | 'payment_action_required' | 'overage_unpaid'
+  /** The amount due, in `currency`'s own unit — ₹99 is 99, not 0.99. */
+  amount: number
+  /** ISO currency of the invoice (`INR`, `USD`). Never assumed. */
+  currency: string
   invoiceUrl: string | null
 }
 
@@ -219,29 +232,78 @@ async function resolveNextInvoice(
   }
 }
 
+/**
+ * Whether Stripe is waiting on the *buyer* to approve a charge, rather than on
+ * a different card.
+ *
+ * `requires_action` is the bank asking for 3-D Secure — on an Indian recurring
+ * card, the RBI e-mandate authentication arrives the same way. Resolving that
+ * invoice at its hosted page completes the charge; re-entering the card would
+ * not, which is why this is a different banner from `subscription_past_due`.
+ * `requires_payment_method` is deliberately *not* this: that one is a declined
+ * card and the portal is the right action.
+ */
+function awaitingCustomerAuthentication(invoice: any): boolean {
+  const intent = invoice?.payment_intent
+  const status = typeof intent === 'string' ? null : intent?.status
+  return status === 'requires_action' || status === 'requires_confirmation'
+}
+
+/**
+ * The subscription's open invoice as the banner shows it, or null when there is
+ * nothing the customer can act on.
+ *
+ * A `past_due` row with no open invoice is still a payment problem (Stripe has
+ * already given up on the invoice), so it keeps the card CTA. An `incomplete`
+ * row only produces a banner when the bank is waiting for the buyer: it never
+ * became a subscription, so there is no card to update yet.
+ */
+async function resolveSubscriptionIssue(
+  stripe: BillingStripe,
+  subscription: { stripeSubscriptionId: string; stripeCustomerId: string; status: string },
+): Promise<BillingSummaryPastDue | null> {
+  const open = await stripe.invoices.list({
+    customer: subscription.stripeCustomerId,
+    subscription: subscription.stripeSubscriptionId,
+    status: 'open',
+    limit: 1,
+    // `payment_intent.status` is the only place Stripe says *why* a charge is
+    // waiting; without it every open invoice looks like a failed card.
+    expand: ['data.payment_intent'],
+  })
+  const invoice = open?.data?.[0]
+  if (invoice && awaitingCustomerAuthentication(invoice)) {
+    const currency = String(invoice.currency ?? 'usd').toUpperCase()
+    return {
+      reason: 'payment_action_required',
+      amount: minorToMajor(invoice.amount_due ?? invoice.amount_remaining ?? 0, currency),
+      currency,
+      invoiceUrl: invoice.hosted_invoice_url ?? null,
+    }
+  }
+  if (subscription.status !== 'past_due') return null
+  const currency = String(invoice?.currency ?? 'usd').toUpperCase()
+  return {
+    reason: 'subscription_past_due',
+    amount: minorToMajor(invoice?.amount_due ?? 0, currency),
+    currency,
+    invoiceUrl: invoice?.hosted_invoice_url ?? null,
+  }
+}
+
 async function resolvePastDue(
   stripe: BillingStripe,
   subscription: { stripeSubscriptionId: string; stripeCustomerId: string; status: string },
   wallet: { overageOutstandingInvoiceId?: string | null; overageOutstandingUsd?: number | null; overageOutstandingInvoiceUrl?: string | null } | null,
 ): Promise<BillingSummaryPastDue | null> {
-  if (subscription.status === 'past_due') {
-    const open = await stripe.invoices.list({
-      customer: subscription.stripeCustomerId,
-      subscription: subscription.stripeSubscriptionId,
-      status: 'open',
-      limit: 1,
-    })
-    const invoice = open?.data?.[0]
-    return {
-      reason: 'subscription_past_due',
-      amountUsd: centsToUsd(invoice?.amount_due ?? 0),
-      invoiceUrl: invoice?.hosted_invoice_url ?? null,
-    }
+  if (subscription.status === 'past_due' || subscription.status === 'incomplete') {
+    return resolveSubscriptionIssue(stripe, subscription)
   }
   if (wallet?.overageOutstandingInvoiceId) {
     return {
       reason: 'overage_unpaid',
-      amountUsd: Number(wallet.overageOutstandingUsd ?? 0),
+      amount: Number(wallet.overageOutstandingUsd ?? 0),
+      currency: 'USD',
       invoiceUrl: wallet.overageOutstandingInvoiceUrl ?? null,
     }
   }
@@ -314,7 +376,9 @@ export async function getBillingSummary(params: {
   } else if (wallet?.overageOutstandingInvoiceId) {
     summary.pastDue = {
       reason: 'overage_unpaid',
-      amountUsd: Number(wallet.overageOutstandingUsd ?? 0),
+      amount: Number(wallet.overageOutstandingUsd ?? 0),
+      // Overage is metered and invoiced in USD by our own meter.
+      currency: 'USD',
       invoiceUrl: wallet.overageOutstandingInvoiceUrl ?? null,
     }
   }

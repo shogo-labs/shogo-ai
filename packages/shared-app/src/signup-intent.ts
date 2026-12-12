@@ -18,12 +18,17 @@
 export type SignupPlan = 'basic' | 'business'
 
 /**
- * A priced offer the link was for (`?offer=basic_intro`): the checkout the
- * visitor is sent to after sign-up is that offer's, not the trial. Only known
- * offers are kept, so a crafted link cannot invent a discount.
+ * A priced offer the link was for (`?offer=basic_intro`,
+ * `?offer=india_intro`): the checkout the visitor is sent to after sign-up is
+ * that offer's, not the trial. Only known offers are kept, so a crafted link
+ * cannot invent a discount.
+ *
+ * `india_intro` is the India-only paid offer (₹99 first month, then ₹699/mo,
+ * no trial) — it is only sold in India, which is what
+ * `GET /api/billing/regional-pricing` publishes per country.
  */
-export type SignupOffer = 'basic_intro'
-export const SIGNUP_OFFERS: readonly SignupOffer[] = ['basic_intro']
+export type SignupOffer = 'basic_intro' | 'india_intro'
+export const SIGNUP_OFFERS: readonly SignupOffer[] = ['basic_intro', 'india_intro']
 
 export interface SignupIntent {
   /** What the visitor typed in the hero input. */

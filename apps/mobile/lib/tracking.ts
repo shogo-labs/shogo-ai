@@ -114,23 +114,33 @@ export function trackInitiateCheckout(params: {
   billingInterval: string
   seats?: number
   value?: number
+  /**
+   * The ISO currency the session charges in. The server returns it with the
+   * checkout (an offer that is not USD — the India ₹99 one — must not be
+   * reported as dollars). Absent means the plan ladder's USD price.
+   */
+  currency?: string
+  /** `metadata.offer` of the session (`basic_intro`, `india_intro`). */
+  offer?: string | null
   workspaceId?: string
   sessionId: string
 }) {
   const value = params.value ?? lookupPlanValue(params.planId, params.billingInterval, params.seats)
+  const currency = (params.currency ?? 'USD').toUpperCase()
   const eventId = initiateCheckoutEventId(params.sessionId)
 
   fbq('track', 'InitiateCheckout', {
     content_ids: [params.planId],
     content_name: params.planId,
     content_category: 'subscription',
-    currency: 'USD',
+    currency,
     value,
     num_items: 1,
+    ...(params.offer ? { offer: params.offer } : {}),
   }, { eventID: eventId })
 
   gtag('event', 'begin_checkout', {
-    currency: 'USD',
+    currency,
     value,
     items: [{
       item_id: params.planId,

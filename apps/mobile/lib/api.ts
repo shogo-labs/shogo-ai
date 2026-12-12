@@ -403,6 +403,12 @@ export interface AdminCreatorDetail extends AdminCreatorStat {
 export interface CheckoutSessionResponse {
   url?: string
   sessionId?: string
+  /** The offer the session was created for (`basic_intro`, `india_intro`). */
+  offer?: string
+  /** ISO currency the session charges in (`INR` for the India offer). */
+  currency?: string
+  /** The first period's price, in `currency`'s own unit (₹99). */
+  amount?: number
 }
 
 export interface CheckoutParams {
@@ -423,10 +429,12 @@ export interface CheckoutParams {
    */
   trial?: boolean
   /**
-   * `basic_intro`: $5 off for 3 months, no trial. The server checks
-   * eligibility and forces monthly, one seat.
+   * An intro offer, which replaces the trial with a real, cheap first period:
+   * `basic_intro` ($3/mo for 3 months) or `india_intro` (₹99 first month, then
+   * ₹699/mo, sold in India only). The server checks eligibility, forces
+   * monthly/one seat and owns the price and currency.
    */
-  offer?: 'basic_intro'
+  offer?: 'basic_intro' | 'india_intro'
 }
 
 /**
@@ -560,6 +568,31 @@ export interface RegionalPricingResponse {
     /** India's recurring-card warning, or null where there is none. */
     recurringCardWarning: string | null
   }
+  /**
+   * The paid intro offers this country may buy, priced in its own currency
+   * (SHO-709 follow-up). Empty for a country with none — the app renders an
+   * offer page from this, never from a hardcoded price.
+   */
+  offers?: RegionalIntroOffer[]
+}
+
+/** One country-scoped intro offer, as `GET /api/billing/regional-pricing` sends it. */
+export interface RegionalIntroOffer {
+  /** `metadata.offer` the checkout must send back. */
+  key: 'basic_intro' | 'india_intro'
+  plan: string
+  /** ISO currency of `amount`/`renewalAmount` (`INR`). */
+  currency: string
+  /** First-period price, in `currency`'s own unit. */
+  amount: number
+  /** Price after the intro period. */
+  renewalAmount: number
+  /** Months the intro price covers. */
+  months: number
+  /** Every intro offer charges today; none starts a trial. */
+  noTrial: boolean
+  /** The disclosure Checkout prints under the pay button. */
+  disclosure: string
 }
 
 /** A sanitized Stripe invoice row returned by `GET /api/billing/invoices`. */
