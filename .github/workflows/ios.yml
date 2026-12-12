@@ -388,7 +388,11 @@ jobs:
   # ===========================================================================
   build:
     name: iOS Build (xcodebuild)
-    runs-on: macos-latest
+    # `macos-latest` (macOS 26) tops out at Xcode 26.1.1 / iOS SDK 26.5, so the
+    # Xcode 27 gate below failed on every tag from v2.7.2 through v2.7.6 and no
+    # iOS build was produced at all. The `xcode-27` image is macOS 27 with
+    # Xcode 27.1 (iOS 27.0-27.2 SDKs) preinstalled.
+    runs-on: xcode-27
     needs: check-fingerprint
     if: >
       needs.check-fingerprint.outputs.needs_build == 'true' &&
