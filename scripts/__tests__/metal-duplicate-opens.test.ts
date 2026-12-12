@@ -11,8 +11,14 @@
  * VM (`reused`, no `stale=`).
  */
 
-import { describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from 'bun:test'
 import { findDuplicateOpens, findEvictedUndurableSnapshots, parseLog } from '../ops/metal-duplicate-opens'
+
+// The fixtures are the real dal-2 lines from 2026-12-12 and one test passes
+// "now" as a window end, so pin the clock to the incident: a later assertion
+// that ends up comparing against the wall clock must not drift (SHO-505).
+beforeAll(() => setSystemTime(new Date('2026-12-12T12:00:00Z')))
+afterAll(() => setSystemTime())
 
 const LOG = [
   // Before the restart: the last time the member was ever saved.
