@@ -171,6 +171,7 @@ import {
 } from './lib/chat-attachment-upload'
 import { techStackRoutes } from './routes/tech-stacks'
 import { apiKeyRoutes, resolveApiKey } from './routes/api-keys'
+import { mcpRoutes } from './routes/mcp'
 import { parseProjectSettings, encodeProjectSettingsForWrite } from './lib/project-settings'
 import { resolveExposedPorts, isExposedPort, type PortVisibility } from './lib/project-ports'
 import {
@@ -1929,6 +1930,13 @@ app.route('/api/internal', evalInternalRoutes())
 
 // API key management (for Shogo Local → Cloud authentication)
 app.route('/api', apiKeyRoutes())
+
+// The Shogo MCP server (SHO-724): an outside client — Claude Code, Cursor,
+// Claude Desktop, VS Code — drives this workspace with a `shogo_sk_` key.
+// Streamable HTTP, stateless, one server per request. Mounted on both surfaces
+// (see create-local-app.ts): a key minted on a desktop works against its own
+// local API.
+app.route('/api/mcp', mcpRoutes())
 
 // CLI device-code login flow (POST start / GET poll / POST approve|deny)
 // Public start+poll, cookie-authed approve+deny. Mounted on the cloud

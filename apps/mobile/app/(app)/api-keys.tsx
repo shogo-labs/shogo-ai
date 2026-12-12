@@ -36,6 +36,7 @@ import {
   Laptop,
   Smartphone,
   LogOut,
+  Terminal,
 } from 'lucide-react-native'
 import { PlatformApi, type ApiKeyInfo } from '@shogo-ai/sdk'
 import { fillErrorCodeMessage } from '@shogo/shared-app/chat'
@@ -52,6 +53,52 @@ import {
 } from '@shogo/shared-ui/primitives'
 import { useNativePhoneWindow } from '../../lib/native-phone-layout'
 import { Spinner } from '@/components/ui/spinner'
+import { API_URL } from '../../lib/api'
+
+/**
+ * The MCP server's URL, derived from this app's own API base: the cloud origin
+ * in the browser, the local API origin on a desktop. Never a hardcoded host.
+ */
+const MCP_SERVER_URL = `${String(API_URL ?? '').replace(/\/+$/, '')}/api/mcp`
+
+/** One copyable client config. */
+function ConnectSnippet({
+  label,
+  code,
+  copied,
+  onCopy,
+  testID,
+}: {
+  label: string
+  code: string
+  copied: boolean
+  onCopy: () => void
+  testID: string
+}) {
+  return (
+    <View className="gap-1.5">
+      <View className="flex-row items-center justify-between">
+        <Text className="text-xs font-semibold uppercase tracking-[1px] text-muted-foreground">{label}</Text>
+        <Pressable
+          onPress={onCopy}
+          hitSlop={8}
+          className="flex-row items-center gap-1 rounded px-2 py-1"
+          accessibilityRole="button"
+          accessibilityLabel={`Copy the ${label} config`}
+          testID={testID}
+        >
+          {copied ? <Check size={12} className="text-green-500" /> : <Copy size={12} className="text-muted-foreground" />}
+          <Text className="text-xs text-muted-foreground">{copied ? 'Copied' : 'Copy'}</Text>
+        </Pressable>
+      </View>
+      <View className="rounded-lg bg-muted p-2.5">
+        <Text className="font-mono text-[11px] leading-4 text-foreground" selectable>
+          {code}
+        </Text>
+      </View>
+    </View>
+  )
+}
 
 function formatLastSeen(ts: string | null | undefined): string {
   if (!ts) return 'Never'
@@ -99,6 +146,11 @@ export default observer(function ApiKeysPage() {
   const [revokeTarget, setRevokeTarget] = useState<ApiKeyInfo | null>(null)
   const [isRevoking, setIsRevoking] = useState(false)
   const [showManualKeys, setShowManualKeys] = useState(false)
+  // The key just minted on this screen, kept for the MCP snippets after the
+  // modal closes. Existing keys are hashed and can never be shown again, so
+  // without one the snippets carry a placeholder.
+  const [mcpKey, setMcpKey] = useState<string | null>(null)
+  const [mcpCopied, setMcpCopied] = useState<string | null>(null)
   // A held signup (SHO-416) is refused with a code, not a generic failure. The
   // message is the API's own, so the user is told to verify rather than left
   // wondering why "Create Key" did nothing.
@@ -131,6 +183,7 @@ export default observer(function ApiKeysPage() {
     try {
       const data = await platform.createApiKey(newKeyName.trim(), workspace.id)
       setCreatedKey(data.key)
+      setMcpKey(data.key)
       await loadKeys()
     } catch (err) {
       console.error('[ApiKeys] Failed to create:', err)
@@ -186,6 +239,43 @@ export default observer(function ApiKeysPage() {
     setCopied(false)
     setCreateError(null)
   }
+
+  /** Copy one client config; the label flashes "Copied" for two seconds. */
+  const handleCopySnippet = async (id: string, text: string) => {
+    try {
+      await Clipboard.setStringAsync(text)
+      setMcpCopied(id)
+      setTimeout(() => setMcpCopied((current) => (current === id ? null : current)), 2000)
+    } catch (err) {
+      console.error('[ApiKeys] Clipboard write failed:', err)
+    }
+  }
+
+  // The key is shown only when it was minted in this session; an existing key is
+  // hashed, so the configs carry a placeholder the person pastes into.
+  const keyForSnippets = mcpKey ?? '<your key>'
+  const claudeCodeSnippet = `claude mcp add --transport http shogo ${MCP_SERVER_URL} --header "Authorization: Bearer ${keyForSnippets}"`
+  const cursorSnippet = [
+    '{',
+    '  "servers": {',
+    '    "shogo": {',
+    '      "type": "http",',
+    `      "url": "${MCP_SERVER_URL}",`,
+    `      "headers": { "Authorization": "Bearer ${keyForSnippets}" }`,
+    '    }',
+    '  }',
+    '}',
+  ].join('\n')
+  const claudeDesktopSnippet = [
+    '{',
+    '  "mcpServers": {',
+    '    "shogo": {',
+    '      "command": "npx",',
+    `      "args": ["-y", "mcp-remote", "${MCP_SERVER_URL}", "--header", "Authorization: Bearer ${keyForSnippets}"]`,
+    '    }',
+    '  }',
+    '}',
+  ].join('\n')
 
   return (
     <View className="flex-1 bg-muted/20">
@@ -538,6 +628,85 @@ export default observer(function ApiKeysPage() {
             )}
           </>
         )}
+
+        {/* MCP clients (SHO-724) */}
+        <View className="mt-8 mb-3">
+          <Text className="text-xs font-semibold uppercase tracking-[1.5px] text-primary">Editors</Text>
+          <Text className="mt-1 text-lg font-semibold text-foreground">Connect an MCP client</Text>
+        </View>
+        <Card className="rounded-2xl border-border/80 bg-card" testID="mcp-connect-panel">
+          <CardContent className="gap-4 p-5">
+            <View className="flex-row items-start gap-3">
+              <View className="h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
+                <Terminal size={20} className="text-primary" />
+              </View>
+              <View className="flex-1 min-w-0">
+                <Text className={cn('font-semibold text-foreground', isNativePhone ? 'text-base' : 'text-sm')}>
+                  Work this workspace from Claude Code, Cursor, VS Code or Claude Desktop
+                </Text>
+                <Text className="mt-1.5 text-sm leading-5 text-muted-foreground">
+                  Shogo serves an MCP server at this workspace&apos;s API. Point a client at it
+                  with one of your API keys and it can list projects, ask an agent, and read or
+                  update boards and channels. The key acts as you, with your permissions in this
+                  workspace — revoke it to cut access.
+                </Text>
+              </View>
+            </View>
+
+            <View className="gap-1.5">
+              <Text className="text-xs font-semibold uppercase tracking-[1px] text-muted-foreground">Server URL</Text>
+              <View className="flex-row items-center gap-2 rounded-lg bg-muted p-2.5">
+                <Text className="flex-1 font-mono text-[11px] text-foreground" selectable testID="mcp-server-url">
+                  {MCP_SERVER_URL}
+                </Text>
+                <Pressable
+                  onPress={() => handleCopySnippet('url', MCP_SERVER_URL)}
+                  hitSlop={8}
+                  className="h-8 w-8 items-center justify-center rounded-lg bg-background"
+                  accessibilityRole="button"
+                  accessibilityLabel="Copy the MCP server URL"
+                  testID="mcp-copy-url"
+                >
+                  {mcpCopied === 'url' ? (
+                    <Check size={14} className="text-green-500" />
+                  ) : (
+                    <Copy size={14} className="text-muted-foreground" />
+                  )}
+                </Pressable>
+              </View>
+            </View>
+
+            {!mcpKey && (
+              <Text className="text-xs leading-4 text-muted-foreground">
+                Existing keys can&apos;t be shown again, so the configs below say{' '}
+                <Text className="font-mono text-xs">{'<your key>'}</Text>. Create a key and its
+                value is filled in here.
+              </Text>
+            )}
+
+            <ConnectSnippet
+              label="Claude Code"
+              code={claudeCodeSnippet}
+              copied={mcpCopied === 'claude-code'}
+              onCopy={() => handleCopySnippet('claude-code', claudeCodeSnippet)}
+              testID="mcp-copy-claude-code"
+            />
+            <ConnectSnippet
+              label="Cursor / VS Code (mcp.json)"
+              code={cursorSnippet}
+              copied={mcpCopied === 'cursor'}
+              onCopy={() => handleCopySnippet('cursor', cursorSnippet)}
+              testID="mcp-copy-cursor"
+            />
+            <ConnectSnippet
+              label="Claude Desktop (mcp-remote)"
+              code={claudeDesktopSnippet}
+              copied={mcpCopied === 'claude-desktop'}
+              onCopy={() => handleCopySnippet('claude-desktop', claudeDesktopSnippet)}
+              testID="mcp-copy-claude-desktop"
+            />
+          </CardContent>
+        </Card>
       </ScrollView>
 
       {/* Create Key Modal */}
