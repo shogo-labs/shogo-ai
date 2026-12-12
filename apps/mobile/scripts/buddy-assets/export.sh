@@ -10,11 +10,12 @@
 # Output per preset, in the app's asset folder:
 #   <preset>/<anim>.webp   SIZE px (1080), transparent, looping  (8 per preset)
 #   <preset>/still.webp    resting pose at SIZE px, for reduced motion
-#   <preset>/avatar.webp   128 px head crop, for list avatars
+#   <preset>/avatar.webp   256 px head crop, for list avatars
 #
 # By default only the main buddy (`classic`) is exported (SHO-646): it is the one the
-# app and shogo.ai show large. The other 11 presets ship the 256 px SHO-642 export;
-# PRESETS="classic fox ..." picks which presets to (re-)export.
+# app and shogo.ai show large. The other 11 presets ship a 512 px export (SIZE=512), so the
+# 150 px picker stage on shogo.ai is still sharp at 3x; PRESETS="classic fox ..." picks which
+# presets to (re-)export.
 #
 # Notes:
 #   * `--lossy 0` is required: the package's `bin/gifsicle` is a Linux binary and
