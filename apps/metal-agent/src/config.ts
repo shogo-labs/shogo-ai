@@ -472,6 +472,22 @@ export const config = {
   hydrateTimeoutPerMiBMs: parseInt(env('METAL_HYDRATE_TIMEOUT_PER_MIB_MS', '400'), 10),
 
   /**
+   * Host-side deadline for the guest *export* routes.
+   *
+   * None of them is a transfer: the guest flushes work, may push every LFS object to a remote,
+   * packs a `.git`, spools a tarball — and the host writes the body to disk. All of that was billed
+   * to `hydrateTimeoutMs` (60 s), which a large workspace cannot meet, and because export is
+   * fail-closed a workspace that misses the clock can never be backed up or rotated.
+   *
+   * Covers `/pool/export`, `/pool/export-data`, `/pool/export-repo`, `/pool/export-repo-bundle`
+   * and `/agent/published-data-archive`. Hydrate and rehydrate keep their own clocks: those really
+   * are transfers, and `hydrateBudgetMs` already scales them by archive size.
+   */
+  exportTimeoutMs: parseInt(env('METAL_EXPORT_TIMEOUT_MS', '600000'), 10),
+  /** Extra export budget per MiB of the previous export. 0 = flat only. */
+  exportTimeoutPerMiBMs: parseInt(env('METAL_EXPORT_TIMEOUT_PER_MIB_MS', '0'), 10),
+
+  /**
    * How long an open waits for the durable git history before it serves the
    * source's own `.git` and finishes the download in the background. The
    * history download is the long pole of a cold open: on 2026-10-25 one

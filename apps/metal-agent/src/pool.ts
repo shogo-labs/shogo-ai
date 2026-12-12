@@ -1730,6 +1730,12 @@ const MAX_IDLE_RECLAIMS_PER_PASS = 8
 const HYDRATE_BUDGET_CEILING_MS = 30 * 60_000
 
 /**
+ * Ceiling on the export deadline, mirroring {@link HYDRATE_BUDGET_CEILING_MS}:
+ * past this a guest is not slow, it is stuck, and the sweep should move on.
+ */
+const EXPORT_BUDGET_CEILING_MS = 30 * 60_000
+
+/**
  * Extract the published subdomain from an assign env when the control plane
  * flagged this as a server-backed published microVM. Returns undefined for an
  * ordinary dev/preview VM (no PUBLISHED_SUBDOMAIN / SHOGO_PUBLISHED_MODE).
@@ -3861,12 +3867,29 @@ export class MetalWarmPool {
   }
 
   /**
+   * Export deadline for every guest `/pool/export*` route: the same flat-plus-per-MiB shape as
+   * {@link hydrateBudgetMs}, but on its own clock.
+   *
+   * None of these routes is a transfer. Each makes the guest finish work first — flush git, push
+   * every LFS object to the remote, pack a `.git`, tar a workspace — and only then streams a body
+   * that this side spools to disk. Billing that to the 60 s hydrate clock made the largest
+   * workspaces permanently unexportable, and export is fail-closed, so a workspace that misses the
+   * clock can never be backed up or rotated at all.
+   */
+  protected exportBudgetMs(bytes = 0): number {
+    const perMiB = this.cfg.exportTimeoutPerMiBMs
+    if (!perMiB || bytes <= 0) return this.cfg.exportTimeoutMs
+    const want = this.cfg.exportTimeoutMs + Math.ceil(bytes / (1024 * 1024)) * perMiB
+    return Math.min(want, EXPORT_BUDGET_CEILING_MS)
+  }
+
+  /**
    * Pull the guest's packed source archive over the control channel. A
    * `protected` seam so tests can inject bytes (or null) without a live guest.
    * Returns null when the guest reports nothing to back up (204, empty project).
    */
   protected async fetchExport(handle: FcVmHandle, token?: string, dir?: string): Promise<ArchiveBody | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.exportBudgetMs())
     const mem = memProbe.begin('spool:source', handle.id)
     let bytes = 0
     try {
@@ -4399,7 +4422,7 @@ export class MetalWarmPool {
     knownTag?: string,
     dir?: string,
   ): Promise<DataExportResult> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.exportBudgetMs())
     const mem = memProbe.begin('spool:data', handle.id)
     let bytes = 0
     try {
@@ -4551,7 +4574,7 @@ export class MetalWarmPool {
     token?: string,
     opts: { skipLfsPush?: boolean } = {},
   ): Promise<RepoExport | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.exportBudgetMs())
     try {
       return await this.readRepoExport(handle, token, dl, opts)
     } catch (err) {
@@ -5197,7 +5220,7 @@ export class MetalWarmPool {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {}) },
       body: JSON.stringify(since ? { since } : { full: true }),
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+      signal: AbortSignal.timeout(this.exportBudgetMs()),
     })
     if (res.status === 404) return null
     // 202: the guest's LFS push is still running. The next sweep joins the same
@@ -5226,7 +5249,7 @@ export class MetalWarmPool {
    */
   private async publishRepoBundle(a: AssignedVm, entry: RepoManifestBundle): Promise<void> {
     const path = this.exportSpoolPath(a.handle.id, 'bundle')
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(this.exportBudgetMs())
     try {
       const res = await fetch(`${a.handle.agentUrl}/pool/export-repo-bundle/${entry.sha256}`, {
         headers: a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {},
@@ -6745,7 +6768,7 @@ export class MetalWarmPool {
     const res = await fetch(`${handle.agentUrl}/agent/published-data-archive`, {
       method: 'GET',
       headers: { ...(token ? { 'x-runtime-token': token } : {}) },
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+      signal: AbortSignal.timeout(this.exportBudgetMs()),
     })
     if (res.status === 404 || res.status === 204) return null
     if (!res.ok) throw new Error(`/agent/published-data-archive failed (${res.status}): ${await res.text()}`)
@@ -6978,7 +7001,7 @@ export class MetalWarmPool {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...(knownTag ? { 'If-None-Match': knownTag } : {}),
         },
-        signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+        signal: AbortSignal.timeout(this.exportBudgetMs()),
       })
       if (res.status === 304) return 'unchanged'
       if (res.status === 204) return null
