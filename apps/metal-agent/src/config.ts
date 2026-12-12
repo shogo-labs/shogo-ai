@@ -483,6 +483,24 @@ export const config = {
   repoForegroundMs: parseInt(env('METAL_REPO_HYDRATE_FOREGROUND_MS', '10000'), 10),
 
   /**
+   * How long a running VM may go without ANY archive of it reaching the durable
+   * store before the agent calls it out. Prod found this the hard way: a 1.87 GB
+   * workspace member could not be exported for 33 minutes (flat 60 s deadline,
+   * `tar` exit 1 on files that changed mid-read) and NOTHING alerted — the next
+   * deploy replaced the VM and its work was gone (SHO-720). 15 minutes is well
+   * inside the shortest backup cadence, so a healthy VM never trips it.
+   */
+  backupStaleMs: parseInt(env('METAL_BACKUP_STALE_MS', '900000'), 10),
+
+  /**
+   * Total deadline for ONE background git-history download (the deferred repo
+   * hydrate). Past it the agent logs the stuck step and hands the VM to the
+   * healing loop's backoff instead of waiting forever on a download that reports
+   * "still going" for 40+ minutes (SHO-720).
+   */
+  repoBackgroundDeadlineMs: parseInt(env('METAL_REPO_BACKGROUND_DEADLINE_MS', '600000'), 10),
+
+  /**
    * Balloon-reclaim before snapshot. Firecracker's CreateSnapshot writes the
    * whole guest RAM region; freed-but-stale pages don't gzip, so a mostly-idle
    * 4 GiB guest still yields a ~400 MiB mem.gz. Inflating the balloon just

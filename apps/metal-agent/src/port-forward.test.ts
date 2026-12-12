@@ -215,6 +215,20 @@ describe('reconcile', () => {
         ['proj-b', '172.16.1.3'],
       ]),
     )
-    expect(r).toEqual({ kept: 2, removed: 0, installed: 0, duplicated: 0 })
+    expect(r).toEqual({ kept: 2, removed: 0, installed: 0, duplicated: 0, refused: 0 })
+  })
+
+  test('a re-point away from a guest that is still a running VM is refused (SHO-720)', async () => {
+    const h = harness()
+    await h.fwd.ensure('proj-a', '172.16.255.66')
+    const r = h.fwd.reconcile(new Map([['proj-a', '172.16.0.38']]), {
+      liveGuestIps: new Set(['172.16.255.66']),
+    })
+    // The old guest still runs — it is the VM holding the unsaved work — so its
+    // traffic must not be moved to the second VM the assign booted.
+    expect(r.refused).toBe(1)
+    expect(r.installed).toBe(0)
+    expect(h.kernel.some((l) => l.includes('172.16.255.66:8080'))).toBe(true)
+    expect(h.kernel.every((l) => !l.includes('172.16.0.38'))).toBe(true)
   })
 })

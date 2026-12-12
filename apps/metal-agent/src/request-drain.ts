@@ -25,6 +25,18 @@
 
 export const RESTARTING_HEADER = 'x-metal-restarting'
 
+/**
+ * The one shape of "this agent cannot take that call right now, retry it here":
+ * used by the drain (SIGTERM) and by the startup gate (adoption not finished).
+ * The control plane keys on the header, so both must send it verbatim.
+ */
+export function restartingResponse(): Response {
+  return Response.json(
+    { error: 'restarting', retryable: true },
+    { status: 503, headers: { [RESTARTING_HEADER]: '1', 'Retry-After': '1' } },
+  )
+}
+
 export class RequestDrain {
   private inFlight = 0
   /** The subset of `inFlight` that are long calls (opens). */
@@ -56,12 +68,7 @@ export class RequestDrain {
     opts: { exempt?: boolean; long?: boolean } = {},
   ): Promise<Response> {
     if (opts.exempt) return handler()
-    if (this.draining) {
-      return Response.json(
-        { error: 'restarting', retryable: true },
-        { status: 503, headers: { [RESTARTING_HEADER]: '1', 'Retry-After': '1' } },
-      )
-    }
+    if (this.draining) return restartingResponse()
     this.inFlight++
     if (opts.long) this.longInFlight++
     try {

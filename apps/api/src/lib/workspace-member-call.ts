@@ -15,7 +15,16 @@ export function isRuntimeStillStarting(err: unknown): boolean {
   // METAL_OWNER_GRACE: the runtime's host is out of the live set but inside its
   // restart grace window, so the placement is kept and the answer is "not ready
   // yet" rather than a failure (SHO-666).
-  return name === 'TimeoutError' || name === 'AbortError' || code === 'ETIMEDOUT' || code === 'METAL_OWNER_GRACE'
+  // METAL_AGENT_RESTARTING: the host is up but still re-adopting the VMs that
+  // survived its restart, so the placement is kept and the caller retries into
+  // it instead of being placed elsewhere (SHO-720).
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'METAL_OWNER_GRACE' ||
+    code === 'METAL_AGENT_RESTARTING'
+  )
 }
 
 /**

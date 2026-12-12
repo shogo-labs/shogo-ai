@@ -46,7 +46,8 @@ import {
 import { PortForward } from './port-forward'
 import { settleForward, settleForwards } from './forward-lifecycle'
 import { announceRestarting, reportPlacement, startRegistration } from './register'
-import { RequestDrain } from './request-drain'
+import { RequestDrain, restartingResponse } from './request-drain'
+import { StartupGate } from './startup-gate'
 import {
   getRejectedRootfs,
   getRootfsFailed,
@@ -60,6 +61,7 @@ import {
   maybeImageGc,
   restartAgent,
   rollbackRootfs,
+  setPrevRootfsKeepGuard,
   type KeptImageName,
 } from './self-update'
 import { SerialWatcher } from './serial-watcher'
@@ -187,6 +189,23 @@ const DRAIN_TIMEOUT_MS = 10_000
 const DRAIN_OPEN_TIMEOUT_MS = 180_000
 const drain = new RequestDrain()
 
+/**
+ * No placement call is served until `pool.start()` has finished `adopt()`.
+ *
+ * This server starts listening before adoption, and in that window `open()`
+ * cannot see the VMs that survived the restart: on the v2.7.6 deploy an /assign
+ * cold-booted a second VM for Nada App from a 33-minute-old backup while the
+ * real one was adopted and orphaned (SHO-720). The refusal is the drain's own
+ * retryable 503, so the control plane retries into this host instead of placing
+ * the project elsewhere.
+ */
+const startupGate = new StartupGate(() => pool.adoptionComplete)
+
+// The image GC must not free the previous golden rootfs out from under a
+// snapshot that holds the only copy of unsaved work (SHO-720, path 2): that
+// snapshot can only be resumed on the image it was frozen against.
+setPrevRootfsKeepGuard((path) => pool.rootfsReferencedByMarkedSnapshot(path))
+
 /** Routes whose normal duration is minutes, not milliseconds (an open). */
 function isLongControlCall(path: string, method: string): boolean {
   return method === 'POST' && (path === '/assign' || path === '/resume')
@@ -197,6 +216,9 @@ const server = Bun.serve({
   port: config.listenPort,
   fetch(req, srv) {
     const path = new URL(req.url).pathname
+    // Refuse placement calls until adopt() has finished, so nothing can start a
+    // second VM for a key whose first one is about to be adopted (SHO-720).
+    if (startupGate.refuses(path, req.method)) return restartingResponse()
     // Reads stay served while draining, and a guest's hydrate stream must:
     // an /assign still in flight is waiting on it.
     const exempt =
@@ -607,7 +629,26 @@ pool.start().then(
       (err) => console.error('[metal-agent] promoted-snapshot push failed:', err?.message ?? err),
     )
   },
-  (err) => console.error('[metal-agent] pool warmup failed:', err?.message ?? err),
+  (err) => {
+    // Adoption did not finish, so this host does NOT know which microVMs are
+    // running. It keeps refusing every placement call (503 x-metal-restarting)
+    // rather than let an /assign cold-boot a second VM over one of them — but
+    // staying up in that state is worse than going down: it keeps heartbeating
+    // as a healthy host that will never take work, so projects are parked on it
+    // forever. Exit instead and let the supervisor start us again with a fresh
+    // adopt() (the live registry is what makes that restart safe).
+    if (!pool.adoptionComplete) {
+      console.error(
+        '[metal-agent] pool warmup failed before this host finished adopting its live VMs — exiting so the ' +
+          'supervisor restarts us and adopt() runs again:',
+        err?.message ?? err,
+      )
+      process.exit(1)
+    }
+    // Adoption DID finish; this was only the warm-pool fill, which is not worth
+    // taking a working host down for.
+    console.error('[metal-agent] warm-pool fill failed after adoption:', err?.message ?? err)
+  },
 )
 
 // Announce this host to the control plane over the mesh (no-op if unconfigured).
@@ -754,13 +795,25 @@ if (fwd.enabled) {
     Math.max(30_000, config.reapIntervalMs),
     () =>
       Promise.resolve().then(() => {
-        const r = fwd.reconcile(pool.assignedGuestIps())
+        const r = fwd.reconcile(pool.assignedGuestIps(), { liveGuestIps: pool.runningGuestIps() })
         if (r.removed || r.installed || r.duplicated) {
           metrics.inc('metal_fwd_reconcile_repairs_total', r.removed + r.installed + r.duplicated)
         }
       }),
   )
 }
+
+// Stale-backup alert (SHO-720). A running VM whose source/member/data has not
+// reached the durable store for longer than METAL_BACKUP_STALE_MS publishes
+// `metal_backup_stale_seconds{project=…}` and logs one error per window — the
+// signal that was missing while Nada App spent 33 minutes failing every export
+// and then lost the work to a deploy. Runs on its own timer so it fires exactly
+// when the backup path is NOT running, whatever the reaper is configured to do.
+const backupStaleness = guardedInterval(
+  'backup staleness',
+  Math.max(60_000, config.reapIntervalMs),
+  () => Promise.resolve().then(() => void pool.reportBackupStaleness()),
+)
 
 // Idle-VM reclaim on a host with no reaper (SHO-534). The reclaim pass is
 // normally the step just before `reapIdle` in the tick above, because it needs a

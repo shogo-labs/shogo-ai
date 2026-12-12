@@ -448,6 +448,25 @@ export const M = {
   // off by the drain): the tree is a partial hydrate, so it is marked untrusted
   // and retired without a snapshot (SHO-584).
   midOpenAdopted: 'metal_mid_open_adopted_total',
+  // An open finished booting a VM for a key that already had one running: the
+  // new VM was destroyed and the existing one kept. Non-zero means the open
+  // path raced adoption again — the loss mode behind SHO-720.
+  duplicateOpenRefused: 'metal_duplicate_open_refused_total',
+  // A retired-VM's snapshot was marked as the only copy of non-durable work
+  // (SHO-720 path 2). Each one is a project the retire refused to lose.
+  undurableSnapshotMarked: 'metal_undurable_snapshot_marked_total',
+  // Such a snapshot was resumed on its OLD rootfs instead of being evicted.
+  undurableSnapshotResumedOldRootfs: 'metal_undurable_snapshot_resumed_old_rootfs_total',
+  // An eviction (GC, stale-rootfs, behind-durable) was refused because the
+  // snapshot holds non-durable work. Should be rare and always worth a look.
+  undurableSnapshotEvictRefused: 'metal_undurable_snapshot_evict_refused_total',
+  // Such a snapshot could not be resumed (its image is gone), so the open fell
+  // back to a cold boot. The snapshot is still kept — nothing was destroyed.
+  undurableSnapshotUnresumable: 'metal_undurable_snapshot_unresumable_total',
+  // The forward reconciler declined to move a key's traffic off a guest that is
+  // still a running VM — i.e. the key has two live VMs. Should stay at zero
+  // (SHO-720).
+  fwdRepointRefused: 'metal_fwd_repoint_refused_total',
   // A `.git` the guest reports as corrupt (`bad object` / `missing blob` on the
   // export's rev-list). Permanent for that VM, so rotation is blocked rather
   // than retried every ten minutes (SHO-584).

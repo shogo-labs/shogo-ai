@@ -20,7 +20,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { config, type MetalConfig } from './config'
 import type { FcVmConfig, FcVmHandle, FirecrackerVMManager } from './firecracker-vm-manager'
-import { MetalWarmPool, type AssignedVm, type SuspendReason } from './pool'
+import { DuplicateOpenError, MetalWarmPool, type AssignedVm, type SuspendReason } from './pool'
 import type { SnapshotStore } from './snapshot-store'
 
 const IDLE_MS = 1000
@@ -234,7 +234,16 @@ describe('never evicts the wrong VM', () => {
     // A re-assign of a project that is already resident and idle.
     pool.seed('incoming', { lastRealActivityAt: Date.now() - 100 * IDLE_MS })
 
-    await pool.assign('incoming')
+    // makeRoom's `exclude` must keep this project off the victim list — the pool
+    // refuses to replace the VM it already has (SHO-720), and it only refuses
+    // AFTER makeRoom has run, so a broken exclude still shows up as a suspension.
+    let refused: unknown
+    try {
+      await pool.assign('incoming')
+    } catch (err) {
+      refused = err
+    }
+    expect(refused).toBeInstanceOf(DuplicateOpenError)
 
     expect(pool.suspends).toEqual([])
     expect(pool.peek('incoming')).toBeDefined()

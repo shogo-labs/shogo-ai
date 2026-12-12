@@ -90,4 +90,11 @@ describe('isRuntimeStillStarting', () => {
     expect(isRuntimeStillStarting(new Error('connection refused'))).toBe(false)
     expect(isRuntimeStillStarting(null)).toBe(false)
   })
+
+  test('treats a host that is still adopting its VMs as "not ready yet" (SHO-720)', () => {
+    // The startup gate keeps the placement; a member mount waits for the same
+    // host to finish adopting rather than erroring the user out.
+    expect(isRuntimeStillStarting(Object.assign(new Error('adopting'), { code: 'METAL_AGENT_RESTARTING' }))).toBe(true)
+    expect(isRuntimeStillStarting(Object.assign(new Error('grace'), { code: 'METAL_OWNER_GRACE' }))).toBe(true)
+  })
 })

@@ -451,9 +451,30 @@ export async function packWritableState(opts: {
 
   const proc = Bun.spawn(['tar', ...args], { stdout: 'ignore', stderr: 'pipe', windowsHide: true })
   const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
-  if (code !== 0) throw new Error(`tar exited ${code}: ${stderr.trim().slice(0, 400)}`)
+  checkTarExit(code, stderr)
 
   return { paths, tag }
+}
+
+/**
+ * Decide what a `tar` exit code means for a writable-state export.
+ *
+ * GNU tar exits 1 for "some files differ" — a file that changed while it was
+ * read (`tar: prisma/…/output.pcm: file changed as we read it`). The archive is
+ * still written and restorable; only that one file is a moment older than the
+ * tar. Treating it as a failure threw away EVERY other file's changes too, so a
+ * 1.87 GB workspace whose app was mid-write never backed up at all: every cycle
+ * exited 1 and the project went 33 minutes with no saved state (SHO-720).
+ * Exit ≥ 2 is a real error (write failed, archive incomplete) and fails.
+ */
+export function checkTarExit(code: number, stderr: string, warn: (message: string) => void = console.warn): void {
+  if (code >= 2) throw new Error(`tar exited ${code}: ${stderr.trim().slice(0, 400)}`)
+  if (code === 1) {
+    warn(
+      `[writable-state] tar exited 1 (a file changed while it was being read) — archive kept, ` +
+        `those files are one moment older: ${stderr.trim().slice(0, 400)}`,
+    )
+  }
 }
 
 /**

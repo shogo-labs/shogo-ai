@@ -30,6 +30,7 @@ import { join } from 'node:path'
 
 import {
   archiveNeedsSidecarClear,
+  checkTarExit,
   clearSqliteSidecars,
   closeWritableStateHandles,
   dataExportFailure,
@@ -403,6 +404,38 @@ async function realDataArchive(rows: number): Promise<string> {
  * VM this was retried for four days and 336 attempts with nothing surfacing it,
  * until the guest started answering 422 for it.
  */
+describe('checkTarExit (SHO-720)', () => {
+  /**
+   * GNU tar exits 1 for "some files differ" — a file that changed while it was
+   * read, which is normal in a live workspace. Failing the export on it meant a
+   * 1.87 GB project whose app was mid-write never backed up at all: every cycle
+   * exited 1 and nothing durable was written for 33 minutes. The archive is
+   * complete, so the export must be kept; only exit >= 2 (a real write failure)
+   * fails.
+   */
+  test('exit 1 keeps the archive and only warns, naming the files', () => {
+    const warned: string[] = []
+    expect(() =>
+      checkTarExit(1, 'tar: prisma/output.pcm: file changed as we read it', (m) => warned.push(m)),
+    ).not.toThrow()
+    expect(warned.length).toBe(1)
+    expect(warned[0]).toContain('archive kept')
+    expect(warned[0]).toContain('output.pcm')
+  })
+
+  test('exit 0 is silent', () => {
+    const warned: string[] = []
+    checkTarExit(0, '', (m) => warned.push(m))
+    expect(warned).toEqual([])
+  })
+
+  test('exit 2 is a real failure and throws', () => {
+    const warned: string[] = []
+    expect(() => checkTarExit(2, 'tar: write error', (m) => warned.push(m))).toThrow(/tar exited 2/)
+    expect(warned).toEqual([])
+  })
+})
+
 describe('snapshotSqlite when the live database cannot be read in place', () => {
   test('falls back to a staged copy when the workspace cannot be written', async () => {
     // A read-only workspace mount, or a directory owned by another uid. SQLite

@@ -519,7 +519,13 @@ const COLD_OPEN_WEIGHT = Math.max(0, parseFloat(process.env.METAL_PLACEMENT_COLD
 const COLD_OPEN_WINDOW_MS = parseInt(process.env.METAL_PLACEMENT_COLD_OPEN_WINDOW_MS || '600000', 10)
 
 /** Resolve outcomes the caller retries into the same placement: the user is still waiting. */
-const RETRIED_WAKE_MODES = new Set(['assign_timeout', 'owner_unreachable', 'assign_failed_owner', 'all_hosts_failed'])
+const RETRIED_WAKE_MODES = new Set([
+  'assign_timeout',
+  'owner_unreachable',
+  'assign_failed_owner',
+  'agent_restarting',
+  'all_hosts_failed',
+])
 /**
  * Upper bound on a host's /stop reply, which includes the durable snapshot
  * upload. Kept under the ~100s edge proxy limit because the user stop route
@@ -568,6 +574,30 @@ export class MetalHostUnreachableError extends Error {
   ) {
     super(`metal host ${hostId} unreachable: ${(cause as any)?.message ?? cause}`)
     this.name = 'MetalHostUnreachableError'
+  }
+}
+
+/**
+ * The owner host answered `/assign` with the startup gate's 503
+ * (`x-metal-restarting`): it is still re-adopting the microVMs that survived
+ * its restart, so it will not place anything yet.
+ *
+ * This is NOT a host failure. The VMs the project runs on are alive there and
+ * the next attempt re-attaches them, so the placement is kept and the caller
+ * retries into the SAME host. Failing over here is precisely how a project ends
+ * up with two VMs and loses the unsaved one (SHO-720).
+ */
+export class MetalAgentRestartingError extends Error {
+  readonly code = 'METAL_AGENT_RESTARTING'
+  constructor(
+    readonly hostId: string,
+    detail?: string,
+  ) {
+    super(
+      detail ??
+        `metal host ${hostId} is still adopting its live VMs after a restart — keeping the placement instead of failing over`,
+    )
+    this.name = 'MetalAgentRestartingError'
   }
 }
 
@@ -1487,6 +1517,25 @@ export class MetalWarmPoolController {
             return res.url
           } catch (err) {
             lastErr = err
+
+            // The owner is mid-restart and holding its live VMs: nothing was
+            // placed and nothing was started, so retry into THIS host rather than
+            // letting the loop place the project on another one — that is the
+            // duplicate VM (and the lost work) this whole guard is for (SHO-720).
+            if (err instanceof MetalAgentRestartingError) {
+              this.projectHost.set(projectId, host.hostId)
+              if (!provisional) void this.registry.setPlacement(projectId, host.hostId, 'local').catch(() => {})
+              this.urlCache.delete(projectId)
+              if (gotLease) void this.registry.releaseLease(projectId, this.holderId).catch(() => {})
+              console.warn(
+                `[MetalPool] agent on host ${host.hostId} is still adopting its VMs (503 x-metal-restarting) — ` +
+                  `keeping the placement for ${projectId} instead of failing over`,
+              )
+              wakeMode = 'agent_restarting'
+              span.setAttribute('resolve.method', 'agent_restarting')
+              span.setStatus({ code: SpanStatusCode.ERROR, message: 'agent still adopting' })
+              throw err
+            }
 
             // A staged pre-warm targets the host that owns the key and nothing
             // else: no failover, and no placement change beyond undoing ours.
@@ -2469,6 +2518,12 @@ export class MetalWarmPoolController {
       throw new MetalHostUnreachableError(host.hostId, err)
     }
     if (!res.ok) {
+      // The startup gate (or the drain) declined because the agent is still
+      // adopting / still shutting down, not because the host is broken. Keep the
+      // placement and let the caller retry into this host (SHO-720).
+      if (res.status === 503 && res.headers.get('x-metal-restarting')) {
+        throw new MetalAgentRestartingError(host.hostId, await res.text().catch(() => undefined))
+      }
       throw new Error(`metal /assign ${res.status}: ${await res.text().catch(() => '')}`)
     }
     const body = (await res.json()) as AssignResult
