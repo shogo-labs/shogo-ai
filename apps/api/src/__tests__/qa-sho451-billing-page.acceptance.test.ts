@@ -393,7 +393,7 @@ describe('SHO-451 the summary answers the page', () => {
       data: { status: 'past_due' },
     })
     stripeState.openInvoices = [
-      { amount_due: 3200, hosted_invoice_url: 'https://invoice.stripe.com/i/451' },
+      { amount_due: 3200, currency: 'usd', hosted_invoice_url: 'https://invoice.stripe.com/i/451' },
     ]
 
     const res = await server.fetch(
@@ -404,7 +404,8 @@ describe('SHO-451 the summary answers the page', () => {
     expect(body.status).toBe('past_due')
     expect(body.pastDue).toEqual({
       reason: 'subscription_past_due',
-      amountUsd: 32,
+      amount: 32,
+      currency: 'USD',
       invoiceUrl: 'https://invoice.stripe.com/i/451',
     })
   })
