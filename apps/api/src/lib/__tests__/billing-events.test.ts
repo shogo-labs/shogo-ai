@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Billing funnel events (checkout_started → subscription_started): the
+ * Billing funnel events (checkout_started → subscription_started → trial_converted): the
  * attribution they carry and the uuid that keeps a webhook redelivery from
  * counting a sale twice in PostHog.
  */
 import { describe, test, expect } from 'bun:test'
-import { billingAttributionProperties, billingEventUuid } from '../product-events'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { billingAttributionProperties, billingEventUuid, trialConvertedProperties } from '../product-events'
 
 describe('billingEventUuid', () => {
   test('the same Stripe session always maps to the same uuid', () => {
@@ -47,5 +49,71 @@ describe('billingAttributionProperties', () => {
 
   test('nothing in, nothing out', () => {
     expect(billingAttributionProperties(null)).toEqual({})
+  })
+})
+
+describe('trialConvertedProperties', () => {
+  const base = {
+    amountPaid: 800,
+    currency: 'usd',
+    zeroDecimal: false,
+    planId: 'basic',
+    subscriptionId: 'sub_1',
+    invoiceId: 'in_1',
+    workspaceId: 'ws1',
+  }
+
+  test('carries the paid amount in major units and the sign-up attribution', () => {
+    expect(
+      trialConvertedProperties({
+        ...base,
+        attribution: {
+          utmSource: 'meta',
+          utmCampaign: 'PROS_IN_ENG_AdvantagePlus',
+          utmContent: 'W49_R3-1a',
+          utmTerm: 'buddy',
+          signupIntentTag: 'funnel_b',
+          funnel: 'build-it-live',
+          sourceTag: 'facebook-ads',
+        },
+      }),
+    ).toEqual({
+      plan: 'basic',
+      value: 8,
+      currency: 'USD',
+      subscription_id: 'sub_1',
+      invoice_id: 'in_1',
+      workspace_id: 'ws1',
+      utm_source: 'meta',
+      utm_campaign: 'PROS_IN_ENG_AdvantagePlus',
+      utm_content: 'W49_R3-1a',
+      utm_term: 'buddy',
+      intent_tag: 'funnel_b',
+      funnel: 'build-it-live',
+      source_tag: 'facebook-ads',
+    })
+  })
+
+  test('zero-decimal currencies are not divided by 100', () => {
+    expect(trialConvertedProperties({ ...base, amountPaid: 1200, currency: 'JPY', zeroDecimal: true, attribution: null }).value).toBe(1200)
+  })
+
+  test('no attribution row still reports the conversion, without utm properties', () => {
+    const props = trialConvertedProperties({ ...base, currency: null, attribution: null })
+    expect(props.currency).toBe('USD')
+    expect(Object.keys(props).some((k) => k.startsWith('utm_'))).toBe(false)
+  })
+})
+
+describe('trial_converted wiring in the Stripe webhook', () => {
+  const src = readFileSync(join(import.meta.dir, '../../server.ts'), 'utf8')
+
+  test('the first paid invoice after a trial sends trial_converted', () => {
+    expect(src).toContain('BILLING_EVENTS.TRIAL_CONVERTED, trialConvertedProperties(')
+  })
+
+  test('it is not gated on Meta or Cometly being configured', () => {
+    expect(src).toContain('if (isTrialConversionInvoice(invoice, { id: subscriptionId')
+    expect(src).not.toMatch(/isCometlyConfigured\(\)\)\s*&& isTrialConversionInvoice/)
   })
 })

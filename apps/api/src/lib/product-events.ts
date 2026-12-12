@@ -132,6 +132,8 @@ export function trackChatMessageEvent(
 export const BILLING_EVENTS = {
   CHECKOUT_STARTED: 'checkout_started',
   SUBSCRIPTION_STARTED: 'subscription_started',
+  /** A free trial's first paid invoice: the trial became revenue. */
+  TRIAL_CONVERTED: 'trial_converted',
 } as const
 
 const ATTRIBUTION_PROPERTY_KEYS: Record<string, string> = {
@@ -154,6 +156,52 @@ export function billingAttributionProperties(
     if (typeof value === 'string' && value) out[to] = value
   }
   return out
+}
+
+/** The buyer's stored sign-up attribution, as the same property names. */
+export interface SignupAttributionLike {
+  utmSource?: string | null
+  utmCampaign?: string | null
+  utmContent?: string | null
+  utmTerm?: string | null
+  signupIntentTag?: string | null
+  funnel?: string | null
+  sourceTag?: string | null
+}
+
+/**
+ * `trial_converted` properties. A trial's first paid invoice carries no
+ * checkout metadata, so its attribution comes from the buyer's sign-up row,
+ * the same first touch the checkout was stamped with.
+ */
+export function trialConvertedProperties(input: {
+  amountPaid: number
+  currency: string | null | undefined
+  zeroDecimal: boolean
+  planId: string | null | undefined
+  subscriptionId: string
+  invoiceId: string | null | undefined
+  workspaceId: string
+  attribution: SignupAttributionLike | null | undefined
+}): Record<string, string | number> {
+  const a = input.attribution
+  return {
+    plan: input.planId ?? '',
+    value: input.amountPaid / (input.zeroDecimal ? 1 : 100),
+    currency: (input.currency ?? 'usd').toUpperCase(),
+    subscription_id: input.subscriptionId,
+    invoice_id: input.invoiceId ?? '',
+    workspace_id: input.workspaceId,
+    ...billingAttributionProperties({
+      utmSource: a?.utmSource,
+      utmCampaign: a?.utmCampaign,
+      utmContent: a?.utmContent,
+      utmTerm: a?.utmTerm,
+      intentTag: a?.signupIntentTag,
+      funnel: a?.funnel,
+      sourceTag: a?.sourceTag,
+    }),
+  }
 }
 
 /**

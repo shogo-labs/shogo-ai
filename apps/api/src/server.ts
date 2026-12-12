@@ -251,7 +251,7 @@ import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
 import { checkoutAttributionMetadata } from './lib/signup-attribution'
-import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent } from './lib/product-events'
+import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent, trialConvertedProperties } from './lib/product-events'
 import { buildCheckoutConversionEvents, buildInitiateCheckoutEvent, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
@@ -11445,11 +11445,11 @@ app.post('/api/webhooks/stripe', async (c) => {
               // is pure and checked before the buyer lookups, so a direct
               // (non-trial) subscription's renewals and the trial's own later
               // renewals spend no queries and send nothing. Same gate and
-              // fire-and-forget contract as the checkout path (SHO-611): with
-              // neither vendor configured this is a silent no-op, and a
-              // conversion can never stop billing.
-              if ((isMetaCapiConfigured() || isCometlyConfigured())
-                && isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
+              // fire-and-forget contract as the checkout path (SHO-611): a
+              // conversion can never stop billing. The same invoice is the
+              // `trial_converted` PostHog event, so the trial → paid step is
+              // readable per landing page, not only in Meta.
+              if (isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
                 try {
                   const buyerUserId = await prisma.member.findFirst({
                     where: { workspaceId: wsId, projectId: null, role: 'owner' },
@@ -11458,25 +11458,45 @@ app.post('/api/webhooks/stripe', async (c) => {
                   const attribution = buyerUserId
                     ? await prisma.signupAttribution.findUnique({
                       where: { userId: buyerUserId },
-                      select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
+                      select: {
+                        fbclid: true, fbc: true, fbp: true, country: true, adConsent: true,
+                        utmSource: true, utmCampaign: true, utmContent: true, utmTerm: true,
+                        signupIntentTag: true, funnel: true, sourceTag: true,
+                      },
                     })
                     : null
-                  const conversion = buildInvoiceConversionEvents(
-                    invoice,
-                    { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
-                    {
-                      userId: buyerUserId,
-                      fbclid: attribution?.fbclid ?? null,
-                      fbc: attribution?.fbc ?? null,
-                      fbp: attribution?.fbp ?? null,
-                    },
-                  )
-                  if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
-                    void sendMetaEvents(conversion.meta).catch(() => {})
+                  if (isMetaCapiConfigured() || isCometlyConfigured()) {
+                    const conversion = buildInvoiceConversionEvents(
+                      invoice,
+                      { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
+                      {
+                        userId: buyerUserId,
+                        fbclid: attribution?.fbclid ?? null,
+                        fbc: attribution?.fbc ?? null,
+                        fbp: attribution?.fbp ?? null,
+                      },
+                    )
+                    if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
+                      void sendMetaEvents(conversion.meta).catch(() => {})
+                    }
+                    if (conversion.cometly) {
+                      void sendCometlyEvent(conversion.cometly).catch(() => {})
+                    }
                   }
-                  if (conversion.cometly) {
-                    void sendCometlyEvent(conversion.cometly).catch(() => {})
-                  }
+                  const invoiceCurrency = (invoice.currency ?? 'usd').toUpperCase()
+                  trackBillingEvent(buyerUserId, BILLING_EVENTS.TRIAL_CONVERTED, trialConvertedProperties({
+                    amountPaid: invoice.amount_paid as number,
+                    currency: invoiceCurrency,
+                    zeroDecimal: STRIPE_ZERO_DECIMAL_CURRENCIES.has(invoiceCurrency),
+                    planId,
+                    subscriptionId,
+                    invoiceId: invoice.id,
+                    workspaceId: wsId,
+                    attribution,
+                  }), {
+                    dedupeKey: subscriptionId,
+                    timestamp: new Date(((invoice.period_start ?? invoice.created) || Math.floor(Date.now() / 1000)) * 1000),
+                  })
                 } catch (conversionErr: any) {
                   console.warn('[Webhook] trial conversion lookup failed:', conversionErr?.message ?? conversionErr)
                 }
