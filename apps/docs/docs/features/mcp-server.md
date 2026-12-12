@@ -99,6 +99,9 @@ through `mcp-remote`. Add this to `claude_desktop_config.json`:
 chat calls, so the conversation shows up in that project's chat list as if you had
 typed it, the reply streams into Shogo, and any work the agent starts is visible in
 the app. Use `wait: false` for long jobs and poll `get_agent_reply` with the `run_id`.
+A waiting `ask_agent` holds the HTTP connection, which the server keeps alive while
+the agent works; a turn longer than `timeout_ms` (5 minutes by default, 20 maximum)
+returns as a tool error, so for anything open-ended start it with `wait: false`.
 
 Card and channel results are compact JSON: a key like `SHO-42` (not internal ids),
 the column name, the assignee, and a link into the app.

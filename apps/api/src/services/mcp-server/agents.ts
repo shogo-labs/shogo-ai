@@ -37,33 +37,22 @@ const DEFAULT_POLL_MS = 60_000
 /**
  * One turn on the **workspace** agent, waited for. There is no project chat to
  * follow for this one, so it is a plain pipeline call to the workspace runtime
- * with the workspace's own runtime token.
+ * through the same helper the app's workspace routes use: it injects the
+ * workspace runtime token, names the runtime (SHO-699), re-resolves on a
+ * misroute and retries while the runtime is still being assigned. No attached
+ * projects are passed — this call carries no project context, exactly like the
+ * workspace agent-proxy route.
  */
 async function callWorkspaceAgent(
   ctx: McpContext,
   message: string,
   timeoutMs: number,
 ): Promise<{ reply: string; sessionId: string | null }> {
-  const { resolveWorkspaceRuntimeUrl } = await import('../../lib/resolve-workspace-runtime-url')
-  const { deriveWorkspaceRuntimeToken } = await import('../../lib/workspace-runtime-token')
-  const { runtimeFetch } = await import('../../lib/runtime-fetch')
-  const resolved = await resolveWorkspaceRuntimeUrl(ctx.workspaceId, {
-    attachedProjectIds: [],
-    logTag: 'McpAskAgent',
-  })
-  const res = await runtimeFetch({
-    logTag: 'mcp-ask-agent',
-    runtimeKey: resolved.runtimeKey ?? null,
-    init: {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-runtime-token': deriveWorkspaceRuntimeToken(ctx.workspaceId),
-      },
-      body: JSON.stringify({ message, wait: true }),
-      signal: AbortSignal.timeout(timeoutMs + 5_000),
-    },
-    resolve: async () => `${resolved.url}/agent/pipeline/call`,
+  const { fetchFromWorkspaceRuntime } = await import('../../lib/chat-runtime-fetch')
+  const res = await fetchFromWorkspaceRuntime(ctx.workspaceId, [], '/agent/pipeline/call', {
+    method: 'POST',
+    body: JSON.stringify({ message, wait: true }),
+    signal: AbortSignal.timeout(timeoutMs + 5_000),
   })
   const body = (await res.json().catch(() => null)) as
     | { reply?: unknown; sessionId?: unknown; error?: { code?: string; message?: string } | string }

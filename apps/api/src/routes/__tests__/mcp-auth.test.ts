@@ -23,6 +23,8 @@ const { dir } = setupChannelsTestDb()
 const { prisma } = await import('../../lib/prisma')
 const { generateApiKey } = await import('../../lib/api-keys-mint')
 const { deriveProjectRuntimeToken } = await import('../../lib/project-runtime-token')
+const { authMiddleware } = await import('../../middleware/auth')
+const { apiAuthGate } = await import('../../middleware/api-auth-gate')
 const { mcpRoutes } = await import('../mcp')
 
 const db = prisma as any
@@ -30,6 +32,18 @@ let seed: SeededWorkspace
 
 const app = new Hono()
 app.route('/api/mcp', mcpRoutes())
+
+/**
+ * The chain `server.ts` actually mounts for every `/api/*` path. The gate runs
+ * before the router and answers a credential-less request itself, so if
+ * `/api/mcp` were missing from `GATE_PUBLIC_PREFIXES` its challenge-less 401
+ * would hide the `WWW-Authenticate` an MCP client needs. Mounting the router
+ * bare (everything else in this file) cannot see that.
+ */
+const chainedApp = new Hono()
+chainedApp.use('/api/*', authMiddleware)
+chainedApp.use('/api/*', apiAuthGate)
+chainedApp.route('/api/mcp', mcpRoutes())
 
 /** An `initialize` call — the smallest request the transport answers. */
 const INITIALIZE = {
@@ -43,8 +57,8 @@ const INITIALIZE = {
   },
 }
 
-async function initialize(init: { headers?: Record<string, string> } = {}) {
-  const res = await app.request('/api/mcp', {
+async function initialize(init: { headers?: Record<string, string>; target?: Hono } = {}) {
+  const res = await (init.target ?? app).request('/api/mcp', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -146,5 +160,38 @@ describe('POST /api/mcp authentication', () => {
       body: JSON.stringify(INITIALIZE),
     })
     expectUnauthorized({ status: res.status, body: await res.json().catch(() => null), headers: res.headers })
+  })
+})
+
+describe('POST /api/mcp under the real /api/* chain', () => {
+  test('a valid workspace API key still initializes the shogo server', async () => {
+    const key = await mintKey()
+    const result = await initialize({ headers: { Authorization: `Bearer ${key}` }, target: chainedApp })
+    expect(result.status).toBe(200)
+    expect(result.body?.result?.serverInfo?.name).toBe('shogo')
+  })
+
+  test('no credential reaches the router and keeps its challenge', async () => {
+    expectUnauthorized(await initialize({ target: chainedApp }))
+  })
+
+  test('a revoked key keeps its challenge', async () => {
+    const key = await mintKey({ revoked: true })
+    expectUnauthorized(await initialize({ headers: { Authorization: `Bearer ${key}` }, target: chainedApp }))
+  })
+
+  test('an expired key keeps its challenge', async () => {
+    const key = await mintKey({ expiresAt: new Date(Date.now() - 60_000) })
+    expectUnauthorized(await initialize({ headers: { Authorization: `Bearer ${key}` }, target: chainedApp }))
+  })
+
+  test('an app-install token keeps its challenge', async () => {
+    const key = await mintKey({ kind: 'app' })
+    expectUnauthorized(await initialize({ headers: { Authorization: `Bearer ${key}` }, target: chainedApp }))
+  })
+
+  test('a project runtime token keeps its challenge', async () => {
+    const token = await deriveProjectRuntimeToken(seed.projectId, { workspaceId: seed.workspaceId })
+    expectUnauthorized(await initialize({ headers: { 'x-runtime-token': token }, target: chainedApp }))
   })
 })
