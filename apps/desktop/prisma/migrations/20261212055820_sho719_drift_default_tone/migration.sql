@@ -22,6 +22,11 @@
 -- everyone who already has a row. Soft Knock stays in the picker, so anyone who
 -- wants it back can choose it; a tone someone did choose is never touched.
 --
+-- SQLite only carries the UPDATE: one writer per machine, so the copy is safe
+-- here. On Postgres `chat_user_settings` is a published table and the same rows
+-- would be written in both regions, so that track is DDL only and the copy is
+-- `scripts/backfill-message-tone-drift.ts` (US primary, once, on deploy).
+--
 -- The `signup_attributions_userId_key` index rewrite the generator also emitted is
 -- pre-existing drift on `main` (from SHO-708's table) and is left to its own card
 -- rather than folded into this one.

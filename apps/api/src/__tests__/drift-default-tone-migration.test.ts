@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * The `sho719_drift_default_tone` migration runs once on every installed desktop
- * app and once on each deployment's Postgres. Besides flipping the column default
- * to Drift, it moves rows still holding the old default (`knock`) onto Drift so
- * the new default is actually visible to people who already have a settings row
- * (any settings write stamps the row with the default of the time, so a `knock`
- * row is "never chose", not a deliberate pick). Exercised here against the full
- * replayed desktop migration history, with the Postgres track checked for the
- * same statement.
+ * The `sho719_drift_default_tone` migration flips the chat message tone column
+ * default to Drift on both tracks, and the desktop tree also moves rows still
+ * holding the old default (`knock`) onto Drift — a `knock` row is "never chose"
+ * rather than a deliberate pick, because every settings write stamps the row with
+ * the default of the time.
+ *
+ * The two tracks carry that data change differently on purpose: SQLite has one
+ * writer per machine, while `chat_user_settings` is a published Postgres table
+ * whose rows would be written twice across regions (RUNBOOK §3), so the cloud
+ * copy is `scripts/backfill-message-tone-drift.ts`. Both halves are pinned here.
  */
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const DESKTOP_MIGRATIONS_DIR = resolve(import.meta.dir, '../../../desktop/prisma/migrations')
@@ -20,6 +22,7 @@ const PG_MIGRATIONS_DIR = resolve(import.meta.dir, '../../../../prisma/migration
 const MIGRATION = '20261212055820_sho719_drift_default_tone'
 const PG_MIGRATION = '20261212120000_sho719_drift_default_tone'
 const DATA_STATEMENT = `UPDATE "chat_user_settings" SET "messageTone" = 'drift' WHERE "messageTone" = 'knock';`
+const SCRIPT = resolve(import.meta.dir, '../../../../scripts/backfill-message-tone-drift.ts')
 
 const migrationSql = readFileSync(resolve(DESKTOP_MIGRATIONS_DIR, MIGRATION, 'migration.sql'), 'utf-8')
 const pgSql = readFileSync(resolve(PG_MIGRATIONS_DIR, PG_MIGRATION, 'migration.sql'), 'utf-8')
@@ -71,10 +74,20 @@ describe('drift default tone migration', () => {
     expect(toneOf('fresh')).toBe('drift')
   })
 
-  test('both migration tracks carry the same data statement, after the default flips', () => {
-    expect(pgSql).toContain(DATA_STATEMENT)
+  test('the desktop migration carries the data statement, after the default flips', () => {
     expect(migrationSql).toContain(DATA_STATEMENT)
-    expect(pgSql.indexOf(DATA_STATEMENT)).toBeGreaterThan(pgSql.indexOf(`SET DEFAULT 'drift'`))
     expect(migrationSql.indexOf(DATA_STATEMENT)).toBeGreaterThan(migrationSql.indexOf(`DEFAULT 'drift'`))
+  })
+
+  test('the Postgres migration stays DDL only and points at the backfill script', () => {
+    // `chat_user_settings` is published, so any DML here writes the same rows in
+    // both regions (RUNBOOK §3 / check:migration-ids). The copy is the script.
+    const pgStatements = pgSql
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('--'))
+      .join('\n')
+    expect(pgStatements).not.toMatch(/\b(INSERT|UPDATE|DELETE|TRUNCATE)\b/i)
+    expect(pgSql).toContain('scripts/backfill-message-tone-drift.ts')
+    expect(existsSync(SCRIPT)).toBe(true)
   })
 })
