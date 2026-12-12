@@ -266,3 +266,26 @@ describe('getUsageSummary', () => {
     expect(out.totals.totalToolCalls).toBe(9)
   })
 })
+
+describe('the closed-day cache', () => {
+  test('a warm read (settled days from analytics_day_cache) equals the cold one', async () => {
+    const read = () => Promise.all([
+      analytics.getToolCallAnalytics({ workspaceId }, '30d', { limit: 10 }),
+      analytics.getQualityTimeseries({ workspaceId }, '30d'),
+      analytics.getSpendTimeseries({ workspaceId }, '30d', { groupBy: 'model' }),
+      analytics.getActiveUsersTimeseries({ workspaceId }, '30d'),
+      analytics.getUsageSummary({ workspaceId }, '30d', { limit: 50 }),
+    ])
+
+    await db.analyticsDayCache.deleteMany({})
+    clearAnalyticsCache()
+    const cold = await read()
+    // The seeded days (two and three days ago) are settled, so they are stored.
+    expect(await db.analyticsDayCache.count({ where: { day: dayKey(dayB) } })).toBeGreaterThan(0)
+
+    clearAnalyticsCache()
+    const warm = await read()
+    expect(JSON.parse(JSON.stringify(warm))).toEqual(JSON.parse(JSON.stringify(cold)))
+    expect(warm[0].totals.totalCalls).toBe(10)
+  })
+})

@@ -15,6 +15,7 @@ import {
   isHeartbeatChatSessionId,
 } from '@shogo/shared-runtime/heartbeat-session'
 import { prisma, Prisma } from '../lib/prisma'
+import { dayCacheKey, withClosedDayCache } from '../lib/analytics-day-cache'
 import {
   INTERNAL_EMAIL_PATTERNS,
   INTERNAL_ROLE,
@@ -1705,7 +1706,7 @@ export async function getSpendTimeseries(
   // One grouped statement returns every (day × series) cell the chart renders —
   // spend, tokens and request count at once — instead of reading every event of
   // the window and summing three metrics in Node (SHO-311).
-  const measure = (d: SqlDialect) => {
+  const measure = (d: SqlDialect, windowFrom: Date = from, windowTo: Date = to) => {
     const numOrNull = (key: string) => d.jsonNumber('t."actionMetadata"', key)
     const metaRaw = `COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0)`
     const rawKnown = `COALESCE(t."rawUsd", ${numOrNull('rawUsd')}, ${numOrNull('dollarCost')})`
@@ -1732,8 +1733,8 @@ export async function getSpendTimeseries(
       + ` ELSE COALESCE(${numOrNull('rawUsd')}, ${numOrNull('dollarCost')}, 0) END`
 
     const conditions = [
-      `t."createdAt" >= ${d.bind(from)}`,
-      `t."createdAt" < ${d.bind(to)}`,
+      `t."createdAt" >= ${d.bind(windowFrom)}`,
+      `t."createdAt" < ${d.bind(windowTo)}`,
       `t."actionType" IN (${USAGE_METERED_ACTION_TYPES.map((type) => `'${type}'`).join(', ')})`,
     ]
     if (scope.workspaceId) conditions.push(`t."workspaceId" = ${d.bind(scope.workspaceId)}`)
@@ -1751,8 +1752,10 @@ export async function getSpendTimeseries(
     }
   }
 
-  const groupDialect = sqlDialect()
-  const measureGroup = measure(groupDialect)
+  // The series expressions only depend on the dialect, not the window, so they
+  // are built once from a throwaway dialect; each read below binds its own.
+  const exprDialect = sqlDialect()
+  const exprMeasure = measure(exprDialect)
   // Category is a property of the action type, not of the row's JSON, so it is
   // still one grouped statement (SHO-355).
   const categoryExpr = `CASE t."actionType" ${Object.entries(BILLED_USAGE_ACTION_TYPES)
@@ -1767,7 +1770,7 @@ export async function getSpendTimeseries(
           ? 't."source"'
           : groupBy === 'category'
             ? categoryExpr
-            : measureGroup.rawModel
+            : exprMeasure.rawModel
 
   // Folded media (SHO-355): a `chat_message` row can carry an image/video/3D/
   // music charge in its metadata. When the series *is* the model or the category
@@ -1777,15 +1780,23 @@ export async function getSpendTimeseries(
   const mediaColumns = USAGE_MEDIA_KINDS.map((kind) => {
     const key = kind === '3d' ? 'threeD' : kind
     const keys = USAGE_MEDIA_META_KEYS[kind]
-    const num = (field: string) => groupDialect.jsonNumber('t."actionMetadata"', field)
+    const num = (field: string) => exprDialect.jsonNumber('t."actionMetadata"', field)
     return `      COALESCE(SUM(${num(keys.billed)}), 0) AS "${key}Billed",
         COALESCE(SUM(${num(keys.raw)}), 0) AS "${key}Raw",
         COALESCE(SUM(${num(keys.count)}), 0) AS "${key}Requests",
-        MIN(${groupDialect.jsonText('t."actionMetadata"', keys.model)}) AS "${key}Model"`
+        MIN(${exprDialect.jsonText('t."actionMetadata"', keys.model)}) AS "${key}Model"`
   }).join(',\n')
 
-  const grouped = await prisma.$queryRawUnsafe<any[]>(
-    `SELECT ${groupDialect.day('t."createdAt"')} AS "day",
+  // Grouped by day, so settled days come from the day cache (the series and
+  // metric choice are part of the key; the open edges are scanned live).
+  const grouped = await withClosedDayCache(
+    dayCacheKey('spend-cells:v1', { ...scope, groupBy }),
+    { from, to },
+    (windowFrom, windowTo) => {
+      const groupDialect = sqlDialect()
+      const measureGroup = measure(groupDialect, windowFrom, windowTo)
+      return prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${groupDialect.day('t."createdAt"')} AS "day",
         ${seriesExpr} AS "series",
         t."actionType" AS "actionType",
         ${groupDialect.sumReal(measureGroup.cost)} AS "spend",
@@ -1795,7 +1806,10 @@ ${mediaColumns}
       FROM "usage_events" t
       WHERE ${measureGroup.conditions.join(' AND ')}
       GROUP BY 1, 2, 3`,
-    ...groupDialect.params,
+        ...groupDialect.params,
+      )
+    },
+    (row) => asDay(row.day),
   )
 
   // Resolve user emails up front for groupBy:user
@@ -1909,26 +1923,37 @@ ${mediaColumns}
     }
   }
 
-  const totalDialect = sqlDialect()
-  const measureTotals = measure(totalDialect)
-  const overageCost = `CASE WHEN t."source" = 'overage' THEN ${measureTotals.cost} ELSE 0 END`
-  const [totalsRow] = await prisma.$queryRawUnsafe<any[]>(
-    `SELECT ${totalDialect.sumReal(measureTotals.cost)} AS "spend",
+  // Per-day totals summed here, so settled days come from the day cache too.
+  const totalsByDay = await withClosedDayCache(
+    dayCacheKey('spend-totals:v1', { ...scope }),
+    { from, to },
+    (windowFrom, windowTo) => {
+      const totalDialect = sqlDialect()
+      const measureTotals = measure(totalDialect, windowFrom, windowTo)
+      const overageCost = `CASE WHEN t."source" = 'overage' THEN ${measureTotals.cost} ELSE 0 END`
+      return prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${totalDialect.day('t."createdAt"')} AS "day",
+        ${totalDialect.sumReal(measureTotals.cost)} AS "spend",
         ${totalDialect.sumReal(overageCost)} AS "onDemand",
         ${totalDialect.sumReal(measureTotals.modelCost)} AS "modelCost",
         ${totalDialect.sumReal(measureTotals.shogoFee)} AS "shogoFee",
         ${totalDialect.sumReal(measureTotals.unitemized)} AS "unitemized"
       FROM "usage_events" t
-      WHERE ${measureTotals.conditions.join(' AND ')}`,
-    ...totalDialect.params,
+      WHERE ${measureTotals.conditions.join(' AND ')}
+      GROUP BY 1`,
+        ...totalDialect.params,
+      )
+    },
+    (row) => asDay(row.day),
   )
+  const sumOf = (field: string) => totalsByDay.reduce((sum, row) => sum + toNum(row[field]), 0)
 
-  const totalSpendUsd = toNum(totalsRow?.spend)
-  const totalOnDemandUsd = toNum(totalsRow?.onDemand)
+  const totalSpendUsd = sumOf('spend')
+  const totalOnDemandUsd = sumOf('onDemand')
   const totalIncludedUsd = totalSpendUsd - totalOnDemandUsd
-  const modelCostUsd = toNum(totalsRow?.modelCost)
-  const shogoFeeUsd = toNum(totalsRow?.shogoFee)
-  const unitemizedUsd = toNum(totalsRow?.unitemized)
+  const modelCostUsd = sumOf('modelCost')
+  const shogoFeeUsd = sumOf('shogoFee')
+  const unitemizedUsd = sumOf('unitemized')
 
   // Pick top-N series by total; collapse the rest into "Other"
   const ranked = [...seriesTotals.entries()].sort((a, b) => b[1] - a[1])
@@ -2904,21 +2929,28 @@ export async function getActiveUsersTimeseries(
   // ever need to know *who* was active on a day, so the distinct pairs are
   // computed by the database (SHO-311) — 59 days of events used to cross the
   // wire to build these sets.
-  const dialect = sqlDialect()
-  const conditions = [
-    `t."createdAt" >= ${dialect.bind(lookbackFrom)}`,
-    `t."createdAt" < ${dialect.bind(to)}`,
-    `t."memberId" <> 'system'`,
-  ]
-  if (scope.workspaceId) conditions.push(`t."workspaceId" = ${dialect.bind(scope.workspaceId)}`)
-  if (scope.projectId) conditions.push(`t."projectId" = ${dialect.bind(scope.projectId)}`)
-
-  const pairs = await prisma.$queryRawUnsafe<any[]>(
-    `SELECT ${dialect.day('t."createdAt"')} AS "day", t."memberId" AS "memberId"
+  // Settled days come from the day cache; only the open edges are scanned.
+  const pairs = await withClosedDayCache(
+    dayCacheKey('active-user-pairs:v1', { workspaceId: scope.workspaceId ?? null, projectId: scope.projectId ?? null }),
+    { from: lookbackFrom, to },
+    (windowFrom, windowTo) => {
+      const dialect = sqlDialect()
+      const conditions = [
+        `t."createdAt" >= ${dialect.bind(windowFrom)}`,
+        `t."createdAt" < ${dialect.bind(windowTo)}`,
+        `t."memberId" <> 'system'`,
+      ]
+      if (scope.workspaceId) conditions.push(`t."workspaceId" = ${dialect.bind(scope.workspaceId)}`)
+      if (scope.projectId) conditions.push(`t."projectId" = ${dialect.bind(scope.projectId)}`)
+      return prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${dialect.day('t."createdAt"')} AS "day", t."memberId" AS "memberId"
       FROM "usage_events" t
       WHERE ${conditions.join(' AND ')}
       GROUP BY 1, 2`,
-    ...dialect.params,
+        ...dialect.params,
+      )
+    },
+    (row) => asDay(row.day),
   )
 
   const byDay = new Map<string, Set<string>>()
@@ -3101,12 +3133,15 @@ export async function getQualityTimeseries(
     return a
   }
 
-  const [usageDays, messageDays, agentDays] = await Promise.all([
-    (async () => {
+  // Each statement is grouped by day, so settled days come from the day cache
+  // and only the open edges of the window are scanned.
+  const scopeKey = { workspaceId: scope.workspaceId ?? null, projectId: scope.projectId ?? null }
+  const [usageDays, messageRows, agentDays] = await Promise.all([
+    withClosedDayCache(dayCacheKey('quality-usage:v1', scopeKey), { from, to }, (windowFrom, windowTo) => {
       const d = sqlDialect()
       const conditions = [
-        `t."createdAt" >= ${d.bind(from)}`,
-        `t."createdAt" < ${d.bind(to)}`,
+        `t."createdAt" >= ${d.bind(windowFrom)}`,
+        `t."createdAt" < ${d.bind(windowTo)}`,
         // Every billed type: the day's cost is everything the user cost, media
         // included (SHO-355). The per-message figure below stays chat-only.
         `t."actionType" IN (${USAGE_METERED_ACTION_TYPES.map((type) => `'${type}'`).join(', ')})`,
@@ -3134,12 +3169,12 @@ export async function getQualityTimeseries(
         WHERE ${conditions.join(' AND ')}
         GROUP BY 1`
       return prisma.$queryRawUnsafe<any[]>(sql, ...d.params)
-    })(),
-    (async () => {
+    }, (row) => asDay(row.day)),
+    withClosedDayCache(dayCacheKey('quality-messages:v1', scopeKey), { from, to }, async (windowFrom, windowTo) => {
       const d = sqlDialect()
       const conditions = [
-        `t."createdAt" >= ${d.bind(from)}`,
-        `t."createdAt" < ${d.bind(to)}`,
+        `t."createdAt" >= ${d.bind(windowFrom)}`,
+        `t."createdAt" < ${d.bind(windowTo)}`,
         `t."role" = 'user'`,
         `t."agent" = 'technical'`,
       ]
@@ -3151,17 +3186,18 @@ export async function getQualityTimeseries(
               condition: `p."workspaceId" = ${d.bind(scope.workspaceId)}`,
             }
           : null
-      return countByDay(
+      const byDay = await countByDay(
         d,
         `"chat_messages" t${scoped?.join ?? ''}`,
         scoped ? [...conditions, scoped.condition] : conditions,
       )
-    })(),
-    (async () => {
+      return [...byDay].map(([day, count]) => ({ day, count }))
+    }, (row) => row.day),
+    withClosedDayCache(dayCacheKey('quality-agent-runs:v1', scopeKey), { from, to }, (windowFrom, windowTo) => {
       const d = sqlDialect()
       const conditions = [
-        `t."createdAt" >= ${d.bind(from)}`,
-        `t."createdAt" < ${d.bind(to)}`,
+        `t."createdAt" >= ${d.bind(windowFrom)}`,
+        `t."createdAt" < ${d.bind(windowTo)}`,
         // `qualityUnknown` rows are excluded before they count as a run.
         // `jsonTrue` is a `CASE … THEN 1 ELSE 0 END`, i.e. an integer: Postgres
         // rejects `NOT <integer>` (42804), so compare instead of negating.
@@ -3179,8 +3215,10 @@ export async function getQualityTimeseries(
         WHERE ${conditions.join(' AND ')}
         GROUP BY 1`
       return prisma.$queryRawUnsafe<any[]>(sql, ...d.params)
-    })(),
+    }, (row) => asDay(row.day)),
   ])
+  const messageDays = new Map<string, number>()
+  for (const row of messageRows) messageDays.set(row.day, (messageDays.get(row.day) ?? 0) + toNum(row.count))
 
   for (const row of usageDays) {
     const a = ensure(asDay(row.day))
@@ -3660,23 +3698,37 @@ export async function workspaceSessionIds(workspaceIds: string[]): Promise<strin
  * the table alone as it always did.
  */
 async function countToolCalls(scope: AnalyticsScope, since?: Date): Promise<number> {
-  const d = sqlDialect()
   const bySession = !!(scope.projectId || scope.workspaceId)
-  const conditions = [`tc."status" = 'complete'`]
-  if (scope.userId) conditions.push(`tc."userId" = ${d.bind(scope.userId)}`)
-  if (scope.projectId) {
-    conditions.push(`cs."contextId" = ${d.bind(scope.projectId)}`)
-  } else if (scope.workspaceId) {
-    conditions.push(`tc."chatSessionId" IN ${workspaceSessionIdsSql(d, [scope.workspaceId])}`)
+  const read = (d: SqlDialect, windowFrom?: Date, windowTo?: Date, perDay = false) => {
+    const conditions = [`tc."status" = 'complete'`]
+    if (scope.userId) conditions.push(`tc."userId" = ${d.bind(scope.userId)}`)
+    if (scope.projectId) {
+      conditions.push(`cs."contextId" = ${d.bind(scope.projectId)}`)
+    } else if (scope.workspaceId) {
+      conditions.push(`tc."chatSessionId" IN ${workspaceSessionIdsSql(d, [scope.workspaceId])}`)
+    }
+    if (windowFrom) conditions.push(`tc."createdAt" >= ${d.bind(windowFrom)}`)
+    if (windowTo) conditions.push(`tc."createdAt" < ${d.bind(windowTo)}`)
+    return prisma.$queryRawUnsafe<{ day?: unknown; count: unknown }[]>(
+      `SELECT ${perDay ? `${d.day('tc."createdAt"')} AS "day", ` : ''}COUNT(*) AS "count" FROM "tool_call_logs" tc`
+        + (bySession ? ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"' : '')
+        + ` WHERE ${conditions.join(' AND ')}`
+        + (perDay ? ' GROUP BY 1' : ''),
+      ...d.params,
+    )
   }
-  if (since) conditions.push(`tc."createdAt" >= ${d.bind(since)}`)
-  const [row] = await prisma.$queryRawUnsafe<{ count: unknown }[]>(
-    'SELECT COUNT(*) AS "count" FROM "tool_call_logs" tc'
-      + (bySession ? ' JOIN "chat_sessions" cs ON cs."id" = tc."chatSessionId"' : '')
-      + ` WHERE ${conditions.join(' AND ')}`,
-    ...d.params,
+  if (!since) {
+    const [row] = await read(sqlDialect())
+    return toNum(row?.count)
+  }
+  // Counted per day so settled days come from the day cache.
+  const rows = await withClosedDayCache(
+    dayCacheKey('tool-call-count:v1', { ...scope }),
+    { from: since, to: new Date() },
+    (windowFrom, windowTo) => read(sqlDialect(), windowFrom, windowTo, true),
+    (row) => asDay(row.day),
   )
-  return toNum(row?.count)
+  return rows.reduce((sum, row) => sum + toNum(row.count), 0)
 }
 
 // ============================================================================
@@ -3867,8 +3919,15 @@ export async function loadUsageGroups(
   to: Date,
 ): Promise<UsageGroupRow[]> {
   const key = analyticsCacheKey({ ...scope, from, to, shape: 'usage-groups' })
+  // The rows are grouped by day, so settled days come from the day cache and
+  // only the open edges of the window are scanned.
   return withAnalyticsCache(key, ANALYTICS_CACHE_DEFAULT_TTL_MS, () =>
-    scanUsageGroups(scope, from, to),
+    withClosedDayCache(
+      dayCacheKey('usage-groups:v1', { ...scope }),
+      { from, to },
+      (windowFrom, windowTo) => scanUsageGroups(scope, windowFrom, windowTo),
+      (row) => row.day,
+    ),
   )
 }
 
@@ -5858,10 +5917,10 @@ export async function getToolCallAnalytics(
   // directly or through its project, and the ids come from one indexed
   // subquery instead of a post-join `OR` (SHO-140, SHO-598). No `status` filter
   // here — an error row is a call the page counts *and* classifies.
-  const conditionsFor = (d: SqlDialect) => {
+  const conditionsFor = (d: SqlDialect, windowFrom: Date, windowTo: Date) => {
     const conditions = [
-      `tc."createdAt" >= ${d.bind(from)}`,
-      `tc."createdAt" < ${d.bind(to)}`,
+      `tc."createdAt" >= ${d.bind(windowFrom)}`,
+      `tc."createdAt" < ${d.bind(windowTo)}`,
     ]
     if (scope.userId) conditions.push(`tc."userId" = ${d.bind(scope.userId)}`)
     if (scope.projectId) conditions.push(`cs."contextId" = ${d.bind(scope.projectId)}`)
@@ -5875,69 +5934,65 @@ export async function getToolCallAnalytics(
   }
   const from_ = fromFor(!!internal && internal.size > 0)
 
-  const totals = await (async () => {
-    const d = sqlDialect()
-    const [row] = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT COUNT(*) AS "calls", COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors",`
-        + ' COUNT(DISTINCT tc."toolName") AS "tools"'
-        + ` ${from_} WHERE ${conditionsFor(d).join(' AND ')}`,
-      ...d.params,
-    )
-    return {
-      totalCalls: toNum(row?.calls),
-      totalErrors: toNum(row?.errors),
-      toolCount: toNum(row?.tools),
-    }
-  })()
+  // One pass over the window, grouped by (day, tool). Classifying a call reads
+  // its `result` JSON, which is the expensive part of every row, so the totals,
+  // the tool table and the daily series are all folded from this one result
+  // instead of three scans that each re-read every row. A month is ~1M rows in
+  // production; the grouped result is days × tools (a few thousand). Settled
+  // days come from the day cache, so only the open edges are scanned.
+  const cells = await withClosedDayCache(
+    dayCacheKey('tool-calls:v1', { ...scope, internal: internal ? [...internal].sort().join(',') : null }),
+    { from, to },
+    (windowFrom, windowTo) => {
+      const d = sqlDialect()
+      return prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${d.day('tc."createdAt"')} AS "day", tc."toolName" AS "toolName", COUNT(*) AS "calls",`
+          + ` COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors",`
+          + ' COALESCE(SUM(tc."duration"), 0) AS "durationSum",'
+          + ' COUNT(tc."duration") AS "durationCount"'
+          + ` ${from_} WHERE ${conditionsFor(d, windowFrom, windowTo).join(' AND ')} GROUP BY 1, 2`,
+        ...d.params,
+      )
+    },
+    (row) => asDay(row.day),
+  )
 
-  const paged = await (async () => {
-    const d = sqlDialect()
-    const where = conditionsFor(d).join(' AND ')
-    // Bound after the filters so the `?` order matches the statement.
-    const seen = d.bind(limit)
-    const skip = d.bind((page - 1) * limit)
-    return prisma.$queryRawUnsafe<any[]>(
-      `SELECT tc."toolName" AS "toolName", COUNT(*) AS "total",`
-        + ` COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors",`
-        + ' COALESCE(SUM(tc."duration"), 0) AS "durationSum",'
-        + ' COUNT(tc."duration") AS "durationCount"'
-        + ` ${from_} WHERE ${where}`
-        + ' GROUP BY 1 ORDER BY "total" DESC, "toolName" ASC'
-        + ` LIMIT ${seen} OFFSET ${skip}`,
-      ...d.params,
-    )
-  })()
-
-  const perDay = await (async () => {
-    const d = sqlDialect()
-    const rowsOut = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT ${d.day('tc."createdAt"')} AS "day", COUNT(*) AS "calls",`
-        + ` COALESCE(SUM(${toolCallFailedSql(d)}), 0) AS "errors"`
-        + ` ${from_} WHERE ${conditionsFor(d).join(' AND ')} GROUP BY 1`,
-      ...d.params,
-    )
-    const byDay = new Map<string, { calls: number; errors: number }>()
-    for (const row of rowsOut) {
-      byDay.set(asDay(row.day), { calls: toNum(row.calls), errors: toNum(row.errors) })
-    }
-    return byDay
-  })()
-
-  const totalCalls = totals.totalCalls
-  const totalErrors = totals.totalErrors
-
-  const tools: ToolCallStat[] = paged.map((row) => {
-    const total = toNum(row.total)
+  const perTool = new Map<string, { total: number; errors: number; durationSum: number; durationCount: number }>()
+  const perDay = new Map<string, { calls: number; errors: number }>()
+  let totalCalls = 0
+  let totalErrors = 0
+  for (const row of cells) {
+    const calls = toNum(row.calls)
     const errors = toNum(row.errors)
-    const durationCount = toNum(row.durationCount)
-    return {
-      toolName: String(row.toolName),
-      total,
-      errors,
-      successRate: total > 0 ? ((total - errors) / total) * 100 : 100,
-      avgDurationMs: durationCount > 0 ? Math.round(toNum(row.durationSum) / durationCount) : 0,
-    }
-  })
+    totalCalls += calls
+    totalErrors += errors
+
+    const name = String(row.toolName)
+    const tool = perTool.get(name) ?? { total: 0, errors: 0, durationSum: 0, durationCount: 0 }
+    tool.total += calls
+    tool.errors += errors
+    tool.durationSum += toNum(row.durationSum)
+    tool.durationCount += toNum(row.durationCount)
+    perTool.set(name, tool)
+
+    const day = asDay(row.day)
+    const bucket = perDay.get(day) ?? { calls: 0, errors: 0 }
+    bucket.calls += calls
+    bucket.errors += errors
+    perDay.set(day, bucket)
+  }
+
+  // Ranked by call count, ties by name — the order the paged SQL used to apply.
+  const ranked = [...perTool.entries()].sort(
+    ([nameA, a], [nameB, b]) => b.total - a.total || (nameA < nameB ? -1 : nameA > nameB ? 1 : 0),
+  )
+  const tools: ToolCallStat[] = ranked.slice((page - 1) * limit, page * limit).map(([toolName, t]) => ({
+    toolName,
+    total: t.total,
+    errors: t.errors,
+    successRate: t.total > 0 ? ((t.total - t.errors) / t.total) * 100 : 100,
+    avgDurationMs: t.durationCount > 0 ? Math.round(t.durationSum / t.durationCount) : 0,
+  }))
 
   const daily: { date: string; calls: number; errors: number; successRate: number }[] = []
   const cursor = new Date(from)
@@ -5966,7 +6021,7 @@ export async function getToolCallAnalytics(
       successRate: totalCalls > 0 ? ((totalCalls - totalErrors) / totalCalls) * 100 : 100,
     },
     daily,
-    total: totals.toolCount,
+    total: perTool.size,
     page,
     limit,
   }

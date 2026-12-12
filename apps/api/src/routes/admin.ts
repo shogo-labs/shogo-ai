@@ -35,7 +35,7 @@ import {
 import { prisma } from '../lib/prisma'
 import * as storageService from '../services/storage.service'
 import { RAW_REGION_ID } from '../lib/region'
-import { analyticsCacheKey, withAnalyticsCache } from '../lib/analytics-cache'
+import { withStaleWhileRevalidate } from '../lib/analytics-cache'
 import {
   buildWeeklyConversions,
   reconciliationWindowStart,
@@ -148,24 +148,28 @@ export function adminRoutes(): Hono {
   }
 
   /**
-   * Platform-scope admin analytics, memoised for five minutes (SHO-311).
+   * Platform-scope admin analytics (SHO-311), served stale-while-revalidate
+   * from one cache shared by every API pod.
    *
-   * These are the most expensive reads on the platform and their answer only
-   * changes when the rows underneath do, so a second admin opening the same
-   * panel — or the same panel re-fetched after a paint — must not run the
-   * window scan again. The key carries every query param that changes the
-   * result (`shape`), and the five-minute bucket the request landed in.
+   * These are the most expensive reads on the platform (a cold answer scans a
+   * month of tables tens of GB wide, 10–50 s in production), and their answer
+   * only changes when the rows underneath do. An answer up to five minutes old
+   * is served as is; one up to an hour old is served at once while a single
+   * background refresh replaces it; only a key nobody asked for in the last
+   * hour makes the caller wait for the scan. The key carries every query param
+   * that changes the result (`shape`).
    *
    * Deliberately not applied to `/analytics/usage-log` (a live log), the AI
    * digest generation, or the infra snapshot reads.
    */
-  const ANALYTICS_CACHE_TTL_MS = 5 * 60_000
-  const ANALYTICS_CACHE_BUCKET_MS = 5 * 60_000
-  const cachedAnalytics = <T>(shape: string, params: string, load: () => Promise<T>): Promise<T> => {
-    const at = new Date(Math.floor(Date.now() / ANALYTICS_CACHE_BUCKET_MS) * ANALYTICS_CACHE_BUCKET_MS)
-    const key = analyticsCacheKey({ from: at, to: at, shape: `admin:${shape}|${params}` })
-    return withAnalyticsCache(key, ANALYTICS_CACHE_TTL_MS, load)
-  }
+  const ANALYTICS_FRESH_MS = 5 * 60_000
+  const ANALYTICS_MAX_STALE_MS = 60 * 60_000
+  const cachedAnalytics = <T>(shape: string, params: string, load: () => Promise<T>): Promise<T> =>
+    withStaleWhileRevalidate(
+      `platform|all|admin:${shape}|${params}`,
+      { freshMs: ANALYTICS_FRESH_MS, maxStaleMs: ANALYTICS_MAX_STALE_MS },
+      load,
+    )
 
   // --------------------------------------------------------------------------
   // Platform Analytics (scope-free = platform-wide)
@@ -875,7 +879,11 @@ export function adminRoutes(): Hono {
     try {
       const url = new URL(c.req.url)
       const excludeInternal = url.searchParams.get('excludeInternal') !== 'false'
-      const data = await analytics.getTemplateEngagement(excludeInternal)
+      const data = await cachedAnalytics(
+        'template-engagement',
+        `excludeInternal=${excludeInternal}`,
+        () => analytics.getTemplateEngagement(excludeInternal),
+      )
       return c.json({ ok: true, data })
     } catch (error: any) {
       console.error('[Admin] Template engagement error:', error)
