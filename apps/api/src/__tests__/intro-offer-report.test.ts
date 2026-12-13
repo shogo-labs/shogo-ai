@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
+// test-clock: format-only — every date here is an argument to `introOfferReport`
+// (`from` / `to`) or an expected `istDay` bucket. The service takes the window as
+// two instants and never reads `Date.now()`, so nothing below drifts with the
+// wall clock.
 /**
  * The India ₹99 readout (SHO-727), against a stubbed Stripe.
  *
