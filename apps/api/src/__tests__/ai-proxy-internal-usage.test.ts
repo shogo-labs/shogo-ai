@@ -66,7 +66,8 @@ const { getTitleGenerationModelId, MAX_TITLE_INPUT_CHARS, MAX_TITLE_OUTPUT_TOKEN
 const { LEARN_COACH_MAX_INPUT_CHARS, LEARN_COACH_MODEL_ID } = await import('../lib/learn-coach-model')
 const { MAX_DIGEST_INPUT_CHARS } = await import('../lib/analytics-digest-collector')
 const { ABUSE_JUDGE_MAX_INPUT_CHARS } = await import('../config/abuse-config')
-const { CONTEXT_SUMMARY_MAX_INPUT_CHARS } = await import('../services/chat-history-seed.service')
+const { CONTEXT_SUMMARY_MAX_INPUT_CHARS, CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS, CONTEXT_SUMMARY_MAX_PROMPT_CHARS } =
+  await import('../services/chat-history-seed.service')
 const { resolveAgentModeDefault } = await import('@shogo/model-catalog')
 
 const PROXY_JWT_PAYLOAD = {
@@ -231,6 +232,33 @@ describe('enforceSystemTokenPolicy — what a server token may do', () => {
     expect(d.body.error.code).toBe('internal_usage_input_too_large')
   })
 
+  test('counts tool schemas as input: a 200k-char tool description is refused, not passed to the model', async () => {
+    // QA repro: one tiny message plus a huge `tools[0].function.description`
+    // went straight through to model resolution, because the cap only walked
+    // messages/system/prompt. Tool schemas are prompt text the provider pays
+    // for, so the whole body counts now.
+    const body = {
+      model: 'claude-opus-5-5',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'lookup',
+            description: 'd'.repeat(200_000),
+            parameters: { type: 'object', properties: {} },
+          },
+        },
+      ],
+    }
+    const d = await denial(
+      await enforceSystemTokenPolicy(policyCtx('title_generation'), SYSTEM_PAYLOAD, 'chat.completions', body),
+    )
+    expect(d.status).toBe(413)
+    expect(d.body.error.code).toBe('internal_usage_input_too_large')
+    expect(d.body.error.message).toContain(`at most ${MAX_TITLE_INPUT_CHARS} characters`)
+  })
+
   test('refuses a server token with no tag, or with a tag that is not in the table', async () => {
     const body = { model: 'x', messages: [] }
     const untagged = await denial(await enforceSystemTokenPolicy(policyCtx(), SYSTEM_PAYLOAD, 'chat.completions', body))
@@ -256,7 +284,16 @@ describe('enforceSystemTokenPolicy — what a server token may do', () => {
   })
 
   test('refuses media / 3D / audio endpoints outright', async () => {
-    for (const endpoint of ['images.generations', 'images.edits', 'videos.generations', 'music.generations', '3d.generations', 'audio.transcriptions']) {
+    for (const endpoint of [
+      'images.generations',
+      'images.edits',
+      'videos.generations',
+      'music.generations',
+      '3d.generations',
+      '3d.files',
+      'media.uploads',
+      'audio.transcriptions',
+    ]) {
       const d = await denial(await enforceSystemTokenPolicy(policyCtx('title_generation'), SYSTEM_PAYLOAD, endpoint))
       expect(d.status).toBe(403)
       expect(d.body.error.code).toBe('system_token_endpoint_forbidden')
@@ -332,11 +369,24 @@ describe('INTERNAL_USAGE_POLICIES — each internal caller fits its own cap', ()
     expect(body.model).toBe(resolveAgentModeDefault('basic'))
   })
 
-  test('context_summary: a session transcript at exactly the cap is allowed, one char more is not', async () => {
-    const atCap: any = { model: 'claude-opus-5-5', prompt: 'f'.repeat(CONTEXT_SUMMARY_MAX_INPUT_CHARS) }
-    expect(await enforceSystemTokenPolicy(policyCtx('context_summary'), SYSTEM_PAYLOAD, 'chat.completions', atCap)).toBeNull()
+  test('context_summary: a full-size fold (prompt + system + envelope) is allowed, one char more is not', async () => {
+    // The caller caps `prompt` to CONTEXT_SUMMARY_MAX_PROMPT_CHARS and sends a
+    // ~625-char `system` beside it; the proxy counts both plus the handful of
+    // short strings the body adds (model id, message role). Capping the prompt
+    // at the ceiling itself made every full fold a 413, so this test sends the
+    // caller's real shape: the whole budget is spent, and it still fits.
+    const atBudget = {
+      model: 'hoshi-2-0',
+      messages: [{ role: 'user', content: '' }],
+      // Everything the budget reserved (system prompt + envelope), less the
+      // ~13 chars the model id and role add to the counted body.
+      system: 's'.repeat(CONTEXT_SUMMARY_MAX_INPUT_CHARS - CONTEXT_SUMMARY_MAX_PROMPT_CHARS - 24),
+      prompt: 'f'.repeat(CONTEXT_SUMMARY_MAX_PROMPT_CHARS),
+      max_tokens: CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
+    }
+    expect(await enforceSystemTokenPolicy(policyCtx('context_summary'), SYSTEM_PAYLOAD, 'chat.completions', atBudget)).toBeNull()
 
-    const overCap: any = { model: 'claude-opus-5-5', prompt: 'f'.repeat(CONTEXT_SUMMARY_MAX_INPUT_CHARS + 1) }
+    const overCap = { ...atBudget, prompt: 'f'.repeat(CONTEXT_SUMMARY_MAX_INPUT_CHARS + 1) }
     const d = await denial(
       await enforceSystemTokenPolicy(policyCtx('context_summary'), SYSTEM_PAYLOAD, 'chat.completions', overCap),
     )

@@ -4720,12 +4720,18 @@ function textChars(value: unknown): number {
 }
 
 /**
- * Total prompt text a request body sends. Counts the strings themselves rather
- * than the serialized JSON, so JSON escaping (a newline becoming `\n`) cannot
- * make a request look larger than the text the callers actually cap.
+ * Total prompt text a request body sends. Counts every string in the body, not
+ * an allowlist of prompt fields: tool schemas (`tools[0].function.description`)
+ * and response formats are prompt text the provider tokenizes, so an allowlist
+ * left a 200k-char tool description past the cap (QA, SHO-725). No internal
+ * caller sends anything but prompt text, and counting the whole body cannot
+ * drift again when a caller starts using a field nobody listed.
+ *
+ * Input caps carry a small envelope allowance for the handful of short strings
+ * a request adds around the prompt (the model id, tool names).
  */
 function requestInputChars(body: any): number {
-  return textChars([body?.messages, body?.input, body?.system, body?.instructions, body?.prompt])
+  return textChars(body)
 }
 
 /**
@@ -9002,6 +9008,10 @@ export function aiProxyRoutes() {
         401
       )
     }
+
+    // Storage spends are user-billed only; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'media.uploads')
+    if (systemDenied) return systemDenied
     const apiKey = getImageProviderApiKey('higgsfield')
     if (!apiKey) {
       return c.json(
@@ -10074,6 +10084,10 @@ export function aiProxyRoutes() {
         401
       )
     }
+
+    // Storage spends are user-billed only; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, '3d.files')
+    if (systemDenied) return systemDenied
 
     const apiKey = getNativeProviderApiKeySync('tripo')
     if (!apiKey) {

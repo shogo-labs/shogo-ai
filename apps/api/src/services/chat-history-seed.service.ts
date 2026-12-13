@@ -196,6 +196,18 @@ const SUMMARY_SYSTEM = [
   'Never narrate the conversation, never invent, and never say "the user asked". Facts only.',
 ].join(' ')
 
+/**
+ * Budget for one fold's prompt (the transcript and its heading).
+ *
+ * `CONTEXT_SUMMARY_MAX_INPUT_CHARS` is the ceiling on the WHOLE request, and the
+ * request also carries `SUMMARY_SYSTEM` plus the few short strings around the
+ * prompt (model id, message role). Capping the prompt at the ceiling itself made
+ * a full-size fold a 413 that silently dropped the summary (QA, SHO-725), so the
+ * prompt budget is the ceiling less the system prompt and that envelope.
+ */
+export const CONTEXT_SUMMARY_MAX_PROMPT_CHARS =
+  CONTEXT_SUMMARY_MAX_INPUT_CHARS - SUMMARY_SYSTEM.length - 1_000
+
 async function modelSummarizer(input: {
   sessionId: string
   label: string
@@ -217,7 +229,7 @@ async function modelSummarizer(input: {
     input.messages
       .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.text}`)
       .join('\n\n'),
-    CONTEXT_SUMMARY_MAX_INPUT_CHARS,
+    CONTEXT_SUMMARY_MAX_PROMPT_CHARS,
   )
   const result = await generateText({
     model: resolved as any,
@@ -226,7 +238,7 @@ async function modelSummarizer(input: {
       `Conversation: ${input.label}\n\n` +
         (input.previous ? `What is already recorded about the earlier part:\n${input.previous}\n\n` : '') +
         `Newly folded part:\n${transcript}`,
-      CONTEXT_SUMMARY_MAX_INPUT_CHARS,
+      CONTEXT_SUMMARY_MAX_PROMPT_CHARS,
     ),
     maxOutputTokens: CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
   })
