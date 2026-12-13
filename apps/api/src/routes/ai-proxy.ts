@@ -31,10 +31,28 @@ import { metrics } from '@opentelemetry/api'
 import { Hono } from 'hono'
 import { prisma } from '../lib/prisma'
 import {
+  claimsSystemScope,
   generateProxyToken,
   verifyProxyToken,
   type ProxyTokenPayload,
 } from '../lib/ai-proxy-token'
+import {
+  MAX_TITLE_INPUT_CHARS,
+  MAX_TITLE_OUTPUT_TOKENS,
+  getTitleGenerationModelId,
+} from '../lib/title-model'
+import {
+  LEARN_COACH_MAX_INPUT_CHARS,
+  LEARN_COACH_MAX_OUTPUT_TOKENS,
+  LEARN_COACH_MODEL_ID,
+} from '../lib/learn-coach-model'
+import { MAX_DIGEST_INPUT_CHARS } from '../lib/analytics-digest-collector'
+import { getSummarizerModelId } from '../lib/summarizer-model'
+import { ABUSE_JUDGE_MAX_INPUT_CHARS, ABUSE_JUDGE_MAX_OUTPUT_TOKENS } from '../config/abuse-config'
+import {
+  CONTEXT_SUMMARY_MAX_INPUT_CHARS,
+  CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
+} from '../services/chat-history-seed.service'
 import { verifyRuntimeToken } from '../lib/runtime-token'
 import { resolveApiKey } from './api-keys'
 import { resolveApiKeyForRequest } from '../lib/api-key-request'
@@ -4581,8 +4599,74 @@ function spendWindowStart(period: 'day' | 'week' | 'month' | null): Date {
  * non-billable (recorded for admin cost-tracking only). See `resolveInternalUsage`.
  */
 const INTERNAL_USAGE_TAG_HEADER = 'x-shogo-usage-tag'
+
+/**
+ * What a server token may do, per internal usage tag.
+ *
+ * A system-scoped token (`projectId` or `workspaceId` is the `system`
+ * sentinel) is never billed — `recordUsage` skips every call for the `system`
+ * workspace. So the token is a spending credential with no ceiling unless the
+ * proxy imposes one, and a copy of it (self-signed with a leaked proxy secret,
+ * or leaked from the process) turns into free Opus streaming: that is exactly
+ * what SHO-725 found, ~$10k of streamed `title_generation` traffic from outside
+ * clients. This table is the ceiling. `enforceSystemTokenPolicy` applies it to
+ * every request a system token makes:
+ *
+ * - the model is FORCED to the policy's model (the caller's choice is ignored),
+ * - streaming is refused (the output is a short, single-shot completion),
+ * - output tokens are clamped, an absent limit is set from the policy,
+ * - input text over `maxInputChars` is refused (413),
+ * - a tag that is missing or not in this table is refused (403),
+ * - only the LLM endpoints below are reachable at all.
+ *
+ * Every limit is imported from the module that sends the call, so the caller
+ * and the proxy cannot drift apart. Adding a sixth internal caller means adding
+ * its tag here — an untagged system call is refused by design.
+ */
+export interface InternalUsagePolicy {
+  /** Model every call carrying this tag runs on, whatever the caller asked for. */
+  model: () => string | Promise<string>
+  /** Most completion tokens the call may ask for. */
+  maxOutputTokens: () => number
+  /** Most prompt text (messages + system) the call may send. */
+  maxInputChars: number
+}
+
+export const INTERNAL_USAGE_POLICIES: Record<string, InternalUsagePolicy> = {
+  /** Chat/project titles and the other short labeling calls (see `lib/title-model.ts`). */
+  title_generation: {
+    model: () => getTitleGenerationModelId(),
+    maxOutputTokens: () => MAX_TITLE_OUTPUT_TOKENS,
+    maxInputChars: MAX_TITLE_INPUT_CHARS,
+  },
+  /** `POST /api/learn/coach` (see `lib/learn-coach-model.ts`). */
+  learn_coach: {
+    model: () => LEARN_COACH_MODEL_ID,
+    maxOutputTokens: () => LEARN_COACH_MAX_OUTPUT_TOKENS,
+    maxInputChars: LEARN_COACH_MAX_INPUT_CHARS,
+  },
+  /** The daily admin analytics digest (see `lib/analytics-digest-collector.ts`). */
+  analytics_digest: {
+    model: () => resolveAgentModeDefault('basic'),
+    maxOutputTokens: () => getMaxOutputTokens(resolveAgentModeDefault('basic')),
+    maxInputChars: MAX_DIGEST_INPUT_CHARS,
+  },
+  /** The daily abuse check's judge (see `services/abuse/judge.ts`). */
+  abuse_check: {
+    model: () => resolveAgentModeDefault('basic'),
+    maxOutputTokens: () => ABUSE_JUDGE_MAX_OUTPUT_TOKENS,
+    maxInputChars: ABUSE_JUDGE_MAX_INPUT_CHARS,
+  },
+  /** The conversation summary a server-initiated turn carries (see `services/chat-history-seed.service.ts`). */
+  context_summary: {
+    model: () => getSummarizerModelId(),
+    maxOutputTokens: () => CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
+    maxInputChars: CONTEXT_SUMMARY_MAX_INPUT_CHARS,
+  },
+}
+
 /** Allowlisted internal usage tags the server may request via the header. */
-const INTERNAL_USAGE_TAGS = new Set<string>(['title_generation', 'analytics_digest', 'learn_coach'])
+const INTERNAL_USAGE_TAGS = new Set<string>(Object.keys(INTERNAL_USAGE_POLICIES))
 
 /** Longest lifetime `POST /ai/proxy/tokens` will mint. */
 const MAX_MINTED_TOKEN_HOURS = 24
@@ -4599,6 +4683,137 @@ export function runtimeTouchKeys(payload: ProxyTokenPayload | null): string[] {
   if (payload.workspaceId) keys.push(`ws:${payload.workspaceId}`)
   if (!isNonProjectSentinel(payload.projectId)) keys.push(payload.projectId)
   return keys
+}
+
+/**
+ * The only endpoints a system token may reach. Internal callers are all
+ * single-shot text completions; media, 3D and audio are user-billed surfaces
+ * and nobody internal spends them (`authorizeMediaSpend` is skipped for the
+ * `system` workspace, so allowing them would be another free path).
+ */
+const SYSTEM_TOKEN_ENDPOINTS = new Set(['chat.completions', 'responses', 'anthropic.messages'])
+
+/**
+ * Denial body, in the shape the endpoint's clients already parse: Anthropic
+ * wraps errors in `{type:'error', error}`, the OpenAI-compatible endpoints use
+ * `{error}`.
+ */
+function policyError(
+  c: any,
+  endpoint: string,
+  status: 400 | 403 | 413,
+  code: string,
+  message: string,
+): Response {
+  const error = { message, type: status === 403 ? 'permission_error' : 'invalid_request_error', code }
+  return c.json(endpoint === 'anthropic.messages' ? { type: 'error', error } : { error }, status)
+}
+
+/** Characters of text in a value: every string, at any depth. */
+function textChars(value: unknown): number {
+  if (typeof value === 'string') return value.length
+  if (Array.isArray(value)) return value.reduce((total, entry) => total + textChars(entry), 0)
+  if (value && typeof value === 'object') {
+    return Object.values(value).reduce((total, entry) => total + textChars(entry), 0)
+  }
+  return 0
+}
+
+/**
+ * Total prompt text a request body sends. Counts the strings themselves rather
+ * than the serialized JSON, so JSON escaping (a newline becoming `\n`) cannot
+ * make a request look larger than the text the callers actually cap.
+ */
+function requestInputChars(body: any): number {
+  return textChars([body?.messages, body?.input, body?.system, body?.instructions, body?.prompt])
+}
+
+/**
+ * Apply `INTERNAL_USAGE_POLICIES` to a request made with a system-scoped token.
+ *
+ * Returns a denial response when the request is outside policy, or `null` after
+ * rewriting `body` in place (forced model, clamped output) so the caller sends
+ * what the policy allows. Endpoints must run this straight after auth and
+ * BEFORE any billing pre-flight, cloud forwarding or provider call: for a
+ * system token the whole point is that the request is shaped by policy before
+ * anything spends money.
+ *
+ * A non-system token passes straight through — that is every pod, runtime and
+ * minted token, and those are billed like any other call.
+ */
+export async function enforceSystemTokenPolicy(
+  c: any,
+  tokenPayload: ProxyTokenPayload,
+  endpoint: string,
+  body?: any,
+): Promise<Response | null> {
+  if (!claimsSystemScope(tokenPayload)) return null
+
+  if (!SYSTEM_TOKEN_ENDPOINTS.has(endpoint)) {
+    return policyError(
+      c,
+      endpoint,
+      403,
+      'system_token_endpoint_forbidden',
+      `A server proxy token may not call ${endpoint}. Internal calls are text completions only; use a project or workspace token.`,
+    )
+  }
+
+  const tag = c.req.header(INTERNAL_USAGE_TAG_HEADER)
+  const policy = tag ? INTERNAL_USAGE_POLICIES[tag] : undefined
+  if (!policy) {
+    return policyError(
+      c,
+      endpoint,
+      403,
+      'system_token_untagged',
+      tag
+        ? `Unknown internal usage tag '${tag}'. Server tokens may only use: ${[...INTERNAL_USAGE_TAGS].join(', ')}.`
+        : `Server tokens must set the ${INTERNAL_USAGE_TAG_HEADER} header to one of: ${[...INTERNAL_USAGE_TAGS].join(', ')}.`,
+    )
+  }
+
+  if (body?.stream) {
+    return policyError(
+      c,
+      endpoint,
+      400,
+      'internal_usage_no_stream',
+      `Internal usage ('${tag}') is single-shot only; streaming is refused.`,
+    )
+  }
+
+  const model = await policy.model()
+  if (body && body.model !== model) {
+    console.warn(`[AI Proxy] Internal '${tag}' asked for '${body.model ?? '(none)'}'; forcing '${model}'`)
+    body.model = model
+  }
+
+  if (body) {
+    const limit = policy.maxOutputTokens()
+    // Clamp whichever limit fields the caller sent, and make sure the
+    // endpoint's own field carries a limit when the caller sent none.
+    let sawLimit = false
+    for (const field of ['max_tokens', 'max_output_tokens', 'max_completion_tokens'] as const) {
+      if (typeof body[field] !== 'number') continue
+      sawLimit = true
+      if (body[field] > limit) body[field] = limit
+    }
+    if (!sawLimit) body[endpoint === 'responses' ? 'max_output_tokens' : 'max_tokens'] = limit
+  }
+
+  const inputChars = requestInputChars(body)
+  if (inputChars > policy.maxInputChars) {
+    return policyError(
+      c,
+      endpoint,
+      413,
+      'internal_usage_input_too_large',
+      `Internal usage ('${tag}') accepts at most ${policy.maxInputChars} characters of input; this request sent ${inputChars}.`,
+    )
+  }
+
+  return null
 }
 
 /**
@@ -6704,6 +6919,16 @@ export function aiProxyRoutes() {
       )
     }
 
+    // Media, 3D and audio are user-billed surfaces. A server token reaching
+    // them would spend for free, and no internal caller does — refuse before
+    // anything leaves this instance (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(
+      c,
+      tokenPayload,
+      new URL(c.req.url).pathname.replace(/^\/ai\//, ''),
+    )
+    if (systemDenied) return systemDenied
+
     return forwardMediaToCloud(c, tokenPayload)
   })
 
@@ -6737,6 +6962,12 @@ export function aiProxyRoutes() {
     if (request?.model) {
       request.model = (await resolveRequestModel(request.model, tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))).resolvedModel
     }
+
+    // A server token never picks its own model and never streams (SHO-725).
+    // Runs before cloud forwarding so a policy-shaped request is the only one
+    // that leaves this instance either way.
+    const policyDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'chat.completions', request)
+    if (policyDenied) return policyDenied
 
     // When Shogo Cloud key is configured, forward everything to the cloud
     if (isShogoCloudForwarding()) {
@@ -7077,6 +7308,10 @@ export function aiProxyRoutes() {
     if (body?.model) {
       body.model = (await resolveRequestModel(body.model, tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))).resolvedModel
     }
+
+    // Server tokens: forced model, no stream, clamped output (SHO-725).
+    const policyDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'responses', body)
+    if (policyDenied) return policyDenied
 
     // When a Shogo Cloud key is configured, forward to the cloud — the local
     // instance has no OpenAI key and the cloud resolves the model id. Mirrors
@@ -7591,14 +7826,29 @@ export function aiProxyRoutes() {
       )
     }
 
+    // Read the body once, before either branch: the model the caller asked for
+    // lives in it, the server-token policy rewrites it, and the preflight needs
+    // it to decide whether Shogo credit (Hoshi-only) can pay for the call. Hono
+    // caches the body, so every later read is the same bytes.
+    let body = await c.req.text()
+    let parsed: any = {}
+    let parsedOk = false
+    try { parsed = JSON.parse(body); parsedOk = true } catch { /* cloud reports malformed bodies */ }
+
+    // Server tokens: forced model, no stream, clamped output (SHO-725). Before
+    // the cloud branch, so the forwarded body is the policy's body too.
+    const policyDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'anthropic.messages', parsed)
+    if (policyDenied) return policyDenied
+    if (parsedOk) body = JSON.stringify(parsed)
+
+    const requestModel = parsed.model || 'advanced'
+
     // When Shogo Cloud key is configured, forward everything to the cloud
     if (isShogoCloudForwarding()) {
       try {
-        let body = await c.req.text()
         // Same allowlist check as the local path below, using the same model
         // resolution, before the request leaves this machine.
-        let forwardedModel: string | undefined
-        try { forwardedModel = JSON.parse(body)?.model } catch { /* cloud reports malformed bodies */ }
+        const forwardedModel: string | undefined = parsed.model
         const { resolvedModel: forwardedResolved, isLocal: forwardedIsLocal } = await resolveRequestModel(forwardedModel || 'advanced', tokenPayload.workspaceId, resolveUsageMemberId(tokenPayload))
         if (!forwardedIsLocal) {
           const forwardedDenied = await enforceModelAccess(c, tokenPayload, forwardedResolved)
@@ -7608,7 +7858,6 @@ export function aiProxyRoutes() {
         for (const [key, value] of Object.entries(c.req.header())) {
           if (value) headers[key] = value as string
         }
-        const parsed = JSON.parse(body)
         // Send the concrete id: a cloud that has not shipped `auto` yet would
         // 400 on it, and `basic`/`advanced` resolve the same way there.
         if (parsed.model && parsed.model !== forwardedResolved) {
@@ -7626,15 +7875,6 @@ export function aiProxyRoutes() {
     // Internal, non-billable completions skip the balance preflight (see
     // chat/completions for the credit-ledger FK rationale).
     const internalUsage = resolveInternalUsage(c, tokenPayload)
-
-    // Read the body before the preflight: the model the user asked for lives in
-    // it, and that is what decides whether Shogo credit (Hoshi-only) can pay
-    // for this call. Hono caches the body, so the handler's own read below is
-    // the same bytes.
-    const body = await c.req.text()
-    let parsed: any = {}
-    try { parsed = JSON.parse(body) } catch { /* cloud reports malformed bodies */ }
-    const requestModel = parsed.model || 'advanced'
 
     // Pre-check usage balance (skip in local dev and for internal usage). An
     // already-admitted chat turn still in flight is never re-gated mid-message.
@@ -8218,6 +8458,10 @@ export function aiProxyRoutes() {
 
     // The price is checked (and reserved) inside the try below, once it is
     // known — see `authorizeMediaSpend`.
+    // Media spends are user-billed surfaces; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'images.generations')
+    if (systemDenied) return systemDenied
+
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
     let capture: Awaited<ReturnType<typeof beginCapture>> = null
@@ -8375,6 +8619,10 @@ export function aiProxyRoutes() {
 
     // The price is checked (and reserved) inside the try below, once it is
     // known — see `authorizeMediaSpend`.
+    // Media spends are user-billed surfaces; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'images.edits')
+    if (systemDenied) return systemDenied
+
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
     let capture: Awaited<ReturnType<typeof beginCapture>> = null
@@ -8824,6 +9072,10 @@ export function aiProxyRoutes() {
         401
       )
     }
+
+    // Media spends are user-billed surfaces; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'videos.generations')
+    if (systemDenied) return systemDenied
 
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
@@ -9355,6 +9607,10 @@ export function aiProxyRoutes() {
       )
     }
 
+    // Media spends are user-billed surfaces; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'music.generations')
+    if (systemDenied) return systemDenied
+
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
     const invalid = (message: string, code: string) =>
@@ -9880,6 +10136,10 @@ export function aiProxyRoutes() {
       )
     }
 
+    // Media spends are user-billed surfaces; a server token may not reach them (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, '3d.generations')
+    if (systemDenied) return systemDenied
+
     const internalUsage = resolveInternalUsage(c, tokenPayload)
 
     const invalid = (message: string, code: string) =>
@@ -10205,6 +10465,10 @@ export function aiProxyRoutes() {
         401
       )
     }
+
+    // Audio is user-billed only; a server token may not reach it (SHO-725).
+    const systemDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'audio.transcriptions')
+    if (systemDenied) return systemDenied
 
     // An already-admitted chat turn still in flight is never re-gated
     // mid-message — e.g. the transcribe_audio tool running inside a turn.

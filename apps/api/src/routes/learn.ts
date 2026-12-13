@@ -85,6 +85,11 @@ import {
 } from '../lib/learn-token'
 import { learnRewardUsd } from '../config/learn-rewards'
 import {
+  LEARN_COACH_MAX_CONTEXT_CHARS as MAX_CONTEXT_CHARS,
+  LEARN_COACH_MAX_MESSAGE_CHARS as MAX_MESSAGE_CHARS,
+  LEARN_COACH_MAX_MESSAGES as MAX_MESSAGES,
+} from '../lib/learn-coach-model'
+import {
   completeLearnReward,
   learnRewardRedirectUrl,
   learnRewardSummary,
@@ -97,9 +102,6 @@ import {
 
 export const LEARN_COACH_USAGE_TAG = 'learn_coach'
 const DAY_MS = 24 * 60 * 60 * 1000
-const MAX_MESSAGES = 20
-const MAX_MESSAGE_CHARS = 4000
-const MAX_CONTEXT_CHARS = 16000
 const CERT_ATTEMPTS_PER_DAY = 20
 const LEVEL_CLAIMS_PER_DAY = 30
 const PROGRESS_WRITES_PER_DAY = 300

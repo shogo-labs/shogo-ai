@@ -14,7 +14,13 @@
  */
 
 import { Prisma } from '../../generated/prisma-pg/client'
-import { ABUSE_CANDIDATE_CAP, ABUSE_JUDGE_MAX_TURNS, ABUSE_JUDGE_WINDOW_DAYS } from '../../config/abuse-config'
+import {
+  ABUSE_CANDIDATE_CAP,
+  ABUSE_JUDGE_ASSISTANT_TAIL,
+  ABUSE_JUDGE_MAX_TURNS,
+  ABUSE_JUDGE_USER_TEXT_CHARS,
+  ABUSE_JUDGE_WINDOW_DAYS,
+} from '../../config/abuse-config'
 import { redactSecrets } from '../../lib/redact-secrets'
 
 /** Keyword weights used in the pre-filter score. */
@@ -125,8 +131,8 @@ export async function gatherCandidates(
       pt."id",
       pt."source",
       pt."firstAt" as "createdAt",
-      LEFT(pt."userText", 2000) as "userText",
-      RIGHT(pt."assistantText", 1500) as "assistantText"
+      LEFT(pt."userText", ${ABUSE_JUDGE_USER_TEXT_CHARS}) as "userText",
+      RIGHT(pt."assistantText", ${ABUSE_JUDGE_ASSISTANT_TAIL}) as "assistantText"
     FROM proxy_turns pt
     JOIN users u ON u.id = pt."userId"
     WHERE
@@ -272,8 +278,8 @@ export async function gatherCandidates(
       pt."id",
       pt."source",
       pt."firstAt" as "createdAt",
-      LEFT(pt."userText", 2000) as "userText",
-      RIGHT(pt."assistantText", 1500) as "assistantText"
+      LEFT(pt."userText", ${ABUSE_JUDGE_USER_TEXT_CHARS}) as "userText",
+      RIGHT(pt."assistantText", ${ABUSE_JUDGE_ASSISTANT_TAIL}) as "assistantText"
     FROM (
       SELECT *,
         ROW_NUMBER() OVER (PARTITION BY "userId" ORDER BY "firstAt" DESC) as rn

@@ -55,6 +55,8 @@ import { z } from 'zod'
 import { apiKeyOrSession, authorizeProject } from '../middleware/auth'
 import { resolveVoiceContext } from '../lib/voice-context'
 import { resolveLanguageModel, DEFAULT_ASSISTANT_MODEL } from '../lib/resolve-language-model'
+import { generateProxyToken } from '../lib/ai-proxy-token'
+import { resolveApiBaseUrl } from '../lib/internal-proxy-config'
 
 /**
  * Default persona used by the chat route when the project has not
@@ -89,10 +91,18 @@ const CHAT_MODEL_ID = process.env.SHOGO_CHAT_MODEL || DEFAULT_ASSISTANT_MODEL
  *
  * `agentModelId` (when set) overrides the env-driven default. Used when a named
  * `ProjectAgent` row carries its own `model` field.
+ *
+ * `proxy` is the CALLER's token (their project + workspace), never the server's
+ * own: the model id comes from a `ProjectAgent` row the caller's `shogo deploy`
+ * wrote, so spending the server's token here let any signed-in user stream an
+ * expensive model on Shogo's budget (SHO-725).
  */
-function resolveChatModel(agentModelId: string | null = null) {
+function resolveChatModel(
+  agentModelId: string | null = null,
+  proxy?: { url: string; token: string },
+) {
   const modelId = agentModelId || CHAT_MODEL_ID
-  return resolveLanguageModel(modelId)?.model ?? null
+  return resolveLanguageModel(modelId, proxy ? { proxy } : undefined)?.model ?? null
 }
 
 /** Substitute the project-context block into the persona prompt. */
@@ -291,7 +301,20 @@ export function chatRoutes() {
       )
     }
 
-    const model = resolveChatModel(resolvedAgent?.model ?? null)
+    // Meter this turn against the caller's workspace, not the server's own
+    // proxy token: the model comes from the caller's agent manifest, so the
+    // caller pays and is gated like any other call. Same shape as voice's
+    // `/voice/delegate` (SHO-725).
+    const proxyToken = await generateProxyToken(
+      projectId,
+      authz.workspaceId,
+      auth.userId,
+      10 * 60 * 1000,
+    )
+    const model = resolveChatModel(resolvedAgent?.model ?? null, {
+      url: `${resolveApiBaseUrl()}/api/ai/v1`,
+      token: proxyToken,
+    })
     if (!model) {
       return c.json(
         {

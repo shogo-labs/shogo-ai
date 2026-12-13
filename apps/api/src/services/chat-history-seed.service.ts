@@ -35,6 +35,15 @@ const HISTORY_SCAN_LIMIT = 400
 const SUMMARY_INPUT_LIMIT = 150
 /** Hard cap on the stored summary, so the block stays a stable, small prefix. */
 export const CONTEXT_SUMMARY_MAX_CHARS = 6_000
+/** Completion budget for one fold. */
+export const CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS = 900
+/**
+ * Longest transcript one fold sends. Messages are folded in batches of
+ * `SUMMARY_INPUT_LIMIT`, and a single message can be a pasted file, so the
+ * joined transcript is cut to this before it goes to the model. The proxy
+ * enforces the same ceiling on the `context_summary` server-token policy.
+ */
+export const CONTEXT_SUMMARY_MAX_INPUT_CHARS = 120_000
 
 export interface SeedMessage {
   role: 'user' | 'assistant'
@@ -195,6 +204,7 @@ async function modelSummarizer(input: {
 }): Promise<string | null> {
   const { resolveLanguageModel } = await import('../lib/resolve-language-model')
   const { getSummarizerModelId } = await import('../lib/summarizer-model')
+  const { capText } = await import('../lib/cap-text')
   const { generateText } = await import('ai')
   const modelId = await getSummarizerModelId()
   // Same internal usage tag as title/activity generation: this is platform
@@ -203,17 +213,22 @@ async function modelSummarizer(input: {
     headers: { 'x-shogo-usage-tag': 'context_summary' },
   })
   if (!resolved) return null
-  const transcript = input.messages
-    .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.text}`)
-    .join('\n\n')
+  const transcript = capText(
+    input.messages
+      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.text}`)
+      .join('\n\n'),
+    CONTEXT_SUMMARY_MAX_INPUT_CHARS,
+  )
   const result = await generateText({
     model: resolved as any,
     system: SUMMARY_SYSTEM,
-    prompt:
+    prompt: capText(
       `Conversation: ${input.label}\n\n` +
-      (input.previous ? `What is already recorded about the earlier part:\n${input.previous}\n\n` : '') +
-      `Newly folded part:\n${transcript}`,
-    maxOutputTokens: 900,
+        (input.previous ? `What is already recorded about the earlier part:\n${input.previous}\n\n` : '') +
+        `Newly folded part:\n${transcript}`,
+      CONTEXT_SUMMARY_MAX_INPUT_CHARS,
+    ),
+    maxOutputTokens: CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
   })
   const text = (result.text ?? '').trim()
   return text ? text.slice(0, CONTEXT_SUMMARY_MAX_CHARS) : null

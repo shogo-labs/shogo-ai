@@ -1474,10 +1474,14 @@ export async function enhanceMeeting(
 
   try {
     const template = await getMeetingTemplate(meeting.workspaceId, templateId)
+    // Meter the notes to the meeting's workspace. There is no server-token
+    // fallback: a meeting nobody is signed in for must not spend Shogo's own
+    // budget on a model call (SHO-725).
     const auth = await workspaceProxyAuth(meeting.workspaceId, meeting.userId)
-    const resolved =
-      (auth ? resolveLanguageModel(DEFAULT_ASSISTANT_MODEL, { proxy: { url: auth.proxyUrl, token: auth.proxyToken } }) : null) ??
-      resolveLanguageModel(DEFAULT_ASSISTANT_MODEL)
+    if (!auth) throw new Error('No model is configured for meeting notes')
+    const resolved = resolveLanguageModel(DEFAULT_ASSISTANT_MODEL, {
+      proxy: { url: auth.proxyUrl, token: auth.proxyToken },
+    })
     if (!resolved) throw new Error('No model is configured for meeting notes')
 
     const result = await generateText({
