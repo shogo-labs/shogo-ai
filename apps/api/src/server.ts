@@ -334,6 +334,7 @@ const convertPrice: any = cloud.convertPrice ?? ((value: unknown) => value)
 const buildRegionalPlans: any = cloud.buildRegionalPlans ?? (() => [])
 const regionalNotices: any = cloud.regionalNotices ?? (() => ({ recurringCardWarning: null }))
 const regionalOffers: any = cloud.regionalOffers ?? (() => [])
+const trialReplacementOffer: any = cloud.trialReplacementOffer ?? (() => null)
 const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {})
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
@@ -8862,6 +8863,15 @@ function trialSeatLimitResponse(c: any) {
 }
 
 /**
+ * The entry points that can open a checkout, so `/api/billing/checkout` can
+ * record which one did (SHO-727). A client value that is not on this list is
+ * dropped rather than trusted: it ends up in Stripe metadata and in the offer
+ * report's per-entry totals.
+ */
+const CHECKOUT_ENTRIES = ['billing_basic', 'billing_deeplink', 'chat_usage_notice', 'trial_offer_card', 'sidebar'] as const
+type CheckoutEntry = (typeof CHECKOUT_ENTRIES)[number]
+
+/**
  * Server-side `InitiateCheckout` for a Checkout session this request just
  * created (SHO-709).
  *
@@ -8920,10 +8930,28 @@ app.post('/api/billing/checkout', async (c) => {
       // value the client would otherwise send.
       offer: requestedOffer,
       promoCode,
+      entry: requestedEntry,
     } = body
 
     if (!workspaceId || (!requestedOffer && (!planId || !requestedInterval))) {
       return c.json({ error: { code: 'invalid_request', message: 'Missing required fields' } }, 400)
+    }
+
+    // Where the buyer is, and which CTA sent them (SHO-727). Both are stamped on
+    // every session below, so a report can count opens and payments per country
+    // and per entry point from Stripe alone, without a second event pipeline.
+    // A request with no country header (desktop, local dev, a stripping proxy)
+    // simply has none, and an unknown entry is dropped rather than trusted.
+    const requestCountry =
+      (c.req.header('cf-ipcountry') || c.req.header('x-forwarded-country') || '').trim().toUpperCase() || null
+    const checkoutEntry: CheckoutEntry | null = (CHECKOUT_ENTRIES as readonly string[]).includes(
+      typeof requestedEntry === 'string' ? requestedEntry : '',
+    )
+      ? (requestedEntry as CheckoutEntry)
+      : null
+    const placementMetadata: Record<string, string> = {
+      ...(requestCountry ? { country: requestCountry } : {}),
+      ...(checkoutEntry ? { entry: checkoutEntry } : {}),
     }
 
     if (!await verifyWorkspaceMembership(c, workspaceId)) {
@@ -8979,7 +9007,6 @@ app.post('/api/billing/checkout', async (c) => {
       // buyer we can place somewhere else; a request with no country header
       // (desktop, local dev) is let through, since the offer page already
       // gated it and the session is otherwise identical.
-      const requestCountry = c.req.header('cf-ipcountry') || c.req.header('x-forwarded-country') || null
       if (!basicIntroOfferService.isIntroOfferAvailableIn(introOffer, requestCountry)) {
         return c.json(
           {
@@ -9047,6 +9074,7 @@ app.post('/api/billing/checkout', async (c) => {
             ...(userId ? { userId } : {}),
             ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
             ...(affiliate.metadata ?? {}),
+            ...placementMetadata,
           },
           userEmail,
           referralId,
@@ -9059,6 +9087,8 @@ app.post('/api/billing/checkout', async (c) => {
         plan: introPlan,
         billing_interval: 'monthly',
         trial: false,
+        ...(requestCountry ? { country: requestCountry } : {}),
+        ...(checkoutEntry ? { entry: checkoutEntry } : {}),
         // The currency and the first-period value, so an offer that is not USD
         // is not summed into the dollar revenue in a report.
         currency: offerCurrency,
@@ -9155,6 +9185,9 @@ app.post('/api/billing/checkout', async (c) => {
       // session's `metadata` is the only place the webhook can read them: it
       // has no browser cookies of its own.
       ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+      // Country + entry point (SHO-727), so paid and trial sessions are counted
+      // the same way as an intro offer's.
+      ...placementMetadata,
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -9236,6 +9269,8 @@ app.post('/api/billing/checkout', async (c) => {
         plan: 'business',
         billing_interval: 'annual',
         trial: false,
+        ...(requestCountry ? { country: requestCountry } : {}),
+        ...(checkoutEntry ? { entry: checkoutEntry } : {}),
         checkout_session_id: session.id,
         workspace_id: billingWorkspaceId,
         ...billingAttributionProperties(attribution),
@@ -9289,6 +9324,8 @@ app.post('/api/billing/checkout', async (c) => {
       billing_interval: billingInterval,
       seats,
       trial: trialFields.metadata?.trial === 'true',
+      ...(requestCountry ? { country: requestCountry } : {}),
+      ...(checkoutEntry ? { entry: checkoutEntry } : {}),
       checkout_session_id: session.id,
       workspace_id: billingWorkspaceId,
       ...billingAttributionProperties(trialFields.metadata),
@@ -9308,6 +9345,43 @@ function planDecoration<T>(label: string, value: Promise<T> | T, fallback: T): P
     console.error(`[Billing] workspace-plan: ${label} failed, serving the plan without it:`, err)
     return fallback
   })
+}
+
+/**
+ * The country-scoped offer that replaces the trial here, priced and
+ * eligibility-checked, as `/api/billing/workspace-plan` publishes it (SHO-727).
+ *
+ * Null when this visitor is not in such an offer's country, when the API has no
+ * cloud deps (desktop/local: no Stripe, no intro offers), or when the offer
+ * cannot be priced. The client renders a CTA from this and nothing else — the
+ * checkout route re-checks eligibility and refuses, so `eligible` here is a
+ * label, never the gate.
+ */
+async function trialReplacementForVisitor(params: {
+  country: string | null
+  userId?: string | null
+  workspaceId: string
+}) {
+  const key = trialReplacementOffer(params.country)
+  if (!key) return null
+  const priced = regionalOffers(params.country).find((offer: any) => offer.key === key && offer.plan === 'basic')
+  if (!priced) return null
+  if (typeof basicIntroOfferService.checkEligibility !== 'function') return null
+  const eligibility = await basicIntroOfferService.checkEligibility({
+    userId: params.userId,
+    workspaceId: params.workspaceId,
+  })
+  return {
+    key: priced.key,
+    plan: priced.plan,
+    currency: priced.currency,
+    amount: priced.amount,
+    renewalAmount: priced.renewalAmount,
+    months: priced.months,
+    disclosure: priced.disclosure,
+    eligible: Boolean(eligibility.eligible),
+    ineligibleReason: eligibility.eligible ? null : eligibility.reason ?? null,
+  }
 }
 
 app.get('/api/billing/workspace-plan', async (c) => {
@@ -9458,6 +9532,20 @@ app.get('/api/billing/workspace-plan', async (c) => {
     }
     const source: 'subscription' | 'grant' | 'free' =
       sub ? 'subscription' : effective !== 'free' ? 'grant' : 'free'
+    // Which checkout a "Start trial" opens for this visitor, when the trial is
+    // not the right one (SHO-727): India's ₹99 INR intro, the only offer where
+    // UPI is a payment method. The client has no country list (SHO-709), so the
+    // server answers once here and every CTA renders what it says. Decorating
+    // only: a failure must not fail the plan (SHO-459).
+    const introOffer = await planDecoration(
+      'trial replacement offer',
+      trialReplacementForVisitor({
+        country: c.req.header('cf-ipcountry') || c.req.header('x-forwarded-country') || null,
+        userId: cloudUserId,
+        workspaceId: creditBillingWorkspaceId,
+      }),
+      null,
+    )
     return c.json({
       ok: true,
       // Effective plan: subscription wins, else grant tier, else 'free'.
@@ -9534,6 +9622,12 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // The checkout that replaces the trial for this visitor, priced and
+      // eligibility-checked by the server (SHO-727). Null outside its country —
+      // then `trialEligible` above is what every CTA reads, as before. When not
+      // null the CTAs label and route themselves from it and never say "free
+      // trial": the first invoice is a charge.
+      introOffer,
       // Whether a workspace created now would start on a trial (SHO-692). The
       // New workspace page labels its button from this, so it never promises a
       // trial the checkout would turn into a sale.

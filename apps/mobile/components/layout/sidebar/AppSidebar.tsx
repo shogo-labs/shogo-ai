@@ -27,6 +27,7 @@ import {
   UPGRADE_PLAN_PRICE_LABEL,
 } from "../../../lib/billing-config";
 import { formatModKey } from "../../../lib/keyboard-shortcuts";
+import { trialCta } from "../../../lib/intro-offer-cta";
 import {
   Popover,
   PopoverBackdrop,
@@ -710,6 +711,17 @@ export const AppSidebar = observer(function AppSidebar({
     localMode &&
     cloudBilling.summary?.signedIn === true &&
     cloudBilling.summary.plan?.planId === "free";
+
+  // The upsell tile sells what this visitor can actually buy (SHO-727). Where
+  // the card trial is the wrong checkout (India), the server's intro offer
+  // replaces it: same tile, its price, and a link straight into that checkout.
+  const upgradeCta = trialCta({
+    introOffer: billingData.introOffer,
+    trialEligible: billingData.trialEligible,
+    hasStripeSubscription: isPaidPlan,
+    platform: Platform.OS,
+  });
+  const introUpgrade = !showLocalUpgrade && upgradeCta.kind === "intro" ? upgradeCta : null;
 
   useEffect(() => {
     if (!isOpen) setFilterMenuOpen(false);
@@ -1591,7 +1603,9 @@ export const AppSidebar = observer(function AppSidebar({
                 router.push(
                   (showLocalUpgrade
                     ? "/(app)/settings?tab=billing"
-                    : "/(app)/billing") as any,
+                    : introUpgrade
+                      ? `/(app)/billing?offer=${introUpgrade.offer}&entry=sidebar`
+                      : "/(app)/billing") as any,
                 );
                 onNavPress();
               }}
@@ -1609,7 +1623,7 @@ export const AppSidebar = observer(function AppSidebar({
                     drawerDensity.text.body,
                   )}
                 >
-                  {UPGRADE_CTA_LABEL}
+                  {introUpgrade ? introUpgrade.label : UPGRADE_CTA_LABEL}
                 </Text>
                 <Text
                   className={cn(
@@ -1617,7 +1631,9 @@ export const AppSidebar = observer(function AppSidebar({
                     drawerDensity.text.label,
                   )}
                 >
-                  {UPGRADE_PLAN_PRICE_LABEL} · teams, SSO, analytics
+                  {introUpgrade
+                    ? introUpgrade.renewalNote
+                    : `${UPGRADE_PLAN_PRICE_LABEL} · teams, SSO, analytics`}
                 </Text>
               </View>
               <Plus

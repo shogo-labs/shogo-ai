@@ -17,6 +17,7 @@
     "./buddy-assets": "./src/buddy-assets.ts",
     "./signup-intent": "./src/signup-intent.ts",
     "./funnel-attribution": "./src/funnel-attribution.ts",
+    "./intro-offer": "./src/lib/intro-offer.ts",
     "./lib/app-activity": "./src/lib/app-activity.ts",
     "./conversion-events": "./src/lib/conversion-events.ts"
   },

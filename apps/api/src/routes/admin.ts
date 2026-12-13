@@ -26,6 +26,9 @@ import {
   type ContentSettingsPatch,
 } from '../services/affiliate-content-settings.service'
 import { payoutAffiliate, type PayoutAffiliateResult } from '../services/affiliate.service'
+import { introOfferReport, istDayWindow } from '../services/intro-offer-report.service'
+import { STRIPE_API_VERSION } from '../lib/stripe-helpers'
+import Stripe from 'stripe'
 import {
   adminSetSocialAccount,
   ContentAffiliateError,
@@ -86,6 +89,10 @@ export function adminRoutes(): Hono {
   // workspace's running hours and what the platform pays for them.
   router.use('/compute', requireSuperAdmin)
   router.use('/heartbeats/*', requireSuperAdmin)
+  // Which checkout a "Start trial" opens in India and whether people pay in it
+  // (SHO-727). Super-admin only, and registered before the broad
+  // '/analytics/*' scope gate so a scoped analytics admin cannot read it.
+  router.use('/analytics/intro-offer-report', requireSuperAdmin)
   // Affiliate program management (creator approval, rate/CPM overrides,
   // payouts) is delegable to the creators:write scope. Must also be deferred
   // by requireSuperAdminUnlessScoped (see middleware/admin-access.ts
@@ -170,6 +177,41 @@ export function adminRoutes(): Hono {
   // --------------------------------------------------------------------------
   // Platform Analytics (scope-free = platform-wide)
   // --------------------------------------------------------------------------
+
+  /**
+   * GET /analytics/intro-offer-report?offer=india_intro&country=IN&from=YYYY-MM-DD&to=YYYY-MM-DD
+   *
+   * Opens → paid → UPI vs card per IST day for one intro offer, plus the same
+   * length of time immediately before it for card trials from that country
+   * (SHO-727). The readout that decides "put the effort into onboarding" vs
+   * "look at Razorpay" comes from this. Same service as
+   * `apps/api/scripts/intro-offer-report.ts`.
+   */
+  router.get('/analytics/intro-offer-report', async (c) => {
+    const offer = (c.req.query('offer') ?? 'india_intro').trim()
+    const country = (c.req.query('country') ?? 'IN').trim().toUpperCase()
+    const today = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const fromYmd = c.req.query('from') ?? today
+    const toYmd = c.req.query('to') ?? today
+    if (!process.env.STRIPE_SECRET_KEY) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+    // Both dates are inclusive IST calendar days; the service takes a
+    // half-open instant range.
+    let window: { from: Date; to: Date }
+    try {
+      window = istDayWindow(fromYmd, toYmd)
+    } catch (error: any) {
+      return c.json({ error: { code: 'invalid_window', message: error.message } }, 400)
+    }
+    try {
+      const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION })
+      const report = await introOfferReport({ stripe, prisma, offer, country, ...window })
+      return c.json({ ok: true, ...report })
+    } catch (error: any) {
+      return c.json({ error: { code: 'report_failed', message: error.message } }, 500)
+    }
+  })
 
   /**
    * GET /conversions/weekly?weeks=8 — ad conversions, one row per ISO week

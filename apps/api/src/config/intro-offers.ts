@@ -81,6 +81,14 @@ export interface IntroOfferSpec {
    * first month on an auto-renewing plan reads like a trial unless we say so.
    */
   discloseChargeToday: boolean
+  /**
+   * Whether this offer stands in for the 7-day trial in its country (SHO-727):
+   * the CTAs that would open a trial open this checkout instead. Only an offer
+   * whose payment methods include what local buyers actually use (India: UPI on
+   * an INR price) earns it — the trial is card-only on purpose, so sending an
+   * Indian visitor there is a dead end.
+   */
+  replacesTrial: boolean
 }
 
 export const INTRO_OFFERS: Record<IntroOfferKey, IntroOfferSpec> = {
@@ -104,6 +112,9 @@ export const INTRO_OFFERS: Record<IntroOfferKey, IntroOfferSpec> = {
       business: { introMinor: 1100, renewalMinor: 1600 },
     },
     discloseChargeToday: false,
+    // Ad traffic that carries its own `?offer=` link; the trial stays the
+    // generic offer in the countries this one sells to.
+    replacesTrial: false,
   },
   india_intro: {
     key: 'india_intro',
@@ -124,6 +135,9 @@ export const INTRO_OFFERS: Record<IntroOfferKey, IntroOfferSpec> = {
       basic: { introMinor: 9_900, renewalMinor: 69_900 },
     },
     discloseChargeToday: true,
+    // India's trial funnel is a card-only checkout nobody completes
+    // (SHO-727), and this offer bills in INR, so UPI is a method.
+    replacesTrial: true,
   },
 }
 
@@ -241,6 +255,25 @@ export function isIntroOfferAvailableIn(key: IntroOfferKey, country: string | nu
   const code = normalizedCountry(country)
   if (!code) return true
   return code === spec.country
+}
+
+/**
+ * The offer that stands in for the trial for a visitor in `country`, or null
+ * when the trial is the right checkout there (SHO-727).
+ *
+ * Fail-closed on an unknown country, like `regionalOffers`: a visitor we cannot
+ * place is never routed away from the trial. The client has no country list
+ * (SHO-709), so this is the one place the decision is made — it is published on
+ * `/api/billing/workspace-plan` and every CTA renders what it says.
+ */
+export function trialReplacementOffer(country: string | null | undefined): IntroOfferKey | null {
+  const code = normalizedCountry(country)
+  if (!code) return null
+  for (const key of INTRO_OFFER_KEYS) {
+    const spec = INTRO_OFFERS[key]
+    if (spec.replacesTrial && spec.country === code) return key
+  }
+  return null
 }
 
 /** One priced offer, as the app reads it. Amounts are major units of `currency`. */
