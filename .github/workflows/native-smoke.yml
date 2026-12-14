@@ -37,6 +37,10 @@ on:
       - 'apps/mobile/lib/android-oauth-redirect.ts'
       - 'apps/mobile/lib/api.ts'
       - 'apps/mobile/.maestro/**'
+      # The sign-in form is shared-ui, not mobile: without these the lane that
+      # exists to catch an auth regression never runs when the form changes.
+      - 'packages/shared-ui/src/screens/LoginScreen.tsx'
+      - 'packages/shared-ui/src/primitives/Input.tsx'
       - 'scripts/ci/native-maestro.sh'
       - 'scripts/ci/native-e2e-account.ts'
       - '.github/workflows/native-smoke.yml'

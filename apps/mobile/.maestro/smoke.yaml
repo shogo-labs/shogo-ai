@@ -27,23 +27,33 @@ name: native-smoke
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-01-landing
 - tapOn: "Log in or sign up with email"
 # SHO-613 makes a device that has never signed in land on Sign Up, while one
-# that has lands on Log in. Accept either, then drive the flow from Log in.
+# that has lands on Log in. Both forms are addressed by testID: on Android a
+# TextInput's hint never reaches the view hierarchy, so the old placeholder
+# selectors only ever matched on iOS (SHO-728).
 - extendedWaitUntil:
-    visible: "Enter your password|Create a password \\(min 8 chars\\)"
-    timeout: 15000
+    visible: "Log in"
+    timeout: 20000
 - runFlow:
     when:
-      visible: "Create a password \\(min 8 chars\\)"
+      visible:
+        id: "auth-signup-password-input"
     commands:
       - tapOn: "Log in"
 - extendedWaitUntil:
-    visible: "Enter your password"
+    visible:
+      id: "auth-password-input"
     timeout: 15000
 - tapOn: "Sign up"
-- assertVisible: "Create a password \\(min 8 chars\\)"
+- extendedWaitUntil:
+    visible:
+      id: "auth-signup-password-input"
+    timeout: 15000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-02-sign-up
 - tapOn: "Log in"
-- assertVisible: "Enter your password"
+- extendedWaitUntil:
+    visible:
+      id: "auth-password-input"
+    timeout: 15000
 - runFlow:
     when:
       true: ${!!(EMAIL && PASSWORD)}

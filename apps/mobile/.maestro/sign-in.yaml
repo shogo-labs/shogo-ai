@@ -1,9 +1,17 @@
 appId: ${APP_ID}
 name: native-smoke-sign-in
 ---
-- tapOn: "you@example.com"
+# The credential fields are addressed by testID, not by placeholder text: on
+# Android a TextInput's hint never reaches the view hierarchy, so a text
+# selector only ever matched on iOS (SHO-728).
+- tapOn:
+    id: "auth-email-input"
 - inputText: ${EMAIL}
-- tapOn: "Enter your password"
+# Dismiss the IME before reaching for the password field. On a 390pt phone the
+# keyboard covers it, and tapping an occluded node fails on Android.
+- hideKeyboard
+- tapOn:
+    id: "auth-password-input"
 - inputText: ${PASSWORD}
 - hideKeyboard
 - tapOn: "Sign In"

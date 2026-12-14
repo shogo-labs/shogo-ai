@@ -507,6 +507,7 @@ function SignInForm({
       <View className="gap-1.5">
         <Text className={labelClassName}>Email</Text>
         <Input
+          testID="auth-email-input"
           placeholder="you@example.com"
           keyboardType="email-address"
           autoCapitalize="none"
@@ -544,6 +545,7 @@ function SignInForm({
         </View>
         <View className="relative">
           <Input
+            testID="auth-password-input"
             ref={passwordRef}
             placeholder="Enter your password"
             secureTextEntry={!showPassword}
@@ -656,6 +658,7 @@ function SignUpForm({
         <Text className={labelClassName}>Password</Text>
         <View className="relative">
           <Input
+            testID="auth-signup-password-input"
             ref={passwordRef}
             placeholder="Create a password (min 8 chars)"
             secureTextEntry={!showPassword}
