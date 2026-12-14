@@ -5,21 +5,33 @@
 # `scripts/ci/native-e2e-account.ts`. It asserts the thing that broke in 2.7.6:
 # the app holds a session in SecureStore and every authed request carries it.
 #
-#   1. home is up and the app is not back on the login screen
-#   2. a message we send reaches the server and comes back into the transcript —
-#      an authed write and read, which is what a missing `Cookie` header kills
+#   1. home is up, signed in, and its authed loads resolved — `[Home] Failed to
+#      load projects` / `Failed to load memberships` were the visible half of
+#      SHOGO-IOS-1F, because a request without the cookie dies in `expo/fetch`
 #      (`ArgumentCastException: The 2nd argument cannot be cast to type
-#      NativeRequestInit` on /home and on push registration)
+#      NativeRequestInit`)
+#   2. the composer takes input (the keyboard/focus path this lane exists for)
 #   3. a cold relaunch is still signed in — the SecureStore cookie round-trip,
 #      exactly what 1.7 stopped doing
 #   4. Sign out returns to the login screen (only when the profile menu is
 #      reachable in this layout; a phone never shows the desktop rail)
 #
+# The composer is deliberately NOT sent: on home, submitting a prompt creates a
+# project and starts an agent run, so a smoke that sends would leave real work
+# behind in staging on every nightly — twice a lane, twice a mode. The send
+# path is covered by the app's own chat tests; what this lane proves is the
+# session the send would need.
+#
+# The composer's TextInput is reported invisible to uiautomator on Android (the
+# "Message" placeholder is drawn as a separate node), so the field is reached by
+# tapping the visible label. That label is only there while the composer is
+# empty — which is also why `sign-in.yaml` no longer types into it.
+#
 # Screenshots land next to the flow's own (${SHOT_PREFIX}).
 appId: ${APP_ID}
 name: native-smoke-signed-in
 ---
-# 1. Home, signed in.
+# 1. Home, signed in, authed loads resolved.
 - extendedWaitUntil:
     notVisible: "Log in or sign up with email"
     timeout: 60000
@@ -27,28 +39,19 @@ name: native-smoke-signed-in
     visible:
       id: "home-composer-input|project-composer-input"
     timeout: 90000
+- extendedWaitUntil:
+    notVisible: "Failed to load"
+    timeout: 30000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-05-home-signed-in
 
-# 2. An authed write. The composer posts with the session cookie; without it the
-# message never reaches the server and never comes back.
-# The composer's TextInput is reported invisible to uiautomator on Android (the
-# "Message" placeholder is drawn separately), so tap the visible label — it is
-# only there while the composer is empty, which is also how the send below is
-# proven: the placeholder is back only once the send consumed the text.
+# 2. The composer takes input, then the text is erased.
 - tapOn:
     text: "Message"
 - inputText: ${MESSAGE}
 - assertVisible: ${MESSAGE}
+- eraseText: 120
 - hideKeyboard
-- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-06-message-typed
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Message"
-    timeout: 60000
-- extendedWaitUntil:
-    visible: ${MESSAGE}
-    timeout: 60000
-- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-07-message-sent
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-06-composer
 
 # 3. Cold relaunch, no clearState: the session has to survive SecureStore. A
 # missing cookie sends the app back to the login screen here.
@@ -61,7 +64,7 @@ name: native-smoke-signed-in
     visible:
       id: "home-composer-input|project-composer-input"
     timeout: 90000
-- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-08-relaunch-still-signed-in
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-07-relaunch-still-signed-in
 
 # 4. Sign out, when this layout exposes the profile menu.
 - runFlow:
@@ -73,4 +76,4 @@ name: native-smoke-signed-in
       - extendedWaitUntil:
           visible: "Log in or sign up with email"
           timeout: 30000
-      - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-09-signed-out
+      - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-08-signed-out

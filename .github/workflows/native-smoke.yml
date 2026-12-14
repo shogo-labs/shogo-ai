@@ -11,13 +11,13 @@
 # the screenshots.
 #
 # The flow SIGNS IN (SHO-728). A throwaway account is minted per run through the
-# e2e backdoor, the flow signs in with it, sends a message, relaunches cold to
-# prove the SecureStore session survived, and signs out; the account is deleted
-# afterwards. Both lanes run on PRs that touch the mobile auth/dependency
-# surface, which is how an auth regression is supposed to be caught before the
-# App Store: 2.7.6 shipped a build that could not sign in at all because the
-# credentials were simply never set and this workflow only reached the login
-# screen.
+# e2e backdoor, the flow signs in with it, proves home's authed loads resolved,
+# relaunches cold to prove the SecureStore session survived, and signs out; the
+# account is deleted afterwards. Both lanes run on PRs that touch the mobile
+# auth/dependency surface, which is how an auth regression is supposed to be
+# caught before the App Store: 2.7.6 shipped a build that could not sign in at
+# all because the credentials were simply never set and this workflow only
+# reached the login screen.
 # =============================================================================
 name: Native smoke
 
