@@ -28,15 +28,19 @@ appearance() {
   fi
 }
 
-status=0
-for mode in light dark; do
-  appearance "$mode"
-  echo "::group::maestro ($PLATFORM, $mode)"
-  # `takeScreenshot` writes into Maestro's own output directory, not the CWD:
-  # without this flag the images land under `~/.maestro/tests/<session>/<flow>/`
-  # and the artifact ships JUnit XML only (run 49283101091's Android lane went
-  # green with no step screenshots in it).
-  if ! (cd "$OUT" && maestro test \
+# System dialogs an AVD raises on its own — "Pixel Launcher isn't responding",
+# the call-screen permission prompt — sit above the app and make every node of
+# it invisible to uiautomator. A red round costs ~40 minutes, so they are
+# cleared rather than tolerated.
+quiet_system_dialogs() {
+  [ "$PLATFORM" = android ] || return 0
+  adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
+  adb shell settings put secure anr_show_background 0 >/dev/null 2>&1 || true
+}
+
+run_flow() {
+  local mode="$1"
+  (cd "$OUT" && maestro test \
     --test-output-dir "$OUT/run-$PLATFORM-$mode" \
     --format junit --output "$OUT/$PLATFORM-$mode.xml" \
     --debug-output "$OUT/debug-$PLATFORM-$mode" \
@@ -45,14 +49,46 @@ for mode in light dark; do
     -e PASSWORD="$PASSWORD" \
     -e MESSAGE="native smoke $PLATFORM $mode $(date +%s)" \
     -e SHOT_PREFIX="$PLATFORM-$mode" \
-    "$FLOW"); then
-    status=1
-    if [ "$PLATFORM" = ios ]; then
-      xcrun simctl io booted screenshot "$OUT/$PLATFORM-$mode-failure.png" || true
-      find "$HOME/Library/Logs/DiagnosticReports" -name 'Shogo*' -newer "$FLOW" \
-        -exec cp {} "$OUT/" \; 2>/dev/null || true
+    "$FLOW")
+}
+
+capture_failure() {
+  local mode="$1"
+  if [ "$PLATFORM" = ios ]; then
+    xcrun simctl io booted screenshot "$OUT/$PLATFORM-$mode-failure.png" || true
+    find "$HOME/Library/Logs/DiagnosticReports" -name 'Shogo*' -newer "$FLOW" \
+      -exec cp {} "$OUT/" \; 2>/dev/null || true
+  else
+    adb exec-out screencap -p > "$OUT/$PLATFORM-$mode-failure.png" || true
+  fi
+}
+
+quiet_system_dialogs
+status=0
+for mode in light dark; do
+  appearance "$mode"
+  echo "::group::maestro ($PLATFORM, $mode)"
+  # `takeScreenshot` writes into Maestro's own output directory, not the CWD:
+  # without this flag the images land under `~/.maestro/tests/<session>/<flow>/`
+  # and the artifact ships JUnit XML only (run 49283101091's Android lane went
+  # green with no step screenshots in it).
+  if ! run_flow "$mode"; then
+    # One retry, with the system dialogs cleared first. Run 49290131661 failed
+    # both modes on "Log in or sign up with email is visible" while the failure
+    # screenshot showed an unresponsive Pixel Launcher dialog over a landing
+    # screen that had rendered fine — a harness flake, not the product. A real
+    # regression fails both attempts, so this cannot hide one.
+    echo "::warning::maestro ($PLATFORM, $mode) failed; clearing system dialogs and retrying once"
+    quiet_system_dialogs
+    if [ "$PLATFORM" = android ]; then
+      adb shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
     else
-      adb exec-out screencap -p > "$OUT/$PLATFORM-$mode-failure.png" || true
+      xcrun simctl terminate booted "$APP_ID" >/dev/null 2>&1 || true
+    fi
+    sleep 5
+    if ! run_flow "$mode"; then
+      status=1
+      capture_failure "$mode"
     fi
   fi
   # Belt and braces: whatever still went to the default location comes along.
