@@ -10,6 +10,7 @@ mock.module("react-native", () => createNativePhoneReactNativeMock())
 
 mock.module(resolve(import.meta.dir, "../../../lib/auth-client"), () => ({
   authClient: { getCookie: () => null },
+  nativeSessionCookie: () => null,
   autoSignInLocally: async () => {},
 }))
 

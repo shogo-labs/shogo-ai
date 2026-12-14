@@ -11,7 +11,7 @@ import type { HttpClient } from '@shogo-ai/sdk'
 import { getSDKHttpClient } from '@shogo/shared-app/domain'
 import { Platform } from 'react-native'
 import { API_URL, createHttpClient } from './api'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
 import { isStreamPart, type StreamPart, type UploadPart } from './upload-part'
@@ -1599,7 +1599,7 @@ export function absoluteApiUrl(url: string): string {
 
 export function nativeCookieHeader(): Record<string, string> {
   if (Platform.OS === 'web') return {}
-  const cookie = (authClient as { getCookie?: () => string | null }).getCookie?.()
+  const cookie = nativeSessionCookie()
   return cookie ? { Cookie: cookie } : {}
 }
 

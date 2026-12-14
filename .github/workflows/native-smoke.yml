@@ -2,17 +2,22 @@
 # Native smoke (Maestro)
 # =============================================================================
 # The release workflows (ios.yml / android.yml) only compile natively when the
-# Expo fingerprint changes, and nothing ever launches the binary before it
-# reaches the stores. Native-only regressions (layout, keyboard, blur backdrop,
+# Expo fingerprint changes, and nothing ever launched the binary before it
+# reached the stores. Native-only regressions (layout, keyboard, blur backdrop,
 # Play Billing patch) therefore shipped with a green CI.
 #
 # This builds staging-pointed release binaries for a simulator / emulator and
 # runs apps/mobile/.maestro/smoke.yaml in light and dark appearance, uploading
-# the screenshots. Android also runs on PRs that touch native inputs as a
-# Gradle compile check.
+# the screenshots.
 #
-# Optional secrets NATIVE_E2E_EMAIL / NATIVE_E2E_PASSWORD (a staging account)
-# extend the flow through sign-in to the home composer.
+# The flow SIGNS IN (SHO-728). A throwaway account is minted per run through the
+# e2e backdoor, the flow signs in with it, sends a message, relaunches cold to
+# prove the SecureStore session survived, and signs out; the account is deleted
+# afterwards. Both lanes run on PRs that touch the mobile auth/dependency
+# surface, which is how an auth regression is supposed to be caught before the
+# App Store: 2.7.6 shipped a build that could not sign in at all because the
+# credentials were simply never set and this workflow only reached the login
+# screen.
 # =============================================================================
 name: Native smoke
 
@@ -26,8 +31,14 @@ on:
       - 'apps/mobile/package.json'
       - 'apps/mobile/app.json'
       - 'apps/mobile/plugins/**'
+      - 'apps/mobile/lib/auth-client.ts'
+      - 'apps/mobile/lib/authed-fetch-init.ts'
+      - 'apps/mobile/lib/authed-event-source.ts'
+      - 'apps/mobile/lib/android-oauth-redirect.ts'
+      - 'apps/mobile/lib/api.ts'
       - 'apps/mobile/.maestro/**'
       - 'scripts/ci/native-maestro.sh'
+      - 'scripts/ci/native-e2e-account.ts'
       - '.github/workflows/native-smoke.yml'
 
 concurrency:
@@ -133,6 +144,12 @@ jobs:
       - name: Install Maestro
         run: bash scripts/ci/install-maestro.sh
 
+      - name: Mint the e2e account this run signs in with
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: bun run scripts/ci/native-e2e-account.ts
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -145,8 +162,8 @@ jobs:
           PLATFORM: android
           APP_ID: ai.shogo.mobile
           MAESTRO_OUT: ${{ runner.temp }}/maestro-out
-          EMAIL: ${{ secrets.NATIVE_E2E_EMAIL }}
-          PASSWORD: ${{ secrets.NATIVE_E2E_PASSWORD }}
+          EMAIL: ${{ env.EMAIL }}
+          PASSWORD: ${{ env.PASSWORD }}
         with:
           api-level: 34
           arch: x86_64
@@ -154,17 +171,31 @@ jobs:
           disable-animations: true
           script: adb install -r apps/mobile/android/app/build/outputs/apk/release/app-release.apk && bash scripts/ci/native-maestro.sh
 
+      - name: Delete the e2e account
+        if: always()
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: |
+          if [ -n "${EMAIL:-}" ]; then
+            bun run scripts/ci/native-e2e-account.ts --delete "$EMAIL"
+          fi
+
       - name: Upload screenshots and reports
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: native-smoke-android
-          path: ${{ runner.temp }}/maestro-out
-          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/maestro-out
+            apps/mobile/.maestro/*.png
+          if-no-files-found: error
 
   ios:
     name: iOS (simulator)
-    if: github.event_name != 'pull_request'
+    # Both lanes on the same path-filtered PRs (SHO-728). The nightly iOS lane
+    # had been red since Nov 13 with nobody watching; running it on mobile
+    # auth/dependency PRs is what makes that visible while it still matters.
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
@@ -240,7 +271,13 @@ jobs:
         env:
           EXPO_PUBLIC_API_URL: ${{ env.STAGING_API_URL }}
           EXPO_PUBLIC_APP_ENV: staging_app
-          PROJECT_ROOT: ${{ github.workspace }}
+          # expo-updates' "Generate updates resources" phase runs Metro from
+          # PROJECT_ROOT. It must be the APP (apps/mobile), not the repo root:
+          # from the repo root Metro skips apps/mobile/metro.config.js and cannot
+          # resolve metro-runtime/src/modules/asyncRequire, so any dynamic
+          # import() fails the phase — the nightly `Build for simulator` failure
+          # in run 49157873011 (SHO-728), and the same reason ios.yml sets this.
+          PROJECT_ROOT: ${{ github.workspace }}/apps/mobile
           ENTRY_FILE: ${{ github.workspace }}/apps/mobile/index.js
         run: |
           set -o pipefail
@@ -269,19 +306,37 @@ jobs:
       - name: Install Maestro
         run: bash scripts/ci/install-maestro.sh
 
+      - name: Mint the e2e account this run signs in with
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: bun run scripts/ci/native-e2e-account.ts
+
       - name: Run Maestro
         env:
           PLATFORM: ios
           APP_ID: ai.shogo.app
           MAESTRO_OUT: ${{ runner.temp }}/maestro-out
-          EMAIL: ${{ secrets.NATIVE_E2E_EMAIL }}
-          PASSWORD: ${{ secrets.NATIVE_E2E_PASSWORD }}
+          EMAIL: ${{ env.EMAIL }}
+          PASSWORD: ${{ env.PASSWORD }}
         run: bash scripts/ci/native-maestro.sh
+
+      - name: Delete the e2e account
+        if: always()
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: |
+          if [ -n "${EMAIL:-}" ]; then
+            bun run scripts/ci/native-e2e-account.ts --delete "$EMAIL"
+          fi
 
       - name: Upload screenshots and reports
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: native-smoke-ios
-          path: ${{ runner.temp }}/maestro-out
-          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/maestro-out
+            apps/mobile/.maestro/*.png
+          if-no-files-found: error

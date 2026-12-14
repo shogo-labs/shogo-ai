@@ -8,7 +8,7 @@
  * (our polyfill in apps/mobile/polyfills.ts supports custom headers).
  */
 import { Platform } from 'react-native'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import { API_URL } from './api-url'
 import { routeUrl } from './workspace-route'
 
@@ -17,7 +17,7 @@ export function createAuthedEventSource(url: string): EventSource {
   if (isWeb) {
     return new EventSource(routeUrl(url, API_URL!), { withCredentials: true })
   }
-  const cookie = (authClient as any).getCookie?.()
+  const cookie = nativeSessionCookie()
   const headers: Record<string, string> = {}
   if (cookie) headers.Cookie = cookie
   return new (EventSource as any)(url, { headers })

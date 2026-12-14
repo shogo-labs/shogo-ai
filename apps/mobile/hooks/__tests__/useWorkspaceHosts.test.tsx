@@ -46,6 +46,7 @@ let sessionCookie: string | null = "better-auth.session_token=native-cookie"
 
 mock.module(resolve(import.meta.dir, "../../lib/auth-client"), () => ({
   authClient: { getCookie: () => sessionCookie },
+  nativeSessionCookie: () => sessionCookie,
 }))
 
 mock.module(resolve(import.meta.dir, "../../lib/agent-fetch"), () => ({

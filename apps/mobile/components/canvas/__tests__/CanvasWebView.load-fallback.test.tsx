@@ -25,6 +25,7 @@ mock.module(require.resolve('../CanvasThemeContext'), () => ({
 // WebView path reads it, and we render the web iframe here.
 mock.module(require.resolve('../../../lib/auth-client'), () => ({
   authClient: {},
+  nativeSessionCookie: () => null,
 }))
 
 const { CanvasWebView, CANVAS_READY_GRACE_AFTER_LOAD_MS } = await import('../CanvasWebView')

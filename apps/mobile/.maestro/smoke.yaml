@@ -2,10 +2,12 @@
 # simulator/emulator. Covers what the web RTL suite cannot (it forces
 # Platform.OS === 'web'): native layout, keyboard, blur backdrop, auth sheet.
 #
-#   maestro test -e APP_ID=ai.shogo.app apps/mobile/.maestro/smoke.yaml
+#   maestro test -e APP_ID=ai.shogo.app -e EMAIL=… -e PASSWORD=… apps/mobile/.maestro/smoke.yaml
 #
-# EMAIL/PASSWORD are optional; when set, the flow also signs in and checks
-# the home composer accepts input.
+# EMAIL/PASSWORD are minted per run by `scripts/ci/native-e2e-account.ts` and
+# are REQUIRED for the signed-in half (SHO-728): before this, they were unset,
+# `sign-in.yaml` silently never ran, and a build that could not hold a session
+# shipped green.
 appId: ${APP_ID}
 name: native-smoke
 ---
@@ -46,3 +48,9 @@ name: native-smoke
     when:
       true: ${!!(EMAIL && PASSWORD)}
     file: sign-in.yaml
+# The signed-in half (SHO-728). Same condition: without a minted account there
+# is nothing to sign in with, and `native-maestro.sh` refuses to run that way.
+- runFlow:
+    when:
+      true: ${!!(EMAIL && PASSWORD)}
+    file: signed-in.yaml

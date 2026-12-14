@@ -4,7 +4,7 @@ import { Platform } from 'react-native'
 import { HttpClient } from '@shogo-ai/sdk'
 import type { Permission, ProjectRole, WorkspaceRole } from '@shogo/authz'
 import { API_URL } from './api-url'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import { errorMessage } from './error-message'
 import { assertImportSize, importErrorMessage } from './project-import-error'
 import { defaultLocalAccess, type LocalAccessPrefs } from './local-access'
@@ -17,8 +17,7 @@ import type { SignupIntent } from '@shogo/shared-app/signup-intent'
 export { API_URL } from './api-url'
 
 function getNativeAuthCookie(): string | null {
-  const getCookie = (authClient as { getCookie?: () => string | null }).getCookie
-  return typeof getCookie === 'function' ? getCookie() || null : null
+  return nativeSessionCookie()
 }
 
 /**

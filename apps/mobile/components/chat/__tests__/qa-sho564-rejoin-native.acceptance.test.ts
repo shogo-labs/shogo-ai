@@ -38,6 +38,7 @@ const MOBILE = join(import.meta.dir, "../../..")
 let storedCookie = "better-auth.session_token=dead"
 mock.module(join(MOBILE, "lib/auth-client"), () => ({
   authClient: { getCookie: () => storedCookie },
+  nativeSessionCookie: () => storedCookie || null,
 }))
 
 const { authedCredentials, nativeAuthHeaders } = await import("../../../lib/authed-fetch-init")

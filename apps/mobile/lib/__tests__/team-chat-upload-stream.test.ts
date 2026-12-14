@@ -36,6 +36,7 @@ let taskBody = JSON.stringify({ attachment: { id: "att-1" } })
 // path only needs the cookie header and its own transports.
 mock.module("../auth-client", () => ({
   authClient: { getCookie: () => "session=test" },
+  nativeSessionCookie: () => "session=test",
 }))
 const domain = await import("@shogo/shared-app/domain")
 mock.module("@shogo/shared-app/domain", () => ({

@@ -3,10 +3,18 @@
 # (PLATFORM=ios) or emulator (PLATFORM=android) that has the app installed,
 # once in light and once in dark appearance. Screenshots and JUnit reports
 # land in $MAESTRO_OUT.
+#
+# EMAIL and PASSWORD are REQUIRED (SHO-728). The flow signs in and then proves
+# the session survives a relaunch; if the credentials are missing Maestro skips
+# those steps and the run would pass without testing the thing that broke. The
+# account comes from `scripts/ci/native-e2e-account.ts`, minted per run.
 set -euo pipefail
 
 : "${APP_ID:?set APP_ID}"
 : "${PLATFORM:?set PLATFORM=ios|android}"
+: "${EMAIL:?set EMAIL (mint one with scripts/ci/native-e2e-account.ts)}"
+: "${PASSWORD:?set PASSWORD (mint one with scripts/ci/native-e2e-account.ts)}"
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FLOW="$ROOT/apps/mobile/.maestro/smoke.yaml"
 OUT="${MAESTRO_OUT:-$ROOT/maestro-out}"
@@ -29,8 +37,9 @@ for mode in light dark; do
     --format junit --output "$OUT/$PLATFORM-$mode.xml" \
     --debug-output "$OUT/debug-$PLATFORM-$mode" \
     -e APP_ID="$APP_ID" \
-    -e EMAIL="${EMAIL:-}" \
-    -e PASSWORD="${PASSWORD:-}" \
+    -e EMAIL="$EMAIL" \
+    -e PASSWORD="$PASSWORD" \
+    -e MESSAGE="native smoke $PLATFORM $mode $(date +%s)" \
     -e SHOT_PREFIX="$PLATFORM-$mode" \
     "$FLOW"); then
     status=1
@@ -44,4 +53,21 @@ for mode in light dark; do
   fi
   echo "::endgroup::"
 done
+
+# The upload step used to ship a 762-byte artifact because `takeScreenshot`
+# wrote its PNGs next to the FLOW (the CWD Maestro resolves them against) and
+# only the JUnit XML landed in $OUT. Copy anything left behind, and fail loudly
+# when there are no images at all — a screenshot report with none of the steps
+# in it is not evidence the flow ran.
+if [ -d "$ROOT/apps/mobile/.maestro" ]; then
+  find "$ROOT/apps/mobile/.maestro" -maxdepth 1 -name '*.png' \
+    -exec cp {} "$OUT/" \; 2>/dev/null || true
+fi
+shots=$(find "$OUT" -name '*.png' | wc -l | tr -d ' ')
+echo "screenshots: $shots"
+if [ "$shots" -lt 4 ]; then
+  echo "::error::expected at least 4 screenshots per mode in $OUT, found $shots"
+  status=1
+fi
+
 exit "$status"

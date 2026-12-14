@@ -1,0 +1,69 @@
+# Signed-in native smoke (SHO-728).
+#
+# Runs after `smoke.yaml` -> `sign-in.yaml`, on a real simulator/emulator against
+# staging, with an account minted for this run by
+# `scripts/ci/native-e2e-account.ts`. It asserts the thing that broke in 2.7.6:
+# the app holds a session in SecureStore and every authed request carries it.
+#
+#   1. home is up and the app is not back on the login screen
+#   2. a message we send reaches the server and comes back into the transcript —
+#      an authed write and read, which is what a missing `Cookie` header kills
+#      (`ArgumentCastException: The 2nd argument cannot be cast to type
+#      NativeRequestInit` on /home and on push registration)
+#   3. a cold relaunch is still signed in — the SecureStore cookie round-trip,
+#      exactly what 1.7 stopped doing
+#   4. Sign out returns to the login screen (only when the profile menu is
+#      reachable in this layout; a phone never shows the desktop rail)
+#
+# Screenshots land next to the flow's own (${SHOT_PREFIX}).
+appId: ${APP_ID}
+name: native-smoke-signed-in
+---
+# 1. Home, signed in.
+- extendedWaitUntil:
+    notVisible: "Log in or sign up with email"
+    timeout: 60000
+- extendedWaitUntil:
+    visible:
+      id: "home-composer-input"
+    timeout: 90000
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-05-home-signed-in
+
+# 2. An authed write. The composer posts with the session cookie; without it the
+# message never reaches the server and never comes back.
+- tapOn:
+    id: "home-composer-input"
+- inputText: ${MESSAGE}
+- assertVisible: ${MESSAGE}
+- hideKeyboard
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-06-message-typed
+- tapOn: "Send message"
+- extendedWaitUntil:
+    visible: ${MESSAGE}
+    timeout: 60000
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-07-message-sent
+
+# 3. Cold relaunch, no clearState: the session has to survive SecureStore. A
+# missing cookie sends the app back to the login screen here.
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    notVisible: "Log in or sign up with email"
+    timeout: 60000
+- extendedWaitUntil:
+    visible:
+      id: "home-composer-input"
+    timeout: 90000
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-08-relaunch-still-signed-in
+
+# 4. Sign out, when this layout exposes the profile menu.
+- runFlow:
+    when:
+      visible: "Profile and settings"
+    commands:
+      - tapOn: "Profile and settings"
+      - tapOn: "Sign out"
+      - extendedWaitUntil:
+          visible: "Log in or sign up with email"
+          timeout: 30000
+      - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-09-signed-out

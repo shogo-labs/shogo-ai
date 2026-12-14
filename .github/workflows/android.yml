@@ -74,6 +74,38 @@ on:
 
 jobs:
   # ===========================================================================
+  # A production release must sit on a commit where the signed-in native smoke
+  # passed (SHO-728). The Android 2.7.6 Play build carried the same JS as the
+  # broken iOS build; nothing launched it before Play got it. This job
+  # dispatches the smoke if nobody ran it for this SHA and waits for it, and
+  # `update` / `build` (which submits to Play) wait on the gate. Skipped — and
+  # treated as satisfied — for anything that is not production.
+  # ===========================================================================
+  native-smoke-gate:
+    name: Native smoke gate
+    runs-on: ubuntu-latest
+    needs: check-fingerprint
+    if: >-
+      needs.check-fingerprint.result == 'success' &&
+      needs.check-fingerprint.outputs.environment == 'production'
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.check-fingerprint.outputs.sha }}
+          sparse-checkout: |
+            scripts/ci/require-native-smoke.sh
+
+      - name: Require a green signed-in native smoke on this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci/require-native-smoke.sh "${{ needs.check-fingerprint.outputs.sha }}"
+
+  # ===========================================================================
+  # ===========================================================================
   # Skip main-branch pushes that do not touch mobile / this workflow.
   # Tags and workflow_dispatch always continue.
   # ===========================================================================
@@ -209,10 +241,11 @@ jobs:
   update:
     name: EAS Update (OTA)
     runs-on: ubuntu-latest
-    needs: check-fingerprint
+    needs: [check-fingerprint, native-smoke-gate]
     if: >
       needs.check-fingerprint.result == 'success' &&
-      needs.check-fingerprint.outputs.needs_build == 'false'
+      needs.check-fingerprint.outputs.needs_build == 'false' &&
+      (needs.native-smoke-gate.result == 'success' || needs.native-smoke-gate.result == 'skipped')
 
     steps:
       - name: Checkout
@@ -411,10 +444,11 @@ jobs:
   build:
     name: Android Build (Gradle)
     runs-on: ubuntu-latest
-    needs: check-fingerprint
+    needs: [check-fingerprint, native-smoke-gate]
     if: >
       needs.check-fingerprint.outputs.needs_build == 'true' &&
-      github.event.inputs.mode != 'ota'
+      github.event.inputs.mode != 'ota' &&
+      (needs.native-smoke-gate.result == 'success' || needs.native-smoke-gate.result == 'skipped')
 
     steps:
       - name: Checkout

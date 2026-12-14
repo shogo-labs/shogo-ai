@@ -30,7 +30,7 @@ import {
   type Checkpoint,
 } from '@shogo/shared-app/hooks'
 import { API_URL } from '../../../../../lib/api'
-import { authClient } from '../../../../../lib/auth-client'
+import { nativeSessionCookie } from '../../../../../lib/auth-client'
 import { buildDisplayRows } from './displayRows'
 import {
   NODE_RADIUS,
@@ -53,7 +53,7 @@ export function CheckpointGraphNative({ projectId }: { projectId: string }) {
   const nativeHeaders = useMemo(
     () =>
       (): Record<string, string> => {
-        const cookie = (authClient as any).getCookie?.()
+        const cookie = nativeSessionCookie()
         return cookie ? { Cookie: cookie } : {}
       },
     [],
