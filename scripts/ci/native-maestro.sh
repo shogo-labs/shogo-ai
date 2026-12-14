@@ -73,6 +73,7 @@ if [ -d "$ROOT/apps/mobile/.maestro" ]; then
 fi
 shots=$(find "$OUT" -name '*.png' | wc -l | tr -d ' ')
 echo "screenshots: $shots"
+find "$OUT" -name '*.png' | head -5 | sed 's/^/  /'
 if [ "$shots" -lt 4 ]; then
   echo "::error::expected at least 4 screenshots per mode in $OUT, found $shots"
   status=1

@@ -202,6 +202,7 @@ jobs:
           path: |
             ${{ runner.temp }}/maestro-out
             apps/mobile/.maestro/*.png
+            ~/.maestro/tests
           if-no-files-found: error
 
   ios:
@@ -352,4 +353,5 @@ jobs:
           path: |
             ${{ runner.temp }}/maestro-out
             apps/mobile/.maestro/*.png
+            ~/.maestro/tests
           if-no-files-found: error
