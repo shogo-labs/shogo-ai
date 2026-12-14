@@ -59,17 +59,31 @@ afterEach(() => {
 // ─── transcribeCloud ───────────────────────────────────────────────────
 
 describe('transcribeCloud', () => {
-  test('throws when neither OPENAI_API_KEY nor AI_PROXY_TOKEN is set', async () => {
+  test('throws when neither OPENAI_API_KEY nor a caller proxy token is available', async () => {
     delete process.env.OPENAI_API_KEY
     delete process.env.AI_PROXY_TOKEN
     delete process.env.AI_PROXY_URL
     await expect(transcribeCloud(audioPath)).rejects.toThrow(/No OpenAI API key or proxy configured/)
   })
 
-  test('uses AI_PROXY_URL + AI_PROXY_TOKEN when both are set (proxy wins over API key)', async () => {
+  test('never spends the server\u2019s own AI_PROXY_TOKEN: audio is caller-billed only (SHO-725)', async () => {
+    delete process.env.OPENAI_API_KEY
+    process.env.AI_PROXY_URL = 'https://proxy.example.com'
+    process.env.AI_PROXY_TOKEN = 'server-owned-token'
+    let called = false
+    globalThis.fetch = (async () => {
+      called = true
+      return new Response(JSON.stringify({ text: 'x' }), { status: 200 })
+    }) as any
+
+    await expect(transcribeCloud(audioPath)).rejects.toThrow(/No OpenAI API key or proxy configured/)
+    expect(called).toBe(false)
+  })
+
+  test('uses the caller\u2019s proxy credentials when given (proxy wins over the API key)', async () => {
     process.env.OPENAI_API_KEY = 'sk-shouldnt-be-used'
     process.env.AI_PROXY_URL = 'https://proxy.example.com'
-    process.env.AI_PROXY_TOKEN = 'proxy-tok-123'
+    process.env.AI_PROXY_TOKEN = 'server-owned-token'
     let capturedUrl = ''
     let capturedAuth = ''
     globalThis.fetch = (async (input: any, init?: any) => {
@@ -78,9 +92,12 @@ describe('transcribeCloud', () => {
       return new Response(JSON.stringify({ text: 'hello', segments: [], language: 'en', duration: 1.2 }), { status: 200 })
     }) as any
 
-    const result = await transcribeCloud(audioPath, 'en')
-    expect(capturedUrl).toBe('https://proxy.example.com/v1/audio/transcriptions')
-    expect(capturedAuth).toBe('Bearer proxy-tok-123')
+    const result = await transcribeCloud(audioPath, 'en', {
+      proxyUrl: 'https://workspace-proxy.example.com/api/ai/v1',
+      proxyToken: 'caller-token-123',
+    })
+    expect(capturedUrl).toBe('https://workspace-proxy.example.com/api/ai/v1/audio/transcriptions')
+    expect(capturedAuth).toBe('Bearer caller-token-123')
     expect(result.text).toBe('hello')
     expect(result.duration).toBe(1.2)
     expect(result.language).toBe('en')

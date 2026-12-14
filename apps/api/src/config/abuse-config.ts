@@ -33,6 +33,25 @@ export const ABUSE_JUDGE_WINDOW_DAYS = 7
 /** Tail chars of assistantText included in each turn for the judge. */
 export const ABUSE_JUDGE_ASSISTANT_TAIL = 1_500
 
+/**
+ * Longest userText kept per turn. `services/abuse/candidates.ts` cuts the SQL
+ * columns to this, so the judge's prompt ceiling
+ * (`ABUSE_JUDGE_MAX_INPUT_CHARS`) follows from it.
+ */
+export const ABUSE_JUDGE_USER_TEXT_CHARS = 2_000
+
+/** Completion budget for one judge call. */
+export const ABUSE_JUDGE_MAX_OUTPUT_TOKENS = 1_024
+
+/**
+ * Longest prompt one judge call sends: the rubric plus
+ * `ABUSE_JUDGE_MAX_TURNS` turns at their per-field caps, with headroom for the
+ * prompt wrapper. The proxy enforces the same number on the `abuse_check`
+ * server-token policy.
+ */
+export const ABUSE_JUDGE_MAX_INPUT_CHARS =
+  ABUSE_JUDGE_MAX_TURNS * (ABUSE_JUDGE_USER_TEXT_CHARS + ABUSE_JUDGE_ASSISTANT_TAIL) + 16_000
+
 /** Stored evidence quote limit per turn. */
 export const ABUSE_EVIDENCE_QUOTE_LIMIT = 300
 

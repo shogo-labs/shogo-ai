@@ -8,7 +8,6 @@ import { readFile } from 'fs/promises'
 import * as fsp from 'fs/promises'
 import * as os from 'os'
 import { join, resolve } from 'path'
-import { getFreshInternalProxyToken } from '../lib/internal-proxy-config'
 import { getNativeProviderApiKeySync } from './provider-credentials.service'
 
 export interface TranscriptSegment {
@@ -601,12 +600,14 @@ export async function transcribeCloud(
   language?: string,
   auth?: CloudTranscriptionAuth,
 ): Promise<TranscriptionResult> {
-  // The proxy token is preferred (it bills the workspace); the direct key is
-  // the fallback and comes from the resolver, so an admin rotation reaches it
-  // without a restart (SHO-664).
+  // Only a caller-supplied proxy token is used: it bills the workspace. The
+  // server's own token is never spent here — the audio endpoints refuse a
+  // system-scoped token outright (SHO-725), and a transcription nobody is
+  // paying for must not become Shogo's cost. Without a caller token the
+  // request goes straight to OpenAI on the configured key.
   const apiKey = getNativeProviderApiKeySync('openai')
-  const proxyUrl = auth?.proxyUrl ?? process.env.AI_PROXY_URL
-  const proxyToken = auth?.proxyToken ?? (await getFreshInternalProxyToken())
+  const proxyToken = auth?.proxyToken
+  const proxyUrl = proxyToken ? auth?.proxyUrl : undefined
 
   // AI_PROXY_URL is set to `${apiBase}/api/ai/v1` (see build-workspace-env.ts /
   // build-project-env.ts / internal-proxy-config.ts). Strip a trailing `/v1`

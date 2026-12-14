@@ -196,8 +196,6 @@ describe('transcribeCloud and transcribe orchestrator', () => {
   test('falls back to cloud when local transcription fails', async () => {
     installSherpa()
     spawnPlan = { code: 1, stderr: 'local failed' }
-    process.env.AI_PROXY_URL = 'https://proxy.example'
-    process.env.AI_PROXY_TOKEN = 'proxy-token'
     globalThis.fetch = (async () => Response.json({
       text: 'cloud text',
       language: 'en',
@@ -205,17 +203,24 @@ describe('transcribeCloud and transcribe orchestrator', () => {
       segments: [],
     })) as any
 
-    const result = await transcribe('/audio/input.wav', { preferLocal: true })
+    // The caller's own proxy credential pays for the cloud fallback; the
+    // server's token is never used for audio (SHO-725).
+    const result = await transcribe('/audio/input.wav', {
+      preferLocal: true,
+      cloudAuth: { proxyUrl: 'https://proxy.example/api/ai/v1', proxyToken: 'proxy-token' },
+    })
 
     expect(result.text).toBe('cloud text')
   })
 
   test('skips local lookup when preferLocal is false', async () => {
-    process.env.AI_PROXY_URL = 'https://proxy.example'
-    process.env.AI_PROXY_TOKEN = 'proxy-token'
     globalThis.fetch = (async () => Response.json({ text: 'cloud only' })) as any
 
-    const result = await transcribe('/audio/input.wav', { preferLocal: false, language: 'fr' })
+    const result = await transcribe('/audio/input.wav', {
+      preferLocal: false,
+      language: 'fr',
+      cloudAuth: { proxyUrl: 'https://proxy.example/api/ai/v1', proxyToken: 'proxy-token' },
+    })
 
     expect(result.text).toBe('cloud only')
     expect(spawnCalls).toEqual([])
