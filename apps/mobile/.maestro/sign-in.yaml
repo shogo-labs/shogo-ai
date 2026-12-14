@@ -17,11 +17,11 @@ name: native-smoke-sign-in
 - tapOn: "Sign In"
 - extendedWaitUntil:
     visible:
-      id: "home-composer-input"
+      id: "home-composer-input|project-composer-input"
     timeout: 90000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-03-home
 - tapOn:
-    id: "home-composer-input"
+    text: "Message"
 - inputText: "native smoke"
 - assertVisible: "native smoke"
 - hideKeyboard

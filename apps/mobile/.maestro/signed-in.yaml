@@ -25,14 +25,16 @@ name: native-smoke-signed-in
     timeout: 60000
 - extendedWaitUntil:
     visible:
-      id: "home-composer-input"
+      id: "home-composer-input|project-composer-input"
     timeout: 90000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-05-home-signed-in
 
 # 2. An authed write. The composer posts with the session cookie; without it the
 # message never reaches the server and never comes back.
+# The composer's TextInput is reported invisible to uiautomator on Android (the
+# "Message" placeholder is drawn separately), so tap the visible label.
 - tapOn:
-    id: "home-composer-input"
+    text: "Message"
 - inputText: ${MESSAGE}
 - assertVisible: ${MESSAGE}
 - hideKeyboard
@@ -52,7 +54,7 @@ name: native-smoke-signed-in
     timeout: 60000
 - extendedWaitUntil:
     visible:
-      id: "home-composer-input"
+      id: "home-composer-input|project-composer-input"
     timeout: 90000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-08-relaunch-still-signed-in
 
