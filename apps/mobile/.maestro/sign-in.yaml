@@ -8,12 +8,13 @@ name: native-smoke-sign-in
     id: "auth-email-input"
 - inputText: ${EMAIL}
 # Dismiss the IME before reaching for the password field. On a 390pt phone the
-# keyboard covers it, and tapping an occluded node fails on Android.
-- hideKeyboard
+# keyboard covers it, and tapping an occluded node fails on Android. Per
+# platform: see dismiss-keyboard.yaml.
+- runFlow: dismiss-keyboard.yaml
 - tapOn:
     id: "auth-password-input"
 - inputText: ${PASSWORD}
-- hideKeyboard
+- runFlow: dismiss-keyboard.yaml
 - tapOn: "Sign In"
 # The call-screen prompt arrives just after the session does; dismiss it first,
 # or the composer wait below runs against a dialog-covered screen.
@@ -27,4 +28,3 @@ name: native-smoke-sign-in
 # it taps the "Message" placeholder to focus the field, and once text is in
 # there the placeholder is gone — doing it twice made the second tap find
 # nothing (run 49270909186).
-

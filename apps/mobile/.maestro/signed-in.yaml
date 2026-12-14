@@ -56,7 +56,7 @@ name: native-smoke-signed-in
 - inputText: ${MESSAGE}
 - assertVisible: ${MESSAGE}
 - eraseText: 120
-- hideKeyboard
+- runFlow: dismiss-keyboard.yaml
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-06-composer
 
 # 3. Cold relaunch, no clearState: the session has to survive SecureStore. A
