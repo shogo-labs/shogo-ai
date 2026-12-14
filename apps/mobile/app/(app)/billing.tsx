@@ -37,6 +37,7 @@ import {
 import { useAuth } from '../../contexts/auth'
 import { useWorkspaceCollection, useDomainHttp } from '../../contexts/domain'
 import { api } from '../../lib/api'
+import type { CheckoutParams } from '../../lib/api'
 import { checkoutRedirectBase, completeNativeCheckout, redirectToCheckout } from '../../lib/stripe-checkout'
 import { clearPendingLicenseCode } from '../../lib/pending-license'
 import { purchaseSubscription, finishPurchase, restorePurchases, initIapListeners, IapError, APP_STORE_SUBSCRIPTIONS_URL } from '../../lib/iap'
@@ -51,6 +52,7 @@ import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
 import { HostedWorkspaceBillingNotice } from '../../components/settings/HostedWorkspaceBillingNotice'
 import { usePlatformConfig } from '../../lib/platform-config'
 import { useBillingData, useBillingSummary, type TrialIneligibleReason } from '@shogo/shared-app/hooks'
+import { trialCta } from '../../lib/intro-offer-cta'
 import {
   PLAN_PRICING,
   BASIC_FEATURES,
@@ -184,6 +186,27 @@ function offerFromParam(raw: string | null | undefined): 'basic_intro' | 'india_
   return key === 'basic_intro' || key === 'india_intro' ? key : null
 }
 
+/**
+ * The CTA that handed this visitor to billing (`?entry=sidebar`, SHO-727), so
+ * the checkout session records where it came from and the offer report can say
+ * which entry point converts. Only the values `/api/billing/checkout` knows are
+ * forwarded; a route with none, or with junk, is a plain deep link.
+ */
+function checkoutEntryFromParam(raw: string | null | undefined): CheckoutParams['entry'] {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'billing_basic':
+      return 'billing_basic'
+    case 'chat_usage_notice':
+      return 'chat_usage_notice'
+    case 'trial_offer_card':
+      return 'trial_offer_card'
+    case 'sidebar':
+      return 'sidebar'
+    default:
+      return 'billing_deeplink'
+  }
+}
+
 export default observer(function BillingPage() {
   const router = useRouter()
   const {
@@ -192,12 +215,14 @@ export default observer(function BillingPage() {
     trial: trialParam,
     checkout: checkoutParam,
     offer: offerParam,
+    entry: entryParam,
   } = useLocalSearchParams<{
     redeem?: string
     workspace?: string
     trial?: string
     checkout?: string
     offer?: string
+    entry?: string
   }>()
   const { user, isLoading: isAuthLoading } = useAuth()
   const workspaces = useWorkspaceCollection()
@@ -228,6 +253,7 @@ export default observer(function BillingPage() {
     usageWindows,
     shogoCredit,
     trialEligible,
+    introOffer,
     trialIneligibleReason,
     trialEndsAt,
     trialMaxSeats,
@@ -239,6 +265,22 @@ export default observer(function BillingPage() {
   // adapt by checking `planSource === 'subscription'` instead of just
   // `subscription` truthiness.
   const hasStripeSubscription = planSource === 'subscription'
+
+  // What a "Start trial" button does for this visitor (SHO-727). The server
+  // publishes an intro offer when the card trial is the wrong checkout here
+  // (India: ₹99 INR, where UPI is a method); the helper turns it into a label
+  // and a destination, and every CTA below reads it — so no surface can promise
+  // a free trial that Checkout would charge for.
+  const checkoutCta = trialCta({
+    introOffer,
+    trialEligible,
+    hasStripeSubscription,
+    platform: Platform.OS,
+  })
+  // The offer key, validated by the same function an `?offer=` link goes
+  // through, so a key this build does not know can never reach the checkout.
+  const introOfferKey = offerFromParam(checkoutCta.kind === 'intro' ? checkoutCta.offer : null)
+  const introCta = checkoutCta.kind === 'intro' && introOfferKey ? { ...checkoutCta, offer: introOfferKey } : null
 
   // Desktop reaches the linked cloud workspace through the local bridge, so the
   // summary/plan-change/cancel calls take the same shape on both surfaces.
@@ -646,7 +688,7 @@ export default observer(function BillingPage() {
     setEndTrialConfirmOpen(false)
   }, [])
 
-  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' | 'india_intro' }) => {
+  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' | 'india_intro'; entry?: CheckoutParams['entry'] }) => {
     if (!currentWorkspace?.id) return
     // A workspace that already pays changes its existing subscription in place.
     // Opening a second Checkout would create a second Stripe subscription and
@@ -747,6 +789,9 @@ export default observer(function BillingPage() {
         // starts the trial when the account is eligible and the seats fit.
         ...(opts?.trial !== undefined && !opts?.offer && { trial: opts.trial }),
         ...(opts?.offer && { offer: opts.offer }),
+        // Which CTA opened this session (SHO-727), recorded on the session so
+        // opens and payments can be split by entry point.
+        ...(opts?.entry && { entry: opts.entry }),
         ...(redirectBase && {
           successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success${offerQuery}&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled${offerQuery}`,
@@ -824,7 +869,8 @@ export default observer(function BillingPage() {
   const autoCheckoutStartedRef = useRef(false)
 
   /**
-   * Drop `trial` / `checkout` from the address bar before leaving for Stripe
+   * Drop `trial` / `checkout` / `offer` / `entry` from the address bar before
+   * leaving for Stripe
    * (SHO-662). On web Checkout is a full-page redirect, so pressing Back
    * re-loads this route: with the params still on it, the remount started a
    * second Checkout and the person could not get back to billing. Native keeps
@@ -837,11 +883,15 @@ export default observer(function BillingPage() {
       url.searchParams.delete('trial')
       url.searchParams.delete('checkout')
       url.searchParams.delete('offer')
+      url.searchParams.delete('entry')
       window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
     } catch (err) {
       console.warn('[Billing] could not strip checkout params:', err)
     }
   }, [])
+
+  // The CTA that sent them here, if the link named one (SHO-727).
+  const deeplinkEntry = checkoutEntryFromParam(entryParam)
 
   useEffect(() => {
     const trialPlan = trialParam === 'basic' || trialParam === 'business' ? trialParam : null
@@ -860,7 +910,18 @@ export default observer(function BillingPage() {
       if (autoCheckoutStartedRef.current) return
       autoCheckoutStartedRef.current = true
       stripCheckoutParams()
-      void handleCheckout(plan, 1, { offer })
+      void handleCheckout(plan, 1, { offer, entry: deeplinkEntry })
+      return
+    }
+    // A `?trial=` / `?checkout=` hand-off on a visitor whose trial is replaced
+    // by an offer (SHO-727): the offer is the checkout they can actually
+    // complete, so open it rather than a card-only trial. It sells Basic, one
+    // seat, whatever plan the link named.
+    if (introCta) {
+      if (autoCheckoutStartedRef.current) return
+      autoCheckoutStartedRef.current = true
+      stripCheckoutParams()
+      void handleCheckout('basic', 1, { offer: introCta.offer, entry: deeplinkEntry })
       return
     }
     // A trial still has to be eligible, and Basic is always one seat.
@@ -871,14 +932,20 @@ export default observer(function BillingPage() {
     if (autoCheckoutStartedRef.current) return
     autoCheckoutStartedRef.current = true
     stripCheckoutParams()
-    void handleCheckout(plan, seats, trialPlan ? { trial: true } : undefined)
+    void handleCheckout(
+      plan,
+      seats,
+      trialPlan ? { trial: true, entry: deeplinkEntry } : { entry: deeplinkEntry },
+    )
   }, [
     trialParam,
     checkoutParam,
     offerParam,
+    deeplinkEntry,
     isBillingLoading,
     currentWorkspace?.id,
     trialEligible,
+    introCta,
     hasStripeSubscription,
     trialMaxSeats,
     businessSeats,
@@ -1383,17 +1450,41 @@ export default observer(function BillingPage() {
 
               <View className="hidden lg:block lg:min-h-[76px]" />
 
-              {trialEligible && !hasStripeSubscription ? (
+              {introCta ? (
+                // The trial is not a checkout an Indian buyer can complete
+                // (SHO-727): one primary action, the ₹99 INR offer, which is
+                // where UPI is available. Both prices are the server's.
+                <View className="gap-1">
+                  <Pressable
+                    onPress={() => handleCheckout('basic', 1, { offer: introCta.offer, entry: 'billing_basic' })}
+                    disabled={isCheckoutLoading}
+                    accessibilityRole="button"
+                    accessibilityLabel={introCta.label}
+                    testID="plan-basic-intro"
+                    className={cn(
+                      'w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80',
+                      isCheckoutLoading && 'opacity-50',
+                    )}
+                  >
+                    <Text className="text-sm font-medium text-primary-foreground">
+                      {introCta.label}
+                    </Text>
+                  </Pressable>
+                  <Text className="text-xs text-center text-muted-foreground">
+                    {introCta.sub}
+                  </Text>
+                </View>
+              ) : trialEligible && !hasStripeSubscription ? (
                 <>
                   <StartTrialButton
-                    onPress={() => handleCheckout('basic', 1, { trial: true })}
+                    onPress={() => handleCheckout('basic', 1, { trial: true, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                   />
                   {/* One primary action per card (SHO-662): paying full price
                       next to a $0 trial is what made 25 of 39 sessions paid.
                       "or pay now" is the one explicit opt-out (SHO-692). */}
                   <Pressable
-                    onPress={() => handleCheckout('basic', 1, { trial: false })}
+                    onPress={() => handleCheckout('basic', 1, { trial: false, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                     accessibilityRole="button"
                     accessibilityLabel="Pay for Basic now, without the trial"
@@ -1407,7 +1498,7 @@ export default observer(function BillingPage() {
                 </>
               ) : (
                 <Pressable
-                  onPress={() => handleCheckout('basic', 1)}
+                  onPress={() => handleCheckout('basic', 1, { entry: 'billing_basic' })}
                   disabled={isCheckoutLoading}
                   className="w-full items-center justify-center py-3 rounded-md border border-border bg-background active:bg-muted"
                 >
@@ -1476,11 +1567,11 @@ export default observer(function BillingPage() {
               {trialEligible && !hasStripeSubscription && !trialSeatLimitReached ? (
                 <>
                   <StartTrialButton
-                    onPress={() => handleCheckout('business', businessSeats, { trial: true })}
+                    onPress={() => handleCheckout('business', businessSeats, { trial: true, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                   />
                   <Pressable
-                    onPress={() => handleCheckout('business', businessSeats, { trial: false })}
+                    onPress={() => handleCheckout('business', businessSeats, { trial: false, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                     accessibilityRole="button"
                     accessibilityLabel="Pay for Business now, without the trial"
@@ -1498,7 +1589,7 @@ export default observer(function BillingPage() {
                       the paid upgrade is the only action, and the hint says why
                       the trial button is missing (SHO-692). */}
                   <Pressable
-                    onPress={() => handleCheckout('business', businessSeats)}
+                    onPress={() => handleCheckout('business', businessSeats, { entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                     className="w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80"
                   >

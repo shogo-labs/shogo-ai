@@ -74,6 +74,8 @@ import {
 } from "./optimistic-echo"
 import { usePersistedMessageIds } from "./use-persisted-message-ids"
 import { usageLimitNoticeFor } from "./usage-limit-notice"
+import { trialCta } from "@/lib/intro-offer-cta"
+import type { IntroOffer } from "@shogo/shared-app/intro-offer"
 import { useAuthOptional, getAuthUserSnapshot } from "../../contexts/auth"
 import AsyncStorage from "@react-native-async-storage/async-storage"
 import { setStorageItem } from '@/lib/storage'
@@ -1418,6 +1420,19 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const trialEligible = Boolean(
     (billingData ? (billingData as any).trialEligible : (ownBillingData as any).trialEligible),
   )
+  // The checkout that replaces the trial here, priced and eligibility-checked
+  // by the server (SHO-727): India's ₹99 INR first month, where UPI is a payment
+  // method. Null for most visitors, and then every CTA below is today's trial.
+  const introOffer = (billingData
+    ? (billingData as any).introOffer
+    : ownBillingData.introOffer) as IntroOffer | null | undefined
+  const checkoutCta = trialCta({
+    introOffer,
+    trialEligible,
+    hasStripeSubscription: hasActiveSubscription,
+    platform: Platform.OS,
+  })
+  const introCta = checkoutCta.kind === "intro" ? checkoutCta : null
   // Signup promo credit (SHO-614): while the email is unverified, part of the
   // credit is waiting behind it, and that is the free way out of a cap.
   const promoCredit = (billingData ? (billingData as any).promoCredit : (ownBillingData as any).promoCredit) as
@@ -1447,9 +1462,17 @@ const ChatPanelContent = observer(function ChatPanelContent({
     router.push("/(app)/billing" as any)
   }, [router])
 
+  // The trial CTA, wherever it appears in the chat. Where the trial is not a
+  // checkout a local buyer can complete, the server's offer replaces it (SHO-727)
+  // and `entry` carries this CTA into the session, so the report can tell which
+  // entry point converted.
   const handleStartTrialClick = useCallback(() => {
-    router.push("/(app)/billing?trial=business" as any)
-  }, [router])
+    router.push(
+      (introCta
+        ? `/(app)/billing?offer=${introCta.offer}&entry=chat_usage_notice`
+        : "/(app)/billing?trial=business") as any,
+    )
+  }, [router, introCta])
 
   // A refused session is only actionable as a sign-in. Handing it to the auth
   // provider — whose cleared user is what makes the app shell route a
@@ -4686,6 +4709,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         stoppedTurn: usageLimitNotice,
         currentSessionId,
         trialEligible,
+        introCta,
         promoPendingUsd,
         emailVerified: promoEmailVerified,
       }),
@@ -4695,6 +4719,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       usageLimitNotice,
       currentSessionId,
       trialEligible,
+      introCta,
       promoPendingUsd,
       promoEmailVerified,
     ],
@@ -4998,21 +5023,26 @@ const ChatPanelContent = observer(function ChatPanelContent({
 
   const handleTrialOfferStart = useCallback(() => {
     if (!trialOffer) return
-    const withTrial = trialOfferOffersTrial(trialOffer, trialEligible)
+    // An intro offer is a charge, not a trial (SHO-727): the event says so, and
+    // the card opens the offer's own checkout rather than `?trial=`.
+    const withTrial = !introCta && trialOfferOffersTrial(trialOffer, trialEligible)
     trackEvent(getPostHogSnapshot(), EVENTS.TRIAL_OFFER_CLICKED, {
       plan: trialOffer.plan,
       trial: withTrial,
+      ...(introCta ? { offer: introCta.offer } : {}),
     })
     clearTrialOfferEverywhere()
     router.push({
       pathname: "/(app)/billing",
-      params: trialOffer.offer
-        ? { checkout: trialOffer.plan, offer: trialOffer.offer }
-        : withTrial
-          ? { trial: trialOffer.plan }
-          : { checkout: trialOffer.plan },
+      params: introCta
+        ? { offer: introCta.offer, entry: "trial_offer_card" }
+        : trialOffer.offer
+          ? { checkout: trialOffer.plan, offer: trialOffer.offer }
+          : withTrial
+            ? { trial: trialOffer.plan }
+            : { checkout: trialOffer.plan },
     } as any)
-  }, [trialOffer, trialEligible, clearTrialOfferEverywhere, router])
+  }, [trialOffer, trialEligible, introCta, clearTrialOfferEverywhere, router])
 
   const handleTrialOfferDismiss = useCallback(() => {
     if (!trialOffer) return
@@ -11271,25 +11301,23 @@ const ChatPanelContent = observer(function ChatPanelContent({
         <View className="flex-row gap-1.5">
           <Pressable
             onPress={
-              usageLimitView.primaryLabel === "Start free trial"
+              usageLimitView.primaryAction === "trial"
                 ? handleStartTrialClick
-                : usageLimitView.primaryLabel === "Verify email"
+                : usageLimitView.primaryAction === "verify"
                   ? handleVerifyEmailClick
-                  : usageLimitView.primaryLabel === "Contact support"
+                  : usageLimitView.primaryAction === "support"
                     ? () => handleContactSupportClick(usageLimitView.title)
                     : handleUpgradeClick
             }
             accessibilityRole="button"
             accessibilityLabel={
-              usageLimitView.primaryLabel === "Start free trial"
-                ? "Start the 7-day free Business trial"
-                : usageLimitView.primaryLabel === "Upgrade"
-                  ? "Upgrade plan"
-                  : usageLimitView.primaryLabel === "Verify email"
-                    ? "Verify your email"
-                    : usageLimitView.primaryLabel === "Contact support"
-                      ? "Contact support"
-                      : "Open billing settings"
+              usageLimitView.primaryAction === "trial"
+                ? `Start checkout: ${usageLimitView.primaryLabel}`
+                : usageLimitView.primaryAction === "verify"
+                  ? "Verify your email"
+                  : usageLimitView.primaryAction === "support"
+                    ? "Contact support"
+                    : "Open billing settings"
             }
             className="shrink-0 rounded-md border border-orange-400/30 px-2 py-1"
           >
@@ -11870,7 +11898,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
                         <TrialOfferCard
                           plan={trialOffer.plan}
                           offer={trialOffer.offer}
-                          trial={trialOfferOffersTrial(trialOffer, trialEligible)}
+                          trial={!introCta && trialOfferOffersTrial(trialOffer, trialEligible)}
+                          introCta={introCta}
                           onStart={handleTrialOfferStart}
                           onDismiss={handleTrialOfferDismiss}
                         />

@@ -76,6 +76,27 @@ describe('TrialOfferCard', () => {
     expect(onStart).toHaveBeenCalledTimes(1)
   })
 
+  test('an Indian visitor gets the ₹99 offer from the server, never a trial', () => {
+    renderCard({
+      plan: 'basic',
+      trial: true,
+      introCta: {
+        kind: 'intro',
+        offer: 'india_intro',
+        label: 'Get Basic for ₹99',
+        action: 'get Basic for ₹99',
+        sub: '₹99 first month, then ₹699/mo. Pay with UPI or card. Cancel anytime.',
+        keepGoing: 'Get Basic for ₹99 for your first month (then ₹699/mo), pay with UPI or card, to keep going now.',
+        renewalNote: 'then ₹699/mo · pay with UPI',
+        disclosure: '₹99/mo for your first month, then ₹699/mo.',
+      },
+    })
+    expect(screen.queryByText(/free trial/i)).toBeNull()
+    expect(screen.getByText(/₹99 first month, then ₹699\/mo/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Get Basic for ₹99' }))
+    expect(onStart).toHaveBeenCalledTimes(1)
+  })
+
   test('names Basic when that is the plan on offer', () => {
     renderCard({ plan: 'basic' })
     expect(screen.getByText(/7-day free trial of Basic/)).toBeTruthy()

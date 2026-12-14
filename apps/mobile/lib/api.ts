@@ -434,6 +434,12 @@ export interface CheckoutParams {
    * monthly/one seat and owns the price and currency.
    */
   offer?: 'basic_intro' | 'india_intro'
+  /**
+   * Which CTA opened this checkout (SHO-727), so the session records it and the
+   * offer report can split opens and payments by entry point. Whitelisted
+   * server-side; an unknown value is dropped rather than rejected.
+   */
+  entry?: 'billing_basic' | 'billing_deeplink' | 'chat_usage_notice' | 'trial_offer_card' | 'sidebar'
 }
 
 /**
