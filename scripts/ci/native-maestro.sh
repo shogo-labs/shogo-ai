@@ -63,38 +63,11 @@ capture_failure() {
   fi
 }
 
-# Put the device back to "never signed in" between runs (SHO-728).
-#
-# The flow starts with `launchApp: clearState: true`, but Maestro's clearState
-# is Android-only: on iOS it is ignored, and even an uninstall would not help,
-# because the session cookie lives in the keychain (`expo-secure-store`), which
-# outlives the app. So the first mode signed in, its sign-out step was skipped
-# (an iOS phone layout has no profile rail), and the second mode relaunched into
-# a signed-in app and failed the flow's own "Log in or sign up with email is
-# visible" assertion — run 49309233912, where light passed in 7m58s and dark
-# never reached sign-in. `simctl keychain reset` is the only way to clear it
-# (Xcode 14+). Android keeps clearState, which clears the app's data for real.
-reset_session() {
-  if [ "$PLATFORM" = ios ]; then
-    xcrun simctl terminate booted "$APP_ID" >/dev/null 2>&1 || true
-    if ! xcrun simctl keychain booted reset; then
-      echo "::error::could not reset the simulator keychain; the next run would start signed in"
-      return 1
-    fi
-  else
-    adb shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
-  fi
-}
-
 quiet_system_dialogs
 status=0
 for mode in light dark; do
   appearance "$mode"
   echo "::group::maestro ($PLATFORM, $mode)"
-  if ! reset_session; then
-    status=1
-    continue
-  fi
   # `takeScreenshot` writes into Maestro's own output directory, not the CWD:
   # without this flag the images land under `~/.maestro/tests/<session>/<flow>/`
   # and the artifact ships JUnit XML only (run 49283101091's Android lane went
@@ -107,9 +80,11 @@ for mode in light dark; do
     # regression fails both attempts, so this cannot hide one.
     echo "::warning::maestro ($PLATFORM, $mode) failed; clearing system dialogs and retrying once"
     quiet_system_dialogs
-    # A retry has to start from a signed-out device too: the first attempt may
-    # have signed in and died later, and the flow opens on the login screen.
-    reset_session || true
+    if [ "$PLATFORM" = android ]; then
+      adb shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
+    else
+      xcrun simctl terminate booted "$APP_ID" >/dev/null 2>&1 || true
+    fi
     sleep 5
     if ! run_flow "$mode"; then
       status=1

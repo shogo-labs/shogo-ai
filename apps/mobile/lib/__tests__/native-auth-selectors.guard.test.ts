@@ -69,4 +69,38 @@ describe('native auth smoke selectors (SHO-728)', () => {
     expect(src).toContain('testID?: string')
     expect(src).toContain('testID={testID}')
   })
+
+  /**
+   * `clearState` is Android-only. iOS keeps the SecureStore cookie in the
+   * keychain, which outlives even an uninstall, so a launch that expects a
+   * signed-out start has to say `clearKeychain` — otherwise the second
+   * appearance in `native-maestro.sh` resumes the first one's session and the
+   * flow's own "Log in or sign up with email" assertion fails against home
+   * (run 49309233912). The cold relaunch that proves the session sticks must
+   * not clear it, or the flow would prove nothing.
+   */
+  test('launches that expect a signed-out start clear the keychain', () => {
+    const smoke = readFileSync(resolve(root, '.maestro', 'smoke.yaml'), 'utf8')
+    const signedIn = readFileSync(resolve(root, '.maestro', 'signed-in.yaml'), 'utf8')
+
+    expect(launchAppKeys(smoke)).toContain('clearState: true')
+    expect(launchAppKeys(smoke)).toContain('clearKeychain: true')
+    // The cold relaunch proves the session survived: it must not reset anything.
+    expect(launchAppKeys(signedIn)).toEqual([])
+  })
 })
+
+/** The first `launchApp:` block's keys, comments stripped. */
+function launchAppKeys(yaml: string): string[] {
+  const lines = yaml.split('\n')
+  const start = lines.findIndex((line) => /^- launchApp:?$/.test(line.trim()))
+  if (start === -1) return []
+
+  const block: string[] = []
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim().startsWith('- ')) break
+    const code = line.trim()
+    if (code && !code.startsWith('#')) block.push(code)
+  }
+  return block
+}

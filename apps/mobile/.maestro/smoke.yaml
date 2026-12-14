@@ -13,6 +13,14 @@ name: native-smoke
 ---
 - launchApp:
     clearState: true
+    # `clearState` is Android-only: on iOS it is ignored, so the session — a
+    # cookie `expo-secure-store` keeps in the keychain — survived the previous
+    # appearance and this flow's own "Log in or sign up with email" assertion
+    # failed against a signed-in home (run 49309233912, dark mode). The keychain
+    # outlives even an uninstall, so it has to be cleared explicitly. Every
+    # launch that expects a signed-out start gets this; the relaunch that proves
+    # the session sticks (`signed-in.yaml`) must not.
+    clearKeychain: true
 # CallKeep may ask Android for permission to show incoming huddles on the call
 # screen. Dismiss that optional system dialog so the smoke flow can reach the
 # sign-in screen; this conditional is a no-op when the dialog is not shown.
