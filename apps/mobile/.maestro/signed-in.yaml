@@ -32,7 +32,9 @@ name: native-smoke-signed-in
 # 2. An authed write. The composer posts with the session cookie; without it the
 # message never reaches the server and never comes back.
 # The composer's TextInput is reported invisible to uiautomator on Android (the
-# "Message" placeholder is drawn separately), so tap the visible label.
+# "Message" placeholder is drawn separately), so tap the visible label — it is
+# only there while the composer is empty, which is also how the send below is
+# proven: the placeholder is back only once the send consumed the text.
 - tapOn:
     text: "Message"
 - inputText: ${MESSAGE}
@@ -40,6 +42,9 @@ name: native-smoke-signed-in
 - hideKeyboard
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-06-message-typed
 - tapOn: "Send message"
+- extendedWaitUntil:
+    visible: "Message"
+    timeout: 60000
 - extendedWaitUntil:
     visible: ${MESSAGE}
     timeout: 60000

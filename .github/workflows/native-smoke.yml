@@ -29,6 +29,9 @@ on:
     paths:
       - 'patches/**'
       - 'apps/mobile/package.json'
+      # A dependency can move under us through the lockfile alone (SEC-7 was
+      # exactly that class of upgrade), so a lock-only change runs the lanes too.
+      - 'bun.lock'
       - 'apps/mobile/app.json'
       - 'apps/mobile/plugins/**'
       - 'apps/mobile/lib/auth-client.ts'

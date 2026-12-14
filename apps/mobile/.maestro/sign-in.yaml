@@ -20,9 +20,8 @@ name: native-smoke-sign-in
       id: "home-composer-input|project-composer-input"
     timeout: 90000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-03-home
-- tapOn:
-    text: "Message"
-- inputText: "native smoke"
-- assertVisible: "native smoke"
-- hideKeyboard
-- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-04-composer
+# Signing in ends here. Typing into the composer belongs to `signed-in.yaml`:
+# it taps the "Message" placeholder to focus the field, and once text is in
+# there the placeholder is gone — doing it twice made the second tap find
+# nothing (run 49270909186).
+
