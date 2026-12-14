@@ -58,6 +58,12 @@ permissions:
 env:
   STAGING_API_URL: https://studio.staging.shogo.ai
   MAESTRO_VERSION: cli-2.10.0
+  # Maestro builds and installs its XCUITest runner on a cold macOS runner before
+  # the first flow runs. The default driver-startup timeout (120 s) is what run
+  # 49276767585 died on — `LocalXCTestInstaller$IOSDriverTimeoutException: iOS
+  # driver not ready in time` — and then `Device became unreachable during
+  # setPermissions` on the retry. The build above passed; only the driver was late.
+  MAESTRO_DRIVER_STARTUP_TIMEOUT: '600000'
 
 jobs:
   android:

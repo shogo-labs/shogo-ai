@@ -35,6 +35,12 @@ name: native-smoke-signed-in
 - extendedWaitUntil:
     notVisible: "Log in or sign up with email"
     timeout: 60000
+# The call-screen permission dialog ("Allow Shogo to manage calls") can appear
+# right after the session establishes. While it is up uiautomator reports the
+# app's own nodes as invisible, so it has to go before anything is asserted on
+# home — run 49276767585 failed the composer wait with the dialog covering a
+# screen that had, in fact, loaded.
+- runFlow: dismiss-call-permission.yaml
 - extendedWaitUntil:
     visible:
       id: "home-composer-input|project-composer-input"
@@ -60,6 +66,7 @@ name: native-smoke-signed-in
 - extendedWaitUntil:
     notVisible: "Log in or sign up with email"
     timeout: 60000
+- runFlow: dismiss-call-permission.yaml
 - extendedWaitUntil:
     visible:
       id: "home-composer-input|project-composer-input"

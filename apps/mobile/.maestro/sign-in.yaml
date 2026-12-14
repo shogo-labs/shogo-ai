@@ -15,6 +15,9 @@ name: native-smoke-sign-in
 - inputText: ${PASSWORD}
 - hideKeyboard
 - tapOn: "Sign In"
+# The call-screen prompt arrives just after the session does; dismiss it first,
+# or the composer wait below runs against a dialog-covered screen.
+- runFlow: dismiss-call-permission.yaml
 - extendedWaitUntil:
     visible:
       id: "home-composer-input|project-composer-input"
