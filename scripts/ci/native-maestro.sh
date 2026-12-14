@@ -32,8 +32,12 @@ status=0
 for mode in light dark; do
   appearance "$mode"
   echo "::group::maestro ($PLATFORM, $mode)"
-  # takeScreenshot writes relative to the working directory.
+  # `takeScreenshot` writes into Maestro's own output directory, not the CWD:
+  # without this flag the images land under `~/.maestro/tests/<session>/<flow>/`
+  # and the artifact ships JUnit XML only (run 49283101091's Android lane went
+  # green with no step screenshots in it).
   if ! (cd "$OUT" && maestro test \
+    --test-output-dir "$OUT/run-$PLATFORM-$mode" \
     --format junit --output "$OUT/$PLATFORM-$mode.xml" \
     --debug-output "$OUT/debug-$PLATFORM-$mode" \
     -e APP_ID="$APP_ID" \
@@ -51,14 +55,18 @@ for mode in light dark; do
       adb exec-out screencap -p > "$OUT/$PLATFORM-$mode-failure.png" || true
     fi
   fi
+  # Belt and braces: whatever still went to the default location comes along.
+  if [ -d "$HOME/.maestro/tests" ]; then
+    find "$HOME/.maestro/tests" -name '*.png' -newer "$FLOW" \
+      -exec cp {} "$OUT/" \; 2>/dev/null || true
+  fi
   echo "::endgroup::"
 done
 
-# The upload step used to ship a 762-byte artifact because `takeScreenshot`
-# wrote its PNGs next to the FLOW (the CWD Maestro resolves them against) and
-# only the JUnit XML landed in $OUT. Copy anything left behind, and fail loudly
-# when there are no images at all — a screenshot report with none of the steps
-# in it is not evidence the flow ran.
+# The upload step used to ship a 762-byte artifact because the PNGs went
+# somewhere other than $OUT and only the JUnit XML was collected. Copy anything
+# left next to the flows, then fail loudly when there are no step images at all
+# — a screenshot report with none of the steps in it is not evidence the flow ran.
 if [ -d "$ROOT/apps/mobile/.maestro" ]; then
   find "$ROOT/apps/mobile/.maestro" -maxdepth 1 -name '*.png' \
     -exec cp {} "$OUT/" \; 2>/dev/null || true
