@@ -274,7 +274,7 @@ import {
   useNativeComposerDockLift,
   useNativeComposerDockPad,
 } from "../../lib/use-native-composer-keyboard"
-import { authClient } from "../../lib/auth-client"
+import { authClient, nativeSessionCookie } from "../../lib/auth-client"
 import { chatSessionEvents } from "../../lib/chat-session-events"
 import { useActiveInstance } from "../../contexts/active-instance"
 import { ChatHeader } from "./ChatHeader"
@@ -1500,7 +1500,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const nativeHeaders = useMemo(() => {
     if (Platform.OS === "web") return undefined
     return (): Record<string, string> => {
-      const cookie = authClient.getCookie()
+      const cookie = nativeSessionCookie()
       return cookie ? { Cookie: cookie } : {}
     }
   }, [])
@@ -6244,7 +6244,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       workspaceId: chatWorkspaceId,
       apiBaseUrl: API_URL!,
       platform: Platform.OS,
-      getCookie: () => authClient.getCookie(),
+      getCookie: nativeSessionCookie,
       chatSessionId: currentSessionId,
     })
     if (req) {
@@ -6313,7 +6313,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
       projectId,
       apiBaseUrl: API_URL!,
       platform: Platform.OS,
-      getCookie: () => authClient.getCookie(),
+      getCookie: nativeSessionCookie,
       fetchFn: expoFetch || undefined,
     })
     return () => {

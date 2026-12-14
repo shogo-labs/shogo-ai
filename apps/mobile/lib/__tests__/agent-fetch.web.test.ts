@@ -20,6 +20,7 @@ mock.module("react-native", () =>
 
 mock.module(resolve(import.meta.dir, "../auth-client"), () => ({
   authClient: { getCookie: () => "better-auth.session_token=web-cookie" },
+  nativeSessionCookie: () => "better-auth.session_token=web-cookie",
 }))
 
 const { authedCredentials, authedFetchInit, nativeAuthHeaders } =

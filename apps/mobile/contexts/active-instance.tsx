@@ -52,8 +52,8 @@ function getStorage(): InstanceStorageAdapter {
  * Web never needs it: the cookie travels as `credentials: 'include'`.
  */
 function nativeAuthCookie(): string | null {
-  const { authClient } = require('../lib/auth-client') as typeof import('../lib/auth-client')
-  return (authClient as { getCookie?: () => string | null }).getCookie?.() ?? null
+  const { nativeSessionCookie } = require('../lib/auth-client') as typeof import('../lib/auth-client')
+  return nativeSessionCookie()
 }
 
 function useFetchOptions(): RequestInit {

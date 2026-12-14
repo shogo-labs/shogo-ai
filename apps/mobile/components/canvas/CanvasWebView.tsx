@@ -17,7 +17,7 @@ import { withAlpha } from '../../lib/accent-themes'
 import type { CanvasThemeVariant } from './canvas-themes'
 import { canvasDocumentUrl } from '../../lib/preview-gate'
 import { agentFetch } from '../../lib/agent-fetch'
-import { authClient } from '../../lib/auth-client'
+import { nativeSessionCookie } from '../../lib/auth-client'
 import { Spinner } from '@/components/ui/spinner'
 
 interface CanvasCapabilities {
@@ -418,7 +418,7 @@ function CanvasNativeWebView({ url, agentUrl, themeMessage, onCanvasError, onCan
   const [updateAvailable, setUpdateAvailable] = useState(false)
 
   const nativeCookie = useMemo(
-    () => (Platform.OS !== 'web' ? (authClient as { getCookie?: () => string }).getCookie?.() : undefined),
+    () => (Platform.OS !== 'web' ? (nativeSessionCookie() ?? undefined) : undefined),
     [url],
   )
   const webViewSource = useMemo(() => {

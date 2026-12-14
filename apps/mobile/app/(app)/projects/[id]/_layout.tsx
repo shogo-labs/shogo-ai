@@ -58,7 +58,7 @@ import { getPlanDisplayName } from "../../../../lib/billing-config";
 import { parseMessageOrigin } from "../../../../lib/chat-send-body";
 import { useAuth } from "../../../../contexts/auth";
 import { useDomainHttp } from "../../../../contexts/domain";
-import { authClient } from "../../../../lib/auth-client";
+import { nativeSessionCookie } from "../../../../lib/auth-client";
 import { API_URL, api, type RemoteHostStatus } from "../../../../lib/api";
 import { openWebAppSession } from "../../../../lib/openWebAppSession";
 import { useWorkspaceBudgetToast } from "../../../../components/project/WorkspaceBudgetNotice";
@@ -1079,7 +1079,7 @@ export default observer(function ProjectLayout() {
   const nativeHeaders = useMemo(() => {
     if (Platform.OS === "web") return undefined;
     return (): Record<string, string> => {
-      const cookie = (authClient as any).getCookie();
+      const cookie = nativeSessionCookie();
       return cookie ? { Cookie: cookie } : {};
     };
   }, []);

@@ -10,7 +10,7 @@ import { Platform } from 'react-native'
 import { useWorkspaceCollection } from '../contexts/domain'
 import { API_URL, createHttpClient } from './api'
 import { workspaceHttp } from './workspace-http'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import { usePlatformConfig } from './platform-config'
 import { localFilePart } from './upload-part'
 import { useFirstPaint } from './first-paint'
@@ -315,8 +315,7 @@ export async function uploadMeetingAudio(
 }
 
 function nativeAuthCookie(): string | null {
-  const getCookie = (authClient as { getCookie?: () => string | null }).getCookie
-  return typeof getCookie === 'function' ? getCookie() || null : null
+  return nativeSessionCookie()
 }
 
 /** Link recipients open in a browser; native builds point at the web app. */

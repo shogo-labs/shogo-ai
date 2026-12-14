@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useState } from "react"
 import { Platform, type ImageURISource } from "react-native"
-import { authClient } from "./auth-client"
+import { nativeSessionCookie } from "./auth-client"
 import { agentFetch } from "./agent-fetch"
 import { createAgentImageSource as createCoreAgentImageSource } from "./agent-image-source-core"
 
@@ -24,7 +24,7 @@ export function getAgentImageSource(uri: string): ImageURISource {
   return createAgentImageSource(
     uri,
     Platform.OS,
-    (authClient as any).getCookie?.(),
+    nativeSessionCookie(),
   )
 }
 
@@ -340,7 +340,7 @@ async function loadOnNative(uri: string): Promise<string> {
   // there, so nothing goes over the network.
   const existing = await getInfoAsync(target).catch(() => null)
   if (existing?.exists) return target
-  const cookie = (authClient as any).getCookie?.()
+  const cookie = nativeSessionCookie()
   const result = await downloadAsync(
     uri,
     target,
