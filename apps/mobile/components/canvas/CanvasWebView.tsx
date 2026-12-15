@@ -19,6 +19,9 @@ import { canvasDocumentUrl } from '../../lib/preview-gate'
 import { agentFetch } from '../../lib/agent-fetch'
 import { nativeSessionCookie } from '../../lib/auth-client'
 import { Spinner } from '@/components/ui/spinner'
+import { usePostHogSafe } from '../../contexts/posthog'
+import { trackEvent } from '../../lib/analytics'
+import { buildTelemetry } from '../../lib/build-telemetry'
 
 interface CanvasCapabilities {
   supportsTheme: boolean
@@ -55,6 +58,8 @@ interface CanvasWebViewProps {
   onCanvasCapabilities?: (caps: CanvasCapabilities) => void
   /** Incremented externally to force the iframe to reload. */
   refreshKey?: number
+  /** The project being previewed, for `build_succeeded` / `build_failed`. */
+  projectId?: string | null
 }
 
 function postCanvasError(
@@ -83,7 +88,26 @@ function postCanvasError(
 // CanvasWebView — public component
 // ---------------------------------------------------------------------------
 
-export function CanvasWebView({ agentUrl, canvasBaseUrl, previewUrl, onCanvasError, onCanvasCapabilities, refreshKey }: CanvasWebViewProps) {
+export function CanvasWebView({ agentUrl, canvasBaseUrl, previewUrl, onCanvasError, onCanvasCapabilities, refreshKey, projectId }: CanvasWebViewProps) {
+  const posthog = usePostHogSafe()
+
+  const handleBuildSucceeded = useCallback(() => {
+    if (!projectId) return
+    const build = buildTelemetry.succeeded(projectId)
+    if (build) trackEvent(posthog, build.event, build.properties)
+  }, [posthog, projectId])
+
+  const handleCanvasError = useCallback(
+    (phase: 'compile' | 'runtime', error: string, context?: CanvasErrorContext) => {
+      if (projectId) {
+        const build = buildTelemetry.failed(projectId, phase, error)
+        if (build) trackEvent(posthog, build.event, build.properties)
+      }
+      onCanvasError?.(phase, error, context)
+    },
+    [onCanvasError, posthog, projectId],
+  )
+
   const canvasUrl = canvasDocumentUrl({
     canvasBaseUrl,
     agentUrl,
@@ -113,10 +137,10 @@ export function CanvasWebView({ agentUrl, canvasBaseUrl, previewUrl, onCanvasErr
   }
 
   if (Platform.OS === 'web') {
-    return <CanvasIframe key={refreshKey} url={canvasUrl} agentUrl={agentUrl} themeMessage={themeMessage} onCanvasError={onCanvasError} onCanvasCapabilities={onCanvasCapabilities} />
+    return <CanvasIframe key={refreshKey} url={canvasUrl} agentUrl={agentUrl} themeMessage={themeMessage} onCanvasError={handleCanvasError} onCanvasCapabilities={onCanvasCapabilities} onBuildSucceeded={handleBuildSucceeded} />
   }
 
-  return <CanvasNativeWebView key={refreshKey} url={canvasUrl} agentUrl={agentUrl} themeMessage={themeMessage} onCanvasError={onCanvasError} onCanvasCapabilities={onCanvasCapabilities} />
+  return <CanvasNativeWebView key={refreshKey} url={canvasUrl} agentUrl={agentUrl} themeMessage={themeMessage} onCanvasError={handleCanvasError} onCanvasCapabilities={onCanvasCapabilities} onBuildSucceeded={handleBuildSucceeded} />
 }
 
 // ---------------------------------------------------------------------------
@@ -162,9 +186,11 @@ interface BridgeProps {
     context?: CanvasErrorContext,
   ) => void
   onCanvasCapabilities?: (caps: CanvasCapabilities) => void
+  /** A rebuild produced new output (`canvas-update-available`). */
+  onBuildSucceeded?: () => void
 }
 
-function CanvasIframe({ url, agentUrl, themeMessage, onCanvasError, onCanvasCapabilities }: BridgeProps) {
+function CanvasIframe({ url, agentUrl, themeMessage, onCanvasError, onCanvasCapabilities, onBuildSucceeded }: BridgeProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const readyRef = useRef(false)
   const [loading, setLoading] = useState(true)
@@ -240,6 +266,7 @@ function CanvasIframe({ url, agentUrl, themeMessage, onCanvasError, onCanvasCapa
         if (themeMessage) sendToIframe(themeMessage)
       } else if (msg.type === 'canvas-update-available') {
         setUpdateAvailable(true)
+        onBuildSucceeded?.()
       } else if (msg.type === 'canvas-capabilities') {
         onCanvasCapabilities?.({ supportsTheme: !!msg.supportsTheme })
       } else if (msg.type === 'canvas-error') {
@@ -265,7 +292,7 @@ function CanvasIframe({ url, agentUrl, themeMessage, onCanvasError, onCanvasCapa
 
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [agentUrl, sendToIframe, themeMessage, onCanvasError, onCanvasCapabilities, clearLoadFallback])
+  }, [agentUrl, sendToIframe, themeMessage, onCanvasError, onCanvasCapabilities, onBuildSucceeded, clearLoadFallback])
 
   const handleRetry = useCallback(() => {
     setError(null)
@@ -407,7 +434,7 @@ export const NATIVE_CANVAS_MESSAGE_BRIDGE = `
 })();
 `
 
-function CanvasNativeWebView({ url, agentUrl, themeMessage, onCanvasError, onCanvasCapabilities }: BridgeProps) {
+function CanvasNativeWebView({ url, agentUrl, themeMessage, onCanvasError, onCanvasCapabilities, onBuildSucceeded }: BridgeProps) {
   const WebView = require('react-native-webview').default
   const webViewRef = useRef<any>(null)
   const readyRef = useRef(false)
@@ -467,6 +494,7 @@ function CanvasNativeWebView({ url, agentUrl, themeMessage, onCanvasError, onCan
         setUpdateAvailable(false)
       } else if (msg.type === 'canvas-update-available') {
         setUpdateAvailable(true)
+        onBuildSucceeded?.()
       } else if (msg.type === 'canvas-capabilities') {
         onCanvasCapabilities?.({ supportsTheme: !!msg.supportsTheme })
       } else if (msg.type === 'canvas-error') {
@@ -490,7 +518,7 @@ function CanvasNativeWebView({ url, agentUrl, themeMessage, onCanvasError, onCan
         )
       }
     } catch {}
-  }, [agentUrl, dismissLoading, onCanvasError, onCanvasCapabilities])
+  }, [agentUrl, dismissLoading, onCanvasError, onCanvasCapabilities, onBuildSucceeded])
 
   const onNativeLoadEnd = useCallback(() => {
     // Canvas-bridge only posts `canvas-ready` when `window.parent !== window`

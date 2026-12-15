@@ -55,9 +55,11 @@ afterEach(() => {
   delete process.env.POSTHOG_HOST
 })
 
+const PROJECT_TURN = { surface: 'project', typed: true, projectId: 'proj-1' } as const
+
 describe('chat_message_sent', () => {
   test('one chat turn reaches PostHog and Loops for the same user and project', async () => {
-    await trackChatMessageEvent('user-1', 'proj-1')
+    await trackChatMessageEvent('user-1', PROJECT_TURN)
 
     expect(captures).toHaveLength(1)
     expect(captures[0].url).toBe('https://ph.example.test/capture/')
@@ -65,26 +67,30 @@ describe('chat_message_sent', () => {
       api_key: 'phc_test_key',
       event: 'chat_message_sent',
       distinct_id: 'user-1',
-      properties: { project_id: 'proj-1', $lib: 'shogo-api' },
+      properties: { surface: 'project', typed: true, project_id: 'proj-1', $lib: 'shogo-api' },
     })
 
     expect(loopsCalls).toEqual([
-      { userId: 'user-1', event: 'chat_message_sent', properties: { project_id: 'proj-1' } },
+      {
+        userId: 'user-1',
+        event: 'chat_message_sent',
+        properties: { surface: 'project', typed: true, project_id: 'proj-1' },
+      },
     ])
   })
 
   test('no PostHog key: Loops still gets the event, PostHog gets nothing', async () => {
     delete process.env.POSTHOG_API_KEY
-    await trackChatMessageEvent('user-1', 'proj-1')
+    await trackChatMessageEvent('user-1', PROJECT_TURN)
 
     expect(captures).toHaveLength(0)
     expect(loopsCalls).toHaveLength(1)
   })
 
   test('a system turn or a missing user sends nothing at all', async () => {
-    await trackChatMessageEvent('system', 'proj-1')
-    await trackChatMessageEvent(null, 'proj-1')
-    await trackChatMessageEvent(undefined, 'proj-1')
+    await trackChatMessageEvent('system', PROJECT_TURN)
+    await trackChatMessageEvent(null, PROJECT_TURN)
+    await trackChatMessageEvent(undefined, PROJECT_TURN)
 
     expect(captures).toHaveLength(0)
     expect(loopsCalls).toHaveLength(0)
@@ -92,10 +98,10 @@ describe('chat_message_sent', () => {
 
   test('a PostHog error or outage never rejects into the chat response', async () => {
     posthogStatus = 500
-    await expect(trackChatMessageEvent('user-1', 'proj-1')).resolves.toBeUndefined()
+    await expect(trackChatMessageEvent('user-1', PROJECT_TURN)).resolves.toBeUndefined()
 
     posthogStatus = 'throw'
-    await expect(trackChatMessageEvent('user-1', 'proj-1')).resolves.toBeUndefined()
+    await expect(trackChatMessageEvent('user-1', PROJECT_TURN)).resolves.toBeUndefined()
 
     // Loops is awaited in the same batch, so a PostHog failure cannot skip it.
     await expect(captureProductEvent('user-1', 'chat_message_sent', { project_id: 'proj-1' })).resolves.toBeUndefined()

@@ -164,3 +164,53 @@ describe('reportTurnConversions', () => {
     expect(names.sort()).toEqual(['Activated', 'Returned'])
   })
 })
+
+describe('PostHog mirrors of the Meta milestones', () => {
+  let posthog: any[] = []
+
+  beforeEach(() => {
+    posthog = []
+    process.env.POSTHOG_API_KEY = 'phc_test'
+    globalThis.fetch = mock(async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      if (String(url).includes('/capture/')) posthog.push(body)
+      else sent.push(body)
+      return new Response('{"events_received":1}', { status: 200 })
+    }) as unknown as typeof fetch
+  })
+
+  afterEach(() => {
+    delete process.env.POSTHOG_API_KEY
+  })
+
+  test('a typed turn that sends Activated and Returned to Meta sends the same two to PostHog', async () => {
+    await reportTurnConversions({ userId: 'user-1', messageOrigin: 'typed', now: at(21 * HOUR) })
+    await settle()
+
+    expect(posthog.map((e) => e.event).sort()).toEqual(['activated', 'returned'])
+    for (const event of posthog) {
+      expect(event.distinct_id).toBe('user-1')
+      // Keyed on the user, so a second escaped send is stored once.
+      expect(event.uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/)
+    }
+  })
+
+  test('an auto turn mirrors nothing, and a claimed milestone is not mirrored again', async () => {
+    await reportTurnConversions({ userId: 'user-1', messageOrigin: 'auto', now: at(MINUTE) })
+    await settle()
+    expect(posthog).toHaveLength(0)
+
+    await reportTurnConversions({ userId: 'user-1', messageOrigin: 'typed', now: at(2 * MINUTE) })
+    await reportTurnConversions({ userId: 'user-1', messageOrigin: 'typed', now: at(3 * MINUTE) })
+    await settle()
+    expect(posthog.map((e) => e.event)).toEqual(['activated'])
+  })
+
+  test('engaged is mirrored on the 5th typed message', async () => {
+    attributionRow!.activatedAt = new Date(SIGNED_UP_AT)
+    attributionRow!.typedMessages24h = 4
+    await reportTurnConversions({ userId: 'user-1', messageOrigin: 'typed', now: at(10 * MINUTE) })
+    await settle()
+    expect(posthog.map((e) => e.event)).toEqual(['engaged'])
+  })
+})

@@ -1037,6 +1037,7 @@ export function workspaceChatRoutes(config: WorkspaceChatRoutesConfig): Hono {
       {
         model: requestedAgentMode,
         userId: auth.userId,
+        surface: 'workspace',
         clientIp: readClientIp(c.req.raw.headers),
         userAgent: c.req.header('user-agent') ?? null,
         // The page this turn came from, for the Meta conversions below

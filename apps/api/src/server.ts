@@ -3555,10 +3555,11 @@ app.get('/api/projects/:projectId/sandbox/url', async (c) => {
 
   // Funnel step between "sent a message" and "came back": the authenticated
   // preview fetch is the moment a user actually sees what was built, so it
-  // stamps `firstPreviewSeenAt` once (SHO-258 §7). Fire-and-forget — never
+  // stamps `firstPreviewSeenAt` once (SHO-258 §7) and sends PostHog
+  // `preview_seen` once per user, project and day. Fire-and-forget — never
   // delay the preview on a metrics write.
   void import('./lib/usage-cap-events')
-    .then(({ recordFirstPreviewSeen }) => recordFirstPreviewSeen(userId))
+    .then(({ recordFirstPreviewSeen }) => recordFirstPreviewSeen(userId, projectId))
     .catch(() => {})
 
   // The canvas iframe must point at the runtime the agent edits, which only

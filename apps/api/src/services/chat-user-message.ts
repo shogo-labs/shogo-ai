@@ -15,6 +15,7 @@
  */
 import { prisma } from '../lib/prisma'
 import { bumpChatSessionActivity } from '../generated/chat-message.hooks'
+import { trackChatMessageEvent, type ChatSurface } from '../lib/product-events'
 
 interface UiPart {
   type?: string
@@ -66,6 +67,24 @@ function reportTurnConversions(
     .catch(() => {})
 }
 
+/**
+ * Everything a newly written turn reports: the Meta conversions above and the
+ * `chat_message_sent` product event. Only a *created* row gets here, so a
+ * retried or reconnected POST of the same message is not counted twice.
+ */
+function reportTurnWritten(
+  options: PersistUserMessageOptions,
+  messageOrigin: MessageOrigin,
+) {
+  reportTurnConversions(options, messageOrigin)
+  if (!options.userId || !options.surface) return
+  void trackChatMessageEvent(options.userId, {
+    surface: options.surface,
+    typed: messageOrigin === 'typed',
+    projectId: options.projectId ?? null,
+  })
+}
+
 /** The message the turn is about: the one the client named, else the last user. */
 function findUserMessage(body: Record<string, unknown>): UiMessage | null {
   const messages = Array.isArray(body.messages) ? (body.messages as UiMessage[]) : []
@@ -115,6 +134,13 @@ export interface PersistUserMessageOptions {
    * reply (SHO-497). The assistant row keeps the model that actually ran.
    */
   model?: string | null
+  /**
+   * Which chat wrote the turn, for `chat_message_sent`. Without it the product
+   * event is not sent (a caller that is not a person's chat).
+   */
+  surface?: ChatSurface
+  /** The project the turn is about, on project chat. */
+  projectId?: string | null
 }
 
 /**
@@ -166,7 +192,7 @@ export async function persistUserMessageForTurn(
     // Same side effect the generated create route's `afterCreate` runs, so the
     // history sidebar and project row still move on a send (SHO-190).
     await bumpChatSessionActivity({ sessionId }, { prisma } as any).catch(() => {})
-    reportTurnConversions(options, messageOrigin)
+    reportTurnWritten(options, messageOrigin)
     return { id, created: true }
   } catch (error: any) {
     // P2002: a concurrent attempt (the same send retried, or a reconnect) won
@@ -203,7 +229,7 @@ async function createWithFreshId(
       select: { id: true },
     })
     await bumpChatSessionActivity({ sessionId }, { prisma } as any).catch(() => {})
-    reportTurnConversions(options, messageOrigin)
+    reportTurnWritten(options, messageOrigin)
     return { id: row.id, created: true }
   } catch (error: any) {
     console.warn(`[ChatUserMessage] USER ROW WRITE FAILED session=${sessionId}:`, error?.message ?? error)
