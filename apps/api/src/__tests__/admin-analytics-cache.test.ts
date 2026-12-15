@@ -52,6 +52,7 @@ const svc = {
   getActivityTimeseries: mock(async (..._: any[]): Promise<any> => []),
   getWorkspaceActivityTable: mock(async (..._: any[]): Promise<any> => ({ workspaces: [] })),
   getUsageLog: mock(async (..._: any[]): Promise<any> => ({ entries: [] })),
+  getTemplateEngagement: mock(async (..._: any[]): Promise<any> => ({ templates: [] })),
 }
 mock.module('../services/analytics.service', () => svc)
 
@@ -109,6 +110,14 @@ describe('admin analytics cache', () => {
 
     expect(svc.getActiveUsersTimeseries).toHaveBeenCalledTimes(1)
     expect(svc.getActivityTimeseries).toHaveBeenCalledTimes(1)
+  })
+
+  test('template engagement is cached per excludeInternal', async () => {
+    await get('/api/admin/analytics/template-engagement')
+    await get('/api/admin/analytics/template-engagement')
+    await get('/api/admin/analytics/template-engagement?excludeInternal=false')
+
+    expect(svc.getTemplateEngagement).toHaveBeenCalledTimes(2)
   })
 
   test('the live usage log is never cached', async () => {
