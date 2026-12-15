@@ -455,6 +455,23 @@ const TASK_WAKE_COALESCE_MS = 2_000
  */
 /** How often an idle session polls tasks mirrored from another project's runtime. */
 const REMOTE_TASK_POLL_MS = 10_000
+/**
+ * How the poll above slows down while the same remote tasks stay running. A
+ * remote task that has run for a quarter of an hour is not about to finish, and
+ * each poll is a call into the other project's runtime (PERF-24: 30k s/day on
+ * 10 s polling). A change in the set of running tasks resets it to the base.
+ */
+export const REMOTE_TASK_POLL_BACKOFF: ReadonlyArray<{ afterMs: number; intervalMs: number }> = [
+  { afterMs: 15 * 60_000, intervalMs: 60_000 },
+  { afterMs: 2 * 60_000, intervalMs: 30_000 },
+]
+
+export function remoteTaskPollInterval(runningForMs: number, baseMs = REMOTE_TASK_POLL_MS): number {
+  for (const step of REMOTE_TASK_POLL_BACKOFF) {
+    if (runningForMs >= step.afterMs) return Math.max(baseMs, step.intervalMs)
+  }
+  return baseMs
+}
 /** How often a running turn refreshes remote tasks so their results can be injected mid-turn. */
 const TURN_REMOTE_REFRESH_MS = 10_000
 /**
@@ -3469,17 +3486,31 @@ export class AgentGateway {
     const reg = this.commandRegistries.get(sessionId)
     const needsPolling = (e: { apiTracked?: boolean }) => !e.apiTracked
     if (!reg || this.remoteTaskPollers.has(sessionId) || !reg.hasRunningRemote(needsPolling)) return
-    const poller = setInterval(() => {
+    let runningKey = reg.runningRemoteKey(needsPolling)
+    let runningSince = Date.now()
+    const schedule = (): void => {
       if (!reg.hasRunningRemote(needsPolling)) {
-        clearInterval(poller)
         this.remoteTaskPollers.delete(sessionId)
         return
       }
-      if (this.turnAbortControllers.has(sessionId)) return
-      void reg.refreshWhere(needsPolling)
-    }, REMOTE_TASK_POLL_MS)
-    ;(poller as any).unref?.()
-    this.remoteTaskPollers.set(sessionId, poller)
+      const key = reg.runningRemoteKey(needsPolling)
+      if (key !== runningKey) {
+        runningKey = key
+        runningSince = Date.now()
+      }
+      const timer = setTimeout(() => {
+        if (!reg.hasRunningRemote(needsPolling)) {
+          this.remoteTaskPollers.delete(sessionId)
+          return
+        }
+        if (this.turnAbortControllers.has(sessionId)) return schedule()
+        // A turn starting refreshes them anyway; only an idle session needs this.
+        void reg.refreshWhere(needsPolling).finally(schedule)
+      }, remoteTaskPollInterval(Date.now() - runningSince))
+      ;(timer as any).unref?.()
+      this.remoteTaskPollers.set(sessionId, timer)
+    }
+    schedule()
   }
 
   /**
