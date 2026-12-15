@@ -24,6 +24,9 @@ poll_interval = Integer(ENV.fetch("TESTFLIGHT_POLL_INTERVAL_SECONDS", "30"))
 timeout_seconds = Integer(ENV.fetch("TESTFLIGHT_PROCESSING_TIMEOUT_SECONDS", "1800"))
 grace_seconds = Integer(ENV.fetch("TESTFLIGHT_GRACE_SECONDS", "900"))
 ipa_path = ENV["TESTFLIGHT_IPA_PATH"].to_s
+# --dry-run reads the app, the build and each group (GET only) and prints what
+# it would assign, so the group logic can be checked against the live account.
+dry_run = ARGV.include?("--dry-run")
 
 info = nil
 if !ipa_path.empty? && File.file?(ipa_path)
@@ -74,32 +77,47 @@ begin
 
   build_id = build.fetch("id")
 
-  # App Store Connect no longer serves GET on the build's `betaGroups`
-  # relationship — it answers 403 FORBIDDEN_ERROR ("The relationship
-  # 'betaGroups' does not allow 'GET_RELATED'. Allowed operations are: CREATE,
-  # DELETE"), which killed every release at this step from v2.5.1 on and, with
-  # it, the App Store review job that needs this one. So there is no way to ask
-  # which groups the build is already in; the answer has to be inferred from the
-  # assign call itself:
+  # App Store Connect has repeatedly changed the shape of this call. Two facts
+  # hold (SHO-733, ios-v2.7.8):
   #
-  #   409 — the build is already in that (external) group.
-  #   422 "Cannot add internal group to a build." — an internal group cannot be
-  #         assigned explicitly because TestFlight adds every build to the
-  #         team's internal groups automatically. Nothing to do.
+  #   * GET on the build's `betaGroups` relationship answers 403
+  #     FORBIDDEN_ERROR ("only CREATE, DELETE"), so there is no way to ask which
+  #     groups the build is already in; a 409 on the assign call means it is in
+  #     that group already.
+  #   * `POST /v1/betaGroups/{id}/relationships/builds` now answers 404 "There
+  #     is no resource of type 'builds' with id …" for a VALID build. The
+  #     endpoint Apple still serves is the mirror:
+  #     `POST /v1/builds/{id}/relationships/betaGroups`.
   #
-  # Anything else still fails the job.
+  # Internal groups (`isInternalGroup: true`) receive every build automatically,
+  # so they are read and skipped — asking to assign one is either refused (422)
+  # or meaningless. A group that cannot be read fails the job.
   group_ids.each do |group_id|
+    group = client.get("/v1/betaGroups/#{group_id}").fetch("data")
+    attributes = group.fetch("attributes", {})
+    name = attributes["name"].to_s
+    label = name.empty? ? "TestFlight group #{group_id}" : "TestFlight group #{group_id} (#{name})"
+
+    if attributes["isInternalGroup"]
+      puts "#{label} is an internal group; build #{build_number} is added to it automatically."
+      next
+    end
+
+    if dry_run
+      puts "Dry run: assign external group #{group_id}#{name.empty? ? '' : " (#{name})"} build #{build_number} " \
+           "via POST /v1/builds/#{build_id}/relationships/betaGroups."
+      next
+    end
+
     begin
       client.post(
-        "/v1/betaGroups/#{group_id}/relationships/builds",
-        { data: [{ type: "builds", id: build_id }] },
+        "/v1/builds/#{build_id}/relationships/betaGroups",
+        { data: [{ type: "betaGroups", id: group_id }] },
       )
-      puts "Assigned build #{build_number} to TestFlight group #{group_id}."
+      puts "Assigned build #{build_number} to #{label}."
     rescue AppStoreConnectError => error
       if error.status == 409
-        puts "Build #{build_number} is already assigned to TestFlight group #{group_id}."
-      elsif error.status == 422 && error.body.include?("internal group")
-        puts "TestFlight group #{group_id} is internal; build #{build_number} is added to it automatically."
+        puts "Build #{build_number} is already assigned to #{label}."
       else
         raise
       end
@@ -108,6 +126,7 @@ begin
 
   summary_lines << "**Processing:** `VALID`"
   summary_lines << "**Groups:** #{group_ids.join(', ')}"
+  summary_lines << "**Dry run:** no group was assigned" if dry_run
 rescue ReleaseConfigError => error
   puts "::error::#{error.message}"
   summary_lines << "**Result:** failed — #{error.message.lines.first.strip}"

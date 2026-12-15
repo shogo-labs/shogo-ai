@@ -58,3 +58,30 @@ live build crashes on launch for every iOS 27 user.
 2. Read the build summary: `DTSDKName` must be `iphoneos26.x`.
 3. Post the TestFlight build number, the IPA `DTSDKName`, and the green
    native-smoke run on the same SHA on the card.
+
+## App Store Connect app id (SHO-733)
+
+`ASC_APP_ID` (the GitHub secret) is stale: the app's real App Store Connect id is
+**`6769701378`** (`Shogo AI`, bundle id `ai.shogo.app`). The release scripts treat
+it as an assertion only — they resolve the app record by bundle id
+(`/v1/apps?filter[bundleId]=ai.shogo.app`) and warn when the secret disagrees, so
+a stale value no longer breaks a release. Update the secret to `6769701378` when
+convenient; a dry run of either script reports the disagreement.
+
+Each release script takes `--dry-run` (GET only): it reads the app, build,
+version, TestFlight groups and review submission and prints what it would do,
+without changing the account. Run it against a live build/version to check the
+state machine before a release.
+
+## TestFlight distribution and resuming a submission (SHO-733)
+
+- `testflight-distribute.rb` reads every configured TestFlight group
+  (`GET /v1/betaGroups/{id}`). An internal group (`isInternalGroup: true`) receives
+  every build automatically and is skipped. External groups are assigned with
+  `POST /v1/builds/{buildId}/relationships/betaGroups`; a `409` there means the
+  build is already in that group and is not an error.
+- `app-store-submit-review.rb` resumes a half-done run: a same-version
+  `READY_FOR_REVIEW` is re-attached to the build if it differs, its open review
+  submission and item are reused, and the submission is submitted.
+- On an App Store Connect `401` the client retries once with a fresh token and
+  logs the request path, duration and token age; a second `401` fails the job.

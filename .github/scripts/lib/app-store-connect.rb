@@ -87,13 +87,43 @@ class AppStoreConnectClient
 
   def token
     if @token.nil? || Time.now - @token_minted_at > TOKEN_REFRESH_SECONDS
-      @token = @token_factory.call
-      @token_minted_at = Time.now
+      mint_token
     end
     @token
   end
 
+  def mint_token
+    @token = @token_factory.call
+    @token_minted_at = Time.now
+  end
+
   def request(request_class, path, body = nil)
+    attempt = 0
+    loop do
+      attempt += 1
+      age_before_request = @token_minted_at ? (Time.now - @token_minted_at).round(2) : nil
+      response, elapsed = perform(request_class, path, body)
+      parsed_body = response.body.to_s.empty? ? {} : JSON.parse(response.body)
+      return parsed_body if response.is_a?(Net::HTTPSuccess)
+
+      status = response.code.to_i
+      if status == 401 && attempt == 1
+        # A token lives 900 s and a release run's requests are seconds apart, so
+        # a 401 here is not a normal expiry (SHO-733: the 2.7.8 submission died
+        # on one). Record path, timing and token age before retrying once with
+        # a fresh token, so a second one can be diagnosed from the job log.
+        puts "::warning::App Store Connect answered HTTP 401 for #{request_class::METHOD} #{path} " \
+             "after #{format('%.2f', elapsed)}s (token minted #{age_before_request ? "#{age_before_request}s" : 'unknown time'} earlier); " \
+             "retrying once with a fresh token."
+        mint_token
+        next
+      end
+
+      raise AppStoreConnectError.new(status, JSON.generate(parsed_body))
+    end
+  end
+
+  def perform(request_class, path, body = nil)
     uri = URI("#{BASE_URL}#{path}")
     request = request_class.new(uri)
     request["Authorization"] = "Bearer #{token}"
@@ -102,13 +132,11 @@ class AppStoreConnectClient
     request["User-Agent"] = @user_agent
     request.body = JSON.generate(body) if body
 
+    started_at = Time.now
     response = Net::HTTP.start(uri.host, uri.port, use_ssl: true) do |http|
       http.request(request)
     end
-    parsed_body = response.body.to_s.empty? ? {} : JSON.parse(response.body)
-    return parsed_body if response.is_a?(Net::HTTPSuccess)
-
-    raise AppStoreConnectError.new(response.code.to_i, JSON.generate(parsed_body))
+    [response, Time.now - started_at]
   end
 end
 
