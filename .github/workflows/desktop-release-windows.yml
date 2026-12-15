@@ -559,7 +559,9 @@ jobs:
             exit 1
           fi
           mkdir -p extracted
-          unzip -q "$PKG" -d extracted
+          # 7-Zip ships on every windows-* image; `unzip` dropped off Git Bash's
+          # PATH in windows-2025-vs2026 20261207 (it was there in 20261111).
+          7z x -y -bd -oextracted "$PKG" > /dev/null
           EXE=$(find extracted -path '*lib/net45/*' -iname 'Shogo.exe' -print -quit)
           if [ -z "$EXE" ]; then
             echo "::error::Shogo.exe not found in $PKG"
