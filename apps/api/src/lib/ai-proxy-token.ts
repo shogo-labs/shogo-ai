@@ -35,7 +35,7 @@ const DEFAULT_EXPIRY_MS = 24 * 60 * 60 * 1000
  * Get the signing secret for proxy tokens.
  * Falls back to BETTER_AUTH_SECRET for convenience in existing deployments.
  */
-function getProxySecret(): string {
+export function getProxySecret(): string {
   const secret =
     process.env.AI_PROXY_SECRET ||
     process.env.BETTER_AUTH_SECRET ||
