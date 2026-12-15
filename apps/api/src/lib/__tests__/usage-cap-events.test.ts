@@ -7,7 +7,7 @@
  * `hit_cap` event. The prisma and Loops layers are faked here — the point is
  * the contract, not the transport.
  */
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
 
 interface UpdateCall { model: 'user' | 'usageWallet'; args: any }
 const updates: UpdateCall[] = []
@@ -143,6 +143,10 @@ describe('firstPreviewSeenAt', () => {
 })
 
 describe('preview_seen', () => {
+  // The opens below carry their own `now`; pinned so the suite never reads the real date.
+  beforeAll(() => setSystemTime(new Date('2026-12-15T12:00:00Z')))
+  afterAll(() => setSystemTime())
+
   const realFetch = globalThis.fetch
   let captured: any[] = []
 

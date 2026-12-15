@@ -6,7 +6,7 @@
  * PostHog-only helper the preview / publish / milestone events go through.
  * PostHog is faked at `fetch`, Loops at its module.
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
 
 const loops: Array<{ userId: string; name: string; props: any }> = []
 mock.module('../../services/loops.service', () => ({
@@ -24,6 +24,11 @@ const {
   trackChatMessageEvent,
   trackReturnVisit,
 } = await import('../product-events')
+
+// Every assertion passes its own `now`; the clock is pinned so nothing can
+// drift with the real date.
+beforeAll(() => setSystemTime(new Date('2026-12-15T12:00:00Z')))
+afterAll(() => setSystemTime())
 
 const realFetch = globalThis.fetch
 let captured: any[] = []
