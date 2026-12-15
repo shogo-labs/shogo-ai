@@ -31,17 +31,6 @@ on:
   schedule:
     - cron: '30 5 * * *'
   workflow_dispatch:
-    inputs:
-      # THROWAWAY PROOF (SHO-730): force a different Xcode major / runner to
-      # watch the cold-launch check go red on the iOS 27 trap. Remove before merge.
-      xcode_major:
-        description: 'THROWAWAY proof override — Xcode major to select (remove before merge)'
-        required: false
-        default: ''
-      ios_runner:
-        description: 'THROWAWAY proof override — iOS lane runner label (remove before merge)'
-        required: false
-        default: ''
   pull_request:
     paths:
       - 'patches/**'
@@ -230,8 +219,7 @@ jobs:
     # Both lanes on the same path-filtered PRs (SHO-728). The nightly iOS lane
     # had been red since Nov 13 with nobody watching; running it on mobile
     # auth/dependency PRs is what makes that visible while it still matters.
-    # THROWAWAY PROOF (SHO-730): `|| 'macos-latest'` goes back to plain macos-latest.
-    runs-on: ${{ inputs.ios_runner || 'macos-latest' }}
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -243,9 +231,6 @@ jobs:
         # this lane ran Xcode 26, so it was green on a binary that trapped at
         # launch on iOS 27.
         id: xcode
-        env:
-          # THROWAWAY PROOF (SHO-730): remove with the workflow_dispatch inputs.
-          RELEASE_XCODE_MAJOR: ${{ inputs.xcode_major }}
         run: bash scripts/ci/select-release-xcode.sh
 
       - name: Setup Bun
