@@ -1126,8 +1126,9 @@ jobs:
 
       - name: Wait for Apple processing and assign TestFlight groups
         # Uploading the IPA only starts Apple's asynchronous processing. Once
-        # the build is VALID, make it visible to the configured internal and
-        # external tester groups through the App Store Connect API.
+        # the build is VALID, assign the configured external tester groups
+        # through the App Store Connect API; internal groups get every build
+        # automatically and are skipped (SHO-733).
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
