@@ -420,11 +420,14 @@ jobs:
   # ===========================================================================
   build:
     name: iOS Build (xcodebuild)
-    # `macos-latest` (macOS 26) tops out at Xcode 26.1.1 / iOS SDK 26.5, so the
-    # Xcode 27 gate below failed on every tag from v2.7.2 through v2.7.6 and no
-    # iOS build was produced at all. The `xcode-27` image is macOS 27 with
-    # Xcode 27.1 (iOS 27.0-27.2 SDKs) preinstalled.
-    runs-on: xcode-27
+    # The release is built with the newest Xcode 26.x on `macos-latest` (SHO-730).
+    # 2.7.6 and 2.7.7 were built on the `xcode-27` runner with the iOS 27 SDK
+    # without the UIScene lifecycle, and trap at launch on iOS 27 in UIKit's
+    # _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption. The toolchain
+    # is chosen by scripts/ci/select-release-xcode.sh — the same script the
+    # native smoke lane runs — and the IPA's DTSDKName/DTXcode are asserted
+    # against it after export.
+    runs-on: macos-latest
     needs: check-fingerprint
     if: >
       needs.check-fingerprint.outputs.needs_build == 'true' &&
@@ -444,6 +447,7 @@ jobs:
       build_number: ${{ steps.ipa-identity.outputs.build_number }}
       short_version: ${{ steps.ipa-identity.outputs.short_version }}
       bundle_id: ${{ steps.ipa-identity.outputs.bundle_id }}
+      dtsdk_name: ${{ steps.ipa-identity.outputs.dtsdk_name }}
 
     steps:
       - name: Checkout
@@ -467,54 +471,12 @@ jobs:
           fi
           echo "Resolved API URL for ${{ needs.check-fingerprint.outputs.environment }}: $(grep url= $GITHUB_OUTPUT | tail -1)"
 
-      - name: Select latest Xcode (require Xcode 27 and iOS 27 SDK)
-        # Apple warned that uploads must use the iOS 27 SDK (Xcode 27+) from
-        # April 2027. macos-latest installs multiple Xcode versions side by
-        # side at /Applications/Xcode_*.app — pick the highest-versioned one,
-        # then fail before archiving if that runner image has not caught up.
-        run: |
-          set -euo pipefail
-
-          echo "Available Xcode installations:"
-          ls /Applications/ | grep -E '^Xcode' || true
-
-          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$XCODE" ]; then
-            XCODE="/Applications/Xcode.app"
-          fi
-
-          sudo xcode-select -s "$XCODE/Contents/Developer"
-          export DEVELOPER_DIR="$XCODE/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-
-          # Capture once to a file. Piping `xcodebuild -version` directly
-          # (e.g. `xcodebuild -version | head -1`) aborts with NSException
-          # 'Broken pipe' / exit 134 on Xcode 26.x runners — `head` closes
-          # stdin before xcodebuild finishes writing, and xcodebuild's
-          # NSFileHandle wrapper does not trap SIGPIPE.
-          XC_VERSION_FILE="$RUNNER_TEMP/xcode-version.txt"
-          xcodebuild -version > "$XC_VERSION_FILE"
-          cat "$XC_VERSION_FILE"
-
-          XC_MAJOR=$(awk 'NR==1 {print $2}' "$XC_VERSION_FILE" | cut -d. -f1)
-          IOS_SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
-          IOS_SDK_MAJOR=${IOS_SDK_VERSION%%.*}
-          echo "Selected Xcode major: $XC_MAJOR"
-          echo "Selected iOS SDK: $IOS_SDK_VERSION"
-
-          if [[ ! "$XC_MAJOR" =~ ^[0-9]+$ ]] || (( XC_MAJOR < 27 )); then
-            echo "::error title=Xcode SDK too old::Selected Xcode major version '$XC_MAJOR'; Xcode 27 or later is required."
-            echo "Available Xcodes on this runner:"
-            ls /Applications/ | grep -E '^Xcode' || true
-            exit 1
-          fi
-
-          if [[ ! "$IOS_SDK_MAJOR" =~ ^[0-9]+$ ]] || (( IOS_SDK_MAJOR < 27 )); then
-            echo "::error title=iOS SDK too old::Selected iOS SDK '$IOS_SDK_VERSION'; iOS 27 or later is required."
-            echo "Available Xcodes on this runner:"
-            ls /Applications/ | grep -E '^Xcode' || true
-            exit 1
-          fi
+      - name: Select release Xcode (shared with native smoke)
+        # Picks the newest Xcode 26.x and exports DEVELOPER_DIR — the same
+        # script native-smoke.yml runs, so the gate and the release cannot
+        # drift onto different SDKs (SHO-730).
+        id: xcode
+        run: bash scripts/ci/select-release-xcode.sh
 
       - name: Install ccache
         # Most of the archive is compiling third-party pods (RNSVG, RNScreens,
@@ -997,16 +959,36 @@ jobs:
           BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST")
           EXPECTED_BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 100))
 
+          # The toolchain that actually linked the binary (SHO-730). 2.7.6/2.7.7
+          # shipped with the iOS 27 SDK and trapped at launch on iOS 27, so the
+          # IPA must carry the SDK the selection script chose.
+          DTSDK_NAME=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$INFO_PLIST" 2>/dev/null || true)
+          DTXCODE=$(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$INFO_PLIST" 2>/dev/null || true)
+          EXPECTED_DTSDK="${{ steps.xcode.outputs.expected_dtsdk }}"
+          EXPECTED_DTXCODE_MAJOR="${{ steps.xcode.outputs.expected_dtxcode_major }}"
+
           echo "bundle_id=$IPA_BUNDLE_ID" >> "$GITHUB_OUTPUT"
           echo "short_version=$SHORT_VERSION" >> "$GITHUB_OUTPUT"
           echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "dtsdk_name=$DTSDK_NAME" >> "$GITHUB_OUTPUT"
+          echo "dtxcode=$DTXCODE" >> "$GITHUB_OUTPUT"
 
           echo "IPA identity: bundle=$IPA_BUNDLE_ID version=$SHORT_VERSION build=$BUILD_NUMBER (expected build $EXPECTED_BUILD_NUMBER)"
+          echo "IPA toolchain: DTSDKName=$DTSDK_NAME (expected $EXPECTED_DTSDK) DTXcode=$DTXCODE (expected major $EXPECTED_DTXCODE_MAJOR)"
           if [ "$BUILD_NUMBER" != "$EXPECTED_BUILD_NUMBER" ]; then
             echo "::warning::The IPA's CFBundleVersion is $BUILD_NUMBER but github.run_number + 100 is $EXPECTED_BUILD_NUMBER. The workflow bump in apps/mobile/app.json did not reach the binary; TestFlight will poll the IPA's value."
           fi
           if [ "$IPA_BUNDLE_ID" != "$BUNDLE_ID" ]; then
             echo "::error::The IPA's CFBundleIdentifier is $IPA_BUNDLE_ID, not $BUNDLE_ID. App Store Connect lookups will target the wrong app."
+            exit 1
+          fi
+          if [ -z "$DTSDK_NAME" ] || [ "$DTSDK_NAME" != "$EXPECTED_DTSDK" ]; then
+            echo "::error title=IPA built with the wrong iOS SDK::The IPA's DTSDKName is '$DTSDK_NAME' but the selected Xcode (Xcode ${{ steps.xcode.outputs.xcode_version }}) ships '$EXPECTED_DTSDK'. A build linked against the iOS 27 SDK without UIScene adoption traps at launch on iOS 27 (SHO-730)."
+            exit 1
+          fi
+          DTXCODE_MAJOR="${DTXCODE:0:2}"
+          if [ -z "$DTXCODE" ] || [ "$DTXCODE_MAJOR" != "$EXPECTED_DTXCODE_MAJOR" ]; then
+            echo "::error title=IPA built with the wrong Xcode::The IPA's DTXcode is '$DTXCODE' (expected major $EXPECTED_DTXCODE_MAJOR), but the selected Xcode is ${{ steps.xcode.outputs.xcode_version }}. The binary was not built with the Xcode scripts/ci/select-release-xcode.sh selects."
             exit 1
           fi
 
@@ -1061,6 +1043,7 @@ jobs:
           echo "- **CFBundleShortVersionString (IPA):** \`${{ steps.ipa-identity.outputs.short_version }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **CFBundleVersion (IPA):** \`${{ steps.ipa-identity.outputs.build_number }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **CFBundleIdentifier (IPA):** \`${{ steps.ipa-identity.outputs.bundle_id }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **DTSDKName (IPA):** \`${{ steps.ipa-identity.outputs.dtsdk_name }}\` (selected Xcode: \`${{ steps.xcode.outputs.xcode_version }}\`, iOS SDK \`${{ steps.xcode.outputs.ios_sdk_version }}\`)" >> $GITHUB_STEP_SUMMARY
           echo "- **buildNumber (run_number + 100):** $(( ${{ github.run_number }} + 100 ))" >> $GITHUB_STEP_SUMMARY
           echo "- **Profile:** $PROFILE_NAME" >> $GITHUB_STEP_SUMMARY
           echo "- **IPA artifact:** Shogo-${{ needs.check-fingerprint.outputs.environment }}-${{ github.run_number }}.ipa" >> $GITHUB_STEP_SUMMARY
