@@ -32,6 +32,7 @@ import {
   reportReturnedConversion,
 } from './engagement-events'
 import { isMetaCapiConfigured } from './meta-capi'
+import { ANALYTICS_EVENTS, trackAnalyticsEvent, type AnalyticsEvent } from './product-events'
 import { adConversionsAllowed } from '../../../../packages/shared-app/src/lib/conversion-events'
 
 /** How the app produced the message this turn is about. */
@@ -132,5 +133,23 @@ export async function reportTurnConversions(
   }
 
   await Promise.all(work)
+  mirrorToPostHog(input.userId, results)
   return results
+}
+
+/**
+ * The same milestones as PostHog events, sent only when Meta's was, so a
+ * PostHog cohort's `activated` count is exactly the number Meta optimises on.
+ * Each one is once per user (its marker is claimed once), and its uuid is keyed
+ * on the user, so PostHog keeps one copy even if a send escapes twice.
+ */
+function mirrorToPostHog(userId: string, results: TurnConversionResults): void {
+  const mirrored: Array<[keyof TurnConversionResults, AnalyticsEvent]> = [
+    ['activated', ANALYTICS_EVENTS.ACTIVATED],
+    ['engaged', ANALYTICS_EVENTS.ENGAGED],
+    ['returned', ANALYTICS_EVENTS.RETURNED],
+  ]
+  for (const [key, event] of mirrored) {
+    if (results[key]) void trackAnalyticsEvent(userId, event, {}, { dedupeKey: userId })
+  }
 }

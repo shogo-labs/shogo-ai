@@ -5711,6 +5711,7 @@ function CanvasPanel({
         }
         previewUrl={previewUrl}
         refreshKey={iframeRefreshKey}
+        projectId={projectId}
         onCanvasCapabilities={onCanvasCapabilities}
         onCanvasError={onCanvasError}
       />

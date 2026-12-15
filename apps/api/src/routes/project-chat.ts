@@ -42,7 +42,6 @@ import {
   deliverChatMentions,
   isChatHandoff,
 } from "../services/chat-mention-delivery.service"
-import { trackChatMessageEvent } from "../lib/product-events"
 import { parseProjectSettings } from "../lib/project-settings"
 import { recordClientTurn, isRecentClientTurn } from "../lib/chat-turn-idempotency"
 import { sendPushToUser } from "../lib/push-notifications"
@@ -2294,6 +2293,8 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
         {
           model: requestedAgentMode,
           userId: requesterUserId ?? null,
+          surface: 'project',
+          projectId,
           clientIp: readClientIp(c.req.raw.headers),
           userAgent: c.req.header('user-agent') ?? null,
           // The page this turn came from, for the Meta conversions below
@@ -2660,10 +2661,6 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           chatSpan.setAttribute("chat.status", response.status)
           chatSpan.setStatus({ code: SpanStatusCode.OK })
           chatSpan.end()
-
-          // FIRE-AND-FORGET: Loops (drip campaigns) and PostHog both see the
-          // turn; a `system` billing user sends nothing.
-          void trackChatMessageEvent(billingUserId, projectId)
 
           return new Response(wrapSseStreamWithKeepalive(clientStream), {
             status: response.status,

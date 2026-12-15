@@ -38,6 +38,7 @@ import type { Permission } from "@shogo/authz"
 import { authorize, decide, denialResponse, getAccess } from "../lib/authz"
 import { projectRoutePermission } from "../lib/authz/project-routes"
 import { getSignupTrustHold, signupTrustHoldPayload } from "../lib/signup-trust"
+import { trackReturnVisit } from "../lib/product-events"
 import { isPublicChannelIngressPath } from "./api-auth-gate"
 import {
   TUNNEL_SECRET_HEADER,
@@ -506,6 +507,9 @@ export async function authMiddleware(c: Context, next: Next) {
         isAuthenticated: true,
         via: 'session',
       })
+      // A person in a browser, on a later day than they signed up: one
+      // `return_visit` per UTC day. A Set lookup after the first request.
+      trackReturnVisit(session.user.id, session.user.createdAt)
     } else {
       c.set("auth", {
         isAuthenticated: false,

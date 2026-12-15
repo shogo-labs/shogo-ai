@@ -14,6 +14,7 @@
  */
 import { prisma } from './prisma'
 import { trackEvent } from '../services/loops.service'
+import { ANALYTICS_EVENTS, createDailyOnce, trackAnalyticsEvent, utcDay } from './product-events'
 
 export interface UsageLimitHit {
   workspaceId: string
@@ -86,18 +87,39 @@ export async function reportUsageLimitHit(hit: UsageLimitHit): Promise<void> {
   }
 }
 
+const previewSeenOnce = createDailyOnce()
+
 /**
  * Marks the first time a user opened one of their own project previews — the
- * funnel step between "sent a message" and "came back" (SHO-258 §7).
+ * funnel step between "sent a message" and "came back" (SHO-258 §7) — and
+ * sends PostHog `preview_seen` once per user, project and UTC day, with
+ * `first_preview` on the open that set the marker. Returns whether an event
+ * was sent (tests assert on it).
  */
-export async function recordFirstPreviewSeen(userId: string | null | undefined): Promise<void> {
-  if (!userId || userId === 'system') return
+export async function recordFirstPreviewSeen(
+  userId: string | null | undefined,
+  projectId?: string | null,
+  now: Date = new Date(),
+): Promise<boolean> {
+  if (!userId || userId === 'system') return false
+  let firstPreview = false
   try {
-    await prisma.user.updateMany({
+    const claim = await prisma.user.updateMany({
       where: { id: userId, firstPreviewSeenAt: null },
-      data: { firstPreviewSeenAt: new Date() },
+      data: { firstPreviewSeenAt: now },
     })
+    firstPreview = claim.count === 1
   } catch (error: any) {
     console.warn('[usage-cap] firstPreviewSeenAt write failed:', error?.message ?? error)
   }
+  if (!projectId) return false
+  const key = `${userId}:${projectId}`
+  if (!previewSeenOnce(key, now)) return false
+  void trackAnalyticsEvent(
+    userId,
+    ANALYTICS_EVENTS.PREVIEW_SEEN,
+    { project_id: projectId, first_preview: firstPreview },
+    { dedupeKey: `${key}:${utcDay(now)}` },
+  )
+  return true
 }

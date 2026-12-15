@@ -2209,8 +2209,11 @@ function resolveDataOption(
 /** Everything `preparePublish` resolved; `runPublishPipeline` needs nothing else. */
 interface PreparedPublish {
   projectId: string
-  /** The row as read at prepare time (name/workspace for the activity feed). */
-  project: { id: string; workspaceId: string; name: string }
+  /**
+   * The row as read at prepare time: name/workspace for the activity feed,
+   * creator and previous `publishedAt` for the `app_published` event.
+   */
+  project: { id: string; workspaceId: string; name: string; createdBy: string | null; publishedAt: Date | null }
   subdomain: string
   accessLevel: AccessLevel
   sitePasswordHash: string | null
@@ -2355,7 +2358,13 @@ async function preparePublish(
     ok: true,
     prepared: {
       projectId,
-      project: { id: project.id, workspaceId: project.workspaceId, name: project.name },
+      project: {
+        id: project.id,
+        workspaceId: project.workspaceId,
+        name: project.name,
+        createdBy: project.createdBy,
+        publishedAt: project.publishedAt,
+      },
       subdomain,
       accessLevel,
       sitePasswordHash: sitePassword.hash,
@@ -2594,6 +2603,19 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
 
     void import("../services/conversation-activity")
       .then((m) => m.recordProjectPublished(project, `https://${subdomain}.${PUBLISH_DOMAIN}`, publishedAt))
+      .catch(() => {})
+
+    // Publishing is reached from the Publish button and from the agent's
+    // publish tool alike, and neither passes a person, so the event goes to the
+    // project's creator. `project` is the row read before this publish, so its
+    // `publishedAt` says whether the app had ever been live.
+    void import("../lib/product-events")
+      .then((m) =>
+        m.trackAnalyticsEvent(project.createdBy, m.ANALYTICS_EVENTS.APP_PUBLISHED, {
+          project_id: projectId,
+          first_publish: !project.publishedAt,
+        }),
+      )
       .catch(() => {})
 
     // Auto-capture thumbnail after publish (fire-and-forget, delayed to let CDN propagate)

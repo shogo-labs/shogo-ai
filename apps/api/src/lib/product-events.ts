@@ -109,18 +109,131 @@ export function trackInviteEvent(
   return captureProductEvent(userId, event, inviteEventProperties(input)).catch(() => {})
 }
 
+export type ChatSurface = 'project' | 'workspace'
+
+export interface ChatMessageEventInput {
+  surface: ChatSurface
+  /** False for a turn the app sent on the person's behalf (`messageOrigin: 'auto'`). */
+  typed: boolean
+  projectId?: string | null
+}
+
 /**
- * One chat turn by a real user. The project-chat route is the single server
- * call site, so this covers web, desktop and mobile without client tracking.
+ * One chat turn by a real user, sent when the person's message row is written
+ * (`chat-user-message.ts`), the one place both project chat and workspace chat
+ * persist a turn. Ad sign-ups land in the workspace chat, so the old
+ * project-chat-only call site never saw most of their turns.
  * The runtime's `system` token is not a person and is never counted.
  * Fire-and-forget: the chat response does not wait on analytics.
  */
 export function trackChatMessageEvent(
   userId: string | null | undefined,
-  projectId: string,
+  input: ChatMessageEventInput,
 ): Promise<void> {
   if (!userId || userId === 'system') return Promise.resolve()
-  return captureProductEvent(userId, 'chat_message_sent', { project_id: projectId }).catch(() => {})
+  const properties: Record<string, string | boolean> = { surface: input.surface, typed: input.typed }
+  if (input.projectId) properties.project_id = input.projectId
+  return captureProductEvent(userId, 'chat_message_sent', properties).catch(() => {})
+}
+
+/**
+ * Product analytics no drip campaign reads, so they go to PostHog only: the
+ * preview, publish and return steps of the first-session funnel, and PostHog
+ * copies of the Meta milestone events so cohorts can be cut on them.
+ */
+export const ANALYTICS_EVENTS = {
+  PREVIEW_SEEN: 'preview_seen',
+  APP_PUBLISHED: 'app_published',
+  RETURN_VISIT: 'return_visit',
+  ACTIVATED: 'activated',
+  ENGAGED: 'engaged',
+  RETURNED: 'returned',
+} as const
+
+export type AnalyticsEvent = (typeof ANALYTICS_EVENTS)[keyof typeof ANALYTICS_EVENTS]
+
+/**
+ * PostHog only, fire-and-forget. With `dedupeKey` the event gets a stable uuid,
+ * so the same key sent twice (two API pods, a retry) is stored once.
+ */
+export function trackAnalyticsEvent(
+  userId: string | null | undefined,
+  event: AnalyticsEvent,
+  properties: Record<string, string | number | boolean | null | undefined>,
+  opts?: { dedupeKey?: string },
+): Promise<void> {
+  if (!userId || userId === 'system') return Promise.resolve()
+  const clean = Object.fromEntries(
+    Object.entries(properties).filter(([, v]) => v !== null && v !== undefined && v !== ''),
+  )
+  return capturePostHog(
+    userId,
+    event,
+    clean,
+    opts?.dedupeKey ? { uuid: billingEventUuid(event, opts.dedupeKey) } : undefined,
+  ).catch(() => {})
+}
+
+/** `YYYY-MM-DD` in UTC. */
+export function utcDay(at: Date): string {
+  return at.toISOString().slice(0, 10)
+}
+
+/**
+ * Per-process "already sent today" memory, so an event keyed to a calendar day
+ * costs a Set lookup on every later request instead of a capture. It empties
+ * when the UTC day changes; across pods the event's stable uuid keeps one copy
+ * in PostHog.
+ */
+export function createDailyOnce(): (key: string, now?: Date) => boolean {
+  let day = ''
+  let seen = new Set<string>()
+  return (key, now = new Date()) => {
+    const today = utcDay(now)
+    if (today !== day) {
+      day = today
+      seen = new Set()
+    }
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  }
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const returnVisitOnce = createDailyOnce()
+
+/** Whole UTC calendar days between sign-up and `now`. */
+export function daysSinceSignup(signedUpAt: Date, now: Date): number {
+  const start = Date.UTC(signedUpAt.getUTCFullYear(), signedUpAt.getUTCMonth(), signedUpAt.getUTCDate())
+  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+  return Math.floor((today - start) / DAY_MS)
+}
+
+/**
+ * `return_visit`: the first signed-in request of a UTC calendar day after the
+ * sign-up day. Called from the session branch of `authMiddleware`, so it counts
+ * a person in a browser, not an API key or a runtime pod. Returns whether an
+ * event was sent (tests assert on it).
+ */
+export function trackReturnVisit(
+  userId: string | null | undefined,
+  signedUpAt: Date | string | null | undefined,
+  now: Date = new Date(),
+): boolean {
+  if (!userId || userId === 'system' || !signedUpAt) return false
+  const signup = signedUpAt instanceof Date ? signedUpAt : new Date(signedUpAt)
+  if (Number.isNaN(signup.getTime())) return false
+  const days = daysSinceSignup(signup, now)
+  if (days < 1) return false
+  if (!returnVisitOnce(userId, now)) return false
+  void trackAnalyticsEvent(
+    userId,
+    ANALYTICS_EVENTS.RETURN_VISIT,
+    { days_since_signup: days },
+    { dedupeKey: `${userId}:${utcDay(now)}` },
+  )
+  return true
 }
 
 /**
