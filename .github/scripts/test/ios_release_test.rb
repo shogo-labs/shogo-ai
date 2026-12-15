@@ -430,3 +430,128 @@ class WaitForBuildTest < Minitest::Test
     assert_includes error.message, "processing state INVALID"
   end
 end
+
+# SHO-730: ios.yml mode=withdraw-review cancels the App Review submission of a
+# bad build so it cannot be approved while its replacement is built (2.7.7/1028
+# trapped at launch on iOS 27). These run the real script against a stubbed
+# App Store Connect client.
+class WithdrawAppStoreReviewTest < Minitest::Test
+  def withdraw(submissions:, items: {}, versions: {}, version: "2.7.7")
+    Dir.mktmpdir do |dir|
+      harness = File.join(dir, "harness.rb")
+      summary = File.join(dir, "summary.md")
+      File.write(harness, withdraw_harness(submissions, items, versions, version, summary))
+      output, error_output, run = Open3.capture3("ruby", harness)
+      [output, error_output, run, (File.exist?(summary) ? File.read(summary) : "")]
+    end
+  end
+
+  def submission(id, state)
+    { "id" => id, "attributes" => { "state" => state } }
+  end
+
+  def version_items(version_id)
+    [{ "relationships" => { "appStoreVersion" => { "data" => { "type" => "appStoreVersions", "id" => version_id } } } }]
+  end
+
+  def test_cancels_only_the_review_submission_for_the_requested_version
+    output, error_output, run, summary = withdraw(
+      submissions: [submission("s-277", "WAITING_FOR_REVIEW"), submission("s-278", "IN_REVIEW")],
+      items: { "s-277" => version_items("v-277"), "s-278" => version_items("v-278") },
+      versions: { "v-277" => "2.7.7", "v-278" => "2.7.8" },
+    )
+
+    assert run.success?, "script failed:\n#{output}\n#{error_output}"
+    assert_includes output, "Withdrew review submission s-277 (was WAITING_FOR_REVIEW)"
+    refute_includes output, "s-278"
+    assert_includes output, "PATCHED=/v1/reviewSubmissions/s-277|canceled=true"
+    assert_includes summary, "2.7.7"
+  end
+
+  def test_withdraws_every_active_submission_when_no_version_is_given
+    output, error_output, run, = withdraw(
+      submissions: [submission("s-277", "WAITING_FOR_REVIEW"), submission("s-278", "IN_REVIEW")],
+      version: "",
+    )
+
+    assert run.success?, "script failed:\n#{output}\n#{error_output}"
+    assert_includes output, "PATCHED=/v1/reviewSubmissions/s-277|canceled=true,/v1/reviewSubmissions/s-278|canceled=true"
+  end
+
+  def test_exits_clean_when_no_submission_is_active
+    output, error_output, run, = withdraw(
+      submissions: [submission("s-277", "COMPLETE")],
+      version: "2.7.7",
+    )
+
+    assert run.success?, "script failed:\n#{output}\n#{error_output}"
+    assert_includes output, "No active iOS review submission for version 2.7.7"
+    assert_includes output, "PATCHED="
+  end
+
+  def test_aborts_when_the_version_is_not_in_review_but_another_one_is
+    output, error_output, run, = withdraw(
+      submissions: [submission("s-278", "WAITING_FOR_REVIEW")],
+      items: { "s-278" => version_items("v-278") },
+      versions: { "v-278" => "2.7.8" },
+      version: "2.7.7",
+    )
+
+    refute run.success?, "expected the script to fail when the filter matched nothing while 2.7.8 is in review"
+    assert_includes error_output, "No active review submission matches version 2.7.7"
+    assert_includes output, "PATCHED="
+  end
+
+  private
+
+  def withdraw_harness(submissions, items, versions, version, summary)
+    <<~RUBY
+      require #{File.join(SCRIPTS, 'lib/app-store-connect').inspect}
+
+      SUBMISSIONS = #{submissions.inspect}
+      ITEMS = #{items.inspect}
+      VERSIONS = #{versions.inspect}
+      PATCHED = []
+
+      class AppStoreConnectClient
+        def initialize(user_agent: nil); end
+
+        def get(path)
+          case path
+          when %r{\\A/v1/apps\\?}
+            { "data" => [{ "id" => "6769701378", "attributes" => { "name" => "Shogo AI", "bundleId" => "ai.shogo.app" } }] }
+          when %r{\\A/v1/reviewSubmissions\\?}
+            { "data" => SUBMISSIONS }
+          when %r{\\A/v1/reviewSubmissions/([^/]+)/items\\?}
+            { "data" => ITEMS.fetch(Regexp.last_match(1), []) }
+          when %r{\\A/v1/appStoreVersions/([^/]+)\\z}
+            id = Regexp.last_match(1)
+            { "data" => { "id" => id, "attributes" => { "versionString" => VERSIONS.fetch(id) } } }
+          else
+            raise "unexpected GET \#{path}"
+          end
+        end
+
+        def patch(path, body)
+          PATCHED << [path, body.dig(:data, :attributes, :canceled)]
+          { "data" => { "id" => path[%r{reviewSubmissions/([^/]+)\\z}, 1], "attributes" => { "state" => "CANCELING" } } }
+        end
+      end
+
+      at_exit do
+        puts "PATCHED=" + PATCHED.map { |path, canceled| "\#{path}|canceled=\#{canceled}" }.join(",")
+      end
+
+      ENV["ASC_KEY_ID"] = "key"
+      ENV["ASC_ISSUER_ID"] = "issuer"
+      ENV["ASC_PRIVATE_KEY"] = "unused-because-http-is-stubbed"
+      ENV["ASC_APP_ID"] = ""
+      ENV["APP_BUNDLE_ID"] = "ai.shogo.app"
+      ENV["APP_VERSION"] = #{version.inspect}
+      ENV["WITHDRAW_REASON"] = ""
+      ENV["GITHUB_STEP_SUMMARY"] = #{summary.inspect}
+
+      load #{File.join(SCRIPTS, 'withdraw-app-store-review.rb').inspect}
+    RUBY
+  end
+end

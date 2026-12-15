@@ -10,6 +10,12 @@
 # runs apps/mobile/.maestro/smoke.yaml in light and dark appearance, uploading
 # the screenshots.
 #
+# The iOS lane compiles with the same Xcode the release build uses
+# (scripts/ci/select-release-xcode.sh), boots an iPhone on the newest available
+# iOS runtime, and cold-launches the app for 20 s before Maestro, failing on a
+# crash or a Shogo-*.ips report (SHO-730: 2.7.6/2.7.7 trapped in UIKit at launch
+# on iOS 27 while this lane built and booted on Xcode 26 / iOS 26).
+#
 # The flow SIGNS IN (SHO-728). A throwaway account is minted per run through the
 # e2e backdoor, the flow signs in with it, proves home's authed loads resolved,
 # relaunches cold to prove the SecureStore session survived, and signs out; the
@@ -46,6 +52,9 @@ on:
       - 'packages/shared-ui/src/primitives/Input.tsx'
       - 'scripts/ci/native-maestro.sh'
       - 'scripts/ci/native-e2e-account.ts'
+      # The release toolchain is chosen by this script now (SHO-730); a change
+      # to it changes what the lane builds and boots with.
+      - 'scripts/ci/select-release-xcode.sh'
       - '.github/workflows/native-smoke.yml'
 
 concurrency:
@@ -216,12 +225,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Select newest Xcode
-        run: |
-          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_*.app' | sort -V | tail -1)
-          sudo xcode-select -s "${XCODE:-/Applications/Xcode.app}/Contents/Developer"
-          xcodebuild -version > "$RUNNER_TEMP/xcode-version.txt"
-          cat "$RUNNER_TEMP/xcode-version.txt"
+      - name: Select release Xcode (shared with the release build)
+        # Same script ios.yml runs (SHO-730): the lane must compile with the
+        # toolchain that ships. 2.7.6/2.7.7 were built with the iOS 27 SDK while
+        # this lane ran Xcode 26, so it was green on a binary that trapped at
+        # launch on iOS 27.
+        id: xcode
+        run: bash scripts/ci/select-release-xcode.sh
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -308,14 +318,75 @@ jobs:
             PROVISIONING_PROFILE_SPECIFIER= \
             | xcbeautify || exit "${PIPESTATUS[0]}"
 
-      - name: Boot simulator and install
+      - name: Boot simulator and install (newest iOS runtime)
+        # Boot an iPhone on the newest iOS runtime the runner has (SHO-730). The
+        # old step took the first device in the list — the oldest runtime —
+        # which can never reproduce an iOS-27-only trap.
         run: |
+          set -euo pipefail
+          RUNTIMES=$(xcrun simctl list runtimes -j)
+          RUNTIME_ID=$(echo "$RUNTIMES" \
+            | jq -r '[.runtimes[] | select(.platform == "iOS") | select(.isAvailable != false) | select((.availability // "") != "(unavailable)")]
+                     | sort_by(.version | split(".") | map(tonumber))
+                     | last | .identifier // empty')
+          if [ -z "$RUNTIME_ID" ]; then
+            echo "::error::no available iOS simulator runtime"
+            echo "$RUNTIMES"
+            exit 1
+          fi
+          RUNTIME_NAME=$(echo "$RUNTIMES" | jq -r --arg id "$RUNTIME_ID" '.runtimes[] | select(.identifier == $id) | .name')
           UDID=$(xcrun simctl list devices available -j \
-            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("^iPhone"))][0].udid')
-          [ -n "$UDID" ] && [ "$UDID" != null ] || { echo "::error::no iPhone simulator available"; exit 1; }
+            | jq -r --arg rt "$RUNTIME_ID" '[(.devices[$rt] // [])[] | select(.isAvailable != false) | select(.name | test("^iPhone"))] | sort_by(.name) | last | .udid // empty')
+          if [ -z "$UDID" ]; then
+            echo "::error::no iPhone simulator on runtime $RUNTIME_NAME ($RUNTIME_ID)"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Booting iPhone simulator $UDID on $RUNTIME_NAME ($RUNTIME_ID)"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          echo "SIM_RUNTIME=$RUNTIME_NAME" >> "$GITHUB_ENV"
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl install "$UDID" "$RUNNER_TEMP/dd/Build/Products/Release-iphonesimulator/Shogo.app"
+
+      - name: Cold-launch crash check
+        # 2.7.6/2.7.7 trapped in UIKit ~5 s after launch on iOS 27, before JS or
+        # Sentry started, so nothing inside the app could see it (SHO-730). Launch
+        # the installed binary, wait 20 s, then require the process to still be
+        # alive and no Shogo-*.ips crash report to exist. Any report fails the
+        # lane and is printed.
+        run: |
+          set -euo pipefail
+          APP_ID="ai.shogo.app"
+          REPORT_DIR="$HOME/Library/Logs/DiagnosticReports"
+          rm -f "$REPORT_DIR"/Shogo-*.ips 2>/dev/null || true
+
+          LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" "$APP_ID")
+          echo "$LAUNCH_OUT"
+          PID=$(echo "$LAUNCH_OUT" | awk '{print $2}')
+          sleep 20
+
+          CRASHED=0
+          if [ -n "$PID" ] && ! kill -0 "$PID" 2>/dev/null; then
+            echo "::error title=App not running after 20s::Shogo (pid $PID) exited within 20 s of a cold launch on $SIM_RUNTIME."
+            CRASHED=1
+          fi
+
+          REPORTS=$(ls "$REPORT_DIR"/Shogo-*.ips 2>/dev/null || true)
+          if [ -n "$REPORTS" ]; then
+            echo "::error title=Cold-launch crash report::Shogo left a crash report after a cold launch on $SIM_RUNTIME — see the printed report and the native-smoke-ios artifact."
+            while IFS= read -r report; do
+              [ -n "$report" ] || continue
+              echo "===== $report ====="
+              cat "$report"
+            done <<< "$REPORTS"
+            CRASHED=1
+          fi
+
+          if [ "$CRASHED" != "0" ]; then
+            exit 1
+          fi
+          echo "Cold launch on $SIM_RUNTIME stayed alive for 20 s with no crash report."
 
       - name: Install Maestro
         run: bash scripts/ci/install-maestro.sh
@@ -354,4 +425,5 @@ jobs:
             ${{ runner.temp }}/maestro-out
             apps/mobile/.maestro/*.png
             ~/.maestro/tests
+            ~/Library/Logs/DiagnosticReports/Shogo-*.ips
           if-no-files-found: error
