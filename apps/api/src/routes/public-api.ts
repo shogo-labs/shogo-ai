@@ -26,6 +26,7 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
 import type { ProxyTokenPayload } from '../lib/ai-proxy-token'
+import { openaiSafetyIdentifier } from '../lib/openai-safety-identifier'
 import { resolveApiKeyForRequest } from '../lib/api-key-request'
 import * as billingService from '../services/billing.service'
 import {
@@ -310,6 +311,7 @@ export function publicApiRoutes() {
         400,
       )
     }
+    request.safety_identifier = openaiSafetyIdentifier(payload)
 
     const publicId = request.model
     if (!publicId) return modelRequired(c)
@@ -537,7 +539,8 @@ export function publicApiRoutes() {
 
     try {
       const isStream = !!body.stream
-      const forwardBody = { ...body, model: modelConfig.apiModel }
+      const forwardBody = { ...body, model: modelConfig.apiModel, safety_identifier: openaiSafetyIdentifier(payload) }
+      delete forwardBody.user
 
       const response = await fetch('https://api.openai.com/v1/responses', {
         method: 'POST',
