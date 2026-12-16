@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
+import { cleanOffer, type SignupOffer } from '@shogo/shared-app/signup-intent'
 import { SIGNUP_INTENT_KEYS } from './signup-intent'
 
 /**
@@ -48,6 +49,71 @@ export interface AppRedirectTarget {
 export interface OnboardingRedirectTarget {
   pathname: '/(onboarding)'
   params: Record<string, string | string[]>
+}
+
+export interface OfferRedirectTarget {
+  pathname: '/(app)/billing'
+  params: { offer: SignupOffer; entry: 'offer_link' }
+}
+
+export interface OfferRedirectInput {
+  /** The params `/` was opened with. */
+  params: RootQueryParams | null | undefined
+  /** The offer this load captured (in memory only — see `signup-intent.ts`). */
+  freshOffer?: SignupOffer | string | null
+  /** `Platform.OS`. */
+  platform: string
+  /** A desktop/local API has no intro offers to sell. */
+  localMode: boolean
+}
+
+/** The first non-empty string for `key` in `params`, or null. */
+function paramString(
+  params: RootQueryParams | null | undefined,
+  key: string,
+): string | null {
+  const value = params?.[key]
+  const first = Array.isArray(value)
+    ? value.find((entry) => typeof entry === 'string' && entry.length > 0)
+    : value
+  return typeof first === 'string' && first.length > 0 ? first : null
+}
+
+/**
+ * Where an offer link (`?offer=india_intro`, SHO-734) sends a signed-in,
+ * onboarded user: straight to the billing page's offer checkout. Until now the
+ * offer was only ever acted on inside first-time onboarding, so anyone who
+ * already had an account landed on the home screen and the offer was dropped.
+ *
+ * The checkout itself is the existing `?offer=` handling on `/(app)/billing`;
+ * this only decides whether `/` should go there instead of `/(app)`.
+ *
+ * Only an offer that arrived **on this load** counts: the URL's param, or the
+ * fresh offer captured from it / from a native deep link. A `offer` left in
+ * storage by build-first onboarding is never acted on — otherwise every later
+ * reload of `/` would bounce the person to billing.
+ *
+ * Returns null when:
+ *  - there is no valid offer (an unknown key cannot invent a discount);
+ *  - this is a desktop/local API — no intro offers exist there;
+ *  - it is iOS — Apple in-app purchase cannot sell a Stripe INR coupon (the
+ *    user can still claim it from Safari on the web);
+ *  - the link names a chat or an embed — that is not an offer link;
+ *  - the URL is the return from a Checkout this app opened (`checkout=…`,
+ *    `session_id=…`), which would otherwise loop a cancelled Checkout straight
+ *    back into a new one.
+ */
+export function offerRedirectHref(
+  input: OfferRedirectInput,
+): OfferRedirectTarget | null {
+  const { params, freshOffer, platform, localMode } = input
+  if (localMode) return null
+  if (platform === 'ios') return null
+  if (paramString(params, 'chatSessionId') || paramString(params, 'embed')) return null
+  if (paramString(params, 'checkout') || paramString(params, 'session_id')) return null
+  const offer = cleanOffer(paramString(params, 'offer')) ?? cleanOffer(freshOffer ?? undefined)
+  if (!offer) return null
+  return { pathname: '/(app)/billing', params: { offer, entry: 'offer_link' } }
 }
 
 /**

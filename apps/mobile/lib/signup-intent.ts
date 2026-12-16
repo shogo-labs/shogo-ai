@@ -32,13 +32,15 @@
  */
 import { Platform } from 'react-native'
 import {
+  cleanOffer,
   normalizeSignupIntent,
   serializeSignupIntent,
   type SignupIntent,
+  type SignupOffer,
 } from '@shogo/shared-app/signup-intent'
 import { safeGetItem, safeRemoveItem, safeSetItem } from './safe-storage'
 
-export type { SignupIntent } from '@shogo/shared-app/signup-intent'
+export type { SignupIntent, SignupOffer } from '@shogo/shared-app/signup-intent'
 
 /**
  * The only parameters that survive auth. An allow-list, not "everything":
@@ -86,6 +88,30 @@ export const PENDING_APP_TEMPLATE_KEY = 'pending_app_template'
  * bar for attribution, and the map already holds whatever it needs.
  */
 const CONSUMED_PARAMS = ['prompt', 'plan', 'trial', 'intent', 'template', 'app_template']
+
+/**
+ * The offer a link carried on THIS load (SHO-734): the URL's `?offer=` seen by
+ * `captureSignupIntent`, or a native deep link's (set from the root layout).
+ *
+ * The stored intent is no substitute: build-first onboarding keeps `offer`
+ * behind for the post-build offer card (`clearSignupIntent`), so a stored
+ * `offer` can be days old and is not a request to open a checkout now. This
+ * one lives in memory only — a reload never reuses it — and the front door
+ * takes it (read + cleared) when it acts on it.
+ */
+let freshOffer: SignupOffer | null = null
+
+/** Record the offer a native deep link carried (no storage, no cookie there). */
+export function setFreshOffer(raw: string | null | undefined): void {
+  freshOffer = cleanOffer(raw) ?? null
+}
+
+/** Read the offer this load carried, and forget it. */
+export function takeFreshOffer(): SignupOffer | null {
+  const offer = freshOffer
+  freshOffer = null
+  return offer
+}
 
 interface StoredIntent {
   map: SignupIntentMap
@@ -208,6 +234,11 @@ export function captureSignupIntent(params?: IntentParams | null): SignupIntent 
   if (!isWeb()) return null
   const fromUrl = params === undefined
   const incoming = pickSignupIntent(fromUrl ? searchParamsRecord() : params)
+
+  // An offer in the URL is a live request (SHO-734); one that is only in the
+  // stored map — kept by build-first onboarding — is not. So this reads
+  // `incoming`, never the merged map.
+  if (incoming.offer) freshOffer = cleanOffer(incoming.offer) ?? null
 
   // `template` / `app_template` predate this module: keep writing the slots
   // the home screen and the old links already read.
