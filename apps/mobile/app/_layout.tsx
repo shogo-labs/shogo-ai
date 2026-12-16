@@ -11,7 +11,7 @@ csMark("root:layout:after-global-css");
 import "../lib/icon-interop";
 import "../lib/animated-interop";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Platform } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import {
@@ -43,7 +43,7 @@ import { captureAttribution } from "../lib/attribution";
 import { bootstrapAdTracking, initPixelAdvancedMatching } from "../lib/ad-tracking";
 import { AdConsentBanner } from "../components/consent/AdConsentBanner";
 import { useAuth } from "../contexts/auth";
-import { captureSignupIntent } from "../lib/signup-intent";
+import { captureSignupIntent, setFreshOffer } from "../lib/signup-intent";
 import { setPendingLicenseCode } from "../lib/pending-license";
 import * as ExpoLinking from "expo-linking";
 import { useWhatsNew } from "../lib/whats-new/use-whats-new";
@@ -79,6 +79,30 @@ function useCaptureRedeemDeepLink() {
     const code = ExpoLinking.parse(nativeUrl).queryParams?.redeem;
     if (typeof code === "string" && code) setPendingLicenseCode(code);
   }, [nativeUrl]);
+}
+
+/**
+ * An offer link opened on the app (`shogo://?offer=india_intro`,
+ * `shogo://sign-up?offer=india_intro`, SHO-734).
+ *
+ * The web capture (`captureSignupIntent`) is a no-op on native, so the fresh
+ * offer is read straight from the deep link and kept in memory only — native
+ * has neither localStorage nor a cookie. It runs during render, before the
+ * front door routes, because `app/index.tsx` decides on its first frame; and
+ * `useLinkingURL` gives the launch URL synchronously (a cold start included),
+ * where `useURL` only fills it in after an effect. `shogo://billing?offer=…`
+ * already reaches billing and is left alone.
+ */
+function useCaptureOfferDeepLink() {
+  const url = ExpoLinking.useLinkingURL();
+  const handled = useRef<string | null>(null);
+  if (Platform.OS === "web" || !url || url === handled.current) return;
+  handled.current = url;
+  const parsed = ExpoLinking.parse(url);
+  const offer = parsed.queryParams?.offer;
+  if (typeof offer !== "string" || !offer) return;
+  const route = `${parsed.hostname ?? ""}${parsed.path ?? ""}`.replace(/^\/+|\/+$/g, "");
+  if (route === "" || route === "sign-up" || route === "sign-in") setFreshOffer(offer);
 }
 
 function AuthenticatedAppShell({
@@ -204,6 +228,7 @@ function RootLayoutInner() {
     captureAttribution();
   }, []);
   useCaptureRedeemDeepLink();
+  useCaptureOfferDeepLink();
   const systemColorScheme = useColorScheme();
   const { theme, isLoaded } = useTheme();
 
