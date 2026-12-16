@@ -45,9 +45,17 @@ async function stubCheckout(page: Page): Promise<Array<Record<string, unknown>>>
   return calls
 }
 
-/** Waits for `/` to route an existing account to the home landing. */
+/**
+ * Waits for `/` to land an existing account on the workspace agent (SHO-4: `/`
+ * is the agent on an empty chat; the "What are we building" builder is at
+ * `/home`).
+ */
 async function expectHome(page: Page): Promise<void> {
-  await expect(page.getByText(/What are we building/).first()).toBeVisible({ timeout: 60_000 })
+  const composer = page
+    .getByRole("textbox", { name: "Chat message input" })
+    .filter({ visible: true })
+    .first()
+  await expect(composer).toBeVisible({ timeout: 60_000 })
   expect(new URL(page.url()).pathname).not.toBe("/billing")
 }
 
