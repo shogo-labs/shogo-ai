@@ -189,7 +189,8 @@ describe('Layer 2: microcompact', () => {
   })
 
   test('replaces file-read-like tool results with placeholder', () => {
-    const fileContent = Array.from({ length: 100 }, (_, i) => `line ${i}`).join('\n')
+    // Fixture is over the 2000-char threshold (see #838)
+    const fileContent = Array.from({ length: 100 }, (_, i) => `line ${i}: ${'x'.repeat(40)}`).join('\n')
     const toolId = 'tc_read1'
     const msgs: Message[] = [
       user('read the file'),
