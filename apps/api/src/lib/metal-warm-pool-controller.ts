@@ -175,6 +175,15 @@ const hostDiskFreeGauge = meter.createObservableGauge('metal.host.disk_free_byte
 const hostCacheCountGauge = meter.createObservableGauge('metal.host.cache_local_count', {
   description: 'Locally cached suspended-project snapshots on a metal host',
 })
+// The BYTES behind that count. The count cannot be turned into disk pressure —
+// snapshot footprint drifts with guest RAM sizing and balloon reclaim — so
+// headroom could only be fitted from a free-bytes slope, which decays the
+// moment evictions pick up. This is the exact evictable figure per host, and
+// absent on agents that do not report it (a zero would read as "empty cache").
+const hostCacheBytesGauge = meter.createObservableGauge('metal.host.cache_local_bytes', {
+  description: 'NVMe bytes held by the local cache of suspended-project snapshots on a metal host',
+  unit: 'By',
+})
 // ROOT filesystem, where the docker runtime images pile up. The NVMe gauges
 // above never described it, so a host could sit at 100% and fail every update
 // with nobody paged (dal-2, 2026-10-31). Absent for agents that do not report it.
@@ -316,6 +325,7 @@ function ensureFleetGauges(): void {
           obs.observe(hostDiskUsedGauge, h.disk.usedPct, attrs)
           obs.observe(hostDiskFreeGauge, h.disk.freeBytes, attrs)
           obs.observe(hostCacheCountGauge, h.disk.localCount, attrs)
+          if (typeof h.disk.cacheBytes === 'number') obs.observe(hostCacheBytesGauge, h.disk.cacheBytes, attrs)
         }
         // Only when the agent reports it: a zero would read as an empty root disk.
         if (h.rootDisk) {
@@ -367,6 +377,7 @@ function ensureFleetGauges(): void {
       hostDiskUsedGauge,
       hostDiskFreeGauge,
       hostCacheCountGauge,
+      hostCacheBytesGauge,
       hostRootDiskUsedGauge,
       hostRootDiskFreeGauge,
       hostTapsInUseGauge,
