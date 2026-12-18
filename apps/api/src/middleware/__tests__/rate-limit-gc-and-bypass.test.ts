@@ -154,4 +154,89 @@ describe('rateLimiter — background GC', () => {
       Date.now = realNow
     }
   })
+
+  it('GC does not evict active buckets when windowMs exceeds 120s', async () => {
+    const windowMs = 10 * 60 * 1000
+    const mw = rateLimiter('gc-long-window', { max: 1, windowMs })
+    const realNow = Date.now
+    let now = 1_000_000
+    Date.now = () => now
+    try {
+      const first = await mw(makeContext({ 'x-forwarded-for': 'long-ip' }), next)
+      expect(first).toBeUndefined()
+
+      now += 3 * 60 * 1000
+      capturedGcCallback!()
+
+      const blocked = (await mw(
+        makeContext({ 'x-forwarded-for': 'long-ip' }),
+        next,
+      )) as FakeJsonResponse
+      expect(blocked.status).toBe(429)
+
+      now += 8 * 60 * 1000
+      capturedGcCallback!()
+
+      const allowed = await mw(makeContext({ 'x-forwarded-for': 'long-ip' }), next)
+      expect(allowed).toBeUndefined()
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it('shares the longest windowMs retention across callers on the same store name', async () => {
+    const longMw = rateLimiter('gc-shared-store', { max: 1, windowMs: 10 * 60 * 1000 })
+    rateLimiter('gc-shared-store', { max: 1, windowMs: 1000 })
+    const realNow = Date.now
+    let now = 2_000_000
+    Date.now = () => now
+    try {
+      await longMw(makeContext({ 'x-forwarded-for': 'shared-ip' }), next)
+      now += 3 * 60 * 1000
+      capturedGcCallback!()
+
+      const blocked = (await longMw(
+        makeContext({ 'x-forwarded-for': 'shared-ip' }),
+        next,
+      )) as FakeJsonResponse
+      expect(blocked.status).toBe(429)
+    } finally {
+      Date.now = realNow
+    }
+  })
+})
+
+describe('rateLimiter — sliding window compaction', () => {
+  it('prunes and compacts expired timestamps accurately across overlapping windows', async () => {
+    const mw = rateLimiter('compact-window', { max: 3, windowMs: 1000 })
+    const realNow = Date.now
+    let now = 3_000_000
+    Date.now = () => now
+    try {
+      const ctx = () => makeContext({ 'x-forwarded-for': 'compact-ip' })
+      expect(await mw(ctx(), next)).toBeUndefined()
+      now += 400
+      expect(await mw(ctx(), next)).toBeUndefined()
+      now += 400
+      expect(await mw(ctx(), next)).toBeUndefined()
+      expect(((await mw(ctx(), next)) as FakeJsonResponse).status).toBe(429)
+
+      now += 300
+      const allowedAfterFirst = ctx()
+      expect(await mw(allowedAfterFirst, next)).toBeUndefined()
+      expect(allowedAfterFirst._responseHeaders['X-RateLimit-Remaining']).toBe('0')
+
+      now += 400
+      const allowedAfterSecond = ctx()
+      expect(await mw(allowedAfterSecond, next)).toBeUndefined()
+      expect(allowedAfterSecond._responseHeaders['X-RateLimit-Remaining']).toBe('0')
+
+      now += 1500
+      const resetCtx = ctx()
+      expect(await mw(resetCtx, next)).toBeUndefined()
+      expect(resetCtx._responseHeaders['X-RateLimit-Remaining']).toBe('2')
+    } finally {
+      Date.now = realNow
+    }
+  })
 })

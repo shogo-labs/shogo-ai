@@ -12,8 +12,16 @@ import type { Context, Next, MiddlewareHandler } from 'hono'
 
 const LOAD_TEST_SECRET = process.env.LOAD_TEST_SECRET
 
+const DEFAULT_GC_RETENTION_MS = 120_000
+
 interface RateLimitEntry {
   timestamps: number[]
+  head: number
+}
+
+interface RateLimitStore {
+  entries: Map<string, RateLimitEntry>
+  retentionMs: number
 }
 
 interface RateLimitOptions {
@@ -29,13 +37,16 @@ interface RateLimitOptions {
   skipPrefixes?: string[]
 }
 
-const stores = new Map<string, Map<string, RateLimitEntry>>()
+const stores = new Map<string, RateLimitStore>()
 
-function getStore(name: string): Map<string, RateLimitEntry> {
+function getStore(name: string, windowMs: number): RateLimitStore {
+  const minRetention = Math.max(DEFAULT_GC_RETENTION_MS, windowMs)
   let store = stores.get(name)
   if (!store) {
-    store = new Map()
+    store = { entries: new Map(), retentionMs: minRetention }
     stores.set(name, store)
+  } else if (minRetention > store.retentionMs) {
+    store.retentionMs = minRetention
   }
   return store
 }
@@ -47,9 +58,10 @@ function ensureGC() {
   gcTimer = setInterval(() => {
     const now = Date.now()
     for (const store of stores.values()) {
-      for (const [key, entry] of store) {
-        if (entry.timestamps.length === 0 || entry.timestamps[entry.timestamps.length - 1] < now - 120_000) {
-          store.delete(key)
+      const cutoff = now - store.retentionMs
+      for (const [key, entry] of store.entries) {
+        if (entry.head >= entry.timestamps.length || entry.timestamps[entry.timestamps.length - 1] < cutoff) {
+          store.entries.delete(key)
         }
       }
     }
@@ -76,7 +88,7 @@ export function rateLimiter(
   const message = opts.message ?? 'Too many requests, please try again later'
   const keyGenerator = opts.keyGenerator ?? getClientIp
   const skipPrefixes = opts.skipPrefixes
-  const store = getStore(name)
+  const store = getStore(name, windowMs)
 
   ensureGC()
 
@@ -87,7 +99,7 @@ export function rateLimiter(
     }
 
     if (skipPrefixes?.length) {
-      const path = new URL(c.req.url).pathname
+      const path = c.req.path ?? new URL(c.req.url).pathname
       if (skipPrefixes.some((p) => path.startsWith(p))) {
         await next()
         return
@@ -98,15 +110,25 @@ export function rateLimiter(
     const now = Date.now()
     const windowStart = now - windowMs
 
-    let entry = store.get(key)
+    let entry = store.entries.get(key)
     if (!entry) {
-      entry = { timestamps: [] }
-      store.set(key, entry)
+      entry = { timestamps: [], head: 0 }
+      store.entries.set(key, entry)
     }
 
-    entry.timestamps = entry.timestamps.filter((t) => t > windowStart)
+    const ts = entry.timestamps
+    let head = entry.head
+    while (head < ts.length && ts[head] <= windowStart) {
+      head++
+    }
+    if (head > 0 && head >= ts.length >> 1) {
+      ts.splice(0, head)
+      head = 0
+    }
+    entry.head = head
 
-    if (entry.timestamps.length >= max) {
+    const active = ts.length - head
+    if (active >= max) {
       c.header('Retry-After', String(Math.ceil(windowMs / 1000)))
       c.header('X-RateLimit-Limit', String(max))
       c.header('X-RateLimit-Remaining', '0')
@@ -116,10 +138,10 @@ export function rateLimiter(
       )
     }
 
-    entry.timestamps.push(now)
+    ts.push(now)
 
     c.header('X-RateLimit-Limit', String(max))
-    c.header('X-RateLimit-Remaining', String(max - entry.timestamps.length))
+    c.header('X-RateLimit-Remaining', String(max - (active + 1)))
 
     await next()
   }
