@@ -244,6 +244,7 @@ export function trackReturnVisit(
  */
 export const BILLING_EVENTS = {
   CHECKOUT_STARTED: 'checkout_started',
+  CHECKOUT_EXPIRED: 'checkout_expired',
   SUBSCRIPTION_STARTED: 'subscription_started',
   /** A free trial's first paid invoice: the trial became revenue. */
   TRIAL_CONVERTED: 'trial_converted',
