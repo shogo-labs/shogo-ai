@@ -251,6 +251,7 @@ import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
 import { checkoutAttributionMetadata } from './lib/signup-attribution'
+import { parseStoredSignupIntent } from './lib/signup-intent'
 import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent, trialConvertedProperties } from './lib/product-events'
 import { buildCheckoutConversionEvents, buildInitiateCheckoutEvent, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
@@ -8934,7 +8935,9 @@ app.post('/api/billing/checkout', async (c) => {
       entry: requestedEntry,
     } = body
 
-    if (!workspaceId || (!requestedOffer && (!planId || !requestedInterval))) {
+    const carriedOffer = requestedOffer ? null : await carriedIntroOfferForUser(userId)
+    const effectiveOffer = requestedOffer ?? carriedOffer
+    if (!workspaceId || (!effectiveOffer && (!planId || !requestedInterval))) {
       return c.json({ error: { code: 'invalid_request', message: 'Missing required fields' } }, 400)
     }
 
@@ -8976,16 +8979,16 @@ app.post('/api/billing/checkout', async (c) => {
       }, 409)
     }
 
-    const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
+    const isSoloFounder = effectiveOffer === soloFounderService.SOLO_FOUNDER_OFFER
 
     // An offer this server does not know must not slide into a full-price
     // Checkout: the page that sent it promised a discount, so paying list price
     // is the one outcome worse than an error. Refuse instead. A desktop/local
     // API has no `isIntroOfferKey` (no cloud deps) and keeps its old behaviour.
     const isKnownIntroOffer = typeof basicIntroOfferService.isIntroOfferKey === 'function'
-      && basicIntroOfferService.isIntroOfferKey(requestedOffer)
-    if (requestedOffer && !isSoloFounder && typeof basicIntroOfferService.isIntroOfferKey === 'function' && !isKnownIntroOffer) {
-      return c.json({ error: { code: 'invalid_offer', message: `Unknown offer: ${requestedOffer}` } }, 400)
+      && basicIntroOfferService.isIntroOfferKey(effectiveOffer)
+    if (effectiveOffer && !isSoloFounder && typeof basicIntroOfferService.isIntroOfferKey === 'function' && !isKnownIntroOffer) {
+      return c.json({ error: { code: 'invalid_offer', message: `Unknown offer: ${effectiveOffer}` } }, 400)
     }
 
     // The intro offers: a cheap first period on a real paid subscription, no
@@ -8995,8 +8998,8 @@ app.post('/api/billing/checkout', async (c) => {
     // `basic-intro-offer.service`, so a third offer is data, not code.
     // `isIntroOfferKey` is absent on a desktop/local API with no cloud deps.
     const introOffer = typeof basicIntroOfferService.isIntroOfferKey === 'function'
-      && basicIntroOfferService.isIntroOfferKey(requestedOffer)
-      ? requestedOffer
+      && basicIntroOfferService.isIntroOfferKey(effectiveOffer)
+      ? effectiveOffer
       : null
     if (introOffer) {
       const offerSpec = basicIntroOfferService.introOfferSpec(introOffer)
@@ -9358,14 +9361,39 @@ function planDecoration<T>(label: string, value: Promise<T> | T, fallback: T): P
  * checkout route re-checks eligibility and refuses, so `eligible` here is a
  * label, never the gate.
  */
+async function carriedIntroOfferForUser(userId?: string | null): Promise<string | null> {
+  if (!userId || typeof basicIntroOfferService.isIntroOfferKey !== 'function') return null
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { signupIntent: true } })
+  const offer = parseStoredSignupIntent(user?.signupIntent)?.offer
+  return basicIntroOfferService.isIntroOfferKey(offer) ? offer : null
+}
+
 async function trialReplacementForVisitor(params: {
   country: string | null
   userId?: string | null
   workspaceId: string
 }) {
-  const key = trialReplacementOffer(params.country)
+  const geographicKey = trialReplacementOffer(params.country)
+  const carriedKey = geographicKey ? null : await carriedIntroOfferForUser(params.userId)
+  const key = geographicKey ?? carriedKey
   if (!key) return null
+  if (!basicIntroOfferService.isIntroOfferAvailableIn?.(key, params.country)) return null
+
   const priced = regionalOffers(params.country).find((offer: any) => offer.key === key && offer.plan === 'basic')
+    ?? (() => {
+      const spec = basicIntroOfferService.introOfferSpec?.(key)
+      const price = basicIntroOfferService.introOfferPrices?.(key)?.plans?.basic
+      if (!spec || !price) return null
+      return {
+        key,
+        plan: 'basic',
+        currency: String(spec.currency ?? 'usd').toUpperCase(),
+        amount: price.intro,
+        renewalAmount: price.renewal,
+        months: spec.months,
+        disclosure: basicIntroOfferService.introOfferDisclosure?.(key, 'basic') ?? '',
+      }
+    })()
   if (!priced) return null
   if (typeof basicIntroOfferService.checkEligibility !== 'function') return null
   const eligibility = await basicIntroOfferService.checkEligibility({
@@ -11499,6 +11527,15 @@ app.post('/api/webhooks/stripe', async (c) => {
         // service enforces the gates and the ledger; wrap it so a failed send
         // never 500s the webhook (Stripe would retry forever).
         const session = event.data.object as StripeTypes.Checkout.Session
+        trackBillingEvent(session.metadata?.userId, BILLING_EVENTS.CHECKOUT_EXPIRED, {
+          offer: session.metadata?.offer || 'none',
+          plan: session.metadata?.planId,
+          billing_interval: session.metadata?.billingInterval,
+          trial: session.metadata?.trial === 'true',
+          checkout_session_id: session.id,
+          workspace_id: session.metadata?.workspaceId,
+          ...billingAttributionProperties(session.metadata),
+        }, { dedupeKey: session.id, timestamp: new Date(event.created * 1000) })
         try {
           const { handleCheckoutSessionExpired } = await import('./services/abandoned-checkout.service')
           const result = await handleCheckoutSessionExpired(session)

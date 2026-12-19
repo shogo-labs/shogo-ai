@@ -163,6 +163,12 @@ describe('POST /api/onboarding/complete', () => {
     expect(s.userUpdates[0].data.signupIntent).toBe(JSON.stringify({ plan: 'basic', offer: 'basic_intro' }))
   })
 
+  test('a paid intro offer survives plain onboarding for a later checkout', async () => {
+    s.user = { signupIntent: JSON.stringify({ prompt: 'build me a site', plan: 'basic', offer: 'india_intro' }) }
+    await makeApp().request('/api/onboarding/complete', { method: 'POST' })
+    expect(s.userUpdates[0].data.signupIntent).toBe(JSON.stringify({ plan: 'basic', offer: 'india_intro' }))
+  })
+
   test('keepPlanOffer with no plan still clears the whole intent', async () => {
     s.user = { signupIntent: JSON.stringify({ prompt: 'build me a site' }) }
     await makeApp().request('/api/onboarding/complete', {
