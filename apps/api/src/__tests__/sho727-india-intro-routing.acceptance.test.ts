@@ -235,6 +235,23 @@ describe('SHO-727 /api/billing/workspace-plan publishes introOffer', () => {
     expect(json.introOffer).toBeNull()
   })
 
+  test('a carried India offer survives a missing country header', async () => {
+    const { user, workspace } = await buyer()
+    await db.user.update({
+      where: { id: user.id },
+      data: { signupIntent: JSON.stringify({ plan: 'basic', offer: 'india_intro' }) },
+    })
+
+    const { json } = await get(user.id, `/api/billing/workspace-plan?workspaceId=${workspace.id}`)
+
+    expect(json.introOffer).toMatchObject({
+      key: 'india_intro',
+      currency: 'INR',
+      amount: 99,
+      renewalAmount: 699,
+    })
+  })
+
   test('an Indian buyer who already subscribed is told why, not sold it', async () => {
     const { user, workspace } = await buyer()
     await db.subscription.create({
@@ -363,6 +380,29 @@ describe('SHO-727 /api/billing/checkout records country + entry', () => {
     const params = lastSession()
     expect(params.metadata.country).toBeUndefined()
     expect(params.metadata.entry).toBe('billing_basic')
+  })
+
+  test('a carried India offer prevents a missing country header from falling back to the USD trial', async () => {
+    const { user, workspace } = await buyer()
+    await db.user.update({
+      where: { id: user.id },
+      data: { signupIntent: JSON.stringify({ plan: 'basic', offer: 'india_intro' }) },
+    })
+
+    const { res, json } = await post(user.id, '/api/billing/checkout', {
+      workspaceId: workspace.id,
+      planId: 'basic',
+      billingInterval: 'monthly',
+      seats: 1,
+      trial: true,
+      entry: 'billing_basic',
+    })
+
+    expect(res.status).toBe(200)
+    expect(json.offer).toBe('india_intro')
+    const params = lastSession()
+    expect(params.metadata).toMatchObject({ offer: 'india_intro', currency: 'inr' })
+    expect(params.subscription_data.trial_period_days).toBeUndefined()
   })
 
   test('the India offer is refused outside India rather than sold at the wrong price', async () => {
