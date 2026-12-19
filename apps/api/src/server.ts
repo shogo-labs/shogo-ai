@@ -9365,7 +9365,7 @@ async function carriedIntroOfferForUser(userId?: string | null): Promise<string 
   if (!userId || typeof basicIntroOfferService.isIntroOfferKey !== 'function') return null
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { signupIntent: true } })
   const offer = parseStoredSignupIntent(user?.signupIntent)?.offer
-  return basicIntroOfferService.isIntroOfferKey(offer) ? offer : null
+  return basicIntroOfferService.isIntroOfferKey(offer) ? offer ?? null : null
 }
 
 async function trialReplacementForVisitor(params: {
