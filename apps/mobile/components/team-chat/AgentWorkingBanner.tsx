@@ -23,7 +23,7 @@ export function AgentWorkingBanner({
   polling: boolean
 }) {
   const router = useRouter()
-  const activity = useAgentActivity({ light: true, polling })
+  const activity = useAgentActivity({ light: true, polling, afterFirstPaint: true })
   const work = useMemo(
     () => agentWorkingOn(activity.tasks, activity.activeChats).get(projectId) ?? null,
     [activity.tasks, activity.activeChats, projectId],

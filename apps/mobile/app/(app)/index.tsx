@@ -33,6 +33,7 @@ import {
 } from '../../contexts/domain'
 import { ComposerPlusSection } from '../../components/chat/ComposerPlusMenu'
 import { WorkspaceMovedBanner } from '../../components/settings/WorkspaceMovedBanner'
+import { HostedWorkspaceOfflineBanner } from '../../components/settings/HostedWorkspaceOfflineBanner'
 import {
   ChatInput,
   DEFAULT_MODEL,
@@ -871,6 +872,9 @@ export const HomeScreen = observer(function HomeScreen({
           id: installed.projectId,
           chatSessionId: chatSession.id,
           initialMessage: onboardingMessage,
+          // The app wrote this for the person: it is not their first typed
+          // turn, so it must not send `Activated` (SHO-708).
+          initialMessageOrigin: 'auto',
           showIntegrations: '1',
           ...(Platform.OS !== 'web' ? { tab: 'chat-fullscreen' } : {}),
         },
@@ -1140,6 +1144,7 @@ export const HomeScreen = observer(function HomeScreen({
                 : restComposerSidePad,
             }}
           >
+            <HostedWorkspaceOfflineBanner />
             <WorkspaceMovedBanner />
             {composer}
           </Animated.View>
@@ -1159,7 +1164,11 @@ export const HomeScreen = observer(function HomeScreen({
       ) : (
         <View className="relative flex-1 items-center justify-center px-4">
           <LovableGradient isDark={isDark} />
-          <Animated.View className="relative w-full items-center justify-center" style={CONTENT_MAX_WIDTH}>
+          <Animated.View
+            className="relative w-full items-center justify-center"
+            style={CONTENT_MAX_WIDTH}
+          >
+            <HostedWorkspaceOfflineBanner />
             {greeting}
             {composer}
           </Animated.View>

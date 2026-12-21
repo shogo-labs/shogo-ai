@@ -50,6 +50,7 @@ let customGetResponse: any = null
 let customGetError: any = null
 let customListResponse: any = { items: [] }
 let createConflict = false
+let createConflictOnce = false
 let deleteNotFound = false
 let projectRecordResponse: any = null
 let workspaceInstanceSize = 'small'
@@ -68,7 +69,8 @@ mock.module('@kubernetes/client-node', () => withK8sExports({
     listNamespacedCustomObject: async () => customListResponse,
     createNamespacedCustomObject: async (args: any) => {
       capture.push({ api: 'CustomObjectsApi', method: 'createNamespacedCustomObject', args: [args] })
-      if (createConflict) {
+      if (createConflict || createConflictOnce) {
+        createConflictOnce = false
         const err: any = new Error('AlreadyExists')
         err.code = 409
         err.body = { reason: 'AlreadyExists' }
@@ -103,6 +105,7 @@ mock.module('@kubernetes/client-node', () => withK8sExports({
 
 let projectKnativeServiceName: string | null = null
 let customDomainRows: { hostname: string }[] = []
+let customDomainFindManyArgs: any[] = []
 mock.module('../lib/prisma', () => withPrismaExports({
   prisma: {
     project: {
@@ -125,7 +128,10 @@ mock.module('../lib/prisma', () => withPrismaExports({
       findUnique: async () => ({ instanceSize: workspaceInstanceSize }),
     },
     customDomain: {
-      findMany: async () => customDomainRows,
+      findMany: async (args: any) => {
+        customDomainFindManyArgs.push(args)
+        return customDomainRows
+      },
     },
     $queryRawUnsafe: async () => queryRawRows,
     $executeRawUnsafe: async (sql: string) => {
@@ -530,6 +536,45 @@ describe('published custom-domain DomainMappings', () => {
     createConflict = true
     const mgr = new KnativeProjectManager()
     await expect(mgr.createPublishedDomainMapping('acme', 'p1', 'production')).resolves.toBeUndefined()
+  })
+
+  test('only verified (active) custom hostnames are mapped (SEC-23)', async () => {
+    customDomainFindManyArgs = []
+    customDomainRows = [{ hostname: 'acme.example' }]
+    const mgr = new KnativeProjectManager()
+    await mgr.createPublishedDomainMapping('acme', 'p1', 'production')
+    expect(customDomainFindManyArgs.at(-1)?.where).toEqual({ projectId: 'p1', status: 'active' })
+  })
+
+  test('an existing mapping owned by this project is left alone', async () => {
+    createConflictOnce = true
+    customGetResponse = {
+      metadata: { name: 'acme.example', labels: { 'shogo.io/project': 'p1' } },
+      spec: { ref: { name: 'published-p1' } },
+    }
+    const mgr = new KnativeProjectManager()
+    await mgr.createPublishedCustomDomainMapping('acme.example', 'acme', 'p1')
+    const deletes = capture.filter((c) => c.method === 'deleteNamespacedCustomObject')
+    expect(deletes.length).toBe(0)
+    customGetResponse = null
+  })
+
+  test("an existing mapping that points at another project's app is replaced (SEC-23)", async () => {
+    createConflictOnce = true
+    customGetResponse = {
+      metadata: { name: 'acme.example', labels: { 'shogo.io/project': 'p-other' } },
+      spec: { ref: { name: 'published-p-other' } },
+    }
+    const mgr = new KnativeProjectManager()
+    await mgr.createPublishedCustomDomainMapping('acme.example', 'acme', 'p1')
+    const deleted = unique(
+      capture.filter((c) => c.method === 'deleteNamespacedCustomObject').map((c) => c.args[0]),
+    ).map((a: any) => a.name)
+    expect(deleted).toEqual(['acme.example'])
+    const last = dmCreates().at(-1)
+    expect(last.metadata.name).toBe('acme.example')
+    expect(last.spec.ref.name).toBe('published-p1')
+    customGetResponse = null
   })
 
   test('deleting the published mapping also deletes its custom-hostname mappings', async () => {

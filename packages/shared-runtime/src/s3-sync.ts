@@ -1204,8 +1204,16 @@ export class S3Sync {
       'chat-files',
     ])
     if (filesToInclude.length === 0) return null
-    await this.createArchive(destPath, filesToInclude)
-    return { bytes: statSync(destPath).size }
+    try {
+      await this.createArchive(destPath, filesToInclude, { ownDestination: true })
+      return { bytes: statSync(destPath).size }
+    } catch (err) {
+      // Never leave a half-written archive where the caller expects a complete
+      // one: the metal host pulls these bytes, and a truncated tar looks like a
+      // valid export of an empty project (SHO-701).
+      await unlink(destPath).catch(() => {})
+      throw err
+    }
   }
 
   /**
@@ -1218,22 +1226,44 @@ export class S3Sync {
    * every save and every cold start (SHO-478). Otherwise the bytes are packed
    * normally, because dropping them would leave the content durable nowhere.
    */
-  private async createArchive(destPath: string, filesToInclude: string[]): Promise<void> {
+  private async createArchive(
+    destPath: string,
+    filesToInclude: string[],
+    opts: { ownDestination?: boolean } = {},
+  ): Promise<void> {
     const rels = filesToInclude.map((f) => relative(this.config.localDir, f))
     const pointers = this.lfsObjectsDurable
       ? await this.lfsPointerContents(rels)
       : new Map<string, string>()
 
+    /**
+     * Pack `rels` at `cwd` into `destPath`.
+     *
+     * With `ownDestination` we open the destination ourselves and stream into
+     * it, so no outcome can leave a write handle behind: tar's own cleanup
+     * leaked one when packing threw mid-stream (a file vanishing under the
+     * walk), and the guest then held a write fd on a deleted spool file until
+     * it ran out of space (SHO-701). A `tar.create` that throws happens before
+     * the file is even opened.
+     */
+    const pack = async (cwd: string): Promise<void> => {
+      if (!opts.ownDestination) {
+        await tar.create({ gzip: true, file: destPath, cwd, portable: true }, rels)
+        return
+      }
+      const packer = await tar.create({ gzip: true, cwd, portable: true }, rels)
+      const dest = createWriteStream(destPath)
+      try {
+        await pipeline(packer, dest)
+      } finally {
+        // `pipeline` destroys both sides on success and on failure; this covers
+        // a destination that was never handed to it.
+        if (!dest.destroyed) dest.destroy()
+      }
+    }
+
     if (pointers.size === 0) {
-      await tar.create(
-        {
-          gzip: true,
-          file: destPath,
-          cwd: this.config.localDir,
-          portable: true,
-        },
-        rels,
-      )
+      await pack(this.config.localDir)
       return
     }
 
@@ -1262,15 +1292,7 @@ export class S3Sync {
           await copyFile(join(this.config.localDir, rel), dst)
         }
       }
-      await tar.create(
-        {
-          gzip: true,
-          file: destPath,
-          cwd: staging,
-          portable: true,
-        },
-        rels,
-      )
+      await pack(staging)
     } finally {
       await rm(staging, { recursive: true, force: true }).catch(() => {})
     }
@@ -1416,12 +1438,14 @@ export class S3Sync {
     )
   }
 
-  private async uploadProjectArchive(forceWriteWhenSuppressed: boolean = false): Promise<void> {
+  private async uploadProjectArchive(
+    forceWriteWhenSuppressed: boolean = false,
+  ): Promise<{ written: boolean; bytes: number; reason?: string }> {
     if (this.suppressProjectArchive && !forceWriteWhenSuppressed) {
       // Honor the suppress flag: agent-runtime is in git_only mode and
       // owns Layer 2 via GitWorkspaceSync. No-op on every path that
       // would otherwise re-tar + PUT.
-      return
+      return { written: false, bytes: 0, reason: 'suppressed' }
     }
     const startTime = Date.now()
     const tempArchive = join('/tmp', `project-${this.config.prefix}-src-upload.tar.gz`)
@@ -1440,7 +1464,7 @@ export class S3Sync {
 
     if (filesToInclude.length === 0) {
       console.log(`[S3Sync] No project files to include after filtering`)
-      return
+      return { written: false, bytes: 0, reason: 'no-files' }
     }
 
     // Clear pending uploads before archiving
@@ -1458,7 +1482,9 @@ export class S3Sync {
     if (archiveHash === this.lastUploadHash) {
       console.log(`[S3Sync] Project archive unchanged (hash=${archiveHash.slice(0, 12)}), skipping upload`)
       await unlink(tempArchive).catch(() => {})
-      return
+      // "Unchanged" is only reachable after this instance uploaded these exact
+      // bytes, so the store already holds this content.
+      return { written: true, bytes: archiveSize, reason: 'unchanged' }
     }
 
     // Check storage quota before uploading
@@ -1466,7 +1492,7 @@ export class S3Sync {
     if (quotaBytes > 0 && archiveSize > quotaBytes) {
       console.warn(`[S3Sync] Archive size (${this.formatBytes(archiveSize)}) exceeds storage quota (${this.formatBytes(quotaBytes)}), skipping upload`)
       await unlink(tempArchive).catch(() => {})
-      return
+      return { written: false, bytes: archiveSize, reason: 'quota' }
     }
 
     // Upload to S3
@@ -1477,7 +1503,7 @@ export class S3Sync {
       // Refused or lost a race: the stored archive is untouched, and we must not
       // remember this content as uploaded or the next tick would skip retrying.
       await unlink(tempArchive).catch(() => {})
-      return
+      return { written: false, bytes: archiveSize, reason: outcome }
     }
 
     const uploadTime = Date.now() - uploadStart
@@ -1489,6 +1515,37 @@ export class S3Sync {
 
     this.stats.uploaded = filesToInclude.length
     this.stats.archiveSize = archiveSize
+    return { written: true, bytes: archiveSize }
+  }
+
+  /**
+   * Force a fresh Layer 2 (`project-src.tar.gz`) write from the live workspace,
+   * even when the session suppresses it (`git_only`).
+   *
+   * The publish flow calls this through `/agent/git-flush` before the revision
+   * rolls: the archive is the published pod's *fallback* hydrate path, so if it
+   * is older than the commit being published, a pod that falls back serves the
+   * source of the previous publish — silently (SHO-707 §A). Unlike
+   * `flushAndShutdown` this leaves the watcher and the periodic sync running.
+   *
+   * Returns what happened so the caller can report (and fail loudly on) an
+   * archive it did not write.
+   */
+  async uploadProjectArchiveNow(): Promise<{ written: boolean; bytes: number; reason?: string }> {
+    if (this.isUploading) {
+      return { written: false, bytes: 0, reason: 'upload-in-flight' }
+    }
+    this.isUploading = true
+    try {
+      return await this.uploadProjectArchive(true)
+    } catch (error: any) {
+      const msg = `project archive upload failed: ${error?.message ?? error}`
+      console.error(`[S3Sync] ${msg}`)
+      this.stats.errors.push(msg)
+      return { written: false, bytes: 0, reason: 'error' }
+    } finally {
+      this.isUploading = false
+    }
   }
 
   /**

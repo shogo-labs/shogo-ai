@@ -4,8 +4,11 @@
  * Settings → Backup & export.
  *
  * A thin frame around {@link WorkspaceExportSection}: this view owns the page
- * padding and the heading, the section owns the two cards (export + import) so
- * the same section can be dropped into a channel doc or a project panel later.
+ * padding, the section owns the two cards (export + import) so the same section
+ * can be dropped into a channel doc or a project panel later. The tab name is
+ * the page's one title — the Settings header draws it, and the same words as a
+ * second heading here read as two pages stacked (SHO-682); the one-line blurb
+ * lives on the tab definition and is drawn under that header.
  *
  * It also owns the `?move=` deep link: the project menu's "Move to a cloud
  * workspace…" opens `?tab=data&move=desktop_to_cloud&…` and this view hands the
@@ -17,7 +20,6 @@ import { useCallback, useMemo, useRef } from 'react'
 import { ScrollView, View, type LayoutChangeEvent } from 'react-native'
 import { useLocalSearchParams } from 'expo-router'
 import { parseWorkspaceMoveParams } from '../../lib/workspace-move-deeplink'
-import { Text } from './account-sheet-chrome'
 import { WorkspaceExportSection } from './WorkspaceExportSection'
 import { WorkspaceMoveSection } from './WorkspaceMoveSection'
 
@@ -58,13 +60,6 @@ export function WorkspaceExportView() {
       showsVerticalScrollIndicator={false}
     >
       <View className="gap-4 px-4 pt-4 sm:px-6">
-        <View className="gap-1">
-          <Text className="text-xl font-semibold">Backup &amp; export</Text>
-          <Text className="text-sm text-muted-foreground">
-            Download everything that belongs to this workspace as one archive, restore one, or
-            move the workspace to the other side without an archive at all.
-          </Text>
-        </View>
         <WorkspaceExportSection />
         <View onLayout={onMoveLayout}>
           <WorkspaceMoveSection initial={initial} />

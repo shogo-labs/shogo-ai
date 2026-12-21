@@ -313,7 +313,9 @@ exit 1
     // The label is how fc-init finds the drive; device order is not a contract.
     expect(res.stdout).toContain('label shogo-stackcache')
     expect(res.stdout).toContain('METAL_STACK_CACHE=')
-  })
+    // The child gets 60s (runStackCache); bun's 5s default killed it on a loaded
+    // runner, so the test failed as a timeout rather than on the script's exit.
+  }, 60_000)
 
   test('refuses to ship a drive with no bun tree, and leaves nothing behind', () => {
     const { res, img, work } = runStackCache({ withBun: false })

@@ -63,6 +63,7 @@ export interface ProjectType {
   preferredInstancePolicy: string
   cloudSyncMode: CloudSyncMode
   workspaceDiskGiB?: number
+  diskAutoGrewAt?: Date
   vmMemoryMiB?: number
   vmVcpus?: number
   myPermissions?: string[]
@@ -108,6 +109,7 @@ export interface ProjectCreateInput {
   preferredInstancePolicy?: string
   cloudSyncMode?: CloudSyncMode
   workspaceDiskGiB?: number
+  diskAutoGrewAt?: Date
   vmMemoryMiB?: number
   vmVcpus?: number
 }
@@ -152,6 +154,7 @@ export interface ProjectUpdateInput {
   preferredInstancePolicy?: string
   cloudSyncMode?: CloudSyncMode
   workspaceDiskGiB?: number
+  diskAutoGrewAt?: Date
   vmMemoryMiB?: number
   vmVcpus?: number
 }

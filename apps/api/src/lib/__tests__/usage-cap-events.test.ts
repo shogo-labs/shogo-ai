@@ -7,7 +7,7 @@
  * `hit_cap` event. The prisma and Loops layers are faked here — the point is
  * the contract, not the transport.
  */
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
 
 interface UpdateCall { model: 'user' | 'usageWallet'; args: any }
 const updates: UpdateCall[] = []
@@ -15,6 +15,8 @@ const events: Array<{ userId: string; name: string; props: any }> = []
 let windowsImpl: () => Promise<any>
 /** What `prisma.user.findUnique` answers with — the first-session rule reads it. */
 let userCreatedAt: Date | null = null
+/** What a guarded `user.updateMany` claims: 0 once the marker is already set. */
+let userUpdateCount = 1
 
 mock.module('../../services/billing-runtime', () => ({
   getUsageWindows: () => windowsImpl(),
@@ -26,7 +28,7 @@ mock.module('../prisma', () => ({
       findUnique: async () => (userCreatedAt ? { createdAt: userCreatedAt } : null),
       updateMany: (args: any) => {
         updates.push({ model: 'user', args })
-        return Promise.resolve({ count: 1 })
+        return Promise.resolve({ count: userUpdateCount })
       },
     },
     usageWallet: {
@@ -61,6 +63,7 @@ beforeEach(() => {
   events.length = 0
   windowsImpl = async () => exhaustedWeek()
   userCreatedAt = null
+  userUpdateCount = 1
 })
 
 describe('usage cap recording', () => {
@@ -136,5 +139,56 @@ describe('firstPreviewSeenAt', () => {
     await recordFirstPreviewSeen(null)
     await recordFirstPreviewSeen('system')
     expect(updates).toHaveLength(0)
+  })
+})
+
+describe('preview_seen', () => {
+  // The opens below carry their own `now`; pinned so the suite never reads the real date.
+  beforeAll(() => setSystemTime(new Date('2026-12-15T12:00:00Z')))
+  afterAll(() => setSystemTime())
+
+  const realFetch = globalThis.fetch
+  let captured: any[] = []
+
+  beforeEach(() => {
+    captured = []
+    process.env.POSTHOG_API_KEY = 'phc_test'
+    globalThis.fetch = mock(async (_url: string, init: RequestInit) => {
+      captured.push(JSON.parse(String(init.body)))
+      return new Response('{}', { status: 200 })
+    }) as unknown as typeof fetch
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    delete process.env.POSTHOG_API_KEY
+  })
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  it('goes to PostHog once per user, project and day, first_preview on the open that set the marker', async () => {
+    const morning = new Date('2026-12-15T08:00:00Z')
+    expect(await recordFirstPreviewSeen('pv-1', 'proj-a', morning)).toBe(true)
+    userUpdateCount = 0
+    expect(await recordFirstPreviewSeen('pv-1', 'proj-a', new Date('2026-12-15T09:00:00Z'))).toBe(false)
+    expect(await recordFirstPreviewSeen('pv-1', 'proj-b', new Date('2026-12-15T09:30:00Z'))).toBe(true)
+    expect(await recordFirstPreviewSeen('pv-1', 'proj-a', new Date('2026-12-16T08:00:00Z'))).toBe(true)
+    await settle()
+
+    expect(captured.map((e) => [e.event, e.properties.project_id, e.properties.first_preview])).toEqual([
+      ['preview_seen', 'proj-a', true],
+      ['preview_seen', 'proj-b', false],
+      ['preview_seen', 'proj-a', false],
+    ])
+    expect(captured.every((e) => e.distinct_id === 'pv-1')).toBe(true)
+    // PostHog only: drip campaigns do not read it.
+    expect(events).toHaveLength(0)
+  })
+
+  it('still stamps the marker when the caller has no project id, but sends no event', async () => {
+    expect(await recordFirstPreviewSeen('pv-2')).toBe(false)
+    await settle()
+    expect(updates.find((u) => u.model === 'user')?.args.where).toEqual({ id: 'pv-2', firstPreviewSeenAt: null })
+    expect(captured).toHaveLength(0)
   })
 })

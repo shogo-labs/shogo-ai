@@ -764,6 +764,16 @@ spec:
                   name: api-secrets
                   key: SHOGO_EDGE_PROXY_SECRET
                   optional: true
+            # Signs the API's own server ("system") proxy tokens, apart from
+            # BETTER_AUTH_SECRET. Rotating it revokes every server token at once.
+            # Lives in its own secret (not api-secrets, which the deploy rebuilds).
+            # Optional: without it the key is derived from the proxy secret.
+            - name: AI_PROXY_SYSTEM_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ai-proxy-system-secret
+                  key: AI_PROXY_SYSTEM_SECRET
+                  optional: true
             # Slack OAuth (install, callback, events/interactions). Values come
             # from the Slack app built from docs/slack/manifest.yml. Optional so
             # the pod boots before the secrets exist; until then
@@ -982,6 +992,12 @@ spec:
                 secretKeyRef:
                   name: api-secrets
                   key: LOOPS_API_KEY
+                  optional: true
+            - name: POSTHOG_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: POSTHOG_API_KEY
                   optional: true
             - name: EMAIL_FROM
               value: "noreply@updates.shogo.ai"

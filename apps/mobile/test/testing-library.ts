@@ -24,47 +24,10 @@
 import { afterEach, expect, mock } from 'bun:test'
 import * as matchers from '@testing-library/jest-dom/matchers'
 import { cleanup } from '@testing-library/react'
-import { readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { reactNativeMockBase } from './react-native-mock'
+import { reactNativeCopies, reactNativeMockBase } from './react-native-mock'
 
 const Platform = reactNativeMockBase.Platform
-
-/**
- * Every physical copy of `react-native` a module in this repo can reach.
- *
- * Bun's isolated store holds more than one (one per peer-resolution variant),
- * and a workspace package resolves its own: `@shogo/shared-ui` imports the copy
- * that hangs off the repo root, not the one `apps/mobile` gets. Mocking the
- * specifier and `require.resolve('react-native')` therefore only covers this
- * app's copy, and a component that imports `cn` from
- * `@shogo/shared-ui/primitives` parsed the real Flow source — `Unexpected
- * typeof` at `react-native/index.js:27`, at module load, in every suite that
- * mocks react-native and nothing else (15 of them when `ShareFileViewer`
- * joined the markdown graph; SHO-490).
- *
- * So resolve from every workspace package too and mock each copy.
- */
-function reactNativeCopies(): string[] {
-  const repoRoot = resolve(import.meta.dir, '../../..')
-  const from = [repoRoot, resolve(import.meta.dir, '../..')]
-  try {
-    for (const entry of readdirSync(resolve(repoRoot, 'packages'), { withFileTypes: true })) {
-      if (entry.isDirectory()) from.push(resolve(repoRoot, 'packages', entry.name))
-    }
-  } catch {
-    // No packages dir (a single-app checkout): the two roots above are enough.
-  }
-  const copies = new Set<string>()
-  for (const dir of from) {
-    try {
-      copies.add(require.resolve('react-native', { paths: [dir] }))
-    } catch {
-      // That package has no react-native of its own — nothing to mock.
-    }
-  }
-  return [...copies]
-}
 
 mock.module('react-native', () => reactNativeMockBase)
 mock.module(require.resolve('react-native'), () => reactNativeMockBase)
@@ -134,7 +97,21 @@ mock.module('@sentry/react-native', () => sentryStub)
 
 // `expo-secure-store` and the better-auth Expo plugin trigger native
 // module resolution at module-load time. Tests don't exercise auth, so
-// stub them out to avoid pulling in `expo-modules-core` etc.
+// stub the storage out to avoid pulling in `expo-modules-core` etc.
+//
+// The PLUGIN is deliberately not stubbed (SHO-728). It was, and that is why a
+// 1.7 upgrade that needs `getItemAsync` on the storage wrapper shipped green:
+// every suite asserted against `expoClient: () => ({})`. It loads fine here —
+// `react-native` is the mock above (`Platform.OS === 'web'`, so it skips its
+// AppState/network listeners) and the only native module it touches at import
+// is `expo-constants`, which warns and returns null. The real contract test is
+// `lib/__tests__/native-auth-cookie.contract.test.ts`.
+//
+// This fake mirrors the REAL surface, not just the part today's code happens to
+// call: SHO-728 shipped because it had only the async trio while the app passed
+// `expo-secure-store` itself to a plugin that needs both halves, and every unit
+// test was happy. A fake that cannot express the real module cannot catch the
+// next wrapper that drops a method.
 mock.module('expo-haptics', () => ({
   impactAsync: () => Promise.resolve(),
   notificationAsync: () => Promise.resolve(),
@@ -156,17 +133,65 @@ mock.module('expo-glass-effect', () => ({
   isLiquidGlassAvailable: () => false,
   isGlassEffectAPIAvailable: () => false,
 }))
+/**
+ * `expo-secure-store`'s whole surface, sync and async, over one in-memory map.
+ * The real module has both halves and decodes/encodes `value` as a string, so a
+ * wrap that forwards only some of them fails here instead of in production.
+ */
+const secureStoreValues = new Map<string, string>()
 mock.module('expo-secure-store', () => ({
-  getItemAsync: () => Promise.resolve(null),
-  setItemAsync: () => Promise.resolve(),
-  deleteItemAsync: () => Promise.resolve(),
+  getItem: (key: string) => secureStoreValues.get(key) ?? null,
+  setItem: (key: string, value: string) => void secureStoreValues.set(key, value),
+  deleteItem: (key: string) => void secureStoreValues.delete(key),
+  getItemAsync: async (key: string) => secureStoreValues.get(key) ?? null,
+  setItemAsync: async (key: string, value: string) => void secureStoreValues.set(key, value),
+  deleteItemAsync: async (key: string) => void secureStoreValues.delete(key),
+  isAvailableAsync: async () => true,
   WHEN_UNLOCKED: 0,
   AFTER_FIRST_UNLOCK: 1,
 }))
+// The better-auth Expo plugin is stubbed for the unit suite. Its real module
+// body loads `expo-linking`, whose scheme table calls `Platform.select` at
+// import time and needs a native module — neither exists under happy-dom, and a
+// hundred suites import `lib/auth-client` transitively.
+//
+// The stub is faithful to the surface, because the app builds its client with
+// it: `getCookie` and `storageAdapter` are the two the app calls. The REAL
+// contract (1.7 chunking over SecureStore) is pinned in its own process, with
+// no preload to shadow it:
+//   lib/__tests__/native-auth-cookie.contract.test.ts
+//   lib/__tests__/fixtures/native-auth-cookie-contract.ts
 mock.module('@better-auth/expo/client', () => ({
   expoClient: () => ({}),
   getSetCookie: (_header: string, prev?: string) => prev ?? '{}',
+  getCookie: (jar: string) => {
+    let parsed: Record<string, { value?: unknown; expires?: string | null }> = {}
+    try {
+      parsed = JSON.parse(jar) ?? {}
+    } catch {
+      return ''
+    }
+    return Object.entries(parsed)
+      .filter(([, cookie]) => !cookie?.expires || new Date(cookie.expires) >= new Date())
+      .map(([name, cookie]) => `${name}=${String(cookie?.value ?? '')}`)
+      .join('; ')
+  },
   normalizeCookieName: (name: string) => name.replace(/:/g, '_'),
+  storageAdapter: (storage: {
+    getItem: (key: string) => string | null
+    setItem: (key: string, value: string) => unknown
+    getItemAsync?: (key: string) => Promise<string | null>
+    setItemAsync?: (key: string, value: string) => Promise<unknown>
+  }) => ({
+    getItem: (name: string) => storage.getItem(name.replace(/:/g, '_')),
+    setItem: (name: string, value: string) => storage.setItem(name.replace(/:/g, '_'), value),
+    getItemAsync: (name: string) =>
+      storage.getItemAsync ? storage.getItemAsync(name.replace(/:/g, '_')) : Promise.resolve(storage.getItem(name.replace(/:/g, '_'))),
+    setItemAsync: async (name: string, value: string) => {
+      if (storage.setItemAsync) return storage.setItemAsync(name.replace(/:/g, '_'), value)
+      return storage.setItem(name.replace(/:/g, '_'), value)
+    },
+  }),
 }))
 mock.module('expo-modules-core', () => ({
   EventEmitter: class {
@@ -194,6 +219,20 @@ mock.module('expo-modules-core', () => ({
 
 mock.module('expo-image-picker', () => ({
   PermissionStatus: { GRANTED: 'granted', DENIED: 'denied', UNDETERMINED: 'undetermined' },
+  // Mirrors the real module: picker options name a preset by its enum value.
+  VideoExportPreset: {
+    Passthrough: 0,
+    LowQuality: 1,
+    MediumQuality: 2,
+    HighestQuality: 3,
+    H264_640x480: 4,
+    H264_960x540: 5,
+    H264_1280x720: 6,
+    H264_1920x1080: 7,
+    H264_3840x2160: 8,
+    HEVC_1920x1080: 9,
+    HEVC_3840x2160: 10,
+  },
   launchImageLibraryAsync: async () => ({ canceled: true, assets: [] }),
   launchCameraAsync: async () => ({ canceled: true, assets: [] }),
   requestCameraPermissionsAsync: async () => ({ granted: false }),

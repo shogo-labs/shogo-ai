@@ -38,6 +38,7 @@ import {
   LogOut,
 } from 'lucide-react-native'
 import { PlatformApi, type ApiKeyInfo } from '@shogo-ai/sdk'
+import { fillErrorCodeMessage } from '@shogo/shared-app/chat'
 import { formatDistanceToNow } from 'date-fns'
 import { useDomainHttp } from '../../contexts/domain'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
@@ -134,11 +135,15 @@ export default observer(function ApiKeysPage() {
     } catch (err) {
       console.error('[ApiKeys] Failed to create:', err)
       const code = (err as { details?: { error?: { code?: string } } })?.details?.error?.code
+      // A known refusal (a held or banned account) reads the same everywhere
+      // (SHO-713); anything else falls back to the server's own message.
+      const friendly = code ? fillErrorCodeMessage(code) : null
       setCreateError({
         message:
-          err instanceof Error && err.message
+          friendly ??
+          (err instanceof Error && err.message
             ? err.message
-            : 'We could not create the key. Please try again.',
+            : 'We could not create the key. Please try again.'),
         verify: code === 'email_verification_required',
       })
     } finally {

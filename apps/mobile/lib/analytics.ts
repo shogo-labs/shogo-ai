@@ -26,8 +26,13 @@ export const EVENTS = {
   UPGRADE_CLICKED: 'upgrade_clicked',
   // Activation signals (SHO-258 §§2,7): mirrored server-side as
   // users.firstCapHitAt / firstPreviewSeenAt + the Loops `hit_cap` event.
+  // `preview_seen` is sent by the API's preview route, not from here.
   USAGE_LIMIT_HIT: 'hit_cap',
   PREVIEW_SEEN: 'preview_seen',
+  // The canvas reported a rebuild that produced new output, or an error at
+  // compile/render time (see lib/build-telemetry.ts).
+  BUILD_SUCCEEDED: 'build_succeeded',
+  BUILD_FAILED: 'build_failed',
   SIGN_OUT: 'sign_out',
   SCREEN_VIEW: '$screen',
 } as const

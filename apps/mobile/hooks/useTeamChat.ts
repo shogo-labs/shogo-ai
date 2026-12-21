@@ -18,8 +18,10 @@ import {
   type TeamChatEvent,
 } from '../lib/team-chat-api'
 import { useTeamChatEvents, useTeamChatSelfUserId } from '../lib/team-chat-connection'
+import { invalidateSharedRead } from '../lib/shared-read'
 import { setActiveChannelNotificationContext } from '../lib/notifications/chat-notifier'
 import { cacheList, readCachedList } from '../lib/team-chat-cache'
+import { takePrefetchedTimeline } from '../lib/team-chat-prefetch'
 import { API_URL } from '../lib/api-url'
 import { useActiveInstance } from '../contexts/active-instance'
 import {
@@ -100,6 +102,10 @@ const CATCH_UP_SKEW_MS = 5_000
 
 /** Ask mounted lists to refetch (after creating/joining/leaving a conversation). */
 export function invalidateConversationList(workspaceId: string): void {
+  // A shared in-flight read is the one thing a re-mount would otherwise reuse:
+  // it started before whatever made this list stale, so it must not answer the
+  // next caller (SHO-705).
+  invalidateSharedRead(`conv-list:${workspaceId}`)
   listChangedListeners.forEach((l) => l(workspaceId))
 }
 
@@ -431,7 +437,10 @@ export function useConversationTimeline(
     if (!conversationId) return
     setLoading(true)
     try {
-      const page = await api.messages(conversationId, { threadRootId: threadRootId ?? undefined, limit: PAGE_SIZE })
+      // The route asked for this page as soon as it knew the id (SHO-705 AC5),
+      // so on a cold `/c/<id>` open it is already on the wire or answered.
+      const page = await (takePrefetchedTimeline(conversationId, threadRootId) ??
+        api.messages(conversationId, { threadRootId: threadRootId ?? undefined, limit: PAGE_SIZE }))
       setState((s) => mergePage(s, page, 'initial'))
       // A plain page carries its own cursor (SHO-260); the row scan is the
       // floor if an older server answers without one, so a cold open still

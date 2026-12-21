@@ -12,13 +12,13 @@ import { Platform } from 'react-native'
 import { canStopRunningChat } from './activity-feed'
 import type { ActiveChatTurn } from './api'
 import { API_URL } from './api-url'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import { buildStopRequest } from './chat-stop'
 import { teamChatApi } from './team-chat-api'
 
-/** The cookie the runtime's auth client holds; older typed builds omit it from the surface. */
+/** The native session cookie, read synchronously from SecureStore. */
 function authCookie(): string | null {
-  return (authClient as unknown as { getCookie?: () => string | null }).getCookie?.() ?? null
+  return nativeSessionCookie()
 }
 
 /** Stop the run behind one row. False when the row names nothing to stop. */

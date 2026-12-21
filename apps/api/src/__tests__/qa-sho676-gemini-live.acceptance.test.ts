@@ -181,7 +181,7 @@ describe('AC1 — gemini-4-live in the live-model listing', () => {
       audioInPerMillion: 3,
       audioOutPerMillion: 12,
       textInPerMillion: 0.75,
-      textOutPerMillion: 3,
+      textOutPerMillion: 4.5,
     })
     expect(entry?.usdPerMinute).toBeUndefined()
     // GPT-Live keeps its per-minute bucket.

@@ -230,6 +230,20 @@ mock.module('../publish', () => ({
   },
 }))
 
+// The provision route lazily imports the Stripe-backed billing service; mock it
+// so these tests never touch a wallet or Stripe.
+const billingProvision = {
+  setUsageBasedPricingLocal: async (_workspaceId: string, _opts: any): Promise<any> => ({}),
+  chargeOverageBlocks: async (_workspaceId: string, _opts: any): Promise<number> => 1,
+}
+mock.module('../../services/billing.service', () => ({
+  OVERAGE_REQUIRES_PAID_PLAN: 'overage_requires_paid_plan',
+  setUsageBasedPricingLocal: (workspaceId: string, opts: any) =>
+    billingProvision.setUsageBasedPricingLocal(workspaceId, opts),
+  chargeOverageBlocks: (workspaceId: string, opts: any) =>
+    billingProvision.chargeOverageBlocks(workspaceId, opts),
+}))
+
 const app = (await import('../internal')).default
 const { runtimeInternalRoutes } = await import('../internal-runtime-routes')
 
@@ -1758,5 +1772,62 @@ describe('POST /shared-files with a resolved target', () => {
       if (previousSecret === undefined) delete process.env.BETTER_AUTH_SECRET
       else process.env.BETTER_AUTH_SECRET = previousSecret
     }
+  })
+})
+
+// ─── POST /billing/provision — setUsageBasedPricing (SHO-694) ───────────────
+
+describe('POST /billing/provision setUsageBasedPricing', () => {
+  const previousSecret = process.env.SHOGO_INTERNAL_SECRET
+
+  beforeEach(() => {
+    process.env.SHOGO_INTERNAL_SECRET = 'internal-provision-test-secret'
+    billingProvision.setUsageBasedPricingLocal = async () => ({ overageEnabled: true })
+  })
+
+  afterEach(() => {
+    if (previousSecret === undefined) delete process.env.SHOGO_INTERNAL_SECRET
+    else process.env.SHOGO_INTERNAL_SECRET = previousSecret
+  })
+
+  const provision = (body: Record<string, unknown>) =>
+    app.request('/billing/provision', {
+      method: 'POST',
+      headers: { 'x-shogo-internal-secret': process.env.SHOGO_INTERNAL_SECRET!, ...JSON_H },
+      body: JSON.stringify(body),
+    })
+
+  test('surfaces the eligibility refusal to the routed caller as a 409 with its reason', async () => {
+    billingProvision.setUsageBasedPricingLocal = async () => {
+      throw Object.assign(new Error('overage_requires_paid_plan'), { reason: 'trialing' })
+    }
+
+    const res = await provision({ workspaceId: 'ws-1', op: 'setUsageBasedPricing', overageEnabled: true })
+    expect(res.status).toBe(409)
+    const body = await res.json() as { error: { code: string; reason: string | null } }
+    expect(body.error).toEqual({ code: 'overage_requires_paid_plan', reason: 'trialing' })
+  })
+
+  test('forwards the prepay reason instead of degrading it to a block', async () => {
+    const seen: string[] = []
+    billingProvision.chargeOverageBlocks = async (_workspaceId, opts) => {
+      seen.push(opts.reason)
+      return 0
+    }
+
+    for (const reason of ['prepay', 'cap', 'final', 'block']) {
+      await provision({ workspaceId: 'ws-1', op: 'chargeOverage', reason })
+    }
+    // Anything unrecognised stays a `block`, as before.
+    await provision({ workspaceId: 'ws-1', op: 'chargeOverage', reason: 'nonsense' })
+
+    expect(seen).toEqual(['prepay', 'cap', 'final', 'block', 'block'])
+  })
+
+  test('turning it off is not gated and returns the wallet', async () => {
+    const res = await provision({ workspaceId: 'ws-1', op: 'setUsageBasedPricing', overageEnabled: false })
+    expect(res.status).toBe(200)
+    const body = await res.json() as { overageEnabled: boolean }
+    expect(body.overageEnabled).toBe(true)
   })
 })

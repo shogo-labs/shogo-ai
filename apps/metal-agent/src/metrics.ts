@@ -11,21 +11,37 @@
  *     numbers reach Datadog via the path metal metrics already travel.
  */
 
+/**
+ * Series key for a labeled sample. Prometheus exposition wants the label set on
+ * every line, so the label text becomes part of the key the map is stored
+ * under; an unlabeled sample keeps the bare metric name so every existing
+ * series and lookup is unchanged.
+ */
+function seriesKey(name: string, labels?: Record<string, string>): string {
+  if (!labels) return name
+  const parts = Object.entries(labels)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}="${String(v).replace(/"/g, '\\"')}"`)
+  return parts.length ? `${name}{${parts.join(',')}}` : name
+}
+
 class Metrics {
   private counters = new Map<string, number>()
   private gauges = new Map<string, number>()
 
-  inc(name: string, by = 1): void {
-    this.counters.set(name, (this.counters.get(name) ?? 0) + by)
+  inc(name: string, by = 1, labels?: Record<string, string>): void {
+    const key = seriesKey(name, labels)
+    this.counters.set(key, (this.counters.get(key) ?? 0) + by)
   }
-  gauge(name: string, value: number): void {
-    this.gauges.set(name, value)
+  gauge(name: string, value: number, labels?: Record<string, string>): void {
+    this.gauges.set(seriesKey(name, labels), value)
   }
-  getCounter(name: string): number {
-    return this.counters.get(name) ?? 0
+  getCounter(name: string, labels?: Record<string, string>): number {
+    return this.counters.get(seriesKey(name, labels)) ?? 0
   }
-  getGauge(name: string): number {
-    return this.gauges.get(name) ?? 0
+  getGauge(name: string, labels?: Record<string, string>): number {
+    return this.gauges.get(seriesKey(name, labels)) ?? 0
   }
 
   /** Compact object for the heartbeat + /vms. */
@@ -68,6 +84,12 @@ export const M = {
   tapCapacity: 'metal_tap_capacity',
   tapUsedPct: 'metal_tap_used_pct',
   gcStaleReclaimed: 'metal_gc_stale_reclaimed_total',
+  // Drive files the GC refused to unlink because a live VM holds them, by
+  // reason (assigned|warm|in-flight|open). Non-zero means the ownership
+  // bookkeeping missed a VM that was mid-assign; the guard is what saved the
+  // project's files instead of a "workspaceDrive missing/empty" at suspend
+  // (SHO-701). It should be rare, and never silent.
+  gcDriveSparred: 'metal_gc_drive_spared_total',
   // Docker runtime images removed by image-gc.ts, and the root-disk space they
   // gave back. The images live on the ROOT disk, which the NVMe watermarks
   // above never see — dal-2 filled it to 100% with 83 stale images (2026-10-31).
@@ -172,6 +194,34 @@ export const M = {
   // `sqlite_snapshot_failed`), so this project has NO writable-state backup.
   // Counted once per failure streak, not per retry (SHO-541).
   dataSnapshotFailed: 'metal_data_snapshot_failed_total',
+  // Every writable-state backup failure, by reason (SHO-710). The named
+  // snapshot code above is kept because the rotation gate reads it; this is the
+  // one an alert should use, because ENOSPC and a full spool fail the backup
+  // just as completely and used to leave no trace at all.
+  dataBackupFailed: 'metal_data_backup_failed_total',
+  // VMs currently failing, by reason. A GAUGE — so it is useful on the agent's
+  // own `/metrics` and in `/status`, and NOT usable by a SigNoz alert: nothing
+  // on the `metal.host.gauge` path has ever reached SigNoz (measured
+  // 2026-12-08, #2470). Alerts live on `backupUncovered` below.
+  dataBackupFailingVms: 'metal_data_backup_failing_vms',
+  // COVERAGE, per durable artifact, as a COUNTER (SHO-710).
+  //   `metal_backup_uncovered_total{kind,reason}` ticks once per
+  //   `METAL_BACKUP_UNCOVERED_TICK_MS` while a kind (data | member_data | repo |
+  //   home) has had no successful save for longer than
+  //   `METAL_BACKUP_UNCOVERED_AFTER_MS`. This is the alert's signal: it is
+  //   coverage age, so a 60 s export timeout that recovers does not page, and a
+  //   database that has not been written for a week does — whatever the reason.
+  //   A counter, not a gauge, because `metal.host.gauge` has never arrived.
+  backupUncovered: 'metal_backup_uncovered_total',
+  // How long the worst runtime for each kind has been uncovered, seconds. Gauge,
+  // for humans on `/metrics` and `/status` only.
+  backupUncoveredOldestSec: 'metal_backup_uncovered_oldest_seconds',
+  // Recycles refused because the durable writable-state archive was older than
+  // retention (or absent) and no capture could replace it. Escalates instead of
+  // silently restoring stale data.
+  recycleRefusedStaleData: 'metal_recycle_refused_stale_data_total',
+  // Host-side writable-state captures taken from a VM's disks, by outcome.
+  hostDataCapture: 'metal_host_data_capture_total',
   // A VM on a superseded rootfs that rotation cannot take. Non-zero means a
   // runtime is stuck on old code with no way out but a human (SHO-541).
   rotationBlocked: 'metal_rotation_blocked_total',
@@ -204,6 +254,14 @@ export const M = {
   apiUnhealthy: 'metal_api_unhealthy',
   autoRecycleOk: 'metal_auto_recycle_ok_total',
   autoRecycleObserved: 'metal_auto_recycle_observed_total',
+  /**
+   * Every recycle abort, labelled `{class="<RecycleAbortClass>"}` (SHO-711).
+   * This is the single exit point in `recycle()`, so
+   * `metal_recycle_aborted_total` against `metal_auto_recycle_ok_total` is the
+   * rotation success rate — per cause, without reading the journal.
+   */
+  recycleAborted: 'metal_recycle_aborted_total',
+  /** The API-watchdog path's own abort count; see `recycleAborted` for the recycle-as-a-whole one. */
   autoRecycleAborted: 'metal_auto_recycle_aborted_total',
   autoRecycleRateLimited: 'metal_auto_recycle_rate_limited_total',
   diskUsedPct: 'metal_disk_used_pct',
@@ -390,6 +448,25 @@ export const M = {
   // off by the drain): the tree is a partial hydrate, so it is marked untrusted
   // and retired without a snapshot (SHO-584).
   midOpenAdopted: 'metal_mid_open_adopted_total',
+  // An open finished booting a VM for a key that already had one running: the
+  // new VM was destroyed and the existing one kept. Non-zero means the open
+  // path raced adoption again — the loss mode behind SHO-720.
+  duplicateOpenRefused: 'metal_duplicate_open_refused_total',
+  // A retired-VM's snapshot was marked as the only copy of non-durable work
+  // (SHO-720 path 2). Each one is a project the retire refused to lose.
+  undurableSnapshotMarked: 'metal_undurable_snapshot_marked_total',
+  // Such a snapshot was resumed on its OLD rootfs instead of being evicted.
+  undurableSnapshotResumedOldRootfs: 'metal_undurable_snapshot_resumed_old_rootfs_total',
+  // An eviction (GC, stale-rootfs, behind-durable) was refused because the
+  // snapshot holds non-durable work. Should be rare and always worth a look.
+  undurableSnapshotEvictRefused: 'metal_undurable_snapshot_evict_refused_total',
+  // Such a snapshot could not be resumed (its image is gone), so the open fell
+  // back to a cold boot. The snapshot is still kept — nothing was destroyed.
+  undurableSnapshotUnresumable: 'metal_undurable_snapshot_unresumable_total',
+  // The forward reconciler declined to move a key's traffic off a guest that is
+  // still a running VM — i.e. the key has two live VMs. Should stay at zero
+  // (SHO-720).
+  fwdRepointRefused: 'metal_fwd_repoint_refused_total',
   // A `.git` the guest reports as corrupt (`bad object` / `missing blob` on the
   // export's rev-list). Permanent for that VM, so rotation is blocked rather
   // than retried every ten minutes (SHO-584).

@@ -1016,8 +1016,23 @@ export function instanceRoutes() {
       return c.json({ error: { code: 'forbidden', message: 'Not your machine' } }, 403)
     }
 
-    if (tunnels.has(instance.id) || await isTunnelConnectedAnywhere(instance.id, { retry: false })) {
-      return c.json({ ok: true, status: 'already_connected' })
+    // Every member who opens a hosted workspace already asks this question, so
+    // it is also where they learn whether the machine is there at all (SHO-689).
+    // `GET /machines` lists only the caller's own machines, so a teammate had no
+    // way to tell a host that is away from one that is merely reconnecting.
+    const presence = await getMachineLiveStatus(instance.id, instance.lastSeenAt)
+    const host = {
+      instanceId: instance.id,
+      name: instance.name,
+      presence,
+      lastSeenAt: instance.lastSeenAt ? instance.lastSeenAt.toISOString() : null,
+      // A teammate can read the presence but cannot do anything about it; only
+      // the machine's owner can bring it back or move the workspace to cloud.
+      isOwner: ownsMachine,
+    }
+
+    if (presence === 'online') {
+      return c.json({ ok: true, status: 'already_connected', host })
     }
 
     await prisma.instance.update({
@@ -1029,7 +1044,11 @@ export function instanceRoutes() {
 
     void sendPushToInstance(instance.id, { type: 'ws-requested', priority: 'high' })
 
-    return c.json({ ok: true, status: 'requested' })
+    // `requested` means the machine is still polling, so it only has to notice
+    // `wsRequestedAt`; `offline` means its heartbeat is stale and nothing can
+    // answer until someone brings it back. The stamp above stays in both cases,
+    // so a machine that returns connects on its next poll.
+    return c.json({ ok: true, status: presence === 'offline' ? 'offline' : 'requested', host })
   })
 
   // GET /instances — List all instances for the authenticated user.

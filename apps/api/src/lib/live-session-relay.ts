@@ -23,6 +23,7 @@ import {
   type GeminiUpstreamHandle,
 } from './live-gemini-upstream'
 import {
+  DEFAULT_OPENAI_LIVE_MODEL,
   isGeminiLiveSession,
   normalizeLiveModelId,
   validateLiveSessionStart,
@@ -132,7 +133,7 @@ function createMeter(state: RelayState, sessionId: string): LiveSessionMeterCont
   const context: LiveSessionMeterContext = {
     sessionId,
     tokenPayload: state.data.tokenPayload,
-    model: state.model || 'gpt-live-1',
+    model: state.model || DEFAULT_OPENAI_LIVE_MODEL,
     backendModel: state.backendModel,
     transport: state.data.attach ? 'sideband' : 'websocket',
     responseIds: new Set(),

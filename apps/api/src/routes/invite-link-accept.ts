@@ -12,6 +12,7 @@ import { isWorkspaceRole, toProjectRole } from '@shogo/authz'
 import { prisma } from '../lib/prisma'
 import { assertTrialSeatRoom } from '../services/billing.service'
 import { trialSeatLimitMessage } from '../config/usage-plans'
+import { INVITE_EVENTS, trackInviteEvent } from '../lib/product-events'
 
 export interface InviteLinkAccepted {
   link: { id: string; role: string; createdBy: string | null; projectId: string | null; workspaceId: string | null }
@@ -91,6 +92,14 @@ export function inviteLinkAcceptRoutes(config: InviteLinkAcceptConfig): Hono {
       return c.json({ ok: true, data: raced, alreadyMember: true })
     }
     await db.inviteLink.update({ where: { id: link.id }, data: { useCount: { increment: 1 } } })
+    void trackInviteEvent(userId, INVITE_EVENTS.ACCEPTED, {
+      method: 'link',
+      workspaceId: memberData.workspaceId ?? null,
+      projectId: link.projectId,
+      role: member.role,
+      inviteLinkId: link.id,
+      invitedBy: link.createdBy,
+    })
 
     if (memberData.workspaceId && !memberData.projectId) {
       const { onWorkspaceMemberJoined } = await import('../services/workspace-events')

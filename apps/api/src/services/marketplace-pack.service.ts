@@ -12,7 +12,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseSystemManifest, resolveScheduleTiming, type SystemManifest } from '@shogo/agent-runtime/src/system-manifest'
-import { listPackTemplates } from '@shogo/agent-runtime/src/pack-templates'
+import { listPackTemplates, packManifestOf } from '@shogo/agent-runtime/src/pack-templates'
 import { prisma } from '../lib/prisma'
 import { getWorkspacesDir } from '../lib/workspaces-dir'
 
@@ -71,19 +71,19 @@ export interface PackCatalogueEntry {
   schedules: Array<{ key: string; name: string; cron: string; enabled: boolean }>
 }
 
-/** The 13 installable built-in packs (departments + specialists). */
+/** The 14 installable built-in packs (departments + specialists). */
 export function listPackCatalogue(): PackCatalogueEntry[] {
   return listPackTemplates().map((pack) => {
-    const manifest = pack.manifest as unknown as SystemManifest
+    const manifest = packManifestOf(pack)
     return {
       id: pack.id,
       name: pack.name,
       description: pack.description,
       questions: manifest.setup?.questions ?? [],
-      channels: (manifest.teamChannels ?? []).map((c) => c.name),
+      channels: manifest.teamChannels.map((c) => c.name),
       // The composed cron: an `hour`/`timezone` schedule has no `cron` string of
       // its own until the answers are in, so the catalogue shows what it resolves to.
-      schedules: (manifest.schedules ?? []).map((s) => ({ key: s.key, name: s.name, cron: resolveScheduleTiming(s, undefined).cronExpression, enabled: s.enabled })),
+      schedules: manifest.schedules.map((s) => ({ key: s.key, name: s.name, cron: resolveScheduleTiming(s, undefined).cronExpression, enabled: s.enabled })),
     }
   })
 }

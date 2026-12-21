@@ -150,10 +150,29 @@ export const HOME_STATE_EXCLUDED_NAMES = new Set<string>([
   'google-chrome',
 ])
 
-/** Ceilings. Past any of them the export is refused loudly rather than truncated. */
-export const HOME_STATE_MAX_ENTRIES = 5000
-export const HOME_STATE_MAX_RAW_BYTES = 64 * 1024 * 1024
-export const HOME_STATE_MAX_PACKED_BYTES = 16 * 1024 * 1024
+/**
+ * Which ceiling the export tripped. The host puts this in the rotation's step
+ * detail so an abort is classifiable (`home_too_large`) and the abort log says
+ * WHICH limit: a home with 8 million tiny files and a home with a 2 GiB video in
+ * `~/.cache` need different answers, and until this existed both were the same
+ * bare 413 and neither reached SigNoz at all (SHO-711).
+ */
+export type HomeStateTooLargeCode = 'home_too_many_entries' | 'home_raw_too_large' | 'home_packed_too_large'
+
+/**
+ * Ceilings. Past any of them the export is refused loudly rather than truncated.
+ *
+ * Raised 16 → 64 MiB packed after 25–29 workspaces an hour aborted rotation on
+ * the old packed cap (SHO-711). A bounded 64 MiB is safe for guest memory: the
+ * archive is AES-GCM-encrypted as one buffer in the guest and loaded whole on
+ * hydrate, and the host already spools the export to disk (`spoolExport`).
+ * Streaming encryption is what would lift the ceiling further; that is out of
+ * scope here. Raw and entry caps move with it so the packed cap is the one that
+ * trips: a home that packs to 64 MiB needs ~4× that of raw input.
+ */
+export const HOME_STATE_MAX_ENTRIES = 20_000
+export const HOME_STATE_MAX_RAW_BYTES = 256 * 1024 * 1024
+export const HOME_STATE_MAX_PACKED_BYTES = 64 * 1024 * 1024
 
 const MAGIC = Buffer.from('SHGH', 'ascii')
 const FORMAT_VERSION = 1
@@ -166,7 +185,13 @@ const KEY_BYTES = 32
 const RESTORE_STAGE_PREFIX = '.shogo-home-restore-'
 
 export class HomeStateTooLargeError extends Error {
-  constructor(message: string) {
+  constructor(
+    readonly code: HomeStateTooLargeCode,
+    message: string,
+    readonly limit: number,
+    /** What the export had reached when it was refused, when it is known. */
+    readonly bytes?: number,
+  ) {
     super(message)
     this.name = 'HomeStateTooLargeError'
   }
@@ -257,7 +282,12 @@ export function scanHomeState(
   const countBytes = (n: number): void => {
     bytes += n
     if (bytes > HOME_STATE_MAX_RAW_BYTES) {
-      throw new HomeStateTooLargeError(`persisted home paths exceed ${HOME_STATE_MAX_RAW_BYTES} bytes`)
+      throw new HomeStateTooLargeError(
+        'home_raw_too_large',
+        `persisted home paths exceed ${HOME_STATE_MAX_RAW_BYTES} bytes`,
+        HOME_STATE_MAX_RAW_BYTES,
+        bytes,
+      )
     }
   }
 
@@ -274,7 +304,12 @@ export function scanHomeState(
       return
     }
     if (entries.length >= HOME_STATE_MAX_ENTRIES) {
-      throw new HomeStateTooLargeError(`more than ${HOME_STATE_MAX_ENTRIES} entries under the persisted home paths`)
+      throw new HomeStateTooLargeError(
+        'home_too_many_entries',
+        `more than ${HOME_STATE_MAX_ENTRIES} entries under the persisted home paths`,
+        HOME_STATE_MAX_ENTRIES,
+        entries.length,
+      )
     }
     const base = { rel, mtimeNs: st.mtimeNs, mode: Number(st.mode & 0o7777n) }
 
@@ -320,7 +355,12 @@ export function scanHomeState(
   for (const secretRoot of opts.secretRoots ?? []) {
     if (!SLOT_NAME.test(secretRoot.slot)) continue
     if (entries.length >= HOME_STATE_MAX_ENTRIES) {
-      throw new HomeStateTooLargeError(`more than ${HOME_STATE_MAX_ENTRIES} entries under the persisted home paths`)
+      throw new HomeStateTooLargeError(
+        'home_too_many_entries',
+        `more than ${HOME_STATE_MAX_ENTRIES} entries under the persisted home paths`,
+        HOME_STATE_MAX_ENTRIES,
+        entries.length,
+      )
     }
     entries.push({
       rel: `${WORKSPACE_SECRET_DIR}/${secretRoot.slot}`,
@@ -354,7 +394,12 @@ export function scanHomeState(
       }
       if (!st.isFile()) continue
       if (entries.length >= HOME_STATE_MAX_ENTRIES) {
-        throw new HomeStateTooLargeError(`more than ${HOME_STATE_MAX_ENTRIES} entries under the persisted home paths`)
+        throw new HomeStateTooLargeError(
+          'home_too_many_entries',
+          `more than ${HOME_STATE_MAX_ENTRIES} entries under the persisted home paths`,
+          HOME_STATE_MAX_ENTRIES,
+          entries.length,
+        )
       }
       countBytes(Number(st.size))
       entries.push({
@@ -478,7 +523,10 @@ export async function packHomeState(
     const gz = new Uint8Array(readFileSync(outPath))
     if (gz.byteLength > HOME_STATE_MAX_PACKED_BYTES) {
       throw new HomeStateTooLargeError(
+        'home_packed_too_large',
         `packed home state is ${gz.byteLength} bytes, over the ${HOME_STATE_MAX_PACKED_BYTES}-byte limit`,
+        HOME_STATE_MAX_PACKED_BYTES,
+        gz.byteLength,
       )
     }
     return { gz, tag, entries: scan.entries.length, bytes: scan.bytes, skipped: scan.skipped }

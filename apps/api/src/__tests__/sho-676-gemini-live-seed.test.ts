@@ -62,6 +62,10 @@ describe('seedGemini4Live', () => {
     expect(row.enabled).toBe(true)
     // Token-billed, so it must not also carry a flat rate.
     expect(row.usdPerMinute).toBeNull()
+    // The text bucket the meter actually charges text output at — a stale 3.00
+    // here would revert a hand-corrected `model_definitions` row on reseed.
+    expect(row.inputPerMillion).toBe(0.75)
+    expect(row.outputPerMillion).toBe(4.5)
     expect(row).not.toHaveProperty('sortOrder', undefined)
   })
 

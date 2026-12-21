@@ -25,6 +25,7 @@ import { useDomainHttp } from '../../contexts/domain'
 import { api, type SoloFounderState } from '../../lib/api'
 import { openExternalLink } from '../../lib/open-external-link'
 import { checkoutRedirectBase, completeNativeCheckout, redirectToCheckout } from '../../lib/stripe-checkout'
+import { trackInitiateCheckout, trackPlanClick } from '../../lib/tracking'
 
 /** The offer is sold through Stripe Checkout, which store billing rules keep off iOS and Android. */
 const WEB_BILLING_URL = `${process.env.EXPO_PUBLIC_WEB_URL ?? 'https://studio.shogo.ai'}/billing?offer=solo-founder`
@@ -86,6 +87,10 @@ export function SoloFounderCard({
     if (!workspaceId) return
     setIsBuying(true)
     setError(null)
+    // The tap is the plan click; the Checkout is what InitiateCheckout counts
+    // (SHO-709 §C2). `value` is what the buyer pays today — the offer's first
+    // year — not the Business plan's list price it discounts from.
+    trackPlanClick({ planId: 'solo_founder', action: 'offer', workspaceId })
     try {
       const redirectBase = checkoutRedirectBase()
       const data = await api.createSoloFounderCheckout(http, {
@@ -100,6 +105,16 @@ export function SoloFounderCard({
       if (!data?.url) {
         setError('Could not start checkout. Please try again in a moment.')
         return
+      }
+      // Same event id as the server's Conversions API event (SHO-709 §C3).
+      if (data.sessionId) {
+        trackInitiateCheckout({
+          planId: 'solo_founder',
+          billingInterval: 'annual',
+          value: state?.pricing.firstYearUsd,
+          workspaceId,
+          sessionId: data.sessionId,
+        })
       }
       if (Platform.OS === 'web') {
         redirectToCheckout(data.url)
@@ -116,7 +131,7 @@ export function SoloFounderCard({
     } finally {
       setIsBuying(false)
     }
-  }, [http, workspaceId, promo, load, onPurchased])
+  }, [http, workspaceId, promo, load, onPurchased, state])
 
   if (!state) return null
 

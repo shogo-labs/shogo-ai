@@ -88,6 +88,12 @@ export function publishedProxyRequestHeaders(incoming: Headers, opts: { trustVis
   // The visitor's session stays with the edge: an untrusted caller must not hand
   // its Studio/API cookies or bearer token to the app.
   if (opts.trustVisitor) names.push('cookie', 'authorization')
+  // The edge stamps `x-forwarded-proto: https` on the hop it makes. Without it
+  // the app sees the API→pod hop's plain `http` and builds `http://` sign-in and
+  // OAuth redirect URLs — the visitor lands on an insecure origin that then
+  // bounces them (SHO-707 §C). Only an edge-authenticated caller may set it: a
+  // direct API call must not be able to claim the browser is on https.
+  if (opts.trustVisitor) names.push('x-forwarded-proto')
   for (const name of names) {
     const value = incoming.get(name)
     if (value) headers.set(name, value)
@@ -98,15 +104,41 @@ export function publishedProxyRequestHeaders(incoming: Headers, opts: { trustVis
 /** Headers returned from a metal published app's own `/api/*` server. */
 export function publishedProxyResponseHeaders(upstream: Headers, opts: { trustVisitor: boolean }): Headers {
   const out = new Headers()
+  // The body below is `fetch`'s output, which has ALREADY been decoded, so an
+  // upstream `content-encoding: gzip` plus its old `content-length` would tell
+  // the next hop to gunzip decoded bytes (that is the `ZlibError`/502 on a
+  // compressed route — SHO-707 §D). Both are dropped whenever the upstream
+  // declared an encoding; with no encoding the body is untouched and its length
+  // stays honest.
+  const encoded = (upstream.get('content-encoding') ?? '').trim().toLowerCase()
+  const dropFraming = encoded !== '' && encoded !== 'identity'
   upstream.forEach((value, key) => {
     const k = key.toLowerCase()
     if (k === 'transfer-encoding' || k === 'connection') return
+    if (dropFraming && (k === 'content-encoding' || k === 'content-length')) return
     // A published app may set its own session cookies — but only across the edge,
     // where the browser is on the app's own host. An untrusted caller is on a
     // Studio/API host and must not receive them.
     if (k === 'set-cookie' && !opts.trustVisitor) return
+    // `set` collapsed a repeated `Set-Cookie` into one header with a comma-joined
+    // value, so a sign-in that set access + refresh (or cleared one and set
+    // another) arrived with a single cookie (SHO-707 §C).
+    if (k === 'set-cookie') {
+      out.append('set-cookie', value)
+      return
+    }
     out.set(key, value)
   })
+  // `Headers.forEach` yields each Set-Cookie separately on Bun/undici, but
+  // `getSetCookie()` is the contract — use it when present so a runtime that
+  // combines them still yields every cookie.
+  if (opts.trustVisitor && typeof (upstream as any).getSetCookie === 'function') {
+    const cookies: string[] = (upstream as any).getSetCookie()
+    if (cookies.length > 1) {
+      out.delete('set-cookie')
+      for (const cookie of cookies) out.append('set-cookie', cookie)
+    }
+  }
   if (!opts.trustVisitor) out.set('content-security-policy', USER_APP_SANDBOX_CSP)
   return out
 }

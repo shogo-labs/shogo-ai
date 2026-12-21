@@ -28,6 +28,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type { VmNet } from './net'
+import type { RecycleAbortClass } from './recycle-classify'
 
 /**
  * Writable-state lineage for one member of a merged-root workspace runtime —
@@ -125,6 +126,36 @@ export interface LiveVmEntry {
    * otherwise reset the alert's clock every deploy.
    */
   dataSnapshotFailure?: { code: string; message: string; since: number; attempts: number }
+  /**
+   * Every writable-state export failure, not only the named snapshot code
+   * (SHO-710). Persisted for the same reason as `dataSnapshotFailure`: the
+   * uncovered-seconds alert must not reset on every deploy.
+   */
+  dataBackupFailure?: {
+    reason: string
+    message: string
+    since: number
+    attempts: number
+    lastCoveredAt?: number
+    lastHostCaptureAt?: number
+    lossyKeys?: string[]
+  }
+  /** Last time this VM's durable writable-state archive was known current. */
+  dataLastCoveredAt?: number
+  /** Last successful host-side data capture from this VM's disks. */
+  dataHostCaptureAt?: number
+  /** Backoff for further host captures of this VM. */
+  dataHostCaptureRetryAt?: number
+  /** Last time this VM's durable HOME archive was known current. */
+  homeLastCoveredAt?: number
+  /**
+   * Per-kind uncovered bookkeeping (SHO-710). Survives a restart for the same
+   * reason `dataBackupFailure` does: a redeploy must not restart the clock on a
+   * backup that has been missing for three days.
+   */
+  backupUncovered?: Record<string, { firstSeenAt: number; lastTickAt?: number }>
+  /** Last recycle refused because the durable archive was stale or absent. */
+  staleDataRefused?: { since: number; archiveAt: number | null; etag: string | null }
   /** Mounted member ids for a workspace runtime. See AssignedVm.workspaceMemberIds. */
   workspaceMemberIds?: string[]
   /**
@@ -136,6 +167,10 @@ export interface LiveVmEntry {
   repoUntrustedReason?: string
   /** Sticky: source tree cannot be vouched for. See AssignedVm.sourceUntrustedReason. */
   sourceUntrustedReason?: string
+  /** See AssignedVm.lastBackupAt — survives a restart so staleness is not reset by a deploy. */
+  lastBackupAt?: number
+  /** See AssignedVm.holdsUndurableWork — a resumed VM keeps its mark across a restart. */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
   /** See AssignedVm.stateSince. */
   stateSince?: number
   /** See AssignedVm.repoLinked. */
@@ -156,6 +191,8 @@ export interface LiveVmEntry {
   /** See AssignedVm.rotateRetryAt / rotationBlocked (SHO-584). */
   rotateRetryAt?: number
   rotationBlocked?: { reason: string; since: number }
+  /** See AssignedVm.rotationFailure — the same-reason streak behind a block. */
+  rotationFailure?: { step: string; class: RecycleAbortClass; detail: string; since: number; attempts: number }
   /** See AssignedVm.refuseCount / refusedSince / refuseRetryAt / refusalLogged. */
   refuseCount?: number
   refusedSince?: number

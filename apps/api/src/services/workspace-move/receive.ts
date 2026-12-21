@@ -14,6 +14,7 @@
 
 import { join } from 'node:path'
 import { INSTANCE_SIZES, type InstanceSizeName } from '../../config/instance-sizes'
+import { prisma } from '../../lib/prisma'
 import { RAW_REGION_ID } from '../../lib/region'
 import { checkWorkspaceCreateAllowance } from '../workspace-create-limit.service'
 import { workspacesDir } from '../workspace-export/files'
@@ -33,7 +34,7 @@ import { moveIgnoreRules } from './ignores'
 import type { HandoverKind } from './handover'
 import { shouldMoveModel } from './records'
 import { assertRowsInWorkspace } from './scope'
-import type { MoveFileEntry, MoveFileManifest, MoveRow, MoveTargetSnapshot } from './types'
+import type { MoveFileEntry, MoveFileManifest, MoveRow, MoveStorageRefusal, MoveTargetSnapshot } from './types'
 import { WORKSPACE_ROOT_ID, WorkspaceMoveError } from './types'
 
 export interface InitTargetInput {
@@ -46,6 +47,12 @@ export interface InitTargetInput {
    * be an owner or admin of it; nothing about it is written here.
    */
   targetWorkspaceId?: string
+  /**
+   * Bytes the move will add, so the storage gate is asked the real question
+   * rather than "does it already fit" (SHO-695). Optional: an older caller that
+   * omits it is still checked for a workspace that is already over and unpaid.
+   */
+  neededBytes?: number
 }
 
 export interface InitTargetResult {
@@ -80,7 +87,7 @@ export async function initTargetWorkspace(db: any, input: InitTargetInput): Prom
   // `Member` / `WorkspaceAgentProfile` row in the target. Its own membership,
   // agent profile, settings, schedules and channels are the target's business.
   if (input.targetWorkspaceId) {
-    return attachTargetWorkspace(db, input.targetWorkspaceId, input.ownerUserId)
+    return attachTargetWorkspace(db, input.targetWorkspaceId, input.ownerUserId, input.neededBytes ?? 0)
   }
   if (!isLocalMode()) {
     const allowance = await checkWorkspaceCreateAllowance(input.ownerUserId, 'team')
@@ -175,6 +182,30 @@ async function assertTargetAccess(
 }
 
 /**
+ * Refuse a write the workspace cannot pay to store (SHO-695).
+ *
+ * The plan already says so, but a plan is advice: a client that skips it, or an
+ * older desktop whose plan predates this rule, would otherwise push a whole
+ * project into a workspace whose overage it cannot pay for. Same gate, same
+ * words, same Billing link — the bucket's.
+ */
+async function assertTargetStorageRoom(
+  db: any,
+  workspace: { id: string; instanceSize: string | null },
+  neededBytes: number,
+): Promise<void> {
+  if (isLocalMode()) return
+  const storage = await targetStorage(db, workspace, neededBytes)
+  if (!storage.storageRefusal) return
+  throw new WorkspaceMoveError(storage.storageRefusal.message, 402, 'bucket_payment_required', {
+    reason: storage.storageRefusal.reason,
+    usedBytes: storage.usedBytes,
+    allowanceBytes: storage.allowanceBytes,
+    billingUrl: storage.storageRefusal.billingUrl,
+  })
+}
+
+/**
  * Attach a move to a workspace that already exists.
  *
  * Deliberately writes nothing: the target's membership, agent profile and
@@ -185,8 +216,10 @@ export async function attachTargetWorkspace(
   db: any,
   targetWorkspaceId: string,
   userId: string,
+  neededBytes = 0,
 ): Promise<InitTargetResult> {
   const workspace = await assertTargetAccess(db, targetWorkspaceId, userId)
+  await assertTargetStorageRoom(db, workspace, neededBytes)
   return { workspaceId: workspace.id, name: workspace.name }
 }
 
@@ -205,6 +238,60 @@ function limitBytesFor(instanceSize: string | null | undefined): number | null {
 }
 
 /**
+ * The storage a move would land in, on the project bucket's own rule (SHO-423).
+ *
+ * The tier's number is an **allowance**, not a wall: bytes above it are billed
+ * as GB-months, and storage is refused only when the workspace cannot pay
+ * (`checkBucketUploadAllowed`). Treating it as a hard cap is why a move could
+ * not land in any real workspace — Shogo AI already holds 4.76 GB on a 1 GB
+ * tier, Odin AI 2.1 TB — so the plan asks for the *effective* cap instead, and
+ * repeats the bucket's 402 wording and Billing link when the answer is no.
+ *
+ * Local mode has no billing and no cap, and never loads the bucket module: its
+ * S3 client has no business in the desktop bundle.
+ */
+async function targetStorage(
+  db: any,
+  workspace: { id: string; instanceSize: string | null },
+  neededBytes: number,
+): Promise<{
+  usedBytes: number
+  allowanceBytes: number | null
+  limitBytes: number | null
+  storageRefusal: MoveStorageRefusal | null
+  usdPerGbMonth: number | null
+}> {
+  const usedBytes = await usedBytesFor(db, workspace.id)
+  const allowanceBytes = limitBytesFor(workspace.instanceSize)
+  if (isLocalMode()) {
+    return { usedBytes, allowanceBytes, limitBytes: null, storageRefusal: null, usdPerGbMonth: null }
+  }
+  const { checkBucketUploadAllowed, bucketPaymentRequiredBody } = await import('../project-bucket.service')
+  const gate = await checkBucketUploadAllowed(workspace.id, Math.max(0, neededBytes))
+  if (gate.ok) {
+    return {
+      usedBytes,
+      allowanceBytes: gate.allowanceBytes,
+      limitBytes: null,
+      storageRefusal: null,
+      usdPerGbMonth: gate.usdPerGbMonth,
+    }
+  }
+  const refusal = bucketPaymentRequiredBody(gate, workspace.id).error
+  return {
+    usedBytes,
+    allowanceBytes: gate.allowanceBytes,
+    limitBytes: gate.allowanceBytes,
+    storageRefusal: {
+      reason: refusal.reason,
+      message: refusal.message,
+      billingUrl: refusal.billingUrl,
+    },
+    usdPerGbMonth: gate.usdPerGbMonth,
+  }
+}
+
+/**
  * Describe a workspace a move could land in: its name, region, real usage,
  * allowance and the project names already taken there.
  *
@@ -214,18 +301,22 @@ function limitBytesFor(instanceSize: string | null | undefined): number | null {
  */
 export async function describeTargetWorkspace(
   db: any,
-  input: { workspaceId: string; userId: string },
+  input: { workspaceId: string; userId: string; neededBytes?: number },
 ): Promise<MoveTargetSnapshot> {
   const workspace = await assertTargetAccess(db, input.workspaceId, input.userId)
   const projects: Array<{ name: string }> = await db.project
     .findMany({ where: { workspaceId: workspace.id }, select: { name: true } })
     .catch(() => [])
+  const storage = await targetStorage(db, workspace, input.neededBytes ?? 0)
   return {
     workspaceId: workspace.id,
     name: workspace.name,
     region: workspace.homeRegion,
-    usedBytes: await usedBytesFor(db, workspace.id),
-    limitBytes: limitBytesFor(workspace.instanceSize),
+    usedBytes: storage.usedBytes,
+    allowanceBytes: storage.allowanceBytes,
+    limitBytes: storage.limitBytes,
+    storageRefusal: storage.storageRefusal,
+    usdPerGbMonth: storage.usdPerGbMonth,
     projectNames: projects.map((project) => project.name),
   }
 }
@@ -403,7 +494,9 @@ export async function targetFileManifest(
     return stagingManifest(projectId, workspaceId, base)
   }
   const dir = moveDirFor({ projectId, workspaceId, base })
-  const walk = await walkMoveFiles(dir, { rules: moveIgnoreRules(dir), hash: true })
+  // The target keeps whatever the source sent, `.git/` included: a manifest that
+  // hid the repo would resend it on every resume (SHO-695).
+  const walk = await walkMoveFiles(dir, { rules: moveIgnoreRules(dir, { keepGit: true }), hash: true })
   const entries: MoveFileEntry[] = walk.entries
   return { projectId, entries, ignored: walk.ignored }
 }
@@ -438,6 +531,16 @@ export async function flushTargetProject(
 ): Promise<{ notices: string[] }> {
   if (!moveUsesCloudStorage()) return { notices: [] }
   if (isWorkspaceRootPath(projectId)) return { notices: [CLOUD_WORKSPACE_ROOT_NOTICE] }
+  // Everything this project staged is about to become billable storage, so the
+  // bucket's gate is asked before the bytes reach it (SHO-695) — a client that
+  // skipped the plan's quota must not be able to store for free.
+  const staged = await stagingManifest(projectId, workspaceId, base)
+  const stagedBytes = staged.entries.reduce((sum, entry) => sum + entry.bytes, 0)
+  const workspace = await prisma.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { id: true, instanceSize: true },
+  })
+  if (workspace) await assertTargetStorageRoom(prisma, workspace, stagedBytes)
   await storeTargetProject(projectId, moveStagingDir(projectId, workspaceId, base))
   return { notices: [] }
 }

@@ -23,6 +23,23 @@ mock.module('mobx-react-lite', () => ({ observer: (component: unknown) => compon
 mock.module('../../../hooks/useActiveWorkspace', () => ({
   useActiveWorkspace: () => ({ id: 'ws-desk-1', name: 'Local User Personal' }),
 }))
+// This screen is the desktop's: a move runs on the machine that holds the files,
+// so the flow is only offered in local mode (SHO-682). The cloud-web case below
+// flips this off, which is the whole point of the gate.
+let localMode = true
+mock.module('../../../lib/platform-config', () => ({
+  usePlatformConfig: () => ({ localMode }),
+  isLocalMode: () => localMode,
+}))
+mock.module('../../../hooks/useCloudSession', () => ({
+  useCloudSession: () => ({
+    cloud: { signedIn: true },
+    pending: null,
+    error: null,
+    signIn: async () => true,
+    signOut: async () => true,
+  }),
+}))
 mock.module('../../../contexts/domain', () => ({ useDomainHttp: () => ({}) }))
 mock.module('@shogo/shared-ui/primitives', () => ({
   cn: (...args: unknown[]) => args.filter(Boolean).join(' '),
@@ -95,6 +112,7 @@ afterEach(() => {
   cleanup()
   planCalls.length = 0
   lists = options
+  localMode = true
 })
 
 describe('SHO-631: Settings → Move workspace → an existing workspace', () => {
@@ -156,7 +174,9 @@ describe('SHO-631: Settings → Move workspace → an existing workspace', () =>
   })
 
   test('a user with no cloud workspace to land in is told why, not offered a dead button', async () => {
-    lists = { ...options, targets: [] }
+    // The lookup ran and found nothing: that is the one case where "none found"
+    // is the truth (SHO-682).
+    lists = { ...options, targets: [], targetsError: null }
     render(createElement(WorkspaceMoveSection))
     await screen.findByText('Move workspace')
 
@@ -164,5 +184,61 @@ describe('SHO-631: Settings → Move workspace → an existing workspace', () =>
 
     await screen.findByText(/No cloud workspace you own or administer was found/)
     expect(button('Review what will move').disabled).toBe(true)
+  })
+
+  test('a desktop that is not signed in to Shogo Cloud is offered the sign-in, not "none found"', async () => {
+    lists = {
+      ...options,
+      targets: [],
+      targetsError: {
+        code: 'cloud_not_signed_in',
+        message: 'Sign in to Shogo Cloud to see the workspaces you can move into.',
+      },
+    }
+    render(createElement(WorkspaceMoveSection))
+    await screen.findByText('Move workspace')
+
+    fireEvent.click(screen.getByText('An existing workspace'))
+
+    await screen.findByText('Connect to Shogo Cloud')
+    expect(
+      screen.getByText('Sign in to Shogo Cloud to see the workspaces you can move into.'),
+    ).toBeTruthy()
+    expect(screen.getByText('Sign in to Shogo Cloud')).toBeTruthy()
+    // The empty-state copy is about a lookup that found nothing, and this one
+    // never ran — so it must not appear.
+    expect(screen.queryByText(/No cloud workspace you own or administer was found/)).toBeNull()
+    expect(button('Review what will move').disabled).toBe(true)
+  })
+
+  test('a refused lookup shows what the cloud said, not a generic empty picker', async () => {
+    lists = {
+      ...options,
+      targets: [],
+      targetsError: {
+        code: 'cloud_refused_targets',
+        message: 'The other side refused /api/workspace-moves/targets: HTTP 401 — Authentication required',
+      },
+    }
+    render(createElement(WorkspaceMoveSection))
+    await screen.findByText('Move workspace')
+
+    fireEvent.click(screen.getByText('An existing workspace'))
+
+    await screen.findByText(/The other side refused .*HTTP 401/)
+    expect(screen.queryByText(/No cloud workspace you own or administer was found/)).toBeNull()
+  })
+
+  test('on cloud web the card says where a move runs instead of offering a flow that cannot', async () => {
+    localMode = false
+    render(createElement(WorkspaceMoveSection))
+    await screen.findByText('Move workspace')
+
+    // A move starts on the machine that holds the files and the cloud cannot
+    // reach it, so cloud web must not offer the picker at all (SHO-682).
+    expect(screen.getByText(/runs in Shogo Desktop/)).toBeTruthy()
+    expect(screen.queryByText('An existing workspace')).toBeNull()
+    expect(screen.queryByText('Cloud → Desktop')).toBeNull()
+    expect(screen.queryByText('Review what will move')).toBeNull()
   })
 })

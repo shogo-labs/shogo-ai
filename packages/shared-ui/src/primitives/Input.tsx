@@ -25,6 +25,8 @@ export interface InputProps {
   blurOnSubmit?: boolean
   /** Caps the input length — the 6-digit sign-in code uses it (SHO-613). */
   maxLength?: number
+  /** Stable handle for native E2E; a placeholder is not addressable on Android. */
+  testID?: string
 }
 
 export const Input = forwardRef<TextInput, InputProps>(function Input({
@@ -47,10 +49,12 @@ export const Input = forwardRef<TextInput, InputProps>(function Input({
   onFocus,
   blurOnSubmit,
   maxLength,
+  testID,
 }, ref) {
   return (
     <TextInput
       ref={ref}
+      testID={testID}
       className={cn(
         'w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground',
         multiline ? 'min-h-[80px]' : 'h-10',

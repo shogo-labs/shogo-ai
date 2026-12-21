@@ -62,6 +62,22 @@ export interface PublishEndpointDeps {
 
 const PUBLISH_DIST_MAX_FILE_SIZE = 50 * 1024 * 1024
 
+/** Name prefix of this route's spool directories, so a sweep can find them. */
+const PACK_DIR_PREFIX = 'shogo-publish-artifact-'
+
+/**
+ * Grace before an unclaimed pack directory counts as abandoned.
+ *
+ * A pack cannot legitimately still be running after the API's own artifact
+ * budget (20 min) expires and it retries, so this only has to be long enough to
+ * cover a sibling process that has just created its directory — not the life of
+ * a pack. Leaked contexts sit there for days.
+ */
+const PACK_ORPHAN_GRACE_MS = 2 * 60_000
+
+/** Pack directories requests in this process are still writing into. */
+const inFlightPackDirs = new Set<string>()
+
 function collectPublishDistFiles(dir: string, baseDir: string): Array<{ path: string; content: string }> {
   const out: Array<{ path: string; content: string }> = []
   if (!existsSync(dir)) return out
@@ -212,8 +228,19 @@ export async function handlePublishArtifact(c: Context, deps: PublishEndpointDep
   // `ENOSPC` on exactly the projects with the most to ship (Nada's publish
   // failed this way while `/data` had 16 GB free). `spoolDir()` asks the
   // filesystem and returns a disk-backed scratch directory.
-  const { spoolDir } = await import('./spool')
-  const tmpDir = await mkdtemp(join(spoolDir(), 'shogo-publish-artifact-'))
+  //
+  // This is the ONLY spooling route that used to skip the sweep every `/pool/*`
+  // route does (SHO-551). A pack killed before its `finally` — an OOM, a guest
+  // recycle, a host reboot — therefore left a whole build context behind, and
+  // nothing reclaimed it: Nada App's `/data` climbed 4.84 GiB → 17.9 GiB of
+  // 20.96 GiB across three quarantines until every pack timed out on a full
+  // disk. Sweep first, then pack, and remember what this process owns so a
+  // concurrent publish is never swept mid-pack.
+  const { spoolDir, sweepSpool, sweepSpoolPrefix } = await import('./spool')
+  sweepSpool()
+  sweepSpoolPrefix(PACK_DIR_PREFIX, PACK_ORPHAN_GRACE_MS, inFlightPackDirs)
+  const tmpDir = await mkdtemp(join(spoolDir(), PACK_DIR_PREFIX))
+  inFlightPackDirs.add(tmpDir)
   const contextDir = join(tmpDir, 'context')
   const archivePath = join(tmpDir, 'artifact.tar.gz')
   try {
@@ -407,6 +434,7 @@ export async function handlePublishArtifact(c: Context, deps: PublishEndpointDep
   } catch (err: any) {
     return c.json({ error: 'artifact_failed', message: err?.message ?? String(err) }, 500)
   } finally {
+    inFlightPackDirs.delete(tmpDir)
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
 }

@@ -106,6 +106,7 @@ describe('HeartbeatScheduler — triggerAgent text-fail arrow', () => {
   test('response.text() rejects → catch arrow returns "unknown" (DA inner-fn)', async () => {
     mock.module('../lib/knative-project-manager', () => ({
       getProjectPodUrl: async () => 'http://pod.test.local',
+      getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.test.local', runtimeKey: `ws:proj:${projectId}` }),
     }))
     mock.module('../lib/project-runtime-token', () => ({
       deriveProjectRuntimeToken: () => 'rt-tok',

@@ -250,9 +250,11 @@ export async function listServerBackedEntries(): Promise<
         result_info?: { cursor?: string | null; count?: number }
       }
       for (const key of body.result ?? []) {
-        // Refusal markers share this namespace with the routing map; they are
-        // not subdomains, so a sweep must never read one as an app (SHO-670).
+        // Refusal markers and declared-route entries share this namespace with
+        // the routing map; they are not subdomains, so a sweep must never read
+        // one as an app (SHO-670).
         if (key.name.startsWith(PUBLISHED_PAUSED_KEY_PREFIX)) continue
+        if (key.name.startsWith(PUBLISHED_ROUTES_KEY_PREFIX)) continue
         const read = await readServerBackedValue(key.name)
         // A failed per-key read must fail the whole listing, not silently look
         // like an empty entry (the sweep would then "skip" a real app).
@@ -271,9 +273,48 @@ export async function listServerBackedEntries(): Promise<
   }
 }
 
-/** Remove the server-backed flag for a subdomain. Best-effort. */
+/**
+ * Remove the server-backed flag for a subdomain. Best-effort.
+ *
+ * Also clears the declared-routes entry: unpublish, a static republish and a
+ * site teardown all come through here, and a stale `routes:` key on a site that
+ * is no longer server-backed would send paths to a backend that is gone.
+ */
 export async function clearServerBackedFlag(subdomain: string): Promise<boolean> {
-  return deleteServerBackedValue(subdomain)
+  const [flag, routes] = await Promise.all([
+    deleteServerBackedValue(subdomain),
+    deleteServerBackedValue(publishedRoutesKey(subdomain)),
+  ])
+  return flag || routes
+}
+
+/**
+ * Prefix of a server-backed subdomain's declared-routes entry. The value is
+ * JSON `{ routes: string[], notFound?: string }` — the paths a `custom`-stack
+ * project's OWN server answers, and the build's 404 page. The Worker reads it
+ * (one KV get, only for a flagged site) in place of its fixed `['/api/']`, so a
+ * site without the key keeps routing exactly as before.
+ */
+export const PUBLISHED_ROUTES_KEY_PREFIX = 'routes:'
+
+export function publishedRoutesKey(subdomain: string): string {
+  return `${PUBLISHED_ROUTES_KEY_PREFIX}${subdomain}`
+}
+
+/**
+ * Write the routes a server-backed site's own server answers. Best-effort, and
+ * a no-op for the routes an app declares implicitly (`/api/*` is the Worker's
+ * default), so a plain Shogo app writes no key at all.
+ */
+export async function setPublishedRoutes(
+  subdomain: string,
+  routes: string[],
+  notFound: string | null = null,
+): Promise<boolean> {
+  const paths = routes.filter((r): r is string => typeof r === 'string' && r.startsWith('/'))
+  if (paths.length === 0) return false
+  const value = JSON.stringify({ routes: paths, ...(notFound ? { notFound } : {}) })
+  return putServerBackedValue(publishedRoutesKey(subdomain), value)
 }
 
 /**

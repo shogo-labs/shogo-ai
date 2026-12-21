@@ -76,10 +76,13 @@ export function shouldShowTrialOffer(input: TrialOfferVisibilityInput): boolean 
 }
 
 /**
- * The trial is offered only when the pricing link asked for it (`?trial=1`)
- * and the account is still eligible; otherwise the card is a plain "continue to
- * <plan>" hand-off to the paid checkout.
+ * The trial is offered whenever the account is still eligible (SHO-692), even
+ * when the pricing link that started onboarding asked for a plain `?checkout=`
+ * — the server now starts a trial for every eligible seat-plan checkout, so the
+ * card's "Start 7-day free trial" is the button that tells the truth. An
+ * ineligible account keeps the plain "continue to <plan>" hand-off, which is a
+ * paid checkout.
  */
 export function trialOfferOffersTrial(offer: TrialOffer | null, trialEligible: boolean): boolean {
-  return !!offer && offer.trial && trialEligible
+  return !!offer && trialEligible
 }

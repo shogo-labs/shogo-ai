@@ -106,7 +106,7 @@ const chatSettings: Record<string, unknown> = {
   timezone: null,
   notifyDefault: 'mentions',
   messageSound: 'default',
-  messageTone: 'knock',
+  messageTone: 'drift',
   huddleSound: 'ring',
   dndUntil: null,
   emailDigest: 'off',
@@ -133,7 +133,7 @@ beforeEach(() => {
   previews.length = 0
   experience = { resolved: true, kind: 'team' }
   chatSettings.messageSound = 'default'
-  chatSettings.messageTone = 'knock'
+  chatSettings.messageTone = 'drift'
   chatSettings.huddleSound = 'ring'
 })
 
@@ -152,17 +152,33 @@ describe('ChatPreferencesTab', () => {
     expect(updates).toEqual([{ messageSound: 'off' }])
   })
 
-  test('lists the message tones with Soft Knock selected, and saving one previews it', () => {
+  test('lists Drift first as the default, and saving a tone previews it', () => {
     render(createElement(ChatPreferencesTab))
 
-    expect(screen.getByTestId('chat-message-tone-knock').getAttribute('aria-checked')).toBe('true')
-    for (const tone of ['chirp', 'pristine', 'definite', 'juntos', 'confirmation', 'question', 'glass']) {
+    // Drift is the default, so it is the checked row and it is listed first.
+    expect(screen.getByTestId('chat-message-tone-drift').getAttribute('aria-checked')).toBe('true')
+    const ordered = Array.from(document.querySelectorAll('[data-testid^="chat-message-tone-"]')).map(
+      (el) => el.getAttribute('data-testid'),
+    )
+    expect(ordered.slice(0, 2)).toEqual(['chat-message-tone-drift', 'chat-message-tone-ember'])
+    for (const tone of ['knock', 'chirp', 'pristine', 'definite', 'juntos', 'confirmation', 'question', 'glass']) {
       expect(screen.getByTestId(`chat-message-tone-${tone}`).getAttribute('aria-checked')).toBe('false')
     }
 
     fireEvent.click(screen.getByTestId('chat-message-tone-glass'))
     expect(updates).toEqual([{ messageTone: 'glass' }])
     expect(previews).toEqual([['default', 'glass']])
+  })
+
+  test('picking Ember saves it and previews Ember', () => {
+    render(createElement(ChatPreferencesTab))
+
+    // The mock's update does not re-render, so what is asserted here is the
+    // patch that goes to the API and the preview that plays; the checked row
+    // after a reload is proven by the e2e in e2e/local.
+    fireEvent.click(screen.getByTestId('chat-message-tone-ember'))
+    expect(updates).toEqual([{ messageTone: 'ember' }])
+    expect(previews).toEqual([['default', 'ember']])
   })
 
   test('the tone preview keeps a subtle message sound subtle', () => {

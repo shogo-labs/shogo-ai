@@ -134,9 +134,9 @@ mock.module(resolve(mobile, 'hooks/useTeamChat'), () => ({
   useMentionables: () => ({ users: [], agents: [] }),
   useMyUserId: () => 'u-me',
 }))
-mock.module(resolve(mobile, 'hooks/useChatPrefs'), () => ({ ...actualChatPrefs, useStatusFeed: () => {}, useDraftsFeed: () => {}, useSavedFeed: () => {} }))
+mock.module(resolve(mobile, 'hooks/useChatPrefs'), () => ({ ...actualChatPrefs, useStatusFeed: () => {}, useDraftsFeed: () => {}, useSavedFeed: () => {}, useThreadPinsFeed: () => {} }))
 mock.module(resolve(mobile, 'hooks/usePresence'), () => ({ ...actualPresence, usePresenceFeed: () => {} }))
-mock.module(resolve(mobile, 'hooks/useChatItems'), () => ({ ...actualChatItems, useDraftsFeed: () => {}, useSavedFeed: () => {} }))
+mock.module(resolve(mobile, 'hooks/useChatItems'), () => ({ ...actualChatItems, useDraftsFeed: () => {}, useSavedFeed: () => {}, useThreadPinsFeed: () => {} }))
 mock.module(resolve(mobile, 'hooks/useCustomEmoji'), () => ({ ...actualCustomEmoji, useCustomEmojiFeed: () => {} }))
 mock.module(resolve(mobile, 'lib/team-chat-connection'), () => ({ useTeamChatEvents: () => {} }))
 mock.module(resolve(mobile, 'lib/team-chat-api'), () => ({

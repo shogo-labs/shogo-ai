@@ -96,6 +96,7 @@ export const MIRROR_MODELS: readonly string[] = [
   'ConversationDocRevision',
   'ConversationDocArchive',
   'SavedMessage',
+  'ThreadSidebarPin',
   'ConversationDraft',
   'ScheduledMessage',
   'ChatReminder',
@@ -246,6 +247,7 @@ const NEVER_CLOUD_PLATFORM = [
   'Instance', // the cloud's machine registry
   'AbuseFlag', // the cloud's trust-and-safety ban record
   'SignupRiskAssessment', // the cloud's signup anti-abuse record
+  'AccountNetworkSighting', // the cloud's record of every network an account used
   'RemoteAction', // the cloud's audit trail
   'EventDelivery',
   'WorkspaceEvent',

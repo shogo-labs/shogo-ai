@@ -86,11 +86,17 @@ export interface KnativeBackend {
 export interface ServerBackedKv {
   setServerBackedFlag(subdomain: string, backend?: 'knative' | 'metal'): Promise<boolean>
   clearServerBackedFlag(subdomain: string): Promise<boolean>
+  /** The routes a `custom` project's own server answers (see metal-substrate). */
+  setPublishedRoutes?(subdomain: string, routes: string[], notFound?: string | null): Promise<boolean>
 }
 
 async function defaultServerBackedKv(): Promise<ServerBackedKv> {
   const mod = await import('../cloudflare-server-backed-kv')
-  return { setServerBackedFlag: mod.setServerBackedFlag, clearServerBackedFlag: mod.clearServerBackedFlag }
+  return {
+    setServerBackedFlag: mod.setServerBackedFlag,
+    clearServerBackedFlag: mod.clearServerBackedFlag,
+    setPublishedRoutes: mod.setPublishedRoutes,
+  }
 }
 
 export class KnativeSubstrate implements ProjectSubstrate {
@@ -170,6 +176,9 @@ export class KnativeSubstrate implements ProjectSubstrate {
       })
       await this.backend.createPublishedDomainMapping(subdomain, projectId, environment)
       await kv.setServerBackedFlag(subdomain, 'knative')
+      if (opts.routes?.length) {
+        await kv.setPublishedRoutes?.(subdomain, opts.routes, opts.notFound ?? null)
+      }
       // The revision this publish rolled, and a way to wait for it: recording a
       // deployment as `ready` before it serves is how a dead app kept a healthy
       // Deployment tab (SHO-536 §C).

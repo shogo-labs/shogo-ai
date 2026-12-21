@@ -76,10 +76,12 @@ function clampBytes(text: string, maxBytes: number): string {
 async function fetchPodFile(params: {
   projectId: string
   podUrl: string
+  /** The runtime identity behind `podUrl`, when the resolver knows it (SHO-699). */
+  runtimeKey?: string
   path: string
   signal?: AbortSignal
 }): Promise<string | null> {
-  const { projectId, podUrl, path, signal } = params
+  const { projectId, podUrl, runtimeKey, path, signal } = params
   const url = `${podUrl.replace(/\/+$/, '')}/agent/workspace/files/${encodeURIComponent(path)}`
 
   // Layer our own timeout on top of the caller's signal — this
@@ -93,9 +95,15 @@ async function fetchPodFile(params: {
   }
 
   try {
-    const res = await fetch(url, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: controller.signal,
+    const { runtimeFetch } = await import('./runtime-fetch')
+    const res = await runtimeFetch({
+      logTag: 'voice-context',
+      runtimeKey: runtimeKey ?? null,
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: controller.signal,
+      },
+      resolve: async () => url,
     })
     if (!res.ok) {
       // Self-heal stranded warm-pool pods. voice-context fetches always
@@ -188,10 +196,10 @@ export async function resolveVoiceContext(params: {
   let memory: string | null = null
   let userMd: string | null = null
   try {
-    const podUrl = (await resolveProjectPodUrl(projectId)).url
+    const pod = await resolveProjectPodUrl(projectId)
     const [memoryResult, userResult] = await Promise.all([
-      fetchPodFile({ projectId, podUrl, path: 'MEMORY.md', signal }),
-      fetchPodFile({ projectId, podUrl, path: 'USER.md', signal }),
+      fetchPodFile({ projectId, podUrl: pod.url, runtimeKey: pod.runtimeKey, path: 'MEMORY.md', signal }),
+      fetchPodFile({ projectId, podUrl: pod.url, runtimeKey: pod.runtimeKey, path: 'USER.md', signal }),
     ])
     memory = memoryResult
     userMd = userResult

@@ -89,6 +89,18 @@ function checkRg(args: string[]): string | null {
   return null
 }
 
+/**
+ * `git grep -O<cmd>` / `--open-files-in-pager=<cmd>` runs `<cmd>`. Git also
+ * accepts `-O` inside a short-option cluster (`-nO<cmd>`) and any unambiguous
+ * prefix of the long option (`--op=<cmd>`), so match those forms too (SEC-17).
+ */
+function opensGrepPager(arg: string): boolean {
+  if (arg.startsWith('-') && !arg.startsWith('--')) return arg.slice(1).includes('O')
+  if (!arg.startsWith('--')) return false
+  const name = arg.split('=', 1)[0]
+  return name.length >= 4 && '--open-files-in-pager'.startsWith(name)
+}
+
 function checkGit(args: string[]): string | null {
   const sub = args[0]
   if (!sub || !GIT_SUBCOMMANDS.has(sub)) {
@@ -96,7 +108,7 @@ function checkGit(args: string[]): string | null {
   }
   for (const arg of args.slice(1)) {
     if (arg === '-c') return `\`git ${sub} -c\` is not allowed`
-    if (sub === 'grep' && (arg.startsWith('-O') || arg.startsWith('--open-files-in-pager'))) return '`git grep -O` opens a pager program'
+    if (sub === 'grep' && opensGrepPager(arg)) return '`git grep -O` opens a pager program'
     for (const flag of ['--exec-path', '--output', '--ext-diff', '--textconv']) {
       if (arg === flag || arg.startsWith(`${flag}=`)) return `\`git ${sub} ${flag}\` is not allowed`
     }

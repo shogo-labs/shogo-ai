@@ -30,6 +30,13 @@ import { configureAIProxy } from './ai-proxy'
 import { checkSelfAssign, POOL_ASSIGNMENT_MARKER } from './self-assign'
 import { resolveApiUrl, isStandalone } from './standalone'
 import { startTokenRefreshLoop, type TokenRefreshHandle } from './token-refresh'
+import {
+  RUNTIME_FOR_HEADER,
+  RUNTIME_MISROUTED_CODE,
+  RUNTIME_MISROUTED_STATUS,
+  isRuntimeIdentity,
+  responseRuntimeKey,
+} from './runtime-identity'
 
 export interface RuntimeAppConfig {
   /** Display name used in logs (e.g. 'agent-runtime', 'runtime') */
@@ -441,6 +448,47 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Runtim
   // Hono App
   // ---------------------------------------------------------------------------
   const app = new Hono()
+
+  // Identity guard (SHO-699). Every proxied call names the runtime it is meant
+  // for in `x-shogo-runtime-for`; this runtime answers only for itself. It runs
+  // before CORS, before the auth middleware and before every route — the
+  // static/dist preview, the API sidecar proxy and the websocket upgrades
+  // included — so a request that a stale resolution or a reused forwarded port
+  // delivered to the wrong guest is refused instead of answered with someone
+  // else's app. Every response carries the key this runtime answered for, which
+  // is what lets the caller detect a proxy in the middle that swapped the
+  // destination on it.
+  app.use('*', async (c, next) => {
+    const identity = { projectId: process.env.PROJECT_ID, currentProjectId: state.currentProjectId }
+    const requested = c.req.header(RUNTIME_FOR_HEADER)
+    const ownKey = responseRuntimeKey(requested, identity)
+
+    if (requested && !isRuntimeIdentity(requested, identity)) {
+      console.warn(
+        `[${config.name}] refused misrouted request: meant for ${requested}, this runtime is ` +
+          `${state.currentProjectId ?? 'unbound'} (${c.req.method} ${c.req.path})`,
+      )
+      const headers: Record<string, string> = { 'content-type': 'application/json; charset=UTF-8' }
+      if (ownKey) headers[RUNTIME_FOR_HEADER] = ownKey
+      return new Response(
+        JSON.stringify({
+          error: { code: RUNTIME_MISROUTED_CODE, message: 'request is addressed to another runtime' },
+        }),
+        { status: RUNTIME_MISROUTED_STATUS, headers },
+      )
+    }
+
+    await next()
+
+    // A 101 carries no body and its headers are already committed.
+    if (c.res.status !== 101 && ownKey) {
+      try {
+        c.res.headers.set(RUNTIME_FOR_HEADER, ownKey)
+      } catch {
+        /* immutable/edge response — the caller falls back to the 421 check */
+      }
+    }
+  })
 
   app.use('*', cors({
     origin: (origin) => {

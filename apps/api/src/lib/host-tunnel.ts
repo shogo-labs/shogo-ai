@@ -527,6 +527,12 @@ export interface OfflineQueueResult {
   queued: true
   queuedMessageId: string
   error: { code: 'host_offline'; message: string; instanceId: string }
+  /**
+   * The machine the message is waiting for. The client says "Waits for
+   * DrPathak" on the queued row, and it cannot read that from `GET /machines`
+   * (which only lists the caller's own machines) — so the refusal names it.
+   */
+  host: { instanceId: string; name: string }
 }
 
 function lastUserText(body: Record<string, unknown>): string {
@@ -573,7 +579,8 @@ export async function queueTurnIfHostOffline(params: {
   if (await isOnline(hostInstanceId)) return null
 
   const instance = await prisma.instance.findUnique({ where: { id: hostInstanceId }, select: { name: true } })
-  const message = `${instance?.name || 'The desktop hosting this workspace'} is offline. Your message is queued and runs as soon as it is back.`
+  const hostName = instance?.name || 'The desktop hosting this workspace'
+  const message = `${hostName} is offline. Your message is queued and runs as soon as it is back.`
   const text = lastUserText(params.body)
   const { messages: _messages, ...rest } = params.body
   const latest = await prisma.chatQueuedMessage.findFirst({
@@ -597,5 +604,10 @@ export async function queueTurnIfHostOffline(params: {
     },
     update: {},
   })
-  return { queued: true, queuedMessageId: id, error: { code: 'host_offline', message, instanceId: hostInstanceId } }
+  return {
+    queued: true,
+    queuedMessageId: id,
+    error: { code: 'host_offline', message, instanceId: hostInstanceId },
+    host: { instanceId: hostInstanceId, name: hostName },
+  }
 }

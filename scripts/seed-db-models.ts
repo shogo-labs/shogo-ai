@@ -835,6 +835,39 @@ async function seedGptLive1(): Promise<void> {
 }
 
 /**
+ * GPT-Live 1.1 — the EZ Mode / relay default (SHO-681). Same rates as
+ * GPT-Live 1, and no standby column: the registry reads `usdPerMinuteStandby`
+ * back from the catalog through `apiModel`.
+ */
+async function seedGptLive11(): Promise<void> {
+  const common = {
+    displayName: 'GPT-Live 1.1',
+    shortDisplayName: 'GPT-Live 1.1',
+    tier: 'standard',
+    family: 'gpt',
+    generation: 'current',
+    kind: 'live',
+    maxOutputTokens: 0,
+    enabled: true,
+    aliases: ['gpt-live-1.1'],
+    description: 'Full-duplex voice conversations with interruption handling and backend delegation.',
+    usdPerMinute: 0.05,
+    // Live sessions are billed by duration rather than tokens.
+    inputPerMillion: 0,
+    cachedInputPerMillion: 0,
+    cacheWritePerMillion: 0,
+    outputPerMillion: 0,
+    updatedBy: SEED_USER,
+  }
+  await upsertModel(
+    { provider: 'openai', apiModel: 'gpt-live-1.1' },
+    { providerId: null, sortOrder: 100, ...common },
+    omit(common, ['enabled']),
+  )
+  console.log('[seed-db-models] Upserted GPT-Live 1.1')
+}
+
+/**
  * Gemini Live. Its token prices live on the catalog entry (`livePricing`),
  * which the registry reads back through `apiModel`, so the row carries no
  * `usdPerMinute` — the meter must never fall back to a flat per-minute rate
@@ -963,6 +996,7 @@ export const SEEDERS: Array<[string, () => Promise<void>]> = [
   ['hoshi-2-0', seedDeepSeek],
   ['glm-5-3-flash', seedGlmFlash],
   ['gpt-live-1', seedGptLive1],
+  ['gpt-live-1.1', seedGptLive11],
   ['gemini-4-live', seedGemini4Live],
   ['gpt-6-astra', seedGptAstra],
   ['gpt-6-sol', seedGptSol6],

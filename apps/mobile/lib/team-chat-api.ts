@@ -11,12 +11,13 @@ import type { HttpClient } from '@shogo-ai/sdk'
 import { getSDKHttpClient } from '@shogo/shared-app/domain'
 import { Platform } from 'react-native'
 import { API_URL, createHttpClient } from './api'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import type { LiveChunk } from './live-audio'
 import type { Question } from './team-chat-kinds'
-import type { UploadPart } from './upload-part'
-import { clientUploadLimit } from './upload-limits'
+import { isStreamPart, type StreamPart, type UploadPart } from './upload-part'
+import { putFileFromDisk } from './native-file-upload'
 import { routeUrl } from './workspace-route'
+import { sharedRead } from './shared-read'
 
 export type ConversationKind = 'public' | 'private' | 'dm' | 'group_dm' | 'activity'
 
@@ -400,7 +401,7 @@ export interface ChatSettings {
 export type MobilePushDelay = 'immediate' | 'inactive' | 'inactive_5m' | 'inactive_10m'
 
 export type MessageSound = 'default' | 'subtle' | 'off'
-export type MessageTone = 'knock' | 'chirp' | 'pristine' | 'definite' | 'juntos' | 'confirmation' | 'question' | 'glass'
+export type MessageTone = 'drift' | 'ember' | 'knock' | 'chirp' | 'pristine' | 'definite' | 'juntos' | 'confirmation' | 'question' | 'glass'
 export type HuddleSound = 'ring' | 'chime' | 'off'
 
 export type InboxKind = 'mention' | 'dm' | 'thread' | 'reaction' | 'reminder' | 'keyword' | 'broadcast' | 'message' | 'question'
@@ -446,6 +447,19 @@ export interface SavedItem {
   savedAt: string
   message: ChatMessage
   conversation: ConversationRef
+}
+
+/** A thread pinned to the viewer's own sidebar (per user, synced). */
+export interface ThreadPinItem {
+  conversationId: string
+  conversation: ConversationRef
+  threadRootId: string
+  /** A card thread's `KEY title`, otherwise the root's first line. */
+  title: string
+  replyCount: number
+  lastReplyAt: string | null
+  unread: boolean
+  pinnedAt: string
 }
 
 export interface Draft {
@@ -554,8 +568,9 @@ export type TeamChatEvent =
   | { type: 'settings.changed'; settings: ChatSettings }
   | { type: 'status.changed'; userId: string; status: UserStatus | null }
   | { type: 'inbox.created'; item: InboxItem }
-  | { type: 'inbox.read'; unread: number; unreadThreads?: number }
+  | { type: 'inbox.read'; unread: number; unreadThreads?: number; threadRootId?: string }
   | { type: 'saved.changed'; messageId: string; saved: boolean }
+  | { type: 'thread_pin.changed'; threadRootId: string; pinned: boolean; pin: ThreadPinItem | null }
   | { type: 'draft.changed'; draft: Draft }
   | { type: 'scheduled.failed'; id: string; error: string | null }
   | { type: 'groups.changed' }
@@ -903,8 +918,14 @@ export function teamChatApi() {
   const file = (id: string) => `/api/conversation-files/${encodeURIComponent(id)}`
   return {
     async list(workspaceId: string): Promise<ConversationSummary[]> {
-      return (await http.get<{ conversations: ConversationSummary[] }>(`${ws(workspaceId)}/conversations`)).data
-        .conversations ?? []
+      // The sidebar and the `#channel` directory both ask for this on mount; at
+      // 6× CPU the second lands before the first answers, so share one request
+      // instead of two (SHO-705). Sequential re-mounts still refetch — the hooks
+      // read `listCache` first.
+      return sharedRead(`conv-list:${workspaceId}`, async () =>
+        (await http.get<{ conversations: ConversationSummary[] }>(`${ws(workspaceId)}/conversations`)).data
+          .conversations ?? [],
+      )
     },
     /**
      * Reconnect/foreground catch-up: the conversations that changed since the
@@ -979,7 +1000,12 @@ export function teamChatApi() {
       await http.delete(`${ws(workspaceId)}/chat-installations/${provider}`)
     },
     async chatSettings(workspaceId: string): Promise<ChatSettings> {
-      return (await http.get<{ settings: ChatSettings }>(`${ws(workspaceId)}/chat-settings`)).data.settings
+      // Five components mount `useChatSettings` on a chat screen; share the one
+      // in-flight read (SHO-705). `settings.changed` and `updateChatSettings`
+      // keep the store current afterwards.
+      return sharedRead(`chat-settings:${workspaceId}`, async () =>
+        (await http.get<{ settings: ChatSettings }>(`${ws(workspaceId)}/chat-settings`)).data.settings,
+      )
     },
     async updateChatSettings(workspaceId: string, patch: Partial<ChatSettings>): Promise<ChatSettings> {
       return (await http.patch<{ settings: ChatSettings }>(`${ws(workspaceId)}/chat-settings`, patch)).data.settings
@@ -1076,7 +1102,18 @@ export function teamChatApi() {
       await http.post(`${msg(messageId)}/save`, { on })
     },
     async saved(workspaceId: string): Promise<SavedItem[]> {
-      return (await http.get<{ items: SavedItem[] }>(`${ws(workspaceId)}/saved`)).data.items ?? []
+      // The saved feed, the Later badge and the Later panel each ask on mount;
+      // share the one in-flight request (SHO-705). `saved.changed` keeps the
+      // stores current afterwards.
+      return sharedRead(`saved:${workspaceId}`, async () =>
+        (await http.get<{ items: SavedItem[] }>(`${ws(workspaceId)}/saved`)).data.items ?? [],
+      )
+    },
+    async threadPin(messageId: string, on: boolean): Promise<{ pinned: boolean; threadRootId: string; pin: ThreadPinItem | null }> {
+      return (await http.post<{ pinned: boolean; threadRootId: string; pin: ThreadPinItem | null }>(`${msg(messageId)}/thread-pin`, { on })).data
+    },
+    async threadPins(workspaceId: string): Promise<ThreadPinItem[]> {
+      return (await http.get<{ items: ThreadPinItem[] }>(`${ws(workspaceId)}/thread-pins`)).data.items ?? []
     },
     async drafts(workspaceId: string): Promise<Draft[]> {
       return (await http.get<{ drafts: Draft[] }>(`${ws(workspaceId)}/drafts`)).data.drafts ?? []
@@ -1124,7 +1161,11 @@ export function teamChatApi() {
       await http.delete(`/api/user-groups/${encodeURIComponent(id)}`)
     },
     async emoji(workspaceId: string): Promise<CustomEmoji[]> {
-      return (await http.get<{ emoji: CustomEmoji[] }>(`${ws(workspaceId)}/emoji`)).data.emoji ?? []
+      // Two mounts ask for the workspace's emoji in the same boot; share the
+      // in-flight request (SHO-705). `emoji.changed` reloads it.
+      return sharedRead(`emoji:${workspaceId}`, async () =>
+        (await http.get<{ emoji: CustomEmoji[] }>(`${ws(workspaceId)}/emoji`)).data.emoji ?? [],
+      )
     },
     async uploadEmoji(workspaceId: string, name: string, file: File | UploadPart): Promise<CustomEmoji> {
       const form = new FormData()
@@ -1352,7 +1393,11 @@ export function teamChatApi() {
       return (await http.post<{ message: ChatMessage; question: Question }>(`${msg(messageId)}/questions/${encodeURIComponent(questionId)}/dismiss`, {})).data
     },
     async huddles(workspaceId: string): Promise<{ enabled: boolean; huddles: ActiveHuddle[] }> {
-      return (await http.get<{ enabled: boolean; huddles: ActiveHuddle[] }>(`${ws(workspaceId)}/huddles`)).data
+      // The huddle banner and the incoming-call ringer both fetch on mount and
+      // on every reconnect; share the one in-flight read (SHO-705).
+      return sharedRead(`huddles:${workspaceId}`, async () =>
+        (await http.get<{ enabled: boolean; huddles: ActiveHuddle[] }>(`${ws(workspaceId)}/huddles`)).data,
+      )
     },
     async joinHuddle(id: string): Promise<HuddleJoin> {
       return (await http.post<HuddleJoin>(`${conv(id)}/huddle/join`, {})).data
@@ -1475,28 +1520,45 @@ export function teamChatApi() {
     },
     async upload(
       id: string,
-      file: UploadPart | File,
+      file: StreamPart | UploadPart | File,
       /** Voice-note metadata: the server can't decode audio, so it comes from the recorder. */
       audio?: { durationMs?: number | null; peaks?: string | null },
-      /** The conversation's workspace, so a cloud workspace keeps the cloud cap. */
-      opts?: { workspaceId?: string | null },
     ): Promise<MessageAttachment> {
-      // Local mode has no upload ceiling (SHO-627), and a multipart part is
-      // buffered by the request parser — so a large file goes up as the raw
-      // request body, which the route pipes straight to disk. A cloud
-      // workspace keeps the multipart path and its cloud cap.
-      const localStream =
-        clientUploadLimit('team-chat', opts?.workspaceId) === undefined && file instanceof File
-      if (localStream) {
-        const params = new URLSearchParams({
-          name: (file as File).name || 'file',
-          type: (file as File).type || 'application/octet-stream',
-        })
-        if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
-        if (audio?.peaks) params.set('peaks', audio.peaks)
+      // A file that still lives on disk goes up through the upload task, which
+      // streams it from the path: the route pipes the body straight to storage,
+      // so a 400 MB video never reaches the JS heap. `bytes()` and a `File` body
+      // both do — the native global `fetch` is `expo/fetch`, which normalises
+      // every Blob-like into a `Uint8Array` before sending (SHO-702). Only
+      // inline bytes (a small image, a voice note) take the buffered multipart
+      // route.
+      const params = new URLSearchParams()
+      if (audio?.durationMs) params.set('durationMs', String(Math.round(audio.durationMs)))
+      if (audio?.peaks) params.set('peaks', audio.peaks)
+
+      if (isStreamPart(file)) {
+        params.set('name', file.name || 'file')
+        params.set('type', file.type || 'application/octet-stream')
+        const result = await putFileFromDisk(
+          `${API_URL}${conv(id)}/attachments?${params.toString()}`,
+          file.uri,
+          file.type || 'application/octet-stream',
+          nativeCookieHeader(),
+        )
+        if (!result) throw new Error(`Could not upload "${file.name}" (upload cancelled).`)
+        if (result.status < 200 || result.status >= 300) {
+          const body = parseJson(result.body)
+          throw new Error(body?.error?.message ?? `Upload failed (${result.status})`)
+        }
+        return parseJson(result.body).attachment
+      }
+
+      const browserFile = asBlob(file)
+      if (browserFile) {
+        params.set('name', browserFile.name || 'file')
+        params.set('type', browserFile.type || 'application/octet-stream')
         const res = await fetch(`${API_URL}${conv(id)}/attachments?${params.toString()}`, {
           method: 'PUT',
-          body: file as File,
+          body: browserFile,
           credentials: Platform.OS === 'web' ? 'include' : 'omit',
           headers: nativeCookieHeader(),
         })
@@ -1506,6 +1568,7 @@ export function teamChatApi() {
         }
         return (await res.json()).attachment
       }
+
       const form = new FormData()
       form.append('file', file as any)
       if (audio?.durationMs) form.append('durationMs', String(Math.round(audio.durationMs)))
@@ -1536,8 +1599,32 @@ export function absoluteApiUrl(url: string): string {
 
 export function nativeCookieHeader(): Record<string, string> {
   if (Platform.OS === 'web') return {}
-  const cookie = (authClient as { getCookie?: () => string | null }).getCookie?.()
+  const cookie = nativeSessionCookie()
   return cookie ? { Cookie: cookie } : {}
+}
+
+/**
+ * The browser `File` for a source, or null when the source is in-memory bytes.
+ *
+ * A `File` is a Blob the browser reads from disk as the request goes out, so it
+ * streams; the bytes never enter this process. A `StreamPart` (a file on disk
+ * on a phone) is handled by the upload task, not here (SHO-702).
+ */
+function asBlob(source: StreamPart | UploadPart | File): File | null {
+  if (isStreamPart(source)) return null
+  if (typeof (source as UploadPart).bytes === 'function') return null
+  const file = source as File
+  return typeof (file as Blob).arrayBuffer === 'function' ? file : null
+}
+
+/** The JSON body of an upload response, or null when it is not JSON. */
+function parseJson(raw: string | undefined | null): any {
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
 }
 
 export class HuddleNotesError extends Error {

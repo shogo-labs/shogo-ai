@@ -376,6 +376,9 @@ export type QueuedMessage = {
   /** Queued because the project's runtime was still booting (SHO-605). The row
    * says so and the panel sends it the moment the runtime is ready. */
   waitingForRuntime?: boolean;
+  /** Queued because the workspace's desktop is away (SHO-689): the machine's
+   * name, so the row can say "Waits for DrPathak". */
+  waitsFor?: string;
 };
 
 export interface ChatInputProps {
@@ -2094,7 +2097,7 @@ const ChatInputImpl = forwardRef<ChatInputHandle, ChatInputProps>(function ChatI
       )}
 
       {/* Queued messages, live browser, running tasks, plan, checklist,
-          changed files, worktree, and context usage all render inside the
+          worktree, and context usage all render inside the
           floating chat dock now (see ChatPanel's <ChatDock />) instead of
           inline here. This registers the queue's dock panel; the row UI
           itself lives in QueueDockPanel. */}

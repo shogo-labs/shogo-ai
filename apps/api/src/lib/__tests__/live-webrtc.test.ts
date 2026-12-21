@@ -35,7 +35,7 @@ mock.module('../cloud-urls', () => ({
 }))
 mock.module('../../services/billing-runtime', () => ({
   checkUsageBalance: async () => ({ ok: true }),
-  usageLimitErrorPayload: () => ({ code: 'usage_limit_reached', message: 'limited' }),
+  usageLimitErrorPayload: () => ({ code: 'usage_limit_reached', message: 'limited', status: 402 }),
 }))
 
 const { createLiveWebRtcSession } = await import('../live-webrtc')

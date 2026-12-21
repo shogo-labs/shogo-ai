@@ -4,6 +4,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useAuth } from './auth'
 import { api, createHttpClient } from '../lib/api'
+import { loadMe } from '../lib/me-cache'
 import { setIslandBuddyPreset } from '../lib/desktop-island'
 import { safeGetItem, safeSetItem } from '../lib/safe-storage'
 import { DEFAULT_BUDDY_PRESET, normalizeBuddyLook, type BuddyPresetId } from '../components/island/buddy/look'
@@ -76,8 +77,7 @@ export function BuddyLookProvider({ enabled = true, children }: { enabled?: bool
     setLookState(cached)
 
     let cancelled = false
-    void api
-      .getMe(createHttpClient())
+    void loadMe(userId)
       .then((res) => {
         if (cancelled || touched.current) return
         const next = normalizeBuddyLook(res?.data?.buddyLook)

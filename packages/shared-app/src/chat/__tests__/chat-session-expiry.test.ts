@@ -65,6 +65,37 @@ describe('isChatUnauthorizedError', () => {
     expect(isChatUnauthorizedError(new Error(blob))).toBe(false)
   })
 
+  it('does not read a relayed runtime refusal as an expired session', () => {
+    // SHO-699: the runtime that answered was not the one the call was for, so it
+    // refused the API's runtime token. The person is signed in perfectly well —
+    // "your session has expired" sends them to a sign-in that fixes nothing.
+    const authMismatch401 = JSON.stringify({
+      error: { code: 'auth_mismatch', tokenScope: 'wrt_v1_8f2c', apiVerdict: 'not_checked' },
+    })
+    expect(isChatUnauthorizedError(new Error(authMismatch401))).toBe(false)
+    // Even when the throw kept the runtime's 401 status.
+    expect(
+      isChatUnauthorizedError({ status: 401, message: authMismatch401 }),
+    ).toBe(false)
+    expect(isChatUnauthorizedError({ code: 'auth_mismatch' })).toBe(false)
+
+    const misrouted503 = JSON.stringify({
+      error: { code: 'runtime_misrouted', message: "Couldn't reach your agent — retrying", retryable: true },
+    })
+    expect(isChatUnauthorizedError(new Error(misrouted503))).toBe(false)
+    expect(isChatUnauthorizedError({ code: 'runtime_misrouted' })).toBe(false)
+  })
+
+  it('still reads the API own refusal when it carries a misroute-shaped body', () => {
+    // The escape is narrow: only the runtime's two codes are reclassified. The
+    // API's own 401 is still a refused session.
+    expect(
+      isChatUnauthorizedError(
+        JSON.stringify({ error: { code: 'unauthorized', reason: 'runtime_misrouted' } }),
+      ),
+    ).toBe(true)
+  })
+
   it('is false for an empty value', () => {
     expect(isChatUnauthorizedError(null)).toBe(false)
     expect(isChatUnauthorizedError(undefined)).toBe(false)

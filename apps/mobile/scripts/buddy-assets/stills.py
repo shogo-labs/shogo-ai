@@ -6,7 +6,7 @@
 For each `<preset>/` it reads frame 0 of `idle.webp` and writes:
 
   still.webp    the resting pose at the loops' own size, for reduced-motion and first paint
-  avatar.webp   128x128 head-and-shoulders crop, for lists (team chat, agents)
+  avatar.webp   256x256 head-and-shoulders crop, for lists (team chat, agents)
 
 Frame 0 of `idle` is used because every loop shares one crop and floor line, so
 the still lines up with any animation the app swaps in. The avatar crop is a
@@ -18,7 +18,8 @@ import sys
 
 from PIL import Image
 
-AVATAR_SIZE = 128
+# 256 px so a 48 pt chip is still sharp at 3x (iPhone); 128 px was upscaled there.
+AVATAR_SIZE = 256
 # The avatar is a head-and-shoulders square: this share of the character's own
 # height, hung from the top of its bounds so hats and ears stay in frame.
 AVATAR_SIDE = 0.72

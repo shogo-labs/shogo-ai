@@ -203,9 +203,11 @@ describe('desktop local API ↔ agent-runtime folder trust', () => {
     expect(
       (await fetch(url, { headers: { 'x-runtime-token': deriveWorkspaceRuntimeToken(OTHER_WORKSPACE_ID) } })).status,
     ).toBe(403)
-    expect(
-      (await fetch(url, { headers: { 'x-runtime-token': deriveRuntimeToken('some-other-project') } })).status,
-    ).toBe(401)
+    // A valid token for a project that no longer exists is "gone" (410), not a
+    // bad credential: the token verified, the row is missing (SHO-554).
+    const gone = await fetch(url, { headers: { 'x-runtime-token': deriveRuntimeToken('some-other-project') } })
+    expect(gone.status).toBe(410)
+    expect(((await gone.json()) as any).error.code).toBe('project_gone')
   })
 
   test('a runtime from another workspace cannot unlock this folder', async () => {

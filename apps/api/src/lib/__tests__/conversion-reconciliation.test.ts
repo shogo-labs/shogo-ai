@@ -20,7 +20,15 @@ const at = (iso: string) => new Date(iso)
 beforeAll(() => setSystemTime(NOW))
 afterAll(() => setSystemTime())
 
-const empty = { users: [], signups: [], trials: [], paidSubscriptions: [], activations: [] }
+const empty = {
+  users: [],
+  signups: [],
+  trials: [],
+  paidSubscriptions: [],
+  activations: [],
+  engaged: [],
+  returned: [],
+}
 
 describe('isoWeekStart', () => {
   test('is the Monday 00:00 UTC of that week', () => {
@@ -49,6 +57,8 @@ describe('buildWeeklyConversions', () => {
         newTrials: 0,
         newPaidSubscriptions: 0,
         activatedUsers: 0,
+        engagedUsers: 0,
+        returnedUsers: 0,
       })
     }
   })
@@ -67,6 +77,11 @@ describe('buildWeeklyConversions', () => {
       trials: [{ at: at('2026-11-24T11:00:00.000Z'), fbc: 'fb.1.1.a' }],
       paidSubscriptions: [{ at: at('2026-11-25T11:00:00.000Z'), fbc: null }],
       activations: [{ at: at('2026-11-24T12:00:00.000Z'), fbc: 'fb.1.1.a' }],
+      engaged: [
+        { at: at('2026-11-24T13:00:00.000Z'), fbc: 'fb.1.1.a' },
+        { at: at('2026-11-25T13:00:00.000Z'), fbc: null },
+      ],
+      returned: [{ at: at('2026-11-25T14:00:00.000Z'), fbc: 'fb.1.1.b' }],
     }, 2, NOW)
 
     const current = weeks[1]!
@@ -83,6 +98,12 @@ describe('buildWeeklyConversions', () => {
       newPaidSubscriptionsWithFbc: 0,
       activatedUsers: 1,
       activatedUsersWithFbc: 1,
+      // The two early signals SHO-708 adds: 5 typed messages inside 24h, and a
+      // typed message 20h–7d after sign-up.
+      engagedUsers: 2,
+      engagedUsersWithFbc: 1,
+      returnedUsers: 1,
+      returnedUsersWithFbc: 1,
     })
     expect(weeks[0]!.newUsers).toBe(0)
   })

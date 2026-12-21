@@ -64,6 +64,12 @@ export function libraryPickerOptions(remaining: number): ImagePickerOptions {
     selectionLimit: remaining,
     quality: 0.92,
     base64: true,
+    // iOS hands back an iCloud-only asset only when this is on (it applies to
+    // videos with the default Passthrough preset, which is what we ask for).
+    // Without it, picking a video the phone has offloaded — the default
+    // "Optimize iPhone Storage" setting — fails inside the picker with nothing
+    // the person can see (SHO-702).
+    shouldDownloadFromNetwork: true,
   }
 }
 
@@ -73,6 +79,7 @@ export function cameraPickerOptions(): ImagePickerOptions {
     mediaTypes: NATIVE_MEDIA_TYPES,
     quality: 0.92,
     base64: true,
+    shouldDownloadFromNetwork: true,
   }
 }
 
@@ -80,6 +87,43 @@ function isVideoAsset(asset: ImagePickerAsset): boolean {
   if (asset.type === "video" || asset.type === "pairedVideo") return true
   if (asset.type === "image" || asset.type === "livePhoto") return false
   return (asset.mimeType ?? "").toLowerCase().startsWith("video/")
+}
+
+const VIDEO_FILE_NAME = /\.(mp4|mov|m4v|webm)$/i
+
+function extensionOf(name: string): string | null {
+  const dot = name.lastIndexOf(".")
+  return dot > 0 ? name.slice(dot).toLowerCase() : null
+}
+
+/**
+ * The name of the file the picker actually wrote. A 1080p export lands next to
+ * the original as a different file (`.mp4` where the asset still says `.MOV`),
+ * and that name — not the asset's — is what gets uploaded, so it is the one
+ * the message should carry (SHO-702).
+ */
+function pickedVideoFileName(uri: string): string | null {
+  const path = uri.split("?")[0] ?? ""
+  const base = path.slice(path.lastIndexOf("/") + 1)
+  if (!base || !VIDEO_FILE_NAME.test(base)) return null
+  return decodeURIComponent(base)
+}
+
+/** A video's type follows the file on disk; the picker's report can be stale. */
+function videoMimeType(
+  uri: string,
+  name: string,
+  reported: string | null | undefined
+): string {
+  // A 1080p export is H.264 `.mp4` even though the asset still reports the
+  // original `IMG_1234.MOV` as `video/quicktime` — and a message that promises
+  // quicktime for an mp4 body does not play on every client (SHO-702).
+  const fromDisk = mimeFromName(pickedVideoFileName(uri) ?? "")
+  if (fromDisk.startsWith("video/")) return fromDisk
+  const fromName = mimeFromName(name)
+  if (fromName.startsWith("video/")) return fromName
+  const fromPicker = (reported ?? "").trim().toLowerCase()
+  return fromPicker.startsWith("video/") ? fromPicker : "video/quicktime"
 }
 
 /**
@@ -128,18 +172,28 @@ export async function attachmentFromAsset(
     if (size > maxFileSizeBytes) {
       return { ok: false, error: tooLargeMessage(maxFileSizeBytes) }
     }
-    const fallbackMime = mimeFromName(name || `video_${newAttachmentId()}.mov`)
+    const diskName = pickedVideoFileName(asset.uri)
+    const diskExt = diskName ? diskName.slice(diskName.lastIndexOf(".")) : ".mov"
+    // The export writes a different file next to the original, and the
+    // attachment's name is the download filename clients show — so when the
+    // bytes and the name disagree, the bytes win (SHO-702).
+    const exportedCopy =
+      name !== undefined &&
+      diskName !== null &&
+      extensionOf(name) !== extensionOf(diskName)
+    // A capture has no name of its own, so it gets one; a library pick keeps
+    // the asset's.
+    const videoName =
+      (exportedCopy ? diskName : name) ??
+      (source === "library" ? diskName : null) ??
+      `video_${newAttachmentId()}${diskExt}`
     return {
       ok: true,
       attachment: {
         id: newAttachmentId(),
         dataUrl: "",
-        name: name || `video_${newAttachmentId()}.mov`,
-        type:
-          asset.mimeType?.trim() ||
-          (fallbackMime.startsWith("video/")
-            ? fallbackMime
-            : "video/quicktime"),
+        name: videoName,
+        type: videoMimeType(asset.uri, videoName, asset.mimeType),
         size,
         uri: asset.uri,
         previewUrl: asset.uri,

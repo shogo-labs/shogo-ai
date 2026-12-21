@@ -74,6 +74,61 @@ describe('classifyRetryability — non-retryable failures', () => {
   })
 })
 
+/**
+ * SHO-712: the proxy now relays a provider 4xx as that 4xx, and pi-ai hands the
+ * classifier `${status} ${body}`. These are the four #ops failures, verbatim.
+ * They must also classify as `invalid_request` — not merely "unknown" — so the
+ * turn reports a request problem instead of the generic "couldn't finish" line,
+ * and so a body that happens to contain a retryable-sounding word cannot flip
+ * them back to retryable.
+ */
+describe('classifyRetryability — relayed provider 4xx config errors', () => {
+  const configErrors: Array<[string, string]> = [
+    [
+      'Anthropic 400 — temperature is deprecated',
+      '400 {"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model; remove it from the request."}}',
+    ],
+    [
+      'Gemini 400 — request ends with a model turn',
+      '400 {"error":{"code":400,"message":"Please ensure that multiturn requests end with a user turn.","status":"INVALID_ARGUMENT"}}',
+    ],
+    [
+      'OpenAI 400 — Unknown parameter',
+      "400 {\"error\":{\"message\":\"Unknown parameter: 'thinking'.\",\"type\":\"invalid_request_error\",\"code\":\"unknown_parameter\"}}",
+    ],
+    [
+      'OpenRouter 404 — workspace guardrail',
+      '404 {"error":{"message":"No endpoints found matching your data policy (workspace guardrail blocked z-ai/glm-5.3-flash).","code":404}}',
+    ],
+  ]
+
+  for (const [label, message] of configErrors) {
+    test(`non-retryable: ${label}`, () => {
+      expect(classifyRetryability({ message })).toEqual({ retryable: false, reason: 'invalid_request' })
+    })
+  }
+
+  test("a provider message with no status in front still classifies by its own words", () => {
+    // pi-ai sometimes surfaces only the body, or the body is re-wrapped: the
+    // reason must not depend on the leading status digit.
+    expect(classifyRetryability({ message: "Unknown parameter: 'thinking'" })).toEqual({
+      retryable: false,
+      reason: 'invalid_request',
+    })
+    expect(classifyRetryability({ message: 'No endpoints found matching your data policy' })).toEqual({
+      retryable: false,
+      reason: 'invalid_request',
+    })
+  })
+
+  test('a retryable-sounding word in the same body does not flip a guardrail 404', () => {
+    // "terminated" alone is a retryable network pattern; the 404 is definitive.
+    const message =
+      '404 {"error":{"message":"No endpoints found for z-ai/glm-5.3-flash: request terminated by a workspace guardrail.","code":404}}'
+    expect(classifyRetryability({ message })).toEqual({ retryable: false, reason: 'invalid_request' })
+  })
+})
+
 describe('classifyRetryability — status codes', () => {
   test('5xx retryable', () => {
     expect(classifyRetryability({ status: 500 }).retryable).toBe(true)

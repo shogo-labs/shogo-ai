@@ -62,11 +62,6 @@ import {
   useTodoStateStore,
   parseTodos as parseTodosForStore,
 } from "../../../lib/todo-state-store"
-import {
-  useFileChangeStore,
-  classifyFileToolName,
-  extractFilePath,
-} from "../../../lib/file-change-store"
 import { logScreencast } from "../../../lib/screencast-debug"
 import { FileViewerModal } from "../FileViewerModal"
 import { useChatShareFileOpener } from "../share-file-context"
@@ -531,10 +526,6 @@ export const AssistantContent = memo(
     // Per-chat TodoWrite store, provided by the enclosing ChatPanel so
     // sibling tabs don't share `latestTodos` / `orderedToolIds`.
     const todoStateStore = useTodoStateStore()
-    // Per-chat changed-files store feeding the dock's "Changes" panel — see
-    // file-change-store.ts for why this uses the canonical write_file /
-    // edit_file / delete_file names rather than ChatPanel's legacy helper.
-    const fileChangeStore = useFileChangeStore()
 
     // Throttle the streaming message to ~30fps so markdown re-parsing and part
     // extraction don't run per-token. When streaming ends, the final value is
@@ -557,16 +548,6 @@ export const AssistantContent = memo(
             todoStateStore.registerWrite(part.tool.id, todos)
           }
           continue
-        }
-        if (part.type === "tool") {
-          const fileKind = classifyFileToolName(part.tool.toolName)
-          if (fileKind && part.tool.state === "success") {
-            const path = extractFilePath(
-              part.tool.args as Record<string, unknown> | undefined,
-            )
-            if (path)
-              fileChangeStore.registerChange(part.tool.id, path, fileKind)
-          }
         }
         if (part.type !== "tool" || !TASK_TOOL_NAMES.has(part.tool.toolName))
           continue
@@ -608,7 +589,7 @@ export const AssistantContent = memo(
           subagentStreamStore.setModel(tool.id, model)
         }
       }
-    }, [bare, orderedParts, todoStateStore, fileChangeStore])
+    }, [bare, orderedParts, todoStateStore])
 
     const groupedParts = useMemo(() => {
       const next = groupWorkParts(orderedParts, groupedReuseRef.current)

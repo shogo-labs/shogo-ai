@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { composerUploadSource, type ComposerUploadSource } from "../composer-upload-source"
-import type { UploadPart } from "../upload-part"
+import type { StreamPart, UploadPart } from "../upload-part"
 
 const HELLO_DATA_URL = "data:text/plain;base64,aGVsbG8="
 
@@ -39,15 +39,17 @@ describe("composerUploadSource", () => {
     expect(out.type).toBe("video/quicktime")
   })
 
-  test("native: a pick with no inline bytes streams from its uri", async () => {
+  test("native: a pick that is still on disk is streamed, never read into bytes", async () => {
     const out = (await composerUploadSource(
       pick({ name: "clip.mov", type: "video/quicktime", uri: "file:///tmp/clip.mov" }),
       false,
-    )) as UploadPart
+    )) as StreamPart
 
     expect(out.name).toBe("clip.mov")
     expect(out.type).toBe("video/quicktime")
-    expect(typeof out.bytes).toBe("function")
+    // The path, not the bytes: the upload task streams from it (SHO-702).
+    expect(out.uri).toBe("file:///tmp/clip.mov")
+    expect((out as unknown as UploadPart).bytes).toBeUndefined()
   })
 
   test("web: a small file still decodes from its data URL", async () => {

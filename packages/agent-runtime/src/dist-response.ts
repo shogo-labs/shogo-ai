@@ -74,6 +74,12 @@ export interface DistStaticRequest {
   /** The request path *relative to the dist root*. */
   requestPath: string
   buildInFlight: boolean
+  /**
+   * The build's own 404 page (relative to the dist root, e.g. `404.html`) for
+   * a static build that ships one. A miss serves it with status 404 instead of
+   * the SPA index fallback.
+   */
+  notFoundDocument?: string | null
   /** HTTP method — `HEAD` answers headers only. */
   method: string
   /** Raw `Range` request header. */
@@ -283,6 +289,21 @@ export async function serveDistResponse(
 
   // SPA fallback
   const indexPath = join(request.distDir, 'index.html')
+  // A static build that ships its own 404 page is not an SPA: an unknown
+  // document path is a real miss, so answer with that page and a 404 status
+  // instead of the index (which would claim every URL exists).
+  const notFoundPath = request.notFoundDocument ? join(request.distDir, request.notFoundDocument) : null
+  if (notFoundPath && existsSync(notFoundPath)) {
+    const html = context.injectHtml(readFileSync(notFoundPath, 'utf-8'))
+    return new Response(html, {
+      status: 404,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        [RUNTIME_MARKER_HEADER]: RUNTIME_MARKER_VALUE,
+      },
+    })
+  }
   if (existsSync(indexPath)) {
     const html = context.injectHtml(readFileSync(indexPath, 'utf-8'))
     return new Response(html, {

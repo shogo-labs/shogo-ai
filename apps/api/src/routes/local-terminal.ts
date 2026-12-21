@@ -15,6 +15,7 @@ import {
 } from '../lib/pty-pod-bridge'
 import { deriveProjectRuntimeToken } from '../lib/project-runtime-token'
 import { resolveProjectPodUrl } from '../lib/resolve-pod-url'
+import { signupTrustHoldResponse } from '../lib/signup-trust'
 
 const PROJECT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
@@ -145,6 +146,9 @@ export function localTerminalRoutes(config: {
             },
           }, response.status as any)
         } catch (error: any) {
+          // A banned owner is a refusal, not an unavailable runtime (SHO-713).
+          const holdResponse = signupTrustHoldResponse(error)
+          if (holdResponse) return holdResponse
           return c.json({
             error: {
               code: 'runtime_unavailable',

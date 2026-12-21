@@ -22,6 +22,7 @@ import { captureWake } from "../lib/wake-capture"
 
 import { prisma } from "../lib/prisma"
 import { CHAT_SESSION_NOT_FOUND, isChatSessionBound } from "../lib/chat-session-binding"
+import { signupTrustHoldResponse } from "../lib/signup-trust"
 import { loadAccess } from "../lib/authz"
 import type { IRuntimeManager } from "../lib/runtime"
 import * as billingService from "../services/billing-runtime"
@@ -41,7 +42,6 @@ import {
   deliverChatMentions,
   isChatHandoff,
 } from "../services/chat-mention-delivery.service"
-import { trackEvent } from "../services/loops.service"
 import { parseProjectSettings } from "../lib/project-settings"
 import { recordClientTurn, isRecentClientTurn } from "../lib/chat-turn-idempotency"
 import { sendPushToUser } from "../lib/push-notifications"
@@ -62,6 +62,7 @@ import {
 import { historySeedForTurn, lastUserPromptText } from "../services/chat-history-seed.service"
 import { deleteTurnFrames, TurnJournalWriter } from "../services/chat-turn-journal"
 import { persistUserMessageForTurn } from "../services/chat-user-message"
+import { resolveConversionSourceUrl } from "../lib/conversion-source-url"
 import { readClientIp } from "../services/signup-risk.service"
 import { createJournalledForwarder } from "../lib/journalled-forwarder"
 import { compactChatSession } from "../services/chat-compact.service"
@@ -1687,6 +1688,16 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
    * - Waiting if runtime is already starting from another request
    */
   async function getProjectUrl(projectId: string): Promise<string> {
+    return (await getProjectTarget(projectId)).url
+  }
+
+  /**
+   * `getProjectUrl` plus the runtime identity behind it (SHO-699), so every
+   * proxied chat call can name the runtime it is addressed to.
+   */
+  async function getProjectTarget(
+    projectId: string,
+  ): Promise<{ url: string; runtimeKey?: string }> {
     if (!isKubernetes() && !runtimeManager) {
       throw new Error("No runtime manager available for local development")
     }
@@ -1715,7 +1726,7 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
       metalRetryDelayMs: 1000,
       runtimeManager: runtimeManager ?? undefined,
     })
-    return res.url
+    return { url: res.url, runtimeKey: res.runtimeKey }
   }
 
   /**
@@ -1805,37 +1816,39 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
         { shogoCredit: 'turn' },
       )
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
+        const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason, {
           shogoCreditUsd: balanceCheck.shogoCreditUsd,
         })
         chatSpan.setAttribute("error.type", code)
         chatSpan.end()
         // The cap is recorded by buildUsageLimitInfo (firstCapHitAt + hit_cap),
-        // the single place every 402 goes through.
+        // the single place every usage-limit response goes through.
         const { resetsAt, window } = await buildUsageLimitInfo(project.workspaceId, {
           userId: limitUserId,
           source: 'project-chat',
         })
         return c.json(
           { error: { code, message, resetsAt, window } },
-          402
+          status
         )
       }
 
       let podUrl: string
+      let podRuntimeKey: string | null = null
       try {
         const podStartTime = Date.now()
         podUrl = await chatTracer.startActiveSpan("chat.get_pod_url", {
           attributes: { "project.id": projectId },
         }, async (podSpan) => {
           try {
-            const { value: url, wake } = await captureWake(() => getProjectUrl(projectId))
+            const { value: target, wake } = await captureWake(() => getProjectTarget(projectId))
             latency.resolved(wake)
+            podRuntimeKey = target.runtimeKey ?? null
             podSpan.setAttribute("wake.mode", wake?.mode ?? "none")
-            podSpan.setAttribute("pod.url", url)
+            podSpan.setAttribute("pod.url", target.url)
             podSpan.setAttribute("pod.resolve_ms", Date.now() - podStartTime)
             podSpan.setStatus({ code: SpanStatusCode.OK })
-            return url
+            return target.url
           } catch (err: any) {
             podSpan.setStatus({ code: SpanStatusCode.ERROR, message: err.message })
             podSpan.recordException(err)
@@ -1845,6 +1858,14 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           }
         })
       } catch (err: any) {
+        // A banned workspace owner is a refusal, not a runtime failure
+        // (SHO-713): 403 `account_banned`, never a retryable 503.
+        const holdResponse = signupTrustHoldResponse(err)
+        if (holdResponse) {
+          chatSpan.setStatus({ code: SpanStatusCode.ERROR, message: "account_banned" })
+          chatSpan.end()
+          return holdResponse
+        }
         // The project was deleted between the validateProject check above and
         // the runtime resolve. Never report that as retryable: the client would
         // poll a project that can never come back.
@@ -2217,6 +2238,31 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
         : parseInt(process.env.CHAT_UPSTREAM_FETCH_TIMEOUT_MS || '14400000', 10)
       let lastError: Error | null = null
       let consecutiveConnectionErrors = 0
+      // A runtime that refuses this POST as addressed to someone else gets ONE
+      // fresh address (SHO-699) — not the 30 retries of the same one that turned
+      // a routing fault into "your session has expired".
+      const MAX_MISROUTE_RETRIES = 1
+      let misrouteRetries = 0
+      const {
+        runtimeFetch,
+        isRuntimeMisrouteRefusal,
+        invalidateRuntimeUrlCache,
+        isRuntimeMisroutedError,
+        recordRuntimeMisroute,
+      } = await import('../lib/runtime-fetch')
+      /** Re-resolve the project's runtime, keeping the key that came with the URL. */
+      const refreshProjectTarget = async (logTag: string) => {
+        try {
+          const refreshed = await getProjectTarget(projectId)
+          podUrl = refreshed.url
+          podRuntimeKey = refreshed.runtimeKey ?? null
+        } catch (err: any) {
+          console.warn(
+            `[${logTag}] Could not re-resolve the runtime for ${projectId}:`,
+            err?.message ?? err,
+          )
+        }
+      }
       // Threshold for forcing a runtime restart when the same URL keeps
       // refusing connections (likely the runtime process died but the
       // RuntimeManager hasn't observed it yet via health checks).
@@ -2251,8 +2297,16 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
         {
           model: requestedAgentMode,
           userId: requesterUserId ?? null,
+          surface: 'project',
+          projectId,
           clientIp: readClientIp(c.req.raw.headers),
           userAgent: c.req.header('user-agent') ?? null,
+          // The page this turn came from, for the Meta conversions below
+          // (SHO-708). Resolved here because only the route has the request.
+          sourceUrl: resolveConversionSourceUrl({
+            pageUrl: (parsedBody as Record<string, unknown>).pageUrl,
+            referer: c.req.header('referer') ?? null,
+          }),
         },
       )
 
@@ -2294,11 +2348,15 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           }, async (connectSpan) => {
             try {
               propagation.inject(context.active(), headers)
-              const r = await fetch(`${podUrl}${chatEndpoint}`, {
-                method: "POST",
-                headers,
-                body,
-                signal: fetchSignal,
+              // Guarded (SHO-699): the loop below already re-resolves after a
+              // transient/connection error, so a misroute is surfaced as a
+              // throw and handled there — never as a foreign body.
+              const r = await runtimeFetch({
+                logTag: 'project-chat',
+                retryOnMisroute: false,
+                runtimeKey: podRuntimeKey,
+                init: { method: "POST", headers, body, signal: fetchSignal },
+                resolve: async () => `${podUrl}${chatEndpoint}`,
               })
               connectSpan.setAttribute("http.status_code", r.status)
               return r
@@ -2317,6 +2375,36 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
 
           // Check for errors
           if (!response.ok) {
+            // "This is not my call" is a routing fault, not an auth failure
+            // (SHO-699). Drop the body unread, forget the cached address, try
+            // ONE fresh target; a second refusal is a retryable 503 — never the
+            // runtime's 401, which the panel shows as an expired session.
+            if (await isRuntimeMisrouteRefusal(response)) {
+              await response.body?.cancel().catch(() => {})
+              console.error(
+                `[ProjectChat] runtime refused ${projectId} as misrouted ` +
+                  `(${response.status}, meant for ${podRuntimeKey ?? 'an unnamed runtime'})`,
+              )
+              recordRuntimeMisroute(podRuntimeKey, `chat_${response.status}`)
+              if (podRuntimeKey) await invalidateRuntimeUrlCache(podRuntimeKey)
+              if (misrouteRetries < MAX_MISROUTE_RETRIES) {
+                misrouteRetries++
+                await refreshProjectTarget('ProjectChatMisroute')
+                continue
+              }
+              chatSpan.setStatus({ code: SpanStatusCode.ERROR, message: "runtime_misrouted" })
+              chatSpan.end()
+              return c.json(
+                {
+                  error: {
+                    code: "runtime_misrouted",
+                    message: "Couldn't reach your agent — retrying",
+                    retryable: true,
+                  },
+                },
+                503 as any,
+              )
+            }
             const errorText = await response.text()
             console.error(`[ProjectChat] Pod returned error: ${response.status} ${errorText}`)
 
@@ -2578,17 +2666,35 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
           chatSpan.setStatus({ code: SpanStatusCode.OK })
           chatSpan.end()
 
-          // FIRE-AND-FORGET: track chat message sent for drip campaign activation
-          if (billingUserId && billingUserId !== 'system') {
-            trackEvent(billingUserId, 'chat_message_sent', { project_id: projectId }).catch(() => {})
-          }
-
           return new Response(wrapSseStreamWithKeepalive(clientStream), {
             status: response.status,
             headers: responseHeaders,
           })
         } catch (fetchError: any) {
           lastError = fetchError
+
+          // The guard dropped a foreign body and the cached address for it: one
+          // fresh target, then a retryable answer the panel retries — never the
+          // other runtime's error (SHO-699).
+          if (isRuntimeMisroutedError(fetchError)) {
+            if (misrouteRetries < MAX_MISROUTE_RETRIES) {
+              misrouteRetries++
+              await refreshProjectTarget('ProjectChatMisroute')
+              continue
+            }
+            chatSpan.setStatus({ code: SpanStatusCode.ERROR, message: "runtime_misrouted" })
+            chatSpan.end()
+            return c.json(
+              {
+                error: {
+                  code: "runtime_misrouted",
+                  message: "Couldn't reach your agent — retrying",
+                  retryable: true,
+                },
+              },
+              503 as any,
+            )
+          }
 
           // Detect connection-level failures (pod not reachable). Bun reports
           // these with Bun-specific codes ("ConnectionRefused",
@@ -2682,10 +2788,11 @@ export function projectChatRoutes(config: ProjectChatRoutesConfig) {
                   podUrl = `http://${runtimeHost}:${agentPort}`
                   consecutiveConnectionErrors = 0
                 } else {
-                  const refreshed = await getProjectUrl(projectId)
-                  if (refreshed && refreshed !== podUrl) {
-                    console.log(`[ProjectChat] Runtime URL changed mid-retry: ${podUrl} -> ${refreshed}`)
-                    podUrl = refreshed
+                  const refreshed = await getProjectTarget(projectId)
+                  if (refreshed.url && refreshed.url !== podUrl) {
+                    console.log(`[ProjectChat] Runtime URL changed mid-retry: ${podUrl} -> ${refreshed.url}`)
+                    podUrl = refreshed.url
+                    podRuntimeKey = refreshed.runtimeKey ?? null
                     consecutiveConnectionErrors = 0
                   }
                 }

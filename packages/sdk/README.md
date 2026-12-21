@@ -922,13 +922,13 @@ so your `ELEVENLABS_API_KEY` never touches the browser.
 
 `client.voice.live` exposes OpenAI GPT-Live through Shogo's authenticated
 gateway. The OpenAI key stays server-side, and Live sessions are billed by
-duration. `gpt-live-1` is intentionally not included in the main chat model
-picker or `client.llm()`.
+duration. `gpt-live-1.1` is the default and `gpt-live-1` remains available;
+neither is included in the main chat model picker or `client.llm()`.
 
 ```ts
 const live = client.voice.live!
 const session = live.connect({
-  model: 'gpt-live-1',
+  model: 'gpt-live-1.1',
   audio: {
     format: { type: 'audio/pcm', rate: 24000 },
     output: { voice: 'marin' },
@@ -1026,7 +1026,7 @@ const { start, pause, resume, isPaused, pauseMode, isStandby } = useLiveVoiceCon
 
 | `pauseMode` | Provider | What `pause()` does | Billed while paused |
 | --- | --- | --- | --- |
-| `'standby'` | GPT-Live, minted with a speech wake policy and an idle timeout | Sends silence (the mic track stays live) and mutes the speaker, so the idle timeout drops the session into standby | The standby rate ($0.02/min for `gpt-live-1`) after the timeout, the active rate ($0.05/min) until then |
+| `'standby'` | GPT-Live, minted with a speech wake policy and an idle timeout | Sends silence (the mic track stays live) and mutes the speaker, so the idle timeout drops the session into standby | The standby rate ($0.02/min for `gpt-live-1` / `gpt-live-1.1`) after the timeout, the active rate ($0.05/min) until then |
 | `'silent'` | Gemini Live, or GPT-Live minted without a wake policy | Stops sending audio, sends `audioStreamEnd`, flushes playback and drops incoming audio | Gemini bills by token, so a silent session is near free; a GPT-Live session without a wake policy keeps billing at the active rate |
 | `'mute-only'` | ElevenLabs (`useShogoVoice`) | Mutes the microphone and turns output volume to 0 | Per connected minute — Convai has no pause |
 
@@ -1040,7 +1040,7 @@ seconds, 5–60):
 // Server: mint the GPT-Live session the hook will pause.
 const session = await live.createWebRtcSession({
   session: {
-    model: 'gpt-live-1',
+    model: 'gpt-live-1.1',
     wake_policy: { type: 'speech' },
     // Silence for 15 s parks the session at the standby rate; speech wakes it
     // again with the same session id and history. Billed at the active rate

@@ -19,6 +19,8 @@ import {
   getServerBackedRegion,
   parseServerBackedValue,
   clearServerBackedFlag,
+  setPublishedRoutes,
+  publishedRoutesKey,
 } from '../lib/cloudflare-server-backed-kv'
 import { getPreviewRegionCode } from '../lib/cloudflare-preview-region-kv'
 import { REGION_CODE_BY_ID, getRegionCode } from '../lib/region'
@@ -289,5 +291,65 @@ describe('clearServerBackedFlag', () => {
     configure()
     installFetch(404)
     expect(await clearServerBackedFlag('my-app')).toBe(true)
+  })
+})
+
+/**
+ * SHO-696 §D: a `custom` project's own server declares the paths that reach it.
+ * The publish writes them as one `routes:<subdomain>` key (JSON) and every path
+ * that clears the flag (unpublish, static republish, teardown) clears them with
+ * it — a stale entry would send paths to a backend that no longer exists.
+ */
+describe('published routes entry', () => {
+  test('every KV path for a subdomain lives under the routes: prefix', () => {
+    expect(publishedRoutesKey('my-app')).toBe('routes:my-app')
+  })
+
+  test('PUTs one JSON value with the routes and the build\u2019s 404 page', async () => {
+    configure()
+    installFetch()
+    const ok = await setPublishedRoutes('my-app', ['/api/*', '/signin', '/share/*'], '/404.html')
+    expect(ok).toBe(true)
+    expect(calls.length).toBe(1)
+    expect(calls[0].method).toBe('PUT')
+    expect(calls[0].url).toBe(
+      'https://api.cloudflare.com/client/v4/accounts/acct-abc/storage/kv/namespaces/ns-xyz/values/routes%3Amy-app',
+    )
+    expect(JSON.parse(calls[0].body!)).toEqual({
+      routes: ['/api/*', '/signin', '/share/*'],
+      notFound: '/404.html',
+    })
+  })
+
+  test('omits notFound when the build has no 404 page, and drops a non-absolute route', async () => {
+    configure()
+    installFetch()
+    expect(await setPublishedRoutes('my-app', ['/signin', 'share/*'])).toBe(true)
+    expect(JSON.parse(calls[0].body!)).toEqual({ routes: ['/signin'] })
+  })
+
+  test('writes nothing (and no key) when there is no route to declare', async () => {
+    configure()
+    installFetch()
+    expect(await setPublishedRoutes('my-app', [])).toBe(false)
+    expect(calls.length).toBe(0)
+  })
+
+  test('is a no-op when the KV is unconfigured', async () => {
+    installFetch()
+    expect(await setPublishedRoutes('my-app', ['/signin'])).toBe(false)
+    expect(calls.length).toBe(0)
+  })
+
+  test('clearing the server-backed flag clears the routes entry too', async () => {
+    configure()
+    installFetch()
+    await clearServerBackedFlag('my-app')
+    const urls = calls.map((c) => c.url).sort()
+    expect(urls).toEqual([
+      'https://api.cloudflare.com/client/v4/accounts/acct-abc/storage/kv/namespaces/ns-xyz/values/my-app',
+      'https://api.cloudflare.com/client/v4/accounts/acct-abc/storage/kv/namespaces/ns-xyz/values/routes%3Amy-app',
+    ])
+    expect(calls.every((c) => c.method === 'DELETE')).toBe(true)
   })
 })

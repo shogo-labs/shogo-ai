@@ -57,7 +57,23 @@ function stagedRootfsReport(pool: MetalWarmPool) {
  */
 export { hostMemory } from './host-memory'
 
-async function payload(pool: MetalWarmPool, opts: { restarting?: boolean } = {}) {
+/**
+ * The `restarting` flag this host must send on every heartbeat: true until
+ * `adopt()` has finished, false after.
+ *
+ * The shutting-down process sends it once so the control plane holds the host's
+ * placements back for the long (60 s) restart budget instead of the short (20 s)
+ * one it gives an ordinary failure. If the new process did not keep sending it,
+ * its first heartbeat — which lands while the startup gate is still refusing
+ * every placement call — would clear the flag and the budget would collapse,
+ * which is how a placement gets moved to another host exactly when this one is
+ * about to re-adopt its VMs (SHO-720). Same fact as the gate: `adoptionComplete`.
+ */
+export function heartbeatRestarting(pool: MetalWarmPool): boolean {
+  return !pool.adoptionComplete
+}
+
+export async function payload(pool: MetalWarmPool, opts: { restarting?: boolean } = {}) {
   const s = pool.status()
   const cap = pool.capacity()
   const rootDisk = rootDiskUsage('/')
@@ -273,7 +289,17 @@ export function startRegistration(pool: MetalWarmPool): () => void {
   const hooks = rootfsHooks(pool)
   const tick = async () => {
     if (stopped) return
-    const res = await announce(pool)
+    // Keep announcing `restarting` until adopt() has finished.
+    //
+    // The old process's final heartbeat sets the flag so the control plane holds
+    // this host's placements back for the 60 s restart budget instead of the 20 s
+    // it gives an ordinary failure. But THIS process's first heartbeat used to
+    // clear it — while the startup gate was still refusing every placement call —
+    // so the budget collapsed back to 20 s and a placement could be moved to
+    // another host exactly when this one was about to re-adopt its VMs (SHO-720).
+    // The flag now follows `pool.adoptionComplete`, which is the same fact the
+    // gate itself reads.
+    const res = await announce(pool, { restarting: heartbeatRestarting(pool) })
     if (res) console.log(`[metal-agent] registered (heartbeat every ${config.registerIntervalMs}ms)`)
     // Stop re-sending the final counters of VMs the control plane has already
     // ingested. Checked before the rootfs/self-update work below, which can

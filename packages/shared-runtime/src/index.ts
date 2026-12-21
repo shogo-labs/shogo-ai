@@ -357,6 +357,17 @@ export {
 } from './server-framework'
 
 export {
+  RUNTIME_FOR_HEADER,
+  RUNTIME_MISROUTED_CODE,
+  RUNTIME_MISROUTED_STATUS,
+  RUNTIME_POOL_KEY,
+  isRuntimeIdentity,
+  responseRuntimeKey,
+  runtimeIdentityKeys,
+  type RuntimeIdentityInput,
+} from './runtime-identity'
+
+export {
   notifyProxyAuthFailure,
   startTokenRefreshLoop,
   type TokenRefreshHandle,

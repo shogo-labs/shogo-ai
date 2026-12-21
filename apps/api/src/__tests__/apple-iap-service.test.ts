@@ -21,11 +21,16 @@ import { withPrismaExports } from './helpers/prisma-mock-exports'
 
 let subscriptions: Map<string, any> = new Map()
 let lastSyncArgs: any = null
+/** What `supersedeDuplicateSubscription` decides about the Stripe sub in the way. */
+let supersedeVerdict: any = { action: 'none' }
+const supersedeCalls: any[] = []
 const appleResponseQueue: any[] = []
 const fetchCallLog: string[] = []
 function reset() {
   subscriptions = new Map()
   lastSyncArgs = null
+  supersedeVerdict = { action: 'none' }
+  supersedeCalls.length = 0
   appleResponseQueue.length = 0
   fetchCallLog.length = 0
 }
@@ -60,6 +65,10 @@ const prismaStub: any = {
 
 mock.module('../lib/prisma', () => withPrismaExports({ prisma: prismaStub }))
 mock.module('../services/billing.service', () => ({
+  supersedeDuplicateSubscription: async (params: any) => {
+    supersedeCalls.push(params)
+    return supersedeVerdict
+  },
   syncFromStripe: async (args: any) => {
     lastSyncArgs = args
     const stable = args.stripeSubscriptionId
@@ -428,6 +437,67 @@ describe('verifyAndSyncReceipt — Apple response branching', () => {
     })
     const out = await svc.verifyAndSyncReceipt(VALID_ARGS)
     expect(out.ok).toBe(true)
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// An App Store purchase next to a live Stripe subscription (SHO-687 F3)
+// ──────────────────────────────────────────────────────────────────────
+
+describe('verifyAndSyncReceipt — replacing a live Stripe subscription', () => {
+  function seedStripeRow() {
+    subscriptions.set('sub_stripe_live', {
+      workspaceId: 'ws_1',
+      stripeSubscriptionId: 'sub_stripe_live',
+      planId: 'business',
+      status: 'active',
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: new Date(FUTURE),
+      seats: 2,
+    })
+  }
+
+  beforeEach(() => {
+    process.env.STRIPE_SECRET_KEY = 'sk_test_sho687'
+  })
+
+  test('repoints the row only when the Stripe subscription was actually retired', async () => {
+    seedStripeRow()
+    supersedeVerdict = { action: 'kept-incoming', supersededSubscriptionId: 'sub_stripe_live', cancelledSubscriptionId: 'sub_stripe_live' }
+    appleResponseQueue.push({ status: 0, receipt: { bundle_id: 'ai.shogo.app', in_app: [] }, latest_receipt_info: [makeInfo()] })
+
+    const out = await svc.verifyAndSyncReceipt(VALID_ARGS)
+
+    expect(out.ok).toBe(true)
+    expect(supersedeCalls).toHaveLength(1)
+    expect(lastSyncArgs.stripeSubscriptionId).toBe('apple:otx_1')
+  })
+
+  test('refuses to repoint the row while an older App Store receipt loses to the live Stripe sub', async () => {
+    seedStripeRow()
+    supersedeVerdict = { action: 'kept-existing', supersededSubscriptionId: null, cancelledSubscriptionId: null }
+    appleResponseQueue.push({ status: 0, receipt: { bundle_id: 'ai.shogo.app', in_app: [] }, latest_receipt_info: [makeInfo()] })
+
+    const out = await svc.verifyAndSyncReceipt(VALID_ARGS)
+
+    // The Stripe sub keeps billing, so the row must keep pointing at it: an
+    // `apple:` row here would leave a live subscription nobody tracks.
+    expect(out.ok).toBe(false)
+    expect((out as any).reason).toMatch(/newer Stripe subscription/i)
+    expect(lastSyncArgs).toBeNull()
+    expect(supersedeCalls[0].incoming.id).toBe('apple:otx_1')
+  })
+
+  test('refuses when there is no Stripe key to retire the Stripe sub with', async () => {
+    seedStripeRow()
+    delete process.env.STRIPE_SECRET_KEY
+    appleResponseQueue.push({ status: 0, receipt: { bundle_id: 'ai.shogo.app', in_app: [] }, latest_receipt_info: [makeInfo()] })
+
+    const out = await svc.verifyAndSyncReceipt(VALID_ARGS)
+
+    expect(out.ok).toBe(false)
+    expect(lastSyncArgs).toBeNull()
+    expect(supersedeCalls).toHaveLength(0)
   })
 })
 

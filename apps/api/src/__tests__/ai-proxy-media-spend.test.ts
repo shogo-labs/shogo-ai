@@ -69,6 +69,7 @@ const billingStub = () => ({
   usageLimitErrorPayload: (reason?: string) => ({
     code: reason ?? 'usage_limit_reached',
     message: 'Usage limit reached. Enable usage-based pricing or upgrade your plan.',
+    status: reason === 'account_banned' ? 403 : 402,
   }),
   hasAdvancedModelAccess: async () => true,
   hasPaidSubscription: async () => paidPlan,

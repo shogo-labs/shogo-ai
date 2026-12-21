@@ -280,8 +280,9 @@ export async function sendTrialUnavailableEmail(params: {
   dashboardUrl: string
   /**
    * `blocked_duplicate_card` | `blocked_duplicate_user` |
-   * `blocked_duplicate_network` | `blocked_prepaid_card` | `blocked_seat_limit`
-   * for a trial, `solo_founder_prepaid` for a refunded Solo Founder purchase.
+   * `blocked_duplicate_network` | `blocked_prepaid_card` | `blocked_seat_limit` |
+   * `blocked_linked_identity` for a trial, `solo_founder_prepaid` for a
+   * refunded Solo Founder purchase.
    */
   reason?: string | null
   /** Override the subject/heading (the Solo Founder refund reuses this template). */
@@ -302,7 +303,9 @@ export async function sendTrialUnavailableEmail(params: {
           ? `Free trials include up to ${TRIAL_MAX_SEATS} seats. Start a paid plan to add more, or start the trial again with ${TRIAL_MAX_SEATS} seats or fewer.`
           : params.reason === 'blocked_duplicate_network'
             ? "A free trial has already been started from this network. You can still subscribe without a trial."
-            : 'This card or account has already used a free trial. You can still subscribe without a trial.')
+            : params.reason === 'blocked_linked_identity'
+              ? 'A free trial has already been used by an account linked to this one. You can still subscribe without a trial.'
+              : 'This card or account has already used a free trial. You can still subscribe without a trial.')
   return sendTemplateEmail('trial-unavailable', params.to, {
     workspaceName: params.workspaceName,
     planName: params.planName,
@@ -320,6 +323,42 @@ export async function sendTrialUnavailableEmail(params: {
         // ("nothing was charged") would contradict the paragraph above it.
         ? 'We charged your card and refunded it in full.'
         : 'Nothing was charged.'),
+  })
+}
+
+/**
+ * Tell the owner that a duplicate subscription was cancelled and what came
+ * back on the card (SHO-687). A workspace that bought two plans must be told
+ * which one went, not left to notice a second charge on a statement.
+ *
+ * Reuses the `trial-unavailable` template: it is the template production has,
+ * and the three things this notice needs to say — which plan, what happened to
+ * the money, why — are exactly its fields.
+ */
+export async function sendDuplicateSubscriptionRefundEmail(params: {
+  to: string
+  workspaceName: string
+  /** The cancelled plan, already displayed ("Business"). */
+  cancelledPlanName: string
+  /** Dollars refunded, already formatted ("$31.20"); null when nothing was owed. */
+  refundedAmount: string | null
+  dashboardUrl: string
+}): Promise<{ success: boolean; error?: string }> {
+  const kept = 'Your workspace keeps the newer plan — nothing else changed.'
+  const reasonMessage = params.refundedAmount
+    ? `A second plan had been bought for this workspace, so we cancelled the older ${params.cancelledPlanName} subscription and refunded the unused part of it. ${kept}`
+    : `A second plan had been bought for this workspace, so we cancelled the older ${params.cancelledPlanName} subscription. There was no unused time left to refund. ${kept}`
+  return sendTemplateEmail('trial-unavailable', params.to, {
+    workspaceName: params.workspaceName,
+    planName: params.cancelledPlanName,
+    dashboardUrl: params.dashboardUrl,
+    reason: 'duplicate_subscription',
+    reasonMessage,
+    subjectLine: `We cancelled a duplicate ${params.cancelledPlanName} subscription`,
+    heading: 'We cancelled a duplicate subscription',
+    chargeLine: params.refundedAmount
+      ? `We refunded ${params.refundedAmount} to your card.`
+      : 'Nothing was left to refund.',
   })
 }
 

@@ -19,10 +19,13 @@ const {
   trackTrialStart,
   trackSignUp,
   trackLogin,
+  trackEmailCodeAuth,
+  isNewAccount,
   trackBillingView,
   trackPlanClick,
   trackPlanChange,
   trackCancel,
+  trackInitiateCheckout,
 } = await import('../tracking')
 
 let gtagCalls: unknown[][] = []
@@ -181,6 +184,39 @@ describe('trackSignUp', () => {
   })
 })
 
+describe('trackEmailCodeAuth — the email-code sign-in ad traffic lands on', () => {
+  const NOW = Date.now()
+  const DAY = 86_400_000
+
+  test('a returning user is a Login, not a CompleteRegistration', () => {
+    const kind = trackEmailCodeAuth({ id: 'old-user', createdAt: new Date(NOW - 37 * DAY).toISOString() }, NOW)
+
+    expect(kind).toBe('login')
+    expect(fbqCallFor('CompleteRegistration')).toBeUndefined()
+    expect(fbqCallFor('Login')?.[0]).toBe('trackCustom')
+  })
+
+  test('a brand-new account is a CompleteRegistration with signup_<userId>', () => {
+    const kind = trackEmailCodeAuth({ id: 'new-user', createdAt: new Date(NOW - 5_000) }, NOW)
+
+    expect(kind).toBe('signup')
+    expect((fbqCallFor('CompleteRegistration')?.[3] as any)?.eventID).toBe('signup_new-user')
+    expect(fbqCallFor('Login')).toBeUndefined()
+  })
+
+  test('no user or no createdAt is never counted as a sign-up', () => {
+    expect(trackEmailCodeAuth(null, NOW)).toBe('login')
+    expect(trackEmailCodeAuth({ id: 'u' }, NOW)).toBe('login')
+    expect(fbqCallFor('CompleteRegistration')).toBeUndefined()
+  })
+
+  test('isNewAccount: under 60 s is new, 60 s and older is not', () => {
+    expect(isNewAccount(new Date(NOW - 59_999), NOW)).toBe(true)
+    expect(isNewAccount(new Date(NOW - 60_000), NOW)).toBe(false)
+    expect(isNewAccount('not a date', NOW)).toBe(false)
+  })
+})
+
 /**
  * AC1: the guard the card asks for. `trackLogin` used to report Meta `Lead`,
  * which counted every returning user as a new ad lead. A string-literal scan
@@ -211,6 +247,13 @@ describe('no Lead pixel event anywhere in apps/mobile', () => {
     const violations = sources(MOBILE_ROOT).filter(
       (path) => readFileSync(path, 'utf8').includes(`'${banned}'`) || readFileSync(path, 'utf8').includes(`"${banned}"`),
     )
+    expect(violations).toEqual([])
+  })
+
+  test('every trackSignUp call passes a user id, so Meta can dedupe it against the server', () => {
+    // A call with only the method sent eventID `signup_undefined`.
+    const methodOnly = /trackSignUp\(\s*['"][a-z]+['"]\s*\)/
+    const violations = sources(MOBILE_ROOT).filter((path) => methodOnly.test(readFileSync(path, 'utf8')))
     expect(violations).toEqual([])
   })
 })
@@ -265,6 +308,30 @@ describe('trackPlanClick', () => {
     trackPlanClick({ planId: 'enterprise', action: 'contact' })
     expect(gtagEvent('select_plan')?.action).toBe('contact')
     expect(gtagEvent('select_plan')?.value).toBeUndefined()
+  })
+})
+
+describe('trackInitiateCheckout (SHO-709)', () => {
+  test('the event id is the checkout session id, so Meta dedupes it against the server event', () => {
+    trackInitiateCheckout({
+      planId: 'business',
+      billingInterval: 'monthly',
+      seats: 3,
+      workspaceId: 'ws_1',
+      sessionId: 'cs_live_709',
+    })
+
+    const call = fbqCalls.find((c) => c[1] === 'InitiateCheckout')
+    expect((call?.[3] as any)?.eventID).toBe('cs_live_709')
+    expect(fbqEvent('InitiateCheckout')?.value).toBe(48)
+    expect(fbqEvent('InitiateCheckout')?.currency).toBe('USD')
+  })
+
+  test('two sessions produce two different ids (a session is never reused)', () => {
+    trackInitiateCheckout({ planId: 'basic', billingInterval: 'monthly', sessionId: 'cs_a' })
+    trackInitiateCheckout({ planId: 'basic', billingInterval: 'monthly', sessionId: 'cs_b' })
+    const ids = fbqCalls.filter((c) => c[1] === 'InitiateCheckout').map((c) => (c[3] as any)?.eventID)
+    expect(ids).toEqual(['cs_a', 'cs_b'])
   })
 })
 

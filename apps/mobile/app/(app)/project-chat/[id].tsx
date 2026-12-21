@@ -8,6 +8,7 @@ import {
   firstChatSessionParam,
   hasChatUrlOneShotParams,
 } from "../../../lib/project-chat-url";
+import { parseMessageOrigin } from "../../../lib/chat-send-body";
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
@@ -20,6 +21,7 @@ export default function ProjectChatScreen() {
     chatSessionId?: string | string[];
     chatScope?: string | string[];
     initialMessage?: string | string[];
+    initialMessageOrigin?: string | string[];
     newChatNonce?: string | string[];
     newChat?: string | string[];
     startEzMode?: string | string[];
@@ -37,6 +39,7 @@ export default function ProjectChatScreen() {
       newChatNonce={firstParam(params.newChatNonce)}
       chatScope={firstParam(params.chatScope) === "workspace" ? "workspace" : "project"}
       initialMessage={firstParam(params.initialMessage)}
+      initialMessageOrigin={parseMessageOrigin(params.initialMessageOrigin)}
       // Name the open chat in the URL, so this chat is shareable and a reload
       // comes back to it rather than to a blank create-on-open chat.
       urlChatSessionId={firstChatSessionParam(params.chatSessionId)}

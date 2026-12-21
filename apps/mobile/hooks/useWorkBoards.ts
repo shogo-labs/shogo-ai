@@ -66,6 +66,8 @@ export function useChannelBoards(workspaceId: string | null | undefined, convers
 export function useBoardView(boardId: string | null | undefined, workspaceId: string | null | undefined, q = '') {
   const [view, setView] = useState<BoardView | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** The column whose next page is in flight, so its button can say so. */
+  const [loadingMore, setLoadingMore] = useState<string | null>(null)
   const latest = useRef(0)
 
   const reload = useCallback(async () => {
@@ -89,6 +91,33 @@ export function useBoardView(boardId: string | null | undefined, workspaceId: st
     setView(null)
   }, [boardId])
 
+  /**
+   * The next page of a finished column (SHO-705). The board sends the newest
+   * page of Done/Dismissed plus a cursor; this appends the rest so a 500-card
+   * board never downloads every card's description to open its tab.
+   */
+  const loadMore = useCallback(async (columnId: string) => {
+    const cursor = view?.columnMeta?.[columnId]?.nextCursor
+    if (!boardId || !cursor || loadingMore) return
+    setLoadingMore(columnId)
+    try {
+      const page = await api.columnItems(boardId, columnId, { cursor })
+      setView((current) => {
+        if (!current) return current
+        const known = new Set(current.items.map((i) => i.id))
+        return {
+          ...current,
+          items: [...current.items, ...page.items.filter((i) => !known.has(i.id))],
+          columnMeta: { ...(current.columnMeta ?? {}), [columnId]: { total: page.total, nextCursor: page.nextCursor } },
+        }
+      })
+    } catch (err) {
+      setError(message(err, 'Could not load more cards'))
+    } finally {
+      setLoadingMore(null)
+    }
+  }, [boardId, view?.columnMeta, loadingMore])
+
   const soon = useDebounced(() => void reload())
   useTeamChatEvents(workspaceId, (event) => {
     if (event.type === 'ready') return soon()
@@ -100,7 +129,7 @@ export function useBoardView(boardId: string | null | undefined, workspaceId: st
     }
   })
 
-  return { view, error, reload, setView }
+  return { view, error, reload, setView, loadMore, loadingMore }
 }
 
 export function useWorkItem(itemId: string | null | undefined, workspaceId: string | null | undefined) {

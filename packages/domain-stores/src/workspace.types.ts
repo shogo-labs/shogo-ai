@@ -33,6 +33,9 @@ export interface WorkspaceType {
   movedAt?: Date
   runtimeDiskGiB?: number
   diskAddonBilledThrough?: Date
+  diskAutoGrow: boolean
+  diskAutoGrowMaxGiB?: number
+  runtimeDiskAutoGrewAt?: Date
   invitePolicy?: string
   createdAt: Date
   updatedAt: Date
@@ -60,6 +63,9 @@ export interface WorkspaceCreateInput {
   movedAt?: Date
   runtimeDiskGiB?: number
   diskAddonBilledThrough?: Date
+  diskAutoGrow?: boolean
+  diskAutoGrowMaxGiB?: number
+  runtimeDiskAutoGrewAt?: Date
   invitePolicy?: string
 }
 
@@ -85,5 +91,8 @@ export interface WorkspaceUpdateInput {
   movedAt?: Date
   runtimeDiskGiB?: number
   diskAddonBilledThrough?: Date
+  diskAutoGrow?: boolean
+  diskAutoGrowMaxGiB?: number
+  runtimeDiskAutoGrewAt?: Date
   invitePolicy?: string
 }

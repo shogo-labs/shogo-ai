@@ -182,13 +182,18 @@ describeIfInfra('a hosted workspace answers inside the edge budget (SHO-538)', (
 
     // Two honest outcomes, one budget: a host the cloud just saw is
     // `connecting` (it may be waking) and one it has not seen for a while is
-    // `offline`. Both are retryable and both answer inside the wake window —
-    // that is the whole fix, so the code is not asserted, the timing is.
+    // `offline`. Both answer inside the wake window — that is the whole fix, so
+    // the code is not asserted, the timing is. Only `connecting` is retryable
+    // (SHO-689): a machine that is away cannot answer, however long we wait.
     expect(res.headersAt).toBeLessThan(INTERACTIVE_ANSWER_MS)
     expect(res.status).toBe(503)
     expect(['host_connecting', 'host_offline']).toContain(res.json?.error?.code)
-    expect(res.json?.error?.retryable).toBe(true)
-    if (res.json?.error?.code === 'host_connecting') expect(res.retryAfter).not.toBeNull()
+    if (res.json?.error?.code === 'host_connecting') {
+      expect(res.json?.error?.retryable).toBe(true)
+      expect(res.retryAfter).not.toBeNull()
+    } else {
+      expect(res.json?.error?.retryable).toBe(false)
+    }
   }, 180_000)
 
   test('AC3 · a host that is coming back answers inside the interactive window, then the retry gets plans', async () => {

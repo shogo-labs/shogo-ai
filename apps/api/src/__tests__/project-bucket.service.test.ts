@@ -135,8 +135,11 @@ mock.module('../services/billing.service', () => ({
   checkUsageBalance: async (_workspaceId: string, _minimumUsd: number) => balance,
 }))
 
+// Cloud-mode tests install a fake `send`; the filesystem tests never reach S3.
+let s3Send: ((command: any) => Promise<any>) | null = null
 mock.module('../lib/s3', () => ({
   getS3Client: () => {
+    if (s3Send) return { send: s3Send }
     throw new Error('no S3 in the filesystem driver')
   },
   getS3PublicClient: () => {
@@ -473,6 +476,48 @@ describe('storage gate (cloud)', () => {
 })
 
 // ─── public URL shape ───────────────────────────────────────────────────────
+
+describe('complete re-gates on the size that landed (SEC-35)', () => {
+  afterEach(() => {
+    s3Send = null
+  })
+
+  function cloudWithObjectOf(size: number) {
+    delete process.env.SHOGO_LOCAL_MODE
+    process.env.S3_PROJECT_BUCKET = 'shogo-project-buckets'
+    process.env.STORAGE_BILLING_MODE = 'enforce'
+    const sent: string[] = []
+    s3Send = async (command: any) => {
+      sent.push(command.constructor.name)
+      if (command.constructor.name === 'HeadObjectCommand') return { ContentLength: size, ETag: '"e1"' }
+      return {}
+    }
+    return sent
+  }
+
+  test('an object larger than the workspace can pay for is deleted and refused', async () => {
+    const sent = cloudWithObjectOf(50 * GB)
+    storageUsageFindUnique.mockImplementation(async () => ({
+      billableBytes: BigInt(SMALL_LIMIT - 1),
+      lastCalculatedAt: new Date(Date.now() + 60_000),
+    }))
+    balance.ok = false
+    balance.reason = 'usage_limit_reached'
+
+    await expect(completeBucketUpload(PROJECT, { k: 'big.bin', v: 'private' })).rejects.toBeInstanceOf(
+      BucketUploadRejectedError,
+    )
+    expect(sent).toContain('DeleteObjectCommand')
+    expect(rows.size).toBe(0)
+  })
+
+  test('an object within the allowance is indexed as before', async () => {
+    const sent = cloudWithObjectOf(10)
+    const completed = await completeBucketUpload(PROJECT, { k: 'small.bin', v: 'private' })
+    expect(completed.size).toBe(10)
+    expect(sent).not.toContain('DeleteObjectCommand')
+  })
+})
 
 describe('public URLs', () => {
   test('cloud serves public objects from the CDN host', () => {

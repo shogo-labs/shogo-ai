@@ -92,6 +92,12 @@ export interface ResizeOutcome {
   key: string
   disk?: { fromMiB: number; toMiB: number } | 'unchanged' | 'unsupported'
   error?: string
+  /**
+   * The runtime is not live on any host, so there is nothing to resize now: the
+   * requested size is saved and the next open applies it. Explicit so a caller
+   * (and the Settings panel) never reads a bare `{ key }` as success.
+   */
+  pending?: 'next_open'
 }
 
 /** One project's runtime, for admin listing + infra metrics. */
@@ -116,6 +122,14 @@ export interface PublishOpts {
   subdomain: string
   serverBacked: boolean
   alwaysOn?: boolean
+  /**
+   * The routes this project's OWN server answers, when it declares them
+   * (`shogo.preview.json` `server.routes`). Written to the edge so the Worker
+   * proxies those paths instead of only `/api/*`; absent for a Shogo app.
+   */
+  routes?: string[]
+  /** The build's own 404 page (`/404.html`), served on a published miss. */
+  notFound?: string
   /** Which environment this publish targets. Defaults to production. */
   environment?: 'production' | 'staging'
   /** Knative autoscale settings for the environment (min/max replicas + size). */

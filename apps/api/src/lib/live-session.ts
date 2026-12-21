@@ -8,7 +8,7 @@ import {
   resolveVisibleModelsForWorkspace,
 } from '../services/visible-models.service'
 import { checkModelAccess } from '../services/access-policy.service'
-import type { ModelEntry } from '@shogo/model-catalog'
+import { getModelEntry, type ModelEntry } from '@shogo/model-catalog'
 
 export interface LiveSessionStart {
   model?: string
@@ -81,6 +81,13 @@ export function normalizeLiveModelId(id: string): string {
   return id.startsWith('models/') ? id.slice('models/'.length) : id
 }
 
+/**
+ * The OpenAI Live model a session falls back to when the caller names none:
+ * EZ Mode's WebRTC default and the relay meter's fallback. One constant so the
+ * two sites cannot drift (SHO-681).
+ */
+export const DEFAULT_OPENAI_LIVE_MODEL = 'gpt-live-1.1'
+
 export type LiveValidation = {
   ok: true
   model: ModelEntry
@@ -94,23 +101,48 @@ export type LiveValidation = {
   message: string
 }
 
-function visibleEntry(
-  entries: Array<{ id: string; provider?: string; kind?: string }>,
-  model: ModelEntry,
-): boolean {
+type VisibleCandidate = {
+  id: string
+  provider?: string
+  kind?: string
+  /** Former slugs of a DB row (carried since SHO-497). Absent on a payload
+   *  from an older cloud. */
+  aliases?: string[]
+}
+
+/**
+ * Is `model` in this workspace's visible-models list?
+ *
+ * Matched in order:
+ *
+ *  1. Same id — a static-catalog slug, or a DB row resolving to this model.
+ *  2. A live candidate naming the model another way: its `aliases` (a DB row's
+ *     former slugs, shipped since SHO-497) contain the model id or its
+ *     `apiModel`, or the candidate id *is* the `apiModel`.
+ *  3. Legacy kind+provider fallback, for a cloud-connected desktop whose
+ *     upstream predates SHO-497: that payload keys entries by an opaque DB id
+ *     which can never id-match a locally resolved slug, and carries no
+ *     aliases. It applies only when the candidate has no aliases, is the only
+ *     live candidate for that provider, and its id is not a code-shipped
+ *     catalog slug naming a *different* model — that last check is what lets
+ *     two OpenAI live models coexist, so hiding one actually hides it.
+ */
+function visibleEntry(entries: VisibleCandidate[], model: ModelEntry): boolean {
+  const soleLiveForProvider =
+    model.kind === 'live'
+      ? entries.filter((candidate) => candidate.kind === 'live' && candidate.provider === model.provider)
+      : []
   return entries.some((candidate) => {
     if (candidate.id === model.id) return true
-    // Cloud-forwarding mode: a cloud-connected desktop's visible-models list
-    // is sourced from the connected cloud's picker payload, which keys
-    // entries by an opaque DB id rather than the code-shipped catalog slug
-    // (e.g. `gpt-live-1`). That payload doesn't carry `apiModel`/aliases, so
-    // a locally-resolved slug entry can never id-match a cloud-sourced one.
-    // Unlike chat models — whose id always round-trips unchanged from a
-    // picker selection — Live model ids are caller-supplied slugs per the
-    // SDK contract, so fall back to kind+provider matching. Safe while each
-    // provider has at most one live model.
-    if (model.kind === 'live' && candidate.kind === 'live' && candidate.provider === model.provider) return true
-    return false
+    if (model.kind !== 'live' || candidate.kind !== 'live') return false
+    const aliases = candidate.aliases ?? []
+    if (aliases.includes(model.id) || aliases.includes(model.apiModel)) return true
+    if (candidate.id === model.apiModel) return true
+    // A candidate that names itself through aliases has already had its
+    // chance above — don't let it match a different model by provider alone.
+    if (aliases.length > 0) return false
+    if (candidate.provider !== model.provider || soleLiveForProvider.length !== 1) return false
+    return getModelEntry(candidate.id) === undefined
   })
 }
 

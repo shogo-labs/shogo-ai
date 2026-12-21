@@ -19,6 +19,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { config } from './config'
 import { MetalWarmPool, type AssignedVm } from './pool'
+import { M, metrics } from './metrics'
 import type { FirecrackerVMManager } from './firecracker-vm-manager'
 import type { SnapshotStore } from './snapshot-store'
 
@@ -64,12 +65,21 @@ interface GuestState {
   totalBytes: number
   ops: string[]
   patchFails?: boolean
+  /**
+   * What the guest's statfs reports AFTER a `resize` op. Defaults to
+   * `totalBytes` (the guest grew). Set it to the old size to model the incident:
+   * the host file is the right size and the guest never saw it (SHO-701).
+   */
+  totalBytesAfterResize?: number
+  /** Make GET /pool/workspace-drive fail after the resize. */
+  usageFailsAfterResize?: boolean
 }
 
 /** Route guest HTTP and Firecracker socket calls through one fetch mock. */
 function installFetch(guest: GuestState) {
   const realFetch = globalThis.fetch
   const calls: { kind: 'guest' | 'fc'; method: string; path: string; body?: any }[] = []
+  let resized = false
   globalThis.fetch = (async (url: any, init: any = {}) => {
     const u = String(url)
     const method = (init.method ?? 'GET').toUpperCase()
@@ -85,11 +95,14 @@ function installFetch(guest: GuestState) {
     const path = u.replace(/^http:\/\/[^/]+/, '')
     calls.push({ kind: 'guest', method, path, body: init.body ? JSON.parse(init.body) : undefined })
     if (path === '/pool/workspace-drive' && method === 'GET') {
-      return Response.json({ usedBytes: 0, totalBytes: guest.totalBytes })
+      if (resized && guest.usageFailsAfterResize) return new Response('boom', { status: 500 })
+      const total = resized ? (guest.totalBytesAfterResize ?? guest.totalBytes) : guest.totalBytes
+      return Response.json({ usedBytes: 0, totalBytes: total })
     }
     if (path === '/pool/workspace-drive' && method === 'POST') {
       const op = JSON.parse(init.body).op as string
       guest.ops.push(op)
+      if (op === 'resize') resized = true
       return Response.json({ ok: true })
     }
     return new Response(null, { status: 204 })
@@ -109,10 +122,14 @@ describe('pool.ensureWorkspaceDriveSize', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  test('grows the file and reports {fromMiB,toMiB}', async () => {
+  test('grows the file and reports {fromMiB,toMiB} once the guest grew', async () => {
     const pool = makePool(dir)
     const a = pool.seed('p1', drive)
-    const guest: GuestState = { totalBytes: 4 * MiB, ops: [] }
+    const guest: GuestState = {
+      totalBytes: 4 * MiB,
+      totalBytesAfterResize: 20 * 1024 * MiB,
+      ops: [],
+    }
     const f = installFetch(guest)
     try {
       const res = await pool.ensureWorkspaceDriveSize(a, 20 * 1024)
@@ -126,6 +143,59 @@ describe('pool.ensureWorkspaceDriveSize', () => {
     }
   })
 
+  test('a grow the guest never saw REJECTS instead of reporting success', async () => {
+    // The incident (SHO-701): the host file grew — or was replaced by a new
+    // file at the same path — while the running guest stayed at the old size.
+    // Reporting `{ fromMiB: 20*1024, toMiB: 40*1024 }` there was a lie: the
+    // project kept 20 GiB, and the next suspend had no drive to snapshot.
+    const pool = makePool(dir)
+    const a = pool.seed('p1', drive)
+    const guest: GuestState = {
+      totalBytes: 4 * MiB,
+      // statfs after `resize` still says 4 MiB.
+      totalBytesAfterResize: 4 * MiB,
+      ops: [],
+    }
+    const f = installFetch(guest)
+    const before = metrics.getCounter(`${M.workspaceDriveGrow}{result="error"}`)
+    try {
+      await expect(pool.ensureWorkspaceDriveSize(a, 20 * 1024)).rejects.toThrow(
+        /the guest did not grow/,
+      )
+      expect(metrics.getCounter(`${M.workspaceDriveGrow}{result="error"}`)).toBe(before + 1)
+      // Thawed before the resize, so the guest is never left frozen; the reject
+      // is the point — it is never counted as a success.
+      expect(guest.ops).toEqual(['freeze', 'thaw', 'resize'])
+    } finally {
+      f.restore()
+    }
+  })
+
+  test('a guest that cannot report its size after the grow is not counted as grown', async () => {
+    const pool = makePool(dir)
+    const a = pool.seed('p1', drive)
+    const guest: GuestState = { totalBytes: 4 * MiB, ops: [], usageFailsAfterResize: true }
+    const f = installFetch(guest)
+    try {
+      await expect(pool.ensureWorkspaceDriveSize(a, 20 * 1024)).rejects.toThrow(
+        /did not report its size/,
+      )
+    } finally {
+      f.restore()
+    }
+  })
+
+  test('an assigned VM with no drive file fails as MISSING, not unsupported', async () => {
+    // 'unsupported' means "this host has no workspace drives" — a real state.
+    // An assigned VM whose drive file is gone is the incident itself, and it
+    // must surface as an error so the API can report it (SHO-701).
+    const pool = makePool(dir)
+    const a = pool.seed('p1', join(dir, 'deleted-under-the-guest.ws.ext4'))
+    await expect(pool.ensureWorkspaceDriveSize(a, 20 * 1024)).rejects.toThrow(
+      /workspace drive file missing/,
+    )
+  })
+
   test('converges when the file is already big but the guest is behind', async () => {
     const pool = makePool(dir)
     // Simulate the broken state: file grown to 20 GiB, guest still at 4 GiB.
@@ -136,7 +206,7 @@ describe('pool.ensureWorkspaceDriveSize', () => {
     closeSync(fd)
 
     const a = pool.seed('p1', drive)
-    const guest: GuestState = { totalBytes: 4 * MiB, ops: [] }
+    const guest: GuestState = { totalBytes: 4 * MiB, totalBytesAfterResize: 20 * 1024 * MiB, ops: [] }
     const f = installFetch(guest)
     try {
       const res = await pool.ensureWorkspaceDriveSize(a, 20 * 1024)

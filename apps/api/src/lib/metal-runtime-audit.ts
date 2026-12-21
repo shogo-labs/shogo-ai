@@ -54,6 +54,13 @@ export type RuntimeViolation =
       homeRegion: string
       hosts: string[]
     }
+  | {
+      kind: 'orphaned'
+      key: string
+      ownerKind: 'project' | 'workspace'
+      ownerId: string
+      hosts: string[]
+    }
 
 export interface RuntimeAuditReport {
   at: number
@@ -75,13 +82,20 @@ const splitRepairs = meter.createCounter('metal.runtime.split_repairs', {
     'Split-brain audits by outcome: `repaired` (the extra copy was discarded) or `needs_person` ' +
     '(left alone — no placement, busy, or holding work durable does not have)',
 })
+const orphansDestroyed = meter.createCounter('metal.runtime.orphans_destroyed', {
+  description:
+    'Runtimes destroyed because the project/workspace they belong to no longer exists, labelled ' +
+    'by kind (project|workspace). A counter, not a gauge: #2470 measured that `metal.host.gauge` ' +
+    'never reaches SigNoz, so a gauge read at scrape time reads 0.',
+})
 
 let last: RuntimeAuditReport | null = null
 
 violationGauge.addCallback((obs) => {
-  const counts = { duplicate_split: 0, duplicate_stale_copy: 0, outside_home_region: 0 }
+  const counts = { duplicate_split: 0, duplicate_stale_copy: 0, outside_home_region: 0, orphaned: 0 }
   for (const v of last?.violations ?? []) {
     if (v.kind === 'outside_home_region') counts.outside_home_region++
+    else if (v.kind === 'orphaned') counts.orphaned++
     else if (v.severity === 'split') counts.duplicate_split++
     else counts.duplicate_stale_copy++
   }
@@ -175,7 +189,154 @@ export interface RuntimeAuditDeps {
   peerIds?: string[]
   /** projectId -> workspace homeRegion. Defaults to a batched database lookup. */
   loadHomeRegions?: (projectIds: string[]) => Promise<Map<string, string | null>>
+  /** Which of these ids still have a row. Defaults to a batched database lookup. */
+  loadExistence?: RuntimeExistenceLoader
   now?: () => number
+}
+
+// ---------------------------------------------------------------------------
+// Orphans (SHO-554)
+//
+// A runtime whose project (or workspace) row is gone keeps running forever:
+// deleting a project tears its runtime down, but a workspace delete, the ops
+// delete and a user delete only cascade rows, and a destroy the host missed is
+// never retried. Nothing reconciled the fleet against the database, so a
+// deleted staging project's VM failed every LFS push for 14 days (`401`, because
+// a verified runtime token for a missing project fell through to session auth)
+// and was refused idle suspend for an equally long time.
+//
+// `findOrphanedRuntimes` answers "which runtime keys have no owner left" from
+// ONE batched lookup per table; `repairOrphanedRuntimes` reaps them through the
+// same teardown a project DELETE runs, but only after two sightings at least
+// 15 minutes apart.
+// ---------------------------------------------------------------------------
+
+/** The row a runtime key belongs to: a project, or a whole workspace. */
+export interface RuntimeOwner {
+  kind: 'project' | 'workspace'
+  id: string
+}
+
+/** Project and workspace ids that still have a row. */
+export interface RuntimeExistence {
+  projects: Set<string>
+  workspaces: Set<string>
+}
+
+export type RuntimeExistenceLoader = (ids: {
+  projectIds: string[]
+  workspaceIds: string[]
+}) => Promise<RuntimeExistence>
+
+/**
+ * Below this many keys, "none of them exist" is plausible (a region whose last
+ * projects were just deleted). At or above it, zero rows found means the
+ * lookup is asking the wrong database or an empty replica, so the check
+ * refuses to call anything an orphan.
+ */
+export const ORPHAN_MIN_BATCH = 10
+
+/** Project and workspace ids are `uuid()`; anything else is not a key we own. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * The project or workspace a runtime key belongs to, or null when it names
+ * neither. Covers every key form the control plane assigns:
+ *
+ *   ws:proj:<projectId>   a project's dev/preview runtime
+ *   published:<projectId> a live published site's microVM
+ *   <projectId>           a bare legacy project key
+ *   ws:<workspaceId>      a workspace session runtime (root repo lives here)
+ *
+ * A non-uuid id is never treated as an owner: `__POOL__` and any future
+ * placeholder key must not be reaped, and skipping them only leaks a VM where
+ * destroying one we cannot identify would be a real incident.
+ */
+export function runtimeOwnerOfKey(key: string): RuntimeOwner | null {
+  if (key.startsWith('ws:proj:')) {
+    const id = key.slice('ws:proj:'.length)
+    return UUID_RE.test(id) ? { kind: 'project', id } : null
+  }
+  if (key.startsWith('published:')) {
+    const id = key.slice('published:'.length)
+    return UUID_RE.test(id) ? { kind: 'project', id } : null
+  }
+  if (key.startsWith('ws:')) {
+    const id = key.slice('ws:'.length)
+    return UUID_RE.test(id) ? { kind: 'workspace', id } : null
+  }
+  return UUID_RE.test(key) ? { kind: 'project', id: key } : null
+}
+
+/**
+ * Runtime keys whose owning row no longer exists. Throws if the lookup throws —
+ * the caller must then skip the whole repair (a database blip is not proof that
+ * a project was deleted).
+ */
+export async function findOrphanedRuntimes(
+  rows: RuntimeRow[],
+  exists: RuntimeExistenceLoader,
+): Promise<RuntimeViolation[]> {
+  const byKey = new Map<string, { owner: RuntimeOwner; hosts: Set<string> }>()
+  for (const r of rows) {
+    const owner = runtimeOwnerOfKey(r.projectId)
+    if (!owner) continue
+    const entry = byKey.get(r.projectId) ?? { owner, hosts: new Set<string>() }
+    if (r.host) entry.hosts.add(r.host)
+    byKey.set(r.projectId, entry)
+  }
+  if (byKey.size === 0) return []
+
+  const owners = [...byKey.values()].map((e) => e.owner)
+  const projectIds = [...new Set(owners.filter((o) => o.kind === 'project').map((o) => o.id))]
+  const workspaceIds = [...new Set(owners.filter((o) => o.kind === 'workspace').map((o) => o.id))]
+  const found = await exists({ projectIds, workspaceIds })
+
+  const asked = projectIds.length + workspaceIds.length
+  const answered =
+    projectIds.filter((id) => found.projects.has(id)).length +
+    workspaceIds.filter((id) => found.workspaces.has(id)).length
+  if (asked >= ORPHAN_MIN_BATCH && answered === 0) {
+    console.error(
+      `[metal-audit] REFUSED orphan check: all ${asked} runtime keys came back with no row — ` +
+        'the lookup is reading an empty or wrong database, so none of them is treated as orphaned',
+    )
+    return []
+  }
+
+  const out: RuntimeViolation[] = []
+  for (const [key, { owner, hosts }] of byKey) {
+    const present = owner.kind === 'project' ? found.projects.has(owner.id) : found.workspaces.has(owner.id)
+    if (present) continue
+    out.push({ kind: 'orphaned', key, ownerKind: owner.kind, ownerId: owner.id, hosts: [...hosts].sort() })
+  }
+  return out
+}
+
+/** Batched `projects` + `workspaces` existence lookup (ids we actually own). */
+async function defaultLoadExistence(ids: {
+  projectIds: string[]
+  workspaceIds: string[]
+}): Promise<RuntimeExistence> {
+  const projects = new Set<string>()
+  const workspaces = new Set<string>()
+  if (ids.projectIds.length === 0 && ids.workspaceIds.length === 0) return { projects, workspaces }
+  const { prisma } = await import('./prisma')
+  for (let i = 0; i < ids.projectIds.length; i += 500) {
+    const rows = await prisma.project.findMany({
+      where: { id: { in: ids.projectIds.slice(i, i + 500) } },
+      select: { id: true },
+    })
+    for (const r of rows as Array<{ id: string }>) projects.add(r.id)
+  }
+  for (let i = 0; i < ids.workspaceIds.length; i += 500) {
+    const rows = await prisma.workspace.findMany({
+      where: { id: { in: ids.workspaceIds.slice(i, i + 500) } },
+      select: { id: true },
+    })
+    for (const r of rows as Array<{ id: string }>) workspaces.add(r.id)
+  }
+  return { projects, workspaces }
 }
 
 async function defaultLoadHomeRegions(projectIds: string[]): Promise<Map<string, string | null>> {
@@ -210,6 +371,15 @@ export async function auditMetalRuntimes(deps: RuntimeAuditDeps): Promise<Runtim
     const rows = await deps.listRuntimes()
     const violations = findDuplicateRuntimes(rows)
 
+    // Orphans are checked whatever the region setup: staging is single-region,
+    // and its deleted projects are exactly where the leak lives.
+    try {
+      violations.push(...(await findOrphanedRuntimes(rows, deps.loadExistence ?? defaultLoadExistence)))
+    } catch (err: any) {
+      auditErrors.add(1)
+      console.warn('[metal-audit] orphan check skipped:', err?.message ?? err)
+    }
+
     const { RAW_REGION_ID, REGION_PEERS } = await import('./region')
     const region = 'region' in deps ? deps.region : RAW_REGION_ID
     const peerIds = deps.peerIds ?? REGION_PEERS.map((p) => p.id)
@@ -233,6 +403,11 @@ export async function auditMetalRuntimes(deps: RuntimeAuditDeps): Promise<Runtim
       if (v.kind === 'duplicate_host') {
         console.error(
           `[metal-audit] INVARIANT VIOLATION duplicate_host (${v.severity}): ${v.key} is held by ${v.hosts.join(', ')}`,
+        )
+      } else if (v.kind === 'orphaned') {
+        console.error(
+          `[metal-audit] INVARIANT VIOLATION orphaned: ${v.key} runs on ${v.hosts.join(', ')} but no ` +
+            `${v.ownerKind} row ${v.ownerId} exists`,
         )
       } else {
         console.error(
@@ -403,6 +578,123 @@ export async function repairSplitViolations(
       `[metal-audit] REPAIRED split ${v.key}: kept ${placement.hostId}, discarded ${victim}` +
         (r.harvested?.length ? ` (harvested to ${r.harvested.join(', ')})` : ''),
     )
+  }
+
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// Reaping orphans (SHO-554)
+//
+// An orphaned runtime is destroyed through `destroyProject(key)`, the same
+// teardown a project DELETE runs: it stops the VM and drops the local and
+// durable snapshot. There is nothing left to lose — the owning row is gone.
+//
+// It still has to be cautious, because a wrong answer deletes a live user's VM:
+//   - the audit's existence lookup is batched and read-only; if it throws, there
+//     are no orphan violations and nothing is touched;
+//   - a key must be seen missing in TWO audits at least 15 minutes apart. A
+//     leader change, a database blip, a half-applied delete all resolve inside
+//     that window and reset the clock instead of starting a destroy;
+//   - at most 20 destroys per tick, so the staging backlog of ~130 drains over
+//     a few ticks rather than in one burst.
+// ---------------------------------------------------------------------------
+
+/** Time between the two sightings a key must survive before it is reaped. */
+export const ORPHAN_RESIGHT_GAP_MS = 15 * 60_000
+
+/** Maximum destroys per reconcile tick. */
+export const ORPHAN_MAX_DESTROYS_PER_TICK = 20
+
+export type OrphanRepairOutcome =
+  | {
+      key: string
+      outcome: 'destroyed'
+      ownerKind: 'project' | 'workspace'
+      firstSeen: number
+      hosts: string[]
+    }
+  | { key: string; outcome: 'awaiting_second_sighting'; firstSeen: number }
+  | { key: string; outcome: 'deferred_cap' }
+  | { key: string; outcome: 'failed'; error: string }
+
+export interface OrphanRepairDeps {
+  /** Tear a runtime down (the controller's `destroyProject`: VM + snapshots). */
+  destroyProject: (key: string) => Promise<void>
+  now?: () => number
+  /** Minimum gap between the two sightings. Default 15 minutes. */
+  minSightingGapMs?: number
+  /** Maximum destroys per call. Default 20. */
+  maxDestroys?: number
+}
+
+/** First sighting (epoch ms) per runtime key that had no owner row. */
+const orphanFirstSeen = new Map<string, number>()
+
+/** @internal — tests start from a clean slate. */
+export function _resetOrphanRepairState(): void {
+  orphanFirstSeen.clear()
+}
+
+/**
+ * Reap the orphans in `report`, subject to the guards above. Never throws: the
+ * next tick retries. A key whose destroy fails keeps its first sighting, so it
+ * is retried on a later tick.
+ */
+export async function repairOrphanedRuntimes(
+  report: RuntimeAuditReport,
+  deps: OrphanRepairDeps,
+): Promise<OrphanRepairOutcome[]> {
+  const now = deps.now ?? Date.now
+  const minSightingGapMs = deps.minSightingGapMs ?? ORPHAN_RESIGHT_GAP_MS
+  const maxDestroys = deps.maxDestroys ?? ORPHAN_MAX_DESTROYS_PER_TICK
+  const out: OrphanRepairOutcome[] = []
+
+  const orphans = report.violations.filter(
+    (v): v is Extract<RuntimeViolation, { kind: 'orphaned' }> => v.kind === 'orphaned',
+  )
+  // Forget keys that are owned again: an id that comes back must earn two fresh
+  // sightings before it can be reaped.
+  const present = new Set(orphans.map((o) => o.key))
+  for (const key of [...orphanFirstSeen.keys()]) {
+    if (!present.has(key)) orphanFirstSeen.delete(key)
+  }
+  if (orphans.length === 0) return out
+
+  const at = now()
+  let destroyed = 0
+  for (const v of orphans) {
+    const firstSeen = orphanFirstSeen.get(v.key)
+    if (firstSeen === undefined) {
+      orphanFirstSeen.set(v.key, at)
+      out.push({ key: v.key, outcome: 'awaiting_second_sighting', firstSeen: at })
+      continue
+    }
+    if (at - firstSeen < minSightingGapMs) {
+      out.push({ key: v.key, outcome: 'awaiting_second_sighting', firstSeen })
+      continue
+    }
+    if (destroyed >= maxDestroys) {
+      out.push({ key: v.key, outcome: 'deferred_cap' })
+      continue
+    }
+    try {
+      await deps.destroyProject(v.key)
+    } catch (err: any) {
+      out.push({ key: v.key, outcome: 'failed', error: err?.message ?? String(err) })
+      console.error(`[metal-audit] failed to destroy orphaned runtime ${v.key}: ${err?.message ?? err}`)
+      continue
+    }
+    // Start the clock over: if the VM survives the destroy (a host missed it),
+    // the next attempt is at least another gap away instead of every tick.
+    orphanFirstSeen.delete(v.key)
+    destroyed++
+    orphansDestroyed.add(1, { kind: v.ownerKind })
+    console.log(
+      `[metal-audit] destroyed orphaned runtime ${v.key} on ${v.hosts.join(', ')} ` +
+        `(no ${v.ownerKind} row since ${new Date(firstSeen).toISOString()})`,
+    )
+    out.push({ key: v.key, outcome: 'destroyed', ownerKind: v.ownerKind, firstSeen, hosts: v.hosts })
   }
 
   return out

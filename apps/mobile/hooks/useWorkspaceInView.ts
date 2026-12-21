@@ -22,12 +22,22 @@ export function useWorkspaceInView(): WorkspaceInView | null {
   // A hosted workspace's runtime is on that desktop, so opening the workspace
   // starts waking its tunnel here — before the first plans or files read asks
   // for it (SHO-538). Every surface derives the workspace in view from this one
-  // hook, so the wake is asked for once, wherever the workspace is opened.
-  useHostTunnelWake(hostInstanceId, cloudId)
-  return useMemo(
-    () => workspaceInView(cloudId ? { id: cloudId, name: cloudName, kind: cloudKind, hostInstanceId } : null),
-    [cloudId, cloudName, cloudKind, hostInstanceId],
-  )
+  // hook, so the wake is asked for once, wherever the workspace is opened. The
+  // same answer says whether the machine is away (SHO-689).
+  const host = useHostTunnelWake(hostInstanceId, cloudId)
+  return useMemo(() => {
+    const view = workspaceInView(
+      cloudId ? { id: cloudId, name: cloudName, kind: cloudKind, hostInstanceId } : null,
+    )
+    if (!view || view.host !== 'machine') return view
+    return {
+      ...view,
+      hostPresence: host?.presence ?? null,
+      hostName: host?.name ?? null,
+      hostLastSeenAt: host?.lastSeenAt ?? null,
+      hostIsOwner: host?.isOwner ?? false,
+    }
+  }, [cloudId, cloudName, cloudKind, hostInstanceId, host])
 }
 
 export interface WorkspaceDataScope {

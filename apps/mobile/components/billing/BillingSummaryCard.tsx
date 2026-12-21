@@ -14,6 +14,8 @@ import { CreditCard, CalendarClock, Users, Receipt } from 'lucide-react-native'
 import { Card, CardContent, Button, Badge, cn } from '@shogo/shared-ui/primitives'
 import type { BillingSummary } from '@shogo/shared-app/hooks'
 import { PLAN_PRICING, formatUsd, getPlanDisplayName } from '../../lib/billing-config'
+import { formatRegionalPrice } from '../../lib/regional-pricing'
+import type { RegionalPricingResponse } from '../../lib/api'
 
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return ''
@@ -73,6 +75,7 @@ export function BillingSummaryCard({
   isIos,
   isPortalLoading,
   isRestoreLoading,
+  pricing,
   onManage,
   onChangePlan,
   onRestore,
@@ -82,6 +85,8 @@ export function BillingSummaryCard({
   isIos: boolean
   isPortalLoading?: boolean
   isRestoreLoading?: boolean
+  /** Regional pricing, so the plan price is the buyer's own currency (SHO-709). */
+  pricing?: RegionalPricingResponse | null
   onManage: () => void
   onChangePlan: () => void
   onRestore: () => void
@@ -156,7 +161,7 @@ export function BillingSummaryCard({
             <SummaryRow
               icon={<Receipt size={14} className="text-muted-foreground" />}
               label="Price"
-              value={`${formatUsd(priceUsd)} ${intervalLabel}${perSeat ? ` · ${seats} seats` : ''}`}
+              value={`${formatRegionalPrice(priceUsd, pricing)} ${intervalLabel}${perSeat ? ` · ${seats} seats` : ''}`}
               testID="billing-summary-price"
             />
           ) : null}

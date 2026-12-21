@@ -34,7 +34,7 @@ const billingStub = () => ({
   SYSTEM_WORKSPACE_ID: 'system',
   hasBalance: async () => balanceOk,
   checkUsageBalance: async () => (balanceOk ? { ok: true } : { ok: false, reason: 'usage_limit_reached' }),
-  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit' }),
+  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit', status: reason === 'account_banned' ? 403 : 402 }),
   hasAdvancedModelAccess: async () => true,
   consumeUsage: async (args: any) => {
     consumeCalls.push(args)
@@ -278,6 +278,33 @@ describe('POST /ai/v1/music/generations — generation', () => {
 
     expect(wire).toEqual({
       generation_config: { temperature: 1.1 },
+      model: 'lyria-3.5',
+      input: 'a sea shanty',
+    })
+  })
+
+  test('drops undocumented Interactions fields such as tools (SEC-16)', async () => {
+    let wire: any
+    on(INTERACTIONS, (_url, init) => {
+      wire = JSON.parse(String(init?.body))
+      return json(interaction())
+    })
+
+    await generate({
+      prompt: 'a sea shanty',
+      model: 'lyria-3.5',
+      options: {
+        tools: [{ google_search: {} }],
+        previous_interaction_id: 'someone-elses',
+        store: true,
+        background: true,
+        agent: 'x',
+        generation_config: { temperature: 0.7 },
+      },
+    })
+
+    expect(wire).toEqual({
+      generation_config: { temperature: 0.7 },
       model: 'lyria-3.5',
       input: 'a sea shanty',
     })

@@ -298,7 +298,7 @@ describe('PaymentIssueBanner', () => {
   test('a failed charge points at the card, not the invoice', () => {
     render(
       createElement(PaymentIssueBanner, {
-        pastDue: { reason: 'subscription_past_due', amountUsd: 87, invoiceUrl: null },
+        pastDue: { reason: 'subscription_past_due', amount: 87, currency: 'USD', invoiceUrl: null },
         isIos: false,
         onUpdateCard: noop,
         onPayInvoice: noop,
@@ -316,7 +316,8 @@ describe('PaymentIssueBanner', () => {
       createElement(PaymentIssueBanner, {
         pastDue: {
           reason: 'overage_unpaid',
-          amountUsd: 12.5,
+          amount: 12.5,
+          currency: 'USD',
           invoiceUrl: 'https://invoice.stripe.com/i/2',
         },
         isIos: false,
@@ -330,12 +331,41 @@ describe('PaymentIssueBanner', () => {
     expect(paid).toEqual(['https://invoice.stripe.com/i/2'])
   })
 
+  // The India-only offer charges ₹99, and an Indian recurring card has to
+  // authenticate each charge (RBI e-mandate). Stripe reports that as an open
+  // invoice the *customer* has to approve — the fix is that invoice, not a new
+  // card, and the amount must not be printed as dollars.
+  test('a bank-confirmation charge points at the invoice, with the rupee amount', () => {
+    const opened: string[] = []
+    render(
+      createElement(PaymentIssueBanner, {
+        pastDue: {
+          reason: 'payment_action_required',
+          amount: 99,
+          currency: 'INR',
+          invoiceUrl: 'https://invoice.stripe.com/i/in1',
+        },
+        isIos: false,
+        onUpdateCard: noop,
+        onPayInvoice: (url: string) => opened.push(url),
+      }),
+    )
+
+    expect(screen.getByText(/Your bank needs you to confirm this/)).toBeTruthy()
+    expect(screen.getByText(/₹/)).toBeTruthy()
+    expect(screen.queryByText(/\$99/)).toBeNull()
+    expect(screen.queryByTestId('billing-update-card')).toBeNull()
+    fireEvent.click(screen.getByTestId('billing-confirm-payment'))
+    expect(opened).toEqual(['https://invoice.stripe.com/i/in1'])
+  })
+
   test('iOS never offers the web invoice link', () => {
     render(
       createElement(PaymentIssueBanner, {
         pastDue: {
           reason: 'overage_unpaid',
-          amountUsd: 12.5,
+          amount: 12.5,
+          currency: 'USD',
           invoiceUrl: 'https://invoice.stripe.com/i/2',
         },
         isIos: true,

@@ -219,7 +219,7 @@ export const WorkspaceExportSection = observer(function WorkspaceExportSection()
     <View className="gap-4">
       <Card>
         <CardContent className="gap-3 p-4">
-          <Text className="text-base font-semibold">Backup &amp; export</Text>
+          <Text className="text-base font-semibold">Export workspace</Text>
           <Text className="text-sm text-muted-foreground">
             One archive with every project&apos;s files, every chat, channel, board, goal and
             schedule in this workspace. Credentials are left out unless you set a password.
@@ -262,7 +262,7 @@ export const WorkspaceExportSection = observer(function WorkspaceExportSection()
             className="flex-row items-center justify-center gap-2"
           >
             <Text className="text-sm font-medium text-primary-foreground">
-              {busy === 'export' ? 'Building archive…' : 'Export workspace'}
+              {busy === 'export' ? 'Building archive…' : 'Download archive'}
             </Text>
           </Button>
         </CardContent>

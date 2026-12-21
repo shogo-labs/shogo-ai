@@ -26,10 +26,27 @@ export const SIGNUP_RISK_WEIGHTS = {
   signupBurst10m: 20,
   randomLookingLocalPart: 15,
   /**
+   * The signup address belongs to a hosting / VPS provider (SHO-693). A farm
+   * rents a fresh server per account; a person on home broadband never trips
+   * this. It is also a linking signal, so it cancels the trusted-provider
+   * credit below.
+   */
+  hostingIp: 25,
+  /**
+   * Other accounts with the same normalised display name (NFKC, lowercase,
+   * whitespace collapsed) in the window (SHO-693). Two or three accounts is
+   * `sharedDisplayName2`, four or more is `sharedDisplayName4` (a tier, not
+   * additive). Google sign-ups were landing every account with the same
+   * person's name and scoring −15 for it.
+   */
+  sharedDisplayName2: 15,
+  sharedDisplayName4: 30,
+  /**
    * Google / Apple sign-in: the provider has already verified the mailbox.
    * Applied only when no linking signal fired (no canonical-email collision,
-   * device match, IP cluster or signup burst) — otherwise a farmed Google
-   * sign-up would cancel its own IP/device match (SHO-440).
+   * device match, IP cluster or signup burst, no hosting address, no shared
+   * display name) — otherwise a farmed Google sign-up would cancel its own
+   * IP/device match (SHO-440).
    */
   trustedOAuthProvider: -15,
 } as const

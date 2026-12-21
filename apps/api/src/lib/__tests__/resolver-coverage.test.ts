@@ -87,6 +87,7 @@ const EXEMPT: Record<string, string> = {
   chatReminder: 'Mutated via workspace-scoped chat reminder routes — resolved by path workspaceId.',
   chatUserSettings: 'Mutated via workspace-scoped chat settings routes — resolved by path workspaceId.',
   conversationMember: 'Mutated only via /api/conversations/:id/... (members, join, leave, agents) — resolved by the conversations lookup.',
+  threadSidebarPin: 'Mutated only via /api/conversation-messages/:messageId/thread-pin (the message lookup resolves its conversation and workspace) and listed via /api/workspaces/:workspaceId/thread-pins — there is no standalone /api/<resource>/:id route.',
   conversationMention: 'Written only as part of posting a message via /api/conversations/:id/messages — resolved by the conversations lookup.',
   conversationMessageEmbedding: 'Written as a side effect of indexing a conversation message — the parent conversation route resolves its workspace.',
   conversationAttachmentChunk: 'Written as a side effect of indexing extracted attachment text — the parent attachment conversation is home-region scoped.',
