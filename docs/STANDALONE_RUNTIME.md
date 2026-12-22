@@ -157,7 +157,7 @@ the table does not list, or the table lists one the code no longer reads.
 
 <!-- BEGIN GENERATED ENV TABLE -->
 
-The runtime reads 184 environment variables. This table is generated from the source by
+The runtime reads 185 environment variables. This table is generated from the source by
 `scripts/gen-runtime-env-doc.ts`; a test fails when the code and the table disagree.
 
 | Variable | Standalone | Default | Purpose |
@@ -332,6 +332,7 @@ The runtime reads 184 environment variables. This table is generated from the so
 | `VM_WORKSPACE_MOUNTED` | ignored | — | — |
 | `WARM_POOL_MODE` | ignored | — | — |
 | `WEBHOOK_TOKEN` | optional | — | — |
+| `WEBHOOK_TOKEN_PREVIOUS` | optional | `` | — |
 | `WEB_CACHE_REDIS_URL` | optional | — | — |
 | `WORKING_MODE` | optional | — | `managed` (Shogo owns the workspace) or `external` (a linked folder). |
 | `WORKSPACE_ANCHOR_PROJECT_ID` | optional | `` | — |
