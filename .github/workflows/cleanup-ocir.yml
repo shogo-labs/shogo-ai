@@ -88,9 +88,14 @@ jobs:
       OCI_CLI_REGION: ${{ vars.OCI_REGION }}
 
     steps:
+      - name: Checkout CI install scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github
+
       - name: Install OCI CLI and kubectl
         run: |
-          pip install oci-cli --quiet
+          "$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh
           curl -sLO "https://dl.k8s.io/release/v1.32.1/bin/linux/amd64/kubectl"
           sudo install kubectl /usr/local/bin/kubectl
 
@@ -226,7 +231,7 @@ jobs:
           fetch-tags: true
 
       - name: Install OCI CLI
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:

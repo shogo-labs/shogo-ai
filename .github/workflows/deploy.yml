@@ -1283,7 +1283,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Install OCI CLI
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - name: Configure kubectl for OKE
         run: |
@@ -1462,7 +1462,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Install OCI CLI
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - name: Configure kubectl for OKE
         run: |
@@ -1564,17 +1564,10 @@ jobs:
             "${SECRET_ARGS[@]}" \
             --dry-run=client -o yaml | kubectl apply -f -
 
-          kubectl create secret generic anthropic-credentials \
-            --namespace=${{ env.NS_WORKSPACES }} \
-            --from-literal=api-key="${{ secrets.ANTHROPIC_API_KEY }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          if [ -n "${{ secrets.BETTER_AUTH_SECRET }}" ]; then
-            kubectl create secret generic preview-secrets \
-              --namespace=${{ env.NS_WORKSPACES }} \
-              --from-literal=BETTER_AUTH_SECRET="${{ secrets.BETTER_AUTH_SECRET }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
+          # Raw provider keys and the token-signing secret must never live in the
+          # workspaces namespace: api-service-account can read every secret there.
+          kubectl delete secret anthropic-credentials preview-secrets \
+            --namespace=${{ env.NS_WORKSPACES }} --ignore-not-found
 
           if [ -n "${{ secrets.SIGNOZ_INGESTION_KEY }}" ]; then
             kubectl create secret generic signoz-credentials \
@@ -2235,7 +2228,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Install OCI CLI
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - name: Configure kubectl for OKE
         run: |
@@ -2337,17 +2330,10 @@ jobs:
             "${SECRET_ARGS[@]}" \
             --dry-run=client -o yaml | kubectl apply -f -
 
-          kubectl create secret generic anthropic-credentials \
-            --namespace=${{ env.NS_WORKSPACES }} \
-            --from-literal=api-key="${{ secrets.ANTHROPIC_API_KEY }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          if [ -n "${{ secrets.BETTER_AUTH_SECRET }}" ]; then
-            kubectl create secret generic preview-secrets \
-              --namespace=${{ env.NS_WORKSPACES }} \
-              --from-literal=BETTER_AUTH_SECRET="${{ secrets.BETTER_AUTH_SECRET }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
+          # Raw provider keys and the token-signing secret must never live in the
+          # workspaces namespace: api-service-account can read every secret there.
+          kubectl delete secret anthropic-credentials preview-secrets \
+            --namespace=${{ env.NS_WORKSPACES }} --ignore-not-found
 
           if [ -n "${{ secrets.SIGNOZ_INGESTION_KEY }}" ]; then
             kubectl create secret generic signoz-credentials \

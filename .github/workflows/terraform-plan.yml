@@ -90,7 +90,7 @@ jobs:
 
       - name: Install OCI CLI
         if: inputs.environment != 'edge-global'
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       # Provision a kubeconfig for the env's OKE cluster so the kubernetes/helm
       # providers (and provisioners that shell out to kubectl) can talk to it.
