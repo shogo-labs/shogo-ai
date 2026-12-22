@@ -167,6 +167,34 @@ describe('PublishedDataSync.restore', () => {
     }
   })
 
+  test('after a hard restore failure, flush never uploads the seed over the saved state', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pubdata-hard-flush-'))
+    const realError = console.error
+    console.error = () => {}
+    try {
+      mkdirSync(join(dir, 'prisma'), { recursive: true })
+      writeFileSync(join(dir, 'prisma', 'dev.db'), 'seed')
+      const sent: string[] = []
+      const sync = new PublishedDataSync({ bucket: 'b', prefix: 'p', localDir: dir }) as any
+      sync.client = {
+        send: async (cmd: any) => {
+          sent.push(cmd.constructor.name)
+          const err: any = new Error('The secret key required to complete authentication could not be found.')
+          err.name = 'SignatureDoesNotMatch'
+          throw err
+        },
+      }
+      await sync.restore()
+      expect(sync.lastRestoreOutcome).toBe('failed')
+      expect(await sync.flush()).toBe(false)
+      await sync.flushAndShutdown(1000)
+      expect(sent).toEqual(['GetObjectCommand'])
+    } finally {
+      console.error = realError
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('a successful restore reports itself', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pubdata-ok-'))
     const src = mkdtempSync(join(tmpdir(), 'pubdata-ok-src-'))
