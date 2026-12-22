@@ -39,6 +39,7 @@ const deriveWebhookTokenMock = mock((_pid: string) => 'webhook-token-stub')
 mock.module('../lib/runtime-token', () => ({
   deriveRuntimeToken: deriveRuntimeTokenMock,
   deriveWebhookToken: deriveWebhookTokenMock,
+  previousWebhookTokens: () => '',
 }))
 
 const getProjectOwnerUserIdMock = mock(async (_pid: string) => 'owner-user-id')

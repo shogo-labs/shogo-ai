@@ -52,6 +52,7 @@
 import { createHmac } from 'crypto'
 import { assertMintableSigningSecret, DEV_ONLY_SIGNING_SECRET } from './signing-secret-guard'
 import { safeTokenEqual } from './crypto-util'
+import { previousSigningSecrets, verificationSecrets } from './signing-secret-rotation'
 
 export function getSigningSecret(): string {
   const secret =
@@ -89,10 +90,6 @@ const HMAC_HEX_RE = /^[0-9a-f]{64}$/
  * code only. External callers should use `deriveRuntimeToken` (v1
  * format) or `verifyRuntimeToken` (format-agnostic).
  */
-function deriveRuntimeTokenHmac(projectId: string): string {
-  return hmacFor(projectId, getSigningSecret())
-}
-
 function hmacFor(projectId: string, secret: string): string {
   return createHmac('sha256', secret)
     .update(`runtime-auth:${projectId}`)
@@ -140,6 +137,19 @@ export function derivePoolBootstrapSecret(serviceName: string): string {
 }
 
 /**
+ * Pool bootstrap secrets to try on `/pool/assign`, current first. A warm pod
+ * keeps the value it was created with, so after a signing-secret rotation the
+ * pods created before it only accept a previous one (a wrong one gets 401).
+ */
+export function poolBootstrapSecretCandidates(serviceName: string): string[] {
+  const current = derivePoolBootstrapSecret(serviceName)
+  const previous = previousSigningSecrets().map((secret) =>
+    createHmac('sha256', secret).update(`pool-bootstrap:${serviceName}`).digest('hex'),
+  )
+  return [current, ...previous.filter((s) => s !== current)]
+}
+
+/**
  * Derive a per-project webhook token.
  *
  * Given to external integrations that need to call a specific
@@ -148,9 +158,25 @@ export function derivePoolBootstrapSecret(serviceName: string): string {
  * self-identifying prefix would be pure cosmetics.
  */
 export function deriveWebhookToken(projectId: string): string {
-  return createHmac('sha256', getSigningSecret())
-    .update(`webhook:${projectId}`)
-    .digest('hex')
+  return webhookTokenFor(projectId, getSigningSecret())
+}
+
+function webhookTokenFor(projectId: string, secret: string): string {
+  return createHmac('sha256', secret).update(`webhook:${projectId}`).digest('hex')
+}
+
+/**
+ * `deriveWebhookToken` under each previous signing secret, comma-joined for
+ * the runtime's `WEBHOOK_TOKEN_PREVIOUS`. Integrations keep the token in the
+ * webhook URL they were given, so a runtime must keep accepting it through a
+ * rotation. Empty when no rotation is in progress.
+ */
+export function previousWebhookTokens(projectId: string): string {
+  const current = deriveWebhookToken(projectId)
+  return previousSigningSecrets()
+    .map((secret) => webhookTokenFor(projectId, secret))
+    .filter((t) => t !== current)
+    .join(',')
 }
 
 /**
@@ -170,9 +196,11 @@ export function deriveWebhookToken(projectId: string): string {
  * already in the path, so self-identification would be cosmetics.
  */
 export function deriveThumbnailToken(projectId: string): string {
-  return createHmac('sha256', getSigningSecret())
-    .update(`thumbnail:${projectId}`)
-    .digest('hex')
+  return thumbnailTokenFor(projectId, getSigningSecret())
+}
+
+function thumbnailTokenFor(projectId: string, secret: string): string {
+  return createHmac('sha256', secret).update(`thumbnail:${projectId}`).digest('hex')
 }
 
 /** Timing-safe check of a `deriveThumbnailToken` value against a projectId. */
@@ -181,7 +209,9 @@ export function verifyThumbnailToken(
   token: string | undefined | null,
 ): boolean {
   if (!projectId || !token) return false
-  return safeTokenEqual(token, deriveThumbnailToken(projectId))
+  return verificationSecrets(getSigningSecret()).some((secret) =>
+    safeTokenEqual(token, thumbnailTokenFor(projectId, secret)),
+  )
 }
 
 export type ParsedRuntimeToken =
@@ -256,8 +286,10 @@ export function verifyRuntimeToken(
     parsed.format === 'v1' ? parsed.projectId : fallbackProjectId || undefined
   if (!scopedProjectId) return { ok: false, reason: 'unscoped_legacy' }
 
-  const expected = deriveRuntimeTokenHmac(scopedProjectId)
-  if (!safeTokenEqual(parsed.hmac, expected)) {
+  const signedWithAny = verificationSecrets(getSigningSecret()).some((secret) =>
+    safeTokenEqual(parsed.hmac, hmacFor(scopedProjectId, secret)),
+  )
+  if (!signedWithAny) {
     return { ok: false, reason: 'bad_hmac' }
   }
 

@@ -153,7 +153,11 @@ mock.module('../ai-proxy-token', () => ({
 mock.module('../runtime-token', () => ({
   deriveRuntimeToken: (_projectId: string) => 'test-runtime-secret',
   deriveWebhookToken: (_projectId: string) => 'test-webhook-token',
+  previousWebhookTokens: () => '',
   verifyRuntimeToken: (_token: string, _projectId: string) => true,
+  derivePoolBootstrapSecret: (_serviceName: string) => 'test-bootstrap-secret',
+  poolBootstrapSecretCandidates: (_serviceName: string) => ['test-bootstrap-secret'],
+  POOL_BOOTSTRAP_HEADER: 'x-pool-bootstrap-secret',
 }))
 
 // Mock the mergePatchKnativeService from knative-project-manager

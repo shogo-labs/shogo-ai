@@ -13,6 +13,7 @@
 import { createHmac } from 'crypto'
 import { safeTokenEqual } from './crypto-util'
 import { getSigningSecret } from './runtime-token'
+import { verificationSecrets } from './signing-secret-rotation'
 
 export interface MeetingStreamTicket {
   workspaceId: string
@@ -34,8 +35,8 @@ export interface MeetingStreamTicket {
 export const STREAM_TICKET_TTL_MS = 2 * 60 * 1000
 export const STREAM_WS_PATH = '/api/meetings/live-stream'
 
-function sign(payload: string): string {
-  return createHmac('sha256', getSigningSecret()).update(`meeting-stream:${payload}`).digest('hex')
+function sign(payload: string, secret = getSigningSecret()): string {
+  return createHmac('sha256', secret).update(`meeting-stream:${payload}`).digest('hex')
 }
 
 export function createStreamTicket(
@@ -52,7 +53,8 @@ export function verifyStreamTicket(ticket: string | null | undefined, now = Date
   const dot = ticket.indexOf('.')
   if (dot <= 0) return null
   const payload = ticket.slice(0, dot)
-  if (!safeTokenEqual(ticket.slice(dot + 1), sign(payload))) return null
+  const given = ticket.slice(dot + 1)
+  if (!verificationSecrets(getSigningSecret()).some((secret) => safeTokenEqual(given, sign(payload, secret)))) return null
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
     if (

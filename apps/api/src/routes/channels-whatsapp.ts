@@ -30,6 +30,7 @@ import { forwardToProjectRuntime } from '../services/agent-call.service'
 // ─── Token signing (reuse chat-providers/link.ts pattern) ───────────────────
 
 import { createHmac } from 'node:crypto'
+import { verificationSecrets } from '../lib/signing-secret-rotation'
 
 const WA_CONNECT_TTL_MS = 15 * 60 * 1000
 const WA_CONNECT_KIND = 'wa-connect'
@@ -58,14 +59,18 @@ interface WaConnectState {
 function verifyWaState(token: string | null | undefined): WaConnectState | null {
   const [encoded, mac] = (token ?? '').trim().split('.')
   if (!encoded || !mac) return null
-  let expected: Buffer
+  let keys: string[]
   try {
-    expected = Buffer.from(createHmac('sha256', waConnectSecret()).update(`${WA_CONNECT_KIND}.${encoded}`).digest('base64url'))
+    keys = verificationSecrets(waConnectSecret())
   } catch {
     return null
   }
   const given = Buffer.from(mac)
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
+  const signed = keys.some((key) => {
+    const expected = Buffer.from(createHmac('sha256', key).update(`${WA_CONNECT_KIND}.${encoded}`).digest('base64url'))
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  })
+  if (!signed) return null
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
     if (typeof payload?.exp !== 'number' || payload.exp < Date.now()) return null
