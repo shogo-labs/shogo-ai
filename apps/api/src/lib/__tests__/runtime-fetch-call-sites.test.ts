@@ -58,6 +58,12 @@ const ALLOWED_UNNAMED: Record<string, string> = {}
  */
 const ALLOWED_RAW: Array<{ file: string; match: string; reason: string }> = [
   {
+    file: 'lib/pool-assign.ts',
+    match: '`${podUrl}/pool/assign`',
+    reason:
+      'the call that GIVES a warm pod its identity: before it the pod serves no project, so there is no runtime key to assert; the per-pod bootstrap secret authenticates it instead',
+  },
+  {
     file: 'routes/internal-runtime-routes.ts',
     match: 'tunnelUrl',
     reason:
