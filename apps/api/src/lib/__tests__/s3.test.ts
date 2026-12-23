@@ -16,6 +16,7 @@ class PutObjectCommand extends FakeCommand { name = 'PutObjectCommand' }
 class ListObjectsV2Command extends FakeCommand { name = 'ListObjectsV2Command' }
 class HeadObjectCommand extends FakeCommand { name = 'HeadObjectCommand' }
 class DeleteObjectCommand extends FakeCommand { name = 'DeleteObjectCommand' }
+class CopyObjectCommand extends FakeCommand { name = 'CopyObjectCommand' }
 
 class S3Client {
   config: any
@@ -43,6 +44,7 @@ mock.module('@aws-sdk/client-s3', () => ({
   ListObjectsV2Command,
   HeadObjectCommand,
   DeleteObjectCommand,
+  CopyObjectCommand,
 }))
 
 const presignCalls: Array<{ client: any; command: any; options: any }> = []
@@ -414,6 +416,24 @@ describe('writeTextToS3', () => {
     const sent = constructedClients[0].sends[0]
     expect(sent.input.ContentType).toBe('text/markdown')
     expect(sent.input.Bucket).toBe('alt')
+  })
+})
+
+describe('copyS3Object', () => {
+  beforeEach(() => { process.env.S3_SCHEMA_BUCKET = 'b' })
+
+  it('copies server-side, naming the source as bucket/key', async () => {
+    await s3.copyS3Object('p1/project-src.tar.gz', 'p1/published/production/project-src.tar.gz')
+    const sent = constructedClients[0].sends[0]
+    expect(sent.name).toBe('CopyObjectCommand')
+    expect(sent.input.Key).toBe('p1/published/production/project-src.tar.gz')
+    expect(sent.input.CopySource).toBe('b/p1/project-src.tar.gz')
+    expect(sent.input.Bucket).toBe('b')
+  })
+
+  it('honors a bucket override', async () => {
+    await s3.copyS3Object('a', 'b', 'alt')
+    expect(constructedClients[0].sends[0].input.Bucket).toBe('alt')
   })
 })
 

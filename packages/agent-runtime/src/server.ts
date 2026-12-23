@@ -105,6 +105,12 @@ import {
   AdoptDeadlineError,
   normalizeKeepPaths,
   repoStoreConfigFromEnv,
+  publishedEnvironmentFromEnv,
+  publishedSourceArchiveExists,
+  publishedSourceArchiveKey,
+  readPublishedSourceStamp,
+  restorePublishedRepoFromStore,
+  buildPublishedRepo,
   gatherCommitMeta,
   ensureLfsRepoSetup,
   autoTrackLargeFiles,
@@ -374,6 +380,20 @@ const POOL_PRESEED_WAIT_MS = 15_000
  */
 const IS_PUBLISHED_MODE = process.env.SHOGO_PUBLISHED_MODE === 'true'
 const PUBLISHED_SUBDOMAIN = process.env.PUBLISHED_SUBDOMAIN || ''
+
+/**
+ * Whether the source this published pod hydrated is the source the publish
+ * shipped (SHO-736 §C). Null until `initializePublished` has decided, and on
+ * every non-published runtime. A failed verdict keeps `/ready` at 503, so the
+ * revision never becomes Ready and the previous one keeps serving instead of a
+ * pod quietly serving an older commit.
+ */
+let publishedSourceState: {
+  expected: string | null
+  actual: string | null
+  ok: boolean
+  reason: string | null
+} | null = null
 
 /**
  * The list of host folders the agent is allowed to read/write inside,
@@ -1124,7 +1144,7 @@ app.get('/ready', (c) => {
   // app with no sidecar (detected static-only) still reports ready.
   if (IS_PUBLISHED_MODE) {
     const { apiReady, apiServerPhase } = getPreviewManager().getStatus()
-    const decision = computePublishedReadiness({ apiReady, apiServerPhase })
+    const decision = computePublishedReadiness({ apiReady, apiServerPhase, source: publishedSourceState })
     return c.json(decision.body, decision.status)
   }
 
@@ -3059,7 +3079,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // Preview Manager (app mode — lazy init)
 // ---------------------------------------------------------------------------
 
-import { PreviewManager, publishedBootPlan, publishedSourcePlan } from './preview-manager'
+import { PreviewManager, publishedBootPlan, publishedSourcePlan, publishedSourceVerdict } from './preview-manager'
 import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
@@ -3855,6 +3875,54 @@ app.post('/pool/export-repo', async (c) => {
     return res
   } catch (err: any) {
     console.error('[pool/export-repo] failed:', err?.message ?? err)
+    return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
+  } finally {
+    if (!handedOff) {
+      try {
+        unlinkSync(tmp)
+      } catch {}
+    }
+  }
+})
+
+// The repo a PUBLISHED pod restores (SHO-736).
+//
+// A published pod hydrates `<projectId>/repo.git.tar.gz` straight into
+// `WORKSPACE_DIR`, so it needs a repo whose ROOT is the project. A metal guest's
+// own `.git` is the merged-root repo (the project lives at `<root>/<projectId>`),
+// and a member detached from it is not in that repo at all — so the host asks for
+// this instead: a project-rooted, single-commit repo of the project's current
+// tree, tagged like the editing repo's `published/<subdomain>` pointer.
+//
+// The tree is built with `--work-tree` pointed at the project, so nothing in the
+// guest's working tree or its own index is touched. The response carries the
+// commit it created — the sha the publish stamps on the pod, which is how a pod
+// proves it restored the source this publish wrote.
+const PUBLISHED_SOURCE_SHA_HEADER = 'x-shogo-published-source-sha'
+
+app.post('/pool/export-published-repo', async (c) => {
+  sweepSpool()
+  const tmp = spoolPath('pool-export-published-repo.tar.gz')
+  let handedOff = false
+  try {
+    const body = await c.req.json().catch(() => ({}))
+    const destinationDir = resolvePoolWorkspaceDir(body?.dir)
+    const tag = typeof body?.tag === 'string' ? body.tag.trim() : ''
+    const built = await buildPublishedRepo({ dir: destinationDir, tag, destPath: tmp })
+    if (!built) return c.body(null, 204)
+    console.log(
+      `[pool/export-published-repo] packed published source repo ${built.sha.slice(0, 12)} ` +
+        `for ${destinationDir} (${built.bytes} bytes, tag=${tag || 'none'})`,
+    )
+    const res = await spooledFileResponse(
+      tmp,
+      { 'Content-Type': 'application/gzip', [PUBLISHED_SOURCE_SHA_HEADER]: built.sha },
+      { signal: c.req.raw.signal },
+    )
+    handedOff = true
+    return res
+  } catch (err: any) {
+    console.error('[pool/export-published-repo] failed:', err?.message ?? err)
     return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
   } finally {
     if (!handedOff) {
@@ -8322,6 +8390,20 @@ async function checkoutPublishedTag(subdomain: string): Promise<void> {
 }
 
 /**
+ * The HEAD of the repo the pod just restored — the sha it is actually serving.
+ * Detached (the published tag's commit) or not, `rev-parse HEAD` is the answer;
+ * null when there is no repo or no commit.
+ */
+async function readRestoredHeadSha(): Promise<string | null> {
+  if (!existsSync(join(WORKSPACE_DIR, '.git'))) return null
+  try {
+    return (await getHeadSha(WORKSPACE_DIR)) || null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Server-backed published initialization (SHOGO_PUBLISHED_MODE). Hydrates the
  * source read-only, overlays the durable writable state, runs `server.tsx`
  * via the PreviewManager (so `/api/*` is live), then arms the published-data
@@ -8350,10 +8432,14 @@ async function initializePublished(): Promise<void> {
     let hydrated = false
     let hydratedFromGit = false
     let gitError: string | null = null
+    // Which published environment this pod serves (SHO-737 §A). Its source, its
+    // stamp and its archive fallback are all keyed by it, so another
+    // environment's publish can never be what this pod boots.
+    const publishedEnvironment = publishedEnvironmentFromEnv()
     const repoCfg = repoStoreConfigFromEnv()
     if (repoCfg) {
       try {
-        const res = await restoreRepoFromStore(WORKSPACE_DIR, repoCfg)
+        const res = await restorePublishedRepoFromStore(WORKSPACE_DIR, repoCfg, publishedEnvironment)
         hydrated = res.restored
         hydratedFromGit = hydrated
       } catch (err: any) {
@@ -8378,10 +8464,25 @@ async function initializePublished(): Promise<void> {
     } else if (sourcePlan.hydrate === 's3') {
       if (sourcePlan.warning) console.warn(sourcePlan.warning)
       try {
+        // This environment's own archive, not the project's (SHO-737 §C): the
+        // per-project object is whatever environment published last. A project
+        // published before per-environment keying has no per-environment copy —
+        // then the legacy object IS its source, so read that and say so.
+        let archiveKey: string | undefined
+        if (publishedEnvironment && repoCfg && process.env.PROJECT_ID) {
+          const own = await publishedSourceArchiveExists(repoCfg, publishedEnvironment)
+          if (own) archiveKey = publishedSourceArchiveKey(process.env.PROJECT_ID, publishedEnvironment)
+          else
+            console.warn(
+              `[agent-runtime] Published mode: no ${publishedEnvironment} source archive — falling back to ` +
+                `the legacy ${process.env.PROJECT_ID}/project-src.tar.gz (published before per-environment keying)`,
+            )
+        }
         const sync = createS3SyncForProject(WORKSPACE_DIR, process.env.PROJECT_ID || '', {
           watchEnabled: false,
           syncInterval: 0,
           suppressProjectArchive: true,
+          ...(archiveKey ? { projectArchiveKey: archiveKey } : {}),
         })
         if (sync) {
           const stats = await sync.downloadAll()
@@ -8393,6 +8494,30 @@ async function initializePublished(): Promise<void> {
       }
     } else if (sourcePlan.warning) {
       console.error(sourcePlan.warning)
+    }
+    if (hydrated && sourcePlan.hydrate !== 'none') {
+      // Prove the pod is serving THIS publish's source before it reports ready
+      // (SHO-736 §C). The repo proves itself with its HEAD; the archive proves
+      // itself with the stamp the publish wrote next to it.
+      const source = sourcePlan.hydrate === 'git' ? 'git' : 's3'
+      const actual =
+        source === 'git'
+          ? await readRestoredHeadSha()
+          : repoCfg
+            ? await readPublishedSourceStamp(repoCfg, publishedEnvironment).catch((err: any) => {
+                console.error('[agent-runtime] Published mode: source stamp unreadable:', err?.message ?? err)
+                return null
+              })
+            : null
+      const verdict = publishedSourceVerdict({
+        expected: process.env.SHOGO_PUBLISHED_COMMIT_SHA ?? null,
+        actual,
+        source,
+      })
+      publishedSourceState = { expected: process.env.SHOGO_PUBLISHED_COMMIT_SHA ?? null, actual, ...verdict }
+      if (!verdict.ok) console.error(verdict.reason)
+      else if (verdict.reason) console.warn(verdict.reason)
+      else logTiming(`Published mode: source verified at ${String(actual).slice(0, 12)}`)
     }
     if (hydratedFromGit && boot.materializeLfs) {
       // Smudge is skipped in the pod image, so the git path leaves every

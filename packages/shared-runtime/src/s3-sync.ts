@@ -366,6 +366,16 @@ export interface S3SyncConfig {
    * wholesale without reading it first (import / marketplace-install seeding).
    */
   allowUnconditionalWrite?: boolean
+  /**
+   * Read the source archive from this exact key instead of
+   * `<prefix>/project-src.tar.gz`.
+   *
+   * A published pod of one environment must hydrate that environment's own
+   * source, and the per-project object is whichever environment published last
+   * (SHO-737 §C). Only the source archive moves: the deps cache, `lfs/objects`
+   * and the pointer keys stay under the project prefix.
+   */
+  projectArchiveKey?: string
 }
 
 /**
@@ -505,6 +515,7 @@ export class S3Sync {
       watchEnabled: config.watchEnabled ?? true,
       suppressProjectArchive: config.suppressProjectArchive ?? false,
       allowUnconditionalWrite: config.allowUnconditionalWrite ?? false,
+      projectArchiveKey: config.projectArchiveKey ?? '',
     }
 
     this.client = new S3Client({
@@ -598,7 +609,7 @@ export class S3Sync {
 
   /** Project archive key (source + dist, no node_modules) */
   private getProjectArchiveKey(): string {
-    return `${this.config.prefix}/project-src.tar.gz`
+    return this.config.projectArchiveKey || `${this.config.prefix}/project-src.tar.gz`
   }
 
   /**
@@ -2143,6 +2154,8 @@ export function createS3SyncForProject(
     suppressProjectArchive?: boolean
     /** See {@link S3SyncConfig.allowUnconditionalWrite}. */
     allowUnconditionalWrite?: boolean
+    /** Read the source archive from this exact key. See {@link S3SyncConfig.projectArchiveKey}. */
+    projectArchiveKey?: string
   } = {},
 ): S3Sync | null {
   const bucket = process.env.S3_WORKSPACES_BUCKET
@@ -2170,6 +2183,7 @@ export function createS3SyncForProject(
     watchEnabled: opts.watchEnabled ?? false,
     suppressProjectArchive: opts.suppressProjectArchive,
     allowUnconditionalWrite: opts.allowUnconditionalWrite,
+    projectArchiveKey: opts.projectArchiveKey,
   })
 }
 

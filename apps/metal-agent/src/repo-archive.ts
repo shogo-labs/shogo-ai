@@ -72,6 +72,28 @@ export function repoArchiveKey(projectId: string): string {
   return `${projectId}/repo.git.tar.gz`
 }
 
+/**
+ * The prefix a PUBLISHED ENVIRONMENT's objects live under (SHO-737 §A).
+ *
+ * Must match `publishedSourcePrefix` in
+ * `packages/shared-runtime/src/repo-store.ts`: that module is what the published
+ * pod reads and the API stamps, and this host writes. Keyed per project instead,
+ * a staging publish overwrote the repo and stamp production boots.
+ */
+export function publishedSourcePrefix(projectId: string, environment: string): string {
+  return `${projectId}/published/${environment}`
+}
+
+/** The repo a published pod of `environment` restores (SHO-737 §A). */
+export function publishedSourceRepoKey(projectId: string, environment: string): string {
+  return `${publishedSourcePrefix(projectId, environment)}/repo.git.tar.gz`
+}
+
+/** The archive fallback a published microVM of `environment` boots (SHO-737 §C). */
+export function publishedSourceArchiveKey(projectId: string, environment: string): string {
+  return `${publishedSourcePrefix(projectId, environment)}/project-src.tar.gz`
+}
+
 export function repoQuarantineKey(projectId: string): string {
   const rand = Math.random().toString(36).slice(2, 8)
   return `conflict/${projectId}/${Date.now()}-${rand}-repo.tar.gz`
@@ -247,12 +269,29 @@ export function workspaceRepoStore(cfg: MetalConfig): RepoObjectStore | null {
 }
 
 /** ETag of the legacy tarball alone (ignoring any manifest), or null when absent. */
-export async function statRepoTarball(projectId: string, cfg: MetalConfig): Promise<{ etag: string | null } | null> {
+export async function statRepoTarball(
+  projectId: string,
+  cfg: MetalConfig,
+  key: string = repoArchiveKey(projectId),
+): Promise<{ etag: string | null } | null> {
   const s3 = workspaceS3(cfg)
   if (!s3) return null
-  const file = s3.client.file(repoArchiveKey(projectId))
+  const file = s3.client.file(key)
   if (!(await file.exists())) return null
   return { etag: (await statMeta(file)).etag }
+}
+
+/**
+ * Server-side copy of one repo archive to another key (SHO-737 §A).
+ *
+ * A plain runtime's `.git` already IS the published shape, so its durable repo
+ * is copied to the publishing environment's prefix instead of being exported
+ * again — the bytes are identical and were just verified.
+ */
+export async function copyRepoArchive(fromKey: string, toKey: string, cfg: MetalConfig): Promise<void> {
+  const target = repoS3Target(cfg)
+  if (!target) throw new Error('object storage is not configured; cannot copy the published source repo')
+  await copyObject({ target, sourceKey: fromKey, destKey: toKey })
 }
 
 /**
@@ -510,9 +549,20 @@ async function quarantine(
 export async function uploadRepoArchiveGuarded(
   projectId: string,
   bytes: RepoBody,
-  opts: { lineage: RepoLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
+  opts: {
+    lineage: RepoLineage
+    preserveOnRefusal?: boolean
+    quarantine?: QuarantineBookkeeping
+    /**
+     * The object to write. Defaults to the editing runtime's durable repo key;
+     * a publish passes the publishing environment's prefix so it can never
+     * overwrite the source another environment boots (SHO-737 §A).
+     */
+    key?: string
+  },
   cfg: MetalConfig,
 ): Promise<RepoWriteOutcome> {
+  const key = opts.key ?? repoArchiveKey(projectId)
   const size = repoBodySize(bytes)
   if (size > REPO_MAX_BYTES) {
     return { status: 'too-large', bytes: size, limit: REPO_MAX_BYTES }
@@ -529,7 +579,7 @@ export async function uploadRepoArchiveGuarded(
 
   if (plan.action === 'create-only') {
     const s3 = workspaceS3(cfg)
-    if (s3 && (await s3.client.file(repoArchiveKey(projectId)).exists())) {
+    if (s3 && (await s3.client.file(key).exists())) {
       const qkey = opts.preserveOnRefusal ? await quarantine(projectId, bytes, cfg, opts.quarantine) : null
       return { status: 'conflict', quarantineKey: qkey, reason: 'raced-create' }
     }
@@ -537,7 +587,7 @@ export async function uploadRepoArchiveGuarded(
 
   const result = await conditionalPutObject({
     target,
-    key: repoArchiveKey(projectId),
+    key,
     body: bytes,
     contentType: 'application/gzip',
     precondition:
