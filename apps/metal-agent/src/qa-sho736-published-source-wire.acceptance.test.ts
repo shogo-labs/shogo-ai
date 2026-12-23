@@ -48,6 +48,10 @@ function guestRepo(dir: string): { sha: string; tarball: string } {
   writeFileSync(join(stage, 'package.json'), '{"name":"app"}\n')
   writeFileSync(join(stage, 'src', 'index.ts'), 'export const answer = 42\n')
   git(stage, 'init', '--quiet', '--initial-branch=main')
+  // A bare CI runner has no global git identity, and `git commit` refuses
+  // without one. Set it on this throwaway repo, not on the checkout.
+  git(stage, 'config', 'user.email', 'guest@example.invalid')
+  git(stage, 'config', 'user.name', 'Guest')
   git(stage, 'add', '-A')
   git(stage, 'commit', '--quiet', '-m', `Published source (${TAG})`)
   git(stage, 'tag', TAG)
