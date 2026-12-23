@@ -25,6 +25,7 @@ const store = {
 }
 
 mock.module('@shogo/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getModelTier: (_modelId: string) => 'economy',
   resolveModelId: (mode: string) => mode || 'claude-haiku-4-5',
   MODEL_CATALOG: {},

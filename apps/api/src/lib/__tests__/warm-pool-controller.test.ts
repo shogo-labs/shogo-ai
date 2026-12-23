@@ -15,6 +15,7 @@ import { describe, test, expect, beforeEach, afterEach, mock, spyOn } from 'bun:
 mock.module('@shogo-ai/sdk/ai-proxy', () => ({ createAiProxy: () => ({}) }))
 mock.module('@shogo-ai/sdk/ai-client', () => ({ sendMessage: async () => ({}) }))
 mock.module('@shogo-ai/sdk/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getModelTier: () => 'standard',
   resolveModelId: (id: string) => id,
   MODEL_CATALOG: {},
@@ -83,6 +84,7 @@ mock.module('@shogo/shared-runtime', () => ({
 }))
 
 mock.module('@shogo/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getModelTier: () => 'standard',
   resolveModelId: (id: string) => id,
   MODEL_CATALOG: {},

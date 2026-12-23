@@ -97,6 +97,18 @@ describe('parseDynamicModelsEnv', () => {
     expect(modelSupportsVideoInput('text-uuid')).toBe(false)
   })
 
+  it('preserves model-specific effort metadata through env parsing and registration', () => {
+    const raw = JSON.stringify([
+      { id: 'anthropic-uuid', provider: 'anthropic', apiModel: 'claude-opus-4-6', reasoningEfforts: ['low', 'high', 'max'] },
+      { id: 'custom-uuid', provider: 'custom', apiModel: 'opaque-model', reasoningEfforts: [] },
+    ])
+    const parsed = parseDynamicModelsEnv(raw)
+    registerDynamicModels(parsed)
+
+    expect(getDynamicModel('anthropic-uuid')?.reasoningEfforts).toEqual(['low', 'high', 'max'])
+    expect(getDynamicModel('custom-uuid')?.reasoningEfforts).toEqual([])
+  })
+
   it('keeps a previously registered supportsVideoInput when a later hint omits it', () => {
     registerDynamicModels([{ id: 'glm-uuid', provider: 'custom', supportsVideoInput: true }])
     rememberProviderHint('glm-uuid', 'custom')

@@ -22,6 +22,7 @@ const sessions = new Map<string, any>()
 const queued: any[] = []
 
 mock.module('@shogo/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getAgentModeOverrides: () => ({}),
   getAutoTierOverrides: () => ({}),
   getModelTier: (_modelId: string) => 'standard',

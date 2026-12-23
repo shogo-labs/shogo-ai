@@ -50,6 +50,7 @@ function seedSession(id: string, overrides: Partial<SessionRow> = {}) {
 }
 
 mock.module('@shogo/model-catalog', () => ({
+  getSupportedReasoningEfforts: () => [],
   getModelTier: (_modelId: string) => 'standard',
   resolveModelId: (mode: string) => mode || 'claude-haiku-4-5',
   MODEL_CATALOG: {},

@@ -11,11 +11,16 @@
  * once (sdk shim, agent package, runtime) still share one registry.
  */
 
+import { isReasoningEffort } from './reasoning-efforts'
+import type { ReasoningEffort } from './models'
+
 export interface DynamicModelEntry {
   id: string
   provider: string
   /** Upstream provider model name, e.g. `claude-opus-5-5`. */
   apiModel?: string
+  /** Exact effort options approved for this model by the API model registry. */
+  reasoningEfforts?: ReasoningEffort[]
   contextWindow?: number
   maxOutputTokens?: number
   /** Model accepts `video_url` content blocks (see `ModelCapabilities`). */
@@ -55,6 +60,9 @@ export function registerDynamicModels(entries: ReadonlyArray<Partial<DynamicMode
       id,
       provider,
       apiModel: str(raw.apiModel) ?? prev?.apiModel,
+      reasoningEfforts: Array.isArray(raw.reasoningEfforts)
+        ? raw.reasoningEfforts.filter(isReasoningEffort)
+        : prev?.reasoningEfforts,
       contextWindow: positiveInt(raw.contextWindow) ?? prev?.contextWindow,
       maxOutputTokens: positiveInt(raw.maxOutputTokens) ?? prev?.maxOutputTokens,
       supportsVideoInput:
@@ -84,7 +92,7 @@ export function isAnthropicBacked(entry: DynamicModelEntry | undefined): boolean
 
 /**
  * Parse the compact `AGENT_MODEL_REGISTRY` env payload: an array of
- * `{ id, provider, apiModel?, contextWindow?, maxOutputTokens? }`.
+ * `{ id, provider, apiModel?, reasoningEfforts?, contextWindow?, maxOutputTokens? }`.
  * Malformed input yields an empty list.
  */
 export function parseDynamicModelsEnv(raw: string | undefined): DynamicModelEntry[] {
@@ -107,6 +115,9 @@ export function parseDynamicModelsEnv(raw: string | undefined): DynamicModelEntr
       id,
       provider,
       apiModel: str(e.apiModel),
+      ...(Array.isArray(e.reasoningEfforts)
+        ? { reasoningEfforts: e.reasoningEfforts.filter(isReasoningEffort) }
+        : {}),
       contextWindow: positiveInt(e.contextWindow),
       maxOutputTokens: positiveInt(e.maxOutputTokens),
       ...(typeof e.supportsVideoInput === 'boolean' ? { supportsVideoInput: e.supportsVideoInput } : {}),

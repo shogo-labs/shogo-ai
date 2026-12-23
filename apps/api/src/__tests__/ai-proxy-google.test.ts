@@ -311,13 +311,13 @@ describe('POST /ai/v1/chat/completions — Gemini', () => {
 
 const effortLevels: Array<[string | undefined, string, string]> = [
   // [reasoning_effort sent, model, expected thinking_level]
-  ['off', 'gemini-4-carbon', 'low'],
-  ['none', 'gemini-4-carbon', 'low'],
-  ['minimal', 'gemini-4-carbon', 'low'],
+  ['off', 'gemini-4-carbon', 'medium'],
+  ['none', 'gemini-4-carbon', 'medium'],
+  ['minimal', 'gemini-4-carbon', 'medium'],
   ['low', 'gemini-4-carbon', 'low'],
   ['medium', 'gemini-4-carbon', 'medium'],
   ['high', 'gemini-4-carbon', 'high'],
-  ['xhigh', 'gemini-4-carbon', 'high'],
+  ['xhigh', 'gemini-4-carbon', 'medium'],
   [undefined, 'gemini-4-carbon', 'medium'],
 ]
 
@@ -350,7 +350,9 @@ describe('Gemini thinking summaries — request body', () => {
     await post({ model: 'gemini-3.5-flash-lite', reasoning_effort: 'off', messages: [{ role: 'user', content: 'hi' }] })
     expect(forwardedBody().extra_body.google.thinking_config.thinking_level).toBe('minimal')
     await post({ model: 'gemini-3.8-flash', reasoning_effort: 'none', messages: [{ role: 'user', content: 'hi' }] })
-    expect(forwardedBody().extra_body.google.thinking_config.thinking_level).toBe('minimal')
+    expect(forwardedBody().extra_body.google.thinking_config.thinking_level).toBe('medium')
+    await post({ model: 'gemini-3.8-flash', reasoning_effort: 'minimal', messages: [{ role: 'user', content: 'hi' }] })
+    expect(forwardedBody().extra_body.google.thinking_config.thinking_level).toBe('medium')
   })
 
   test('a caller that sends no effort at all gets the catalog default', async () => {
@@ -391,9 +393,9 @@ describe('Gemini thinking summaries — request body', () => {
     expect(body.extra_body.google.safety_settings).toEqual([{ category: 'x' }])
   })
 
-  test('googleThinkingLevel maps the unknown-model fallback', () => {
-    expect(googleThinkingLevel('gemini-9-unheard-of', 'xhigh')).toBe('high')
-    expect(googleThinkingLevel('gemini-9-unheard-of', 'minimal')).toBe('low')
+  test('googleThinkingLevel uses a safe fallback for an undocumented model', () => {
+    expect(googleThinkingLevel('gemini-9-unheard-of', 'xhigh')).toBe('medium')
+    expect(googleThinkingLevel('gemini-9-unheard-of', 'minimal')).toBe('medium')
     expect(googleThinkingLevel('gemini-9-unheard-of', undefined)).toBe('medium')
   })
 })

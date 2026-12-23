@@ -63,6 +63,52 @@ describe('resolveModel — custom OpenAI-compatible (DB) providers', () => {
   })
 })
 
+describe('resolveModel — model-specific reasoning controls', () => {
+  afterEach(() => clearDynamicModels())
+
+  it('maps documented OpenAI options onto Pi slots without exposing unsupported levels', () => {
+    const astra = resolveModel('openai', 'gpt-6-astra') as any
+    expect(astra.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: 'max',
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: 'xhigh',
+    })
+
+    const gpt55 = resolveModel('openai', 'gpt-5.5') as any
+    expect(gpt55.thinkingLevelMap).toEqual({
+      off: 'none',
+      minimal: null,
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: 'xhigh',
+    })
+  })
+
+  it('preserves admin-supplied effort values on dynamic models', () => {
+    const modelId = '0b3c7a1e-0000-4000-8000-000000000003'
+    registerDynamicModels([{
+      id: modelId,
+      provider: 'custom',
+      apiModel: 'custom-reasoner',
+      reasoningEfforts: ['low', 'high', 'max'],
+    }])
+
+    const model = resolveModel('custom', modelId) as any
+    expect(model.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: 'max',
+      low: 'low',
+      medium: null,
+      high: 'high',
+      xhigh: null,
+    })
+  })
+})
+
 describe('resolveModel — DB models from the dynamic registry', () => {
   const OPUS_UUID = '8947628a-1415-4b3a-90c3-63f8a85c16b7'
   const PREV_ANTHROPIC = process.env.ANTHROPIC_BASE_URL
