@@ -857,7 +857,7 @@ type EnvBuilder = (
 type PublishedEnvBuilder = (
   projectId: string,
   subdomain: string,
-  opts?: { alwaysOn?: boolean },
+  opts?: { alwaysOn?: boolean; commitSha?: string },
 ) => Promise<Record<string, string>>
 type FetchImpl = typeof fetch
 interface BudgetDeps {
@@ -2402,34 +2402,43 @@ export class MetalWarmPoolController {
 
   /**
    * Have every host that runs `projectId` write its source backup now
-   * (`{projectId}/project-src.tar.gz`), which is what a published microVM boots
-   * from. Without it the archive is only as new as the editing runtime's last
-   * suspend. `failed` is a runtime that holds the project and could not write
-   * it; `unreachable` is a host that did not answer or predates
-   * `/backup-source`, which may or may not hold it.
+   * (`{projectId}/project-src.tar.gz`) AND the repo a published pod restores
+   * (`{projectId}/repo.git.tar.gz`), before the publish rolls its revision
+   * (SHO-736 §A). Without it the archive is only as new as the editing runtime's
+   * last suspend, which is how several revisions booted hours-old code.
+   * `failed` is a runtime that holds the project and could not write it;
+   * `unreachable` is a host that did not answer or predates `/backup-source`,
+   * which may or may not hold it. `repos` reports the repo half per runtime,
+   * including the sha it was written at — the stamp the published pod verifies.
    */
-  async backupProjectSource(projectId: string): Promise<{
+  async backupProjectSource(
+    projectId: string,
+    opts: { publishedTag?: string } = {},
+  ): Promise<{
     saved: string[]
     failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
     unreachable: Array<{ hostId: string; reason: string }>
+    repos: Array<{ hostId: string; runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }>
   }> {
     const hosts = await this.liveHostsShared()
     const saved: string[] = []
     const failed: Array<{ hostId: string; runtimeKey: string; reason: string }> = []
     const unreachable: Array<{ hostId: string; reason: string }> = []
+    const repos: Array<{ hostId: string; runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }> = []
     await Promise.all(
       hosts.map(async (h) => {
         try {
           const res = await this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/backup-source`, {
             method: 'POST',
             headers: this.agentHeaders(),
-            body: JSON.stringify({ projectId }),
+            body: JSON.stringify({ projectId, ...(opts.publishedTag ? { publishedTag: opts.publishedTag } : {}) }),
             signal: AbortSignal.timeout(10 * 60_000),
           })
           const body = (await res.json().catch(() => ({}))) as {
             hostId?: string
             saved?: string[]
             failed?: Array<{ runtimeKey: string; reason: string }>
+            repos?: Array<{ runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }>
             error?: string
           }
           const hostId = body.hostId ?? h.hostId
@@ -2439,12 +2448,13 @@ export class MetalWarmPoolController {
           }
           saved.push(...(body.saved ?? []))
           for (const f of body.failed ?? []) failed.push({ hostId, ...f })
+          for (const r of body.repos ?? []) repos.push({ hostId, ...r })
         } catch (err) {
           unreachable.push({ hostId: h.hostId, reason: (err as any)?.message ?? String(err) })
         }
       }),
     )
-    return { saved, failed, unreachable }
+    return { saved, failed, unreachable, repos }
   }
 
   /**
@@ -2600,7 +2610,7 @@ export class MetalWarmPoolController {
   async getMetalPublishedUrl(
     projectId: string,
     subdomain: string,
-    opts?: { alwaysOn?: boolean },
+    opts?: { alwaysOn?: boolean; commitSha?: string },
   ): Promise<{ url: string; hostId?: string; region?: string }> {
     const key = publishedRuntimeKey(projectId)
     const url = await this.resolveRuntime(key, () => this.publishedEnvBuilder(projectId, subdomain, opts))
@@ -2966,7 +2976,7 @@ export async function listMetalProjects() {
 export async function getMetalPublishedUrl(
   projectId: string,
   subdomain: string,
-  opts?: { alwaysOn?: boolean },
+  opts?: { alwaysOn?: boolean; commitSha?: string },
 ) {
   return getMetalWarmPoolController().getMetalPublishedUrl(projectId, subdomain, opts)
 }

@@ -152,9 +152,17 @@ export {
   normalizeKeepPaths,
   repoExistsInStore,
   repoStoreConfigFromEnv,
+  publishedSourceStampKey,
+  readPublishedSourceStamp,
   type AdoptRepoResult,
   type RepoStoreConfig,
 } from './repo-store'
+
+export {
+  buildPublishedRepo,
+  type BuildPublishedRepoInput,
+  type BuildPublishedRepoResult,
+} from './published-repo'
 
 export {
   gatherCommitMeta,

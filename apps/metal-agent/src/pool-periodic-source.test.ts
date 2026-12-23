@@ -31,6 +31,15 @@ class TestPool extends MetalWarmPool {
     return new TextEncoder().encode(`export-${n}`)
   }
 
+  /** No guest repo to export: these tests are about the source archive + the reported repo state. */
+  protected override async fetchRepoExport() {
+    return null
+  }
+
+  protected override async guestHasRepoBundles() {
+    return false
+  }
+
   constructor(...args: ConstructorParameters<typeof MetalWarmPool>) {
     super(...args)
     ;(this as any).storeSource = async (a: AssignedVm, bytes: Uint8Array) => {
@@ -157,7 +166,7 @@ describe('KeyedMutex', () => {
   })
 })
 
-describe('backupSourceNow (publish writes the source a published VM boots from)', () => {
+describe('backupSourceNow (publish writes the source a published pod boots from)', () => {
   let dir: string
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'metal-backup-now-'))
@@ -168,10 +177,16 @@ describe('backupSourceNow (publish writes the source a published VM boots from)'
 
   test('writes the backup from the bare project runtime that holds it', async () => {
     const pool = makePool(dir, 0)
-    pool.seed('p1', {})
+    // A plain runtime's own `.git` IS the project root: the durable repo it
+    // already writes is what the pod restores, so there is nothing to rebuild.
+    pool.seed('p1', { repoHeadSha: 'aaa111', repoExportedHeadSha: 'aaa111' })
     pool.seed('other', {})
 
-    expect(await pool.backupSourceNow('p1')).toEqual({ saved: ['p1'], failed: [] })
+    expect(await pool.backupSourceNow('p1')).toEqual({
+      saved: ['p1'],
+      failed: [],
+      repos: [{ runtimeKey: 'p1', written: true, etag: null, sha: 'aaa111' }],
+    })
     expect(pool.stored.map((s) => s.projectId)).toEqual(['p1'])
   })
 
@@ -183,10 +198,57 @@ describe('backupSourceNow (publish writes the source a published VM boots from)'
       saves.push(vm.projectId)
       return []
     }
+    ;(pool as any).savePublishedSourceRepo = async () => ({ written: true, etag: '"r1"', sha: 'sha-1' })
 
-    expect(await pool.backupSourceNow('p1')).toEqual({ saved: ['ws:proj:p1'], failed: [] })
+    expect(await pool.backupSourceNow('p1')).toEqual({
+      saved: ['ws:proj:p1'],
+      failed: [],
+      repos: [{ runtimeKey: 'ws:proj:p1', written: true, etag: '"r1"', sha: 'sha-1' }],
+    })
     expect(saves).toEqual(['ws:proj:p1'])
     expect(a.lastPeriodicSourceBackupAt).toBeGreaterThan(0)
+  })
+
+  test('a workspace runtime writes BOTH the member archive and the published repo, at the published tag', async () => {
+    // The archive and the repo are two separate objects a published pod can
+    // restore; a publish that refreshed only one of them still boots stale code
+    // on the other path (SHO-736 §A).
+    const pool = makePool(dir, 0)
+    pool.seed('ws:proj:p1', {})
+    const saves: string[] = []
+    const tags: string[] = []
+    ;(pool as any).saveWorkspaceMembersToStore = async (vm: AssignedVm) => {
+      saves.push(vm.projectId)
+      return []
+    }
+    ;(pool as any).savePublishedSourceRepo = async (_vm: AssignedVm, projectId: string, tag: string) => {
+      tags.push(`${projectId}@${tag}`)
+      return { written: true, etag: '"r2"', sha: 'deadbeef' }
+    }
+
+    const out = await pool.backupSourceNow('p1', { publishedTag: 'published/my-site' })
+
+    expect(saves).toEqual(['ws:proj:p1'])
+    expect(tags).toEqual(['p1@published/my-site'])
+    expect(out.repos).toEqual([{ runtimeKey: 'ws:proj:p1', written: true, etag: '"r2"', sha: 'deadbeef' }])
+  })
+
+  test('reports a repo the host could not write, so the publish can refuse', async () => {
+    const pool = makePool(dir, 0)
+    pool.seed('ws:proj:p1', {})
+    ;(pool as any).saveWorkspaceMembersToStore = async () => []
+    ;(pool as any).savePublishedSourceRepo = async () => ({
+      written: false,
+      etag: null,
+      sha: null,
+      reason: '/pool/export-published-repo failed (500): ENOSPC',
+    })
+
+    const out = await pool.backupSourceNow('p1', { publishedTag: 'published/my-site' })
+    expect(out.saved).toEqual(['ws:proj:p1'])
+    expect(out.repos).toEqual([
+      { runtimeKey: 'ws:proj:p1', written: false, etag: null, sha: null, reason: '/pool/export-published-repo failed (500): ENOSPC' },
+    ])
   })
 
   test("reports the project's own member failure, ignoring a sibling member's", async () => {
@@ -200,10 +262,11 @@ describe('backupSourceNow (publish writes the source a published VM boots from)'
     expect(await pool.backupSourceNow('p1')).toEqual({
       saved: [],
       failed: [{ runtimeKey: 'ws:proj:p1', reason: 'not promoted (conflict)' }],
+      repos: [],
     })
   })
 
-  test('a quarantined write is a failure: the published VM would boot the old archive', async () => {
+  test('a quarantined write is a failure: the published pod would boot the old archive', async () => {
     const pool = makePool(dir, 0)
     pool.seed('p1', {})
     ;(pool as any).storeSource = async () => 'quarantined'
@@ -211,6 +274,7 @@ describe('backupSourceNow (publish writes the source a published VM boots from)'
     expect(await pool.backupSourceNow('p1')).toEqual({
       saved: [],
       failed: [{ runtimeKey: 'p1', reason: 'source quarantined' }],
+      repos: [],
     })
   })
 
@@ -223,6 +287,7 @@ describe('backupSourceNow (publish writes the source a published VM boots from)'
     const out = await pool.backupSourceNow('p1')
     expect(out.saved).toEqual([])
     expect(out.failed[0]?.runtimeKey).toBe('p1')
+    expect(out.repos).toEqual([])
     expect(pool.exports).toEqual([])
     release()
     await held
@@ -232,7 +297,7 @@ describe('backupSourceNow (publish writes the source a published VM boots from)'
     const pool = makePool(dir, 0)
     pool.seed('published:p1', {})
 
-    expect(await pool.backupSourceNow('p1')).toEqual({ saved: [], failed: [] })
+    expect(await pool.backupSourceNow('p1')).toEqual({ saved: [], failed: [], repos: [] })
     expect(pool.exports).toEqual([])
   })
 })

@@ -83,6 +83,43 @@ function repoKey(projectId: string): string {
   return `${projectId}/repo.git.tar.gz`
 }
 
+/**
+ * The commit the source under `<projectId>/` was written from (SHO-736).
+ *
+ * A repo can prove itself (`HEAD`), an archive cannot — and an archive that is
+ * hours old is exactly how several revisions served pre-fix code. The publish
+ * writes this next to the source it just wrote and stamps the same sha on the
+ * pod as `SHOGO_PUBLISHED_COMMIT_SHA`, so a pod that hydrates from the archive
+ * can tell whether it got this publish's source or an older one.
+ */
+export function publishedSourceStampKey(projectId: string): string {
+  return `${projectId}/project-src.sha`
+}
+
+/**
+ * Read the published source's stamp. Returns null when the object is absent
+ * (a source written by an API that predates the stamp) and throws when it is
+ * there but unreadable — an unreadable stamp must not look like "no stamp",
+ * or a pod would warn and serve the source it cannot verify.
+ */
+export async function readPublishedSourceStamp(cfg: RepoStoreConfig): Promise<string | null> {
+  const client = makeClient(cfg)
+  let res: { Body?: unknown }
+  try {
+    res = await client.send(new GetObjectCommand({ Bucket: cfg.bucket, Key: publishedSourceStampKey(cfg.projectId) }))
+  } catch (err: any) {
+    if (isS3NotFound(err)) return null
+    throw err
+  }
+  if (!res.Body) throw new Error('published source stamp has an empty body')
+  const chunks: Buffer[] = []
+  for await (const chunk of res.Body as AsyncIterable<Buffer | string>) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  const sha = Buffer.concat(chunks).toString('utf8').trim()
+  return sha || null
+}
+
 function repoManifestKey(projectId: string): string {
   return `${projectId}/${REPO_MANIFEST_NAME}`
 }
