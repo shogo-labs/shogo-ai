@@ -17,6 +17,8 @@ type Refresh = Awaited<ReturnType<MetalBackend['refreshPublished']>>
 
 function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
   const calls: string[] = []
+  /** Options the published runtime was booted with — i.e. what the pod is stamped with. */
+  const bootOpts: Array<{ alwaysOn?: boolean; commitSha?: string } | undefined> = []
   const backend: MetalBackend = {
     async getMetalProjectUrl(id) { return `http://metal/${id}` },
     async getProjectStatus() { return { exists: true, ready: true, replicas: 1 } },
@@ -25,8 +27,9 @@ function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
     async resizeProject() { return [] },
     async resizeWorkspaceRuntime() { return [] },
     async listProjects() { return [] },
-    async getMetalPublishedUrl(id, subdomain) {
+    async getMetalPublishedUrl(id, subdomain, bootOptsArg) {
       calls.push(`boot:${id}`)
+      bootOpts.push(bootOptsArg)
       return { url: `http://metal/published/${subdomain}` }
     },
     async destroyPublished() {},
@@ -54,7 +57,7 @@ function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
       return true
     },
   }
-  return { calls, kvStore, routeWrites, substrate: new MetalSubstrate(backend, kv) }
+  return { calls, bootOpts, kvStore, routeWrites, substrate: new MetalSubstrate(backend, kv) }
 }
 
 describe('MetalSubstrate.publish boots the code being published', () => {
@@ -93,6 +96,27 @@ describe('MetalSubstrate.publish boots the code being published', () => {
     })
     await substrate.publish('p1', { subdomain: 'funnels', serverBacked: true })
     expect(calls).toEqual(['backup:p1', 'refresh:p1', 'boot:p1'])
+  })
+
+  /**
+   * SHO-736 §A: the publish route now writes the source itself — it has to, to
+   * stamp it and read it back before the roll. The substrate must not pack the
+   * same repo a second time (a metal-edited project would export its whole tree
+   * twice per publish), and must still retire the running VM.
+   */
+  it('does not re-export the source when the publish already wrote and verified it', async () => {
+    const { calls, bootOpts, substrate } = harness()
+    await substrate.publish('p1', { subdomain: 'funnels', serverBacked: true, sourceSha: 'a'.repeat(40) })
+    expect(calls).toEqual(['refresh:p1', 'boot:p1'])
+    // ...but the sha it wrote is what the pod is stamped with, so the pod can
+    // prove it hydrated this source rather than an older copy (SHO-736 §C).
+    expect(bootOpts).toEqual([{ alwaysOn: undefined, commitSha: 'a'.repeat(40) }])
+  })
+
+  it('stamps no commit when nothing wrote a source (an older caller)', async () => {
+    const { bootOpts, substrate } = harness()
+    await substrate.publish('p1', { subdomain: 'funnels', serverBacked: true })
+    expect(bootOpts).toEqual([{ alwaysOn: undefined }])
   })
 
   it('a static publish touches neither the source backup nor the published VM', async () => {
