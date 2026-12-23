@@ -65,6 +65,7 @@ import {
   type SnapshotStore,
 } from './snapshot-store'
 import {
+  describePublishedSourceArchive,
   describeWorkspaceArchive,
   uploadWorkspaceArchiveGuarded,
   type BackupWriteOutcome,
@@ -85,13 +86,17 @@ import {
   type DataWriteOutcome,
 } from './project-data-archive'
 import {
+  copyRepoArchive,
   describeRepoArchive,
   describeRepoBundles,
   fetchRepoManifest,
   preserveRepoArchive,
   preserveRepoManifest,
+  publishedSourceArchiveKey,
+  publishedSourceRepoKey,
   REPO_BUNDLE_GRACE_MS,
   REPO_MAX_BYTES,
+  repoArchiveKey,
   repoBodySha256,
   repoBodySize,
   statRepoArchive,
@@ -1856,6 +1861,17 @@ function publishedSubdomainFromEnv(env: Record<string, string>): string | undefi
   const published = env.SHOGO_PUBLISHED_MODE === 'true' || env.SHOGO_PUBLISHED_MODE === '1'
   const subdomain = env.PUBLISHED_SUBDOMAIN
   return published && subdomain ? subdomain : undefined
+}
+
+/**
+ * The published environment a microVM serves (`production` / `staging`), or null
+ * for an ordinary runtime and for a published one rolled by an API that predates
+ * per-environment source (SHO-737 §A).
+ */
+export function publishedEnvironmentFromEnv(env: Record<string, string>): string | null {
+  const published = env.SHOGO_PUBLISHED_MODE === 'true' || env.SHOGO_PUBLISHED_MODE === '1'
+  if (!published) return null
+  return (env.PUBLISHED_ENVIRONMENT ?? '').trim() || null
 }
 
 /**
@@ -3920,7 +3936,7 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     env: Record<string, string>,
   ): Promise<{ hydrated: boolean; parentEtag?: string; lastModified?: number | null }> {
-    const ref = await this.sourceRef(projectId)
+    const ref = await this.sourceRef(projectId, publishedEnvironmentFromEnv(env))
     if (!ref) {
       console.log(`[pool] no durable backup for ${projectId} — cold start keeps template`)
       return { hydrated: false }
@@ -3935,8 +3951,13 @@ export class MetalWarmPool {
   /**
    * Describe the durable source backup without downloading it. A `protected`
    * seam so tests can supply a canned reference without touching S3.
+   *
+   * `environment` is set only for a published microVM: its source belongs to one
+   * published environment (SHO-737 §C), never to whichever environment published
+   * last.
    */
-  protected sourceRef(projectId: string): Promise<ArchiveRef | null> {
+  protected sourceRef(projectId: string, environment?: string | null): Promise<ArchiveRef | null> {
+    if (environment) return describePublishedSourceArchive(projectId, environment, this.cfg, PRESIGN_TTL_SEC)
     return describeWorkspaceArchive(projectId, this.cfg, PRESIGN_TTL_SEC)
   }
 
@@ -4870,7 +4891,13 @@ export class MetalWarmPool {
   protected uploadRepoGuarded(
     projectId: string,
     bytes: RepoBody,
-    opts: { lineage: RepoLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
+    opts: {
+      lineage: RepoLineage
+      preserveOnRefusal?: boolean
+      quarantine?: QuarantineBookkeeping
+      /** Defaults to the editing runtime's durable repo key (see `uploadRepoArchiveGuarded`). */
+      key?: string
+    },
   ): Promise<RepoWriteOutcome> {
     return uploadRepoArchiveGuarded(projectId, bytes, opts, this.cfg)
   }
@@ -5292,8 +5319,10 @@ export class MetalWarmPool {
   }
 
   /**
-   * Write the repo a PUBLISHED pod restores: `<projectId>/repo.git.tar.gz`,
-   * project-rooted and tagged `published/<subdomain>` (SHO-736 §B).
+   * Write the repo a PUBLISHED pod of `environment` restores:
+   * `<projectId>/published/<environment>/repo.git.tar.gz`, project-rooted and
+   * tagged `published/<subdomain>` (SHO-736 §B, keyed per environment by SHO-737
+   * §A).
    *
    * The guest's own `.git` cannot be used as-is. A metal runtime is a merged
    * root — the project lives at `<root>/<projectId>/` and the one `.git` there is
@@ -5302,7 +5331,10 @@ export class MetalWarmPool {
    * That is why a metal-edited publish used to fall back to a source archive
    * nothing refreshed. So the guest builds a project-rooted single-commit repo of
    * the project's tree at the published tag (`/pool/export-published-repo`) and
-   * this uploads it under the key the pod reads.
+   * this uploads it under the key the pod of THAT environment reads.
+   *
+   * The environment is not optional here: without it the write would land on the
+   * editing runtime's own durable repo and on every other environment's source.
    *
    * The commit it returns is the sha the publish stamps on the pod
    * (`SHOGO_PUBLISHED_COMMIT_SHA`), so the pod can prove what it restored.
@@ -5311,7 +5343,12 @@ export class MetalWarmPool {
     a: AssignedVm,
     projectId: string,
     tag: string,
+    environment: string | null,
   ): Promise<{ written: boolean; etag: string | null; sha: string | null; reason?: string }> {
+    if (!environment) {
+      return { written: false, etag: null, sha: null, reason: 'the publish named no environment' }
+    }
+    const key = publishedSourceRepoKey(projectId, environment)
     const dir = a.projectId.startsWith('ws:') ? `/app/workspace/${projectId}` : undefined
     let exported: { bytes: RepoBody; sha: string; dispose: () => void } | null
     try {
@@ -5321,16 +5358,17 @@ export class MetalWarmPool {
     }
     if (!exported) return { written: false, etag: null, sha: null, reason: 'the guest exported no published source' }
     try {
-      // The published-source key is written by every publish of this project, so
-      // the lineage is the object it replaces (or a create when there is none).
-      const current = await statRepoTarball(projectId, this.cfg).catch(() => null)
+      // The published-source key is written by every publish of this environment,
+      // so the lineage is the object it replaces (or a create when there is none).
+      const current = await statRepoTarball(projectId, this.cfg, key).catch(() => null)
       const outcome = await this.uploadRepoGuarded(projectId, exported.bytes, {
         lineage: current?.etag ? { kind: 'descends', etag: current.etag } : { kind: 'create-only' },
+        key,
       })
       if (outcome.status === 'written' || outcome.status === 'created') {
         console.log(
-          `[pool] wrote the published source repo for ${projectId} at ${exported.sha.slice(0, 12)} ` +
-            `(${repoBodySize(exported.bytes)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
+          `[pool] wrote the published source repo for ${projectId}/${environment} at ${exported.sha.slice(0, 12)} ` +
+            `(${repoBodySize(exported.bytes)} bytes, ${outcome.status}, key=${key}, etag=${outcome.etag ?? 'none'})`,
         )
         return { written: true, etag: outcome.etag ?? null, sha: exported.sha }
       }
@@ -7217,7 +7255,7 @@ export class MetalWarmPool {
    */
   async backupSourceNow(
     projectId: string,
-    opts: { publishedTag?: string } = {},
+    opts: { publishedTag?: string; environment?: string } = {},
   ): Promise<{
     saved: string[]
     failed: Array<{ runtimeKey: string; reason: string }>
@@ -7227,6 +7265,7 @@ export class MetalWarmPool {
     const failed: Array<{ runtimeKey: string; reason: string }> = []
     const repos: Array<{ runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }> = []
     const tag = opts.publishedTag ?? ''
+    const environment = opts.environment ?? null
     for (const runtimeKey of await this.memberHolders(projectId)) {
       if (publishedSourceId(runtimeKey)) continue
       if (this.suspendFlight.has(runtimeKey) || this.recycleFlight.has(runtimeKey)) {
@@ -7253,8 +7292,8 @@ export class MetalWarmPool {
         // own `.git` IS the project root, so its durable repo is already the right
         // shape and `saveRepoToStore` writes it under the key the pod reads.
         const repo = runtimeKey.startsWith('ws:')
-          ? await this.savePublishedSourceRepo(a, projectId, tag)
-          : await this.saveProjectRootedRepo(a)
+          ? await this.savePublishedSourceRepo(a, projectId, tag, environment)
+          : await this.saveProjectRootedRepo(a, environment)
         repos.push({ runtimeKey, ...repo })
         a.lastPeriodicSourceBackupAt = Date.now()
         saved.push(runtimeKey)
@@ -7268,10 +7307,13 @@ export class MetalWarmPool {
   /**
    * A non-workspace runtime's `.git` is the project root, so the durable repo it
    * already writes is what a published pod restores — no rebuild needed. This
-   * just reports whether that write landed, with the sha it wrote.
+   * just reports whether that write landed, with the sha it wrote, and copies it
+   * into the publishing environment's prefix (SHO-737 §A) so that prefix — not
+   * the editing runtime's own repo — is what that environment's pod boots.
    */
   private async saveProjectRootedRepo(
     a: AssignedVm,
+    environment: string | null,
   ): Promise<{ written: boolean; etag: string | null; sha: string | null; reason?: string }> {
     const wrote = await this.saveRepoToStore(a)
     // `false` also means "unchanged": the durable repo already holds this HEAD,
@@ -7281,7 +7323,20 @@ export class MetalWarmPool {
     if (!wrote && !current) {
       return { written: false, etag: a.repoParentEtag ?? null, sha, reason: 'the durable repo does not hold this HEAD' }
     }
+    if (!environment) {
+      return { written: false, etag: null, sha, reason: 'the publish named no environment' }
+    }
+    try {
+      await this.copyRepoToKey(repoArchiveKey(a.projectId), publishedSourceRepoKey(a.projectId, environment))
+    } catch (err: any) {
+      return { written: false, etag: null, sha, reason: err?.message ?? String(err) }
+    }
     return { written: true, etag: a.repoParentEtag ?? null, sha }
+  }
+
+  /** Server-side copy of one repo archive; a `protected` seam so tests can watch it. */
+  protected copyRepoToKey(fromKey: string, toKey: string): Promise<void> {
+    return copyRepoArchive(fromKey, toKey, this.cfg)
   }
 
   /** Exponential backoff for a failing guest, capped at 30 minutes. */

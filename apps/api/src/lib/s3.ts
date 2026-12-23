@@ -23,6 +23,7 @@ import {
   ListObjectsV2Command,
   HeadObjectCommand,
   DeleteObjectCommand,
+  CopyObjectCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
@@ -559,6 +560,25 @@ export async function writeTextToS3(
     Body: content,
     ContentType: contentType,
   }))
+}
+
+/**
+ * Copy one object to another key inside the same bucket, server-side.
+ *
+ * Used by the publish to give a published ENVIRONMENT its own copy of the source
+ * archive the editing runtime just wrote (SHO-737 §C): the bytes are already
+ * there, so copying them is cheap and cannot diverge from what was verified.
+ */
+export async function copyS3Object(fromKey: string, toKey: string, bucket?: string): Promise<void> {
+  const client = getS3Client()
+  const effectiveBucket = bucket || getS3Bucket()
+  await client.send(
+    new CopyObjectCommand({
+      Bucket: effectiveBucket,
+      CopySource: `${effectiveBucket}/${encodeURIComponent(fromKey).replace(/%2F/g, '/')}`,
+      Key: toKey,
+    }),
+  )
 }
 
 /** One object from a listing, as every caller of the `list*` helpers sees it. */

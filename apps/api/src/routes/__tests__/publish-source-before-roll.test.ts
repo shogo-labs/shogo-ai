@@ -170,12 +170,16 @@ mock.module('../../lib/substrate/router', () => ({
  * controller. `ORDER` is the assertion again: the host must write the source
  * BEFORE the revision rolls, and the publish must refuse when it could not.
  */
-const backupCalls: Array<{ projectId: string; publishedTag?: string }> = []
+const backupCalls: Array<{ projectId: string; publishedTag?: string; environment?: string }> = []
 let backupResult: (projectId: string) => Promise<any>
 mock.module('../../lib/metal-warm-pool-controller', () => ({
   getMetalWarmPoolController: () => ({
     backupProjectSource: async (projectId: string, opts: any = {}) => {
-      backupCalls.push({ projectId, ...(opts.publishedTag ? { publishedTag: opts.publishedTag } : {}) })
+      backupCalls.push({
+        projectId,
+        ...(opts.publishedTag ? { publishedTag: opts.publishedTag } : {}),
+        ...(opts.environment ? { environment: opts.environment } : {}),
+      })
       ORDER.push('backup')
       return backupResult(projectId)
     },
@@ -393,7 +397,11 @@ describe('a metal-edited publish writes its source before the revision rolls (SH
     expect(ORDER.indexOf('backup')).toBeGreaterThan(ORDER.indexOf('tag'))
     expect(ORDER.indexOf('roll')).toBeGreaterThan(ORDER.indexOf('backup'))
 
-    expect(backupCalls).toEqual([{ projectId: 'p1', publishedTag: 'published/learn-shogo' }])
+    // The host writes the source under the ENVIRONMENT the publish rolls, so a
+    // staging publish cannot overwrite the source production boots (SHO-737 §A).
+    expect(backupCalls).toEqual([
+      { projectId: 'p1', publishedTag: 'published/learn-shogo', environment: 'production' },
+    ])
   })
 
   it('stamps the source sha the host wrote on the substrate, not the editing commit', async () => {

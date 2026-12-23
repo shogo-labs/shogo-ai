@@ -3,8 +3,9 @@
 /**
  * The source a publish ships, proven before the revision rolls (SHO-736).
  *
- * A published pod restores the project's source from `<projectId>/repo.git.tar.gz`
- * (or, when it cannot, from `<projectId>/project-src.tar.gz`) and checks out the
+ * A published pod restores the source of ITS OWN environment — the repo under
+ * `<projectId>/published/<environment>/repo.git.tar.gz` (or, when it cannot,
+ * that environment's `project-src.tar.gz`) — and checks out the
  * `published/<subdomain>` tag. Both objects are written by the runtime that holds
  * the project, which is NOT always able to write them: a metal guest has no S3
  * credentials, so its `git-flush` can neither persist the repo nor snapshot the
@@ -20,8 +21,11 @@
  * caller can act on.
  */
 
-import { writeTextToS3, readTextFromS3 } from '../s3'
-import { publishedSourceStampKey } from '@shogo/shared-runtime/repo-store'
+import { writeTextToS3, readTextFromS3, copyS3Object } from '../s3'
+import {
+  publishedSourceArchiveKey,
+  publishedSourceStampKey,
+} from '@shogo/shared-runtime/repo-store'
 
 /**
  * The publish could not make the published runtime boot the code being
@@ -44,6 +48,12 @@ export interface PublishedSourceRepoWrite {
 
 export interface PreparePublishedSourceInput {
   projectId: string
+  /**
+   * The published environment this publish rolls. Every object it writes lives
+   * under that environment's prefix, so publishing staging cannot overwrite the
+   * source production boots (SHO-737 §A).
+   */
+  environment: 'production' | 'staging'
   /** The commit this publish tagged; what the deployment row will name. */
   commitSha: string | null
   /** The substrate hosting the EDITING runtime — the only one that can write. */
@@ -56,7 +66,12 @@ export interface PreparePublishedSourceInput {
    * Write the source from the editing runtime and report the repo it wrote.
    * Injected for tests; production resolves the metal controller / knative pod.
    */
-  writeSource?: (input: { projectId: string; publishedTag: string; editingSubstrate: 'metal' | 'knative' }) => Promise<{
+  writeSource?: (input: {
+    projectId: string
+    publishedTag: string
+    environment: 'production' | 'staging'
+    editingSubstrate: 'metal' | 'knative'
+  }) => Promise<{
     repos: PublishedSourceRepoWrite[]
     failed: Array<{ runtimeKey: string; reason: string }>
   }>
@@ -67,6 +82,16 @@ export interface PreparePublishedSourceInput {
   stamp?: {
     write(key: string, sha: string): Promise<void>
     read(key: string): Promise<string | null>
+  }
+  /**
+   * Give the environment its own copy of the source archive (SHO-737 §C). The
+   * published pod's S3 fallback and the metal published microVM's boot source
+   * both read it, so it must be this environment's source and not whichever
+   * environment published last. Injected for tests; production copies the
+   * archive the write above just refreshed.
+   */
+  archive?: {
+    copy(fromKey: string, toKey: string): Promise<void>
   }
 }
 
@@ -79,11 +104,13 @@ export interface PreparePublishedSourceResult {
   sourceSha: string | null
   /** Where the stamp landed, for the publish log. */
   stampKey: string
+  /** Where the environment's archive fallback landed, for the publish log. */
+  archiveKey: string
 }
 
 /** The stamp the pod reads back, and the publish verifies, lives next to the source. */
-export function publishedSourceStampObjectKey(projectId: string): string {
-  return publishedSourceStampKey(projectId)
+export function publishedSourceStampObjectKey(projectId: string, environment: string): string {
+  return publishedSourceStampKey(projectId, environment)
 }
 
 /**
@@ -96,12 +123,13 @@ export function publishedSourceStampObjectKey(projectId: string): string {
 export async function preparePublishedSource(
   input: PreparePublishedSourceInput,
 ): Promise<PreparePublishedSourceResult> {
-  const { projectId, commitSha, editingSubstrate, publishedTag, serverBacked } = input
-  const stampKey = publishedSourceStampObjectKey(projectId)
+  const { projectId, commitSha, editingSubstrate, publishedTag, serverBacked, environment } = input
+  const stampKey = publishedSourceStampObjectKey(projectId, environment)
+  const archiveKey = publishedSourceArchiveKey(projectId, environment)
 
   // A static app is served from the publish bucket: no runtime boots this source,
   // so there is nothing to write or verify.
-  if (!serverBacked) return { sourceSha: null, stampKey }
+  if (!serverBacked) return { sourceSha: null, stampKey, archiveKey }
 
   // A server-backed app boots its source, so a publish that cannot name it cannot
   // be pinned to one — refuse rather than roll a revision that guesses.
@@ -113,7 +141,12 @@ export async function preparePublishedSource(
 
   const write: NonNullable<PreparePublishedSourceInput['writeSource']> =
     input.writeSource ??
-    (async (args: { projectId: string; publishedTag: string; editingSubstrate: 'metal' | 'knative' }) => {
+    (async (args: {
+      projectId: string
+      publishedTag: string
+      environment: 'production' | 'staging'
+      editingSubstrate: 'metal' | 'knative'
+    }) => {
       if (args.editingSubstrate !== 'metal') {
         // A Knative pod writes the repo AND the archive itself inside
         // `/agent/git-flush`, with its own S3 credentials — the flush the caller
@@ -123,6 +156,7 @@ export async function preparePublishedSource(
       const { getMetalWarmPoolController } = await import('../metal-warm-pool-controller')
       const backup = await getMetalWarmPoolController().backupProjectSource(args.projectId, {
         publishedTag: args.publishedTag,
+        environment: args.environment,
       })
       return {
         repos: backup.repos.map((r) => ({ written: r.written, sha: r.sha, reason: r.reason })),
@@ -130,7 +164,7 @@ export async function preparePublishedSource(
       }
     })
 
-  const written = await write({ projectId, publishedTag, editingSubstrate })
+  const written = await write({ projectId, publishedTag, environment, editingSubstrate })
   if (written.failed.length) {
     const why = written.failed.map((f) => `${f.runtimeKey}: ${f.reason}`).join('; ')
     throw new PublishedSourceStaleError(`Could not save the project's current source before publishing (${why})`)
@@ -161,9 +195,35 @@ export async function preparePublishedSource(
     )
   }
 
+  // The environment gets its OWN copy of the archive the write above refreshed
+  // (SHO-737 §C). The published pod's S3 fallback and the metal published
+  // microVM's boot source both read it; left on the legacy per-project key, a
+  // staging publish would make it production's fallback source again.
+  const bucket = process.env.S3_WORKSPACES_BUCKET
+  const archive =
+    input.archive ??
+    (bucket
+      ? {
+          copy: (fromKey: string, toKey: string) => copyS3Object(fromKey, toKey, bucket),
+        }
+      : null)
+  if (archive) {
+    try {
+      await archive.copy(`${projectId}/project-src.tar.gz`, archiveKey)
+    } catch (err: any) {
+      throw new PublishedSourceStaleError(
+        `Could not give the ${environment} environment its own copy of the published source archive ` +
+          `(${err?.message ?? err}); refusing to roll a revision whose fallback would be another environment's source`,
+      )
+    }
+  } else {
+    console.warn(
+      `[Publish] ${projectId}: S3_WORKSPACES_BUCKET is unset — cannot write the ${environment} source archive`,
+    )
+  }
+
   // The stamp is what a pod that falls back to the archive verifies, and what
   // this publish reads back to prove the write landed where the pod looks.
-  const bucket = process.env.S3_WORKSPACES_BUCKET
   const stamp =
     input.stamp ??
     (bucket
@@ -176,7 +236,7 @@ export async function preparePublishedSource(
     // Without the workspace bucket the pod cannot restore a repo at all; that is
     // a configuration problem, not a stale source, and the caller logs it.
     console.warn(`[Publish] ${projectId}: S3_WORKSPACES_BUCKET is unset — cannot stamp the published source`)
-    return { sourceSha, stampKey }
+    return { sourceSha, stampKey, archiveKey }
   }
   await stamp.write(stampKey, sourceSha)
   const readBack = ((await stamp.read(stampKey).catch(() => '')) ?? '').trim()
@@ -185,5 +245,5 @@ export async function preparePublishedSource(
       `The published source stamp for ${projectId} reads back as ${readBack.slice(0, 12) || 'nothing'} instead of ${sourceSha.slice(0, 12)}; refusing to roll a revision that cannot verify its source`,
     )
   }
-  return { sourceSha, stampKey }
+  return { sourceSha, stampKey, archiveKey }
 }

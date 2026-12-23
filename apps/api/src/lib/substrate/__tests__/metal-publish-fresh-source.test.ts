@@ -19,6 +19,8 @@ function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
   const calls: string[] = []
   /** Options the published runtime was booted with — i.e. what the pod is stamped with. */
   const bootOpts: Array<{ alwaysOn?: boolean; commitSha?: string } | undefined> = []
+  /** Options the host's source write was asked for — which environment it belongs to. */
+  const backupOpts: Array<{ publishedTag?: string; environment?: 'production' | 'staging' } | undefined> = []
   const backend: MetalBackend = {
     async getMetalProjectUrl(id) { return `http://metal/${id}` },
     async getProjectStatus() { return { exists: true, ready: true, replicas: 1 } },
@@ -35,8 +37,9 @@ function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
     async destroyPublished() {},
     async getPublishedStatus() { return { exists: true, ready: true } },
     async setPublishedAlwaysOn() {},
-    async backupProjectSource(id) {
+    async backupProjectSource(id, backupOptsArg) {
       calls.push(`backup:${id}`)
+      backupOpts.push(backupOptsArg)
       return opts.backup ?? { saved: [`ws:proj:${id}`], failed: [], unreachable: [] }
     },
     async refreshPublished(id) {
@@ -57,15 +60,19 @@ function harness(opts: { backup?: Backup; refresh?: Refresh } = {}) {
       return true
     },
   }
-  return { calls, bootOpts, kvStore, routeWrites, substrate: new MetalSubstrate(backend, kv) }
+  return { calls, bootOpts, backupOpts, kvStore, routeWrites, substrate: new MetalSubstrate(backend, kv) }
 }
 
 describe('MetalSubstrate.publish boots the code being published', () => {
   it('writes the source backup, then retires the running published VM, then boots it', async () => {
-    const { calls, substrate } = harness()
+    const { calls, backupOpts, substrate } = harness()
     const res = await substrate.publish('p1', { subdomain: 'funnels', serverBacked: true })
     expect(res.serverBacked).toBe(true)
     expect(calls).toEqual(['backup:p1', 'refresh:p1', 'boot:p1'])
+    // This substrate keeps ONE published runtime per project and refuses
+    // `staging`, so the source it writes is production's — and it must say so,
+    // or the host has no prefix to write under (SHO-737 §A).
+    expect(backupOpts).toEqual([{ environment: 'production' }])
   })
 
   it('refuses when the running editing runtime could not write its source', async () => {

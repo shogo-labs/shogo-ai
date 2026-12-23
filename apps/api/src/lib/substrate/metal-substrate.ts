@@ -47,7 +47,7 @@ export interface MetalBackend {
   /** Write the project's source backup (what a published microVM boots from) from its running runtimes. */
   backupProjectSource(
     projectId: string,
-    opts?: { publishedTag?: string },
+    opts?: { publishedTag?: string; environment?: 'production' | 'staging' },
   ): Promise<{
     saved: string[]
     failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
@@ -194,7 +194,13 @@ export class MetalSubstrate implements ProjectSubstrate {
     //
     // `opts.sourceSha` means the publish route already wrote and verified the
     // source (SHO-736 §A) — re-exporting it here would pack the repo twice.
-    await this.prepareFreshPublishedSource(projectId, opts.sourceSha ? { sourcePrepared: true } : {})
+    await this.prepareFreshPublishedSource(projectId, {
+      ...(opts.sourceSha ? { sourcePrepared: true } : {}),
+      // This substrate refused `staging` above and keeps one published runtime
+      // per project, so the source it writes belongs to production — stated
+      // here rather than left to a default (SHO-737 §A/§C).
+      environment: 'production',
+    })
 
     // Server-backed: boot/refresh the always-on published microVM and flag the
     // edge to proxy `/api/*` to the API published endpoint (backend='metal').
@@ -218,10 +224,12 @@ export class MetalSubstrate implements ProjectSubstrate {
 
   private async prepareFreshPublishedSource(
     projectId: string,
-    opts: { sourcePrepared?: boolean } = {},
+    opts: { sourcePrepared?: boolean; environment?: 'production' | 'staging' } = {},
   ): Promise<void> {
     if (!opts.sourcePrepared) {
-      const backup = await this.backend.backupProjectSource(projectId)
+      const backup = await this.backend.backupProjectSource(projectId, {
+        ...(opts.environment ? { environment: opts.environment } : {}),
+      })
       if (backup.failed.length) {
         const why = backup.failed.map((f) => `${f.runtimeKey} on ${f.hostId}: ${f.reason}`).join('; ')
         throw new PublishedSourceStaleError(`Could not save the project's current source before publishing (${why})`)

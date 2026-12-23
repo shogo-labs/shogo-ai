@@ -1548,6 +1548,7 @@ async function configurePublishedService(
       try {
         prepared = await preparePublishedSource({
           projectId,
+          environment: environmentName,
           commitSha,
           editingSubstrate: editing.kind,
           publishedTag: `published/${subdomain}`,
@@ -1565,8 +1566,8 @@ async function configurePublishedService(
       sourceSha = prepared.sourceSha ?? undefined
       if (sourceSha) {
         console.log(
-          `[Publish] Published source for ${projectId} written by the ${editing.kind} editing runtime ` +
-            `at ${sourceSha.slice(0, 8)} (stamp ${prepared.stampKey})`,
+          `[Publish] Published source for ${projectId}/${environmentName} written by the ${editing.kind} editing runtime ` +
+            `at ${sourceSha.slice(0, 8)} (stamp ${prepared.stampKey}, archive ${prepared.archiveKey})`,
         )
       }
     }

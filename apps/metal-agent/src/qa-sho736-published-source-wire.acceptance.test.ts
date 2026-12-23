@@ -2,14 +2,17 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 /**
- * SHO-736 §B acceptance — the wire between the metal host and its guest, and the
- * key the bytes land under.
+ * SHO-736 §B / SHO-737 §A acceptance — the wire between the metal host and its
+ * guest, and the key the bytes land under.
  *
  * The card's invariant is one sentence: **the key the pod reads is the key the
- * publish wrote**. A published pod hydrates `<projectId>/repo.git.tar.gz` into
- * `WORKSPACE_DIR` and expects the project at the ROOT, so a metal-edited publish
- * has to upload a project-rooted repo under the PROJECT id — not under the
- * runtime key (`ws:proj:<id>`) the host uses for its own durable repo.
+ * publish wrote**. A published pod hydrates
+ * `<projectId>/published/<environment>/repo.git.tar.gz` into `WORKSPACE_DIR` and
+ * expects the project at the ROOT, so a metal-edited publish has to upload a
+ * project-rooted repo under the PROJECT id and the publishing ENVIRONMENT — not
+ * under the runtime key (`ws:proj:<id>`) the host uses for its own durable repo,
+ * and not under the project alone, where a staging publish would overwrite the
+ * source production boots.
  *
  * The unit tests either side of this seam stub the other side out: the pool test
  * stubs `savePublishedSourceRepo`, the shared-runtime test unpacks the tarball by
@@ -55,7 +58,7 @@ function guestRepo(dir: string): { sha: string; tarball: string } {
 }
 
 class TestPool extends MetalWarmPool {
-  uploads: Array<{ projectId: string; path: string }> = []
+  uploads: Array<{ projectId: string; key: string; path: string }> = []
 
   protected override async fetchRepoExport() {
     return null
@@ -66,10 +69,10 @@ class TestPool extends MetalWarmPool {
   }
 
   /** Capture what the host would have PUT: which object key, and which bytes. */
-  protected override async uploadRepoGuarded(projectId: string, bytes: any): Promise<any> {
+  protected override async uploadRepoGuarded(projectId: string, bytes: any, opts: any = {}): Promise<any> {
     const path = join((this as any).cfg.runDir, `uploaded-${this.uploads.length}.tar.gz`)
     await Bun.write(path, bytes)
-    this.uploads.push({ projectId, path })
+    this.uploads.push({ projectId, key: opts.key ?? `${projectId}/repo.git.tar.gz`, path })
     return { status: 'written', etag: '"uploaded-1"' }
   }
 
@@ -143,27 +146,57 @@ describe('SHO-736 §B: the repo a published pod restores', () => {
     return pool
   }
 
-  test('uploads the guest repo under the PROJECT key, at the published tag', async () => {
+  test('uploads the guest repo under the publishing ENVIRONMENT key, at the published tag', async () => {
     const pool = seededPool()
 
-    const out = await pool.backupSourceNow('p1', { publishedTag: TAG })
+    const out = await pool.backupSourceNow('p1', { publishedTag: TAG, environment: 'production' })
 
     expect(out.failed).toEqual([])
     // The guest is asked for the project's own subtree — not the merged root,
     // which would ship `<projectId>/…` paths and nest the app one dir down.
     expect(seen).toEqual([{ dir: '/app/workspace/p1', tag: TAG }])
-    // The key a published pod reads (`<projectId>/repo.git.tar.gz`), NOT the
-    // runtime key the host persists its own durable repo under.
-    expect(pool.uploads.map((u) => u.projectId)).toEqual(['p1'])
+    // The key a published pod of that environment reads, NOT the runtime key the
+    // host persists its own durable repo under, and NOT the project alone — that
+    // is what let a staging publish overwrite production's source (SHO-737).
+    expect(pool.uploads.map((u) => u.key)).toEqual(['p1/published/production/repo.git.tar.gz'])
     // The sha the publish stamps on the pod is the commit the guest created.
     expect(out.repos).toEqual([
       { runtimeKey: 'ws:proj:p1', written: true, etag: '"uploaded-1"', sha: repo.sha },
     ])
   })
 
+  test('publishing staging writes nothing outside staging, and production nothing outside production', async () => {
+    const pool = seededPool()
+
+    await pool.backupSourceNow('p1', { publishedTag: TAG, environment: 'staging' })
+    await pool.backupSourceNow('p1', { publishedTag: TAG, environment: 'production' })
+
+    // Two publishes, two prefixes, no shared object: whichever environment
+    // published last leaves the other one's source intact.
+    expect(pool.uploads.map((u) => u.key)).toEqual([
+      'p1/published/staging/repo.git.tar.gz',
+      'p1/published/production/repo.git.tar.gz',
+    ])
+    for (const upload of pool.uploads) {
+      const environment = upload.key.includes('/staging/') ? 'staging' : 'production'
+      expect(upload.key.startsWith(`p1/published/${environment}/`)).toBe(true)
+    }
+  })
+
+  test('a publish that names no environment writes nothing', async () => {
+    const pool = seededPool()
+
+    const out = await pool.backupSourceNow('p1', { publishedTag: TAG })
+
+    expect(out.repos).toEqual([
+      { runtimeKey: 'ws:proj:p1', written: false, etag: null, sha: null, reason: 'the publish named no environment' },
+    ])
+    expect(pool.uploads).toEqual([])
+  })
+
   test('what lands there restores the way the pod restores it', async () => {
     const pool = seededPool()
-    await pool.backupSourceNow('p1', { publishedTag: TAG })
+    await pool.backupSourceNow('p1', { publishedTag: TAG, environment: 'production' })
 
     // `restoreRepoFromStore` untars into WORKSPACE_DIR and resets to HEAD;
     // `initializePublished` then checks out the published pointer.
@@ -184,7 +217,7 @@ describe('SHO-736 §B: the repo a published pod restores', () => {
     mode = 'empty'
     const pool = seededPool()
 
-    const out = await pool.backupSourceNow('p1', { publishedTag: TAG })
+    const out = await pool.backupSourceNow('p1', { publishedTag: TAG, environment: 'production' })
 
     expect(out.repos).toEqual([
       {
@@ -204,7 +237,7 @@ describe('SHO-736 §B: the repo a published pod restores', () => {
     mode = 'fail'
     const pool = seededPool()
 
-    const out = await pool.backupSourceNow('p1', { publishedTag: TAG })
+    const out = await pool.backupSourceNow('p1', { publishedTag: TAG, environment: 'production' })
 
     expect(out.repos).toHaveLength(1)
     expect(out.repos[0].written).toBe(false)

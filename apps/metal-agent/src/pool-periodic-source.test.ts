@@ -21,6 +21,7 @@ const EVERY = 60_000
 class TestPool extends MetalWarmPool {
   exports: string[] = []
   stored: Array<{ projectId: string; bytes: string }> = []
+  repoCopies: string[] = []
   exportDelayMs = 0
   private seq = 0
 
@@ -38,6 +39,11 @@ class TestPool extends MetalWarmPool {
 
   protected override async guestHasRepoBundles() {
     return false
+  }
+
+  /** The publish's server-side copy, recorded instead of hitting S3. */
+  protected override async copyRepoToKey(fromKey: string, toKey: string) {
+    this.repoCopies.push(`${fromKey} -> ${toKey}`)
   }
 
   constructor(...args: ConstructorParameters<typeof MetalWarmPool>) {
@@ -182,12 +188,16 @@ describe('backupSourceNow (publish writes the source a published pod boots from)
     pool.seed('p1', { repoHeadSha: 'aaa111', repoExportedHeadSha: 'aaa111' })
     pool.seed('other', {})
 
-    expect(await pool.backupSourceNow('p1')).toEqual({
+    expect(await pool.backupSourceNow('p1', { environment: 'production' })).toEqual({
       saved: ['p1'],
       failed: [],
       repos: [{ runtimeKey: 'p1', written: true, etag: null, sha: 'aaa111' }],
     })
     expect(pool.stored.map((s) => s.projectId)).toEqual(['p1'])
+    // The publish copies the durable repo into the publishing environment's
+    // prefix: that prefix, not the editing runtime's own repo, is what the pod of
+    // that environment boots (SHO-737 §A).
+    expect(pool.repoCopies).toEqual(['p1/repo.git.tar.gz -> p1/published/production/repo.git.tar.gz'])
   })
 
   test('writes the members of the workspace runtime anchored on the project', async () => {
@@ -221,15 +231,20 @@ describe('backupSourceNow (publish writes the source a published pod boots from)
       saves.push(vm.projectId)
       return []
     }
-    ;(pool as any).savePublishedSourceRepo = async (_vm: AssignedVm, projectId: string, tag: string) => {
-      tags.push(`${projectId}@${tag}`)
+    ;(pool as any).savePublishedSourceRepo = async (
+      _vm: AssignedVm,
+      projectId: string,
+      tag: string,
+      environment: string,
+    ) => {
+      tags.push(`${projectId}@${tag}@${environment}`)
       return { written: true, etag: '"r2"', sha: 'deadbeef' }
     }
 
-    const out = await pool.backupSourceNow('p1', { publishedTag: 'published/my-site' })
+    const out = await pool.backupSourceNow('p1', { publishedTag: 'published/my-site', environment: 'production' })
 
     expect(saves).toEqual(['ws:proj:p1'])
-    expect(tags).toEqual(['p1@published/my-site'])
+    expect(tags).toEqual(['p1@published/my-site@production'])
     expect(out.repos).toEqual([{ runtimeKey: 'ws:proj:p1', written: true, etag: '"r2"', sha: 'deadbeef' }])
   })
 
@@ -244,7 +259,7 @@ describe('backupSourceNow (publish writes the source a published pod boots from)
       reason: '/pool/export-published-repo failed (500): ENOSPC',
     })
 
-    const out = await pool.backupSourceNow('p1', { publishedTag: 'published/my-site' })
+    const out = await pool.backupSourceNow('p1', { publishedTag: 'published/my-site', environment: 'production' })
     expect(out.saved).toEqual(['ws:proj:p1'])
     expect(out.repos).toEqual([
       { runtimeKey: 'ws:proj:p1', written: false, etag: null, sha: null, reason: '/pool/export-published-repo failed (500): ENOSPC' },

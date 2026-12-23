@@ -64,6 +64,12 @@ export interface RepoStoreConfig {
   region?: string
   endpoint?: string
   logger?: Logger
+  /**
+   * Set only by {@link publishedRepoStoreConfigFromEnv}: this process is a
+   * published pod of that environment, so it reads the per-environment prefix
+   * first (SHO-737). Never set on an editing runtime.
+   */
+  publishedEnvironment?: string
 }
 
 function makeClient(cfg: RepoStoreConfig): S3Client {
@@ -84,7 +90,30 @@ function repoKey(projectId: string): string {
 }
 
 /**
- * The commit the source under `<projectId>/` was written from (SHO-736).
+ * The prefix every object a PUBLISHED ENVIRONMENT owns lives under (SHO-737).
+ *
+ * The source a published pod boots belongs to one published environment, not to
+ * the project. Keyed per project, a staging publish overwrote the repo and stamp
+ * production boots, and production's readiness check then refused to serve it —
+ * whichever environment published last was the only one that could boot.
+ */
+export function publishedSourcePrefix(projectId: string, environment: string): string {
+  return `${projectId}/published/${environment}`
+}
+
+/** The repo a published pod of `environment` restores (SHO-737 §A). */
+export function publishedSourceRepoKey(projectId: string, environment: string): string {
+  return `${publishedSourcePrefix(projectId, environment)}/repo.git.tar.gz`
+}
+
+/** The archive fallback a published pod of `environment` hydrates (SHO-737 §C). */
+export function publishedSourceArchiveKey(projectId: string, environment: string): string {
+  return `${publishedSourcePrefix(projectId, environment)}/project-src.tar.gz`
+}
+
+/**
+ * The commit the source under a published environment's prefix was written from
+ * (SHO-736, keyed per environment by SHO-737).
  *
  * A repo can prove itself (`HEAD`), an archive cannot — and an archive that is
  * hours old is exactly how several revisions served pre-fix code. The publish
@@ -92,21 +121,55 @@ function repoKey(projectId: string): string {
  * pod as `SHOGO_PUBLISHED_COMMIT_SHA`, so a pod that hydrates from the archive
  * can tell whether it got this publish's source or an older one.
  */
-export function publishedSourceStampKey(projectId: string): string {
+export function publishedSourceStampKey(projectId: string, environment: string): string {
+  return `${publishedSourcePrefix(projectId, environment)}/project-src.sha`
+}
+
+/** Where a pod rolled by an API that predates per-environment keying looks. */
+function legacyPublishedSourceStampKey(projectId: string): string {
   return `${projectId}/project-src.sha`
 }
 
 /**
- * Read the published source's stamp. Returns null when the object is absent
- * (a source written by an API that predates the stamp) and throws when it is
- * there but unreadable — an unreadable stamp must not look like "no stamp",
- * or a pod would warn and serve the source it cannot verify.
+ * Whether this environment has its own source archive yet (SHO-737 §C).
+ *
+ * The published pod's S3 fallback reads that object. A project published before
+ * per-environment keying has none, and then the legacy per-project archive IS
+ * its source — the caller says so and falls back rather than hydrating nothing.
  */
-export async function readPublishedSourceStamp(cfg: RepoStoreConfig): Promise<string | null> {
+export async function publishedSourceArchiveExists(
+  cfg: RepoStoreConfig,
+  environment: string,
+): Promise<boolean> {
   const client = makeClient(cfg)
+  try {
+    await client.send(
+      new HeadObjectCommand({
+        Bucket: cfg.bucket,
+        Key: publishedSourceArchiveKey(cfg.projectId, environment),
+      }),
+    )
+    return true
+  } catch (err: any) {
+    if (isS3NotFound(err)) return false
+    throw err
+  }
+}
+
+/**
+ * The published environment this process serves (`production` / `staging`), or
+ * null when the process is not a published pod (or was rolled by an API that
+ * predates per-environment keying).
+ */
+export function publishedEnvironmentFromEnv(env: NodeJS.ProcessEnv = process.env): string | null {
+  const name = (env.PUBLISHED_ENVIRONMENT ?? '').trim()
+  return name || null
+}
+
+async function readStampObject(client: S3Client, bucket: string, key: string): Promise<string | null> {
   let res: { Body?: unknown }
   try {
-    res = await client.send(new GetObjectCommand({ Bucket: cfg.bucket, Key: publishedSourceStampKey(cfg.projectId) }))
+    res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
   } catch (err: any) {
     if (isS3NotFound(err)) return null
     throw err
@@ -118,6 +181,36 @@ export async function readPublishedSourceStamp(cfg: RepoStoreConfig): Promise<st
   }
   const sha = Buffer.concat(chunks).toString('utf8').trim()
   return sha || null
+}
+
+/**
+ * Read the published source's stamp for `environment`. Returns null when the
+ * object is absent (a source written by an API that predates the stamp) and
+ * throws when it is there but unreadable — an unreadable stamp must not look
+ * like "no stamp", or a pod would warn and serve the source it cannot verify.
+ *
+ * A per-environment stamp that is absent falls back to the legacy per-project
+ * one and warns: that is a pod whose source was written before SHO-737, the
+ * case the boot already serves rather than refuses (SHO-737 §B).
+ */
+export async function readPublishedSourceStamp(
+  cfg: RepoStoreConfig,
+  environment?: string | null,
+): Promise<string | null> {
+  const client = makeClient(cfg)
+  if (environment) {
+    const perEnvironment = await readStampObject(
+      client,
+      cfg.bucket,
+      publishedSourceStampKey(cfg.projectId, environment),
+    )
+    if (perEnvironment !== null) return perEnvironment
+    ;(cfg.logger ?? console).warn(
+      `[repo-store] no published source stamp for ${cfg.projectId}/${environment} — ` +
+        `falling back to the legacy ${legacyPublishedSourceStampKey(cfg.projectId)}`,
+    )
+  }
+  return readStampObject(client, cfg.bucket, legacyPublishedSourceStampKey(cfg.projectId))
 }
 
 function repoManifestKey(projectId: string): string {
@@ -680,6 +773,23 @@ export function repoStoreConfigFromEnv(logger?: Logger): RepoStoreConfig | null 
   }
 }
 
+/**
+ * Build the config a PUBLISHED pod reads its source from (SHO-737 §A), or null
+ * when the pod is not a published one (no `PUBLISHED_ENVIRONMENT`) or S3 is
+ * unconfigured.
+ *
+ * Separate from {@link repoStoreConfigFromEnv} on purpose: the editing runtime's
+ * keys (`<projectId>/repo.git.tar.gz`, the repo manifest, the periodic member
+ * backup) are shared with everything else and must not move. Only the published
+ * read path is keyed by environment.
+ */
+export function publishedRepoStoreConfigFromEnv(logger?: Logger): RepoStoreConfig | null {
+  const cfg = repoStoreConfigFromEnv(logger)
+  const environment = publishedEnvironmentFromEnv()
+  if (!cfg || !environment) return null
+  return { ...cfg, publishedEnvironment: environment }
+}
+
 /** Whether a durable repo object exists for this project. */
 export async function repoExistsInStore(cfg: RepoStoreConfig): Promise<boolean> {
   const client = makeClient(cfg)
@@ -849,6 +959,17 @@ export async function restoreRepoFromStore(
     return { ok: true, restored: false, reason: 'no-remote-repo' }
   }
 
+  return extractRepoTarball(workspaceDir, cfg, body, repoKey(cfg.projectId))
+}
+
+/** Untar a `.git` archive into `workspaceDir` and rebuild the tree from HEAD. */
+async function extractRepoTarball(
+  workspaceDir: string,
+  cfg: RepoStoreConfig,
+  body: Readable,
+  key: string,
+): Promise<{ ok: boolean; restored: boolean; reason?: string }> {
+  const logger = cfg.logger ?? console
   if (!existsSync(workspaceDir)) mkdirSync(workspaceDir, { recursive: true })
   const tmpFile = join(tmpdir(), `repo-${cfg.projectId}-${randomUUID()}.tar.gz`)
   try {
@@ -861,7 +982,7 @@ export async function restoreRepoFromStore(
     } catch {
       /* unborn HEAD — leave tree as-is */
     }
-    logger.log(`[repo-store] restored durable repo for ${cfg.projectId}`)
+    logger.log(`[repo-store] restored durable repo for ${cfg.projectId} from ${key}`)
     return { ok: true, restored: true }
   } catch (err: any) {
     logger.warn(`[repo-store] restore failed for ${cfg.projectId}: ${err?.message ?? err}`)
@@ -870,3 +991,52 @@ export async function restoreRepoFromStore(
     await unlink(tmpFile).catch(() => {})
   }
 }
+
+/**
+ * Restore the source a PUBLISHED pod of `environment` boots (SHO-737 §A/§B).
+ *
+ * Its own environment's repo wins, and only that object is consulted: the
+ * editing repo's incremental manifest and the legacy per-project tarball belong
+ * to a different environment's source (or to the editing runtime), so a pod that
+ * read them could boot a commit another environment published.
+ *
+ * When the environment's key is absent the pod is one whose source predates
+ * per-environment keying (or one rolled by an older API, which sends no
+ * environment at all): fall back to {@link restoreRepoFromStore} — today's
+ * behaviour, manifest first — and warn, because serving it is right but silent
+ * serving is not.
+ */
+export async function restorePublishedRepoFromStore(
+  workspaceDir: string,
+  cfg: RepoStoreConfig,
+  environment: string | null,
+): Promise<{ ok: boolean; restored: boolean; reason?: string }> {
+  const logger = cfg.logger ?? console
+  if (!environment) {
+    logger.warn(
+      `[repo-store] published pod for ${cfg.projectId} has no PUBLISHED_ENVIRONMENT — ` +
+        `reading the legacy per-project repo (rolled by an API that predates per-environment source)`,
+    )
+    return restoreRepoFromStore(workspaceDir, cfg)
+  }
+  if (existsSync(join(workspaceDir, '.git'))) {
+    return { ok: true, restored: false, reason: 'already-local' }
+  }
+  const key = publishedSourceRepoKey(cfg.projectId, environment)
+  const client = makeClient(cfg)
+  let body: Readable
+  try {
+    const res = await client.send(new GetObjectCommand({ Bucket: cfg.bucket, Key: key }))
+    if (!res.Body) return { ok: true, restored: false, reason: 'empty-body' }
+    body = res.Body as Readable
+  } catch (err: any) {
+    if (!isS3NotFound(err)) throw err
+    logger.warn(
+      `[repo-store] no published source repo at ${key} — falling back to the legacy ` +
+        `${repoKey(cfg.projectId)} (a source written before per-environment keying)`,
+    )
+    return restoreRepoFromStore(workspaceDir, cfg)
+  }
+  return extractRepoTarball(workspaceDir, cfg, body, key)
+}
+

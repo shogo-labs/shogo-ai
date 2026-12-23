@@ -2413,7 +2413,7 @@ export class MetalWarmPoolController {
    */
   async backupProjectSource(
     projectId: string,
-    opts: { publishedTag?: string } = {},
+    opts: { publishedTag?: string; environment?: 'production' | 'staging' } = {},
   ): Promise<{
     saved: string[]
     failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
@@ -2431,7 +2431,11 @@ export class MetalWarmPoolController {
           const res = await this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/backup-source`, {
             method: 'POST',
             headers: this.agentHeaders(),
-            body: JSON.stringify({ projectId, ...(opts.publishedTag ? { publishedTag: opts.publishedTag } : {}) }),
+            body: JSON.stringify({
+              projectId,
+              ...(opts.publishedTag ? { publishedTag: opts.publishedTag } : {}),
+              ...(opts.environment ? { environment: opts.environment } : {}),
+            }),
             signal: AbortSignal.timeout(10 * 60_000),
           })
           const body = (await res.json().catch(() => ({}))) as {

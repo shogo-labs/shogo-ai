@@ -105,7 +105,11 @@ import {
   AdoptDeadlineError,
   normalizeKeepPaths,
   repoStoreConfigFromEnv,
+  publishedEnvironmentFromEnv,
+  publishedSourceArchiveExists,
+  publishedSourceArchiveKey,
   readPublishedSourceStamp,
+  restorePublishedRepoFromStore,
   buildPublishedRepo,
   gatherCommitMeta,
   ensureLfsRepoSetup,
@@ -8428,10 +8432,14 @@ async function initializePublished(): Promise<void> {
     let hydrated = false
     let hydratedFromGit = false
     let gitError: string | null = null
+    // Which published environment this pod serves (SHO-737 §A). Its source, its
+    // stamp and its archive fallback are all keyed by it, so another
+    // environment's publish can never be what this pod boots.
+    const publishedEnvironment = publishedEnvironmentFromEnv()
     const repoCfg = repoStoreConfigFromEnv()
     if (repoCfg) {
       try {
-        const res = await restoreRepoFromStore(WORKSPACE_DIR, repoCfg)
+        const res = await restorePublishedRepoFromStore(WORKSPACE_DIR, repoCfg, publishedEnvironment)
         hydrated = res.restored
         hydratedFromGit = hydrated
       } catch (err: any) {
@@ -8456,10 +8464,25 @@ async function initializePublished(): Promise<void> {
     } else if (sourcePlan.hydrate === 's3') {
       if (sourcePlan.warning) console.warn(sourcePlan.warning)
       try {
+        // This environment's own archive, not the project's (SHO-737 §C): the
+        // per-project object is whatever environment published last. A project
+        // published before per-environment keying has no per-environment copy —
+        // then the legacy object IS its source, so read that and say so.
+        let archiveKey: string | undefined
+        if (publishedEnvironment && repoCfg && process.env.PROJECT_ID) {
+          const own = await publishedSourceArchiveExists(repoCfg, publishedEnvironment)
+          if (own) archiveKey = publishedSourceArchiveKey(process.env.PROJECT_ID, publishedEnvironment)
+          else
+            console.warn(
+              `[agent-runtime] Published mode: no ${publishedEnvironment} source archive — falling back to ` +
+                `the legacy ${process.env.PROJECT_ID}/project-src.tar.gz (published before per-environment keying)`,
+            )
+        }
         const sync = createS3SyncForProject(WORKSPACE_DIR, process.env.PROJECT_ID || '', {
           watchEnabled: false,
           syncInterval: 0,
           suppressProjectArchive: true,
+          ...(archiveKey ? { projectArchiveKey: archiveKey } : {}),
         })
         if (sync) {
           const stats = await sync.downloadAll()
@@ -8481,7 +8504,7 @@ async function initializePublished(): Promise<void> {
         source === 'git'
           ? await readRestoredHeadSha()
           : repoCfg
-            ? await readPublishedSourceStamp(repoCfg).catch((err: any) => {
+            ? await readPublishedSourceStamp(repoCfg, publishedEnvironment).catch((err: any) => {
                 console.error('[agent-runtime] Published mode: source stamp unreadable:', err?.message ?? err)
                 return null
               })
