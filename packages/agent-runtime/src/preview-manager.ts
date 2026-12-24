@@ -113,6 +113,60 @@ export function publishedBootPlan(env: NodeJS.ProcessEnv = process.env): {
 }
 
 /**
+ * Whether the source this pod hydrated is the source the publish shipped
+ * (SHO-736 §C).
+ *
+ * The publish stamps the sha of the source it wrote on the pod
+ * (`SHOGO_PUBLISHED_COMMIT_SHA`). Without a check, a pod that hydrated an older
+ * copy served it happily — three revisions in a row did, while every deployment
+ * row named the new commit. So the pod compares what it got against the stamp
+ * and refuses to report ready when they differ; the revision never becomes
+ * Ready, the publish's readiness wait fails, and the previous revision keeps
+ * serving.
+ *
+ * `expected` unset is a pod rolled by an API that predates the stamp: warn (the
+ * named reason stays visible) and serve, exactly as before.
+ */
+export function publishedSourceVerdict(input: {
+  /** `SHOGO_PUBLISHED_COMMIT_SHA` — the sha of the source this publish wrote. */
+  expected: string | null
+  /** The restored repo's HEAD, or the archive's stamp. Null when unknown. */
+  actual: string | null
+  /** Which path the source came from, for the message. */
+  source: 'git' | 's3'
+}): { ok: boolean; reason: string | null } {
+  const expected = (input.expected ?? '').trim()
+  if (!expected) {
+    return {
+      ok: true,
+      reason:
+        `[agent-runtime] Published mode: no SHOGO_PUBLISHED_COMMIT_SHA for this pod (rolled by an older API) — ` +
+        `serving the ${input.source === 'git' ? 'restored repo' : 'S3 archive'} without verifying it is the published commit`,
+    }
+  }
+  const actual = (input.actual ?? '').trim()
+  if (!actual) {
+    return {
+      ok: false,
+      reason:
+        `[agent-runtime] Published mode: PUBLISHED_SOURCE_UNVERIFIED — this pod was rolled for ${expected.slice(0, 12)} ` +
+        `but the ${input.source === 'git' ? 'restored repo reports no HEAD' : 'S3 archive carries no source stamp'}, ` +
+        `so it cannot prove it is serving the published source`,
+    }
+  }
+  if (actual !== expected) {
+    return {
+      ok: false,
+      reason:
+        `[agent-runtime] Published mode: PUBLISHED_SOURCE_STALE — this pod was rolled for ${expected.slice(0, 12)} ` +
+        `but hydrated ${actual.slice(0, 12)} from the ${input.source === 'git' ? 'repo store' : 'S3 archive'}; ` +
+        `refusing to report ready rather than serve a different commit`,
+    }
+  }
+  return { ok: true, reason: null }
+}
+
+/**
  * Which source a published pod boots from, and why.
  *
  * The `published/<subdomain>` tag is authoritative: a publish writes it from the

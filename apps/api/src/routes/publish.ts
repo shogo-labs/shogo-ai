@@ -1530,6 +1530,47 @@ async function configurePublishedService(
             deletePointerSubdomains: opts?.deletePointerSubdomains ?? [],
           })
     const commitSha = publishedTag?.sha ?? (await resolvePublishCommitSha(projectId, serverBacked))
+
+    // The source the revision about to roll will boot, written and verified
+    // BEFORE it rolls (SHO-736 §A/§C). A runtime that cannot write it (a metal
+    // guest has no S3 credentials) used to warn and carry on, so several
+    // revisions served an archive nothing had refreshed. Ask the substrate that
+    // hosts the EDITING runtime, await it, and refuse to roll on a mismatch.
+    //
+    // Only a server-backed app boots its source; a static one is served from the
+    // publish bucket, and an uploaded bundle has no source on this side at all.
+    let sourceSha: string | undefined
+    if (opts?.tagSource !== false && serverBacked) {
+      const { getProjectSubstrate } = await import("../lib/substrate/router")
+      const { preparePublishedSource, PublishedSourceStaleError } = await import("../lib/substrate/published-source")
+      const editing = await getProjectSubstrate(projectId)
+      let prepared: Awaited<ReturnType<typeof preparePublishedSource>>
+      try {
+        prepared = await preparePublishedSource({
+          projectId,
+          environment: environmentName,
+          commitSha,
+          editingSubstrate: editing.kind,
+          publishedTag: `published/${subdomain}`,
+          serverBacked,
+        })
+      } catch (err: any) {
+        // A source that could not be written or verified is a REFUSAL, not a
+        // generic configure failure: the code is what tells the caller (and the
+        // Deployment tab) that nothing was rolled and the old revision still serves.
+        if (err instanceof PublishedSourceStaleError || err?.code === "published_source_stale") {
+          throw new PublishConfigureError("published_source_stale", err.message, 503)
+        }
+        throw err
+      }
+      sourceSha = prepared.sourceSha ?? undefined
+      if (sourceSha) {
+        console.log(
+          `[Publish] Published source for ${projectId}/${environmentName} written by the ${editing.kind} editing runtime ` +
+            `at ${sourceSha.slice(0, 8)} (stamp ${prepared.stampKey}, archive ${prepared.archiveKey})`,
+        )
+      }
+    }
     let publishedImageRef: string | undefined
     let publishedImageDigest: string | null = null
     if (serverBacked && commitSha) {
@@ -1615,6 +1656,7 @@ async function configurePublishedService(
       environment: environmentName,
       scale,
       image: publishedImageRef,
+      ...(sourceSha ? { sourceSha } : {}),
       ...(serverInfo.routes?.length ? { routes: serverInfo.routes } : {}),
       ...(serverInfo.notFound ? { notFound: serverInfo.notFound } : {}),
     })
