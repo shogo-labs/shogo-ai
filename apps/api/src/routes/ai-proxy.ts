@@ -136,6 +136,7 @@ import {
 } from '@shogo/model-catalog'
 import { countPrefixMismatchDrops, tolerateThinkingPrefixMismatch } from '../lib/anthropic-thinking-binding'
 import { randomUUID } from 'node:crypto'
+import { openaiSafetyIdentifier } from '../lib/openai-safety-identifier'
 import { resolveAutoTierModel, resolveInstanceAgentModelDefaults } from '../lib/runtime/agent-model-defaults'
 import { putVideoJob, getVideoJob, claimVideoCharge, type VideoJobRecord } from '../lib/video-job-store'
 import { put3dJob, get3dJob, claim3dCharge } from '../lib/3d-job-store'
@@ -245,6 +246,10 @@ export interface ChatCompletionRequest {
   reasoning_effort?: string
   /** DeepSeek requires this field on replayed assistant tool-call messages. */
   reasoning_content?: string
+  /** Server-set on every OpenAI-bound call (SHO-731); never trusted from a client. */
+  safety_identifier?: string
+  /** Deprecated OpenAI field, stripped on OpenAI-bound bodies (SHO-731). */
+  user?: string
   /** Top-level provider options. The Anthropic cache directive is applied to
    *  the last system block AND the last user message's last content block,
    *  matching Anthropic's documented cacheable anchors. */
@@ -3478,6 +3483,14 @@ export function buildOpenAICompatibleBody(
 ): Record<string, unknown> {
   const { max_tokens, ...rest } = request
   const body: Record<string, unknown> = { ...rest, model: modelConfig.apiModel, ...extra }
+  // `safety_identifier` is OpenAI's field only: Google rejects unknown fields
+  // and custom/DeepSeek/xAI/OpenRouter BYOK must not see it. OpenAI bodies
+  // drop the deprecated `user` field (it is OpenAI's fallback identity).
+  if (modelConfig.provider === 'openai' && !isOpenRouterHost(modelConfig)) {
+    delete body.user
+  } else {
+    delete body.safety_identifier
+  }
   // OpenRouter honors Anthropic-style markers for the models that cache;
   // other OpenAI-compatible upstreams get the payload shape they always had.
   if (!isOpenRouterHost(modelConfig)) {
@@ -5411,6 +5424,7 @@ async function generateImageOpenAI(
   apiKey: string,
   model: string,
   params: { prompt: string; size?: string; quality?: string; n?: number },
+  safetyIdentifier: string,
   signal?: AbortSignal,
 ): Promise<ImageGenerationResponse> {
   const body: Record<string, unknown> = {
@@ -5418,6 +5432,7 @@ async function generateImageOpenAI(
     prompt: params.prompt,
     size: normalizeSizeForModel(model, params.size || '1024x1024'),
     n: params.n || 1,
+    safety_identifier: safetyIdentifier,
   }
   // GPT image models (gpt-image-1, gpt-image-1.5, ...) always return
   // base64-encoded images and reject `response_format` outright with
@@ -6975,6 +6990,9 @@ export function aiProxyRoutes() {
     // that leaves this instance either way.
     const policyDenied = await enforceSystemTokenPolicy(c, tokenPayload, 'chat.completions', request)
     if (policyDenied) return policyDenied
+    // Set after the policy: the server's own identifier is not caller input
+    // and must not count against a system token's `maxInputChars`.
+    request.safety_identifier = openaiSafetyIdentifier(tokenPayload)
 
     // When Shogo Cloud key is configured, forward everything to the cloud
     if (isShogoCloudForwarding()) {
@@ -7434,7 +7452,8 @@ export function aiProxyRoutes() {
         requestHeaders: c.req.raw.headers,
       })
 
-      const forwardBody = { ...body, model: modelConfig.apiModel }
+      const forwardBody = { ...body, model: modelConfig.apiModel, safety_identifier: openaiSafetyIdentifier(tokenPayload) }
+      delete forwardBody.user
 
       if (!isStream) {
         const response = await fetch('https://api.openai.com/v1/responses', {
@@ -8038,6 +8057,7 @@ export function aiProxyRoutes() {
           model: resolvedModel,
           messages: openaiMessages,
           stream: isStream,
+          safety_identifier: openaiSafetyIdentifier(tokenPayload),
         }
         if (isStream) {
           // Without this OpenAI never reports usage, so the whole call went
@@ -8557,7 +8577,7 @@ export function aiProxyRoutes() {
         )
         if (!auth.ok) return auth.response
         hold = auth.hold
-        result = await generateImageOpenAI(apiKey, imageModel.apiModel, body, signal)
+        result = await generateImageOpenAI(apiKey, imageModel.apiModel, body, openaiSafetyIdentifier(tokenPayload), signal)
       } else if (imageModel.provider === 'google') {
         const estimate = calculateImageUsageCost(imageModel.entry?.id ?? model, body.quality || 'standard', body.size || '1024x1024')
         const auth = await authorizeMediaSpend(
@@ -8782,6 +8802,7 @@ export function aiProxyRoutes() {
         const editQuality = normalizeQualityForModel(editModel, quality)
         if (editQuality) forwardForm.append('quality', editQuality)
         if (!editModel.startsWith('gpt-image')) forwardForm.append('response_format', 'b64_json')
+        forwardForm.append('safety_identifier', openaiSafetyIdentifier(tokenPayload))
 
         const response = await fetch('https://api.openai.com/v1/images/edits', {
           method: 'POST',

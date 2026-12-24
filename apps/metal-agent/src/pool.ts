@@ -5604,7 +5604,10 @@ export class MetalWarmPool {
    */
   private async publishRepoBundle(a: AssignedVm, entry: RepoManifestBundle): Promise<void> {
     const path = this.exportSpoolPath(a.handle.id, 'bundle')
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    // The bundle's exact size is already in the manifest, so bill the download to that
+    // instead of to the flat hydrate clock: a large bundle is legitimate work, not a hung
+    // guest. `exportDeadlineMs` returns the base clock unchanged when `bytes` is absent.
+    const dl = exportDeadline(exportDeadlineMs(this.cfg.hydrateTimeoutMs, entry.bytes))
     try {
       const res = await fetch(`${a.handle.agentUrl}/pool/export-repo-bundle/${entry.sha256}`, {
         headers: a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {},
