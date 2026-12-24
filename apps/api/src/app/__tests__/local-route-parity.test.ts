@@ -138,6 +138,10 @@ const REQUIRED_LOCAL_ROUTES = [
   // viewer is a blank screen on exactly the surface that has no browser tab.
   'GET /api/conversation-files/:attachmentId/meta',
   'GET /api/conversation-files/:attachmentId/text',
+  // The Shogo MCP server (SHO-724): a desktop's own API answers `/api/mcp` with
+  // a key minted on that install, exactly as the cloud does. One mount serves
+  // POST (calls), GET (SSE, 405 when stateless) and DELETE (session end).
+  'ALL /api/mcp',
 ] as const
 
 /** Runtime → API paths that intentionally only exist in the cloud API. */

@@ -109,7 +109,7 @@ function liveCreditGrants(workspaceId: string, now = new Date()): CreditGrant[] 
 }
 
 const members: Member[] = []
-const workspaces = new Map<string, { id: string; name: string; slug: string; parentWorkspaceId?: string | null; hostInstanceId?: string | null }>()
+const workspaces = new Map<string, { id: string; name: string; slug: string; parentWorkspaceId?: string | null; hostInstanceId?: string | null; kind?: 'personal' | 'team'; personalOwnerId?: string | null }>()
 const instances = new Map<string, { id: string; workspaceId: string; userId: string | null }>()
 
 let usageEventCreateImpl: (data: any) => Promise<any> | any = (data) => {
@@ -166,7 +166,10 @@ const prismaApi = {
       return out
     },
     findMany: async ({ where, orderBy }: any) => {
-      let candidates = where?.workspaceId ? (subs.get(where.workspaceId) ?? []) : flattenSubs()
+      let candidates = where?.workspaceId?.in
+        ? where.workspaceId.in.flatMap((id: string) => subs.get(id) ?? [])
+        : where?.workspaceId ? (subs.get(where.workspaceId) ?? []) : flattenSubs()
+      if (where?.status?.in) candidates = candidates.filter((s) => where.status.in.includes(s.status))
       if (orderBy?.createdAt === 'desc') candidates = [...candidates].sort((a, b) => +b.createdAt - +a.createdAt)
       return candidates
     },
@@ -354,7 +357,12 @@ const prismaApi = {
     findUnique: async ({ where }: any) => instances.get(where.id) ?? null,
   },
   workspace: {
-    findUnique: async ({ where }: any) => workspaces.get(where.id) ?? null,
+    findUnique: async ({ where }: any) => {
+      if (where.personalOwnerId !== undefined) {
+        return Array.from(workspaces.values()).find((w) => w.personalOwnerId === where.personalOwnerId) ?? null
+      }
+      return workspaces.get(where.id) ?? null
+    },
     findMany: async ({ where }: any) => {
       let rows = Array.from(workspaces.values())
       if (where?.parentWorkspaceId !== undefined) {
@@ -628,6 +636,7 @@ beforeEach(() => {
   stripeCustomersRetrieve = stripeFakesDefault.stripeCustomersRetrieve
   stripeSubscriptionItemsUpdate = stripeFakesDefault.stripeSubscriptionItemsUpdate
   billing?.clearOverageEligibilityCache?.()
+  billing?.clearOwnerTeamCache?.()
 })
 
 afterEach(() => {
@@ -2435,9 +2444,11 @@ describe('desktop-hosted workspace inherits the host workspace plan (SHO-472)', 
 // ============================================================================
 // Shogo credit reaches the personal workspace
 // ============================================================================
-// Credit is granted on the user's team workspace, but a new user's first
-// messages often land in their personal one. Without the fallback the spent
-// window blocked them while untouched credit sat one workspace over.
+// Credit is granted on the user's team workspace, and the personal workspace
+// draws it: Personal is not a billing entity, so its plan, wallet and credit are
+// the Team's (`resolveBillingWorkspaceId`). The free windows that gate a call
+// therefore belong to the Team too — a Personal wallet's counters no longer
+// gate anything.
 describe("personal workspace draws the owner's Shogo credit", () => {
   function setupPersonalWithCredit(creditOver: Partial<CreditGrant> = {}) {
     const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
@@ -2447,15 +2458,15 @@ describe("personal workspace draws the owner's Shogo credit", () => {
       { workspaceId: 'personal', userId: 'u1', projectId: null, role: 'owner' } as any,
       { workspaceId: 'team', userId: 'u1', projectId: null, role: 'owner' } as any,
     )
-    // Free windows already spent in the personal workspace, no credit there.
-    wallets.set('personal', freshWallet({
-      workspaceId: 'personal',
+    // The account's free windows are spent, so credit is the only source left.
+    wallets.set('personal', freshWallet({ workspaceId: 'personal' }))
+    wallets.set('team', freshWallet({
+      workspaceId: 'team',
       fiveHourWindowStart: new Date(),
       fiveHourUsedUsd: 0.5,
       weeklyWindowStart: new Date(),
       weeklyUsedUsd: 2,
     }))
-    wallets.set('team', freshWallet({ workspaceId: 'team' }))
     creditGrants.push({
       id: 'cg-team',
       workspaceId: 'team',
@@ -3167,5 +3178,143 @@ describe('diskSpendPreflight (SHO-697)', () => {
     const check = await diskSpendPreflight('child', { fromGiB: 20, toGiB: 40, instanceSize: 'medium' })
     expect(check.ok).toBe(true)
     expect(check.requiredUsd).toBe(0)
+  })
+})
+
+// ============================================================================
+// A Personal workspace is not a billing entity (Dec 2026)
+//
+// Sign-up gives every cloud account one Team workspace and one Personal space
+// (auth.ts). The plan, seats and usage wallet belong to the Team; Personal uses
+// whatever billing its owner has. Before this, checkout billed whichever space
+// was open, so a buyer who upgraded from Personal paid for a plan their Team
+// workspace could not see: they were shown Free where their projects live, hit
+// the cap, and started a second checkout. Two of the three India ₹99 buyers did
+// exactly that.
+// ============================================================================
+describe('a Personal workspace bills to the owner\'s Team workspace', () => {
+  const PERSONAL = 'personal-1'
+  const TEAM = 'team-1'
+
+  function setupAccount(opts: { withTeam?: boolean } = {}) {
+    const withTeam = opts.withTeam ?? true
+    workspaces.set(PERSONAL, {
+      id: PERSONAL, name: 'Personal', slug: 'personal-1',
+      kind: 'personal', personalOwnerId: 'u1', parentWorkspaceId: null,
+    })
+    members.push({ workspaceId: PERSONAL, userId: 'u1', projectId: null, role: 'owner' } as any)
+    if (withTeam) {
+      workspaces.set(TEAM, { id: TEAM, name: "Krishe's Workspace", slug: 'team-1', kind: 'team', parentWorkspaceId: null })
+      members.push({ workspaceId: TEAM, userId: 'u1', projectId: null, role: 'owner' } as any)
+    }
+  }
+
+  it('sends a free account\'s Personal space to its Team space, so both share one wallet', async () => {
+    setupAccount()
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+  })
+
+  it('reads the Team plan from the Personal space', async () => {
+    setupAccount()
+    setPlan('basic', 1, TEAM)
+    expect(await billing.getEffectivePlanId(PERSONAL)).toBe('basic')
+  })
+
+  it('provisions the Team workspace when the upgrade is started from Personal', async () => {
+    setupAccount()
+    // Checkout keys eligibility, the Stripe customer, metadata.workspaceId and
+    // the already_subscribed guard off this value, so this is the workspace the
+    // subscription is written to.
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+    setPlan('basic', 1, TEAM)
+    // ...and a second purchase from Personal is then refused, not duplicated.
+    expect(await billing.getEffectivePlanId(PERSONAL)).toBe('basic')
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+  })
+
+  it('keeps serving a subscription bought on Personal before this change (until the backfill moves it)', async () => {
+    setupAccount()
+    setPlan('basic', 1, PERSONAL)
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(PERSONAL)
+    expect(await billing.getEffectivePlanId(PERSONAL)).toBe('basic')
+  })
+
+  it('follows the Team again once the backfill has moved that subscription', async () => {
+    setupAccount()
+    setPlan('basic', 1, PERSONAL)
+    // backfill-personal-subscriptions.ts moves the row to the Team
+    subs.set(TEAM, subs.get(PERSONAL)!)
+    subs.get(TEAM)![0].workspaceId = TEAM
+    subs.delete(PERSONAL)
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+    expect(await billing.getEffectivePlanId(PERSONAL)).toBe('basic')
+  })
+
+  it('does not let a canceled Personal subscription keep the space billable', async () => {
+    setupAccount()
+    setPlan('basic', 1, PERSONAL)
+    subs.get(PERSONAL)![0].status = 'canceled'
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+  })
+
+  it('prefers the Team plan when both spaces somehow carry one', async () => {
+    setupAccount()
+    setPlan('basic', 1, PERSONAL)
+    setPlan('business', 1, TEAM)
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+    expect(await billing.getEffectivePlanId(PERSONAL)).toBe('business')
+  })
+
+  it('leaves a Personal space alone when its owner has no Team workspace', async () => {
+    setupAccount({ withTeam: false })
+    setPlan('basic', 1, PERSONAL)
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(PERSONAL)
+  })
+
+  it('only ever reaches the owner\'s own Team space, never someone else\'s', async () => {
+    setupAccount()
+    workspaces.set('personal-2', {
+      id: 'personal-2', name: 'Personal', slug: 'personal-2',
+      kind: 'personal', personalOwnerId: 'u2', parentWorkspaceId: null,
+    })
+    members.push({ workspaceId: 'personal-2', userId: 'u2', projectId: null, role: 'owner' } as any)
+    setPlan('business', 1, TEAM)
+    // u2 has no team of their own, so they must not inherit u1's plan.
+    expect(await billing.resolveBillingWorkspaceId('personal-2')).toBe('personal-2')
+  })
+
+  it('picks the owner\'s first Team workspace when they somehow own two', async () => {
+    setupAccount()
+    workspaces.set('team-2', { id: 'team-2', name: 'Side project', slug: 'team-2', kind: 'team', parentWorkspaceId: null })
+    members.push({ workspaceId: 'team-2', userId: 'u1', projectId: null, role: 'owner' } as any)
+    setPlan('basic', 1, TEAM)
+    expect(await billing.resolveBillingWorkspaceId(PERSONAL)).toBe(TEAM)
+  })
+
+  it('still pools a child workspace on its parent, Personal or not', async () => {
+    setupAccount()
+    workspaces.set('child-1', { id: 'child-1', name: 'Child', slug: 'child-1', kind: 'team', parentWorkspaceId: TEAM })
+    expect(await billing.resolveBillingWorkspaceId('child-1')).toBe(TEAM)
+  })
+})
+
+describe('a desktop-hosted Team workspace is not a billing source', () => {
+  it('does not send a Personal space to a Team space hosted on it', async () => {
+    // A desktop user's cloud workspace is their Personal one, and their only
+    // Team workspace is hosted on that desktop. Following Personal -> hosted
+    // would point the two at each other forever (hosted already bills to its
+    // host), so Personal must stay put — the SHO-689 shape.
+    workspaces.set('personal-d', {
+      id: 'personal-d', name: 'Personal', slug: 'personal-d',
+      kind: 'personal', personalOwnerId: 'u9', parentWorkspaceId: null,
+    })
+    members.push({ workspaceId: 'personal-d', userId: 'u9', projectId: null, role: 'owner' } as any)
+    workspaces.set('hosted-team', {
+      id: 'hosted-team', name: 'Desktop', slug: 'hosted-team',
+      kind: 'team', parentWorkspaceId: null, hostInstanceId: 'inst-1',
+    })
+    members.push({ workspaceId: 'hosted-team', userId: 'u9', projectId: null, role: 'owner' } as any)
+
+    expect(await billing.resolveBillingWorkspaceId('personal-d')).toBe('personal-d')
   })
 })

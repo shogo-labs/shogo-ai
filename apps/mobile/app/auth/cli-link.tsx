@@ -43,7 +43,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
-import { View, Text, Platform, Pressable } from 'react-native'
+import { View, Text, Platform, Pressable, ScrollView } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { Button, cn } from '@shogo/shared-ui/primitives'
 import { type WorkspaceSummary, PlatformApi } from '@shogo-ai/sdk'
@@ -261,7 +261,10 @@ function CliLinkBridge() {
   }, [pending, platform, approve])
 
   return (
-    <View className="flex-1 bg-background items-center justify-center px-6">
+    <ScrollView
+      className="flex-1 bg-background"
+      contentContainerClassName="flex-grow items-center justify-center px-6 py-6"
+    >
       <View className="max-w-md w-full gap-4 items-center">
         <Text className="text-2xl font-bold text-foreground">Approve {clientLabel} sign-in</Text>
 
@@ -419,7 +422,7 @@ function CliLinkBridge() {
           </View>
         )}
       </View>
-    </View>
+    </ScrollView>
   )
 }
 
