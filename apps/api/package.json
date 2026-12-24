@@ -32,6 +32,7 @@
     "@livekit/agents": "^1.9.3",
     "@livekit/agents-plugin-livekit": "^1.9.3",
     "@livekit/rtc-node": "^1.2.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/api-logs": "^0.213.0",
     "@opentelemetry/exporter-logs-otlp-http": "^0.213.0",

@@ -38,6 +38,7 @@ const sidebars: SidebarsConfig = {
             "features/chat-with-ai",
             "features/capabilities",
             "features/history-and-checkpoints",
+            "features/mcp-server",
           ],
         },
         {
