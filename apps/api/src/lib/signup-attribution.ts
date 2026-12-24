@@ -54,6 +54,8 @@ export interface UtmCookie {
   utmSource?: string | null
   utmMedium?: string | null
   utmCampaign?: string | null
+  /** Ad-platform campaign identifier (`utm_id`), kept distinct from a label in `utm_campaign`. */
+  utmId?: string | null
   utmContent?: string | null
   utmTerm?: string | null
   referrer?: string | null
@@ -105,6 +107,7 @@ export function parseUtmCookie(value: string | null): UtmCookie {
         utmSource: pick('utmSource', 'utm_source'),
         utmMedium: pick('utmMedium', 'utm_medium'),
         utmCampaign: pick('utmCampaign', 'utm_campaign'),
+        utmId: pick('utmId', 'utm_id'),
         utmContent: pick('utmContent', 'utm_content'),
         utmTerm: pick('utmTerm', 'utm_term'),
         referrer: pick('referrer', 'referrer_url'),
@@ -129,6 +132,7 @@ export function parseUtmCookie(value: string | null): UtmCookie {
     if (key === 'utm_source') out.utmSource = val
     else if (key === 'utm_medium') out.utmMedium = val
     else if (key === 'utm_campaign') out.utmCampaign = val
+    else if (key === 'utm_id') out.utmId = val
     else if (key === 'utm_content') out.utmContent = val
     else if (key === 'utm_term') out.utmTerm = val
     else if (key === 'referrer') out.referrer = val
@@ -225,7 +229,10 @@ export async function recordSignupAttribution(
         userId: input.userId,
         utmSource: utm.utmSource ?? null,
         utmMedium: utm.utmMedium ?? null,
-        utmCampaign: utm.utmCampaign ?? null,
+        // Meta's URL template provides the stable campaign id as `utm_id`.
+        // Store that canonical id in the existing campaign column; a campaign
+        // label in `utm_campaign` remains the fallback for every other source.
+        utmCampaign: utm.utmId ?? utm.utmCampaign ?? null,
         utmContent: utm.utmContent ?? null,
         utmTerm: utm.utmTerm ?? null,
         referrer: utm.referrer ?? null,
