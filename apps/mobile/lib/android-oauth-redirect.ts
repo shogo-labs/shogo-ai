@@ -28,6 +28,14 @@
 export interface CookieStorage {
   getItem: (key: string) => string | null
   setItem: (key: string, value: string) => unknown
+  /**
+   * `@better-auth/expo` 1.7 writes cookies asynchronously, through a chunking
+   * adapter that serializes its writes. Writing the raw key synchronously while
+   * one of those is in flight is refused by the adapter, so when the async pair
+   * is available the capture uses it too.
+   */
+  getItemAsync?: (key: string) => Promise<string | null>
+  setItemAsync?: (key: string, value: string) => Promise<unknown>
 }
 
 export interface UrlEventSource {
@@ -109,12 +117,14 @@ export function watchOAuthRedirectCookie(options: {
   const cookieKey = options.normalizeCookieName(`${options.storagePrefix}_cookie`)
   let stored = false
   const waiters = new Set<(value: boolean) => void>()
-  const subscription = options.linking.addEventListener("url", (event) => {
-    const cookie = oauthRedirectCookie(String(event?.url ?? ""), options.scheme)
-    if (!cookie) return
+  const store = async (cookie: string) => {
     try {
-      const merged = options.getSetCookie(cookie, options.storage.getItem(cookieKey) ?? undefined)
-      options.storage.setItem(cookieKey, merged)
+      const previous = options.storage.getItemAsync
+        ? await options.storage.getItemAsync(cookieKey)
+        : options.storage.getItem(cookieKey)
+      const merged = options.getSetCookie(cookie, previous ?? undefined)
+      if (options.storage.setItemAsync) await options.storage.setItemAsync(cookieKey, merged)
+      else options.storage.setItem(cookieKey, merged)
       stored = true
     } catch (err) {
       console.warn("[auth] could not store the OAuth redirect cookie:", err)
@@ -122,6 +132,11 @@ export function watchOAuthRedirectCookie(options: {
     }
     for (const resolve of waiters) resolve(true)
     waiters.clear()
+  }
+  const subscription = options.linking.addEventListener("url", (event) => {
+    const cookie = oauthRedirectCookie(String(event?.url ?? ""), options.scheme)
+    if (!cookie) return
+    void store(cookie)
   })
   return {
     waitForCookie: (timeoutMs) => {

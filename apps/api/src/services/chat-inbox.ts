@@ -166,7 +166,15 @@ export async function markInboxRead(workspaceId: string, userId: string, input: 
   where.readAt = unread ? { not: null } : null
   const { count } = await db.chatInboxItem.updateMany({ where, data: { readAt: unread ? null : new Date() } })
   if (count) {
-    publishConversationEvent(workspaceId, { type: 'inbox.read', ...(await unreadInboxSnapshot(workspaceId, userId)) }, [userId])
+    publishConversationEvent(
+      workspaceId,
+      {
+        type: 'inbox.read',
+        ...(await unreadInboxSnapshot(workspaceId, userId)),
+        ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
+      },
+      [userId],
+    )
   }
   return count
 }

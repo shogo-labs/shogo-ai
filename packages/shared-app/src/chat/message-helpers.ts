@@ -53,6 +53,11 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
   // free allowance at all (see `lib/signup-trust.ts` in the API).
   email_verification_required: "Verify your email to start using AI. Check your inbox for the verification link, or resend it from Settings.",
   account_review_required: "Your account is under review. Contact support if you think this is a mistake.",
+  // The account is banned (SHO-713). The API answers every path — session, API
+  // key, chat, files, preview, terminal — with 403 `{ code: 'account_banned' }`.
+  // Nothing the person can do in the app lifts it, so the copy points at
+  // support instead of a retry.
+  account_banned: 'Your account has been suspended. Contact support@shogo.ai to resolve this.',
   // Overage is on and the plan is paid, but the account cannot be billed for it
   // yet (SHO-694): the subscription is still trialing, it has never paid an
   // invoice, or no payment method is on file. Overage is a paid-account feature.
@@ -86,6 +91,12 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
     'Your session has expired. Sign in again to continue — we kept your message.',
   internal_error: 'Something went wrong on our end. Please try again.',
   shutting_down: 'A server update is in progress. Please retry in a few seconds.',
+  // The API could not reach this chat's own runtime and refused to answer from a
+  // different one (SHO-699). It is retryable and nothing of the person's was
+  // lost, so the copy says we are retrying rather than asking them to do
+  // anything — and it is deliberately not the "session expired" text, which
+  // would send a signed-in person to a sign-in that fixes nothing.
+  runtime_misrouted: "Couldn't reach your agent — retrying. Your message is still queued.",
   offline: 'Your machine is offline. Reconnect it, or continue in the cloud.',
   // Workspace RBAC (SHO-417). Every denial names the thing to ask an admin for,
   // because the person cannot fix any of these themselves.
@@ -270,6 +281,16 @@ function errorEnvelope(text: string): { code?: string; message?: string } | null
 }
 
 /**
+ * Codes a **runtime's** refusal carries when the API relays it. They are not
+ * about the caller's sign-in: the runtime refused a call because it was
+ * addressed to a different runtime (`runtime_misrouted`), or because the token
+ * the API minted for the runtime it meant to reach did not belong to the one
+ * that answered (`auth_mismatch`). Showing "your session has expired" for
+ * either sends a signed-in person to a sign-in that fixes nothing (SHO-699).
+ */
+const RUNTIME_REFUSAL_CODES = new Set(['runtime_misrouted', 'auth_mismatch'])
+
+/**
  * True when a chat request was refused because the caller has no valid
  * session — the API's `401 {"error":{"code":"unauthorized",…}}`.
  *
@@ -282,6 +303,12 @@ function errorEnvelope(text: string): { code?: string; message?: string } | null
  */
 export function isChatUnauthorizedError(err: unknown): boolean {
   if (!err) return false
+  // A relayed runtime refusal outranks the status: the 401 an older runtime
+  // answers a foreign workspace token with is a routing fault, not a session.
+  const relayed = errorEnvelope(thrownText(err).trim())?.code
+  if (relayed && RUNTIME_REFUSAL_CODES.has(relayed)) return false
+  const thrownCode = (err as { code?: unknown })?.code
+  if (typeof thrownCode === 'string' && RUNTIME_REFUSAL_CODES.has(thrownCode)) return false
   if (thrownStatus(err) === 401) return true
   const code = (err as { code?: unknown })?.code
   if (code === UNAUTHORIZED_ERROR_CODE) return true
@@ -447,6 +474,7 @@ export type UsageLimitCode =
   | 'overage_payment_pending'
   | 'email_verification_required'
   | 'account_review_required'
+  | 'account_banned'
   | 'overage_requires_paid_plan'
   /** @deprecated Pre-SHO-694 code for the same refusal. */
   | 'overage_requires_payment'
@@ -460,6 +488,7 @@ const USAGE_LIMIT_CODES: Record<string, UsageLimitCode> = {
   overage_payment_pending: 'overage_payment_pending',
   email_verification_required: 'email_verification_required',
   account_review_required: 'account_review_required',
+  account_banned: 'account_banned',
   overage_requires_paid_plan: 'overage_requires_paid_plan',
   overage_requires_payment: 'overage_requires_paid_plan',
   shogo_credit_hoshi_only: 'shogo_credit_hoshi_only',

@@ -20,7 +20,8 @@ import * as gamification from '../services/creator-gamification.service'
 import * as creatorFollowService from '../services/creator-follow.service'
 import { ensureLocalCreatorForFollow } from '../services/creator-follow.service'
 import { hasWorkspaceAccess } from '../services/workspace.service'
-import { getPackTemplate } from '@shogo/agent-runtime/src/pack-templates'
+import { getPackTemplate, packManifestOf, type PackTemplate } from '@shogo/agent-runtime/src/pack-templates'
+import type { SystemManifest } from '@shogo/agent-runtime/src/system-manifest'
 import { getShogoCloudUrl, getFrontendUrl } from '../lib/cloud-urls'
 import {
   shouldSkipForwardedHeader,
@@ -43,6 +44,20 @@ function parseAnswers(v: unknown): Record<string, unknown> | undefined {
 function getPackTemplateOr404(id: string) {
   const pack = getPackTemplate(id)
   return pack ?? null
+}
+
+/**
+ * A built-in pack's manifest, parsed at the route boundary so everything
+ * downstream (preview, apply, the schedule diff) reads a real
+ * `SystemManifest` with its defaults filled in. A template that will not parse
+ * is a server fault, so it answers `pack_invalid` instead of an unhandled 500.
+ */
+function packManifestOrError(pack: PackTemplate): { manifest: SystemManifest } | { error: string } {
+  try {
+    return { manifest: packManifestOf(pack) }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 function appConsentErrorResponse(c: any, err: AppConsentError) {
@@ -1106,7 +1121,9 @@ export function marketplaceRoutes() {
     if (!workspaceId) return c.json({ error: 'workspaceId is required' }, 400)
     if (!(await hasWorkspaceAccess(workspaceId, authCtx.userId))) return c.json({ error: 'workspace_access_denied' }, 403)
     const answers = parseAnswers(c.req.query('answers'))
-    const preview = await systemApply.previewSystemPack({ workspaceId, manifest: pack.manifest as any, answers })
+    const parsedPack = packManifestOrError(pack)
+    if ('error' in parsedPack) return c.json({ error: { code: 'pack_invalid', message: parsedPack.error } }, 500)
+    const preview = await systemApply.previewSystemPack({ workspaceId, manifest: parsedPack.manifest, answers })
     return c.json(preview)
   })
 
@@ -1118,7 +1135,9 @@ export function marketplaceRoutes() {
     const body = (await c.req.json().catch(() => ({}))) as { workspaceId?: string; answers?: Record<string, unknown> }
     if (!body.workspaceId) return c.json({ error: 'workspaceId is required' }, 400)
     if (!(await hasWorkspaceAccess(body.workspaceId, authCtx.userId))) return c.json({ error: 'workspace_access_denied' }, 403)
-    const manifest = pack.manifest as any
+    const parsedPack = packManifestOrError(pack)
+    if ('error' in parsedPack) return c.json({ error: { code: 'pack_invalid', message: parsedPack.error } }, 500)
+    const manifest = parsedPack.manifest
     const preview = await systemApply.previewSystemPack({ workspaceId: body.workspaceId, manifest, answers: body.answers })
     const blocking = preview.conflicts.filter((line) => line.includes('already exists'))
     if (blocking.length) return c.json({ error: { code: 'pack_conflict', message: 'This pack is already installed here', conflicts: blocking } }, 409)

@@ -96,6 +96,7 @@ export const MIRROR_MODELS: readonly string[] = [
   'ConversationDocRevision',
   'ConversationDocArchive',
   'SavedMessage',
+  'ThreadSidebarPin',
   'ConversationDraft',
   'ScheduledMessage',
   'ChatReminder',

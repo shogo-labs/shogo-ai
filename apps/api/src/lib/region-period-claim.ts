@@ -24,8 +24,18 @@
  *    (and SQLite) take a row lock, so of N concurrent pods exactly one sees its
  *    bucket win. The `create` path is only for the first tick a key ever runs.
  *
+ * Losing is a read, not a failed insert (SHO-714). Every losing caller used to
+ * fall through to `create` and eat a duplicate-key error, which is ~17,000
+ * Postgres ERRORs a day — one per non-winning pod per tick, plus every tick
+ * inside a longer period (`channels-indexer-full` asks for an hourly claim
+ * every minute, so 59 of its 60 calls failed). Now a caller whose `updateMany`
+ * moved nothing asks `findUnique` whether the row exists; if it does, a peer
+ * holds this bucket or a later one and the claim is lost with no write at all.
+ * `create` is reached only when the row is missing — a key's first-ever tick —
+ * and the P2002 catch covers the pods that race on exactly that tick.
+ *
  * On the desktop `platform_settings` is a plain SQLite table with one writer, so
- * the same code just works.
+ * the same code just works (and the equivalent silent failure is gone there too).
  */
 
 import { prisma } from './prisma'
@@ -58,8 +68,12 @@ export async function claimRegionPeriod(
     })
     if (moved.count > 0) return true
     // Either a peer already claimed this bucket, or this key has never run in
-    // this region. Let the insert decide: one pod creates the row, the rest
-    // collide on the primary key and lose.
+    // this region. Ask the row which it is — a lost claim must not cost a
+    // failing INSERT (SHO-714).
+    const existing = await prisma.platformSetting.findUnique({ where: { key }, select: { key: true } })
+    if (existing) return false
+    // First-ever tick for this key: one pod inserts the row, the rest collide on
+    // the primary key and lose (the P2002 catch below).
     await prisma.platformSetting.create({ data: { key, value: bucket } })
     return true
   } catch (err: any) {

@@ -12,7 +12,8 @@ import Stripe from 'stripe'
 import { getPriceId, getInstancePriceId } from './config/stripe-prices'
 import { getCurrencyForCountry, formatPrice, SUPPORTED_CURRENCIES } from './config/currencies'
 import { getExchangeRates, convertPrice } from './services/exchange-rate.service'
-import { buildRegionalPlans } from './config/regional-plan-pricing'
+import { buildRegionalPlans, regionalNotices } from './config/regional-plan-pricing'
+import { regionalOffers, trialReplacementOffer } from './config/intro-offers'
 import * as billingService from './services/billing.service'
 import * as billingSummaryService from './services/billing-summary.service'
 import * as appleIap from './services/apple-iap.service'
@@ -22,6 +23,7 @@ import * as nodeMetricsService from './services/node-metrics.service'
 import * as affiliateService from './services/affiliate.service'
 import * as trialService from './services/trial.service'
 import * as soloFounderService from './services/solo-founder.service'
+import * as basicIntroOfferService from './services/basic-intro-offer.service'
 import * as signupCreditService from './services/signup-credit.service'
 import * as shogoCreditService from './services/shogo-credit.service'
 import {
@@ -86,6 +88,9 @@ export {
   getExchangeRates,
   convertPrice,
   buildRegionalPlans,
+  regionalNotices,
+  regionalOffers,
+  trialReplacementOffer,
   billingService,
   billingSummaryService,
   appleIap,
@@ -95,6 +100,7 @@ export {
   affiliateService,
   trialService,
   soloFounderService,
+  basicIntroOfferService,
   signupCreditService,
   shogoCreditService,
   sendPlanUpgradedEmail,

@@ -31,6 +31,7 @@ import {
   publishedImageTagRef,
 } from '@shogo/shared-runtime/published-image-ref'
 import { prisma } from '../lib/prisma'
+import { runtimeFetch } from '../lib/runtime-fetch'
 import {
   publishedBuildPollIntervalMs,
   publishedBuildSetup,
@@ -531,10 +532,10 @@ export async function uploadPublishedArtifact(input: {
 
     const bucket = (process.env.PUBLISH_BUCKET || '').trim()
     if (!bucket) return { error: 'PUBLISH_BUCKET is not configured' }
-    const { getProjectPodUrl } = await import('../lib/knative-project-manager')
+    const { getProjectPodTarget } = await import('../lib/knative-project-manager')
     const { deriveProjectRuntimeToken } = await import('../lib/project-runtime-token')
     const { getS3Client } = await import('../lib/s3')
-    const podUrl = await getProjectPodUrl(input.projectId)
+    const target = await getProjectPodTarget(input.projectId)
     // The variant is part of the key: a SQLite context and a Postgres one are
     // different build inputs for the same commit, and reusing the SQLite tar in
     // a Postgres environment is how a LibSQL client ended up talking to
@@ -557,9 +558,16 @@ export async function uploadPublishedArtifact(input: {
     const requestArtifact = async (projectId: string) => {
       const query = new URLSearchParams({ projectId, bucket, key, putUrl })
       if (input.dbProvider === 'postgres') query.set('db', 'postgres')
-      const res = await fetch(`${podUrl}/agent/publish-artifact?${query.toString()}`, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: AbortSignal.timeout(publishArtifactUploadTimeoutMs()),
+      const res = await runtimeFetch({
+        logTag: 'publish/artifact',
+        init: {
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: AbortSignal.timeout(publishArtifactUploadTimeoutMs()),
+        },
+        resolve: async () => ({
+          url: `${target.url}/agent/publish-artifact?${query.toString()}`,
+          runtimeKey: target.runtimeKey ?? null,
+        }),
       })
       if (!res.ok) {
         const body = await res.text().catch(() => '')

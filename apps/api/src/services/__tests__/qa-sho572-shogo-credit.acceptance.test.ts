@@ -413,6 +413,23 @@ const prismaApi: any = {
       return { _sum: sums }
     },
   },
+  // SHO-706: the model registry and the public-alias map the Hoshi check reads.
+  // Mirrors production (read 2026-12-11): Hoshi 2.0 is the row `4fa677d1…`
+  // whose own DB alias carries the `hoshi-*` name; Hoshi 1.0 has no hoshi alias
+  // of its own and is reachable only through the public alias `hoshi-1-0`.
+  modelDefinition: {
+    findMany: async (args: any) =>
+      modelDefinitionRows.filter(
+        (row) => args?.where?.enabled === undefined || row.enabled === args.where.enabled,
+      ),
+  },
+  modelProvider: { findMany: async () => [] },
+  platformSetting: {
+    findUnique: async ({ where }: any) =>
+      where.key === 'public-models'
+        ? { key: 'public-models', value: JSON.stringify(publicModelRows) }
+        : null,
+  },
   $transaction: async (fn: any) => fn(prismaApi),
 }
 
@@ -427,6 +444,58 @@ function applyWalletData(w: Wallet, data: any) {
     }
   }
 }
+
+const HOSHI_2_0_ID = '4fa677d1-e4a6-4ea1-88b5-e57101e810cd'
+const HOSHI_1_0_ID = '38e6339d-9135-4aff-8641-eba3ae7bebe5'
+
+function modelDefinitionRow(over: Record<string, unknown>) {
+  return {
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'deepseek/deepseek-v4.1-flash-1017',
+    displayName: 'Hoshi',
+    shortDisplayName: 'Hoshi',
+    tier: 'economy',
+    family: 'deepseek',
+    generation: '2',
+    kind: null,
+    maxOutputTokens: 128_000,
+    enabled: true,
+    sortOrder: 1,
+    aliases: [],
+    capabilities: null,
+    description: null,
+    contextWindow: 128_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.15,
+    cachedInputPerMillion: 0.001,
+    cacheWritePerMillion: 0.15,
+    outputPerMillion: 0.3,
+    ...over,
+  }
+}
+
+const modelDefinitionRows: any[] = [
+  modelDefinitionRow({
+    id: HOSHI_2_0_ID,
+    displayName: 'Hoshi 2.0',
+    shortDisplayName: 'Hoshi 2.0',
+    aliases: ['hoshi-2-0', 'deepseek-flash'],
+  }),
+  modelDefinitionRow({
+    id: HOSHI_1_0_ID,
+    apiModel: 'mimo-v2.5',
+    displayName: 'Hoshi 1.0',
+    shortDisplayName: 'Hoshi 1.0',
+    family: 'mimo',
+    generation: '1',
+    aliases: ['mimo-v2.5'],
+  }),
+]
+
+const publicModelRows: any[] = [
+  { publicId: 'hoshi-1-0', displayName: 'Hoshi 1.0', backingModelId: HOSHI_1_0_ID, enabled: true },
+]
 
 mock.module('../../lib/prisma', () => ({
   prisma: prismaApi,
@@ -664,6 +733,25 @@ describe('AC1: Shogo credit pays for a Hoshi call', () => {
     const event = usageEvents.at(-1)!
     expect(event.source).toBe('promo')
     expect(event.actionMetadata?.shogoCreditGrantIds).toEqual([grant.id])
+  })
+
+  it('pays for Hoshi 2.0 sent as its model-definition id (SHO-706)', async () => {
+    // The app, the runtime and the AI proxy send the ModelDefinition id, not
+    // the public `hoshi-*` name — before SHO-706 every one of those calls was
+    // refused with `shogo_credit_hoshi_only` while the user was on Hoshi.
+    wallets.set('w1', freshWallet({ ...exhausted }))
+    const grant = seedCredit()
+
+    expect(
+      await billing.checkUsageBalance('w1', 1, 'u1', { shogoCredit: 'hoshi', shogoCreditModel: HOSHI_2_0_ID }),
+    ).toEqual({ ok: true })
+
+    const r = await consume({ billedUsd: 1.25, shogoCreditModel: HOSHI_2_0_ID })
+
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(8.75, 6)
+    expect(usageEvents.at(-1)!.actionMetadata?.shogoCreditGrantIds).toEqual([grant.id])
   })
 
   it('counts every spelling the user can type as Hoshi', async () => {

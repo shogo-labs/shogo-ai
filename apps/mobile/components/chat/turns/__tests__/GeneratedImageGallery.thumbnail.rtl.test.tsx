@@ -34,6 +34,7 @@ mock.module("../../../../lib/agent-fetch", () => ({
 }))
 mock.module("../../../../lib/auth-client", () => ({
   authClient: { getCookie: () => null },
+  nativeSessionCookie: () => null,
 }))
 mock.module("@shogo/shared-ui/primitives", () => ({
   cn: (...args: unknown[]) => args.filter(Boolean).join(" "),

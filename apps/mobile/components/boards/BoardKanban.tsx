@@ -53,7 +53,7 @@ export interface BoardKanbanProps {
 
 export function BoardKanban({ boardId, workspaceId, mentionables, selectedItemId, onOpenCard }: BoardKanbanProps) {
   const [query, setQuery] = useState('')
-  const { view, error, reload, setView } = useBoardView(boardId, workspaceId, query)
+  const { view, error, reload, setView, loadMore, loadingMore } = useBoardView(boardId, workspaceId, query)
   const [notice, setNotice] = useState<string | null>(null)
   const [dragging, setDragging] = useState<string | null>(null)
   const [menuFor, setMenuFor] = useState<WorkItem | null>(null)
@@ -213,6 +213,21 @@ export function BoardKanban({ boardId, workspaceId, mentionables, selectedItemId
               onPress={() => onOpenCard(item)}
             />
           ))}
+          {view.board.columns.filter((c) => view.columnMeta?.[c.id]?.nextCursor).map((c) => (
+            <Pressable
+              key={c.id}
+              accessibilityRole="button"
+              accessibilityLabel={`Show more cards in ${c.name}`}
+              disabled={loadingMore === c.id}
+              onPress={() => void loadMore(c.id)}
+              testID={`board-list-more-${c.name}`}
+              className="m-2 items-center rounded-md border border-border px-2 py-1.5 hover:bg-muted active:bg-muted"
+            >
+              <Text className="text-xs font-medium text-muted-foreground">
+                {loadingMore === c.id ? 'Loading…' : `Show ${(view.columnMeta?.[c.id]?.total ?? 0) - listed.filter((i) => i.columnId === c.id).length} more in ${c.name}`}
+              </Text>
+            </Pressable>
+          ))}
         </ScrollView>
       ) : (
         <ScrollView
@@ -237,6 +252,10 @@ export function BoardKanban({ boardId, workspaceId, mentionables, selectedItemId
               maxHeight={compact && size ? Math.max(240, size.height - PHONE_BOARD_CHROME) : undefined}
               column={column}
               items={grouped.get(column.id) ?? []}
+              total={view.columnMeta?.[column.id]?.total}
+              moreCursor={view.columnMeta?.[column.id]?.nextCursor ?? null}
+              loadingMore={loadingMore === column.id}
+              onShowMore={() => void loadMore(column.id)}
               sort={sort}
               issues={issues}
               byItem={byItem}
@@ -298,6 +317,12 @@ interface ColumnProps {
   maxHeight?: number
   column: BoardColumn
   items: WorkItem[]
+  /** Cards in this column on the server, including pages not loaded yet. */
+  total?: number
+  /** Set when a finished column has more cards behind "Show more". */
+  moreCursor?: string | null
+  loadingMore?: boolean
+  onShowMore?: () => void
   sort: BoardSort
   issues: HealthIssue[]
   byItem: Map<string, HealthIssue[]>
@@ -318,7 +343,7 @@ function Column(props: ColumnProps) {
   // Manual is the only sort where a drop has a visible "above this card" meaning.
   const manual = props.sort === 'manual'
   const [hoverCard, setHoverCard] = useState<string | null>(null)
-  const badges = columnBadges(column, items.length, props.issues)
+  const badges = columnBadges(column, props.total ?? items.length, props.issues)
   const agent = column.agentRef ? agentName(column.agentRef, props.mentionables) : null
   const arming = column.rules?.allowAutoMerge === true
   return (
@@ -360,7 +385,25 @@ function Column(props: ColumnProps) {
       )}
       dragging={!!props.dragging}
       onDropCard={(id) => props.onDrop(id, null)}
-      footer={<AddCard onAdd={props.onAdd} />}
+      footer={(
+        <View className="gap-2">
+          {props.moreCursor && props.onShowMore ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Show more cards in ${column.name}`}
+              disabled={props.loadingMore}
+              onPress={props.onShowMore}
+              testID={`board-column-more-${column.name}`}
+              className="items-center rounded-md border border-border px-2 py-1.5 hover:bg-muted active:bg-muted"
+            >
+              <Text className="text-xs font-medium text-muted-foreground">
+                {props.loadingMore ? 'Loading…' : `Show ${(props.total ?? 0) - items.length} more`}
+              </Text>
+            </Pressable>
+          ) : null}
+          <AddCard onAdd={props.onAdd} />
+        </View>
+      )}
     >
       {items.map((item) => (
         <DropZone

@@ -10,9 +10,10 @@ import { Platform } from 'react-native'
 import { useWorkspaceCollection } from '../contexts/domain'
 import { API_URL, createHttpClient } from './api'
 import { workspaceHttp } from './workspace-http'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 import { usePlatformConfig } from './platform-config'
 import { localFilePart } from './upload-part'
+import { useFirstPaint } from './first-paint'
 
 export type MeetingStatus = 'recording' | 'transcribing' | 'ready' | 'error'
 export type EnhanceStatus = 'idle' | 'running' | 'ready' | 'error' | 'skipped'
@@ -78,22 +79,43 @@ export function usePersonalMeetingsWorkspaceId(): string | null {
   const fromCollection =
     ((workspaces?.all ?? []) as Array<{ id: string; kind?: string }>).find((w) => w.kind === 'personal')?.id ?? null
   const [fromLocal, setFromLocal] = useState<string | null>(null)
+  // The install's own meeting scope is not part of the first screen; ask once
+  // the message list has painted so it stops taking an early round trip
+  // (SHO-705).
+  const painted = useFirstPaint()
 
   useEffect(() => {
-    if (fromCollection || !localMode) return
+    if (fromCollection || !localMode || !painted) return
     let cancelled = false
     // `/api/local/*` is this computer's own API, never a workspace's, so it
     // stays on the bare client.
-    createHttpClient()
-      .get<{ workspaceId: string | null }>('/api/local/meetings/workspace')
-      .then((res) => {
-        if (!cancelled) setFromLocal(res.data.workspaceId ?? null)
-      })
-      .catch(() => {})
+    // Retried: this runs during a cold boot, and a single failed call used to
+    // leave the id null for the whole session (no live transcript, no notes
+    // that save, no upload) because the effect never ran again.
+    const RETRY_MS = [0, 500, 1_500, 4_000]
+    const timers: Array<ReturnType<typeof setTimeout>> = []
+    const retry = (attempt: number) => {
+      timers.push(setTimeout(() => ask(attempt), RETRY_MS[attempt]))
+    }
+    const ask = (attempt: number) => {
+      createHttpClient()
+        .get<{ workspaceId: string | null }>('/api/local/meetings/workspace')
+        .then((res) => {
+          if (cancelled) return
+          const id = res.data.workspaceId ?? null
+          if (id) setFromLocal(id)
+          else if (attempt + 1 < RETRY_MS.length) retry(attempt + 1)
+        })
+        .catch(() => {
+          if (!cancelled && attempt + 1 < RETRY_MS.length) retry(attempt + 1)
+        })
+    }
+    ask(0)
     return () => {
       cancelled = true
+      for (const t of timers) clearTimeout(t)
     }
-  }, [fromCollection, localMode])
+  }, [fromCollection, localMode, painted])
 
   return fromCollection ?? fromLocal
 }
@@ -293,8 +315,7 @@ export async function uploadMeetingAudio(
 }
 
 function nativeAuthCookie(): string | null {
-  const getCookie = (authClient as { getCookie?: () => string | null }).getCookie
-  return typeof getCookie === 'function' ? getCookie() || null : null
+  return nativeSessionCookie()
 }
 
 /** Link recipients open in a browser; native builds point at the web app. */

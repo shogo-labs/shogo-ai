@@ -11,6 +11,7 @@ import { useSDKDomain, useSDKHttp } from "../domain"
 import type { IDomainStore } from "@shogo/domain-stores"
 import { resolveUsageWindows } from "./usage-windows"
 import { subscribeAppActivity } from "../lib/app-activity"
+import type { IntroOffer } from "../lib/intro-offer"
 
 /**
  * Why a paid workspace cannot spend overage right now (SHO-694), as reported by
@@ -170,6 +171,14 @@ export interface BillingDataState {
   /** The workspace can start the 7-day free trial (card required). */
   trialEligible: boolean
   /**
+   * The checkout that replaces the trial for this visitor, priced and
+   * eligibility-checked by the server (SHO-727). Null outside its country (most
+   * visitors), which is when `trialEligible` above is what the CTAs read. When
+   * set, the CTAs label and route themselves from it — never with a price typed
+   * on the client.
+   */
+  introOffer: IntroOffer | null
+  /**
    * A workspace created now would start on the 7-day trial (SHO-692), from the
    * user-level eligibility check. The New workspace page labels its button with
    * this. `false` until workspace-plan resolves.
@@ -197,15 +206,13 @@ export interface BillingDataState {
   billingWorkspace: { id: string; name: string } | null
   /**
    * Per-attachment cap for agent-chat uploads, in bytes (SHO-370). Free is a
-   * hard 100 MB; paid tiers get 500 MB. Falls back to the paid cap while the
-   * plan is still loading (or when billing is off / local mode), so a desktop
-   * user is never blocked by a slow fetch — the server is the real gate.
+   * hard 100 MB; paid tiers get 500 MB. `null` until `/api/billing/workspace-plan`
+   * answers (or when billing is off / local mode): the client never claims a
+   * cap the API has not confirmed, so a composer that sees `null` lets the pick
+   * through and the server refuses it with its own limit message (SHO-702).
    */
-  chatAttachmentBytes: number
+  chatAttachmentBytes: number | null
 }
-
-/** Paid per-attachment cap, used as the client fallback (SHO-370). */
-export const DEFAULT_CHAT_ATTACHMENT_BYTES = 500 * 1024 * 1024
 
 /** Usage events are fetched one page at a time via the collection's offset/limit. */
 const USAGE_EVENTS_PAGE_SIZE = 50
@@ -252,6 +259,9 @@ export function useBillingData(
   // resolves; callers fall back to the paid cap so a slow fetch never blocks.
   const [chatAttachmentBytes, setChatAttachmentBytes] = useState<number | undefined>(undefined)
   const [trial, setTrial] = useState<{ eligible: boolean; endsAt: string | null }>({ eligible: false, endsAt: null })
+  // The trial-replacement offer this visitor may buy (SHO-727). `null` until the
+  // plan resolves, and for everyone outside its country.
+  const [introOffer, setIntroOffer] = useState<IntroOffer | null>(null)
   // Why the trial is refused, when it is (SHO-662). `undefined` until the plan
   // resolves; null when eligible.
   const [trialIneligibleReason, setTrialIneligibleReason] = useState<TrialIneligibleReason | null>(null)
@@ -310,6 +320,7 @@ export function useBillingData(
           promoCredit?: PromoCreditView
           limits?: { chatAttachmentBytes?: number; trialMaxSeats?: number }
           trialEligible?: boolean
+          introOffer?: IntroOffer | null
           newWorkspaceTrialEligible?: boolean
           trialIneligibleReason?: TrialIneligibleReason | null
           trialEndsAt?: string | null
@@ -344,6 +355,7 @@ export function useBillingData(
               setTrialMaxSeats(data.limits.trialMaxSeats)
             }
             setTrial({ eligible: !!data.trialEligible, endsAt: data.trialEndsAt ?? null })
+            setIntroOffer(data.introOffer ?? null)
             setNewWorkspaceTrialEligible(!!data.newWorkspaceTrialEligible)
             setTrialIneligibleReason(data.trialEligible ? null : data.trialIneligibleReason ?? null)
             if (typeof data.paidTier === "boolean") setPaidTier(data.paidTier)
@@ -607,8 +619,9 @@ export function useBillingData(
     usageWindows: liveUsageWindows,
     shogoCredit,
     promoCredit: shogoCredit,
-    chatAttachmentBytes: chatAttachmentBytes ?? DEFAULT_CHAT_ATTACHMENT_BYTES,
+    chatAttachmentBytes: chatAttachmentBytes ?? null,
     trialEligible: trial.eligible,
+    introOffer,
     newWorkspaceTrialEligible,
     trialIneligibleReason,
     trialEndsAt: trial.endsAt,

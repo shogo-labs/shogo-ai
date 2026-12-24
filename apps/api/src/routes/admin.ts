@@ -26,6 +26,9 @@ import {
   type ContentSettingsPatch,
 } from '../services/affiliate-content-settings.service'
 import { payoutAffiliate, type PayoutAffiliateResult } from '../services/affiliate.service'
+import { introOfferReport, istDayWindow } from '../services/intro-offer-report.service'
+import { STRIPE_API_VERSION } from '../lib/stripe-helpers'
+import Stripe from 'stripe'
 import {
   adminSetSocialAccount,
   ContentAffiliateError,
@@ -86,6 +89,10 @@ export function adminRoutes(): Hono {
   // workspace's running hours and what the platform pays for them.
   router.use('/compute', requireSuperAdmin)
   router.use('/heartbeats/*', requireSuperAdmin)
+  // Which checkout a "Start trial" opens in India and whether people pay in it
+  // (SHO-727). Super-admin only, and registered before the broad
+  // '/analytics/*' scope gate so a scoped analytics admin cannot read it.
+  router.use('/analytics/intro-offer-report', requireSuperAdmin)
   // Affiliate program management (creator approval, rate/CPM overrides,
   // payouts) is delegable to the creators:write scope. Must also be deferred
   // by requireSuperAdminUnlessScoped (see middleware/admin-access.ts
@@ -118,6 +125,7 @@ export function adminRoutes(): Hono {
   // Marketing-only analytics endpoints.
   for (const p of [
     '/analytics/funnel',
+    '/analytics/first-72h-cohorts',
     '/analytics/user-activity',
     '/analytics/template-engagement',
     '/analytics/source-breakdown',
@@ -175,14 +183,52 @@ export function adminRoutes(): Hono {
   // --------------------------------------------------------------------------
 
   /**
+   * GET /analytics/intro-offer-report?offer=india_intro&country=IN&from=YYYY-MM-DD&to=YYYY-MM-DD
+   *
+   * Opens → paid → UPI vs card per IST day for one intro offer, plus the same
+   * length of time immediately before it for card trials from that country
+   * (SHO-727). The readout that decides "put the effort into onboarding" vs
+   * "look at Razorpay" comes from this. Same service as
+   * `apps/api/scripts/intro-offer-report.ts`.
+   */
+  router.get('/analytics/intro-offer-report', async (c) => {
+    const offer = (c.req.query('offer') ?? 'india_intro').trim()
+    const country = (c.req.query('country') ?? 'IN').trim().toUpperCase()
+    const today = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const fromYmd = c.req.query('from') ?? today
+    const toYmd = c.req.query('to') ?? today
+    if (!process.env.STRIPE_SECRET_KEY) {
+      return c.json({ error: { code: 'stripe_not_configured', message: 'Stripe is not configured' } }, 503)
+    }
+    // Both dates are inclusive IST calendar days; the service takes a
+    // half-open instant range.
+    let window: { from: Date; to: Date }
+    try {
+      window = istDayWindow(fromYmd, toYmd)
+    } catch (error: any) {
+      return c.json({ error: { code: 'invalid_window', message: error.message } }, 400)
+    }
+    try {
+      const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION })
+      const report = await introOfferReport({ stripe, prisma, offer, country, ...window })
+      return c.json({ ok: true, ...report })
+    } catch (error: any) {
+      return c.json({ error: { code: 'report_failed', message: error.message } }, 500)
+    }
+  })
+
+  /**
    * GET /conversions/weekly?weeks=8 — ad conversions, one row per ISO week
    * (SHO-635).
    *
    * Answers "did the ad platforms see what we charged for?" without exporting
    * anything: per week, the accounts created, the attribution rows written (the
    * `CompleteRegistration` cohort), trials started, subscriptions whose first
-   * payment landed, and first agent turns (`Activated`) — each with the count
-   * that carried an `fbc`. Counts only: no email, no id, no PII.
+   * payment landed, first typed messages (`Activated`), 5 typed messages inside
+   * 24h (`Engaged`) and a typed message 20h–7d after sign-up (`Returned`) —
+   * each with the count that carried an `fbc`. Counts only: no email, no id, no
+   * PII. `Engaged` / `Returned` exist so Russell can check the ~100/wk and
+   * ~60/wk volumes SHO-708 was planned from against what Meta received.
    *
    * Gated by `marketing:read` (super_admin passes everything), so the ads agent
    * reads it with a `shogo_sk_*` key minted by an admin.
@@ -194,7 +240,7 @@ export function adminRoutes(): Hono {
     const since = reconciliationWindowStart(weeks, now)
 
     try {
-      const [users, signups, trials, subscriptions, activations] = await Promise.all([
+      const [users, signups, trials, subscriptions, activations, engagements, returns] = await Promise.all([
         prisma.user.findMany({
           where: { createdAt: { gte: since } },
           select: { id: true, createdAt: true },
@@ -214,6 +260,17 @@ export function adminRoutes(): Hono {
         prisma.signupAttribution.findMany({
           where: { activatedAt: { gte: since } },
           select: { userId: true, activatedAt: true, fbc: true },
+        }),
+        // The two early signals (SHO-708): 5 typed messages inside 24h, and a
+        // typed message 20h–7d after sign-up. Counted from their claims, so a
+        // week's number is exactly what Meta was sent.
+        prisma.signupAttribution.findMany({
+          where: { engagedAt: { gte: since } },
+          select: { userId: true, engagedAt: true, fbc: true },
+        }),
+        prisma.signupAttribution.findMany({
+          where: { returnedAt: { gte: since } },
+          select: { userId: true, returnedAt: true, fbc: true },
         }),
       ])
 
@@ -264,6 +321,12 @@ export function adminRoutes(): Hono {
         paidSubscriptions,
         activations: activations
           .map((activation) => withFbc(activation.userId, activation.activatedAt))
+          .filter((fact): fact is DatedFact => fact !== null),
+        engaged: engagements
+          .map((engagement) => withFbc(engagement.userId, engagement.engagedAt))
+          .filter((fact): fact is DatedFact => fact !== null),
+        returned: returns
+          .map((row) => withFbc(row.userId, row.returnedAt))
           .filter((fact): fact is DatedFact => fact !== null),
       }, weeks, now)
 
@@ -781,6 +844,47 @@ export function adminRoutes(): Hono {
       return c.json({ ok: true, data })
     } catch (error: any) {
       console.error('[Admin] Funnel error:', error)
+      return c.json({ error: { code: 'analytics_failed', message: error.message } }, 500)
+    }
+  })
+
+  // --------------------------------------------------------------------------
+  // First-72-hours cohorts (SHO-703)
+  // --------------------------------------------------------------------------
+
+  /**
+   * GET /analytics/first-72h-cohorts?period=90d&excludeInternal=true&inactiveDays=14
+   *
+   * What paying, churned and active-free signups did inside their first 72h —
+   * aggregates only, so the ads agent can target the behaviour that predicts
+   * conversion without ever seeing an email, id or name. `analytics:read`
+   * passes the marketing gate (`ai:read` does not).
+   */
+  router.get('/analytics/first-72h-cohorts', async (c) => {
+    const url = new URL(c.req.url)
+
+    const rawPeriod = url.searchParams.get('period') ?? '90d'
+    if (!analytics.isAnalyticsPeriod(rawPeriod)) {
+      return c.json({ error: { code: 'invalid_period', message: `period must be one of ${analytics.ANALYTICS_PERIODS.join(', ')}` } }, 400)
+    }
+
+    const rawInactiveDays = url.searchParams.get('inactiveDays') ?? '14'
+    const inactiveDays = Number(rawInactiveDays)
+    if (!/^\d+$/.test(rawInactiveDays) || inactiveDays < 1 || inactiveDays > 90) {
+      return c.json({ error: { code: 'invalid_inactive_days', message: 'inactiveDays must be an integer from 1 to 90' } }, 400)
+    }
+
+    const excludeInternal = url.searchParams.get('excludeInternal') !== 'false'
+
+    try {
+      const data = await cachedAnalytics(
+        'first-72h-cohorts',
+        `period=${rawPeriod}&excludeInternal=${excludeInternal}&inactiveDays=${inactiveDays}`,
+        () => analytics.getFirst72hCohorts(rawPeriod, { excludeInternal, inactiveDays }),
+      )
+      return c.json({ ok: true, data })
+    } catch (error: any) {
+      console.error('[Admin] First-72h cohorts error:', error)
       return c.json({ error: { code: 'analytics_failed', message: error.message } }, 500)
     }
   })

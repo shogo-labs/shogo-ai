@@ -236,11 +236,12 @@ export function buildSoloFounderCheckoutParams(
         }),
     ...(input.referralId ? { client_reference_id: input.referralId } : {}),
     // Fraud rules (SHO-409): a cheap year of Business attracts stolen and
-    // prepaid cards. Cards only, and ask the issuer for 3DS on every payment.
-    // Checkout cannot filter by funding type — prepaid is refused in the
-    // webhook, before anything is provisioned.
+    // prepaid cards. Cards only, and 3DS is risk-based (`automatic`, SHO-709)
+    // rather than forced on every card. Checkout cannot filter by funding type
+    // — prepaid is refused in the webhook, before anything is provisioned,
+    // which is why this one stays card-only: the refusal reads `funding`.
     payment_method_types: ['card'],
-    payment_method_options: { card: { request_three_d_secure: 'any' } },
+    payment_method_options: { card: { request_three_d_secure: 'automatic' } },
     // Keep Stripe's recovery link on the expired session so an abandoned Solo
     // Founder checkout can be followed up with a working resume URL (SHO-615).
     after_expiration: { recovery: { enabled: true } },

@@ -63,8 +63,15 @@ export const MAX_SYSTEM_TOKEN_LIFETIME_SEC = 2 * 60 * 60
 /** Longest lifetime any proxy token may carry (runtime pod tokens: 7 days). */
 export const MAX_TOKEN_LIFETIME_SEC = 7 * 24 * 60 * 60
 
-/** Any token that names the system sentinel in either field is a server token. */
-function claimsSystemScope(payload: { projectId?: unknown; workspaceId?: unknown }): boolean {
+/**
+ * Any token that names the system sentinel in either field is a server token.
+ *
+ * Exported so the proxy can apply the same test when it enforces the
+ * per-tag system-token policy (`routes/ai-proxy.ts` `enforceSystemTokenPolicy`);
+ * a token signed under the system key must never be trusted for more than
+ * policy allows, whatever other claims it carries.
+ */
+export function claimsSystemScope(payload: { projectId?: unknown; workspaceId?: unknown }): boolean {
   return payload.projectId === SYSTEM_PROJECT_ID || payload.workspaceId === SYSTEM_WORKSPACE_ID
 }
 

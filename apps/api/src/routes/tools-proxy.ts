@@ -686,8 +686,8 @@ export function toolsProxyRoutes() {
       if (process.env.SHOGO_LOCAL_MODE !== 'true') {
         const balanceCheck = await billingService.checkUsageBalance(auth.workspaceId, 0.001, auth.userId)
         if (!balanceCheck.ok) {
-          const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
-          return c.json({ error: { message, type: 'billing_error', code } }, 402)
+          const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+          return c.json({ error: { message, type: 'billing_error', code } }, status)
         }
       }
 
@@ -855,7 +855,7 @@ export function toolsProxyRoutes() {
     if (process.env.SHOGO_LOCAL_MODE !== 'true') {
       const balanceCheck = await billingService.checkUsageBalance(auth.workspaceId, 0.001, auth.userId)
       if (!balanceCheck.ok) {
-        const { code, message } = billingService.usageLimitErrorPayload(balanceCheck.reason)
+        const { code, message, status } = billingService.usageLimitErrorPayload(balanceCheck.reason)
         return c.json(
           {
             error: {
@@ -864,7 +864,7 @@ export function toolsProxyRoutes() {
               code,
             },
           },
-          402,
+          status,
         )
       }
     }

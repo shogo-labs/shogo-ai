@@ -2,18 +2,13 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { Platform } from 'react-native'
 import { PLAN_PRICING } from './billing-config'
-import { signupEventId, trialEventId } from '@shogo/shared-app/conversion-events'
+import { initiateCheckoutEventId, signupEventId, trialEventId } from '@shogo/shared-app/conversion-events'
 
 declare global {
   interface Window {
     fbq?: (...args: unknown[]) => void
     gtag?: (...args: unknown[]) => void
   }
-}
-
-let eventCounter = 0
-function generateEventId(prefix: string) {
-  return `${prefix}_${Date.now()}_${++eventCounter}`
 }
 
 function isWeb() {
@@ -105,27 +100,47 @@ export function lookupPlanValue(
   return unit * safeSeats
 }
 
+/**
+ * A Checkout session now exists (SHO-709). Call this only with the `sessionId`
+ * the checkout route returned — never on the plan-button tap, which is
+ * `trackPlanClick`. Firing it at the tap counted 97 "checkouts" in December
+ * against 146 sessions actually opened, and every refused trial inflated it.
+ *
+ * The id is the session id, which is also what the server's Conversions API
+ * `InitiateCheckout` uses, so the two are one conversion in Meta.
+ */
 export function trackInitiateCheckout(params: {
   planId: string
   billingInterval: string
   seats?: number
   value?: number
+  /**
+   * The ISO currency the session charges in. The server returns it with the
+   * checkout (an offer that is not USD — the India ₹99 one — must not be
+   * reported as dollars). Absent means the plan ladder's USD price.
+   */
+  currency?: string
+  /** `metadata.offer` of the session (`basic_intro`, `india_intro`). */
+  offer?: string | null
   workspaceId?: string
+  sessionId: string
 }) {
   const value = params.value ?? lookupPlanValue(params.planId, params.billingInterval, params.seats)
-  const eventId = generateEventId('checkout')
+  const currency = (params.currency ?? 'USD').toUpperCase()
+  const eventId = initiateCheckoutEventId(params.sessionId)
 
   fbq('track', 'InitiateCheckout', {
     content_ids: [params.planId],
     content_name: params.planId,
     content_category: 'subscription',
-    currency: 'USD',
+    currency,
     value,
     num_items: 1,
+    ...(params.offer ? { offer: params.offer } : {}),
   }, { eventID: eventId })
 
   gtag('event', 'begin_checkout', {
-    currency: 'USD',
+    currency,
     value,
     items: [{
       item_id: params.planId,
@@ -158,6 +173,8 @@ export function trackPurchase(params: {
   currency?: string
   workspaceId?: string
   sessionId?: string
+  /** `metadata.offer` from verify-checkout; the server's Purchase carries it too. */
+  offer?: string | null
 }) {
   const hasChargedValue = params.value != null
   const value = params.value ??
@@ -177,6 +194,7 @@ export function trackPurchase(params: {
       currency,
       value,
       num_items: 1,
+      ...(params.offer ? { offer: params.offer } : {}),
     }, { eventID: eventId })
   }
 
@@ -249,7 +267,7 @@ export function trackBillingView(params: {
  */
 export function trackPlanClick(params: {
   planId: string
-  action: 'checkout' | 'trial' | 'change' | 'contact'
+  action: 'checkout' | 'trial' | 'offer' | 'change' | 'contact'
   billingInterval?: string
   seats?: number
   workspaceId?: string

@@ -33,6 +33,25 @@ beforeAll(() => {
         return Response.json({ id: 'u1', query: url.search })
       }
       if (url.pathname === '/echo') return new Response(`${req.method}`)
+      // What a PostHog-style `/ingest/*` route does: gzip its own body because
+      // the browser asked for it (SHO-707 §D).
+      if (url.pathname === '/gz') {
+        const body = Bun.gzipSync(Buffer.from(JSON.stringify({ ok: true, path: url.pathname })))
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'content-encoding': 'gzip',
+            'content-length': String(body.byteLength),
+          },
+        })
+      }
+      if (url.pathname === '/hdrs') {
+        return Response.json({
+          proto: req.headers.get('x-forwarded-proto'),
+          host: req.headers.get('x-forwarded-host'),
+        })
+      }
       return new Response('not found', { status: 404 })
     },
   })
@@ -73,6 +92,43 @@ describe('proxyCustomServer', () => {
     const res = await proxy('/nope')
     expect(res.status).toBe(404)
     expect(await res.text()).toBe('not found')
+  })
+
+  it('never re-labels a decoded gzip body: no content-encoding, no stale length', async () => {
+    const res = await proxyCustomServer({
+      port: server.port,
+      path: '/gz',
+      search: '',
+      method: 'GET',
+      headers: new Headers({ 'accept-encoding': 'gzip' }),
+      body: null,
+    })
+
+    // The body the next hop receives is plain JSON, so the framing headers that
+    // described the compressed bytes must not ride along (ZlibError / 502).
+    expect(res.headers.get('content-encoding')).toBeNull()
+    expect(res.headers.get('content-length')).toBeNull()
+    expect(await res.json()).toEqual({ ok: true, path: '/gz' })
+  })
+
+  it('keeps a truthful content-length when the upstream did not encode', async () => {
+    const res = await proxy('/api/me', { search: '?x=1' })
+    expect(res.headers.get('content-encoding')).toBeNull()
+    expect(res.headers.get('content-length')).not.toBeNull()
+  })
+
+  it('passes X-Forwarded-Proto/Host through to the project\u2019s server (the full chain)', async () => {
+    // The API stamps these on its hop; this hop must not drop them, or the app
+    // builds http:// sign-in URLs and posts them back to the wrong host.
+    const res = await proxyCustomServer({
+      port: server.port,
+      path: '/hdrs',
+      search: '',
+      method: 'GET',
+      headers: new Headers({ 'x-forwarded-proto': 'https', 'x-forwarded-host': 'learn.shogo.ai' }),
+      body: null,
+    })
+    expect(await res.json()).toEqual({ proto: 'https', host: 'learn.shogo.ai' })
   })
 
   it('answers 502 when nothing is listening on the port', async () => {

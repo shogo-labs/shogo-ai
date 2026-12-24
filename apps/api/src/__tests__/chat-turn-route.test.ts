@@ -161,14 +161,19 @@ mock.module('../lib/voice-context', () => ({
 // `streamText` will accept (we mock streamText itself, so the model shape
 // doesn't have to be real). The chat route resolves its LLM through this
 // shared helper now (Anthropic + custom providers), so mocking it here keeps
-// the route's `resolveChatModel` returning a usable model.
+// the route's `resolveChatModel` returning a usable model. Every call is
+// recorded so a test can check WHICH proxy credentials it was given (SHO-725).
+const resolveLanguageModelCalls: Array<{ modelId: string; opts?: any }> = []
 mock.module('../lib/resolve-language-model', () => ({
   DEFAULT_ASSISTANT_MODEL: 'hoshi-1.0',
-  resolveLanguageModel: (modelId: string) => ({
-    model: { __mockModel: true },
-    billingModelId: modelId,
-    provider: 'custom',
-  }),
+  resolveLanguageModel: (modelId: string, opts?: any) => {
+    resolveLanguageModelCalls.push({ modelId, opts })
+    return {
+      model: { __mockModel: true },
+      billingModelId: modelId,
+      provider: 'custom',
+    }
+  },
 }))
 
 // `ai` — stub `streamText` so we can assert the system prompt without
@@ -203,6 +208,7 @@ mock.module('ai', () => ({
 
 // ─── Import real code under test (AFTER mocks) ────────────────────────────
 const { deriveRuntimeToken } = await import('../lib/runtime-token')
+const { verifyProxyToken } = await import('../lib/ai-proxy-token')
 const { authMiddleware } = await import('../middleware/auth')
 const { chatRoutes } = await import('../routes/chat')
 
@@ -230,6 +236,7 @@ beforeEach(() => {
   currentSession = { user: { id: USER_A } }
   resolveVoiceContextMock.mockClear()
   streamTextMock.mockClear()
+  resolveLanguageModelCalls.length = 0
   mockPrisma.project.findUnique.mockClear()
   mockPrisma.member.findMany.mockClear()
   mockPrisma.user.findUnique.mockClear()
@@ -684,5 +691,39 @@ describe('POST /api/chat/turn — happy path', () => {
       tools?: Record<string, unknown>
     }
     expect(Object.keys(args.tools!)).toEqual(['lookup_user'])
+  })
+
+  test('spends a token for the caller\u2019s project + workspace, never the server\u2019s own (SHO-725)', async () => {
+    // The server token IS configured in this environment; the route must not
+    // use it: the model id comes from the caller's own agent manifest, so the
+    // caller's workspace pays and is gated like any other call.
+    const previousToken = process.env.AI_PROXY_TOKEN
+    process.env.AI_PROXY_TOKEN = 'server-owned-token'
+    try {
+      const app = createApp()
+      const res = await app.request('/api/chat/turn', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(validBody),
+      })
+      expect(res.status).toBe(200)
+
+      const call = resolveLanguageModelCalls.at(-1)!
+      expect(call.opts?.proxy?.url).toMatch(/\/api\/ai\/v1$/)
+      expect(call.opts?.proxy?.token).toBeTruthy()
+      expect(call.opts.proxy.token).not.toBe('server-owned-token')
+
+      const payload = await verifyProxyToken(call.opts.proxy.token)
+      expect(payload).toMatchObject({
+        projectId: PROJECT_A,
+        workspaceId: WORKSPACE_A,
+        userId: USER_A,
+      })
+      // Short-lived: 10 minutes, not the old week-long pod token.
+      expect(payload!.exp - payload!.iat).toBeLessThanOrEqual(10 * 60)
+    } finally {
+      if (previousToken === undefined) delete process.env.AI_PROXY_TOKEN
+      else process.env.AI_PROXY_TOKEN = previousToken
+    }
   })
 })

@@ -154,12 +154,48 @@ jobs:
           echo "::error::Forced failure: workflow_dispatch asked for force_fail=true, to prove the main-red issue path."
           exit 1
 
+  # SHO-728: the nightly native smoke (both lanes, signed in, on a real
+  # simulator/emulator) was red every night from Nov 13 and nobody saw it —
+  # `Build for simulator` failed in the expo-updates resource phase, so nothing
+  # ever launched the binary and an App Store build that could not sign in
+  # shipped. A red nightly now shows up in the one main-red issue like any other
+  # red on main.
+  native-smoke:
+    name: Native smoke (last nightly)
+    if: github.ref == 'refs/heads/main' || github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - name: Latest scheduled native smoke on main must be green
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          json=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow native-smoke.yml \
+            --branch main --event schedule --limit 1 \
+            --json status,conclusion,createdAt,url)
+          if [ "$(jq 'length' <<<"${json}")" = "0" ]; then
+            echo "::error::native-smoke has never run on its schedule; the native lanes are unwatched."
+            exit 1
+          fi
+          status=$(jq -r '.[0].status' <<<"${json}")
+          conclusion=$(jq -r '.[0].conclusion' <<<"${json}")
+          url=$(jq -r '.[0].url' <<<"${json}")
+          echo "latest nightly native smoke: ${status}/${conclusion} ${url}"
+          if [ "${status}" != "completed" ] || [ "${conclusion}" != "success" ]; then
+            echo "::error::The nightly native smoke (iOS + Android, signed in) is not green: ${conclusion} — ${url}"
+            exit 1
+          fi
+
   # Owns the issue, so an hourly run can only ever touch one of them: two
   # matrix legs going red in the same hour write to the same issue instead of
   # racing to create two.
   report:
     name: main-red issue
-    needs: [test]
+    needs: [test, native-smoke]
     if: always() && (github.ref == 'refs/heads/main' || github.event_name != 'schedule')
     runs-on: ubuntu-latest
     permissions:
@@ -186,11 +222,22 @@ jobs:
       - name: Open, update or close the main-red issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TESTS_RESULT: ${{ needs.test.result }}
+          UNIT_RESULT: ${{ needs.test.result }}
+          NATIVE_RESULT: ${{ needs.native-smoke.result }}
           FORCE_FAIL: ${{ inputs.force_fail }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # Both halves of main's health: the unit suites and the nightly native
+          # smoke (SHO-728). `neutral` (cancelled/skipped) says nothing, so it
+          # leaves an open issue alone instead of claiming a red nobody saw.
+          if [ "${UNIT_RESULT}" = "failure" ] || [ "${NATIVE_RESULT}" = "failure" ]; then
+            TESTS_RESULT=failure
+          elif [ "${UNIT_RESULT}" = "success" ] && [ "${NATIVE_RESULT}" = "success" ]; then
+            TESTS_RESULT=success
+          else
+            TESTS_RESULT=neutral
+          fi
           label=main-red
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 

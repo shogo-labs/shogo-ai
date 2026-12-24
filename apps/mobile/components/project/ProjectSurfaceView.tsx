@@ -59,11 +59,13 @@ function ProjectCanvasSurface({
   agentUrl,
   canvasBaseUrl,
   previewUrl,
+  projectId,
   onRetryRuntime,
 }: {
   agentUrl: string | null;
   canvasBaseUrl: string | null;
   previewUrl: string | null;
+  projectId: string;
   /** Re-resolve `/sandbox/url` — the only recovery when no runtime URL exists. */
   onRetryRuntime?: () => void;
 }) {
@@ -146,6 +148,7 @@ function ProjectCanvasSurface({
         agentUrl={agentUrl}
         canvasBaseUrl={canvasBaseUrl}
         previewUrl={previewUrl}
+        projectId={projectId}
       />
     );
   }
@@ -258,6 +261,7 @@ export const ProjectSurfaceView = observer(function ProjectSurfaceView({
             agentUrl={agentUrl}
             canvasBaseUrl={canvasBaseUrl}
             previewUrl={previewUrl}
+            projectId={projectId}
             onRetryRuntime={retryRuntime}
           />
         );

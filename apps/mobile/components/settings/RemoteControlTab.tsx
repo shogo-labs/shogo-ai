@@ -46,7 +46,7 @@ import { useActiveInstance } from '../../contexts/active-instance'
 import { useInstancePicker, type Instance } from '@shogo/shared-app/hooks'
 import { MachineSyncSettings } from './MachineSyncSettings'
 import { API_URL } from '../../lib/api'
-import { authClient } from '../../lib/auth-client'
+import { nativeSessionCookie } from '../../lib/auth-client'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
 import {
   Card,
@@ -59,7 +59,7 @@ import { Spinner } from '@/components/ui/spinner'
 
 function getAuthHeaders(): Record<string, string> {
   if (Platform.OS === 'web') return {}
-  const cookie = (authClient as any).getCookie?.()
+  const cookie = nativeSessionCookie()
   return cookie ? { Cookie: cookie } : {}
 }
 

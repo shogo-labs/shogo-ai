@@ -37,20 +37,22 @@ import {
 import { useAuth } from '../../contexts/auth'
 import { useWorkspaceCollection, useDomainHttp } from '../../contexts/domain'
 import { api } from '../../lib/api'
+import type { CheckoutParams } from '../../lib/api'
 import { checkoutRedirectBase, completeNativeCheckout, redirectToCheckout } from '../../lib/stripe-checkout'
 import { clearPendingLicenseCode } from '../../lib/pending-license'
 import { purchaseSubscription, finishPurchase, restorePurchases, initIapListeners, IapError, APP_STORE_SUBSCRIPTIONS_URL } from '../../lib/iap'
 import type { IapPurchaseResult } from '../../lib/iap'
-import type { RegionalPricingResponse } from '../../lib/api'
 import { getRewardfulReferral } from '../../lib/rewardful'
 import { nativeActivePill } from '../../lib/native-active-shadow'
 import { trackInitiateCheckout, trackPurchase, trackTrialStart, trackBillingView, trackPlanClick, trackPlanChange, trackCancel } from '../../lib/tracking'
 import { resolveActiveWorkspaceId, setActiveWorkspaceId } from '../../lib/workspace-store'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
+import { useRegionalPricing } from '../../lib/regional-pricing'
 import { useWorkspaceInView } from '../../hooks/useWorkspaceInView'
 import { HostedWorkspaceBillingNotice } from '../../components/settings/HostedWorkspaceBillingNotice'
 import { usePlatformConfig } from '../../lib/platform-config'
 import { useBillingData, useBillingSummary, type TrialIneligibleReason } from '@shogo/shared-app/hooks'
+import { trialCta } from '../../lib/intro-offer-cta'
 import {
   PLAN_PRICING,
   BASIC_FEATURES,
@@ -58,7 +60,6 @@ import {
   ENTERPRISE_FEATURES,
   getWindowLimitsForPlan,
   formatUsd,
-  formatCurrencyPrice,
   getPlanDisplayName,
   getWindowDisplays,
   getUsageLimitNotice,
@@ -70,6 +71,7 @@ import { SeatCounter } from '../../components/billing/SeatCounter'
 import { SoloFounderCard } from '../../components/billing/SoloFounderCard'
 import { BillingHistory } from '../../components/billing/BillingHistory'
 import { BillingSummaryCard } from '../../components/billing/BillingSummaryCard'
+import { RecurringCardNotice } from '../../components/billing/RecurringCardNotice'
 import { PaymentIssueBanner } from '../../components/billing/PaymentIssueBanner'
 import { PlanChangeDialog, type PlanChangeTarget } from '../../components/billing/PlanChangeDialog'
 import { CancelSubscriptionDialog } from '../../components/billing/CancelSubscriptionDialog'
@@ -174,6 +176,37 @@ function StartTrialButton({
   )
 }
 
+/**
+ * The offer a link asked for (`?offer=basic_intro`, `?offer=india_intro`).
+ * Dashes are accepted because an ad or an email may spell it either way; an
+ * unknown value is not an offer, so a crafted link cannot invent a discount.
+ */
+function offerFromParam(raw: string | null | undefined): 'basic_intro' | 'india_intro' | null {
+  const key = (raw ?? '').trim().toLowerCase().replace(/-/g, '_')
+  return key === 'basic_intro' || key === 'india_intro' ? key : null
+}
+
+/**
+ * The CTA that handed this visitor to billing (`?entry=sidebar`, SHO-727), so
+ * the checkout session records where it came from and the offer report can say
+ * which entry point converts. Only the values `/api/billing/checkout` knows are
+ * forwarded; a route with none, or with junk, is a plain deep link.
+ */
+function checkoutEntryFromParam(raw: string | null | undefined): CheckoutParams['entry'] {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'billing_basic':
+      return 'billing_basic'
+    case 'chat_usage_notice':
+      return 'chat_usage_notice'
+    case 'trial_offer_card':
+      return 'trial_offer_card'
+    case 'sidebar':
+      return 'sidebar'
+    default:
+      return 'billing_deeplink'
+  }
+}
+
 export default observer(function BillingPage() {
   const router = useRouter()
   const {
@@ -181,11 +214,15 @@ export default observer(function BillingPage() {
     workspace: workspaceParam,
     trial: trialParam,
     checkout: checkoutParam,
+    offer: offerParam,
+    entry: entryParam,
   } = useLocalSearchParams<{
     redeem?: string
     workspace?: string
     trial?: string
     checkout?: string
+    offer?: string
+    entry?: string
   }>()
   const { user, isLoading: isAuthLoading } = useAuth()
   const workspaces = useWorkspaceCollection()
@@ -216,6 +253,7 @@ export default observer(function BillingPage() {
     usageWindows,
     shogoCredit,
     trialEligible,
+    introOffer,
     trialIneligibleReason,
     trialEndsAt,
     trialMaxSeats,
@@ -227,6 +265,22 @@ export default observer(function BillingPage() {
   // adapt by checking `planSource === 'subscription'` instead of just
   // `subscription` truthiness.
   const hasStripeSubscription = planSource === 'subscription'
+
+  // What a "Start trial" button does for this visitor (SHO-727). The server
+  // publishes an intro offer when the card trial is the wrong checkout here
+  // (India: ₹99 INR, where UPI is a method); the helper turns it into a label
+  // and a destination, and every CTA below reads it — so no surface can promise
+  // a free trial that Checkout would charge for.
+  const checkoutCta = trialCta({
+    introOffer,
+    trialEligible,
+    hasStripeSubscription,
+    platform: Platform.OS,
+  })
+  // The offer key, validated by the same function an `?offer=` link goes
+  // through, so a key this build does not know can never reach the checkout.
+  const introOfferKey = offerFromParam(checkoutCta.kind === 'intro' ? checkoutCta.offer : null)
+  const introCta = checkoutCta.kind === 'intro' && introOfferKey ? { ...checkoutCta, offer: introOfferKey } : null
 
   // Desktop reaches the linked cloud workspace through the local bridge, so the
   // summary/plan-change/cancel calls take the same shape on both surfaces.
@@ -306,7 +360,8 @@ export default observer(function BillingPage() {
   const [isEndTrialLoading, setIsEndTrialLoading] = useState(false)
   const [endTrialConfirmOpen, setEndTrialConfirmOpen] = useState(false)
   const endTrialConfirmResolve = useRef<((confirmed: boolean) => void) | null>(null)
-  const [regionalPricing, setRegionalPricing] = useState<RegionalPricingResponse | null>(null)
+  const { pricing: regionalPricing, isLocalCurrency, formatPrice, recurringCardWarning } =
+    useRegionalPricing()
   const [isRestoreLoading, setIsRestoreLoading] = useState(false)
   const [licenseCode, setLicenseCode] = useState('')
   const [isRedeeming, setIsRedeeming] = useState(false)
@@ -511,16 +566,6 @@ export default observer(function BillingPage() {
   }, [currentWorkspace?.id, processIapPurchase, showIapToast])
 
 
-  useEffect(() => {
-    let cancelled = false
-    api.getRegionalPricing(http).then((data) => {
-      if (!cancelled && data?.currency?.code && data.currency.code !== 'USD') {
-        setRegionalPricing(data)
-      }
-    }).catch(() => {})
-    return () => { cancelled = true }
-  }, [http])
-
   const planName = subscription
     ? `${getPlanDisplayName(subscription.planId)} Plan`
     : 'Free Plan'
@@ -528,38 +573,16 @@ export default observer(function BillingPage() {
   const businessPricing = PLAN_PRICING.business
   const basicPricing = PLAN_PRICING.basic
 
-  const fmtPrice = useCallback((usdAmount: number, planKey?: string, intervalOverride?: 'monthly' | 'annual') => {
-    if (!regionalPricing || !planKey) return `$${usdAmount}`
-    const localPlan = regionalPricing.plans[planKey]
-    if (!localPlan) return `$${usdAmount}`
-    const interval = intervalOverride ?? billingInterval
-    const basePlan = PLAN_PRICING[planKey as keyof typeof PLAN_PRICING]
-    const baseAmount = interval === 'monthly'
-      ? basePlan?.monthly
-      : (basePlan?.annual ? Math.round(basePlan.annual / 12) : undefined)
-    const quantity = baseAmount ? Math.max(1, Math.round(usdAmount / baseAmount)) : 1
-    const localAmount = interval === 'monthly' ? localPlan.monthly : Math.round(localPlan.annual / 12)
-    return `~${formatCurrencyPrice(localAmount * quantity, regionalPricing.currency)}`
-  }, [regionalPricing, billingInterval])
+  // Every price on this page goes through the one regional formatter (SHO-709),
+  // so a local buyer sees what Checkout will charge on the cards, the summary
+  // and the trial confirm alike.
+  const fmtPlanPrice = useCallback((_planKey: 'basic' | 'business', monthlyUsd: number, annualUsd: number) => {
+    return formatPrice(billingInterval === 'annual' ? annualUsd : monthlyUsd)
+  }, [billingInterval, formatPrice])
 
-  const fmtAnnualPrice = useCallback((usdAmount: number, planKey?: string) => {
-    if (!regionalPricing || !planKey) return `$${usdAmount}`
-    const localPlan = regionalPricing.plans[planKey]
-    if (!localPlan) return `$${usdAmount}`
-    const basePlan = PLAN_PRICING[planKey as keyof typeof PLAN_PRICING]
-    const quantity = basePlan?.annual ? Math.max(1, Math.round(usdAmount / basePlan.annual)) : 1
-    return formatCurrencyPrice(localPlan.annual * quantity, regionalPricing.currency)
-  }, [regionalPricing])
-
-  const fmtPlanPrice = useCallback((planKey: 'basic' | 'business', monthlyUsd: number, annualUsd: number) => {
-    return billingInterval === 'annual'
-      ? fmtAnnualPrice(annualUsd, planKey)
-      : fmtPrice(monthlyUsd, planKey)
-  }, [billingInterval, fmtAnnualPrice, fmtPrice])
-
-  const fmtMonthlyEquivalent = useCallback((planKey: 'basic' | 'business', annualUsd: number) => {
-    return fmtPrice(Math.round(annualUsd / 12), planKey)
-  }, [fmtPrice])
+  const fmtMonthlyEquivalent = useCallback((_planKey: 'basic' | 'business', annualUsd: number) => {
+    return formatPrice(Math.round(annualUsd / 12))
+  }, [formatPrice])
 
   const billingPeriodLabel = billingInterval === 'annual' ? 'per year' : 'per month'
 
@@ -603,14 +626,13 @@ export default observer(function BillingPage() {
     const interval = annual ? 'annual' as const : 'monthly' as const
     const pricing = PLAN_PRICING[planKey]
     const listUsd = (annual ? pricing.annual : pricing.monthly) * seats
-    const fmt = (usd: number) =>
-      annual ? fmtAnnualPrice(usd, planKey) : fmtPrice(usd, planKey, interval)
+    const amount = formatPrice(listUsd)
     return {
       seats,
-      amount: fmt(listUsd),
-      listAmount: fmt(listUsd),
+      amount,
+      listAmount: amount,
     }
-  }, [subscription, fmtAnnualPrice, fmtPrice])
+  }, [subscription, formatPrice])
 
   // One string for both the native Alert and the web dialog, so the two cannot
   // drift.
@@ -666,7 +688,7 @@ export default observer(function BillingPage() {
     setEndTrialConfirmOpen(false)
   }, [])
 
-  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean }) => {
+  const handleCheckout = useCallback(async (planType: 'business' | 'basic', seats: number, opts?: { trial?: boolean; offer?: 'basic_intro' | 'india_intro'; entry?: CheckoutParams['entry'] }) => {
     if (!currentWorkspace?.id) return
     // A workspace that already pays changes its existing subscription in place.
     // Opening a second Checkout would create a second Stripe subscription and
@@ -688,7 +710,7 @@ export default observer(function BillingPage() {
     }
     trackPlanClick({
       planId: planType,
-      action: opts?.trial ? 'trial' : 'checkout',
+      action: opts?.offer ? 'offer' : opts?.trial ? 'trial' : 'checkout',
       billingInterval,
       seats,
       workspaceId: currentWorkspace.id,
@@ -708,7 +730,10 @@ export default observer(function BillingPage() {
       // ============================================================
       if (Platform.OS === 'ios') {
         try {
-          trackInitiateCheckout({ planId, billingInterval, seats: 1, workspaceId: currentWorkspace.id })
+          // No `InitiateCheckout` here (SHO-709): there is no Stripe session to
+          // anchor the event id to, and `purchaseSubscription` only resolves
+          // once the StoreKit sheet has finished, so an event fired after it
+          // would duplicate `Purchase`. The tap is already `PlanClick`.
           const result = await purchaseSubscription({
             plan: planType,
             interval: billingInterval,
@@ -749,25 +774,49 @@ export default observer(function BillingPage() {
 
       const redirectBase = checkoutRedirectBase()
       console.log('[Billing] checkout start', { planId, seats: safeSeats, billingInterval, isNative, redirectBase })
-      trackInitiateCheckout({ planId, billingInterval, seats: safeSeats, workspaceId: currentWorkspace.id })
 
+      const offerQuery = opts?.offer ? `&offer=${opts.offer}` : ''
       const data = await api.createCheckoutSession(http, {
         workspaceId: currentWorkspace.id,
         planId,
         seats: safeSeats,
-        billingInterval,
+        // The intro offer is monthly only; the server enforces it too.
+        billingInterval: opts?.offer ? 'monthly' : billingInterval,
         userEmail: user?.email,
         referralId: getRewardfulReferral(),
         // Three-state (SHO-692): the Start-trial button asks explicitly, "or pay
         // now" declines, and everything else omits the field so the server
         // starts the trial when the account is eligible and the seats fit.
-        ...(opts?.trial !== undefined && { trial: opts.trial }),
+        ...(opts?.trial !== undefined && !opts?.offer && { trial: opts.trial }),
+        ...(opts?.offer && { offer: opts.offer }),
+        // Which CTA opened this session (SHO-727), recorded on the session so
+        // opens and payments can be split by entry point.
+        ...(opts?.entry && { entry: opts.entry }),
         ...(redirectBase && {
-          successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-          cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled`,
+          successUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=success${offerQuery}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${redirectBase}/?workspace=${currentWorkspace.id}&checkout=canceled${offerQuery}`,
         }),
       })
       console.log('[Billing] checkout session created', { url: data.url ? '(received)' : '(missing)' })
+
+      // Only now does a Checkout exist to count (SHO-709): the event id is the
+      // session id the server also uses for its Conversions API event, so the
+      // two dedupe. A refused or failed request never reaches this line.
+      if (data.url && data.sessionId) {
+        trackInitiateCheckout({
+          planId,
+          billingInterval: opts?.offer ? 'monthly' : billingInterval,
+          seats: safeSeats,
+          // The session's own money and currency: the India offer charges ₹99,
+          // and reporting it as $8 (the USD list price) overstates nothing in
+          // the right currency at all.
+          ...(data.amount !== undefined ? { value: data.amount } : {}),
+          ...(data.currency ? { currency: data.currency } : {}),
+          offer: data.offer ?? opts?.offer ?? null,
+          workspaceId: currentWorkspace.id,
+          sessionId: data.sessionId,
+        })
+      }
 
       if (data.url) {
         if (!isNative) {
@@ -780,7 +829,7 @@ export default observer(function BillingPage() {
             if (verifiedCheckout.trialing || verifiedCheckout.amountPaid === 0) {
               trackTrialStart({ planId: verifiedCheckout.planId, currency: verifiedCheckout.currency, sessionId })
             } else {
-              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId })
+              trackPurchase({ planId: verifiedCheckout.planId, billingInterval: verifiedCheckout.billingInterval ?? billingInterval, seats: verifiedCheckout.seats ?? safeSeats, value: verifiedCheckout.amountPaid, currency: verifiedCheckout.currency, workspaceId: currentWorkspace?.id, sessionId, offer: verifiedCheckout.offer })
             }
           }
           console.log('[Billing] refetching billing data...')
@@ -820,7 +869,8 @@ export default observer(function BillingPage() {
   const autoCheckoutStartedRef = useRef(false)
 
   /**
-   * Drop `trial` / `checkout` from the address bar before leaving for Stripe
+   * Drop `trial` / `checkout` / `offer` / `entry` from the address bar before
+   * leaving for Stripe
    * (SHO-662). On web Checkout is a full-page redirect, so pressing Back
    * re-loads this route: with the params still on it, the remount started a
    * second Checkout and the person could not get back to billing. Native keeps
@@ -832,21 +882,48 @@ export default observer(function BillingPage() {
       const url = new URL(window.location.href)
       url.searchParams.delete('trial')
       url.searchParams.delete('checkout')
+      url.searchParams.delete('offer')
+      url.searchParams.delete('entry')
       window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
     } catch (err) {
       console.warn('[Billing] could not strip checkout params:', err)
     }
   }, [])
 
+  // The CTA that sent them here, if the link named one (SHO-727).
+  const deeplinkEntry = checkoutEntryFromParam(entryParam)
+
   useEffect(() => {
     const trialPlan = trialParam === 'basic' || trialParam === 'business' ? trialParam : null
     const checkoutPlan = checkoutParam === 'basic' || checkoutParam === 'business' ? checkoutParam : null
-    const plan = trialPlan ?? checkoutPlan
+    // `?offer=basic_intro` / `?offer=india_intro` (from an offer ad, carried
+    // through sign-up) opens that intro checkout: Basic unless the link named
+    // Business, and the India offer's price/currency comes from the server.
+    const offer = offerFromParam(offerParam)
+    const plan = trialPlan ?? checkoutPlan ?? (offer ? 'basic' : null)
     if (!plan) return
     if (isBillingLoading || !currentWorkspace?.id) return
     // A workspace that already pays changes its plan on this page; it never
     // starts a second Checkout (SHO-451).
     if (hasStripeSubscription) return
+    if (offer) {
+      if (autoCheckoutStartedRef.current) return
+      autoCheckoutStartedRef.current = true
+      stripCheckoutParams()
+      void handleCheckout(plan, 1, { offer, entry: deeplinkEntry })
+      return
+    }
+    // A `?trial=` / `?checkout=` hand-off on a visitor whose trial is replaced
+    // by an offer (SHO-727): the offer is the checkout they can actually
+    // complete, so open it rather than a card-only trial. It sells Basic, one
+    // seat, whatever plan the link named.
+    if (introCta) {
+      if (autoCheckoutStartedRef.current) return
+      autoCheckoutStartedRef.current = true
+      stripCheckoutParams()
+      void handleCheckout('basic', 1, { offer: introCta.offer, entry: deeplinkEntry })
+      return
+    }
     // A trial still has to be eligible, and Basic is always one seat.
     if (trialPlan && !trialEligible) return
     const seats = plan === 'basic' ? 1 : businessSeats
@@ -855,13 +932,20 @@ export default observer(function BillingPage() {
     if (autoCheckoutStartedRef.current) return
     autoCheckoutStartedRef.current = true
     stripCheckoutParams()
-    void handleCheckout(plan, seats, trialPlan ? { trial: true } : undefined)
+    void handleCheckout(
+      plan,
+      seats,
+      trialPlan ? { trial: true, entry: deeplinkEntry } : { entry: deeplinkEntry },
+    )
   }, [
     trialParam,
     checkoutParam,
+    offerParam,
+    deeplinkEntry,
     isBillingLoading,
     currentWorkspace?.id,
     trialEligible,
+    introCta,
     hasStripeSubscription,
     trialMaxSeats,
     businessSeats,
@@ -1032,6 +1116,7 @@ export default observer(function BillingPage() {
           isIos={Platform.OS === 'ios'}
           isPortalLoading={isPortalLoading}
           isRestoreLoading={isRestoreLoading}
+          pricing={regionalPricing}
           onManage={handleManageSubscription}
           onChangePlan={() => {
             const planId = (billingSummary?.planId ?? subscription?.planId ?? 'business').toLowerCase()
@@ -1233,6 +1318,7 @@ export default observer(function BillingPage() {
             seats={businessSeats}
             isIos={Platform.OS === 'ios'}
             isBusy={isCheckoutLoading}
+            pricing={regionalPricing}
             onSelect={(planId) => {
               trackPlanClick({
                 planId,
@@ -1266,8 +1352,9 @@ export default observer(function BillingPage() {
             }}
           />
 
-          {/* Regional Currency Indicator */}
-          {regionalPricing && (
+          {/* Regional Currency Indicator — only when the buyer is not quoted in
+              USD, so a USD visitor's page is unchanged (SHO-709). */}
+          {isLocalCurrency && regionalPricing && (
             <View className="items-center mb-4">
               <View className="rounded-full border border-border bg-muted/60 px-3 py-1">
                 <Text className="text-xs font-medium text-muted-foreground">
@@ -1276,6 +1363,9 @@ export default observer(function BillingPage() {
               </View>
             </View>
           )}
+
+          {/* India: the recurring-card warning, before any plan button (SHO-709). */}
+          <RecurringCardNotice message={recurringCardWarning} />
 
           {/* Billing Interval Toggle */}
           <View className="items-center mb-6">
@@ -1360,17 +1450,41 @@ export default observer(function BillingPage() {
 
               <View className="hidden lg:block lg:min-h-[76px]" />
 
-              {trialEligible && !hasStripeSubscription ? (
+              {introCta ? (
+                // The trial is not a checkout an Indian buyer can complete
+                // (SHO-727): one primary action, the ₹99 INR offer, which is
+                // where UPI is available. Both prices are the server's.
+                <View className="gap-1">
+                  <Pressable
+                    onPress={() => handleCheckout('basic', 1, { offer: introCta.offer, entry: 'billing_basic' })}
+                    disabled={isCheckoutLoading}
+                    accessibilityRole="button"
+                    accessibilityLabel={introCta.label}
+                    testID="plan-basic-intro"
+                    className={cn(
+                      'w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80',
+                      isCheckoutLoading && 'opacity-50',
+                    )}
+                  >
+                    <Text className="text-sm font-medium text-primary-foreground">
+                      {introCta.label}
+                    </Text>
+                  </Pressable>
+                  <Text className="text-xs text-center text-muted-foreground">
+                    {introCta.sub}
+                  </Text>
+                </View>
+              ) : trialEligible && !hasStripeSubscription ? (
                 <>
                   <StartTrialButton
-                    onPress={() => handleCheckout('basic', 1, { trial: true })}
+                    onPress={() => handleCheckout('basic', 1, { trial: true, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                   />
                   {/* One primary action per card (SHO-662): paying full price
                       next to a $0 trial is what made 25 of 39 sessions paid.
                       "or pay now" is the one explicit opt-out (SHO-692). */}
                   <Pressable
-                    onPress={() => handleCheckout('basic', 1, { trial: false })}
+                    onPress={() => handleCheckout('basic', 1, { trial: false, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                     accessibilityRole="button"
                     accessibilityLabel="Pay for Basic now, without the trial"
@@ -1384,7 +1498,7 @@ export default observer(function BillingPage() {
                 </>
               ) : (
                 <Pressable
-                  onPress={() => handleCheckout('basic', 1)}
+                  onPress={() => handleCheckout('basic', 1, { entry: 'billing_basic' })}
                   disabled={isCheckoutLoading}
                   className="w-full items-center justify-center py-3 rounded-md border border-border bg-background active:bg-muted"
                 >
@@ -1453,11 +1567,11 @@ export default observer(function BillingPage() {
               {trialEligible && !hasStripeSubscription && !trialSeatLimitReached ? (
                 <>
                   <StartTrialButton
-                    onPress={() => handleCheckout('business', businessSeats, { trial: true })}
+                    onPress={() => handleCheckout('business', businessSeats, { trial: true, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                   />
                   <Pressable
-                    onPress={() => handleCheckout('business', businessSeats, { trial: false })}
+                    onPress={() => handleCheckout('business', businessSeats, { trial: false, entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                     accessibilityRole="button"
                     accessibilityLabel="Pay for Business now, without the trial"
@@ -1475,7 +1589,7 @@ export default observer(function BillingPage() {
                       the paid upgrade is the only action, and the hint says why
                       the trial button is missing (SHO-692). */}
                   <Pressable
-                    onPress={() => handleCheckout('business', businessSeats)}
+                    onPress={() => handleCheckout('business', businessSeats, { entry: 'billing_basic' })}
                     disabled={isCheckoutLoading}
                     className="w-full items-center justify-center py-3 rounded-md bg-primary active:bg-primary/80"
                   >

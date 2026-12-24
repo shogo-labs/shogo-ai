@@ -73,6 +73,7 @@ mock.module('../services/billing.service', () => ({
   usageLimitErrorPayload: (reason?: string) => ({
     code: reason ?? 'usage_limit_reached',
     message: "You've reached your usage limit. Enable usage-based pricing or upgrade your plan to continue.",
+    status: reason === 'account_banned' ? 403 : 402,
   }),
   hasAdvancedModelAccess: async (workspaceId: string) => workspaceId === 'ws-pro',
   consumeUsage: async () => ({ success: true, remainingIncludedUsd: 100 }),

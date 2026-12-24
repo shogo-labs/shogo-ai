@@ -155,11 +155,6 @@ mock.module("../../../../lib/agent-image-source", () => ({
   }),
   getAgentImageSource: (url: string) => ({ uri: url }),
 }))
-mock.module("../../../../lib/file-change-store", () => ({
-  useFileChangeStore: () => ({ registerChange: () => {} }),
-  classifyFileToolName: () => null,
-  extractFilePath: () => null,
-}))
 // The panel's body is unchanged by this card; its *summary* is what proves the
 // dock holds the latest checklist, and that comes straight off the store.
 mock.module("../../sessionActivity", () => ({ TasksList: () => null }))

@@ -29,6 +29,12 @@ import { redactSecrets } from './redact-secrets'
 const MAX_TOKENS_PER_CHUNK = 100_000
 const MAX_CHUNKS = 3
 const CHARS_PER_TOKEN = 4
+/**
+ * Longest prompt one digest analysis sends: a full chunk at the token ceiling
+ * plus the metrics block and instructions around it. The proxy enforces the
+ * same number on the `analytics_digest` server-token policy.
+ */
+export const MAX_DIGEST_INPUT_CHARS = MAX_TOKENS_PER_CHUNK * CHARS_PER_TOKEN + 20_000
 const DIGEST_HOUR = parseInt(process.env.ANALYTICS_DIGEST_HOUR || '8', 10)
 
 // The daily digest is the platform-wide "AI Insights" run, and it operates

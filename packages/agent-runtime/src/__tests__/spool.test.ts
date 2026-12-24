@@ -15,7 +15,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { stampMtime } from './helpers/stamp-mtime'
@@ -394,7 +394,7 @@ describe('logLeakedSpoolDescriptors', () => {
     expect(logLeakedSpoolDescriptors(dir)).toBe(0)
   })
 
-  test('reports a descriptor left open after its unlink, with a loud warning', async () => {
+  test('reports a READ descriptor left open after its unlink, and leaves it alone', async () => {
     // `sweepSpool` cannot see this state — the name is already gone — which is
     // exactly why the leak ran for two days as "no space left on device".
     const fsp = await import('node:fs/promises')
@@ -405,19 +405,55 @@ describe('logLeakedSpoolDescriptors', () => {
     const warnings: string[] = []
     const orig = console.warn
     console.warn = (m: any) => warnings.push(String(m))
-    let leaked: number
+    let freed: number
     try {
-      leaked = logLeakedSpoolDescriptors(dir)
+      freed = logLeakedSpoolDescriptors(dir)
     } finally {
       console.warn = orig
       await fh.close()
     }
     if (process.platform !== 'linux') {
-      expect(leaked).toBe(0)
+      expect(freed).toBe(0)
       return
     }
-    expect(leaked).toBe(1)
+    // Reported, but a READ handle may belong to an in-flight export: not closed.
     expect(warnings.join(' ')).toContain('[spool] leaked 1')
+    expect(freed).toBe(0)
+  })
+
+  test('closes a leaked WRITE descriptor on a deleted spool file and reports the bytes freed', async () => {
+    // The shape of the export-pack leak (SHO-701): the packer threw mid-stream,
+    // its destination stream never closed, and the name was unlinked on the
+    // error path — so the disk stayed full with nothing to `du`.
+    const fsp = await import('node:fs/promises')
+    const p = join(dir, 'leaked-write.tar.gz')
+    writeFileSync(p, Buffer.alloc(8192, 1))
+    const fh = await fsp.open(p, 'w')
+    const fd = (fh as unknown as { fd: number }).fd
+    await fh.write(Buffer.alloc(8192, 7))
+    await fsp.unlink(p)
+    if (process.platform !== 'linux') {
+      // No /proc: nothing is reported, and nothing can be closed by fd.
+      expect(logLeakedSpoolDescriptors(dir)).toBe(0)
+      await fh.close().catch(() => {})
+      return
+    }
+    // It is a deleted file held open for WRITE: exactly the shape we fix.
+    expect(readlinkSync(`/proc/self/fd/${fd}`)).toEndWith(' (deleted)')
+    const warnings: string[] = []
+    const orig = console.warn
+    console.warn = (m: any) => warnings.push(String(m))
+    let freed: number
+    try {
+      freed = logLeakedSpoolDescriptors(dir)
+    } finally {
+      console.warn = orig
+    }
+    expect(freed).toBe(8192)
+    expect(warnings.join(' ')).toContain('closed leaked write descriptor')
+    // The descriptor really is closed, so the inode is free now.
+    expect(existsSync(`/proc/self/fd/${fd}`)).toBe(false)
+    await fh.close().catch(() => {})
   })
 })
 

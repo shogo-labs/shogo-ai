@@ -194,6 +194,7 @@
     "react-native-iap@12.16.4": "patches/react-native-iap@12.16.4.patch",
     "@mariozechner/pi-ai@0.73.1": "patches/@mariozechner%2Fpi-ai@0.73.1.patch",
     "@bacons/apple-targets@5.0.0": "patches/@bacons%2Fapple-targets@5.0.0.patch",
-    "react-native-callkeep@4.6.1": "patches/react-native-callkeep@4.6.1.patch"
+    "react-native-callkeep@4.6.1": "patches/react-native-callkeep@4.6.1.patch",
+    "expo-router@57.0.24": "patches/expo-router@57.0.24.patch"
   }
 }

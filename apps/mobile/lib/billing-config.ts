@@ -505,6 +505,28 @@ export function formatUsd(n: number): string {
   return `$${rounded.toLocaleString('en-US', opts)}`
 }
 
+/**
+ * An amount an invoice was issued in, printed in that invoice's currency.
+ *
+ * The API sends the currency the charge was actually made in (`INR` for the
+ * India offer), so the payment banner can no longer print ₹99 as `$0.99`. The
+ * USD path is `formatUsd` unchanged, so nothing a US buyer sees today moves.
+ */
+export function formatInvoiceAmount(amount: number, currency: string | null | undefined): string {
+  const code = (currency ?? 'USD').toUpperCase()
+  if (code === 'USD') return formatUsd(amount)
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount)
+  } catch {
+    return `${code} ${amount.toFixed(2)}`
+  }
+}
+
 /** Display-friendly plan name from a plan id (e.g. "pro" → "Pro"). */
 export function getPlanDisplayName(planId: string | undefined): string {
   if (!planId) return 'Free'

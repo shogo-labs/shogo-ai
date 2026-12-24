@@ -104,8 +104,17 @@ export function DiskSettings({ scope, projectId, workspaceId, http }: DiskSettin
           ? await api.updateWorkspaceDisk(http, workspaceId!, draftGiB)
           : await api.updateProjectDisk(http, projectId!, draftGiB)
       setState(data)
-      if ((data as any).growError) {
-        setNotice('Saved — applies on next start. The running runtime will pick up the bigger disk the next time it opens.')
+      // Saved is not grown. Say which happened: a failed live grow carries the
+      // guest's own reason, and a runtime that isn't live only picked up the new
+      // size for next time. Showing a plain success for either is the bug that
+      // let a 40 GiB request look applied while the guest stayed at 20 GiB
+      // (SHO-701).
+      if (data.growError) {
+        setError(`Saved, but the running runtime did not grow: ${data.growError}`)
+      } else if (data.pending === 'next_open') {
+        setNotice('Saved — applies the next time it opens.')
+      } else {
+        setNotice(null)
       }
     } catch (err: any) {
       // The route's message is the useful one ("This workspace's plan includes

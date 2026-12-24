@@ -25,6 +25,7 @@ const {
   trackPlanClick,
   trackPlanChange,
   trackCancel,
+  trackInitiateCheckout,
 } = await import('../tracking')
 
 let gtagCalls: unknown[][] = []
@@ -307,6 +308,30 @@ describe('trackPlanClick', () => {
     trackPlanClick({ planId: 'enterprise', action: 'contact' })
     expect(gtagEvent('select_plan')?.action).toBe('contact')
     expect(gtagEvent('select_plan')?.value).toBeUndefined()
+  })
+})
+
+describe('trackInitiateCheckout (SHO-709)', () => {
+  test('the event id is the checkout session id, so Meta dedupes it against the server event', () => {
+    trackInitiateCheckout({
+      planId: 'business',
+      billingInterval: 'monthly',
+      seats: 3,
+      workspaceId: 'ws_1',
+      sessionId: 'cs_live_709',
+    })
+
+    const call = fbqCalls.find((c) => c[1] === 'InitiateCheckout')
+    expect((call?.[3] as any)?.eventID).toBe('cs_live_709')
+    expect(fbqEvent('InitiateCheckout')?.value).toBe(48)
+    expect(fbqEvent('InitiateCheckout')?.currency).toBe('USD')
+  })
+
+  test('two sessions produce two different ids (a session is never reused)', () => {
+    trackInitiateCheckout({ planId: 'basic', billingInterval: 'monthly', sessionId: 'cs_a' })
+    trackInitiateCheckout({ planId: 'basic', billingInterval: 'monthly', sessionId: 'cs_b' })
+    const ids = fbqCalls.filter((c) => c[1] === 'InitiateCheckout').map((c) => (c[3] as any)?.eventID)
+    expect(ids).toEqual(['cs_a', 'cs_b'])
   })
 })
 

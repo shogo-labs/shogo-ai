@@ -287,6 +287,25 @@ describe('a prompt carried from the marketing site', () => {
     )
   })
 
+  test('an intro-offer link keeps the offer, not a trial, for the end of the first build', async () => {
+    seedCapturedIntent({ prompt: PROMPT, plan: 'basic', offer: 'basic_intro' })
+    render(<CloudOnboarding />)
+    await screen.findByText('What do you want to build?')
+    await screen.findByTestId('onboarding-auto-run')
+
+    fireEvent.click(screen.getByTestId('onboarding-edit-first'))
+    fireEvent.click(screen.getByTestId('onboarding-continue-build-prompt'))
+
+    await waitFor(() => expect(replace).toHaveBeenCalled())
+    expect(readTrialOffer()).toEqual({
+      plan: 'basic',
+      trial: false,
+      offer: 'basic_intro',
+      chatSessionId: 'sess-1',
+    })
+    expect(readSignupIntent()).toEqual({ plan: 'basic', offer: 'basic_intro' })
+  })
+
   test('an idea with no plan keeps nothing to offer', async () => {
     seedCapturedIntent({ prompt: PROMPT })
     render(<CloudOnboarding />)

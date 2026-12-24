@@ -9,10 +9,12 @@ mock.module(resolve(import.meta.dir, "../../contexts/domain"), () => ({
   useDomainHttp: () => http,
 }))
 
+// `useHasAdminAccess` reads `/api/me` through the shared cache (SHO-705). The
+// cache stays real; the client beneath it answers from the queue below.
+const apiClient = { get: mock(async () => ({ data: responses.shift() })) }
 mock.module(resolve(import.meta.dir, "../../lib/api"), () => ({
-  api: {
-    getMe: mock(async () => responses.shift()),
-  },
+  api: {},
+  createHttpClient: () => apiClient,
 }))
 
 const { useHasAdminAccess } = await import("../useHasAdminAccess")

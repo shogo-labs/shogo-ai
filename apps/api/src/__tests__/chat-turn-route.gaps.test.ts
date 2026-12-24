@@ -247,6 +247,8 @@ mock.module('ai', () => ({
 // ─── Import code under test ──────────────────────────────────────────────
 
 const { authMiddleware } = await import('../middleware/auth')
+const { verifyProxyToken } = await import('../lib/ai-proxy-token')
+const { resolveApiBaseUrl } = await import('../lib/internal-proxy-config')
 const { chatRoutes } = await import('../routes/chat')
 
 function createApp() {
@@ -312,13 +314,19 @@ const validBody = {
   projectId: PROJECT_A,
 }
 
-// ─── resolveChatModel — env branches ─────────────────────────────────────
+// ─── resolveChatModel — the transport the route chooses ──────────────────
+//
+// The route never spends the server's own proxy token: the model id comes from
+// the caller's `ProjectAgent` row, so the turn is metered to the caller's
+// project + workspace through this API's own proxy (SHO-725). The env paths
+// these tests used to pin (AI_PROXY_URL/TOKEN, a direct ANTHROPIC_API_KEY) are
+// gone on purpose — if they came back, these tests fail.
 
-describe('POST /api/chat/turn — resolveChatModel env paths', () => {
-  test('AI_PROXY_URL + AI_PROXY_TOKEN takes precedence and is rewritten to /ai/anthropic/v1', async () => {
+describe('POST /api/chat/turn — model transport', () => {
+  test('always goes through this API\'s proxy on a caller-scoped token, ignoring AI_PROXY_*', async () => {
     delete process.env.ANTHROPIC_API_KEY
     process.env.AI_PROXY_URL = 'https://proxy.shogo.ai/ai/v1'
-    process.env.AI_PROXY_TOKEN = 'proxy-token-123'
+    process.env.AI_PROXY_TOKEN = 'server-owned-token'
     const res = await createApp().request('/api/chat/turn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -326,29 +334,19 @@ describe('POST /api/chat/turn — resolveChatModel env paths', () => {
     })
     expect(res.status).toBe(200)
     expect(createAnthropicMock).toHaveBeenCalled()
-    // The route passes { baseURL, apiKey } to createAnthropic when going
-    // through the proxy. baseURL is `proxyUrl.replace('/ai/v1', '/ai/anthropic/v1')`.
     const opts = createAnthropicArgs[0][0]
-    expect(opts.baseURL).toBe('https://proxy.shogo.ai/ai/anthropic/v1')
-    expect(opts.apiKey).toBe('proxy-token-123')
-  })
-
-  test('ANTHROPIC_API_KEY only path: createAnthropic called WITHOUT baseURL', async () => {
-    delete process.env.AI_PROXY_URL
-    delete process.env.AI_PROXY_TOKEN
-    process.env.ANTHROPIC_API_KEY = 'direct-key'
-    await createApp().request('/api/chat/turn', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(validBody),
+    expect(opts.baseURL).toBe(`${resolveApiBaseUrl()}/api/ai/anthropic/v1`)
+    expect(opts.apiKey).not.toBe('server-owned-token')
+    const payload = await verifyProxyToken(opts.apiKey)
+    expect(payload).toMatchObject({
+      projectId: PROJECT_A,
+      workspaceId: WORKSPACE_A,
+      userId: USER_A,
     })
-    expect(createAnthropicMock).toHaveBeenCalled()
-    const opts = createAnthropicArgs[0][0]
-    expect(opts.baseURL).toBeUndefined()
-    expect(opts.apiKey).toBe('direct-key')
+    expect(payload!.exp - payload!.iat).toBeLessThanOrEqual(10 * 60)
   })
 
-  test('503 service_unavailable when neither AI_PROXY nor ANTHROPIC env is set', async () => {
+  test('serves the turn with no AI_PROXY_* and no ANTHROPIC_API_KEY at all', async () => {
     delete process.env.AI_PROXY_URL
     delete process.env.AI_PROXY_TOKEN
     delete process.env.ANTHROPIC_API_KEY
@@ -357,39 +355,10 @@ describe('POST /api/chat/turn — resolveChatModel env paths', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(validBody),
     })
-    expect(res.status).toBe(503)
-    const body = await res.json()
-    expect(body.error.code).toBe('service_unavailable')
-    expect(body.error.message).toContain('Chat model is not configured')
-    expect(streamTextMock).not.toHaveBeenCalled()
-  })
-
-  test('partial config (URL without token) falls back to ANTHROPIC_API_KEY', async () => {
-    process.env.AI_PROXY_URL = 'https://proxy.shogo.ai/ai/v1'
-    delete process.env.AI_PROXY_TOKEN
-    process.env.ANTHROPIC_API_KEY = 'fallback-key'
-    await createApp().request('/api/chat/turn', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(validBody),
-    })
-    const opts = createAnthropicArgs[0][0]
-    expect(opts.baseURL).toBeUndefined()
-    expect(opts.apiKey).toBe('fallback-key')
-  })
-
-  test('partial config (token without URL) falls back to ANTHROPIC_API_KEY', async () => {
-    delete process.env.AI_PROXY_URL
-    process.env.AI_PROXY_TOKEN = 'orphan-token'
-    process.env.ANTHROPIC_API_KEY = 'fallback-key'
-    await createApp().request('/api/chat/turn', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(validBody),
-    })
-    const opts = createAnthropicArgs[0][0]
-    expect(opts.baseURL).toBeUndefined()
-    expect(opts.apiKey).toBe('fallback-key')
+    // The API's own proxy is the transport, so the old "no model configured"
+    // 503 no longer applies to this route.
+    expect(res.status).toBe(200)
+    expect(streamTextMock).toHaveBeenCalled()
   })
 
   test('agent.model overrides env-default CHAT_MODEL_ID', async () => {

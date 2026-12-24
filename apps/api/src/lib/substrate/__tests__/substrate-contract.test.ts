@@ -32,6 +32,8 @@ interface Spies {
   unpublished: string[]
   /** always-on flips: `${subdomain}:${on}`. */
   alwaysOn: string[]
+  /** The source sha each published runtime was booted with (SHO-736 §C). */
+  commitSha: string[]
   /** Edge KV state: subdomain → backend value ('knative'|'metal') or absent. */
   kv: Map<string, string>
 }
@@ -66,6 +68,7 @@ const metalCase: Case = {
     const published: string[] = []
     const unpublished: string[] = []
     const alwaysOn: string[] = []
+    const commitSha: string[] = []
     const kv = new Map<string, string>()
     // Lifecycle calls address the `ws:proj:<id>` runtime key; the shared
     // vocabulary is in bare project ids (key mapping is asserted separately).
@@ -93,9 +96,10 @@ const metalCase: Case = {
       async listProjects() {
         return [{ projectId: 'p1', ready: true, url: 'http://metal/p1', host: 'dal-1', region: 'us' }]
       },
-      async getMetalPublishedUrl(id, subdomain) {
+      async getMetalPublishedUrl(id, subdomain, opts) {
         if (id === 'fails') throw new Error('no live metal host')
         published.push(id)
+        if (opts?.commitSha) commitSha.push(opts.commitSha)
         return { url: `http://metal/published/${subdomain}`, hostId: 'dal-1', region: 'us' }
       },
       async destroyPublished(id) {
@@ -116,7 +120,7 @@ const metalCase: Case = {
     }
     return {
       substrate: new MetalSubstrate(backend, makeKv(kv)),
-      spies: { stopped, destroyed, resized, published, unpublished, alwaysOn, kv },
+      spies: { stopped, destroyed, resized, published, unpublished, alwaysOn, commitSha, kv },
     }
   },
 }
@@ -130,6 +134,7 @@ const knativeCase: Case = {
     const published: string[] = []
     const unpublished: string[] = []
     const alwaysOn: string[] = []
+    const commitSha: string[] = []
     const kv = new Map<string, string>()
     const backend: KnativeBackend = {
       async getStatus(id) {
@@ -152,8 +157,9 @@ const knativeCase: Case = {
         published.push(id)
         return `http://knative/published-${id}`
       },
-      async createPublishedServerService(id) {
+      async createPublishedServerService(id, _subdomain, opts) {
         published.push(id)
+        if (opts?.commitSha) commitSha.push(opts.commitSha)
         return `http://knative/published-${id}`
       },
       async createPublishedDomainMapping() {
@@ -186,7 +192,7 @@ const knativeCase: Case = {
     }
     return {
       substrate: new KnativeSubstrate(backend, resolve, makeKv(kv)),
-      spies: { stopped, destroyed, resized: [], published, unpublished, alwaysOn, kv },
+      spies: { stopped, destroyed, resized: [], published, unpublished, alwaysOn, commitSha, kv },
     }
   },
 }
@@ -273,6 +279,16 @@ for (const c of [metalCase, knativeCase]) {
       expect(spies.published).toContain('p1')
       // Edge KV flags the subdomain as server-backed (value is substrate-specific).
       expect(spies.kv.get('my-site')).toBeTruthy()
+    })
+
+    // SHO-736 §C: whichever substrate hosts the published site, the runtime it
+    // boots must be stamped with the sha of the source this publish wrote — the
+    // pod compares it with what it hydrated and refuses readiness on a mismatch.
+    it('publish(server-backed) stamps the source sha on the runtime it boots', async () => {
+      const { substrate, spies } = c.make()
+      const sha = 'a'.repeat(40)
+      await substrate.publish('p1', { subdomain: 'my-site', serverBacked: true, sourceSha: sha })
+      expect(spies.commitSha).toEqual([sha])
     })
 
     it('publish(static) provisions NO runtime and clears the edge flag', async () => {

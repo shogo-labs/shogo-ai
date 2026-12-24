@@ -203,6 +203,7 @@ mock.module('@shogo/shared-runtime', () => ({
 // route, so this mock is consumed only when KUBERNETES_SERVICE_HOST is set.
 mock.module('../lib/knative-project-manager', () => ({
   getProjectPodUrl: async (projectId: string) => `http://pod-${projectId}.local`,
+  getProjectPodTarget: async (projectId: string) => ({ url: `http://pod-${projectId}.local`, runtimeKey: `ws:proj:${projectId}` }),
 }))
 
 mock.module('@shogo-ai/sdk/agent', () => ({

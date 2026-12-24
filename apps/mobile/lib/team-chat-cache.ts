@@ -10,7 +10,7 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { setStorageJson } from './storage'
-import type { ChatMessage, ConversationSummary } from './team-chat-api'
+import type { ChatMessage, ConversationDetail, ConversationSummary } from './team-chat-api'
 
 const PREFIX = 'shogo:team-chat:v1:'
 const INDEX_KEY = `${PREFIX}index`
@@ -26,6 +26,7 @@ export interface CachedTimeline {
 
 const listKey = (userId: string, workspaceId: string) => `${PREFIX}${userId}:list:${workspaceId}`
 const timelineKey = (userId: string, conversationId: string) => `${PREFIX}${userId}:tl:${conversationId}`
+const conversationKey = (userId: string, conversationId: string) => `${PREFIX}${userId}:cv:${conversationId}`
 
 async function readJson<T>(key: string): Promise<T | null> {
   try {
@@ -57,6 +58,51 @@ export function cacheList(userId: string, workspaceId: string, list: Conversatio
 
 export function readCachedTimeline(userId: string, conversationId: string): Promise<CachedTimeline | null> {
   return readJson<CachedTimeline>(timelineKey(userId, conversationId))
+}
+
+// ─── The open conversation's shell ───────────────────────────────────────────
+// A warm reload used to blank the channel until `GET /conversations/:id` came
+// back, and the message list is gated on that shell — so the last answer the
+// user waited for was the least important one (SHO-705 §C). The shell is the
+// same on both sides of that request: paint the device's copy, let the fetch
+// replace it.
+
+const conversationMirror = new Map<string, ConversationDetail>()
+
+/** The shell this JS session already holds, painted on a remount's first frame. */
+export function peekCachedConversation(
+  userId: string | null | undefined,
+  conversationId: string | null | undefined,
+): ConversationDetail | null {
+  if (!userId || !conversationId) return null
+  return conversationMirror.get(conversationKey(userId, conversationId)) ?? null
+}
+
+/** What the device holds from an earlier run of the app, or null. */
+export async function readCachedConversation(
+  userId: string | null | undefined,
+  conversationId: string | null | undefined,
+): Promise<ConversationDetail | null> {
+  if (!userId || !conversationId) return null
+  const key = conversationKey(userId, conversationId)
+  const mirrored = conversationMirror.get(key)
+  if (mirrored) return mirrored
+  const stored = await readJson<ConversationDetail>(key)
+  if (!stored) return null
+  conversationMirror.set(key, stored)
+  return stored
+}
+
+export function cacheConversation(
+  userId: string | null | undefined,
+  conversationId: string | null | undefined,
+  detail: ConversationDetail,
+): void {
+  if (!userId || !conversationId) return
+  const key = conversationKey(userId, conversationId)
+  conversationMirror.set(key, detail)
+  writeLater(key, detail)
+  touchIndex(key)
 }
 
 /** The newest confirmed messages worth keeping for a conversation. */
@@ -100,10 +146,20 @@ export async function clearTeamChatCache(): Promise<void> {
   pendingWrites.clear()
   touched.clear()
   index = null
+  conversationMirror.clear()
   try {
     const keys = await AsyncStorage.getAllKeys()
     await AsyncStorage.multiRemove(keys.filter((k) => k.startsWith(PREFIX)))
   } catch {
     // Best effort; keys are user-scoped anyway.
   }
+}
+
+/** Test seam: drop the in-process state without touching the device store. */
+export function resetTeamChatCacheState(): void {
+  pendingWrites.forEach((t) => clearTimeout(t))
+  pendingWrites.clear()
+  touched.clear()
+  index = null
+  conversationMirror.clear()
 }

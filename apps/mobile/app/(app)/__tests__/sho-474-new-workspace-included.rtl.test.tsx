@@ -70,7 +70,7 @@ mock.module('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }))
 mock.module('lucide-react-native', () => ({
-  ArrowLeft: () => null, Building2: () => null, Crown: () => null,
+  ArrowLeft: () => null, Building2: () => null, Crown: () => null, CreditCard: () => null,
 }))
 mock.module('../../../contexts/auth', () => ({
   useAuth: () => ({ user: { id: 'u1' }, isLoading: false }),
@@ -94,6 +94,7 @@ mock.module('../../../lib/api', () => ({
 mock.module('../../../lib/rewardful', () => ({ getRewardfulReferral: () => null }))
 mock.module('../../../lib/tracking', () => ({
   trackInitiateCheckout: () => {},
+  trackPlanClick: () => {},
   trackPurchase: () => {},
   trackTrialStart: () => {},
 }))
@@ -104,6 +105,7 @@ mock.module('../../../lib/billing-config', () => ({
   BUSINESS_FEATURES: [],
   ENTERPRISE_FEATURES: [],
   formatUsd: (n: number) => `$${n}`,
+  formatCurrencyPrice: (n: number) => `$${n}`,
   trialSeatsExceedCap: (seats: number, maxSeats: number | null | undefined) =>
     maxSeats != null && Math.max(1, Math.floor(seats || 1)) > maxSeats,
   BASIC_FEATURES: [],

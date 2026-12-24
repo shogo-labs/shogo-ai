@@ -19,8 +19,12 @@ import { Hono } from "hono"
 import type { Context } from "hono"
 import { PutObjectCommand, CopyObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3"
 import { prisma } from "../lib/prisma"
+import { getAdminAccess } from "../lib/admin-scopes"
 import { removePublishedCustomDomainMapping } from "../lib/published-custom-domain-mapping"
 import { deriveProjectRuntimeToken } from "../lib/project-runtime-token"
+import { runtimeFetch } from "../lib/runtime-fetch"
+import { publishedRuntimeKey } from "../lib/runtime-key"
+import type { ProjectPodTarget } from "../lib/knative-project-manager"
 import { resolvePublishCommitSha as resolvePublishCommitFromHead } from "../lib/publish-commit"
 import { seedNoticeWrite } from "../lib/publish-notice"
 import {
@@ -210,19 +214,74 @@ function validateSubdomain(subdomain: string): { valid: boolean; reason?: string
 // suffix so `foo.shogo.ai` and `shogo.one` are both rejected.
 const RESERVED_DOMAIN_SUFFIXES = ["shogo.ai", "shogo.one", "shogo.app", "shogo.dev"]
 
+// The one zone a Shogo-owned project may attach a *free* first-level name
+// under (`learn.shogo.ai`). `shogo.one` is the publish wildcard, `shogo.app`
+// and `shogo.dev` are platform zones — none of them accept a custom hostname
+// at any depth, not even from us.
+const PLATFORM_HOSTNAME_ZONE = "shogo.ai"
+
+// Names we serve ourselves; add here before serving a new one. A Shogo-owned
+// project may claim any unused first-level `<label>.shogo.ai`, but never one of
+// these: they already route to a platform service, so attaching one as a custom
+// hostname would hijack or collide with it. (Zone-wide rules — bare zones,
+// `shogo.one`/`shogo.app`/`shogo.dev`, deeper names — are enforced separately.)
+export const PLATFORM_HOSTNAME_LABELS = new Set([
+  ...RESERVED_SUBDOMAINS,
+  "tunnel", // runtime tunnels
+  "releases", // release artifacts
+  "preview", // preview hosts (`x.preview.shogo.ai` also fails as a deeper name)
+  "ai", // ai.shogo.app
+  "cdn", // cdn.shogo.one
+])
+
 // RFC 1123 hostname: 1-63 char labels, alphanumeric + hyphen (not at the
 // ends), at least two labels (must be a FQDN, not a bare label).
 const HOSTNAME_PATTERN =
   /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
 
+/** Lowercase, trim and drop a trailing dot: the form everything else compares. */
+function normalizeHostname(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.$/, "")
+}
+
+/** Does this hostname live under a Shogo-operated zone? */
+function isReservedHostname(hostname: string): boolean {
+  return RESERVED_DOMAIN_SUFFIXES.some((s) => hostname === s || hostname.endsWith(`.${s}`))
+}
+
+/**
+ * Why a Shogo-owned project still can't have this reserved hostname, or `null`
+ * when it may. Allowed is exactly one label directly under `shogo.ai` that is
+ * not a name the platform already serves (SHO-721).
+ */
+function platformReservedHostnameReason(hostname: string): string | null {
+  const suffix = `.${PLATFORM_HOSTNAME_ZONE}`
+  if (!hostname.endsWith(suffix)) {
+    return `Only a name under ${PLATFORM_HOSTNAME_ZONE} can be attached; shogo.one, shogo.app and shogo.dev are served by Shogo's publish and platform zones`
+  }
+  const label = hostname.slice(0, -suffix.length)
+  if (!label || label.includes(".")) {
+    return `Only a single-level name directly under ${PLATFORM_HOSTNAME_ZONE} can be attached, like learn.${PLATFORM_HOSTNAME_ZONE}`
+  }
+  if (label.startsWith("staging") || PLATFORM_HOSTNAME_LABELS.has(label)) {
+    return `"${label}.${PLATFORM_HOSTNAME_ZONE}" is a hostname Shogo serves itself`
+  }
+  return null
+}
+
 /**
  * Validate a user-supplied custom hostname (e.g. "app.acme.com"). Returns a
  * normalised (lowercased, trimmed, no trailing dot) hostname on success.
+ *
+ * `allowPlatformReserved` is only set for a request from Shogo's own projects
+ * (see `isPlatformRequester`); for everyone else a hostname under a
+ * Shogo-operated zone is rejected exactly as it always was.
  */
-function validateCustomHostname(
+export function validateCustomHostname(
   raw: string,
+  opts: { allowPlatformReserved?: boolean } = {},
 ): { valid: true; hostname: string } | { valid: false; reason: string } {
-  const hostname = raw.trim().toLowerCase().replace(/\.$/, "")
+  const hostname = normalizeHostname(raw)
   if (!hostname) {
     return { valid: false, reason: "Domain is required" }
   }
@@ -235,12 +294,14 @@ function validateCustomHostname(
   if (!HOSTNAME_PATTERN.test(hostname)) {
     return { valid: false, reason: "Enter a valid domain like app.example.com" }
   }
-  if (
-    RESERVED_DOMAIN_SUFFIXES.some(
-      (s) => hostname === s || hostname.endsWith(`.${s}`),
-    )
-  ) {
-    return { valid: false, reason: "This domain is managed by Shogo" }
+  if (isReservedHostname(hostname)) {
+    if (!opts.allowPlatformReserved) {
+      return { valid: false, reason: "This domain is managed by Shogo" }
+    }
+    const platformReason = platformReservedHostnameReason(hostname)
+    if (platformReason) {
+      return { valid: false, reason: platformReason }
+    }
   }
   return { valid: true, hostname }
 }
@@ -705,17 +766,29 @@ async function triggerBuild(
   timeoutMs = PUBLISH_BUILD_TIMEOUT_MS,
 ): Promise<{ success: boolean; error?: string; code?: string }> {
   try {
-    const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-    const podUrl = await getProjectPodUrl(projectId)
-    console.log(`[Publish] Triggering root-based publish build for project ${projectId} at ${podUrl}`)
+    const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+    const target = await getProjectPodTarget(projectId)
+    console.log(`[Publish] Triggering root-based publish build for project ${projectId} at ${target.url}`)
 
-    const response = await fetch(`${podUrl}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+    const response = await runtimeFetch({
+      logTag: 'publish/build',
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      // Re-resolve per attempt, and name the runtime from that same resolution so
+      // the header can never describe a different box than the URL (SHO-699).
+      resolve: async () => {
+        const resolved = await getProjectPodTarget(projectId)
+        return {
+          url: `${resolved.url}/agent/publish-build?projectId=${encodeURIComponent(projectId)}`,
+          runtimeKey: resolved.runtimeKey,
+        }
+      },
     })
 
     // The runtime answers a failed build with 500 *and* JSON
@@ -840,11 +913,11 @@ export async function willBuildPublishedImage(projectId: string): Promise<boolea
  * will read it.
  */
 async function downloadDistFiles(projectId: string, opts?: { keep?: boolean }): Promise<Map<string, Buffer>> {
-  const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-  const podUrl = await getProjectPodUrl(projectId)
+  const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+  const target = await getProjectPodTarget(projectId)
   const files = new Map<string, Buffer>()
 
-  console.log(`[Publish] Downloading dist files from ${podUrl}${opts?.keep ? ' (keeping the staging dir)' : ''}`)
+  console.log(`[Publish] Downloading dist files from ${target.url}${opts?.keep ? ' (keeping the staging dir)' : ''}`)
 
   // Endpoint lives under the runtime-owned `/agent/*` namespace (auth-gated
   // via `x-runtime-token`). The previous `/api/dist-files` placement was
@@ -852,13 +925,20 @@ async function downloadDistFiles(projectId: string, opts?: { keep?: boolean }): 
   // publish before this fix either got a bare 404 (proxy's no-port branch)
   // or the user app's SPA fallback HTML (which then failed JSON parsing).
   const keepQuery = opts?.keep ? '&keep=true' : ''
-  const response = await fetch(
-    `${podUrl}/agent/dist-files?projectId=${encodeURIComponent(projectId)}&publish=true${keepQuery}`,
-    {
-    headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-    signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+  const response = await runtimeFetch({
+    logTag: 'publish/dist-files',
+    init: {
+      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
     },
-  )
+    resolve: async () => {
+      const resolved = await getProjectPodTarget(projectId)
+      return {
+        url: `${resolved.url}/agent/dist-files?projectId=${encodeURIComponent(projectId)}&publish=true${keepQuery}`,
+        runtimeKey: resolved.runtimeKey,
+      }
+    },
+  })
 
   if (!response.ok) {
     throw new Error(`Failed to get dist files: ${response.status}`)
@@ -889,11 +969,20 @@ async function detectServerInfo(projectId: string): Promise<{
   notFound?: string
 }> {
   try {
-    const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-    const podUrl = await getProjectPodUrl(projectId)
-    const response = await fetch(`${podUrl}/agent/server-info?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+    const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+    const response = await runtimeFetch({
+      logTag: 'publish/server-info',
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+      },
+      resolve: async () => {
+        const resolved = await getProjectPodTarget(projectId)
+        return {
+          url: `${resolved.url}/agent/server-info?projectId=${encodeURIComponent(projectId)}`,
+          runtimeKey: resolved.runtimeKey,
+        }
+      },
     })
     if (!response.ok) {
       console.warn(`[Publish] server-info returned ${response.status} for ${projectId} — treating as static`)
@@ -959,15 +1048,21 @@ async function seedPublishedData(subdomain: string, projectId: string): Promise<
  * manual dev->live data push.
  */
 async function fetchDevWritableArchive(projectId: string): Promise<Buffer | null> {
-  const { getProjectPodUrl } = await import("../lib/knative-project-manager")
-  const podUrl = await getProjectPodUrl(projectId)
-  const response = await fetch(
-    `${podUrl}/agent/published-data-archive?projectId=${encodeURIComponent(projectId)}`,
-    {
-    headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-    signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
+  const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+  const response = await runtimeFetch({
+    logTag: 'publish/dev-archive',
+    init: {
+      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      signal: AbortSignal.timeout(PUBLISH_DOWNLOAD_TIMEOUT_MS),
     },
-  )
+    resolve: async () => {
+      const target = await getProjectPodTarget(projectId)
+      return {
+        url: `${target.url}/agent/published-data-archive?projectId=${encodeURIComponent(projectId)}`,
+        runtimeKey: target.runtimeKey ?? null,
+      }
+    },
+  })
   if (response.status === 404) return null
   if (!response.ok) {
     throw new Error(`published-data-archive returned ${response.status}`)
@@ -1011,11 +1106,18 @@ async function backupPublishedArchive(subdomain: string): Promise<string | null>
 }
 
 /** Best-effort read of a pod's normalized `prisma/schema.prisma` fingerprint. */
-async function fetchSchemaFingerprint(podUrl: string, projectId: string): Promise<string | null> {
+async function fetchSchemaFingerprint(target: ProjectPodTarget, projectId: string): Promise<string | null> {
   try {
-    const res = await fetch(`${podUrl}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`, {
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-      signal: AbortSignal.timeout(10_000),
+    const res = await runtimeFetch({
+      logTag: 'publish/schema-fingerprint',
+      init: {
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+        signal: AbortSignal.timeout(10_000),
+      },
+      resolve: async () => ({
+        url: `${target.url}/agent/schema-fingerprint?projectId=${encodeURIComponent(projectId)}`,
+        runtimeKey: target.runtimeKey ?? null,
+      }),
     })
     if (!res.ok) return null
     const { hash } = (await res.json()) as { hash?: string | null }
@@ -1093,9 +1195,16 @@ async function pushPublishedData(
   let schemaMismatch = false
   if (publishedWarm) {
     try {
+      const { getProjectPodTarget } = await import("../lib/knative-project-manager")
+      const devTarget = await getProjectPodTarget(projectId)
       const [devHash, pubHash] = await Promise.all([
-        fetchSchemaFingerprint(await getProjectPodUrl(projectId), projectId),
-        fetchSchemaFingerprint(manager.publishedServiceUrl(projectId), projectId),
+        fetchSchemaFingerprint(devTarget, projectId),
+        // The published site runs its own identity — a separate microVM from the
+        // editing one — so it answers to `published:<projectId>` (SHO-699).
+        fetchSchemaFingerprint(
+          { url: manager.publishedServiceUrl(projectId), runtimeKey: publishedRuntimeKey(projectId) },
+          projectId,
+        ),
       ])
       schemaMismatch = !!(devHash && pubHash && devHash !== pubHash)
     } catch (err: any) {
@@ -1115,10 +1224,15 @@ async function pushPublishedData(
   // 3. Disarm the running writer so it can't overwrite the fresh push.
   if (publishedWarm) {
     try {
-      const res = await fetch(`${manager.publishedServiceUrl(projectId)}/agent/published-data/suspend`, {
-        method: "POST",
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: AbortSignal.timeout(10_000),
+      const res = await runtimeFetch({
+        logTag: 'publish/published-suspend',
+        runtimeKey: publishedRuntimeKey(projectId),
+        init: {
+          method: "POST",
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: AbortSignal.timeout(10_000),
+        },
+        resolve: async () => `${manager.publishedServiceUrl(projectId)}/agent/published-data/suspend`,
       })
       if (!res.ok) console.warn(`[Publish] suspend published writer returned ${res.status} for ${projectId}`)
     } catch (err: any) {
@@ -1210,8 +1324,17 @@ async function configurePublishedService(
     data?: "empty"
     /** The caller already ran the app build for this publish. */
     artifactAlreadyBuilt?: boolean
+    /** False for an uploaded bundle: there is no pod repo to tag (SHO-707 §A). */
+    tagSource?: boolean
+    /** Old `published/<subdomain>` pointers to drop in the same round trip. */
+    deletePointerSubdomains?: string[]
   },
-): Promise<{ serverBacked: boolean; notice?: string }> {
+): Promise<{
+  serverBacked: boolean
+  notice?: string
+  /** The commit this publish tagged + shipped, when it could tag one. */
+  publishedCommit?: { sha: string; tag: string; pointerTag: string } | null
+}> {
   // An uploaded bundle (desktop publish) is static by construction: there is no
   // project pod to probe, and the caller already refused server-backed
   // projects. Trust the caller instead of probing a runtime that isn't there.
@@ -1296,6 +1419,12 @@ async function configurePublishedService(
   let writeFreeze: import("../services/published-write-freeze").WriteFreeze | null = null
   let freezeFailure: string | null = null
   let publishedServerBacked = serverBacked
+  // The commit this publish tags and ships. Set before the substrate rolls the
+  // revision (SHO-707 §A) and reported to the caller so the project row is
+  // written from the same value instead of a second flush at a moved HEAD.
+  let publishedTag: { sha: string; tag: string; pointerTag: string } | null = null
+  let rolled = false
+  const previousPublishedSha = await currentPublishedCommitSha(projectId)
   try {
     if (usePostgres) {
       const { createWriteFreeze } = await import("../services/published-write-freeze")
@@ -1387,7 +1516,61 @@ async function configurePublishedService(
     // not `bun install` + `prisma generate` + a Vite build. Gated twice: static
     // apps have nothing to build, and a cluster without the OCIR/build env keeps
     // today's mutable-tag behaviour instead of refusing every publish.
-    const commitSha = await resolvePublishCommitSha(projectId, serverBacked)
+    //
+    // The commit is tagged HERE, before the revision rolls (SHO-707 §A): the pod
+    // the roll creates restores the durable repo and checks out
+    // `published/<subdomain>`, so a pointer written after the roll made every
+    // republish boot the commit of the publish before it. The same round trip
+    // refreshes the S3 project archive — the pod's fallback hydrate path — so
+    // neither path can be older than this commit.
+    publishedTag =
+      opts?.tagSource === false
+        ? null
+        : await tagPublishedCommit(projectId, subdomain, {
+            deletePointerSubdomains: opts?.deletePointerSubdomains ?? [],
+          })
+    const commitSha = publishedTag?.sha ?? (await resolvePublishCommitSha(projectId, serverBacked))
+
+    // The source the revision about to roll will boot, written and verified
+    // BEFORE it rolls (SHO-736 §A/§C). A runtime that cannot write it (a metal
+    // guest has no S3 credentials) used to warn and carry on, so several
+    // revisions served an archive nothing had refreshed. Ask the substrate that
+    // hosts the EDITING runtime, await it, and refuse to roll on a mismatch.
+    //
+    // Only a server-backed app boots its source; a static one is served from the
+    // publish bucket, and an uploaded bundle has no source on this side at all.
+    let sourceSha: string | undefined
+    if (opts?.tagSource !== false && serverBacked) {
+      const { getProjectSubstrate } = await import("../lib/substrate/router")
+      const { preparePublishedSource, PublishedSourceStaleError } = await import("../lib/substrate/published-source")
+      const editing = await getProjectSubstrate(projectId)
+      let prepared: Awaited<ReturnType<typeof preparePublishedSource>>
+      try {
+        prepared = await preparePublishedSource({
+          projectId,
+          environment: environmentName,
+          commitSha,
+          editingSubstrate: editing.kind,
+          publishedTag: `published/${subdomain}`,
+          serverBacked,
+        })
+      } catch (err: any) {
+        // A source that could not be written or verified is a REFUSAL, not a
+        // generic configure failure: the code is what tells the caller (and the
+        // Deployment tab) that nothing was rolled and the old revision still serves.
+        if (err instanceof PublishedSourceStaleError || err?.code === "published_source_stale") {
+          throw new PublishConfigureError("published_source_stale", err.message, 503)
+        }
+        throw err
+      }
+      sourceSha = prepared.sourceSha ?? undefined
+      if (sourceSha) {
+        console.log(
+          `[Publish] Published source for ${projectId}/${environmentName} written by the ${editing.kind} editing runtime ` +
+            `at ${sourceSha.slice(0, 8)} (stamp ${prepared.stampKey}, archive ${prepared.archiveKey})`,
+        )
+      }
+    }
     let publishedImageRef: string | undefined
     let publishedImageDigest: string | null = null
     if (serverBacked && commitSha) {
@@ -1473,6 +1656,7 @@ async function configurePublishedService(
       environment: environmentName,
       scale,
       image: publishedImageRef,
+      ...(sourceSha ? { sourceSha } : {}),
       ...(serverInfo.routes?.length ? { routes: serverInfo.routes } : {}),
       ...(serverInfo.notFound ? { notFound: serverInfo.notFound } : {}),
     })
@@ -1513,7 +1697,30 @@ async function configurePublishedService(
       }
     }
     await markPublishedDeploymentReady(deployment.id)
+    rolled = true
   } catch (err: any) {
+    // The tag was written before the roll, so a publish that failed after it
+    // left `published/<subdomain>` on a commit that never went live. Put the
+    // pointer back on the commit that is still serving: a pod that restarts
+    // after a refused publish must not boot one nothing deployed (SHO-707 §A).
+    // Production only: `previousPublishedSha` is the project's live commit, so a
+    // staging pointer must not be moved onto it.
+    if (publishedTag && !rolled && environmentName === "production") {
+      // Best-effort and never allowed to mask the real failure, whatever shape
+      // the module or the pod returns.
+      try {
+        const { restorePublishPointer } = await import("../services/publish-git.service")
+        if (typeof restorePublishPointer !== "function") {
+          throw new Error("publish-git.service does not export restorePublishPointer")
+        }
+        await restorePublishPointer(projectId, subdomain, previousPublishedSha)
+      } catch (restoreErr: any) {
+        console.warn(
+          `[Publish] could not restore published/${subdomain} to ${previousPublishedSha?.slice(0, 8) ?? "(none)"}: ` +
+            `${restoreErr?.message ?? restoreErr}`,
+        )
+      }
+    }
     freezeFailure = err?.message ?? String(err)
     throw err
   } finally {
@@ -1524,7 +1731,7 @@ async function configurePublishedService(
     await writeFreeze?.end(freezeFailure)
   }
 
-  return { serverBacked: publishedServerBacked, notice: seedNotice }
+  return { serverBacked: publishedServerBacked, notice: seedNotice, publishedCommit: publishedTag }
 }
 
 /** The commit the publish is shipping, for the deployment record. */
@@ -1596,10 +1803,26 @@ async function tagPublishedCommit(
       { name: pointerTag, message: `Live: ${subdomain}.${PUBLISH_DOMAIN}`, force: true },
     ],
     ...(deleteTags.length ? { deleteTags } : {}),
+    // The published pod falls back to the S3 project archive when the git restore
+    // does not happen, so the archive has to be written from this same HEAD
+    // before the revision rolls — a stale archive is served silently (SHO-707 §A).
+    snapshotArchive: true,
   })
   if (!result?.sha) {
     console.warn(`[Publish] No HEAD to tag for ${projectId} (pod git sync inactive or repo empty?)`)
     return null
+  }
+  if (result.archive && !result.archive.written) {
+    console.warn(
+      `[Publish] Project archive for ${projectId} was NOT refreshed before the roll ` +
+        `(reason=${result.archive.reason ?? "unknown"}): a published pod that falls back to it ` +
+        `would serve source older than ${result.sha.slice(0, 8)}`,
+    )
+  } else if (result.archive) {
+    console.log(
+      `[Publish] Project archive refreshed for ${projectId} before the roll ` +
+        `(${result.archive.bytes} bytes, ${result.archive.reason ?? "uploaded"})`,
+    )
   }
   console.log(`[Publish] Tagged ${projectId} HEAD ${result.sha.slice(0, 8)} as ${tag} + ${pointerTag}`)
   return { sha: result.sha, tag, pointerTag }
@@ -2028,8 +2251,11 @@ function resolveDataOption(
 /** Everything `preparePublish` resolved; `runPublishPipeline` needs nothing else. */
 interface PreparedPublish {
   projectId: string
-  /** The row as read at prepare time (name/workspace for the activity feed). */
-  project: { id: string; workspaceId: string; name: string }
+  /**
+   * The row as read at prepare time: name/workspace for the activity feed,
+   * creator and previous `publishedAt` for the `app_published` event.
+   */
+  project: { id: string; workspaceId: string; name: string; createdBy: string | null; publishedAt: Date | null }
   subdomain: string
   accessLevel: AccessLevel
   sitePasswordHash: string | null
@@ -2174,7 +2400,13 @@ async function preparePublish(
     ok: true,
     prepared: {
       projectId,
-      project: { id: project.id, workspaceId: project.workspaceId, name: project.name },
+      project: {
+        id: project.id,
+        workspaceId: project.workspaceId,
+        name: project.name,
+        createdBy: project.createdBy,
+        publishedAt: project.publishedAt,
+      },
       subdomain,
       accessLevel,
       sitePasswordHash: sitePassword.hash,
@@ -2207,6 +2439,9 @@ async function preparePublish(
 async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishProjectResult> {
   const { projectId, project, subdomain, accessLevel, sitePasswordHash, alwaysOn, fileSource } = prepared
   let configureNotice: string | undefined
+  // The commit this publish tagged + shipped, resolved before the roll by
+  // configurePublishedService (SHO-707 §A).
+  let tagged: { sha: string; tag: string; pointerTag: string } | null = null
   try {
     // Move the project off its old prefix only once this publish is really
     // starting (the caller has accepted it), and before anything is uploaded.
@@ -2303,11 +2538,18 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
                 // The publish flow built the app in step 1, so the image build
                 // must not build it a second time.
                 artifactAlreadyBuilt: fileSource.kind !== 'uploaded',
+                // An uploaded bundle has no pod repo to tag, and tagging is what
+                // makes the pod the roll creates boot THIS commit (SHO-707 §A).
+                tagSource: fileSource.kind !== 'uploaded',
+                deletePointerSubdomains: prepared.previousSubdomain ? [prepared.previousSubdomain] : [],
               }),
               configureTimeoutMs,
               'Publish configure',
             )
             if (r && typeof r === 'object' && 'notice' in r) configureNotice = (r as any).notice
+            if (r && typeof r === 'object' && 'publishedCommit' in r) {
+              tagged = (r as any).publishedCommit ?? null
+            }
           },
           upload: async () => {
             await withAbortTimeout(
@@ -2341,24 +2583,23 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
         await releasePublishLock(projectId)
       }
     } else {
-      // Local development: Just log and update database
+      // Local development: no substrate, so nothing rolls — but the commit is
+      // still tagged (and the archive refreshed) before the row says the site is
+      // live, so a local publish records the same `published/<subdomain>` pointer
+      // a cloud one does. Desktop and cloud stay one code path.
       console.log(`[Publish] Local mode - would publish to ${subdomain}.${PUBLISH_DOMAIN}`)
+      tagged = fileSource.kind === 'uploaded'
+        ? null
+        : await tagPublishedCommit(projectId, subdomain, {
+            deletePointerSubdomains: prepared.previousSubdomain ? [prepared.previousSubdomain] : [],
+          })
     }
 
-    // Tag the published commit in the durable git repo: a timestamped
-    // history tag plus the stable `published/<subdomain>` pointer the graph
-    // resolves "what's live" from. On a subdomain change we also drop the old
-    // `published/<oldSubdomain>` pointer in the same round trip. Tagging
-    // flushes the pod's git sync and hydrates the durable repo here.
-    //
-    // An uploaded bundle has no repo on this side: the files came from the
-    // user's machine and the project row here is a hidden host with no pod, so
-    // there is nothing to tag (and resolving a pod URL for it could spawn one).
-    const tagged = fileSource.kind === 'uploaded'
-      ? null
-      : await tagPublishedCommit(projectId, subdomain, {
-          deletePointerSubdomains: prepared.previousSubdomain ? [prepared.previousSubdomain] : [],
-        })
+    // The commit tag (and the archive snapshot) were written BEFORE the
+    // revision rolled, inside `configurePublishedService` — see SHO-707 §A.
+    // Tagging afterwards is what made every republish boot the previous
+    // publish's commit: the pod restored the old `published/<subdomain>`.
+    // An uploaded bundle never tagged: it has no repo on this side.
 
     // Update project with publish info
     const publishedAt = new Date()
@@ -2404,6 +2645,19 @@ async function runPublishPipeline(prepared: PreparedPublish): Promise<PublishPro
 
     void import("../services/conversation-activity")
       .then((m) => m.recordProjectPublished(project, `https://${subdomain}.${PUBLISH_DOMAIN}`, publishedAt))
+      .catch(() => {})
+
+    // Publishing is reached from the Publish button and from the agent's
+    // publish tool alike, and neither passes a person, so the event goes to the
+    // project's creator. `project` is the row read before this publish, so its
+    // `publishedAt` says whether the app had ever been live.
+    void import("../lib/product-events")
+      .then((m) =>
+        m.trackAnalyticsEvent(project.createdBy, m.ANALYTICS_EVENTS.APP_PUBLISHED, {
+          project_id: projectId,
+          first_publish: !project.publishedAt,
+        }),
+      )
       .catch(() => {})
 
     // Auto-capture thumbnail after publish (fire-and-forget, delayed to let CDN propagate)
@@ -2819,10 +3073,12 @@ export interface DomainRouteResult {
  */
 async function requirePublishedProject(
   projectId: string,
-): Promise<{ ok: true; publishedSubdomain: string } | { ok: false; result: DomainRouteResult }> {
+): Promise<
+  { ok: true; publishedSubdomain: string; workspaceId: string } | { ok: false; result: DomainRouteResult }
+> {
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { publishedSubdomain: true },
+    select: { publishedSubdomain: true, workspaceId: true },
   })
   if (!project) {
     return {
@@ -2844,7 +3100,42 @@ async function requirePublishedProject(
       },
     }
   }
-  return { ok: true, publishedSubdomain: project.publishedSubdomain }
+  return { ok: true, publishedSubdomain: project.publishedSubdomain, workspaceId: project.workspaceId }
+}
+
+/**
+ * Is this request from Shogo itself rather than a customer? The reserved-zone
+ * guard stays for customers; Shogo's own projects may attach a free
+ * first-level `<label>.shogo.ai` (SHO-721). Two rules, both from data we
+ * already have — no env var, no schema flag:
+ *
+ *   1. the caller is a platform super-admin (someone using the Publishing
+ *      panel), or
+ *   2. the project's workspace is owned by one — the agent path authenticates
+ *      with a runtime token and carries no user id, so there is no caller to
+ *      check.
+ *
+ * `actorUserId` is undefined on the agent/internal and desktop paths.
+ */
+async function isPlatformRequester(opts: {
+  workspaceId: string
+  actorUserId?: string | null
+}): Promise<boolean> {
+  if (opts.actorUserId && (await getAdminAccess(opts.actorUserId)).isSuperAdmin) {
+    return true
+  }
+  const owner = await prisma.member.findFirst({
+    where: {
+      workspaceId: opts.workspaceId,
+      // Workspace-scope membership: the row that makes someone the owner of the
+      // workspace, not a project-scoped grant.
+      projectId: null,
+      role: "owner",
+      user: { role: "super_admin" },
+    },
+    select: { id: true },
+  })
+  return !!owner
 }
 
 /**
@@ -2930,7 +3221,30 @@ export async function listCustomDomains(projectId: string): Promise<DomainRouteR
  * The other variant 308-redirects to it at the edge. Deeper subdomains
  * (`app.acme.com`) are added standalone. Returns the full group.
  */
-export async function addCustomDomain(projectId: string, rawHostname: string): Promise<DomainRouteResult> {
+export interface AddCustomDomainOptions {
+  /**
+   * The signed-in caller, as a thunk so it is only awaited when the hostname
+   * needs it: a reserved-zone hostname costs a session lookup, an ordinary
+   * customer domain costs nothing extra. Omitted on machine-to-machine paths.
+   */
+  resolveActorUserId?: () => Promise<string | null | undefined>
+}
+
+/**
+ * Attach a custom domain. Registers a Cloudflare custom hostname and returns
+ * the DNS records the user must add.
+ *
+ * For a bare apex (`acme.com`) or its `www` (`www.acme.com`) we also register
+ * the companion so the user gets both halves of the pair in one step, linked
+ * by a shared `groupId`, with the `www` variant marked primary (canonical).
+ * The other variant 308-redirects to it at the edge. Deeper subdomains
+ * (`app.acme.com`) are added standalone. Returns the full group.
+ */
+export async function addCustomDomain(
+  projectId: string,
+  rawHostname: string,
+  opts: AddCustomDomainOptions = {},
+): Promise<DomainRouteResult> {
   try {
     const guard = await requirePublishedProject(projectId)
     if (!guard.ok) return guard.result
@@ -2940,7 +3254,16 @@ export async function addCustomDomain(projectId: string, rawHostname: string): P
       return { status: 501, body: { error: { code: "not_enabled", message: "Custom domains are not enabled on this deployment" } } }
     }
 
-    const validation = validateCustomHostname(rawHostname ?? "")
+    // A Shogo-operated zone is allowed only for Shogo's own projects, so the
+    // caller is resolved first — and only when the hostname is one of ours.
+    const allowPlatformReserved = isReservedHostname(normalizeHostname(rawHostname ?? ""))
+      ? await isPlatformRequester({
+          workspaceId: guard.workspaceId,
+          actorUserId: opts.resolveActorUserId ? await opts.resolveActorUserId() : undefined,
+        })
+      : false
+
+    const validation = validateCustomHostname(rawHostname ?? "", { allowPlatformReserved })
     if (!validation.valid) {
       return { status: 400, body: { error: { code: "invalid_hostname", message: validation.reason } } }
     }
@@ -3306,10 +3629,19 @@ export function publishStartResponse(c: Context, started: StartPublishResult) {
   )
 }
 
+export interface PublishRoutesOptions {
+  /**
+   * Resolve the signed-in user. Only the custom-domain add uses it today (to
+   * decide whether the caller is Shogo itself, SHO-721), and only when the
+   * hostname is in a Shogo-operated zone. Omitted on machine-only mounts.
+   */
+  resolveUserId?: (c: Context) => Promise<string | null>
+}
+
 /**
  * Create publish routes
  */
-export function publishRoutes() {
+export function publishRoutes(opts: PublishRoutesOptions = {}) {
   const router = new Hono()
 
   /**
@@ -3700,7 +4032,10 @@ export function publishRoutes() {
     } catch {
       return c.json({ error: { code: "invalid_body", message: "Invalid JSON body" } }, 400)
     }
-    const result = await addCustomDomain(c.req.param("projectId"), body?.hostname ?? "")
+    const resolveUserId = opts.resolveUserId
+    const result = await addCustomDomain(c.req.param("projectId"), body?.hostname ?? "", {
+      resolveActorUserId: resolveUserId ? () => resolveUserId(c) : undefined,
+    })
     return c.json(result.body, result.status as any)
   })
 

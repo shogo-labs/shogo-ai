@@ -333,14 +333,15 @@ describe('getBillingSummary', () => {
   it('surfaces an open invoice when the subscription is past due', async () => {
     subscription!.status = 'past_due'
     stripeOpenInvoices = [
-      { amount_due: 8700, hosted_invoice_url: 'https://invoice.stripe.com/i/1' },
+      { amount_due: 8700, currency: 'usd', hosted_invoice_url: 'https://invoice.stripe.com/i/1' },
     ]
 
     const result = await summary.getBillingSummary({ workspaceId: 'w1', stripe: fakeStripe })
 
     expect(result.pastDue).toEqual({
       reason: 'subscription_past_due',
-      amountUsd: 87,
+      amount: 87,
+      currency: 'USD',
       invoiceUrl: 'https://invoice.stripe.com/i/1',
     })
     expect(callsTo('invoices.list')[0].args[0]).toMatchObject({
@@ -348,6 +349,60 @@ describe('getBillingSummary', () => {
       subscription: 'sub_1',
       status: 'open',
     })
+  })
+
+  // An Indian recurring card authenticates through RBI's e-mandate, and Stripe
+  // reports that as an open invoice whose payment intent needs the *customer*.
+  // The banner has to point at the invoice, not at "update card" — and print the
+  // rupee amount, not cents.
+  it('surfaces an invoice the bank wants the customer to confirm, in its own currency', async () => {
+    subscription!.status = 'past_due'
+    stripeOpenInvoices = [
+      {
+        amount_due: 9900,
+        currency: 'inr',
+        hosted_invoice_url: 'https://invoice.stripe.com/i/in1',
+        payment_intent: { id: 'pi_in1', status: 'requires_action' },
+      },
+    ]
+
+    const result = await summary.getBillingSummary({ workspaceId: 'w1', stripe: fakeStripe })
+
+    expect(result.pastDue).toEqual({
+      reason: 'payment_action_required',
+      amount: 99,
+      currency: 'INR',
+      invoiceUrl: 'https://invoice.stripe.com/i/in1',
+    })
+    // The reason comes from the payment intent, so it has to be expanded.
+    expect(callsTo('invoices.list')[0].args[0]).toMatchObject({
+      expand: ['data.payment_intent'],
+    })
+  })
+
+  it('a declined card stays a card problem, not an authentication one', async () => {
+    subscription!.status = 'past_due'
+    stripeOpenInvoices = [
+      {
+        amount_due: 800,
+        currency: 'usd',
+        hosted_invoice_url: 'https://invoice.stripe.com/i/3',
+        payment_intent: { id: 'pi_1', status: 'requires_payment_method' },
+      },
+    ]
+
+    const result = await summary.getBillingSummary({ workspaceId: 'w1', stripe: fakeStripe })
+
+    expect(result.pastDue?.reason).toBe('subscription_past_due')
+  })
+
+  it('does not banner an incomplete subscription nobody can act on', async () => {
+    subscription!.status = 'incomplete'
+    stripeOpenInvoices = []
+
+    const result = await summary.getBillingSummary({ workspaceId: 'w1', stripe: fakeStripe })
+
+    expect(result.pastDue).toBeNull()
   })
 
   it('surfaces an unpaid overage invoice even with no subscription', async () => {
@@ -363,7 +418,8 @@ describe('getBillingSummary', () => {
 
     expect(result.pastDue).toEqual({
       reason: 'overage_unpaid',
-      amountUsd: 12.5,
+      amount: 12.5,
+      currency: 'USD',
       invoiceUrl: 'https://invoice.stripe.com/i/2',
     })
   })

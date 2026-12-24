@@ -398,10 +398,8 @@ describe('transcribeCloud', () => {
     })
   })
 
-  it('uses AI_PROXY_TOKEN + AI_PROXY_URL when both are set (overrides OPENAI_API_KEY)', async () => {
+  it("uses the caller's proxy credentials over OPENAI_API_KEY", async () => {
     process.env.OPENAI_API_KEY = 'sk-fallback'
-    process.env.AI_PROXY_URL = 'https://proxy.test'
-    process.env.AI_PROXY_TOKEN = 'proxy-tok'
     let receivedUrl = ''
     let receivedAuth = ''
     fetchMock = async (url: string, init: any) => {
@@ -409,24 +407,36 @@ describe('transcribeCloud', () => {
       receivedAuth = init.headers.Authorization
       return new Response(JSON.stringify({ text: 't', segments: [], language: 'en', duration: 0 }))
     }
-    await svc.transcribeCloud(audioFile)
-    expect(receivedUrl).toBe('https://proxy.test/v1/audio/transcriptions')
+    await svc.transcribeCloud(audioFile, undefined, {
+      proxyUrl: 'https://proxy.test/api/ai/v1',
+      proxyToken: 'proxy-tok',
+    })
+    expect(receivedUrl).toBe('https://proxy.test/api/ai/v1/audio/transcriptions')
     expect(receivedAuth).toBe('Bearer proxy-tok')
   })
 
-  it('strips a trailing /v1 from AI_PROXY_URL so the real proxy path (.../api/ai/v1/audio/transcriptions) is not doubled up', async () => {
-    // Production AI_PROXY_URL is always `${apiBase}/api/ai/v1` (see
-    // build-workspace-env.ts / build-project-env.ts / internal-proxy-config.ts).
-    // Appending `/v1/audio/transcriptions` naively would 404 against
+  it("never spends the server's own AI_PROXY_TOKEN on audio (SHO-725)", async () => {
+    delete process.env.OPENAI_API_KEY
+    process.env.AI_PROXY_URL = 'https://proxy.test/api/ai/v1'
+    process.env.AI_PROXY_TOKEN = 'server-owned-token'
+    await expect(svc.transcribeCloud(audioFile)).rejects.toThrow(/No OpenAI API key or proxy configured/)
+  })
+
+  it('strips a trailing /v1 from the proxy URL so the real proxy path (.../api/ai/v1/audio/transcriptions) is not doubled up', async () => {
+    // The caller's proxy URL is `${apiBase}/api/ai/v1` (see
+    // build-workspace-env.ts / build-project-env.ts). Appending
+    // `/v1/audio/transcriptions` naively would 404 against
     // `.../api/ai/v1/v1/audio/transcriptions` instead of the real route.
-    process.env.AI_PROXY_URL = 'https://api.internal.example/api/ai/v1'
-    process.env.AI_PROXY_TOKEN = 'proxy-tok'
+    process.env.OPENAI_API_KEY = 'sk-fallback'
     let receivedUrl = ''
     fetchMock = async (url: string) => {
       receivedUrl = url
       return new Response(JSON.stringify({ text: 't', segments: [], language: 'en', duration: 0 }))
     }
-    await svc.transcribeCloud(audioFile)
+    await svc.transcribeCloud(audioFile, undefined, {
+      proxyUrl: 'https://api.internal.example/api/ai/v1',
+      proxyToken: 'proxy-tok',
+    })
     expect(receivedUrl).toBe('https://api.internal.example/api/ai/v1/audio/transcriptions')
   })
 

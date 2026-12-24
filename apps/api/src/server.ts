@@ -228,7 +228,7 @@ import { learnSiteOrigin } from './lib/learn-token'
 import { grantLearnRewardLocal, type LearnRewardGrantReply } from './services/learn-reward-grant.service'
 import { runInCreditHomeRegion } from './services/shogo-credit-home-region'
 import { findSignupCreditWorkspaceId } from './services/signup-credit.service'
-import { getBillingWorkspaceTrustHold } from './lib/signup-trust'
+import { getBillingWorkspaceTrustHold, signupTrustHoldOfResult, signupTrustHoldResponse, SignupTrustHoldError } from './lib/signup-trust'
 import { DOCKER_CLASS_SETTING_KEY, setDockerClassOverride, loadDockerClassOverride } from './lib/runtime-class-setting'
 import {
   WORKSPACE_BUDGET_SETTING_KEY,
@@ -251,7 +251,9 @@ import { prisma } from './lib/prisma'
 import { isMidCutoverStatus } from './services/published-cutover.service'
 import { readSignupRequestInfo } from './services/signup-risk.service'
 import { checkoutAttributionMetadata } from './lib/signup-attribution'
-import { buildCheckoutConversionEvents, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
+import { parseStoredSignupIntent } from './lib/signup-intent'
+import { BILLING_EVENTS, billingAttributionProperties, trackBillingEvent, trialConvertedProperties } from './lib/product-events'
+import { buildCheckoutConversionEvents, buildInitiateCheckoutEvent, buildInvoiceConversionEvents, buildStartTrialEvent, isTrialConversionInvoice, metaBrowserCookies } from './lib/checkout-conversions'
 import { adConversionsAllowed } from '../../../packages/shared-app/src/lib/conversion-events'
 import { isMetaCapiConfigured, sendMetaEvents } from './lib/meta-capi'
 import { isCometlyConfigured, sendCometlyEvent } from './lib/cometly'
@@ -331,12 +333,16 @@ const SUPPORTED_CURRENCIES: any = cloud.SUPPORTED_CURRENCIES ?? []
 const getExchangeRates: any = cloud.getExchangeRates ?? (async () => ({}))
 const convertPrice: any = cloud.convertPrice ?? ((value: unknown) => value)
 const buildRegionalPlans: any = cloud.buildRegionalPlans ?? (() => [])
+const regionalNotices: any = cloud.regionalNotices ?? (() => ({ recurringCardWarning: null }))
+const regionalOffers: any = cloud.regionalOffers ?? (() => [])
+const trialReplacementOffer: any = cloud.trialReplacementOffer ?? (() => null)
 const sendPlanUpgradedEmail: any = cloud.sendPlanUpgradedEmail ?? (async () => {})
 const sendTrialEndingEmail: any = cloud.sendTrialEndingEmail ?? (async () => {})
 const sendTrialUnavailableEmail: any = cloud.sendTrialUnavailableEmail ?? (async () => {})
 const trialService: any = cloud.trialService ?? {}
 const signupCreditService: any = cloud.signupCreditService ?? {}
 const soloFounderService: any = cloud.soloFounderService ?? {}
+const basicIntroOfferService: any = cloud.basicIntroOfferService ?? {}
 const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
 const sendProjectInviteEmail: any = cloud.sendProjectInviteEmail ?? (async () => {})
 const sendMemberRemovedEmail: any = cloud.sendMemberRemovedEmail ?? (async () => {})
@@ -2389,7 +2395,9 @@ app.get('/api/projects/:projectId/domains', async (c) => {
 })
 
 app.post('/api/projects/:projectId/domains', async (c) => {
-  const router = publishRoutes()
+  // The caller decides whether a Shogo-operated hostname is allowed (SHO-721);
+  // every other domain-add answers the same with or without a session.
+  const router = publishRoutes({ resolveUserId: getAuthUserId })
   const url = new URL(c.req.url)
   url.pathname = `/projects/${c.req.param('projectId')}/domains`
   const newReq = new Request(url.toString(), {
@@ -2461,13 +2469,28 @@ const WAKE_RESPONSE_HEADERS = {
 // preview-router Worker proxy straight to the box" instead of holding its own
 // loading interstitial. The api pod reaches this url the same way it does for
 // assign/agent-proxy (metal's public DNAT port), so the probe path is proven.
-async function probeMetalPreviewReady(baseUrl: string, timeoutMs: number): Promise<boolean> {
+async function probeMetalPreviewReady(
+  projectId: string,
+  baseUrl: string,
+  timeoutMs: number,
+  runtimeKey?: string,
+): Promise<boolean> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
-    const resp = await fetch(`${baseUrl.replace(/\/+$/, '')}/preview/status`, {
-      signal: ctrl.signal,
-      headers: { 'User-Agent': 'shogo-preview-wake' },
+    // Guarded like every other runtime call: a `running:true` read from the
+    // WRONG runtime is what tells the preview Worker it may proxy a visitor
+    // straight to that box, so a misrouted probe must read as "not ready".
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      runtimeKey,
+      logTag: 'preview/status',
+      retryOnMisroute: false,
+      init: {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'shogo-preview-wake' },
+      },
+      resolve: async () => `${baseUrl.replace(/\/+$/, '')}/preview/status`,
     })
     if (!resp.ok) return false
     const s: any = await resp.json().catch(() => null)
@@ -2623,7 +2646,7 @@ app.get('/api/preview/:projectId/wake', async (c) => {
         })
         if (resolved.mode === 'metal') {
           rememberMetalPreviewRegion(projectId)
-          const ready = await probeMetalPreviewReady(resolved.url, 4000)
+          const ready = await probeMetalPreviewReady(projectId, resolved.url, 4000, resolved.runtimeKey)
           return c.json({ ready, url: resolved.url }, 200, WAKE_RESPONSE_HEADERS)
         }
         // Drain cutover yielded a LIVE Knative pod — Kourier can serve it, so
@@ -2736,28 +2759,12 @@ const previewRenderHandler = async (c: any) => {
     if (pinned) return pinned
 
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
-    let target: string
-    try {
-      const resolved = await resolveProjectPodUrl(projectId, {
-        logTag: 'preview/render',
-        metalWaitMs: 8000,
-        metalRetryDelayMs: 1000,
-      })
-      target = resolved.url
-    } catch (err: any) {
-      // Backend still resuming/booting — retryable 503 so the Worker keeps its
-      // loading interstitial polling rather than surfacing a hard error.
-      console.warn(`[preview/render] ${projectId} not ready:`, err?.message || err)
-      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
-        'Cache-Control': 'no-store',
-      })
-    }
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
 
     const prefix = `/api/preview/${projectId}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
     const path = rawPath || '/'
     const search = new URL(c.req.url).search
-    const targetUrl = `${target.replace(/\/+$/, '')}${path}${search}`
 
     // Forward a conservative header allowlist (Host is derived from targetUrl).
     const headers = new Headers()
@@ -2771,7 +2778,37 @@ const previewRenderHandler = async (c: any) => {
     const init: RequestInit = { method: c.req.method, headers, redirect: 'manual' }
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') init.body = await c.req.arrayBuffer()
 
-    const resp = await fetch(targetUrl, init)
+    // Re-resolved on a misroute (SHO-699): a stale cached URL can point at a
+    // forwarded port another project has since taken, and then that project's
+    // runtime answers. `runtimeFetch` refuses those bytes and asks where the
+    // project is NOW rather than serving the wrong app.
+    let resp: Response
+    try {
+      resp = await runtimeFetch({
+        logTag: 'preview/render',
+        resolve: async () => {
+          const resolved = await resolveProjectPodUrl(projectId, {
+            logTag: 'preview/render',
+            metalWaitMs: 8000,
+            metalRetryDelayMs: 1000,
+          })
+          return {
+            url: `${resolved.url.replace(/\/+$/, '')}${path}${search}`,
+            runtimeKey: resolved.runtimeKey,
+          }
+        },
+        init,
+      })
+    } catch (err: any) {
+      // Backend still resuming/booting — retryable 503 so the Worker keeps its
+      // loading interstitial polling rather than surfacing a hard error. A
+      // misroute that survived the re-resolve lands here too: the visitor sees
+      // "starting", never another project's page.
+      console.warn(`[preview/render] ${projectId} not ready:`, err?.message || err)
+      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
+        'Cache-Control': 'no-store',
+      })
+    }
 
     // Strip hop-by-hop + set-cookie (same-origin cookie stomp guard, see the
     // Studio preview proxy) and pass the runtime marker header through untouched
@@ -2839,26 +2876,12 @@ const previewPortRenderHandler = async (c: any) => {
 
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-    let target: string
-    try {
-      const resolved = await resolveProjectPodUrl(projectId, {
-        logTag: 'preview/port-render',
-        metalWaitMs: 8000,
-        metalRetryDelayMs: 1000,
-      })
-      target = resolved.url
-    } catch (err: any) {
-      console.warn(`[preview/port-render] ${projectId}:${port} not ready:`, err?.message || err)
-      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
-        'Cache-Control': 'no-store',
-      })
-    }
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
 
     const prefix = `/api/preview/${projectId}/ports/${port}/render`
     const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
     const path = rawPath || '/'
     const search = new URL(c.req.url).search
-    const targetUrl = `${target.replace(/\/+$/, '')}/agent/ports/${port}/http${path}${search}`
 
     // Forward the visitor's own headers (Authorization, apikey, Cookie, Origin)
     // so the app behind the port can authenticate the browser. The response
@@ -2870,7 +2893,29 @@ const previewPortRenderHandler = async (c: any) => {
       init.body = c.req.raw.body
       ;(init as RequestInit & { duplex?: string }).duplex = 'half'
     }
-    const resp = await fetch(targetUrl, init)
+    let resp: Response
+    try {
+      resp = await runtimeFetch({
+        logTag: 'preview/port-render',
+        resolve: async () => {
+          const resolved = await resolveProjectPodUrl(projectId, {
+            logTag: 'preview/port-render',
+            metalWaitMs: 8000,
+            metalRetryDelayMs: 1000,
+          })
+          return {
+            url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/${port}/http${path}${search}`,
+            runtimeKey: resolved.runtimeKey,
+          }
+        },
+        init,
+      })
+    } catch (err: any) {
+      console.warn(`[preview/port-render] ${projectId}:${port} not ready:`, err?.message || err)
+      return c.json({ error: { code: 'pod_starting', message: 'preview backend starting' } }, 503, {
+        'Cache-Control': 'no-store',
+      })
+    }
     const outHeaders = filterUpstreamResponseHeaders(resp.headers, { passSetCookie: true })
     if (isNonEdgeUserAppProxyRequest(c.req.raw.headers)) outHeaders.set('content-security-policy', USER_APP_SANDBOX_CSP)
     return new Response(resp.body, { status: resp.status, headers: outHeaders })
@@ -2940,6 +2985,7 @@ const publishedApiHandler = async (c: any) => {
     if (pinned) return pinned
 
     const { getMetalPublishedUrl } = await import('./lib/metal-warm-pool-controller')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
     let target: string
     try {
       const resolved = await getMetalPublishedUrl(project.id, subdomain, {
@@ -2960,6 +3006,7 @@ const publishedApiHandler = async (c: any) => {
     const path = rawPath || '/'
     const search = new URL(c.req.url).search
     const targetUrl = `${target.replace(/\/+$/, '')}${path}${search}`
+    console.log(`[published/api] ${c.req.method} ${subdomain}${path} → ${targetUrl}`)
 
     // Visitor credentials ride along only when the caller is trusted with them:
     // an edge-authenticated request, or — until the secret exists — every
@@ -2969,7 +3016,19 @@ const publishedApiHandler = async (c: any) => {
     const init: RequestInit = { method: c.req.method, headers, redirect: 'manual' }
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') init.body = await c.req.arrayBuffer()
 
-    const resp = await fetch(targetUrl, init)
+    const { publishedRuntimeKey } = await import('./lib/runtime-key')
+    const resp = await runtimeFetch({
+      logTag: 'published/api',
+      runtimeKey: publishedRuntimeKey(project.id),
+      retryOnMisroute: c.req.method === 'GET' || c.req.method === 'HEAD',
+      init,
+      resolve: async () => {
+        const fresh = await getMetalPublishedUrl(project.id, subdomain, {
+          alwaysOn: (project as any).publishedAlwaysOn === true,
+        })
+        return `${fresh.url.replace(/\/+$/, '')}${path}${search}`
+      },
+    })
     const outHeaders = publishedProxyResponseHeaders(resp.headers, { trustVisitor })
     return new Response(resp.body, { status: resp.status, headers: outHeaders })
   } catch (err: any) {
@@ -3228,9 +3287,16 @@ app.get('/api/projects/:projectId/preview/metro', async (c) => {
   // shape verbatim — we just forward it.
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const response = await fetch(`${podUrl}/preview/metro`, { method: 'GET' })
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const response = await runtimeFetch({
+        logTag: 'preview/metro',
+        init: { method: 'GET' },
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/preview/metro`, runtimeKey: target.runtimeKey ?? null }
+        },
+      })
       if (!response.ok) {
         return c.json({ error: 'Metro metadata fetch failed' }, response.status as any)
       }
@@ -3290,15 +3356,25 @@ app.post('/api/projects/:projectId/runtime/restart', async (c) => {
     // In Kubernetes: Proxy to runtime pod's /preview/restart endpoint
     // This triggers a rebuild (vite build) and restarts the preview server
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const podTarget = await getProjectPodTarget(projectId)
+      const podUrl = podTarget.url
+
       console.log(`[Runtime Restart] Proxying to runtime pod: ${podUrl}/preview/restart`)
-      
-      const response = await fetch(`${podUrl}/preview/restart`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const response = await runtimeFetch({
+        logTag: 'preview/restart',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+        },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/preview/restart`, runtimeKey: fresh.runtimeKey }
         },
       })
       
@@ -3480,10 +3556,11 @@ app.get('/api/projects/:projectId/sandbox/url', async (c) => {
 
   // Funnel step between "sent a message" and "came back": the authenticated
   // preview fetch is the moment a user actually sees what was built, so it
-  // stamps `firstPreviewSeenAt` once (SHO-258 §7). Fire-and-forget — never
+  // stamps `firstPreviewSeenAt` once (SHO-258 §7) and sends PostHog
+  // `preview_seen` once per user, project and day. Fire-and-forget — never
   // delay the preview on a metrics write.
   void import('./lib/usage-cap-events')
-    .then(({ recordFirstPreviewSeen }) => recordFirstPreviewSeen(userId))
+    .then(({ recordFirstPreviewSeen }) => recordFirstPreviewSeen(userId, projectId))
     .catch(() => {})
 
   // The canvas iframe must point at the runtime the agent edits, which only
@@ -3844,13 +3921,14 @@ app.all('/api/projects/:projectId/preview/*', async (c) => {
   if (pinned) return pinned
   
   try {
-    const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    
+    const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const target = await getProjectPodTarget(projectId)
+
     // Extract the path after /preview/ and route to /preview/ on the runtime
     // The runtime server proxies /preview/* to the Vite dev server on port 5173
     const path = c.req.path.replace(`/api/projects/${projectId}/preview`, '') || '/'
-    const targetUrl = `${podUrl}/preview${path}`
+    const targetUrl = `${target.url}/preview${path}`
     
     // Tell runtime the external base path for URL rewriting in HTML
     const externalBasePath = `/api/projects/${projectId}/preview/`
@@ -3892,7 +3970,15 @@ app.all('/api/projects/:projectId/preview/*', async (c) => {
       requestInit.body = await c.req.arrayBuffer()
     }
     
-    const response = await fetch(targetUrl, requestInit)
+    const response = await runtimeFetch({
+      logTag: 'preview/relay',
+      runtimeKey: target.runtimeKey ?? null,
+      init: requestInit,
+      resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/preview${path}`, runtimeKey: fresh.runtimeKey }
+        },
+    })
     
     // Copy response headers
     //
@@ -4009,6 +4095,7 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   try { getRuntimeManager().touch(projectId) } catch { /* runtime not local */ }
 
   const { resolveAgentProxyPodUrl } = await import('./lib/agent-proxy-resolver')
+  const { runtimeFetch } = await import('./lib/runtime-fetch')
   const resolution = await resolveAgentProxyPodUrl(projectId)
   if (!resolution.ok) {
     return c.json(resolution.body, resolution.status)
@@ -4229,13 +4316,37 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
       : AbortSignal.timeout(FETCH_TIMEOUT_MS)
 
     try {
-      const response = await fetch(targetUrl, {
-        method: c.req.method,
-        headers,
-        body: requestBody as any,
-        signal: proxyFetchSignal,
-        ...(streamUpload ? { duplex: 'half' } : {}),
-      } as RequestInit)
+      const response = await runtimeFetch({
+        logTag: 'agent-proxy',
+        runtimeKey: resolution.runtimeKey ?? null,
+        // A body that was streamed cannot be replayed; a buffered one can, and a
+        // misroute refused it before any handler ran.
+        retryOnMisroute: !streamUpload,
+        init: {
+          method: c.req.method,
+          headers,
+          body: requestBody as any,
+          signal: proxyFetchSignal,
+          ...(streamUpload ? { duplex: 'half' } : {}),
+        } as RequestInit,
+        resolve: async () => {
+          const fresh = await resolveAgentProxyPodUrl(projectId)
+          if (!fresh.ok) {
+            // A ban that lands mid-retry is a refusal, not a dead pod: throw the
+            // hold so the loop below stops and answers 403 (SHO-713) instead of
+            // 502 `proxy_error` telling the client to retry a permanent ban.
+            const hold = signupTrustHoldOfResult(fresh)
+            if (hold) throw new SignupTrustHoldError(hold)
+            throw new Error(
+              `[AgentProxy] ${projectId} no longer resolves to a pod (${fresh.status} ${fresh.body.error.code})`,
+            )
+          }
+          if (fresh.kind !== 'pod') {
+            throw new Error(`[AgentProxy] ${projectId} no longer resolves to a pod`)
+          }
+          return { url: `${fresh.url}${path}${qs}`, runtimeKey: fresh.runtimeKey }
+        },
+      })
 
       if (!response.ok && response.status >= 500 && attempt < MAX_RETRIES) {
         const delay = Math.min(BASE_DELAY_MS * Math.pow(2, attempt - 1), MAX_DELAY_MS)
@@ -4369,6 +4480,10 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   if (proxyClientSignal?.aborted) {
     return new Response(null, { status: 499 })
   }
+  // A hold raised by the re-resolve above is a refusal: answer its 403 instead of
+  // a retryable 502 (SHO-713).
+  const heldResponse = signupTrustHoldResponse(lastError)
+  if (heldResponse) return heldResponse
   console.error(`[AgentProxy] ${c.req.method} ${path} failed after ${MAX_RETRIES} attempts:`, lastError?.message)
   return c.json(
     { error: { code: 'proxy_error', message: lastError?.message || 'Agent runtime unavailable after retries', retryable: true } },
@@ -4652,7 +4767,7 @@ app.put('/api/projects/:projectId/disk', async (c) => {
   }
 
   const substrate = await projectDiskSubstrate(projectId)
-  const { growError } = await applyDiskSize(
+  const { growError, pending } = await applyDiskSize(
     { kind: 'project', id: projectId },
     { sizeGiB: plan.sizeGiB, instanceSize, substrate },
   )
@@ -4672,8 +4787,10 @@ app.put('/api/projects/:projectId/disk', async (c) => {
       billedTo: await diskBilledTo(workspaceId),
       workspaceId,
     }),
-    // The column is saved either way; a failed live grow retries on next open.
+    // The column is saved either way; a failed live grow retries on next open,
+    // and `pending` says the size was only saved (nothing was live to grow).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -4879,7 +4996,7 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
     await prisma.workspace.update({ where: { id: workspaceId }, data: settings })
   }
   const substrate = await workspaceDiskSubstrate(workspaceId)
-  const { growError } = await applyDiskSize(
+  const { growError, pending } = await applyDiskSize(
     { kind: 'workspace', id: workspaceId },
     { sizeGiB: plan.sizeGiB, instanceSize, substrate },
   )
@@ -4902,7 +5019,9 @@ app.put('/api/workspaces/:workspaceId/disk', async (c) => {
       billedTo: await diskBilledTo(workspaceId),
       workspaceId,
     }),
+    // Saved either way; `pending` when nothing was live to grow (SHO-701).
     ...(growError ? { growError } : {}),
+    ...(pending ? { pending } : {}),
   })
 })
 
@@ -5164,9 +5283,14 @@ app.get('/api/projects/:projectId/ports/listening', async (c) => {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
     const resolved = await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })
     const token = await deriveProjectRuntimeToken(projectId, { workspaceId })
-    const resp = await fetch(`${resolved.url.replace(/\/+$/, '')}/agent/ports/listening`, {
-      headers: { 'x-runtime-token': token },
-      signal: AbortSignal.timeout(4000),
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      logTag: 'ports/listening',
+      init: { headers: { 'x-runtime-token': token }, signal: AbortSignal.timeout(4000) },
+      resolve: async () => {
+        const resolved = await resolveProjectPodUrl(projectId, { logTag: 'ports/listening', metalWaitMs: 1500 })
+        return { url: `${resolved.url.replace(/\/+$/, '')}/agent/ports/listening`, runtimeKey: resolved.runtimeKey }
+      },
     })
     if (!resp.ok) return c.json({ ports: [] })
     return c.json(await resp.json())
@@ -5201,13 +5325,20 @@ app.get('/api/projects/:projectId/files', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podUrl = (await getProjectPodTarget(projectId)).url
       const targetUrl = `${podUrl}/files`
-      
+
       console.log(`[FilesProxy] Proxying file list to ${targetUrl}`)
-      
-      const response = await fetch(targetUrl)
+
+      const response = await runtimeFetch({
+        logTag: 'files/list',
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/files`, runtimeKey: target.runtimeKey ?? null }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -5244,13 +5375,20 @@ app.get('/api/projects/:projectId/files/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podUrl = (await getProjectPodTarget(projectId)).url
       const targetUrl = `${podUrl}/files/${filePath}`
-      
+
       console.log(`[FilesProxy] Proxying file read to ${targetUrl}`)
-      
-      const response = await fetch(targetUrl)
+
+      const response = await runtimeFetch({
+        logTag: 'files/read',
+        resolve: async () => {
+          const target = await getProjectPodTarget(projectId)
+          return { url: `${target.url}/files/${filePath}`, runtimeKey: target.runtimeKey ?? null }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -5287,21 +5425,31 @@ app.put('/api/projects/:projectId/files/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/files/${filePath}`
-      
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const target = await getProjectPodTarget(projectId)
+      const targetUrl = `${target.url}/files/${filePath}`
+
       console.log(`[FilesProxy] Proxying file write to ${targetUrl}`)
-      
+
       // Clone the body for proxying
       const body = await c.req.text()
-      
-      const response = await fetch(targetUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': c.req.header('Content-Type') || 'application/json',
+
+      const response = await runtimeFetch({
+        logTag: 'files/write',
+        runtimeKey: target.runtimeKey ?? null,
+        retryOnMisroute: true,
+        init: {
+          method: 'PUT',
+          headers: {
+            'Content-Type': c.req.header('Content-Type') || 'application/json',
+          },
+          body: body,
         },
-        body: body,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/files/${filePath}`, runtimeKey: fresh.runtimeKey }
+        },
       })
       
       const responseHeaders = new Headers()
@@ -5484,15 +5632,22 @@ app.get('/api/projects/:projectId/terminal/commands', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/terminal/commands`
-      
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const target = await getProjectPodTarget(projectId)
+      const targetUrl = `${target.url}/terminal/commands`
+
       console.log(`[TerminalProxy] Proxying commands list to ${targetUrl}`)
-      
-      const response = await fetch(targetUrl, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+
+      const response = await runtimeFetch({
+        logTag: 'terminal/commands',
+        runtimeKey: target.runtimeKey ?? null,
+        init: { headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) } },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/terminal/commands`, runtimeKey: fresh.runtimeKey }
+        },
       })
       
       // Handle non-OK responses with proper JSON errors
@@ -5746,16 +5901,27 @@ app.get('/api/projects/:projectId/diagnostics', async (c) => {
   }
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-      const podUrl = await raceAbort(getProjectPodUrl(projectId), c.req.raw.signal)
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
       // Forward the original query string verbatim (?source=, ?since=).
       const inUrl = new URL(c.req.url)
-      const target = new URL(`${podUrl}/diagnostics`)
+      const target = new URL(`${podTarget.url}/diagnostics`)
       inUrl.searchParams.forEach((v, k) => target.searchParams.set(k, v))
-      const response = await fetch(target, {
-        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
-        signal: c.req.raw.signal,
+      const response = await runtimeFetch({
+        logTag: 'diagnostics/get',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        init: {
+          headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+          signal: c.req.raw.signal,
+        },
+        resolve: async () => {
+          const fresh = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
+          const url = new URL(`${fresh.url}/diagnostics`)
+          inUrl.searchParams.forEach((v, k) => url.searchParams.set(k, v))
+          return { url: url.toString(), runtimeKey: fresh.runtimeKey }
+        },
       })
       return forwardDiagnosticsResponse(c, response, 'GET /diagnostics')
     } catch (error: any) {
@@ -5815,19 +5981,29 @@ app.post('/api/projects/:projectId/diagnostics/refresh', async (c) => {
   }
   if (isKubernetes()) {
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
       const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-      const podUrl = await raceAbort(getProjectPodUrl(projectId), c.req.raw.signal)
-      const target = `${podUrl}/diagnostics/refresh`
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
+      const target = `${podTarget.url}/diagnostics/refresh`
       const body = await c.req.text()
-      const response = await fetch(target, {
-        method: 'POST',
-        headers: {
-          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
-          'content-type': c.req.header('content-type') ?? 'application/json',
+      const response = await runtimeFetch({
+        logTag: 'diagnostics/refresh',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        retryOnMisroute: true,
+        init: {
+          method: 'POST',
+          headers: {
+            'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+            'content-type': c.req.header('content-type') ?? 'application/json',
+          },
+          body,
+          signal: c.req.raw.signal,
         },
-        body,
-        signal: c.req.raw.signal,
+        resolve: async () => {
+          const fresh = await raceAbort(getProjectPodTarget(projectId), c.req.raw.signal)
+          return { url: `${fresh.url}/diagnostics/refresh`, runtimeKey: fresh.runtimeKey }
+        },
       })
       return forwardDiagnosticsResponse(c, response, 'POST /diagnostics/refresh')
     } catch (error: any) {
@@ -5933,13 +6109,21 @@ app.get('/api/projects/:projectId/tests/list', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/list`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/list`
       
       console.log(`[TestsProxy] Proxying tests list to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'tests/list',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/list`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6020,21 +6204,33 @@ app.post('/api/projects/:projectId/tests/run', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/run`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/run`
       
       console.log(`[TestsProxy] Proxying tests run to ${targetUrl}`)
       
       // Read body first to avoid streaming issues
       const body = await c.req.text()
       
-      const response = await fetch(targetUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': c.req.header('Content-Type') || 'application/json',
+      const response = await runtimeFetch({
+        logTag: 'tests/run',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // The runtime refused this before any handler ran, so the buffered body
+        // can be replayed onto the address we re-resolve.
+        retryOnMisroute: true,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': c.req.header('Content-Type') || 'application/json',
+          },
+          body,
         },
-        body,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/run`, runtimeKey: fresh.runtimeKey }
+        },
       })
       
       console.log(`[TestsProxy] Response status: ${response.status}`)
@@ -6078,13 +6274,21 @@ app.get('/api/projects/:projectId/tests/traces', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/traces`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/traces`
       
       console.log(`[TestsProxy] Proxying traces list to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'tests/traces',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/traces`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -6133,13 +6337,21 @@ app.get('/api/projects/:projectId/tests/traces/*', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/traces/${tracePath}`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/traces/${tracePath}`
       
       console.log(`[TestsProxy] Proxying trace download to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'tests/trace',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/traces/${tracePath}`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       const responseHeaders = new Headers()
       // Pass through all headers from runtime
       response.headers.forEach((value, key) => {
@@ -6175,13 +6387,24 @@ app.delete('/api/projects/:projectId/tests/traces', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/tests/traces`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/tests/traces`
       
       console.log(`[TestsProxy] Proxying traces clear to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'DELETE' })
+      const response = await runtimeFetch({
+        logTag: 'tests/traces-clear',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, and a DELETE carries no body.
+        retryOnMisroute: true,
+        init: { method: 'DELETE' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/tests/traces`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       const responseHeaders = new Headers()
       response.headers.forEach((value, key) => {
         if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
@@ -6232,13 +6455,24 @@ app.post('/api/projects/:projectId/security/scan', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/security/scan`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/security/scan`
       
       console.log(`[SecurityProxy] Proxying security scan to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'POST' })
+      const response = await runtimeFetch({
+        logTag: 'security/scan',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, so nothing was sent and a retry is safe.
+        retryOnMisroute: true,
+        init: { method: 'POST' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/security/scan`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses
       if (!response.ok) {
@@ -6314,13 +6548,24 @@ app.post('/api/projects/:projectId/database/start', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/start`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/start`
       
       console.log(`[DatabaseProxy] Proxying start to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'POST' })
+      const response = await runtimeFetch({
+        logTag: 'database/start',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, so nothing was sent and a retry is safe.
+        retryOnMisroute: true,
+        init: { method: 'POST' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/start`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6381,13 +6626,24 @@ app.post('/api/projects/:projectId/database/stop', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/stop`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/stop`
       
       console.log(`[DatabaseProxy] Proxying stop to ${targetUrl}`)
       
-      const response = await fetch(targetUrl, { method: 'POST' })
+      const response = await runtimeFetch({
+        logTag: 'database/stop',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        // Refused before any handler ran, so nothing was sent and a retry is safe.
+        retryOnMisroute: true,
+        init: { method: 'POST' },
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/stop`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6448,13 +6704,21 @@ app.get('/api/projects/:projectId/database/status', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/status`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/status`
       
       console.log(`[DatabaseProxy] Proxying status to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'database/status',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/status`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses with proper JSON errors
       if (!response.ok) {
@@ -6516,13 +6780,21 @@ app.get('/api/projects/:projectId/database/url', async (c) => {
   if (isKubernetes()) {
     // In Kubernetes: Proxy to runtime pod
     try {
-      const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-      const podUrl = await getProjectPodUrl(projectId)
-      const targetUrl = `${podUrl}/database/url`
+      const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+      const { runtimeFetch } = await import('./lib/runtime-fetch')
+      const podTarget = await getProjectPodTarget(projectId)
+      const targetUrl = `${podTarget.url}/database/url`
       
       console.log(`[DatabaseProxy] Proxying URL request to ${targetUrl}`)
       
-      const response = await fetch(targetUrl)
+      const response = await runtimeFetch({
+        logTag: 'database/url',
+        runtimeKey: podTarget.runtimeKey ?? null,
+        resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/url`, runtimeKey: fresh.runtimeKey }
+        },
+      })
       
       // Handle non-OK responses before trying to parse JSON
       // Knative returns 503 with HTML/text when pod is starting
@@ -6615,9 +6887,10 @@ app.all('/api/projects/:projectId/database/proxy', async (c) => {
   }
   
   try {
-    const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    const targetUrl = `${podUrl}/database/proxy`
+    const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const podTarget = await getProjectPodTarget(projectId)
+    const targetUrl = `${podTarget.url}/database/proxy`
     
     // Tell runtime the external base path for URL rewriting
     const externalBasePath = `/api/projects/${projectId}/database/proxy/`
@@ -6633,19 +6906,27 @@ app.all('/api/projects/:projectId/database/proxy', async (c) => {
       reqHeaders['Content-Type'] = contentType
     }
     
-    const response = await fetch(targetUrl, {
-      method: c.req.method,
-      headers: reqHeaders,
-      body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+    const response = await runtimeFetch({
+      logTag: 'database/proxy',
+      runtimeKey: podTarget.runtimeKey ?? null,
+      init: {
+        method: c.req.method,
+        headers: reqHeaders,
+        body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+      },
+      resolve: async () => {
+          const fresh = await getProjectPodTarget(projectId)
+          return { url: `${fresh.url}/database/proxy`, runtimeKey: fresh.runtimeKey }
+        },
     })
-    
+
     const responseHeaders = new Headers()
     response.headers.forEach((value, key) => {
       if (!['transfer-encoding', 'connection', 'content-encoding'].includes(key.toLowerCase())) {
         responseHeaders.set(key, value)
       }
     })
-    
+
     return new Response(response.body, {
       status: response.status,
       headers: responseHeaders,
@@ -6658,20 +6939,21 @@ app.all('/api/projects/:projectId/database/proxy', async (c) => {
 
 app.all('/api/projects/:projectId/database/proxy/*', async (c) => {
   const projectId = c.req.param('projectId')
-  
+
   if (!isKubernetes()) {
     return c.json({ error: 'Database proxy not available in local development' }, 501)
   }
-  
+
   try {
-    const { getProjectPodUrl } = await import('./lib/knative-project-manager')
-    const podUrl = await getProjectPodUrl(projectId)
-    
+    const { getProjectPodTarget } = await import('./lib/knative-project-manager')
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const podTarget = await getProjectPodTarget(projectId)
+
     // Get the path after /database/proxy
     const fullPath = c.req.path
     const proxyPath = fullPath.replace(`/api/projects/${projectId}/database/proxy`, '') || '/'
     const query = c.req.url.includes('?') ? '?' + c.req.url.split('?')[1] : ''
-    const targetUrl = `${podUrl}/database/proxy${proxyPath}${query}`
+    const targetUrl = `${podTarget.url}/database/proxy${proxyPath}${query}`
     
     // Tell runtime the external base path for URL rewriting
     const externalBasePath = `/api/projects/${projectId}/database/proxy/`
@@ -6687,10 +6969,18 @@ app.all('/api/projects/:projectId/database/proxy/*', async (c) => {
       reqHeaders['Content-Type'] = contentType
     }
     
-    const response = await fetch(targetUrl, {
-      method: c.req.method,
-      headers: reqHeaders,
-      body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+    const response = await runtimeFetch({
+      logTag: 'database/proxy/*',
+      runtimeKey: podTarget.runtimeKey ?? null,
+      init: {
+        method: c.req.method,
+        headers: reqHeaders,
+        body: ['POST', 'PUT', 'PATCH'].includes(c.req.method) ? await c.req.arrayBuffer() : undefined,
+      },
+      resolve: async () => {
+        const fresh = await getProjectPodTarget(projectId)
+        return `${fresh.url}/database/proxy${proxyPath}${query}`
+      },
     })
     
     const responseHeaders = new Headers()
@@ -6964,6 +7254,13 @@ app.get('/api/projects/:projectId/chat/status', async (c) => {
 // installing mocks has no externally visible side effects beyond the project
 // pod itself.
 async function resolveAgentRuntimeUrl(projectId: string): Promise<string | null> {
+  return (await resolveAgentRuntimeTarget(projectId))?.url ?? null
+}
+
+/** `resolveAgentRuntimeUrl` plus the runtime identity behind the URL (SHO-699). */
+async function resolveAgentRuntimeTarget(
+  projectId: string,
+): Promise<{ url: string; runtimeKey?: string } | null> {
   try {
     const { resolveProjectPodUrl } = await import('./lib/resolve-pod-url')
     // Tool-mocks installer is best-effort: if K8s/host resolution
@@ -6972,7 +7269,7 @@ async function resolveAgentRuntimeUrl(projectId: string): Promise<string | null>
     const res = await resolveProjectPodUrl(projectId, {
       logTag: 'ToolMocks',
     })
-    return res.url
+    return { url: res.url, runtimeKey: res.runtimeKey }
   } catch (err: any) {
     console.warn(`[ToolMocks] Failed to resolve runtime URL for ${projectId}: ${err?.message ?? err}`)
     return null
@@ -6994,20 +7291,26 @@ app.post('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   const projectId = c.req.param('projectId')
   const body = await c.req.text()
 
-  const baseUrl = await resolveAgentRuntimeUrl(projectId)
-  if (!baseUrl) {
+  const target = await resolveAgentRuntimeTarget(projectId)
+  if (!target) {
     return c.json({ error: 'Project runtime is not available' }, 503)
   }
 
   try {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-    const resp = await fetch(`${baseUrl}/agent/tool-mocks`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      logTag: 'tool-mocks',
+      runtimeKey: target.runtimeKey ?? null,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-runtime-token': await deriveProjectRuntimeToken(projectId),
+        },
+        body,
       },
-      body,
+      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? target.url}/agent/tool-mocks`,
     })
     const text = await resp.text()
     return new Response(text, {
@@ -7025,16 +7328,22 @@ app.delete('/api/projects/:projectId/agent/tool-mocks', async (c) => {
   }
   const projectId = c.req.param('projectId')
 
-  const baseUrl = await resolveAgentRuntimeUrl(projectId)
-  if (!baseUrl) {
+  const target = await resolveAgentRuntimeTarget(projectId)
+  if (!target) {
     return c.json({ error: 'Project runtime is not available' }, 503)
   }
 
   try {
     const { deriveProjectRuntimeToken } = await import('./lib/project-runtime-token')
-    const resp = await fetch(`${baseUrl}/agent/tool-mocks`, {
-      method: 'DELETE',
-      headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+    const { runtimeFetch } = await import('./lib/runtime-fetch')
+    const resp = await runtimeFetch({
+      logTag: 'tool-mocks',
+      runtimeKey: target.runtimeKey ?? null,
+      init: {
+        method: 'DELETE',
+        headers: { 'x-runtime-token': await deriveProjectRuntimeToken(projectId) },
+      },
+      resolve: async () => `${(await resolveAgentRuntimeUrl(projectId)) ?? target.url}/agent/tool-mocks`,
     })
     const text = await resp.text()
     return new Response(text, {
@@ -8555,6 +8864,48 @@ function trialSeatLimitResponse(c: any) {
   }, 400)
 }
 
+/**
+ * The entry points that can open a checkout, so `/api/billing/checkout` can
+ * record which one did (SHO-727). A client value that is not on this list is
+ * dropped rather than trusted: it ends up in Stripe metadata and in the offer
+ * report's per-entry totals.
+ */
+const CHECKOUT_ENTRIES = ['billing_basic', 'billing_deeplink', 'chat_usage_notice', 'trial_offer_card', 'sidebar'] as const
+type CheckoutEntry = (typeof CHECKOUT_ENTRIES)[number]
+
+/**
+ * Server-side `InitiateCheckout` for a Checkout session this request just
+ * created (SHO-709).
+ *
+ * Fired here rather than in the webhook because the funnel starts the moment
+ * Checkout opens — most sessions never reach `checkout.session.completed`. The
+ * id is the session id, the same one the browser pixel uses, so Meta counts one
+ * checkout instead of two; a refused or failed session never gets this far.
+ *
+ * Best-effort: a conversion must never fail a checkout, so every error is
+ * logged and swallowed. EEA/UK/CH buyers without ad consent are skipped, like
+ * every other server conversion (SHO-635).
+ */
+async function reportInitiateCheckout(
+  session: { id: string; created?: number | null; metadata?: Record<string, string | null> | null; customer_details?: { email?: string | null } | null },
+  email?: string | null,
+): Promise<void> {
+  if (!isMetaCapiConfigured()) return
+  try {
+    const userId = session.metadata?.userId ?? null
+    const attribution = userId
+      ? await prisma.signupAttribution.findUnique({
+          where: { userId },
+          select: { country: true, adConsent: true },
+        })
+      : null
+    if (!adConversionsAllowed(attribution)) return
+    void sendMetaEvents([buildInitiateCheckoutEvent(session, { email })]).catch(() => {})
+  } catch (err: any) {
+    console.warn('[Billing] InitiateCheckout conversion failed:', err?.message ?? err)
+  }
+}
+
 app.post('/api/billing/checkout', async (c) => {
   try {
     if (!stripe) {
@@ -8581,10 +8932,30 @@ app.post('/api/billing/checkout', async (c) => {
       // value the client would otherwise send.
       offer: requestedOffer,
       promoCode,
+      entry: requestedEntry,
     } = body
 
-    if (!workspaceId || (!requestedOffer && (!planId || !requestedInterval))) {
+    const carriedOffer = requestedOffer ? null : await carriedIntroOfferForUser(userId)
+    const effectiveOffer = requestedOffer ?? carriedOffer
+    if (!workspaceId || (!effectiveOffer && (!planId || !requestedInterval))) {
       return c.json({ error: { code: 'invalid_request', message: 'Missing required fields' } }, 400)
+    }
+
+    // Where the buyer is, and which CTA sent them (SHO-727). Both are stamped on
+    // every session below, so a report can count opens and payments per country
+    // and per entry point from Stripe alone, without a second event pipeline.
+    // A request with no country header (desktop, local dev, a stripping proxy)
+    // simply has none, and an unknown entry is dropped rather than trusted.
+    const requestCountry =
+      (c.req.header('cf-ipcountry') || c.req.header('x-forwarded-country') || '').trim().toUpperCase() || null
+    const checkoutEntry: CheckoutEntry | null = (CHECKOUT_ENTRIES as readonly string[]).includes(
+      typeof requestedEntry === 'string' ? requestedEntry : '',
+    )
+      ? (requestedEntry as CheckoutEntry)
+      : null
+    const placementMetadata: Record<string, string> = {
+      ...(requestCountry ? { country: requestCountry } : {}),
+      ...(checkoutEntry ? { entry: checkoutEntry } : {}),
     }
 
     if (!await verifyWorkspaceMembership(c, workspaceId)) {
@@ -8608,7 +8979,140 @@ app.post('/api/billing/checkout', async (c) => {
       }, 409)
     }
 
-    const isSoloFounder = requestedOffer === soloFounderService.SOLO_FOUNDER_OFFER
+    const isSoloFounder = effectiveOffer === soloFounderService.SOLO_FOUNDER_OFFER
+
+    // An offer this server does not know must not slide into a full-price
+    // Checkout: the page that sent it promised a discount, so paying list price
+    // is the one outcome worse than an error. Refuse instead. A desktop/local
+    // API has no `isIntroOfferKey` (no cloud deps) and keeps its old behaviour.
+    const isKnownIntroOffer = typeof basicIntroOfferService.isIntroOfferKey === 'function'
+      && basicIntroOfferService.isIntroOfferKey(effectiveOffer)
+    if (effectiveOffer && !isSoloFounder && typeof basicIntroOfferService.isIntroOfferKey === 'function' && !isKnownIntroOffer) {
+      return c.json({ error: { code: 'invalid_offer', message: `Unknown offer: ${effectiveOffer}` } }, 400)
+    }
+
+    // The intro offers: a cheap first period on a real paid subscription, no
+    // trial. `basic_intro` is the USD Meta offer ($3/mo for 3 months, then
+    // $8/mo); `india_intro` is the India-only ₹99 first month, then ₹699/mo.
+    // One branch for both — the specs, the coupon and the session shape live in
+    // `basic-intro-offer.service`, so a third offer is data, not code.
+    // `isIntroOfferKey` is absent on a desktop/local API with no cloud deps.
+    const introOffer = typeof basicIntroOfferService.isIntroOfferKey === 'function'
+      && basicIntroOfferService.isIntroOfferKey(effectiveOffer)
+      ? effectiveOffer
+      : null
+    if (introOffer) {
+      const offerSpec = basicIntroOfferService.introOfferSpec(introOffer)
+      const introPlan = basicIntroOfferService.introOfferPlan(introOffer, planId)
+      if (!introPlan) {
+        return c.json({ error: { code: 'invalid_plan', message: `The intro offer is not available on ${planId}` } }, 400)
+      }
+      // A country-scoped offer is sold in its own country. Checkout refuses a
+      // buyer we can place somewhere else; a request with no country header
+      // (desktop, local dev) is let through, since the offer page already
+      // gated it and the session is otherwise identical.
+      if (!basicIntroOfferService.isIntroOfferAvailableIn(introOffer, requestCountry)) {
+        return c.json(
+          {
+            error: {
+              code: 'offer_not_available_in_country',
+              message: `The ${introOffer} offer is only sold in ${offerSpec.country}.`,
+            },
+          },
+          403,
+        )
+      }
+      const eligibility = await basicIntroOfferService.checkEligibility({ userId, workspaceId: billingWorkspaceId })
+      if (!eligibility.eligible) {
+        return c.json(
+          {
+            error: {
+              code: eligibility.code,
+              message: basicIntroOfferService.eligibilityMessage(eligibility.reason),
+              reason: eligibility.reason,
+            },
+          },
+          basicIntroOfferService.BASIC_INTRO_ERROR_STATUS[eligibility.reason] as any,
+        )
+      }
+      // An offer with its own price (India's INR price) is resolved by its
+      // lookup key; the USD one bills the plan's ordinary monthly price.
+      const introPriceId = await basicIntroOfferService.resolveIntroOfferPriceId(stripe, introOffer, introPlan)
+      if (!introPriceId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: `The ${introPlan} monthly price has not been created in Stripe yet` } }, 503)
+      }
+      const couponId = await basicIntroOfferService.ensureIntroCouponId(stripe, introOffer)
+      if (!couponId) {
+        return c.json({ error: { code: 'price_not_provisioned', message: 'The intro offer coupon is not available' } }, 503)
+      }
+      const frontendUrl = getFrontendUrl()
+      const offerTag = introOffer
+      const offerCurrency = String(offerSpec.currency).toUpperCase()
+      const offerValue = basicIntroOfferService.introOfferPrices(introOffer).plans[introPlan]?.intro
+      const affiliate = await affiliateCheckoutOverrides(userId)
+      const reuseCustomer = await billingService.findStripeCustomerId(billingWorkspaceId)
+      if (reuseCustomer && affiliate.metadata) {
+        try {
+          await stripe.customers.update(reuseCustomer, { metadata: affiliate.metadata })
+        } catch (err: any) {
+          console.error('[Billing] affiliate tag on the existing customer failed:', err?.message ?? err)
+        }
+      }
+      // Attribution first so it never overrides the offer's own keys.
+      const attribution = await checkoutAttributionMetadata(userId)
+      const session = await stripe.checkout.sessions.create(
+        basicIntroOfferService.buildIntroCheckoutParams({
+          offer: introOffer,
+          plan: introPlan,
+          priceId: introPriceId,
+          couponId,
+          successUrl: clientSuccessUrl
+            || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=success&offer=${offerTag}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: clientCancelUrl || `${frontendUrl}/?workspace=${billingWorkspaceId}&checkout=canceled&offer=${offerTag}`,
+          metadata: {
+            ...attribution,
+            workspaceId: billingWorkspaceId,
+            planId: introPlan,
+            billingInterval: 'monthly',
+            seats: '1',
+            ...(userId ? { userId } : {}),
+            ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+            ...(affiliate.metadata ?? {}),
+            ...placementMetadata,
+          },
+          userEmail,
+          referralId,
+          customerCreation: affiliate.customer_creation ?? null,
+          customerId: reuseCustomer,
+        }),
+      )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: offerTag,
+        plan: introPlan,
+        billing_interval: 'monthly',
+        trial: false,
+        ...(requestCountry ? { country: requestCountry } : {}),
+        ...(checkoutEntry ? { entry: checkoutEntry } : {}),
+        // The currency and the first-period value, so an offer that is not USD
+        // is not summed into the dollar revenue in a report.
+        currency: offerCurrency,
+        ...(offerValue !== undefined ? { value: offerValue } : {}),
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
+      await reportInitiateCheckout(session, userEmail)
+      return c.json(
+        {
+          sessionId: session.id,
+          url: session.url,
+          offer: offerTag,
+          currency: offerCurrency,
+          ...(offerValue !== undefined ? { amount: offerValue } : {}),
+        },
+        200,
+      )
+    }
 
     if (!isSoloFounder && planId !== 'basic' && planId !== 'pro' && planId !== 'business') {
       return c.json({ error: { code: 'invalid_plan', message: `Unknown plan: ${planId}` } }, 400)
@@ -8685,6 +9189,9 @@ app.post('/api/billing/checkout', async (c) => {
       // session's `metadata` is the only place the webhook can read them: it
       // has no browser cookies of its own.
       ...metaBrowserCookies(c.req.raw.headers.get('cookie')),
+      // Country + entry point (SHO-727), so paid and trial sessions are counted
+      // the same way as an intro offer's.
+      ...placementMetadata,
     }
 
     // Use client-provided URLs (native apps pass deep link URLs), fall back to web URLs
@@ -8761,6 +9268,18 @@ app.post('/api/billing/checkout', async (c) => {
           customerId: reuseCustomerId,
         }),
       )
+      trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+        offer: soloFounderService.SOLO_FOUNDER_OFFER,
+        plan: 'business',
+        billing_interval: 'annual',
+        trial: false,
+        ...(requestCountry ? { country: requestCountry } : {}),
+        ...(checkoutEntry ? { entry: checkoutEntry } : {}),
+        checkout_session_id: session.id,
+        workspace_id: billingWorkspaceId,
+        ...billingAttributionProperties(attribution),
+      })
+      await reportInitiateCheckout(session, userEmail)
       return c.json({ sessionId: session.id, url: session.url, offer: soloFounderService.SOLO_FOUNDER_OFFER }, 200)
     }
 
@@ -8796,13 +9315,26 @@ app.post('/api/billing/checkout', async (c) => {
       // is authoritative).
       ...(referralId && { client_reference_id: referralId }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
-      // trial, card-only payment collection.
+      // trial, card-or-Link payment collection with risk-based 3DS (SHO-709).
       ...trialFields,
       // Keep the abandoned-checkout recovery link on the expired session so
       // `checkout.session.expired` can offer a working resume URL (SHO-615).
       after_expiration: { recovery: { enabled: true } },
     })
 
+    trackBillingEvent(userId, BILLING_EVENTS.CHECKOUT_STARTED, {
+      offer: 'none',
+      plan: checkoutPlanId,
+      billing_interval: billingInterval,
+      seats,
+      trial: trialFields.metadata?.trial === 'true',
+      ...(requestCountry ? { country: requestCountry } : {}),
+      ...(checkoutEntry ? { entry: checkoutEntry } : {}),
+      checkout_session_id: session.id,
+      workspace_id: billingWorkspaceId,
+      ...billingAttributionProperties(trialFields.metadata),
+    })
+    await reportInitiateCheckout(session, userEmail)
     return c.json({ sessionId: session.id, url: session.url }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -8817,6 +9349,68 @@ function planDecoration<T>(label: string, value: Promise<T> | T, fallback: T): P
     console.error(`[Billing] workspace-plan: ${label} failed, serving the plan without it:`, err)
     return fallback
   })
+}
+
+/**
+ * The country-scoped offer that replaces the trial here, priced and
+ * eligibility-checked, as `/api/billing/workspace-plan` publishes it (SHO-727).
+ *
+ * Null when this visitor is not in such an offer's country, when the API has no
+ * cloud deps (desktop/local: no Stripe, no intro offers), or when the offer
+ * cannot be priced. The client renders a CTA from this and nothing else — the
+ * checkout route re-checks eligibility and refuses, so `eligible` here is a
+ * label, never the gate.
+ */
+async function carriedIntroOfferForUser(userId?: string | null): Promise<string | null> {
+  if (!userId || typeof basicIntroOfferService.isIntroOfferKey !== 'function') return null
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { signupIntent: true } })
+  const offer = parseStoredSignupIntent(user?.signupIntent)?.offer
+  return basicIntroOfferService.isIntroOfferKey(offer) ? offer ?? null : null
+}
+
+async function trialReplacementForVisitor(params: {
+  country: string | null
+  userId?: string | null
+  workspaceId: string
+}) {
+  const geographicKey = trialReplacementOffer(params.country)
+  const carriedKey = geographicKey ? null : await carriedIntroOfferForUser(params.userId)
+  const key = geographicKey ?? carriedKey
+  if (!key) return null
+  if (!basicIntroOfferService.isIntroOfferAvailableIn?.(key, params.country)) return null
+
+  const priced = regionalOffers(params.country).find((offer: any) => offer.key === key && offer.plan === 'basic')
+    ?? (() => {
+      const spec = basicIntroOfferService.introOfferSpec?.(key)
+      const price = basicIntroOfferService.introOfferPrices?.(key)?.plans?.basic
+      if (!spec || !price) return null
+      return {
+        key,
+        plan: 'basic',
+        currency: String(spec.currency ?? 'usd').toUpperCase(),
+        amount: price.intro,
+        renewalAmount: price.renewal,
+        months: spec.months,
+        disclosure: basicIntroOfferService.introOfferDisclosure?.(key, 'basic') ?? '',
+      }
+    })()
+  if (!priced) return null
+  if (typeof basicIntroOfferService.checkEligibility !== 'function') return null
+  const eligibility = await basicIntroOfferService.checkEligibility({
+    userId: params.userId,
+    workspaceId: params.workspaceId,
+  })
+  return {
+    key: priced.key,
+    plan: priced.plan,
+    currency: priced.currency,
+    amount: priced.amount,
+    renewalAmount: priced.renewalAmount,
+    months: priced.months,
+    disclosure: priced.disclosure,
+    eligible: Boolean(eligibility.eligible),
+    ineligibleReason: eligibility.eligible ? null : eligibility.reason ?? null,
+  }
 }
 
 app.get('/api/billing/workspace-plan', async (c) => {
@@ -8967,6 +9561,20 @@ app.get('/api/billing/workspace-plan', async (c) => {
     }
     const source: 'subscription' | 'grant' | 'free' =
       sub ? 'subscription' : effective !== 'free' ? 'grant' : 'free'
+    // Which checkout a "Start trial" opens for this visitor, when the trial is
+    // not the right one (SHO-727): India's ₹99 INR intro, the only offer where
+    // UPI is a payment method. The client has no country list (SHO-709), so the
+    // server answers once here and every CTA renders what it says. Decorating
+    // only: a failure must not fail the plan (SHO-459).
+    const introOffer = await planDecoration(
+      'trial replacement offer',
+      trialReplacementForVisitor({
+        country: c.req.header('cf-ipcountry') || c.req.header('x-forwarded-country') || null,
+        userId: cloudUserId,
+        workspaceId: creditBillingWorkspaceId,
+      }),
+      null,
+    )
     return c.json({
       ok: true,
       // Effective plan: subscription wins, else grant tier, else 'free'.
@@ -9043,6 +9651,12 @@ app.get('/api/billing/workspace-plan', async (c) => {
       // Free trial: eligible to start one (card required), and when the
       // current trial ends.
       trialEligible: trialCheck.eligible,
+      // The checkout that replaces the trial for this visitor, priced and
+      // eligibility-checked by the server (SHO-727). Null outside its country —
+      // then `trialEligible` above is what every CTA reads, as before. When not
+      // null the CTAs label and route themselves from it and never say "free
+      // trial": the first invoice is a charge.
+      introOffer,
       // Whether a workspace created now would start on a trial (SHO-692). The
       // New workspace page labels its button from this, so it never promises a
       // trial the checkout would turn into a sale.
@@ -9187,13 +9801,14 @@ app.post('/api/billing/workspace-checkout', async (c) => {
       ...(referralId && { client_reference_id: referralId }),
       ...(affiliateOverrides.customer_creation && { customer_creation: affiliateOverrides.customer_creation }),
       // Session metadata, subscription_data (affiliate + trial) and, for a
-      // trial, card-only payment collection.
+      // trial, card-or-Link payment collection with risk-based 3DS (SHO-709).
       ...trialFields,
       // Keep the abandoned-checkout recovery link on the expired session so
       // `checkout.session.expired` can offer a working resume URL (SHO-615).
       after_expiration: { recovery: { enabled: true } },
     })
 
+    await reportInitiateCheckout(session, userEmail)
     return c.json({ sessionId: session.id, url: session.url, workspaceId: newWorkspaceId }, 200)
   } catch (error: any) {
     // The second seat check in `buildCheckoutTrialFields` (SHO-422).
@@ -9337,6 +9952,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
         amountPaid,
         currency,
         trialing: existing.status === 'trialing',
+        offer: session.metadata?.offer ?? null,
         alreadyProvisioned: true,
       }, 200)
     }
@@ -9419,6 +10035,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
         amountPaid,
         currency,
         trialing: false,
+        offer: session.metadata?.offer ?? null,
         alreadyProvisioned: true,
       }, 200)
     }
@@ -9460,6 +10077,7 @@ app.post('/api/billing/verify-checkout', async (c) => {
       amountPaid,
       currency,
       trialing: stripeSubscription.status === 'trialing',
+      offer: session.metadata?.offer ?? null,
     }, 200)
   } catch (error: any) {
     console.error('[Billing] Verify-checkout error:', error)
@@ -9940,6 +10558,14 @@ app.get('/api/billing/regional-pricing', async (c) => {
       },
       rate,
       plans,
+      // Country-driven copy the app shows before Checkout (SHO-709): the app
+      // has no country list of its own.
+      notices: regionalNotices(country),
+      // The paid offers this country may buy, priced in that country's
+      // currency. Only country-scoped offers are listed (today: the India-only
+      // ₹99 first month), so the app renders an offer page from server data
+      // instead of hardcoding a price we might change.
+      offers: regionalOffers(country),
     })
   } catch (error: any) {
     console.error('[Billing] Regional pricing error:', error)
@@ -10798,6 +11424,36 @@ app.post('/api/webhooks/stripe', async (c) => {
               }
             }
 
+            // The checkout_started → subscription_started funnel in PostHog,
+            // split by offer. Keyed on the session and stamped with the
+            // subscription's own time, so a redelivery is the same event.
+            try {
+              const startedBy = session.metadata?.userId
+                || (await prisma.member.findFirst({
+                  where: { workspaceId, projectId: null, role: 'owner' },
+                  select: { userId: true },
+                }))?.userId
+              const currency = (session.currency ?? 'usd').toUpperCase()
+              const divisor = STRIPE_ZERO_DECIMAL_CURRENCIES.has(currency) ? 1 : 100
+              trackBillingEvent(startedBy, BILLING_EVENTS.SUBSCRIPTION_STARTED, {
+                offer: session.metadata?.offer || 'none',
+                plan: planId,
+                billing_interval: session.metadata?.billingInterval,
+                seats: checkoutSeats,
+                trial: trialing,
+                value: (session.amount_total ?? 0) / divisor,
+                currency,
+                checkout_session_id: session.id,
+                workspace_id: workspaceId,
+                ...billingAttributionProperties(session.metadata as Record<string, string> | null),
+              }, {
+                dedupeKey: session.id,
+                timestamp: new Date((Number(stripeSubscription.created) || Math.floor(Date.now() / 1000)) * 1000),
+              })
+            } catch (eventErr: any) {
+              console.warn('[Webhook] subscription_started event failed:', eventErr?.message ?? eventErr)
+            }
+
             // Solo Founder fulfilment (SHO-428): the plan is provisioned above,
             // so now the course. The enrollment row is written synchronously and
             // the install (which creates projects) runs after this webhook has
@@ -10871,6 +11527,15 @@ app.post('/api/webhooks/stripe', async (c) => {
         // service enforces the gates and the ledger; wrap it so a failed send
         // never 500s the webhook (Stripe would retry forever).
         const session = event.data.object as StripeTypes.Checkout.Session
+        trackBillingEvent(session.metadata?.userId, BILLING_EVENTS.CHECKOUT_EXPIRED, {
+          offer: session.metadata?.offer || 'none',
+          plan: session.metadata?.planId,
+          billing_interval: session.metadata?.billingInterval,
+          trial: session.metadata?.trial === 'true',
+          checkout_session_id: session.id,
+          workspace_id: session.metadata?.workspaceId,
+          ...billingAttributionProperties(session.metadata),
+        }, { dedupeKey: session.id, timestamp: new Date(event.created * 1000) })
         try {
           const { handleCheckoutSessionExpired } = await import('./services/abandoned-checkout.service')
           const result = await handleCheckoutSessionExpired(session)
@@ -10971,11 +11636,11 @@ app.post('/api/webhooks/stripe', async (c) => {
               // is pure and checked before the buyer lookups, so a direct
               // (non-trial) subscription's renewals and the trial's own later
               // renewals spend no queries and send nothing. Same gate and
-              // fire-and-forget contract as the checkout path (SHO-611): with
-              // neither vendor configured this is a silent no-op, and a
-              // conversion can never stop billing.
-              if ((isMetaCapiConfigured() || isCometlyConfigured())
-                && isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
+              // fire-and-forget contract as the checkout path (SHO-611): a
+              // conversion can never stop billing. The same invoice is the
+              // `trial_converted` PostHog event, so the trial → paid step is
+              // readable per landing page, not only in Meta.
+              if (isTrialConversionInvoice(invoice, { id: subscriptionId, trialEnd: sub.trial_end ?? null })) {
                 try {
                   const buyerUserId = await prisma.member.findFirst({
                     where: { workspaceId: wsId, projectId: null, role: 'owner' },
@@ -10984,25 +11649,45 @@ app.post('/api/webhooks/stripe', async (c) => {
                   const attribution = buyerUserId
                     ? await prisma.signupAttribution.findUnique({
                       where: { userId: buyerUserId },
-                      select: { fbclid: true, fbc: true, fbp: true, country: true, adConsent: true },
+                      select: {
+                        fbclid: true, fbc: true, fbp: true, country: true, adConsent: true,
+                        utmSource: true, utmCampaign: true, utmContent: true, utmTerm: true,
+                        signupIntentTag: true, funnel: true, sourceTag: true,
+                      },
                     })
                     : null
-                  const conversion = buildInvoiceConversionEvents(
-                    invoice,
-                    { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
-                    {
-                      userId: buyerUserId,
-                      fbclid: attribution?.fbclid ?? null,
-                      fbc: attribution?.fbc ?? null,
-                      fbp: attribution?.fbp ?? null,
-                    },
-                  )
-                  if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
-                    void sendMetaEvents(conversion.meta).catch(() => {})
+                  if (isMetaCapiConfigured() || isCometlyConfigured()) {
+                    const conversion = buildInvoiceConversionEvents(
+                      invoice,
+                      { id: subscriptionId, trialEnd: sub.trial_end ?? null, planId },
+                      {
+                        userId: buyerUserId,
+                        fbclid: attribution?.fbclid ?? null,
+                        fbc: attribution?.fbc ?? null,
+                        fbp: attribution?.fbp ?? null,
+                      },
+                    )
+                    if (conversion.meta.length > 0 && adConversionsAllowed(attribution)) {
+                      void sendMetaEvents(conversion.meta).catch(() => {})
+                    }
+                    if (conversion.cometly) {
+                      void sendCometlyEvent(conversion.cometly).catch(() => {})
+                    }
                   }
-                  if (conversion.cometly) {
-                    void sendCometlyEvent(conversion.cometly).catch(() => {})
-                  }
+                  const invoiceCurrency = (invoice.currency ?? 'usd').toUpperCase()
+                  trackBillingEvent(buyerUserId, BILLING_EVENTS.TRIAL_CONVERTED, trialConvertedProperties({
+                    amountPaid: invoice.amount_paid as number,
+                    currency: invoiceCurrency,
+                    zeroDecimal: STRIPE_ZERO_DECIMAL_CURRENCIES.has(invoiceCurrency),
+                    planId,
+                    subscriptionId,
+                    invoiceId: invoice.id,
+                    workspaceId: wsId,
+                    attribution,
+                  }), {
+                    dedupeKey: subscriptionId,
+                    timestamp: new Date(((invoice.period_start ?? invoice.created) || Math.floor(Date.now() / 1000)) * 1000),
+                  })
                 } catch (conversionErr: any) {
                   console.warn('[Webhook] trial conversion lookup failed:', conversionErr?.message ?? conversionErr)
                 }
@@ -12270,6 +12955,13 @@ export default {
             console.warn(`[TerminalProxy] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
             return runtimeNotInHomeRegionUpgradeResponse(err)
           }
+          // A banned owner is a refusal, not an outage (SHO-713): 403
+          // `account_banned`, so the client shows the suspension and stops.
+          const holdResponse = signupTrustHoldResponse(err)
+          if (holdResponse) {
+            console.warn(`[TerminalProxy] WS refused: ${err?.message ?? err}`)
+            return holdResponse
+          }
           console.error('[TerminalProxy] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -12317,6 +13009,11 @@ export default {
             console.warn(`[PortTunnel] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
             return runtimeNotInHomeRegionUpgradeResponse(err)
           }
+          const holdResponse = signupTrustHoldResponse(err)
+          if (holdResponse) {
+            console.warn(`[PortTunnel] WS refused: ${err?.message ?? err}`)
+            return holdResponse
+          }
           console.error('[PortTunnel] WS runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })
         }
@@ -12360,6 +13057,11 @@ export default {
           if (isNotInHomeRegion(err)) {
             console.warn(`[preview/port-ws] WS refused: workspace is homed in ${err.homeRegion}, not ${err.region}`)
             return runtimeNotInHomeRegionUpgradeResponse(err)
+          }
+          const holdResponse = signupTrustHoldResponse(err)
+          if (holdResponse) {
+            console.warn(`[preview/port-ws] WS refused: ${err?.message ?? err}`)
+            return holdResponse
           }
           console.error('[preview/port-ws] runtime-resolve failed:', err?.message ?? err)
           return new Response('Runtime unavailable', { status: 503 })

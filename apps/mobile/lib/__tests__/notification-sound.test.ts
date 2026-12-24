@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 mock.module('../notification-sound-asset', () => ({
-  messageSoundUrl: (tone: string = 'knock') => (tone === 'knock' ? '/assets/sounds/soft-knock.mp3' : `/assets/sounds/${tone}.mp3`),
+  messageSoundUrl: (tone: string = 'drift') => (tone === 'knock' ? '/assets/sounds/soft-knock.mp3' : `/assets/sounds/${tone}.mp3`),
   huddleRingtoneUrl: () => '/assets/sounds/llamada-clara.mp3',
 }))
 
@@ -266,7 +266,7 @@ class DecodingAudioContext extends FakeAudioContext {
   }
 }
 
-describe('notification-sound: Soft Knock recording', () => {
+describe('notification-sound: recorded message tone', () => {
   const originalFetch = globalThis.fetch
   let fetchOk = true
   let fetched: string[] = []
@@ -295,7 +295,7 @@ describe('notification-sound: Soft Knock recording', () => {
     fire('pointerdown')
     fire('keydown')
     await flush()
-    expect(fetched).toEqual(['/assets/sounds/soft-knock.mp3'])
+    expect(fetched).toEqual(['/assets/sounds/drift.mp3'])
     expect(ctx().decoded).toBe(1)
   })
 
@@ -303,8 +303,9 @@ describe('notification-sound: Soft Knock recording', () => {
     unlockNotificationAudio()
     fire('pointerdown')
     await flush()
-    expect(playMessageSound('dm', 'default', 'knock', 10_000)).toBe(true)
-    expect(playMessageSound('thread', 'default', 'knock', 20_000)).toBe(true)
+    // The first gesture loaded Drift, the default tone.
+    expect(playMessageSound('dm', 'default', 'drift', 10_000)).toBe(true)
+    expect(playMessageSound('thread', 'default', 'drift', 20_000)).toBe(true)
     expect(ctx().sources).toHaveLength(2)
     expect(ctx().sources.every((s) => s.started.length === 1 && s.buffer)).toBe(true)
     expect(ctx().oscillators).toHaveLength(0)
@@ -314,8 +315,8 @@ describe('notification-sound: Soft Knock recording', () => {
     unlockNotificationAudio()
     fire('pointerdown')
     await flush()
-    playMessageSound('dm', 'default', 'knock', 10_000)
-    playMessageSound('dm', 'subtle', 'knock', 20_000)
+    playMessageSound('dm', 'default', 'drift', 10_000)
+    playMessageSound('dm', 'subtle', 'drift', 20_000)
     const [loud, quiet] = ctx().gains.map((g) => (g.gain as unknown as { value: number }).value)
     expect(quiet).toBeGreaterThan(0)
     expect(quiet).toBeLessThan(loud)
@@ -357,7 +358,32 @@ describe('notification-sound: Soft Knock recording', () => {
     expect(ctx().oscillators.map((o) => o.frequency.value)).toEqual([880, 1318.5])
   })
 
-  test('the first gesture loads the preferred tone instead of Soft Knock', async () => {
+  test('a message with no tone chosen plays Drift', async () => {
+    unlockNotificationAudio()
+    fire('pointerdown')
+    await flush()
+    expect(fetched).toEqual(['/assets/sounds/drift.mp3'])
+    expect(playMessageSound('dm', 'default')).toBe(true)
+    expect(ctx().sources).toHaveLength(1)
+    expect(ctx().sources[0].buffer).toBeTruthy()
+    expect(ctx().oscillators).toHaveLength(0)
+  })
+
+  test('Ember loads and plays its own recording', async () => {
+    unlockNotificationAudio()
+    fire('pointerdown')
+    await flush()
+    // Not loaded yet, so this message gets the synthesized cue and starts the load.
+    expect(playMessageSound('dm', 'default', 'ember', 10_000)).toBe(true)
+    expect(ctx().oscillators).toHaveLength(2)
+    await flush()
+    expect(fetched).toEqual(['/assets/sounds/drift.mp3', '/assets/sounds/ember.mp3'])
+    expect(playMessageSound('dm', 'default', 'ember', 20_000)).toBe(true)
+    expect(ctx().sources).toHaveLength(1)
+    expect(ctx().oscillators).toHaveLength(2)
+  })
+
+  test('the first gesture loads the preferred tone instead of the default', async () => {
     setPreferredMessageTone('glass')
     unlockNotificationAudio()
     fire('pointerdown')
@@ -375,7 +401,7 @@ describe('notification-sound: Soft Knock recording', () => {
     expect(playMessageSound('dm', 'default', 'pristine', 10_000)).toBe(true)
     expect(ctx().oscillators).toHaveLength(2)
     await flush()
-    expect(fetched).toEqual(['/assets/sounds/soft-knock.mp3', '/assets/sounds/pristine.mp3'])
+    expect(fetched).toEqual(['/assets/sounds/drift.mp3', '/assets/sounds/pristine.mp3'])
     expect(playMessageSound('dm', 'default', 'pristine', 20_000)).toBe(true)
     expect(ctx().sources).toHaveLength(1)
   })

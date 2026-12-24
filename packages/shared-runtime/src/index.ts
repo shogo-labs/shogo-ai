@@ -152,9 +152,24 @@ export {
   normalizeKeepPaths,
   repoExistsInStore,
   repoStoreConfigFromEnv,
+  publishedRepoStoreConfigFromEnv,
+  publishedEnvironmentFromEnv,
+  publishedSourcePrefix,
+  publishedSourceRepoKey,
+  publishedSourceArchiveKey,
+  publishedSourceStampKey,
+  publishedSourceArchiveExists,
+  readPublishedSourceStamp,
+  restorePublishedRepoFromStore,
   type AdoptRepoResult,
   type RepoStoreConfig,
 } from './repo-store'
+
+export {
+  buildPublishedRepo,
+  type BuildPublishedRepoInput,
+  type BuildPublishedRepoResult,
+} from './published-repo'
 
 export {
   gatherCommitMeta,
@@ -355,6 +370,17 @@ export {
   type RuntimeState,
   type RuntimeApp,
 } from './server-framework'
+
+export {
+  RUNTIME_FOR_HEADER,
+  RUNTIME_MISROUTED_CODE,
+  RUNTIME_MISROUTED_STATUS,
+  RUNTIME_POOL_KEY,
+  isRuntimeIdentity,
+  responseRuntimeKey,
+  runtimeIdentityKeys,
+  type RuntimeIdentityInput,
+} from './runtime-identity'
 
 export {
   notifyProxyAuthFailure,

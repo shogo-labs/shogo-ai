@@ -21,6 +21,7 @@ describe('resolveProjectPodUrl', () => {
     expect(result).toEqual({
       mode: 'k8s',
       url: 'http://workspace-proj-proj-1.test',
+      runtimeKey: 'ws:proj:proj-1',
     })
   })
 
@@ -69,6 +70,7 @@ describe('resolveProjectPodUrl', () => {
       mode: 'host',
       url: 'http://127.0.0.1:39300',
       runtime,
+      runtimeKey: 'ws:proj:proj-3',
     })
   })
 

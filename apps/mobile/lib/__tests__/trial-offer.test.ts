@@ -40,6 +40,16 @@ describe('saveTrialOffer / readTrialOffer', () => {
     expect(readTrialOffer()).toEqual({ plan: 'business', trial: true, chatSessionId: 'sess_1' })
   })
 
+  test('keeps the intro offer with the plan', () => {
+    saveTrialOffer({ plan: 'basic', trial: false, offer: 'basic_intro', chatSessionId: 'sess_o' })
+    expect(readTrialOffer()).toEqual({ plan: 'basic', trial: false, offer: 'basic_intro', chatSessionId: 'sess_o' })
+  })
+
+  test('drops an offer the app does not know', () => {
+    store({ plan: 'basic', trial: false, offer: 'free_forever', chatSessionId: 'sess_x', capturedAt: Date.now() })
+    expect(readTrialOffer()).toEqual({ plan: 'basic', trial: false, chatSessionId: 'sess_x' })
+  })
+
   test('keeps a plan-only offer as a non-trial hand-off', () => {
     saveTrialOffer({ plan: 'basic', trial: false, chatSessionId: 'sess_2' })
     const offer = readTrialOffer()

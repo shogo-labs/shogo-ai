@@ -33,7 +33,7 @@ const billingStub = () => ({
   SYSTEM_WORKSPACE_ID: 'system',
   hasBalance: async () => balanceOk,
   checkUsageBalance: async () => (balanceOk ? { ok: true } : { ok: false, reason: 'usage_limit_reached' }),
-  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit' }),
+  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'limit', status: reason === 'account_banned' ? 403 : 402 }),
   hasAdvancedModelAccess: async () => true,
   consumeUsage: async (args: any) => {
     consumeCalls.push(args)

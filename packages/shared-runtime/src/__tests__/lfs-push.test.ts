@@ -197,6 +197,17 @@ describe('classifyLfsFailure', () => {
     expect(classifyLfsFailure('dial tcp: lookup api.example: no such host (ECONNRESET)')).toBe('network')
     expect(classifyLfsFailure('something odd')).toBe('other')
   })
+
+  // SHO-554: a DELETED project answers 410. It is not a credential failure, so
+  // it must not keep counting as `auth` (the stat that hid this for 14 days).
+  it('classifies a gone project as gone, never as auth', () => {
+    expect(classifyLfsFailure('', 410)).toBe('gone')
+    expect(classifyLfsFailure('batch response: project deleted', 410)).toBe('gone')
+    expect(classifyLfsFailure('{"message":"project deleted"}', 410)).toBe('gone')
+    // A real credential failure keeps saying auth.
+    expect(classifyLfsFailure('batch response: Authentication required: Authorization error', 401)).toBe('auth')
+    expect(classifyLfsFailure('fatal: bad object 9f82099d')).toBe('repo-corrupt')
+  })
 })
 
 describe('parseLfsPointer', () => {

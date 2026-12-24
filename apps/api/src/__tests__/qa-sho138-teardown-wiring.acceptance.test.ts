@@ -102,6 +102,7 @@ mock.module('../services/publish-git.service', () => ({
   deletePublishPointer: async (projectId: string, subdomain: string) => {
     calls.push(`publish-pointer:${projectId}:${subdomain}`)
   },
+  restorePublishPointer: async () => {},
   flushGitSync: async () => null,
 }))
 

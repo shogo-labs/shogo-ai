@@ -99,6 +99,22 @@ function toJsonValue(value: unknown): any {
   return JSON.parse(JSON.stringify(value))
 }
 
+/**
+ * Keep the Link email a redemption already carries when a later attempt blocks
+ * it. A recorded Link trial stores `{ linkEmail }` in `linkEvidence`; the
+ * blocking evidence describes the *matching* attempt instead (strong/weak keys),
+ * so replacing the column would drop the weak key the next attempt is matched
+ * against (SHO-709).
+ */
+function mergeLinkEvidence(
+  existing: unknown,
+  evidence: TrialIdentityVerdict['evidence'],
+): Record<string, unknown> {
+  const stored = (existing as { linkEmail?: unknown } | null)?.linkEmail
+  const carried = typeof stored === 'string' && stored ? { linkEmail: stored } : {}
+  return { ...carried, ...(toJsonValue(evidence) as Record<string, unknown>) }
+}
+
 /** The provider a signup was scored with, from the stored assessment signals. */
 function providerFromSignals(signals: unknown): SignupProvider {
   return (signals as { provider?: string } | null)?.provider === 'social' ? 'social' : 'credential'
@@ -263,13 +279,21 @@ export async function trialEligibility(params: {
  * (see the invoice refill path), so a trial subscription has to be identifiable
  * the same way a paid one is.
  *
- * Cards only: the one-trial-per-card rule keys on the card fingerprint, which
- * wallets such as Link or bank debits don't expose.
+ * Cards and Link (SHO-709): the one-trial-per-card rule keys on the card
+ * fingerprint. Link arrives either as a `card` with `wallet.type: 'link'`
+ * (fingerprint available) or as a `link` payment method with no card behind it
+ * — `readSubscriptionCard` and the linked-identity check handle both, so Link
+ * no longer has to be excluded. Bank debits stay out: they carry no card
+ * identity at all, so a trial funded by one could never be deduped.
+ *
+ * 3D Secure is `automatic` (risk-based) rather than `any`: forcing a challenge
+ * on every trial card cancelled 14 of the 16 buyers who reached the card form
+ * (SHO-409 → SHO-709).
  *
  * A PAID checkout (trialDays 0) deliberately returns `{}` — no
  * `payment_method_types` — so Stripe uses dynamic payment methods: Link, Apple
  * Pay and Google Pay appear there once enabled in the Dashboard (growth plan §0
- * G10). Only the trial narrows the list to `['card']`; do not "fix" the missing
+ * G10). Only the trial narrows the list to `['card', 'link']`; do not "fix" the missing
  * `payment_method_types` on a paid checkout by setting it.
  */
 export function trialCheckoutParams(
@@ -286,17 +310,21 @@ export function trialCheckoutParams(
   if (trialDays <= 0) return {}
   return {
     payment_method_collection: 'always',
-    payment_method_types: ['card'],
+    // Card plus Link (SHO-709). Apple Pay and Google Pay still arrive as
+    // `card` (with `card.wallet`) when `card` is listed, so they keep a
+    // fingerprint. A Link payment method that stands alone exposes no card —
+    // the linked-identity check covers that case (see readSubscriptionCard).
+    payment_method_types: ['card', 'link'],
     // A trial needs the card's billing country and postal code (SHO-693): two
     // accounts whose cards carry the same cardholder name at the same postal
     // code are the same person even when the fingerprints differ. Trial
     // checkouts only — paid checkouts stay exactly as they were.
     billing_address_collection: 'required',
-    // Make the issuer authenticate the cardholder whenever the card supports
-    // 3D Secure. Fake numbers (`incorrect_number`) and stolen cards fail at
-    // checkout instead of at our first overage invoice. Trial checkouts only;
-    // paid checkouts are unchanged.
-    payment_method_options: { card: { request_three_d_secure: 'any' } },
+    // `automatic` lets Stripe decide from its own risk signals (SHO-709):
+    // requesting 3DS on every card (`any`, SHO-409) made 14 of 16 buyers who
+    // reached the card form abandon at the challenge. Stripe still challenges
+    // a card it considers risky.
+    payment_method_options: { card: { request_three_d_secure: 'automatic' } },
     subscription_data: {
       trial_period_days: trialDays,
       trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
@@ -436,18 +464,10 @@ export async function buildCheckoutTrialFields(params: {
   }
 }
 
-/**
- * The payment card behind a subscription, read through its default payment
- * method. Shared by the trial dedupe (one trial per card) and the Solo Founder
- * prepaid check (SHO-428) so both read the same field the same way.
- *
- * Returns `null` when the subscription has no attached card — the caller
- * decides whether that is a block or a warning.
- */
-export async function readSubscriptionCard(
-  stripe: Stripe,
-  subscriptionId: string,
-): Promise<{
+/** The payment method behind a subscription, as the trial code needs it. */
+export interface SubscriptionPaymentMethod {
+  /** Stripe PaymentMethod `type`: `card`, `link`, `us_bank_account`, … */
+  paymentMethodType: string | null
   fingerprint: string | null
   funding: string | null
   brand: string | null
@@ -456,22 +476,59 @@ export async function readSubscriptionCard(
   cardholderName: string | null
   billingCountry: string | null
   billingPostal: string | null
-} | null> {
+  /**
+   * The Link account's email when this payment method came through Link —
+   * either a `card` PM with `card.wallet.type: 'link'` or a `link` PM
+   * (`link.email`) (SHO-709).
+   */
+  linkEmail: string | null
+}
+
+/**
+ * The payment method behind a subscription, read through its default payment
+ * method. Shared by the trial dedupe (one trial per card) and the Solo Founder
+ * prepaid check (SHO-428) so both read the same field the same way.
+ *
+ * Any payment method type is read (SHO-709): billing details exist on all of
+ * them, and a trial paid through Link must still record a cardholder name and
+ * postal code for the linked-identity check. `fingerprint` and `funding` are
+ * only set when Stripe exposes a card — a `card` PM, including one that came
+ * through a wallet (Apple Pay, Google Pay, Link's saved card), carries both; a
+ * bare `link` PM carries neither, so those stay `null` and the name + postal
+ * (plus the Link email) is what identifies the buyer.
+ *
+ * Returns `null` when the subscription has no attached payment method at all —
+ * the caller decides whether that is a block or a warning.
+ */
+export async function readSubscriptionCard(
+  stripe: Stripe,
+  subscriptionId: string,
+): Promise<SubscriptionPaymentMethod | null> {
   const sub = await stripe.subscriptions.retrieve(subscriptionId, {
     expand: ['default_payment_method'],
   })
   const pm = sub.default_payment_method
-  const card = pm && typeof pm === 'object' && pm.type === 'card' ? pm.card : null
-  if (!card) return null
-  const billing = (pm as Stripe.PaymentMethod).billing_details
+  if (!pm || typeof pm !== 'object') return null
+
+  const billing = pm.billing_details
+  const card = pm.type === 'card' ? pm.card : null
+  // A `card` PM that came through Link carries `card.wallet.type === 'link'`
+  // and no email of its own, so it inherits `billing_details.email` (which
+  // Checkout fills with the Link account's address).
+  const viaLink = card?.wallet?.type === 'link' || pm.type === 'link'
+  const linkEmail =
+    (viaLink ? (pm.type === 'link' ? pm.link?.email : null) ?? billing?.email ?? null : null) || null
+
   return {
-    fingerprint: card.fingerprint ?? null,
-    funding: card.funding ?? null,
-    brand: card.brand ?? null,
-    last4: card.last4 ?? null,
+    paymentMethodType: pm.type ?? null,
+    fingerprint: card?.fingerprint ?? null,
+    funding: card?.funding ?? null,
+    brand: card?.brand ?? null,
+    last4: card?.last4 ?? null,
     cardholderName: billing?.name ?? null,
     billingCountry: billing?.address?.country ?? null,
     billingPostal: billing?.address?.postal_code ?? null,
+    linkEmail,
   }
 }
 
@@ -528,6 +585,20 @@ export async function recordTrialStart(params: {
     console.warn('[trial] trial started without a card fingerprint; card dedupe skipped', {
       workspaceId: params.workspaceId,
       subscriptionId: params.subscriptionId,
+      paymentMethodType: card?.paymentMethodType ?? null,
+      linkEmail: card?.linkEmail ?? null,
+    })
+  }
+
+  // A Link payment method exposes no card, so its funding is unknown and the
+  // prepaid block below cannot run (SHO-709). Accepted: the first overage block
+  // is already prepaid (SHO-694 §E), so a trial cannot run up an uncollectable
+  // balance. Logged the same way as the missing fingerprint.
+  if (card && card.funding == null) {
+    console.warn('[trial] trial started without card funding (link)', {
+      workspaceId: params.workspaceId,
+      subscriptionId: params.subscriptionId,
+      paymentMethodType: card.paymentMethodType ?? null,
     })
   }
 
@@ -563,6 +634,7 @@ export async function recordTrialStart(params: {
           cardholderName: card.cardholderName,
           billingCountry: card.billingCountry,
           billingPostal: card.billingPostal,
+          linkEmail: card.linkEmail,
         }
       : { fingerprint, cardholderName: null, billingCountry: null, billingPostal: null },
   })
@@ -575,6 +647,12 @@ export async function recordTrialStart(params: {
       link.evidence,
     )
   }
+
+  // A Link-funded trial has no fingerprint, so the one identity it leaves is
+  // the Link account email; the linked-identity check reads it back from here
+  // on the next attempt (SHO-709). Recorded on create only, so a later
+  // re-delivery never overwrites a blocked row's evidence.
+  const linkEmailEvidence = card?.linkEmail ? { linkEmail: card.linkEmail } : null
 
   try {
     await prisma.trialRedemption.upsert({
@@ -590,6 +668,7 @@ export async function recordTrialStart(params: {
         billingPostal: normalizeBillingPostal(card?.billingPostal) ?? null,
         planId: params.planId,
         status: TRIAL_STATUS.trialing,
+        ...(linkEmailEvidence && { linkEvidence: linkEmailEvidence }),
       },
       update: {
         stripeSubscriptionId: params.subscriptionId,
@@ -637,6 +716,18 @@ async function blockTrial(
     // Stripe fires for one checkout. The block still has to be recorded.
     console.warn('[trial] cancel failed while blocking:', err?.message ?? err)
   }
+  // A blocked row may already carry the Link email recorded when this
+  // workspace's trial began. `evidence` describes the *matching* attempt, so
+  // writing it alone would erase the one weak key a future attempt is matched
+  // against (SHO-709).
+  const prior = evidence
+    ? await prisma.trialRedemption.findUnique({
+        where: { workspaceId: params.workspaceId },
+        select: { linkEvidence: true },
+      })
+    : null
+  const linkEvidence = evidence ? mergeLinkEvidence(prior?.linkEvidence, evidence) : undefined
+
   await prisma.trialRedemption.upsert({
     where: { workspaceId: params.workspaceId },
     create: {
@@ -647,12 +738,12 @@ async function blockTrial(
       cardFingerprint: null,
       planId: params.planId,
       status,
-      linkEvidence: evidence ? toJsonValue(evidence) : undefined,
+      linkEvidence: linkEvidence ? toJsonValue(linkEvidence) : undefined,
     },
     update: {
       status,
       stripeSubscriptionId: params.subscriptionId,
-      ...(evidence ? { linkEvidence: toJsonValue(evidence) } : {}),
+      ...(linkEvidence ? { linkEvidence: toJsonValue(linkEvidence) } : {}),
     },
   })
   console.warn('[trial] blocked trial', {

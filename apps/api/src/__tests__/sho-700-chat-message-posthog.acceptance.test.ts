@@ -5,8 +5,9 @@
  *
  * The unit test in `chat-message-event.test.ts` proves the helper sends to both
  * sinks. This drives the actual `POST /projects/:id/chat` route so the call
- * site in `project-chat.ts` is pinned: remove it and these fail even though the
- * helper still works.
+ * path is pinned: the route writes the person's message through
+ * `persistUserMessageForTurn` with `surface: 'project'`, and that write sends
+ * the event. Drop either and these fail even though the helper still works.
  *
  * Nothing leaves the process: Loops is a spy module and PostHog/Bun fetch are
  * mocked. The chat upstream is a canned turn-complete SSE stream.
@@ -93,6 +94,7 @@ mock.module('../lib/prisma', () => ({
       update: async () => ({}),
     },
     chatMessage: {
+      findUnique: async () => null,
       create: async (args: any) => ({ id: 'm-1', ...args.data }),
       findMany: async () => [],
       findFirst: async () => null,
@@ -128,6 +130,7 @@ mock.module('../services/billing.service', () => ({
   usageLimitErrorPayload: (reason?: string) => ({
     code: reason ?? 'usage_limit_reached',
     message: 'Usage limit reached',
+    status: reason === 'account_banned' ? 403 : 402,
   }),
   hasAdvancedModelAccess: async () => true,
   getPlanStamp: async () => ({ planId: 'free', desktopUnlimited: false }),
@@ -190,8 +193,20 @@ const originalFetch = globalThis.fetch
 
 const { projectChatRoutes } = await import('../routes/project-chat')
 
-function buildApp() {
+/**
+ * Who is calling, as `authMiddleware` would have resolved it: a person in a
+ * browser is a session, the project's own runtime is a runtime token.
+ */
+type CallerAuth = { userId: string; via: 'session' | 'runtimeToken' } | null
+
+function buildApp(auth: CallerAuth = null) {
   const app = new Hono()
+  if (auth) {
+    app.use('*', async (c, next) => {
+      c.set('auth' as never, { ...auth, isAuthenticated: true } as never)
+      await next()
+    })
+  }
   app.route(
     '/api',
     projectChatRoutes({
@@ -226,9 +241,23 @@ async function settleUntil(predicate: () => boolean, timeoutMs = 2_000) {
   }
 }
 
-/** One chat turn; asserts the response itself is unaffected by analytics. */
-async function chatTurn(body: Record<string, unknown>) {
-  const res = await buildApp().fetch(makeChatReq(body))
+const SIGNED_IN: CallerAuth = { userId: 'u-real', via: 'session' }
+
+let turnSeq = 0
+
+/**
+ * One chat turn carrying the person's message, the way the app sends it; asserts
+ * the response itself is unaffected by analytics.
+ */
+async function chatTurn(body: Record<string, unknown>, auth: CallerAuth = null) {
+  const messageId = `ui-sho700-${++turnSeq}`
+  const res = await buildApp(auth).fetch(
+    makeChatReq({
+      messageId,
+      messages: [{ id: messageId, role: 'user', parts: [{ type: 'text', text: 'build me a CRM' }] }],
+      ...body,
+    }),
+  )
   expect(res.status).toBe(200)
   const text = await res.text()
   expect(text).toContain('data-turn-complete')
@@ -268,7 +297,7 @@ afterAll(() => {
 
 describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () => {
   test('a real user turn posts chat_message_sent to PostHog keyed by user id and project', async () => {
-    await chatTurn({ userId: 'u-real', chatSessionId: 'c-1' })
+    await chatTurn({ userId: 'u-real', chatSessionId: 'c-1' }, SIGNED_IN)
     await settleUntil(() => posthogCalls.length > 0 && loopsCalls.length > 0)
 
     expect(posthogCalls).toHaveLength(1)
@@ -276,16 +305,20 @@ describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () 
     expect(posthogCalls[0].body.api_key).toBe('phc_sho700')
     expect(posthogCalls[0].body.event).toBe('chat_message_sent')
     expect(posthogCalls[0].body.distinct_id).toBe('u-real')
-    expect(posthogCalls[0].body.properties).toMatchObject({ project_id: 'p-1' })
+    expect(posthogCalls[0].body.properties).toMatchObject({ project_id: 'p-1', surface: 'project', typed: true })
 
     // Drip campaign unchanged: Loops still sees the same turn.
     expect(loopsCalls).toEqual([
-      { userId: 'u-real', event: 'chat_message_sent', properties: { project_id: 'p-1' } },
+      {
+        userId: 'u-real',
+        event: 'chat_message_sent',
+        properties: { surface: 'project', typed: true, project_id: 'p-1' },
+      },
     ])
   })
 
   test('a runtime/system turn sends nothing to either sink', async () => {
-    await chatTurn({ userId: 'system', chatSessionId: 'c-2' })
+    await chatTurn({ userId: 'system', chatSessionId: 'c-2' }, { userId: 'u-owner', via: 'runtimeToken' })
     await wait(300)
 
     expect(posthogCalls).toHaveLength(0)
@@ -302,7 +335,7 @@ describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () 
 
   test('without a PostHog key the turn still reaches Loops and the chat still streams', async () => {
     delete process.env.POSTHOG_API_KEY
-    await chatTurn({ userId: 'u-real', chatSessionId: 'c-4' })
+    await chatTurn({ userId: 'u-real', chatSessionId: 'c-4' }, SIGNED_IN)
     await settleUntil(() => loopsCalls.length > 0)
 
     expect(posthogCalls).toHaveLength(0)
@@ -311,11 +344,11 @@ describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () 
 
   test('a PostHog outage or 500 never affects the chat response', async () => {
     posthogStatus = 500
-    await chatTurn({ userId: 'u-real', chatSessionId: 'c-5' })
+    await chatTurn({ userId: 'u-real', chatSessionId: 'c-5' }, SIGNED_IN)
     await settleUntil(() => posthogCalls.length > 0)
 
     posthogStatus = 'throw'
-    await chatTurn({ userId: 'u-real', chatSessionId: 'c-6' })
+    await chatTurn({ userId: 'u-real', chatSessionId: 'c-6' }, SIGNED_IN)
     await settleUntil(() => loopsCalls.length >= 2)
 
     // Both turns completed with a full stream, and Loops still got both.

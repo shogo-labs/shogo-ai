@@ -381,6 +381,8 @@ describe('subdomain-router worker: declared routes of a custom project', () => {
     const worker = await loadWorker()
     mockFetchWith((url) => {
       if (url.endsWith('/nope')) return { status: 404 }
+      // A folder probe for a folder that does not exist: OCI 404s the object.
+      if (url.endsWith('/nope/index.html')) return { status: 404 }
       if (url.endsWith('/404.html')) return { status: 200, body: '<html>missing page</html>' }
       return { status: 200, body: '<html>spa</html>' }
     })
@@ -389,7 +391,8 @@ describe('subdomain-router worker: declared routes of a custom project', () => {
     const res = await worker.fetch(new Request('https://acme.shogo.one/nope', { headers: { accept: 'text/html' } }), env)
     expect(res.status).toBe(404)
     expect(await res.text()).toBe('<html>missing page</html>')
-    expect(calls.some((c) => c.url.endsWith('/index.html'))).toBe(false)
+    // The site's own 404 page answered it; the SPA root index was never used.
+    expect(calls.some((c) => c.url.endsWith('/acme/index.html'))).toBe(false)
   })
 
   test('a declared route is never woken-and-served as a document: the proxy wins', async () => {
@@ -450,5 +453,179 @@ describe('subdomain-router worker: declared routes of a custom project', () => {
     calls = []
     await worker.fetch(new Request('https://acme.shogo.one/signin'), env)
     expect(calls[0].url).toBe(`${API}/api/published/acme/signin`)
+  })
+})
+
+/**
+ * SHO-707 §B: a multi-page static build stores `<folder>/index.html` for every
+ * page, and Object Storage has no directory index — so `/library/` and every
+ * lesson page 404'd on `learn-shogo.shogo.one` while `/` worked. Cloudflare
+ * Pages (what these sites are moving from) serves `/library/` from that object
+ * and 308s `/library` to `/library/`; the Worker has to do both, or the published
+ * site cannot match the one it replaces.
+ */
+describe('subdomain-router worker: multi-page folder URLs', () => {
+  const OCI = 'https://objectstorage.example/p/x/n/ns/b/bucket/o'
+
+  /** Serve exactly these objects; everything else 404s (as OCI does). */
+  function serveObjects(objects: Record<string, string>) {
+    calls = []
+    globalThis.fetch = (async (req: Request | string, init?: Call['init']) => {
+      const url = typeof req === 'string' ? req : req.url
+      calls.push({ url, init })
+      if (url.includes('/wake')) return new Response('{"ready":true}', { status: 200 })
+      const path = url.slice(url.indexOf('/acme/'))
+      if (path in objects) return new Response(objects[path], { status: 200 })
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+  }
+
+  const siteEnv = {
+    KOURIER_ORIGIN: 'http://kourier-us.shogo.one',
+    API_PUBLISHED_ORIGIN: 'https://studio.shogo.ai',
+    // Metal: the proxied URL names the API, so a test can tell a declared route
+    // from a static object without relying on the DNS override.
+    SERVER_BACKED: kv({ acme: 'metal', 'routes:acme': JSON.stringify({ routes: ['/signin', '/ingest/*'], notFound: '/404.html' }) }),
+    CUSTOM_DOMAINS: undefined,
+  }
+  const objects = {
+    '/acme/index.html': '<html>home</html>',
+    '/acme/library/index.html': '<html>library</html>',
+    '/acme/library/algebra.html': '<html>algebra</html>',
+    '/acme/a.css': 'body{}',
+    '/acme/404.html': '<html>missing</html>',
+  }
+
+  test('/library/ is served by the folder\u2019s index.html object', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/library/', { headers: { accept: 'text/html' } }), siteEnv)
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('<html>library</html>')
+    expect(calls.some((c) => c.url === `${OCI}/acme/library/index.html`)).toBe(true)
+  })
+
+  test('/library 308s to /library/ when the folder has an index, keeping the query', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+
+    const res = await worker.fetch(
+      new Request('https://acme.shogo.one/library?ref=nav', { headers: { accept: 'text/html' } }),
+      siteEnv,
+    )
+
+    expect(res.status).toBe(308)
+    expect(res.headers.get('location')).toBe('/library/?ref=nav')
+  })
+
+  test('a folder-looking path with no index is still a miss (404 page, no redirect)', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/nope', { headers: { accept: 'text/html' } }), siteEnv)
+
+    expect(res.status).toBe(404)
+    expect(res.headers.get('location')).toBeNull()
+    expect(await res.text()).toBe('<html>missing</html>')
+  })
+
+  test('a file path is fetched as-is: no index.html, no redirect', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/a.css'), siteEnv)
+
+    expect(res.status).toBe(200)
+    expect(calls.some((c) => c.url === `${OCI}/acme/a.css`)).toBe(true)
+    expect(calls.some((c) => c.url.endsWith('/a.css/index.html'))).toBe(false)
+  })
+
+  test('the site root is unchanged', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+
+    const res = await worker.fetch(new Request('https://acme.shogo.one/', { headers: { accept: 'text/html' } }), siteEnv)
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('<html>home</html>')
+  })
+
+  test('a path the site\u2019s own server declares is never rewritten to an index object', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+
+    await worker.fetch(new Request('https://acme.shogo.one/signin/', { headers: { accept: 'text/html' } }), siteEnv)
+
+    // Proxied to the app, not looked up in the bucket.
+    expect(calls[0].url).toBe('https://studio.shogo.ai/api/published/acme/signin/')
+    expect(calls.some((c) => c.url.includes('index.html'))).toBe(false)
+  })
+
+  test('a custom domain follows the same folder rules', async () => {
+    const worker = await loadWorker()
+    serveObjects(objects)
+    const customSiteEnv = {
+      ...siteEnv,
+      CUSTOM_DOMAINS: kv({ 'learn.example': '{"s":"acme","c":"learn.example"}' }),
+    }
+
+    const res = await worker.fetch(
+      new Request('https://learn.example/library/', { headers: { accept: 'text/html' } }),
+      customSiteEnv,
+    )
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('<html>library</html>')
+    expect(calls.some((c) => c.url === `${OCI}/acme/library/index.html`)).toBe(true)
+  })
+})
+
+/**
+ * SHO-707 §B: the metal branch stamped `X-Forwarded-Host` with
+ * `<subdomain>.shogo.one` even on a custom domain, so once `learn.shogo.ai`
+ * pointed here a sign-in on that domain would bounce the visitor to the platform
+ * subdomain. The host the visitor used must survive the hop.
+ */
+describe('subdomain-router worker: X-Forwarded-Host follows the visitor\u2019s host', () => {
+  function captureProxyFetch() {
+    const reqs: Request[] = []
+    calls = []
+    globalThis.fetch = (async (req: Request | string, init?: Call['init']) => {
+      const url = typeof req === 'string' ? req : req.url
+      calls.push({ url, init })
+      if (req instanceof Request) reqs.push(req)
+      if (url.includes('/wake')) return new Response('{"ready":true}', { status: 200 })
+      return new Response('ok', { status: 200 })
+    }) as unknown as typeof fetch
+    return reqs
+  }
+
+  const metalEnv = {
+    KOURIER_ORIGIN: 'http://kourier-us.shogo.one',
+    API_PUBLISHED_ORIGIN: 'https://studio.shogo.ai',
+    SERVER_BACKED: kv({ acme: 'metal' }),
+    CUSTOM_DOMAINS: kv({ 'learn.example': '{"s":"acme","c":"learn.example"}' }),
+  }
+
+  test('a custom domain forwards its own host, not the platform subdomain', async () => {
+    const worker = await loadWorker()
+    const reqs = captureProxyFetch()
+
+    await worker.fetch(new Request('https://learn.example/api/me'), metalEnv)
+
+    const proxied = reqs.find((r) => r.url.includes('/api/published/'))!
+    expect(proxied.headers.get('x-forwarded-host')).toBe('learn.example')
+    expect(proxied.headers.get('x-forwarded-proto')).toBe('https')
+  })
+
+  test('a platform subdomain keeps `<sub>.shogo.one`', async () => {
+    const worker = await loadWorker()
+    const reqs = captureProxyFetch()
+
+    await worker.fetch(new Request('https://acme.shogo.one/api/me'), metalEnv)
+
+    const proxied = reqs.find((r) => r.url.includes('/api/published/'))!
+    expect(proxied.headers.get('x-forwarded-host')).toBe('acme.shogo.one')
   })
 })

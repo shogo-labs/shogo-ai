@@ -14,16 +14,16 @@
 
 import type { ProjectSubstrate, PublishOpts, PublishResult, ResizeOutcome, Resources, RuntimeStatus, RuntimeSummary, WakeOpts } from './types'
 import { SubstrateUnsupportedError as OpUnsupportedError } from './types'
-import { getMetalWarmPoolController, workspaceRuntimeKey, type StopResult } from '../metal-warm-pool-controller'
+import { getMetalWarmPoolController, type StopResult } from '../metal-warm-pool-controller'
+import { projectRuntimeKey as projectKey } from '../runtime-key'
 
 /**
  * A project's live runtime on metal is its anchored workspace runtime
  * (`ws:proj:<id>`), not the bare project id. Lifecycle calls must address that
- * key or the host treats the project as absent.
+ * key or the host treats the project as absent. Re-exported from the one
+ * definition in `../runtime-key`.
  */
-export function projectRuntimeKey(projectId: string): string {
-  return workspaceRuntimeKey('', projectId)
-}
+export { projectRuntimeKey } from '../runtime-key'
 
 /** The slice of MetalWarmPoolController this substrate needs (DI seam for tests). */
 export interface MetalBackend {
@@ -35,16 +35,24 @@ export interface MetalBackend {
   resizeWorkspaceRuntime(workspaceId: string, resources: { disk?: string }): Promise<ResizeOutcome[]>
   listProjects(): Promise<RuntimeSummary[]>
   // --- published site (published:{id} microVM) ---
-  getMetalPublishedUrl(projectId: string, subdomain: string, opts?: { alwaysOn?: boolean }): Promise<{ url: string; hostId?: string; region?: string }>
+  getMetalPublishedUrl(
+    projectId: string,
+    subdomain: string,
+    opts?: { alwaysOn?: boolean; commitSha?: string },
+  ): Promise<{ url: string; hostId?: string; region?: string }>
   /** The published microVM's own status, for the readiness wait (SHO-536 §C). */
   getPublishedStatus(projectId: string): Promise<{ exists: boolean; ready: boolean; message?: string }>
   destroyPublished(projectId: string, subdomain?: string): Promise<void>
   setPublishedAlwaysOn(projectId: string, subdomain: string, on: boolean): Promise<void>
   /** Write the project's source backup (what a published microVM boots from) from its running runtimes. */
-  backupProjectSource(projectId: string): Promise<{
+  backupProjectSource(
+    projectId: string,
+    opts?: { publishedTag?: string; environment?: 'production' | 'staging' },
+  ): Promise<{
     saved: string[]
     failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
     unreachable: Array<{ hostId: string; reason: string }>
+    repos: Array<{ hostId: string; runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }>
   }>
   /** Retire a running published microVM so the next resolve cold-boots it from the current source backup. */
   refreshPublished(projectId: string): Promise<{ found: boolean; ok: boolean; hostId?: string; error?: string; report?: { steps?: Array<{ step: string; ok: boolean; detail?: string }> } }>
@@ -65,14 +73,12 @@ export interface ServerBackedKv {
 /**
  * The publish could not make the published microVM boot the code being
  * published. Refusing beats reporting a deployment that serves older code.
+ *
+ * Defined in `./published-source` so BOTH substrates and the publish route
+ * refuse with the same code and message.
  */
-export class PublishedSourceStaleError extends Error {
-  readonly code = 'published_source_stale'
-  constructor(message: string) {
-    super(message)
-    this.name = 'PublishedSourceStaleError'
-  }
-}
+export { PublishedSourceStaleError } from './published-source'
+import { PublishedSourceStaleError } from './published-source'
 
 async function defaultServerBackedKv(): Promise<ServerBackedKv> {
   const mod = await import('../cloudflare-server-backed-kv')
@@ -100,7 +106,7 @@ export class MetalSubstrate implements ProjectSubstrate {
   }
 
   async getStatus(projectId: string): Promise<RuntimeStatus> {
-    return this.backend.getProjectStatus(projectRuntimeKey(projectId))
+    return this.backend.getProjectStatus(projectKey(projectId))
   }
 
   async wake(projectId: string): Promise<{ ready: boolean; url?: string }> {
@@ -120,13 +126,13 @@ export class MetalSubstrate implements ProjectSubstrate {
 
   /** `stop`, reporting whether the host suspended it or refused (busy turn). */
   async suspend(projectId: string): Promise<StopResult> {
-    return this.backend.stopProject(projectRuntimeKey(projectId))
+    return this.backend.stopProject(projectKey(projectId))
   }
 
   async destroy(projectId: string): Promise<void> {
     // The bare key covers runtimes booted before the workspace-runtime cutover.
     await Promise.all([
-      this.backend.destroyProject(projectRuntimeKey(projectId)),
+      this.backend.destroyProject(projectKey(projectId)),
       this.backend.destroyProject(projectId),
     ])
   }
@@ -139,7 +145,7 @@ export class MetalSubstrate implements ProjectSubstrate {
     // Firecracker can't hot-change vCPU/RAM: the controller pushes the always-on
     // flag live to the owning host and the new size lands on the next cold
     // boot/resume (the assign env, derived from the tier, is re-read then).
-    return this.backend.resizeProject(projectRuntimeKey(projectId), {
+    return this.backend.resizeProject(projectKey(projectId), {
       cpu: resources.cpu,
       memory: resources.memory,
       disk: resources.disk,
@@ -185,11 +191,23 @@ export class MetalSubstrate implements ProjectSubstrate {
     // now, then retire a running published VM, or the site keeps serving the
     // code of the editing runtime's last suspend while the deployment row names
     // the new commit.
-    await this.prepareFreshPublishedSource(projectId)
+    //
+    // `opts.sourceSha` means the publish route already wrote and verified the
+    // source (SHO-736 §A) — re-exporting it here would pack the repo twice.
+    await this.prepareFreshPublishedSource(projectId, {
+      ...(opts.sourceSha ? { sourcePrepared: true } : {}),
+      // This substrate refused `staging` above and keeps one published runtime
+      // per project, so the source it writes belongs to production — stated
+      // here rather than left to a default (SHO-737 §A/§C).
+      environment: 'production',
+    })
 
     // Server-backed: boot/refresh the always-on published microVM and flag the
     // edge to proxy `/api/*` to the API published endpoint (backend='metal').
-    const { url } = await this.backend.getMetalPublishedUrl(projectId, subdomain, { alwaysOn })
+    const { url } = await this.backend.getMetalPublishedUrl(projectId, subdomain, {
+      alwaysOn,
+      ...(opts.sourceSha ? { commitSha: opts.sourceSha } : {}),
+    })
     await kv.setServerBackedFlag(subdomain, 'metal')
     if (opts.routes?.length) {
       await kv.setPublishedRoutes?.(subdomain, opts.routes, opts.notFound ?? null)
@@ -204,14 +222,21 @@ export class MetalSubstrate implements ProjectSubstrate {
     }
   }
 
-  private async prepareFreshPublishedSource(projectId: string): Promise<void> {
-    const backup = await this.backend.backupProjectSource(projectId)
-    if (backup.failed.length) {
-      const why = backup.failed.map((f) => `${f.runtimeKey} on ${f.hostId}: ${f.reason}`).join('; ')
-      throw new PublishedSourceStaleError(`Could not save the project's current source before publishing (${why})`)
-    }
-    for (const u of backup.unreachable) {
-      console.warn(`[MetalSubstrate] source backup for ${projectId}: host ${u.hostId} not asked (${u.reason})`)
+  private async prepareFreshPublishedSource(
+    projectId: string,
+    opts: { sourcePrepared?: boolean; environment?: 'production' | 'staging' } = {},
+  ): Promise<void> {
+    if (!opts.sourcePrepared) {
+      const backup = await this.backend.backupProjectSource(projectId, {
+        ...(opts.environment ? { environment: opts.environment } : {}),
+      })
+      if (backup.failed.length) {
+        const why = backup.failed.map((f) => `${f.runtimeKey} on ${f.hostId}: ${f.reason}`).join('; ')
+        throw new PublishedSourceStaleError(`Could not save the project's current source before publishing (${why})`)
+      }
+      for (const u of backup.unreachable) {
+        console.warn(`[MetalSubstrate] source backup for ${projectId}: host ${u.hostId} not asked (${u.reason})`)
+      }
     }
     const refreshed = await this.backend.refreshPublished(projectId)
     if (refreshed.found && !refreshed.ok) {

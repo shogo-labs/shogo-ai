@@ -39,6 +39,7 @@ import {
   renameSync,
   cpSync,
   appendFileSync,
+  statfsSync,
 } from 'fs'
 import { hydrateWorkspaceMembers, type MemberSync } from './workspace-hydration'
 import {
@@ -104,6 +105,12 @@ import {
   AdoptDeadlineError,
   normalizeKeepPaths,
   repoStoreConfigFromEnv,
+  publishedEnvironmentFromEnv,
+  publishedSourceArchiveExists,
+  publishedSourceArchiveKey,
+  readPublishedSourceStamp,
+  restorePublishedRepoFromStore,
+  buildPublishedRepo,
   gatherCommitMeta,
   ensureLfsRepoSetup,
   autoTrackLargeFiles,
@@ -160,12 +167,22 @@ import {
 import {
   archiveNeedsSidecarClear,
   clearSqliteSidecars,
+  dataExportFailure,
   packWritableState,
   writableStateTag,
   WRITABLE_STATE_PATHS,
   SQLITE_SIDECAR_ENTRY,
 } from './writable-state'
-import { logLeakedSpoolDescriptors, spoolDir, spoolPath, spooledFileResponse, sweepSpool } from './spool'
+import {
+  logLeakedSpoolDescriptors,
+  spoolDir,
+  spoolFreeBytes,
+  spoolPath,
+  spoolUsage,
+  spooledFileResponse,
+  sweepSpool,
+} from './spool'
+import { classifyExportFailure, withDiskFullRetry } from './export-failure'
 import { sweepExecCwdMarkers } from './exec-cwd'
 import { extractTarFromUrl, extractTarStream, redactUrls } from './tar-stream'
 import { createPublishedArtifactFilter } from './publish-artifact-filter'
@@ -363,6 +380,20 @@ const POOL_PRESEED_WAIT_MS = 15_000
  */
 const IS_PUBLISHED_MODE = process.env.SHOGO_PUBLISHED_MODE === 'true'
 const PUBLISHED_SUBDOMAIN = process.env.PUBLISHED_SUBDOMAIN || ''
+
+/**
+ * Whether the source this published pod hydrated is the source the publish
+ * shipped (SHO-736 §C). Null until `initializePublished` has decided, and on
+ * every non-published runtime. A failed verdict keeps `/ready` at 503, so the
+ * revision never becomes Ready and the previous one keeps serving instead of a
+ * pod quietly serving an older commit.
+ */
+let publishedSourceState: {
+  expected: string | null
+  actual: string | null
+  ok: boolean
+  reason: string | null
+} | null = null
 
 /**
  * The list of host folders the agent is allowed to read/write inside,
@@ -1113,7 +1144,7 @@ app.get('/ready', (c) => {
   // app with no sidecar (detected static-only) still reports ready.
   if (IS_PUBLISHED_MODE) {
     const { apiReady, apiServerPhase } = getPreviewManager().getStatus()
-    const decision = computePublishedReadiness({ apiReady, apiServerPhase })
+    const decision = computePublishedReadiness({ apiReady, apiServerPhase, source: publishedSourceState })
     return c.json(decision.body, decision.status)
   }
 
@@ -3048,7 +3079,7 @@ app.post('/agent/subagents/:instanceId/stop', async (c) => {
 // Preview Manager (app mode — lazy init)
 // ---------------------------------------------------------------------------
 
-import { PreviewManager, publishedBootPlan } from './preview-manager'
+import { PreviewManager, publishedBootPlan, publishedSourcePlan, publishedSourceVerdict } from './preview-manager'
 import { restartPreview } from './preview-restart'
 import { handleDistFiles, handlePublishArtifact, type PublishEndpointDeps } from './publish-endpoints'
 import {
@@ -3668,6 +3699,30 @@ async function flushGitBeforeExport(dir: string): Promise<void> {
   }
 }
 
+/**
+ * Pack an export into the spool, giving a full disk one chance to fix itself.
+ *
+ * The spool is the only writable place big enough to stage these archives, so
+ * it is also the first thing to run out — and a staged archive abandoned by a
+ * request that died is often exactly the space that is missing. `92caf1cd`
+ * answered `No space left on device` for seven days while its last good backup
+ * aged out (SHO-710), so an ENOSPC now sweeps, asks the control plane to grow
+ * the drive and tries once more before it reports `disk_full` to the host.
+ */
+function packIntoSpool<T>(label: string, attempt: () => Promise<T>, onRetry?: () => Promise<void>): Promise<T> {
+  return withDiskFullRetry({
+    attempt,
+    sweep: (maxAgeMs) => sweepSpool(maxAgeMs),
+    grow: async () => {
+      const { requestDiskAutoGrow } = await import('./disk-auto-grow-client')
+      return requestDiskAutoGrow({ usage: spoolUsage(), enospc: true, waitMs: 20_000 })
+    },
+    freeBytes: () => spoolFreeBytes(),
+    log: (message) => console.warn(`[pool/${label}] ${message} (spool ${spoolDir()})`),
+    onRetry,
+  }).then((r) => r.value)
+}
+
 // Metal write-side backup (host-driven). On stop/suspend the metal-agent calls
 // this to pull the project's LATEST source, then uploads it to the durable S3
 // backup ITSELF — the metal guest deliberately holds no S3 credentials. This is
@@ -3707,7 +3762,11 @@ app.post('/pool/export', async (c) => {
         sync.setLfsObjectsDurable((await lfsPushRunner.settle(push, 0)) === 'done')
       }
     }
-    const packed = await sync.packProjectArchive(tmp)
+    const packed = await packIntoSpool('export', () => sync.packProjectArchive(tmp), async () => {
+      try {
+        unlinkSync(tmp)
+      } catch {}
+    })
     if (!packed) return c.body(null, 204) // empty/new workspace — nothing to back up
     const size = statSync(tmp).size
     console.log(`[pool/export] packed workspace source for durable backup (${size} bytes)`)
@@ -3723,7 +3782,7 @@ app.post('/pool/export', async (c) => {
     return res
   } catch (err: any) {
     console.error('[pool/export] failed:', err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed' }, 500)
+    return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
   } finally {
     // The streaming response already unlinked it and owns the descriptor.
     if (!handedOff) {
@@ -3791,7 +3850,15 @@ app.post('/pool/export-repo', async (c) => {
       // otherwise the bytes would be durable nowhere.
       excludeLfsObjects = push?.state === 'done'
     }
-    const packed = await packRepoArchive(destinationDir, tmp, { excludeLfsObjects })
+    const packed = await packIntoSpool('export-repo', () =>
+      packRepoArchive(destinationDir, tmp, { excludeLfsObjects }),
+      // The partial tarball is the ENOSPC casualty: retrying into it re-fails.
+      async () => {
+        try {
+          unlinkSync(tmp)
+        } catch {}
+      },
+    )
     if (!packed) return c.body(null, 204)
     const size = statSync(tmp).size
     console.log(`[pool/export-repo] packed .git for durable backup (${size} bytes)`)
@@ -3808,7 +3875,55 @@ app.post('/pool/export-repo', async (c) => {
     return res
   } catch (err: any) {
     console.error('[pool/export-repo] failed:', err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export-repo failed' }, 500)
+    return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
+  } finally {
+    if (!handedOff) {
+      try {
+        unlinkSync(tmp)
+      } catch {}
+    }
+  }
+})
+
+// The repo a PUBLISHED pod restores (SHO-736).
+//
+// A published pod hydrates `<projectId>/repo.git.tar.gz` straight into
+// `WORKSPACE_DIR`, so it needs a repo whose ROOT is the project. A metal guest's
+// own `.git` is the merged-root repo (the project lives at `<root>/<projectId>`),
+// and a member detached from it is not in that repo at all — so the host asks for
+// this instead: a project-rooted, single-commit repo of the project's current
+// tree, tagged like the editing repo's `published/<subdomain>` pointer.
+//
+// The tree is built with `--work-tree` pointed at the project, so nothing in the
+// guest's working tree or its own index is touched. The response carries the
+// commit it created — the sha the publish stamps on the pod, which is how a pod
+// proves it restored the source this publish wrote.
+const PUBLISHED_SOURCE_SHA_HEADER = 'x-shogo-published-source-sha'
+
+app.post('/pool/export-published-repo', async (c) => {
+  sweepSpool()
+  const tmp = spoolPath('pool-export-published-repo.tar.gz')
+  let handedOff = false
+  try {
+    const body = await c.req.json().catch(() => ({}))
+    const destinationDir = resolvePoolWorkspaceDir(body?.dir)
+    const tag = typeof body?.tag === 'string' ? body.tag.trim() : ''
+    const built = await buildPublishedRepo({ dir: destinationDir, tag, destPath: tmp })
+    if (!built) return c.body(null, 204)
+    console.log(
+      `[pool/export-published-repo] packed published source repo ${built.sha.slice(0, 12)} ` +
+        `for ${destinationDir} (${built.bytes} bytes, tag=${tag || 'none'})`,
+    )
+    const res = await spooledFileResponse(
+      tmp,
+      { 'Content-Type': 'application/gzip', [PUBLISHED_SOURCE_SHA_HEADER]: built.sha },
+      { signal: c.req.raw.signal },
+    )
+    handedOff = true
+    return res
+  } catch (err: any) {
+    console.error('[pool/export-published-repo] failed:', err?.message ?? err)
+    return c.json(classifyExportFailure(err, { freeBytes: spoolFreeBytes() }), 500)
   } finally {
     if (!handedOff) {
       try {
@@ -4169,16 +4284,28 @@ app.post('/pool/export-data', async (c) => {
   // Under the spool, not os.tmpdir(): this stages a VACUUM INTO copy of the
   // database AND the tar built from it, so in the guest it would be paying for
   // the writable state twice over in RAM. See spool.ts.
-  const stage = await fsp.mkdtemp(join(spoolDir(), 'shogo-data-export-'))
-  const out = join(stage, 'data.tar.gz')
-  try {
-    const pack = await packWritableState({
+  let stage = await fsp.mkdtemp(join(spoolDir(), 'shogo-data-export-'))
+  let out = join(stage, 'data.tar.gz')
+  const packOnce = () =>
+    packWritableState({
       workspaceDir: destinationDir,
       stageDir: join(stage, 'db'),
       outPath: out,
       // Reuse the tag from the 304 check above: it was taken before any of the
       // work below, which is the safe side of the ordering to err on.
       tag,
+    })
+  try {
+    // A full disk is the one export failure the guest can sometimes fix itself:
+    // sweep the spool hard, ask for a grow, retry once. `92caf1cd` answered
+    // `No space left on device` from a 2 KB tar write for a week while a disk
+    // auto-grow sat available and unused (SHO-710).
+    const pack = await packIntoSpool('export-data', packOnce, async () => {
+      // A fresh stage dir for the retry: the first one may hold the half-written
+      // archive that caused the failure.
+      await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
+      stage = await fsp.mkdtemp(join(spoolDir(), 'shogo-data-export-'))
+      out = join(stage, 'data.tar.gz')
     })
     if (!pack) return c.body(null, 204)
 
@@ -4204,14 +4331,16 @@ app.post('/pool/export-data', async (c) => {
     // restores as a healthy-looking database with wrong contents, which is
     // worse than no new backup at all (the last good archive stays intact).
     //
-    // A snapshot failure carries a NAMED code so the host can tell a database
-    // it cannot read from a guest that is merely unhappy: it records the code
-    // on the VM, alerts once, and backs the retry off to hours instead of
+    // The status carries the decision. A snapshot failure is PERMANENT — the
+    // database needs a fixed guest or a human — so it answers 422 with its named
+    // code and what each reader said; anything else is a 500. The host reads the
+    // code out of the body either way and backs the retry off to hours instead of
     // re-exporting a backup that keeps failing every few minutes (SHO-541).
-    // Everything else stays a plain 500.
-    const code = typeof err?.code === 'string' ? err.code : 'export_failed'
-    console.error(`[pool/export-data] failed (${code}):`, err?.message ?? err)
-    return c.json({ error: err?.message ?? 'export failed', code }, 500)
+    // A full disk carries `disk_full` with the free bytes for the same reason
+    // (SHO-710) — an unidentified ENOSPC is a backup nobody knows is missing.
+    const failure = dataExportFailure(err, { freeBytes: spoolFreeBytes() })
+    console.error(`[pool/export-data] failed (${failure.body.code}):`, err?.message ?? err)
+    return c.json(failure.body, failure.status)
   } finally {
     await fsp.rm(stage, { recursive: true, force: true }).catch(() => {})
   }
@@ -4300,8 +4429,13 @@ app.post('/pool/checkpoint-commit', async (c) => {
   try {
     const result = await gitSyncInstance.checkpoint()
     console.log(
-      `[pool/checkpoint-commit] ${result.committed ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}` : 'working tree already committed'}` +
-        `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
+      `[pool/checkpoint-commit] ${
+        result.skipped
+          ? `skipped (${result.skipped})`
+          : result.committed
+            ? `committed ${result.files} file(s) at ${result.sha.slice(0, 12)}`
+            : 'working tree already committed'
+      }` + `${tmp ? ` (.tmp/ ${describeTmp(tmp)} will be dropped)` : ''}`,
     )
     return c.json({ ok: true, ...result, ...(tmp ? { tmp } : {}) })
   } catch (err: any) {
@@ -7068,6 +7202,12 @@ app.post('/agent/published-schema', async (c) => {
  * picks the tag up on its next read-hydrate. Also flushes the S3 large-file
  * offload first so the durable repo stays source-only. No-op (flushed=false)
  * when git sync isn't active for this pod (e.g. legacy `s3` mode).
+ *
+ * `snapshotArchive: true` additionally writes the S3 project archive from the
+ * live workspace in the same round trip (see `S3Sync.uploadProjectArchiveNow`).
+ * A publish asks for it so BOTH hydrate paths a published pod can take — the
+ * `published/<subdomain>` tag and the S3 fallback — are current before the
+ * revision rolls (SHO-707 §A).
  */
 app.post('/agent/git-flush', async (c) => {
   if (!gitSyncInstance) {
@@ -7079,8 +7219,9 @@ app.post('/agent/git-flush', async (c) => {
   // on subdomain change / unpublish).
   let tag: string | undefined
   let tagMessage: string | undefined
-  let tags: Array<{ name: string; message?: string; force?: boolean }> = []
+  let tags: Array<{ name: string; message?: string; force?: boolean; ref?: string }> = []
   let deleteTags: string[] = []
+  let snapshotArchive = false
   try {
     const body = await c.req.json().catch(() => ({}))
     tag = typeof body?.tag === 'string' ? body.tag : undefined
@@ -7092,11 +7233,13 @@ app.post('/agent/git-flush', async (c) => {
           name: t.name as string,
           message: typeof t.message === 'string' ? t.message : undefined,
           force: t.force === true,
+          ...(typeof t.ref === 'string' && t.ref ? { ref: t.ref as string } : {}),
         }))
     }
     if (Array.isArray(body?.deleteTags)) {
       deleteTags = body.deleteTags.filter((t: any) => typeof t === 'string')
     }
+    snapshotArchive = body?.snapshotArchive === true
   } catch {
     /* no body */
   }
@@ -7121,7 +7264,11 @@ app.post('/agent/git-flush', async (c) => {
     }
     let taggedSha: string | null = null
     for (const t of tags) {
-      taggedSha = await createTagLocal(WORKSPACE_DIR, t.name, { message: t.message, force: t.force })
+      taggedSha = await createTagLocal(WORKSPACE_DIR, t.name, {
+        message: t.message,
+        force: t.force,
+        ...(t.ref ? { ref: t.ref } : {}),
+      })
       didTagOp = true
     }
     if (didTagOp) {
@@ -7130,8 +7277,30 @@ app.post('/agent/git-flush', async (c) => {
       await persistDurableRepo()
     }
 
+    // The S3 project archive is the published pod's fallback hydrate path, so a
+    // publish asks for a snapshot here — in the same round trip as the tag —
+    // rather than leaving the archive at the editing session's last evict
+    // (SHO-707 §A). `written:false` with a `reason` is reported, not swallowed.
+    let archive: { written: boolean; bytes: number; reason?: string } | null = null
+    if (snapshotArchive) {
+      archive = s3SyncInstance
+        ? await s3SyncInstance.uploadProjectArchiveNow()
+        : { written: false, bytes: 0, reason: 'no-s3-sync' }
+      console.log(
+        `[agent-runtime] git-flush: project archive snapshot ${archive.written ? 'written' : `NOT written (${archive.reason})`}` +
+          ` (${archive.bytes} bytes)`,
+      )
+    }
+
     const sha = taggedSha ?? (await getHeadSha(WORKSPACE_DIR))
-    return c.json({ ok: true, flushed: true, sha, tag: tag ?? null, tags: tags.map((t) => t.name) })
+    return c.json({
+      ok: true,
+      flushed: true,
+      sha,
+      tag: tag ?? null,
+      tags: tags.map((t) => t.name),
+      ...(archive ? { archive } : {}),
+    })
   } catch (err: any) {
     console.error('[agent-runtime] /agent/git-flush failed:', err?.message ?? err)
     return c.json({ ok: false, error: err?.message ?? 'git-flush failed' }, 500)
@@ -8221,6 +8390,20 @@ async function checkoutPublishedTag(subdomain: string): Promise<void> {
 }
 
 /**
+ * The HEAD of the repo the pod just restored — the sha it is actually serving.
+ * Detached (the published tag's commit) or not, `rev-parse HEAD` is the answer;
+ * null when there is no repo or no commit.
+ */
+async function readRestoredHeadSha(): Promise<string | null> {
+  if (!existsSync(join(WORKSPACE_DIR, '.git'))) return null
+  try {
+    return (await getHeadSha(WORKSPACE_DIR)) || null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Server-backed published initialization (SHOGO_PUBLISHED_MODE). Hydrates the
  * source read-only, overlays the durable writable state, runs `server.tsx`
  * via the PreviewManager (so `/api/*` is live), then arms the published-data
@@ -8248,26 +8431,58 @@ async function initializePublished(): Promise<void> {
     //    published source is immutable for the life of the pod.
     let hydrated = false
     let hydratedFromGit = false
+    let gitError: string | null = null
+    // Which published environment this pod serves (SHO-737 §A). Its source, its
+    // stamp and its archive fallback are all keyed by it, so another
+    // environment's publish can never be what this pod boots.
+    const publishedEnvironment = publishedEnvironmentFromEnv()
     const repoCfg = repoStoreConfigFromEnv()
     if (repoCfg) {
       try {
-        const res = await restoreRepoFromStore(WORKSPACE_DIR, repoCfg)
+        const res = await restorePublishedRepoFromStore(WORKSPACE_DIR, repoCfg, publishedEnvironment)
         hydrated = res.restored
-        if (hydrated) {
-          hydratedFromGit = true
-          await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
-          logTiming('Published mode: source restored from git repo store')
-        }
+        hydratedFromGit = hydrated
       } catch (err: any) {
-        console.error('[agent-runtime] Published mode: git restore failed:', err?.message ?? err)
+        gitError = err?.message ?? String(err)
+        console.error('[agent-runtime] Published mode: git restore failed:', gitError)
       }
     }
-    if (!hydrated && (process.env.S3_WORKSPACES_BUCKET || process.env.S3_BUCKET)) {
+    // The git path is authoritative; the archive is a fallback whose reason is
+    // logged, never silent (SHO-707 §A). The publish writes both before the
+    // revision rolls, so either path serves the commit this pod was rolled for.
+    const sourcePlan = publishedSourcePlan({
+      subdomain: PUBLISHED_SUBDOMAIN,
+      fromImage: false,
+      repoConfigured: repoCfg != null,
+      repoRestored: hydrated,
+      gitError,
+      archiveAvailable: !!(process.env.S3_WORKSPACES_BUCKET || process.env.S3_BUCKET),
+    })
+    if (sourcePlan.hydrate === 'git') {
+      await checkoutPublishedTag(PUBLISHED_SUBDOMAIN)
+      logTiming('Published mode: source restored from git repo store')
+    } else if (sourcePlan.hydrate === 's3') {
+      if (sourcePlan.warning) console.warn(sourcePlan.warning)
       try {
+        // This environment's own archive, not the project's (SHO-737 §C): the
+        // per-project object is whatever environment published last. A project
+        // published before per-environment keying has no per-environment copy —
+        // then the legacy object IS its source, so read that and say so.
+        let archiveKey: string | undefined
+        if (publishedEnvironment && repoCfg && process.env.PROJECT_ID) {
+          const own = await publishedSourceArchiveExists(repoCfg, publishedEnvironment)
+          if (own) archiveKey = publishedSourceArchiveKey(process.env.PROJECT_ID, publishedEnvironment)
+          else
+            console.warn(
+              `[agent-runtime] Published mode: no ${publishedEnvironment} source archive — falling back to ` +
+                `the legacy ${process.env.PROJECT_ID}/project-src.tar.gz (published before per-environment keying)`,
+            )
+        }
         const sync = createS3SyncForProject(WORKSPACE_DIR, process.env.PROJECT_ID || '', {
           watchEnabled: false,
           syncInterval: 0,
           suppressProjectArchive: true,
+          ...(archiveKey ? { projectArchiveKey: archiveKey } : {}),
         })
         if (sync) {
           const stats = await sync.downloadAll()
@@ -8277,6 +8492,32 @@ async function initializePublished(): Promise<void> {
       } catch (err: any) {
         console.error('[agent-runtime] Published mode: S3 restore failed:', err?.message ?? err)
       }
+    } else if (sourcePlan.warning) {
+      console.error(sourcePlan.warning)
+    }
+    if (hydrated && sourcePlan.hydrate !== 'none') {
+      // Prove the pod is serving THIS publish's source before it reports ready
+      // (SHO-736 §C). The repo proves itself with its HEAD; the archive proves
+      // itself with the stamp the publish wrote next to it.
+      const source = sourcePlan.hydrate === 'git' ? 'git' : 's3'
+      const actual =
+        source === 'git'
+          ? await readRestoredHeadSha()
+          : repoCfg
+            ? await readPublishedSourceStamp(repoCfg, publishedEnvironment).catch((err: any) => {
+                console.error('[agent-runtime] Published mode: source stamp unreadable:', err?.message ?? err)
+                return null
+              })
+            : null
+      const verdict = publishedSourceVerdict({
+        expected: process.env.SHOGO_PUBLISHED_COMMIT_SHA ?? null,
+        actual,
+        source,
+      })
+      publishedSourceState = { expected: process.env.SHOGO_PUBLISHED_COMMIT_SHA ?? null, actual, ...verdict }
+      if (!verdict.ok) console.error(verdict.reason)
+      else if (verdict.reason) console.warn(verdict.reason)
+      else logTiming(`Published mode: source verified at ${String(actual).slice(0, 12)}`)
     }
     if (hydratedFromGit && boot.materializeLfs) {
       // Smudge is skipped in the pod image, so the git path leaves every
@@ -8291,7 +8532,7 @@ async function initializePublished(): Promise<void> {
       })
       await lfsSync?.materializeLfsObjects()
     }
-    if (!hydrated) {
+    if (!hydrated && sourcePlan.hydrate !== 'none') {
       console.error('[agent-runtime] Published mode: NO source hydrated — the published app will not serve correctly')
     }
   } else {

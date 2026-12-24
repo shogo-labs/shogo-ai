@@ -118,6 +118,9 @@ const EXPECTED_PATTERNS = [
   /\boverage_payment_pending\b/i,
   /\bemail_verification_required\b/i,
   /\baccount_review_required\b/i,
+  // A ban is a known business state (SHO-713), not a defect: the API answers
+  // 403 `account_banned` and the UI shows the suspension copy.
+  /\baccount_banned\b/i,
   /\boverage_requires_paid_plan\b/i,
   /\boverage_requires_payment\b/i,
   /\bshogo_credit_hoshi_only\b/i,
@@ -129,6 +132,7 @@ const EXPECTED_PATTERNS = [
   /usage charge hasn't been paid/i,
   /verify your email to start using ai/i,
   /your account is under review/i,
+  /your account has been suspended/i,
   /on-demand usage starts after your first payment/i,
   /on-demand usage needs an active paid plan/i,
 ]

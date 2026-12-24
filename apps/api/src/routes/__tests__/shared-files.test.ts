@@ -3,6 +3,7 @@
 
 import { describe, expect, it, beforeEach, afterEach } from 'bun:test'
 import { signSharedFileToken } from '../../lib/shared-file-token'
+import { SIGNUP_TRUST_MESSAGES, signupTrustHoldPayload } from '../../lib/signup-trust'
 import { sharedFileDownloadShapes, sharedFileRoutes } from '../shared-files'
 
 describe('shared file routes', () => {
@@ -57,6 +58,67 @@ describe('shared file routes', () => {
     expect(response.headers.get('content-type')).toBe('application/pdf')
     expect(requestedUrl).toBe('http://runtime/agent/workspace/download/project-1/reports/final%20report.pdf')
     expect(requestedToken).toBe('runtime-secret')
+  })
+
+  // SHO-699: the download names the runtime it is addressed to, so a runtime
+  // that is not this project's refuses it instead of answering with its own
+  // files — the path that produced the 07:17Z incident's `runtime 401`s.
+  it('names the runtime it is addressed to on the download', async () => {
+    let addressedTo = ''
+    globalThis.fetch = (async (_input, init) => {
+      addressedTo = new Headers(init?.headers).get('x-shogo-runtime-for') || ''
+      return new Response('PDF bytes', { status: 200, headers: { 'content-type': 'application/pdf' } })
+    }) as typeof fetch
+
+    const app = sharedFileRoutes({
+      pinChatToHomeRegion: async () => null,
+      resolveAgentProxyPodUrl: async () => ({
+        ok: true,
+        kind: 'pod',
+        url: 'http://runtime',
+        runtimeKey: 'ws:proj:project-1',
+      }),
+      deriveProjectRuntimeToken: async () => 'runtime-secret',
+    })
+    const response = await app.fetch(new Request(`http://api.test/api/f/${token()}`))
+
+    expect(response.status).toBe(200)
+    expect(addressedTo).toBe('ws:proj:project-1')
+  })
+
+  it("never serves another runtime's bytes: a foreign stamp is refused, re-resolved and retried", async () => {
+    const responses = [
+      new Response('OTHER PROJECT', {
+        status: 200,
+        headers: { 'content-type': 'application/pdf', 'x-shogo-runtime-for': 'ws:proj:project-2' },
+      }),
+      new Response('PDF bytes', {
+        status: 200,
+        headers: { 'content-type': 'application/pdf', 'x-shogo-runtime-for': 'ws:proj:project-1' },
+      }),
+    ]
+    let calls = 0
+    globalThis.fetch = (async () => responses[Math.min(calls++, responses.length - 1)]) as typeof fetch
+    const invalidated: string[] = []
+
+    const app = sharedFileRoutes({
+      pinChatToHomeRegion: async () => null,
+      resolveAgentProxyPodUrl: async () => ({
+        ok: true,
+        kind: 'pod',
+        url: 'http://runtime',
+        runtimeKey: 'ws:proj:project-1',
+      }),
+      deriveProjectRuntimeToken: async () => 'runtime-secret',
+      invalidateRuntimeUrl: async (projectId) => { invalidated.push(projectId) },
+      sleep: async () => {},
+    })
+    const response = await app.fetch(new Request(`http://api.test/api/f/${token()}`))
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('PDF bytes')
+    // Two calls: the foreign answer was dropped and the call re-resolved.
+    expect(calls).toBe(2)
   })
 
   // SHO-94: the mint signs a project-relative path (SHO-67), while an unscoped
@@ -294,6 +356,41 @@ describe('shared file routes', () => {
     expect(await response.text()).toBe('PDF bytes')
     expect(calls).toBe(3)
     expect(invalidated).toEqual(['project-1', 'project-1'])
+  })
+
+  // SHO-713 (QA round 1): a project link to a banned owner's project is a
+  // refusal, not a down runtime. `resolveAgentProxyPodUrl` hands the ban back as
+  // a `{ ok: false, status: 403 }` result instead of throwing, so the route has
+  // to pass it on — dropping it and retrying every root answered `503
+  // runtime_unavailable` ("please retry") to a link that can never work.
+  it('answers a banned owner with 403 account_banned, not a retried 503', async () => {
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls++
+      return new Response('PDF bytes', { status: 200, headers: { 'content-type': 'application/pdf' } })
+    }) as typeof fetch
+    const invalidated: string[] = []
+
+    const app = sharedFileRoutes({
+      pinChatToHomeRegion: async () => null,
+      resolveAgentProxyPodUrl: async () => ({
+        ok: false,
+        status: 403,
+        body: signupTrustHoldPayload('account_banned'),
+      }),
+      deriveProjectRuntimeToken: async () => 'runtime-secret',
+      invalidateRuntimeUrl: async (projectId) => { invalidated.push(projectId) },
+      sleep: async () => {},
+    })
+    const response = await app.fetch(new Request(`http://api.test/api/f/${token()}`))
+
+    expect(response.status).toBe(403)
+    const body = await response.json()
+    expect(body.error.code).toBe('account_banned')
+    expect(body.error.message).toBe(SIGNUP_TRUST_MESSAGES.account_banned)
+    // The refusal reaches the client on the first pass: no runtime call, no retry.
+    expect(calls).toBe(0)
+    expect(invalidated).toEqual([])
   })
 
   it('returns a retryable 503, not "File not found", when the runtime stays unavailable', async () => {

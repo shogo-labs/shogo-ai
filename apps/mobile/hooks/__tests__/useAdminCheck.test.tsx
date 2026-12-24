@@ -49,8 +49,12 @@ mock.module(modulePath('contexts/domain'), () => {
   return { useDomainHttp: () => http }
 })
 
+// The hook reads `/api/me` through the shared cache (SHO-705). The cache is
+// left real and the client under it is what these cases control, so `me` can
+// change between cases the way the server's answer would.
 mock.module(modulePath('lib/api'), () => ({
-  api: { getMe: async () => me },
+  api: {},
+  createHttpClient: () => ({ get: async () => ({ data: me }) }),
 }))
 
 mock.module(modulePath('lib/auth-client'), () => ({
@@ -66,11 +70,14 @@ mock.module(modulePath('lib/platform-config'), () => ({
 }))
 
 const { adminGateDecision, useAdminCheck } = await import('../useAdminCheck')
+// The cache outlives a case, so each one starts from a cold one.
+const { invalidateMe } = await import(modulePath('lib/me-cache'))
 
 const load = () =>
   renderHook(() => useAdminCheck())
 
 beforeEach(() => {
+  invalidateMe()
   auth = { isAuthenticated: false, isLoading: true }
   me = { ok: true, data: { role: 'super_admin' } }
   localMode = true

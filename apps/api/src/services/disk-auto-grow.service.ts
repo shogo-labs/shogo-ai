@@ -133,6 +133,12 @@ export async function diskSubstrateFor(scope: DiskAutoGrowScope): Promise<DiskSu
 
 export interface ApplyDiskSizeResult {
   growError?: string
+  /**
+   * Nothing was live to grow, so the saved size applies on the next open. The
+   * API returns it so Settings says "applies the next time it opens" instead of
+   * showing a success that did not happen (SHO-701).
+   */
+  pending?: 'next_open'
 }
 
 /**
@@ -185,6 +191,8 @@ export async function applyDiskSize(
         console.warn(`[DiskAutoGrow] live grow for ${scope.id} did not apply:`, growError)
         return { growError }
       }
+      // Nothing live to grow: saved, and applied the next time the project opens.
+      if ((outcomes ?? []).some((o) => o.pending === 'next_open')) return { pending: 'next_open' }
       return {}
     }
     const outcomes = await resizeWorkspaceRuntime(scope.id, { disk: `${opts.sizeGiB}Gi` })
@@ -194,6 +202,7 @@ export async function applyDiskSize(
       console.warn(`[DiskAutoGrow] live grow for ${diskScopeKey(scope)} did not apply:`, growError)
       return { growError }
     }
+    if (outcomes.some((o) => o.pending === 'next_open')) return { pending: 'next_open' }
     return {}
   } catch (err: any) {
     const growError = err?.message ?? String(err)

@@ -40,7 +40,13 @@ mock.module('../../contexts/auth', () => ({
 mock.module('../../lib/platform-config', () => ({
   usePlatformConfig: () => ({ configLoaded: true, localMode: false, needsSetup: false }),
 }))
-mock.module('../../lib/api', () => ({ API_URL: 'http://api.test' }))
+mock.module('../../lib/api', () => ({
+  API_URL: 'http://api.test',
+  // `/` reads `/api/me` through the shared cache (SHO-705); it never answers
+  // here, so nothing below can depend on the network telling the screen where
+  // to go.
+  createHttpClient: () => ({ get: () => new Promise(() => {}) }),
+}))
 mock.module('../../lib/auth-client', () => ({ autoSignInLocally: async () => {} }))
 
 const { cleanup, render, waitFor } = await import('@testing-library/react')

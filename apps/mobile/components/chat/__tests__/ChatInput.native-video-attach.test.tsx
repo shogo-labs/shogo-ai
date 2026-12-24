@@ -123,6 +123,7 @@ mock.module("@shogo/shared-ui/primitives", () => ({
 
 mock.module("../../../lib/auth-client", () => ({
   authClient: { getCookie: () => null },
+  nativeSessionCookie: () => null,
   autoSignInLocally: async () => {},
 }))
 

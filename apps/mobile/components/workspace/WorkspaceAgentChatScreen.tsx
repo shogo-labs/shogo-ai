@@ -40,6 +40,7 @@ import {
 import { useWorkspaceExperience } from "../../hooks/useWorkspaceExperience"
 import { clearChatPrefill, useChatPrefill } from "../../hooks/useChatPrefill"
 import { API_URL, api, type PersonalAgentProfile } from "../../lib/api"
+import type { MessageOrigin } from "../../lib/chat-send-body"
 import {
   chatHistoryOrigin,
   loadWorkspaceChatBoot,
@@ -161,6 +162,8 @@ export interface WorkspaceAgentChatScreenProps {
   startNewSession?: boolean
   /** Sent as the first message when the opened session is still empty. */
   initialMessage?: string
+  /** Who wrote `initialMessage`; `'auto'` means the app composed it (SHO-708). */
+  initialMessageOrigin?: MessageOrigin
   /**
    * The file a shared link opened (`?file=`), already a workspace-relative
    * path. Opened in the file pane once, then dropped from the URL (SHO-284).
@@ -176,7 +179,7 @@ export interface WorkspaceAgentChatScreenProps {
 }
 
 export const WorkspaceAgentChatScreen = observer(
-  function WorkspaceAgentChatScreen({ initialSessionId, startNewSession, initialMessage, initialFilePath, linkWorkspaceId, header }: WorkspaceAgentChatScreenProps = {}) {
+  function WorkspaceAgentChatScreen({ initialSessionId, startNewSession, initialMessage, initialMessageOrigin, initialFilePath, linkWorkspaceId, header }: WorkspaceAgentChatScreenProps = {}) {
     const [capturedInitialMessage] = useState(() => initialMessage)
     const router = useRouter()
     const { user } = useAuth()
@@ -1271,6 +1274,7 @@ export const WorkspaceAgentChatScreen = observer(
             prefillRequest={prefillRequest}
             onPrefillConsumed={handlePrefillConsumed}
             initialMessage={capturedInitialMessage}
+            initialMessageOrigin={initialMessageOrigin}
             className="flex-1"
             isActive
             ownsPlanStream

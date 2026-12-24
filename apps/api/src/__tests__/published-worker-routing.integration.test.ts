@@ -221,7 +221,13 @@ describe('subdomain-router worker — server-backed /api proxy', () => {
 
   test('a missing extensionless client route requested as HTML falls back to the SPA shell', async () => {
     installFetch((url) => {
-      if (url.endsWith('/reports/current')) return { status: 404 }
+      // Neither the path nor a folder index for it exists in the build — Object
+      // Storage has no directory index, so `<path>/index.html` 404s exactly like
+      // `<path>` does (SHO-707 §B probes the folder before it redirects). A real
+      // SPA ships only the root `index.html`, so the shell is still the answer.
+      if (url.endsWith('/reports/current') || url.endsWith('/reports/current/index.html')) {
+        return { status: 404 }
+      }
       return { status: 200, body: '<html>spa</html>' }
     })
     const env = makeEnv([])
@@ -230,8 +236,12 @@ describe('subdomain-router worker — server-backed /api proxy', () => {
     })
 
     const res = await workerModule.fetch(req, env)
-    expect(calls.length).toBe(2)
-    expect(calls[1].url).toBe(`${OCI_ORIGIN}/plain-static-site/index.html`)
+    expect(calls.map((c) => c.url)).toEqual([
+      `${OCI_ORIGIN}/plain-static-site/reports/current`,
+      // The folder probe that decides against a `/reports/current/` redirect.
+      `${OCI_ORIGIN}/plain-static-site/reports/current/index.html`,
+      `${OCI_ORIGIN}/plain-static-site/index.html`,
+    ])
     expect(res.status).toBe(200)
     expect(await res.text()).toBe('<html>spa</html>')
   })

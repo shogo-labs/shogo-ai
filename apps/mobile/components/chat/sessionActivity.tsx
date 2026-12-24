@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Shared changed-files / tasks lists for the chat dock and the native
- * Worked sheet. `dock` is the compact web chip panel; `sheet` is the
- * larger native-phone layout.
+ * Shared tasks list for the native Worked sheet. `dock` is the compact web
+ * chip panel; `sheet` is the larger native-phone layout.
  */
 
 import { Text, View } from "react-native"
@@ -11,28 +10,12 @@ import { cn } from "@shogo/shared-ui/primitives"
 import {
   CheckCircle2,
   Circle,
-  FileEdit,
-  FilePlus,
-  FileX,
   Loader2,
   XCircle,
 } from "lucide-react-native"
-import type { FileChangeKind } from "../../lib/file-change-store"
 import type { TodoItem, TodoStatus } from "../../lib/todo-state-store"
 
 export type SessionActivityVariant = "dock" | "sheet"
-
-const KIND_ICON: Record<FileChangeKind, typeof FileEdit> = {
-  write: FilePlus,
-  edit: FileEdit,
-  delete: FileX,
-}
-
-const KIND_COLOR: Record<FileChangeKind, string> = {
-  write: "text-emerald-500",
-  edit: "text-sky-500",
-  delete: "text-red-500",
-}
 
 function statusIcon(status: TodoStatus) {
   switch (status) {
@@ -56,49 +39,6 @@ function statusColor(status: TodoStatus) {
     default:
       return "text-muted-foreground"
   }
-}
-
-export function ChangedFilesList({
-  files,
-  variant,
-}: {
-  files: { path: string; kind: FileChangeKind }[]
-  variant: SessionActivityVariant
-}) {
-  const sheet = variant === "sheet"
-  return (
-    <View className={sheet ? "gap-1.5" : "gap-1"}>
-      {files.map(({ path, kind }) => {
-        const Icon = KIND_ICON[kind]
-        const fileName = path.split("/").pop() || path
-        return (
-          <View
-            key={path}
-            className={cn("flex-row items-center", sheet ? "gap-2" : "gap-1.5")}
-          >
-            <Icon
-              size={sheet ? 14 : 12}
-              className={cn("shrink-0", KIND_COLOR[kind])}
-            />
-            <Text
-              className={cn(
-                "flex-1 text-foreground",
-                sheet ? "text-[14px]" : "text-[11px]",
-              )}
-              numberOfLines={1}
-            >
-              {fileName}
-            </Text>
-            {sheet ? null : (
-              <Text className="text-[9px] text-muted-foreground" numberOfLines={1}>
-                {path}
-              </Text>
-            )}
-          </View>
-        )
-      })}
-    </View>
-  )
 }
 
 export function TasksList({

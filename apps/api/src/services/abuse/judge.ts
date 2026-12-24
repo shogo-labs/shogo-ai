@@ -13,7 +13,10 @@ import { generateText } from 'ai'
 import { z } from 'zod'
 import { resolveAgentModeDefault } from '@shogo/model-catalog'
 import { resolveLanguageModel } from '../../lib/resolve-language-model'
+import { capText } from '../../lib/cap-text'
 import {
+  ABUSE_JUDGE_MAX_INPUT_CHARS,
+  ABUSE_JUDGE_MAX_OUTPUT_TOKENS,
   ABUSE_JUDGE_MAX_TURNS,
   ABUSE_JUDGE_ASSISTANT_TAIL,
   ABUSE_EVIDENCE_QUOTE_LIMIT,
@@ -124,7 +127,9 @@ export async function judgeCandidate(
   const inputTurnIds = new Set<string>()
   const transcript = formatTurns(turns, inputTurnIds)
 
-  const userPrompt = [
+  // The judge's prompt is capped to what the proxy's `abuse_check` policy
+  // allows, rubric included, so the two halves can never add up past it.
+  const userPrompt = capText([
     clusterNote ? `Note: ${clusterNote}` : '',
     'Here are the account turns to analyse:',
     '',
@@ -134,14 +139,14 @@ export async function judgeCandidate(
     'Only include categories with actual evidence. turnIds must be from the turns above.',
   ]
     .filter(Boolean)
-    .join('\n')
+    .join('\n'), ABUSE_JUDGE_MAX_INPUT_CHARS - ABUSE_RUBRIC.length)
 
   async function attempt(): Promise<string> {
     const result = await generateText({
       model: resolved!.model,
       system: ABUSE_RUBRIC,
       prompt: userPrompt,
-      maxOutputTokens: 1024,
+      maxOutputTokens: ABUSE_JUDGE_MAX_OUTPUT_TOKENS,
     })
     return result.text
   }

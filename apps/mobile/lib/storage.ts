@@ -19,7 +19,7 @@
  * means everywhere it happens.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import * as Sentry from '@sentry/react-native'
+import { addBreadcrumb } from '../lib/telemetry'
 
 export function getStorageItem(key: string): Promise<string | null> {
   return AsyncStorage.getItem(key)
@@ -74,5 +74,5 @@ function refuseWrite(key: string, value: unknown): void {
   const kind = value === null ? 'null' : typeof value
   const message = `[storage] refused a ${kind} for "${key}"; removed the key instead`
   console.warn(message)
-  Sentry.addBreadcrumb({ category: 'storage', level: 'warning', message })
+  addBreadcrumb({ category: 'storage', level: 'warning', message })
 }

@@ -40,7 +40,7 @@ export async function proxyCustomServer(
       // @ts-ignore - duplex needed for streaming request bodies (Bun/undici)
       duplex: 'half',
     })
-    return new Response(res.body, { status: res.status, headers: res.headers })
+    return new Response(res.body, { status: res.status, headers: responseHeaders(res.headers) })
   } catch (err: any) {
     console.error(`[custom-server-proxy] ${req.method} ${req.path} failed:`, err?.message ?? err)
     return new Response(JSON.stringify({ error: 'Project server not responding' }), {
@@ -48,4 +48,30 @@ export async function proxyCustomServer(
       headers: { 'content-type': 'application/json' },
     })
   }
+}
+
+/**
+ * Response headers for a body `fetch` already decoded.
+ *
+ * The project's own server gzips a response when the browser asked for it
+ * (`accept-encoding` is forwarded), and Bun's `fetch` decodes it before we see
+ * it. Passing the upstream's `content-encoding: gzip` and its old
+ * `content-length` along tells the next hop to gunzip bytes that are already
+ * plain — the `/ingest/*` (PostHog proxy) 502 with a `ZlibError` in the pod log
+ * (SHO-707 §D). Both are dropped when an encoding was declared; with none the
+ * body is untouched and its length stays truthful.
+ *
+ * Deliberately not `fetch(..., { decompress: false })`: passing the wire bytes
+ * through also means passing the upstream's framing at every hop, which the
+ * runtime's own `/api/*` proxy (and the API in front of it) each re-frame.
+ * One decoding point, one honest header set.
+ */
+export function responseHeaders(upstream: Headers): Headers {
+  const headers = new Headers(upstream)
+  const encoded = (headers.get('content-encoding') ?? '').trim().toLowerCase()
+  if (encoded && encoded !== 'identity') {
+    headers.delete('content-encoding')
+    headers.delete('content-length')
+  }
+  return headers
 }

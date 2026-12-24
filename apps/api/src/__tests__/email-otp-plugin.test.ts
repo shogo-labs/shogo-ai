@@ -122,6 +122,12 @@ mock.module('../services/signup-risk-scoring', () => ({
 mock.module('../lib/signup-trust', () => ({
   invalidateSignupTrustHold: () => {},
   getSignupTrustHold: async () => null,
+  // `auth.ts` reads the shared ban copy (SHO-713).
+  SIGNUP_TRUST_MESSAGES: {
+    email_verification_required: 'Verify your email to start using AI.',
+    account_review_required: 'Your account is under review.',
+    account_banned: 'Account suspended. Contact support@shogo.ai.',
+  },
 }))
 
 mock.module('../lib/tunnel-redis', () => ({

@@ -136,6 +136,7 @@ mock.module('../services/billing.service', () => ({
 }))
 mock.module('../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async (projectId: string) => ({ url: 'http://pod.local', runtimeKey: `ws:proj:${projectId}` }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))
@@ -168,6 +169,9 @@ mock.module('../lib/publish-storage', () => ({
   deletePublishedDataArchive: async () => {},
 }))
 mock.module('../lib/substrate/router', () => ({
+  // The publish asks this for the substrate hosting the EDITING runtime — the
+  // only one that can write the source a published pod boots (SHO-736 §A).
+  getProjectSubstrate: async () => ({ kind: 'knative' }),
   getPublishSubstrate: async () => ({
     kind: 'knative',
     publish: async () => ({ substrate: 'knative', serverBacked: false, url: 'https://pod.local' }),
@@ -220,6 +224,7 @@ mock.module('../services/published-ops.service', () => ({
 mock.module('../services/publish-git.service', () => ({
   flushGitSync: async () => ({}),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
 }))
 mock.module('../services/checkpoint.service', () => ({
   recordCheckpointForCommit: async () => {},

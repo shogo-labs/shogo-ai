@@ -12,7 +12,7 @@
 // contract both call sites read, so this pins it.
 
 import { describe, expect, it } from 'bun:test'
-import { isPrebuiltPublishedImage, publishedBootPlan } from '../preview-manager'
+import { isPrebuiltPublishedImage, publishedBootPlan, publishedSourcePlan } from '../preview-manager'
 
 describe('isPrebuiltPublishedImage', () => {
   it('is on only for a truthy value', () => {
@@ -66,5 +66,73 @@ describe('publishedBootPlan', () => {
     expect(publishedBootPlan({ SHOGO_PREBUILT_IMAGE: 'true' }).materializeLfs).toBe(false)
     expect(publishedBootPlan({ SHOGO_PREBUILT_IMAGE: 'false' }).materializeLfs).toBe(true)
     expect(publishedBootPlan({}).materializeLfs).toBe(true)
+  })
+})
+
+// SHO-707 §A: the published pod restores the durable repo and checks out
+// `published/<subdomain>`. The S3 archive is only a fallback — and taking it
+// silently is how a republish kept serving the previous publish's commit, so the
+// decision (and the reason it was taken) is a value here.
+describe('publishedSourcePlan', () => {
+  it('picks the published tag when the repo restores', () => {
+    const plan = publishedSourcePlan({
+      subdomain: 'learn-shogo',
+      fromImage: false,
+      repoConfigured: true,
+      repoRestored: true,
+      archiveAvailable: true,
+    })
+    expect(plan).toEqual({ hydrate: 'git', tag: 'published/learn-shogo', warning: null })
+  })
+
+  it('falls back to the archive and names the reason when the restore throws', () => {
+    const plan = publishedSourcePlan({
+      subdomain: 'learn-shogo',
+      fromImage: false,
+      repoConfigured: true,
+      repoRestored: false,
+      gitError: 'fatal: could not read from remote store',
+      archiveAvailable: true,
+    })
+    expect(plan.hydrate).toBe('s3')
+    expect(plan.warning).toContain('falling back to the S3 project archive')
+    expect(plan.warning).toContain('fatal: could not read from remote store')
+    expect(plan.warning).toContain('published/learn-shogo')
+  })
+
+  it('falls back with a different reason when no repo store is configured', () => {
+    const plan = publishedSourcePlan({
+      subdomain: 'learn-shogo',
+      fromImage: false,
+      repoConfigured: false,
+      repoRestored: false,
+      archiveAvailable: true,
+    })
+    expect(plan.hydrate).toBe('s3')
+    expect(plan.warning).toContain('no repo store is configured')
+  })
+
+  it('says so when no source can be hydrated at all', () => {
+    const plan = publishedSourcePlan({
+      subdomain: 'learn-shogo',
+      fromImage: false,
+      repoConfigured: true,
+      repoRestored: false,
+      archiveAvailable: false,
+    })
+    expect(plan.hydrate).toBe('none')
+    expect(plan.warning).toContain('NO source hydrated')
+  })
+
+  it('hydrates nothing from an image, and warns about nothing', () => {
+    expect(
+      publishedSourcePlan({
+        subdomain: 'learn-shogo',
+        fromImage: true,
+        repoConfigured: false,
+        repoRestored: false,
+        archiveAvailable: true,
+      }),
+    ).toEqual({ hydrate: 'none', tag: null, warning: null })
   })
 })

@@ -88,12 +88,36 @@ describe('pool home-state durability', () => {
       expect(calls[0].url).toBe('http://10.0.0.9:8080/pool/export-home')
       expect(calls[0].headers).toMatchObject({ Authorization: 'Bearer tok', 'If-None-Match': '"tag-0"' })
 
-      for (const [status, want] of [[304, 'unchanged'], [204, null], [404, 'unsupported'], [413, 'too-large']] as const) {
+      for (const [status, want] of [[304, 'unchanged'], [204, null], [404, 'unsupported']] as const) {
         guestResponds(() => new Response(null, { status }))
         expect(await pool.exportHome('tok')).toBe(want)
       }
+      // A 413 names WHICH ceiling tripped; the host carries it into the rotation's
+      // step detail instead of collapsing the three limits into "too large".
+      guestResponds(() =>
+        Response.json({ error: 'packed', code: 'home_packed_too_large', limit: 67108864, bytes: 70000000 }, { status: 413 }),
+      )
+      expect(await pool.exportHome('tok')).toEqual({
+        tooLarge: { code: 'home_packed_too_large', bytes: 70000000, limit: 67108864 },
+      })
+      // An older guest answers a bare 413 body: still classifiable.
+      guestResponds(() => new Response(null, { status: 413 }))
+      expect(await pool.exportHome('tok')).toEqual({ tooLarge: { code: 'home_too_large' } })
       guestResponds(() => new Response('boom', { status: 500 }))
       await expect(pool.exportHome('tok')).rejects.toThrow(/export-home failed \(500\)/)
+    })
+
+    test('the named ceiling reaches the rotation abort detail, so it is classifiable', async () => {
+      guestResponds(() =>
+        Response.json(
+          { error: 'packed home state is 70000000 bytes', code: 'home_packed_too_large', limit: 67108864, bytes: 70000000 },
+          { status: 413 },
+        ),
+      )
+      const a = pool.add('p1')
+      const err = await pool.saveHomeStateToStore(a, { final: true }).catch((e) => e as Error)
+      expect((err as Error).message).toContain('home_packed_too_large')
+      expect((err as Error).message).toContain('70000000')
     })
   })
 

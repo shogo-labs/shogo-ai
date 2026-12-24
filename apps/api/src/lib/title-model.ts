@@ -17,6 +17,7 @@
  * model can produce a result.
  */
 import { generateText } from 'ai'
+import { capText } from './cap-text'
 import {
   resolveLanguageModel,
   DEFAULT_ASSISTANT_MODEL,
@@ -63,6 +64,20 @@ export interface TitleCompletionOptions {
 }
 
 /**
+ * Default completion budget. Callers pass their own `maxTokens`; the smallest
+ * (60 for routing, 80 for an activity summary) keeps the answer short.
+ */
+export const DEFAULT_TITLE_OUTPUT_TOKENS = 300
+
+/**
+ * Largest completion any title-tagged caller may ask for — the question
+ * designer asks for 900. This is also the `title_generation` cap the proxy
+ * enforces on the server token (`INTERNAL_USAGE_POLICIES`), so the two can't
+ * drift: `runModel` clamps every call to it.
+ */
+export const MAX_TITLE_OUTPUT_TOKENS = 900
+
+/**
  * Run a single-shot completion for one model id via the shared multi-provider
  * resolver. Throws when the model can't be resolved (no transport configured)
  * or on upstream errors so the caller can fall back.
@@ -85,7 +100,10 @@ async function runModel(
 
   const result = await generateText({
     model: resolved.model,
-    maxOutputTokens: opts.maxTokens ?? 300,
+    maxOutputTokens: Math.min(
+      opts.maxTokens ?? DEFAULT_TITLE_OUTPUT_TOKENS,
+      MAX_TITLE_OUTPUT_TOKENS,
+    ),
     system: opts.system,
     prompt: opts.prompt,
     // MiMo enables deep thinking by default. Title generation is a short
@@ -113,13 +131,17 @@ async function runModel(
  */
 export const MAX_TITLE_PROMPT_CHARS = 10_000
 
+/**
+ * Longest total input a title-tagged call may send: the capped prompt plus the
+ * largest system prompt any caller pairs with it, plus headroom. The proxy
+ * enforces this same number on the server token, so a request that would
+ * exceed it is refused rather than quietly paid for.
+ */
+export const MAX_TITLE_INPUT_CHARS = MAX_TITLE_PROMPT_CHARS + 4_000
+
 /** Keep the head and tail of an over-long prompt, with a marker between them. */
 export function capTitlePrompt(prompt: string, max: number = MAX_TITLE_PROMPT_CHARS): string {
-  if (prompt.length <= max) return prompt
-  const marker = '\n…[truncated]…\n'
-  const tail = Math.floor((max - marker.length) / 4)
-  const head = max - marker.length - tail
-  return prompt.slice(0, head) + marker + prompt.slice(prompt.length - tail)
+  return capText(prompt, max)
 }
 
 /**

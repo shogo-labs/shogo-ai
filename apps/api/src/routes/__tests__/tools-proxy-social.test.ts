@@ -37,7 +37,7 @@ mock.module('../../lib/cloud-forwarding', () => ({
 mock.module('../../services/billing.service', () => ({
   checkUsageBalance: mock(() => Promise.resolve({ ok: true })),
   consumeUsage: mock(() => Promise.resolve({ success: true, remainingIncludedUsd: 10 })),
-  usageLimitErrorPayload: mock((r: string) => ({ code: r, message: r })),
+  usageLimitErrorPayload: mock((r: string) => ({ code: r, message: r, status: 402 })),
 }))
 
 mock.module('../../services/social-content', () => ({

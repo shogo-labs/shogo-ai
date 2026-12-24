@@ -39,6 +39,7 @@ import {
   getAttachedProjects,
 } from '../services/workspace-session.service'
 import { memberCallFailure, resolveWhileStarting } from '../lib/workspace-member-call'
+import { signupTrustHoldResponse } from '../lib/signup-trust'
 import { resolveWorkspaceRuntimeUrl } from '../lib/resolve-workspace-runtime-url'
 import { isMetalEnabled } from '../lib/metal-eligibility'
 import { projectPreviewUrl } from '../lib/project-preview-url'
@@ -1201,7 +1202,17 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
     const headers = new Headers(init.headers)
     headers.set('Content-Type', 'application/json')
     headers.set('x-runtime-token', deriveWorkspaceRuntimeToken(workspaceId))
-    const response = await fetch(`${resolved.url}${path}`, { ...init, headers, ...(requestBody ? { body: requestBody } : {}) })
+    // Guarded (SHO-699): every workspace-member call names the runtime it is
+    // meant for; `retryOnMisroute` is off because POST/PUT/DELETE member calls
+    // are not idempotent — the caller sees the refusal instead.
+    const { runtimeFetch } = await import('../lib/runtime-fetch')
+    const response = await runtimeFetch({
+      runtimeKey: resolved.runtimeKey,
+      logTag: 'WorkspaceMembers',
+      retryOnMisroute: false,
+      init: { ...init, headers, ...(requestBody ? { body: requestBody } : {}) },
+      resolve: async () => `${resolved.url}${path}`,
+    })
     const responseBody = await response.json().catch(() => ({}))
     if (!response.ok) {
       throw new Error(responseBody?.error?.message || responseBody?.error || `workspace runtime HTTP ${response.status}`)
@@ -1384,6 +1395,9 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       )
       return c.json({ ok: true, attached: attachedRow, project, runtime: runtimeBody })
     } catch (error: any) {
+      // A banned owner is a refusal, not a mount failure (SHO-713).
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       const failure = memberCallFailure(error, 'mount')
       console.error(
         `[WorkspaceMembers] mount ${projectId} into ${workspaceId} (session ${sessionId}) failed (${failure.status}):`,
@@ -1420,6 +1434,8 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
       )
       return c.json({ ok: true, removed, runtime: runtimeBody })
     } catch (error: any) {
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       const failure = memberCallFailure(error, 'unmount')
       console.error(
         `[WorkspaceMembers] unmount ${projectId} from ${workspaceId} (session ${sessionId}) failed (${failure.status}):`,
@@ -1501,6 +1517,8 @@ export function runtimeInternalRoutes(opts: RuntimeInternalRoutesOptions): Hono 
         const { resolveProjectPodUrl } = await import('../lib/resolve-pod-url')
         runtimeUrl = (await resolveProjectPodUrl(projectId, { logTag: 'WorkspacePreview' })).url
       } catch (err: any) {
+        const holdResponse = signupTrustHoldResponse(err)
+        if (holdResponse) return holdResponse
         return c.json(
           {
             error: {

@@ -59,13 +59,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'full = build or OTA + submit · ota = OTA update only'
+        description: 'full = build or OTA + submit · ota = OTA update only · withdraw-review = cancel a version''s App Review submission'
         required: true
         default: 'full'
         type: choice
         options:
           - full
           - ota
+          - withdraw-review
       environment:
         description: 'Target environment (staging or production)'
         required: true
@@ -84,6 +85,16 @@ on:
         required: false
         default: ''
         type: string
+      withdraw_version:
+        description: 'withdraw-review mode: App Store version to withdraw from review (e.g. 2.7.7); empty = every active iOS submission'
+        required: false
+        default: ''
+        type: string
+      withdraw_reason:
+        description: 'withdraw-review mode: why (shown in the run summary)'
+        required: false
+        default: ''
+        type: string
 
 env:
   # Ref being released: the release_tag input when given, else the run's ref.
@@ -91,10 +102,43 @@ env:
 
 jobs:
   # ===========================================================================
+  # A production release must sit on a commit where the signed-in native smoke
+  # passed (SHO-728). 2.7.6 shipped with green CI and could not sign in: the
+  # only workflow that launches the binary never signed in, and the nightly iOS
+  # lane had been red for a month. This job dispatches the smoke if nobody ran
+  # it for this SHA and waits for it; `update`, `submit` and review wait on it.
+  # Skipped (and treated as satisfied) for anything that is not production.
+  # ===========================================================================
+  native-smoke-gate:
+    name: Native smoke gate
+    runs-on: ubuntu-latest
+    needs: check-fingerprint
+    if: >-
+      needs.check-fingerprint.result == 'success' &&
+      needs.check-fingerprint.outputs.environment == 'production'
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.check-fingerprint.outputs.sha }}
+          sparse-checkout: |
+            scripts/ci/require-native-smoke.sh
+
+      - name: Require a green signed-in native smoke on this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci/require-native-smoke.sh "${{ needs.check-fingerprint.outputs.sha }}"
+
+  # ===========================================================================
   # Tags and workflow_dispatch always continue; other pushes use path gating.
   # ===========================================================================
   gate:
     name: Gate
+    # withdraw-review only cancels an App Review submission — no build.
+    if: github.event.inputs.mode != 'withdraw-review'
     runs-on: ubuntu-latest
     outputs:
       skipped: ${{ steps.paths.outputs.skipped }}
@@ -117,7 +161,7 @@ jobs:
   check-fingerprint:
     name: Check Native Fingerprint
     needs: gate
-    if: ${{ needs.gate.outputs.skipped != 'true' }}
+    if: ${{ github.event.inputs.mode != 'withdraw-review' && needs.gate.outputs.skipped != 'true' }}
     runs-on: ubuntu-latest
     outputs:
       needs_build: ${{ steps.decide.outputs.needs_build }}
@@ -217,10 +261,11 @@ jobs:
   update:
     name: EAS Update (OTA)
     runs-on: ubuntu-latest
-    needs: check-fingerprint
+    needs: [check-fingerprint, native-smoke-gate]
     if: >
       needs.check-fingerprint.result == 'success' &&
-      needs.check-fingerprint.outputs.needs_build == 'false'
+      needs.check-fingerprint.outputs.needs_build == 'false' &&
+      (needs.native-smoke-gate.result == 'success' || needs.native-smoke-gate.result == 'skipped')
 
     steps:
       - name: Checkout
@@ -388,11 +433,19 @@ jobs:
   # ===========================================================================
   build:
     name: iOS Build (xcodebuild)
+    # The release is built with the newest Xcode 26.x on `macos-latest` (SHO-730).
+    # 2.7.6 and 2.7.7 were built on the `xcode-27` runner with the iOS 27 SDK
+    # without the UIScene lifecycle, and trap at launch on iOS 27 in UIKit's
+    # _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption. The toolchain
+    # is chosen by scripts/ci/select-release-xcode.sh — the same script the
+    # native smoke lane runs — and the IPA's DTSDKName/DTXcode are asserted
+    # against it after export.
     runs-on: macos-latest
     needs: check-fingerprint
     if: >
       needs.check-fingerprint.outputs.needs_build == 'true' &&
-      github.event.inputs.mode != 'ota'
+      github.event.inputs.mode != 'ota' &&
+      github.event.inputs.mode != 'withdraw-review'
 
     env:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -408,6 +461,7 @@ jobs:
       build_number: ${{ steps.ipa-identity.outputs.build_number }}
       short_version: ${{ steps.ipa-identity.outputs.short_version }}
       bundle_id: ${{ steps.ipa-identity.outputs.bundle_id }}
+      dtsdk_name: ${{ steps.ipa-identity.outputs.dtsdk_name }}
 
     steps:
       - name: Checkout
@@ -431,54 +485,12 @@ jobs:
           fi
           echo "Resolved API URL for ${{ needs.check-fingerprint.outputs.environment }}: $(grep url= $GITHUB_OUTPUT | tail -1)"
 
-      - name: Select latest Xcode (require Xcode 27 and iOS 27 SDK)
-        # Apple warned that uploads must use the iOS 27 SDK (Xcode 27+) from
-        # April 2027. macos-latest installs multiple Xcode versions side by
-        # side at /Applications/Xcode_*.app — pick the highest-versioned one,
-        # then fail before archiving if that runner image has not caught up.
-        run: |
-          set -euo pipefail
-
-          echo "Available Xcode installations:"
-          ls /Applications/ | grep -E '^Xcode' || true
-
-          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$XCODE" ]; then
-            XCODE="/Applications/Xcode.app"
-          fi
-
-          sudo xcode-select -s "$XCODE/Contents/Developer"
-          export DEVELOPER_DIR="$XCODE/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-
-          # Capture once to a file. Piping `xcodebuild -version` directly
-          # (e.g. `xcodebuild -version | head -1`) aborts with NSException
-          # 'Broken pipe' / exit 134 on Xcode 26.x runners — `head` closes
-          # stdin before xcodebuild finishes writing, and xcodebuild's
-          # NSFileHandle wrapper does not trap SIGPIPE.
-          XC_VERSION_FILE="$RUNNER_TEMP/xcode-version.txt"
-          xcodebuild -version > "$XC_VERSION_FILE"
-          cat "$XC_VERSION_FILE"
-
-          XC_MAJOR=$(awk 'NR==1 {print $2}' "$XC_VERSION_FILE" | cut -d. -f1)
-          IOS_SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
-          IOS_SDK_MAJOR=${IOS_SDK_VERSION%%.*}
-          echo "Selected Xcode major: $XC_MAJOR"
-          echo "Selected iOS SDK: $IOS_SDK_VERSION"
-
-          if [[ ! "$XC_MAJOR" =~ ^[0-9]+$ ]] || (( XC_MAJOR < 27 )); then
-            echo "::error title=Xcode SDK too old::Selected Xcode major version '$XC_MAJOR'; Xcode 27 or later is required."
-            echo "Available Xcodes on this runner:"
-            ls /Applications/ | grep -E '^Xcode' || true
-            exit 1
-          fi
-
-          if [[ ! "$IOS_SDK_MAJOR" =~ ^[0-9]+$ ]] || (( IOS_SDK_MAJOR < 27 )); then
-            echo "::error title=iOS SDK too old::Selected iOS SDK '$IOS_SDK_VERSION'; iOS 27 or later is required."
-            echo "Available Xcodes on this runner:"
-            ls /Applications/ | grep -E '^Xcode' || true
-            exit 1
-          fi
+      - name: Select release Xcode (shared with native smoke)
+        # Picks the newest Xcode 26.x and exports DEVELOPER_DIR — the same
+        # script native-smoke.yml runs, so the gate and the release cannot
+        # drift onto different SDKs (SHO-730).
+        id: xcode
+        run: bash scripts/ci/select-release-xcode.sh
 
       - name: Install ccache
         # Most of the archive is compiling third-party pods (RNSVG, RNScreens,
@@ -961,16 +973,36 @@ jobs:
           BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST")
           EXPECTED_BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 100))
 
+          # The toolchain that actually linked the binary (SHO-730). 2.7.6/2.7.7
+          # shipped with the iOS 27 SDK and trapped at launch on iOS 27, so the
+          # IPA must carry the SDK the selection script chose.
+          DTSDK_NAME=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$INFO_PLIST" 2>/dev/null || true)
+          DTXCODE=$(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$INFO_PLIST" 2>/dev/null || true)
+          EXPECTED_DTSDK="${{ steps.xcode.outputs.expected_dtsdk }}"
+          EXPECTED_DTXCODE_MAJOR="${{ steps.xcode.outputs.expected_dtxcode_major }}"
+
           echo "bundle_id=$IPA_BUNDLE_ID" >> "$GITHUB_OUTPUT"
           echo "short_version=$SHORT_VERSION" >> "$GITHUB_OUTPUT"
           echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "dtsdk_name=$DTSDK_NAME" >> "$GITHUB_OUTPUT"
+          echo "dtxcode=$DTXCODE" >> "$GITHUB_OUTPUT"
 
           echo "IPA identity: bundle=$IPA_BUNDLE_ID version=$SHORT_VERSION build=$BUILD_NUMBER (expected build $EXPECTED_BUILD_NUMBER)"
+          echo "IPA toolchain: DTSDKName=$DTSDK_NAME (expected $EXPECTED_DTSDK) DTXcode=$DTXCODE (expected major $EXPECTED_DTXCODE_MAJOR)"
           if [ "$BUILD_NUMBER" != "$EXPECTED_BUILD_NUMBER" ]; then
             echo "::warning::The IPA's CFBundleVersion is $BUILD_NUMBER but github.run_number + 100 is $EXPECTED_BUILD_NUMBER. The workflow bump in apps/mobile/app.json did not reach the binary; TestFlight will poll the IPA's value."
           fi
           if [ "$IPA_BUNDLE_ID" != "$BUNDLE_ID" ]; then
             echo "::error::The IPA's CFBundleIdentifier is $IPA_BUNDLE_ID, not $BUNDLE_ID. App Store Connect lookups will target the wrong app."
+            exit 1
+          fi
+          if [ -z "$DTSDK_NAME" ] || [ "$DTSDK_NAME" != "$EXPECTED_DTSDK" ]; then
+            echo "::error title=IPA built with the wrong iOS SDK::The IPA's DTSDKName is '$DTSDK_NAME' but the selected Xcode (Xcode ${{ steps.xcode.outputs.xcode_version }}) ships '$EXPECTED_DTSDK'. A build linked against the iOS 27 SDK without UIScene adoption traps at launch on iOS 27 (SHO-730)."
+            exit 1
+          fi
+          DTXCODE_MAJOR="${DTXCODE:0:2}"
+          if [ -z "$DTXCODE" ] || [ "$DTXCODE_MAJOR" != "$EXPECTED_DTXCODE_MAJOR" ]; then
+            echo "::error title=IPA built with the wrong Xcode::The IPA's DTXcode is '$DTXCODE' (expected major $EXPECTED_DTXCODE_MAJOR), but the selected Xcode is ${{ steps.xcode.outputs.xcode_version }}. The binary was not built with the Xcode scripts/ci/select-release-xcode.sh selects."
             exit 1
           fi
 
@@ -1025,6 +1057,7 @@ jobs:
           echo "- **CFBundleShortVersionString (IPA):** \`${{ steps.ipa-identity.outputs.short_version }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **CFBundleVersion (IPA):** \`${{ steps.ipa-identity.outputs.build_number }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **CFBundleIdentifier (IPA):** \`${{ steps.ipa-identity.outputs.bundle_id }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **DTSDKName (IPA):** \`${{ steps.ipa-identity.outputs.dtsdk_name }}\` (selected Xcode: \`${{ steps.xcode.outputs.xcode_version }}\`, iOS SDK \`${{ steps.xcode.outputs.ios_sdk_version }}\`)" >> $GITHUB_STEP_SUMMARY
           echo "- **buildNumber (run_number + 100):** $(( ${{ github.run_number }} + 100 ))" >> $GITHUB_STEP_SUMMARY
           echo "- **Profile:** $PROFILE_NAME" >> $GITHUB_STEP_SUMMARY
           echo "- **IPA artifact:** Shogo-${{ needs.check-fingerprint.outputs.environment }}-${{ github.run_number }}.ipa" >> $GITHUB_STEP_SUMMARY
@@ -1039,8 +1072,10 @@ jobs:
   submit:
     name: Upload to TestFlight
     runs-on: macos-latest
-    needs: [check-fingerprint, build]
-    if: needs.build.outputs.should_submit == 'true'
+    needs: [check-fingerprint, build, native-smoke-gate]
+    if: >
+      needs.build.outputs.should_submit == 'true' &&
+      (needs.native-smoke-gate.result == 'success' || needs.native-smoke-gate.result == 'skipped')
 
     env:
       APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -1091,8 +1126,9 @@ jobs:
 
       - name: Wait for Apple processing and assign TestFlight groups
         # Uploading the IPA only starts Apple's asynchronous processing. Once
-        # the build is VALID, make it visible to the configured internal and
-        # external tester groups through the App Store Connect API.
+        # the build is VALID, assign the configured external tester groups
+        # through the App Store Connect API; internal groups get every build
+        # automatically and are skipped (SHO-733).
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -1172,6 +1208,44 @@ jobs:
         run: |
           set -euo pipefail
           ruby "$GITHUB_WORKSPACE/.github/scripts/app-store-submit-review.rb"
+
+  # ===========================================================================
+  # Withdraw a version from App Review — manual dispatch, mode=withdraw-review
+  # ===========================================================================
+  # Cancels the App Store review submission for a version so a known-bad build
+  # cannot be approved while its replacement is built (SHO-730: 2.7.7/1028 was
+  # in review built with the iOS 27 SDK without UIScene adoption and traps at
+  # launch on iOS 27). The version becomes editable again in App Store Connect.
+  #
+  #   gh workflow run ios.yml --ref main -f mode=withdraw-review -f withdraw_version=2.7.7
+  # ===========================================================================
+  withdraw-review:
+    name: Withdraw from App Review
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'withdraw-review'
+    steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # The whole scripts directory, not a file list: the scripts grow lib
+          # dependencies, and a sparse list that misses one kills the job with a
+          # LoadError before it ever talks to Apple (SHO-282).
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Cancel the review submission
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_APP_ID: ${{ secrets.ASC_APP_ID }}
+          APP_BUNDLE_ID: ai.shogo.app
+          APP_VERSION: ${{ inputs.withdraw_version }}
+          WITHDRAW_REASON: ${{ inputs.withdraw_reason }}
+        run: |
+          set -euo pipefail
+          ruby "$GITHUB_WORKSPACE/.github/scripts/withdraw-app-store-review.rb"
 
 
 # Manual triggers:

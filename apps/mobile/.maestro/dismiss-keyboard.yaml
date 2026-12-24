@@ -1,0 +1,25 @@
+# Dismiss the software keyboard, per platform.
+#
+# iOS cannot be dismissed reliably with `hideKeyboard`: Maestro implements it as
+# small swipes and, when they do not take, FAILS the step — "Couldn't hide the
+# keyboard. This can happen if the app uses a custom input or doesn't expose a
+# standard dismiss action" — which is what ended both iOS modes in run
+# 49295743675 at the first credential field. The documented workaround is a tap
+# on a non-interactive part of the screen, which is what iOS gets here.
+#
+# Android keeps `hideKeyboard`: there it is a real back-press, it works, and the
+# tap-the-background trick does not dismiss an IME on Android at all.
+appId: ${APP_ID}
+name: dismiss-keyboard
+---
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - hideKeyboard
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - tapOn:
+          point: "50%,12%"

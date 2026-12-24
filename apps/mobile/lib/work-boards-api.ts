@@ -119,8 +119,9 @@ export interface WorkItem {
   columnId: string
   position: number
   title: string
-  description: string | null
-  fields: Record<string, unknown>
+  /** A board sends a summary card: the full text is on the card's own route. */
+  description?: string | null
+  fields?: Record<string, unknown>
   priority: Priority
   assigneeUserId: string | null
   assigneeAgentRef: string | null
@@ -128,8 +129,8 @@ export interface WorkItem {
   conversationId: string | null
   threadRootMessageId: string | null
   source: string
-  externalRef: string | null
-  historySummary: string | null
+  externalRef?: string | null
+  historySummary?: string | null
   columnEnteredAt: string
   lastActivityAt: string
   completedAt: string | null
@@ -157,6 +158,18 @@ export interface BoardView {
   board: Board
   items: WorkItem[]
   health: { issues: HealthIssue[] }
+  /**
+   * Per column: how many cards it holds and, for a finished column that has
+   * more than the first page, the cursor that pages the rest in (SHO-705).
+   */
+  columnMeta?: Record<string, { total: number; nextCursor: string | null }>
+}
+
+/** One more page of a finished column, behind "Show more". */
+export interface BoardColumnPage {
+  items: WorkItem[]
+  total: number
+  nextCursor: string | null
 }
 
 export interface WorkItemEvent {
@@ -285,6 +298,12 @@ export function workBoardsApi() {
       const params = new URLSearchParams()
       if (opts.q) params.set('q', opts.q)
       return (await http.get<BoardView>(`${board(boardId)}?${params}`)).data
+    },
+    /** The next page of a finished column (SHO-705). */
+    async columnItems(boardId: string, columnId: string, opts: { cursor: string; limit?: number }): Promise<BoardColumnPage> {
+      const params = new URLSearchParams({ cursor: opts.cursor })
+      if (opts.limit) params.set('limit', String(opts.limit))
+      return (await http.get<BoardColumnPage>(`${board(boardId)}/columns/${encodeURIComponent(columnId)}/items?${params}`)).data
     },
     async update(boardId: string, patch: Partial<Pick<Board, 'name' | 'description' | 'postToChannel' | 'requiresHumanReview' | 'defaultAssigneeAgentRef'>>): Promise<Board> {
       return (await http.patch<{ board: Board }>(board(boardId), patch)).data.board

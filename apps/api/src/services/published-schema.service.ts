@@ -125,12 +125,12 @@ async function callRuntimeSchema(
   projectId: string,
   body: Record<string, unknown>,
 ): Promise<{ ok: boolean; status: number; data: any }> {
-  const { getProjectPodUrl } = await import('../lib/knative-project-manager')
+  const { getProjectPodTarget } = await import('../lib/knative-project-manager')
   const { deriveProjectRuntimeToken } = await import('../lib/project-runtime-token')
-  const podUrl = await getProjectPodUrl(projectId)
-  const response = await fetch(
-    `${podUrl}/agent/published-schema?projectId=${encodeURIComponent(projectId)}`,
-    {
+  const { runtimeFetch } = await import('../lib/runtime-fetch')
+  const response = await runtimeFetch({
+    logTag: 'published-schema',
+    init: {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -139,7 +139,14 @@ async function callRuntimeSchema(
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(SCHEMA_TIMEOUT_MS),
     },
-  )
+    resolve: async () => {
+      const target = await getProjectPodTarget(projectId)
+      return {
+        url: `${target.url}/agent/published-schema?projectId=${encodeURIComponent(projectId)}`,
+        runtimeKey: target.runtimeKey ?? null,
+      }
+    },
+  })
   const data = await response.json().catch(() => ({}))
   return { ok: response.ok, status: response.status, data }
 }

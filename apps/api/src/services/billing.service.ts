@@ -63,6 +63,7 @@ import { invalidateAnalyticsCache } from '../lib/analytics-cache';
 import { invalidateAgentReplyCapacity } from './agent-reply-capacity';
 import {
   availableShogoCredit,
+  ensureShogoCreditModelData,
   isShogoCreditModel,
   resolveShogoCreditSource,
   spendShogoCredit,
@@ -1416,6 +1417,10 @@ export async function checkUsageBalance(
     ? await resolveShogoCreditSource(prisma, billingWorkspaceId, ownCreditUsd, now)
     : null;
   const shogoCreditUsd = creditSource?.availableUsd ?? 0;
+  // The snapshots `isShogoCreditModel` reads may not be loaded yet (the desktop
+  // never primes them), and an empty registry would answer "not Hoshi" for a
+  // Hoshi call sent as its model-definition id.
+  if (opts?.shogoCredit === 'hoshi') await ensureShogoCreditModelData(opts.shogoCreditModel);
   const creditCanPay =
     opts?.shogoCredit === 'turn' || (opts?.shogoCredit === 'hoshi' && isShogoCreditModel(opts.shogoCreditModel));
   if (creditCanPay && shogoCreditUsd >= minimumRequiredUsd) return { ok: true };
@@ -1802,6 +1807,12 @@ export async function consumeUsageLocal(
   const billingWorkspaceId =
     params.billingWorkspaceId ??
     (await resolveBillingWorkspaceId(params.payerWorkspaceId ?? workspaceId))
+
+  // Only a call that named a model can spend Shogo credit, and only a Hoshi one
+  // actually does. The sync snapshots behind `isShogoCreditModel` may still be
+  // empty on a cold process (the desktop never primes them), so load them
+  // before the decision — outside the debit transaction, never inside it.
+  if (params.shogoCreditModel) await ensureShogoCreditModelData(params.shogoCreditModel)
 
   for (let attempt = 0; ; attempt++) {
     try {

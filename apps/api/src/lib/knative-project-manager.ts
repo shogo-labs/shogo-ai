@@ -2200,6 +2200,12 @@ export class KnativeProjectManager {
       /** Prebuilt per-commit image. Falls back to the shared runtime image. */
       image?: string
       /**
+       * The sha of the source this publish wrote and verified (SHO-736 §C). The
+       * pod checks what it hydrated against it and refuses to report ready on a
+       * mismatch, so a stale revision fails the publish instead of serving.
+       */
+      commitSha?: string
+      /**
        * Override the ksvc name. Used by the cutover rehearsal, which needs a
        * warm copy of the exact image that serves no traffic and owns no
        * environment (`published-<id>-rehearsal`).
@@ -2238,6 +2244,9 @@ export class KnativeProjectManager {
       { name: "SHOGO_PUBLISHED_WEB", value: "artifact" },
       { name: "PUBLISHED_ENVIRONMENT", value: environment },
       { name: "PUBLISHED_SUBDOMAIN", value: subdomain },
+      // The sha of the source this publish wrote (SHO-736 §C). The pod verifies
+      // what it hydrated against it and refuses readiness on a mismatch.
+      ...(opts?.commitSha ? [{ name: "SHOGO_PUBLISHED_COMMIT_SHA", value: opts.commitSha }] : []),
       { name: "PUBLISH_DOMAIN", value: publishDomain },
       { name: "PUBLIC_PREVIEW_URL", value: `https://${subdomain}.${publishDomain}` },
       // Source is restored from the durable git repo (carries the published
@@ -3013,13 +3022,28 @@ export async function resolveKnativePodUrl(projectId: string): Promise<string> {
  * identical to before this indirection existed.
  */
 export async function getProjectPodUrl(projectId: string): Promise<string> {
+  return (await getProjectPodTarget(projectId)).url
+}
+
+/** A resolved runtime URL plus the identity behind it, when known (SHO-699). */
+export type ProjectPodTarget = { url: string; runtimeKey?: string }
+
+/**
+ * `getProjectPodUrl` plus the runtime identity behind the URL (SHO-699).
+ *
+ * A cloud resolution is anchored on the project itself, so the runtime it yields
+ * answers to `ws:proj:<projectId>` and we can name it. The historical local-dev
+ * fallback is a bare project runtime this API did not boot — possibly an older
+ * release — so it has no key and the caller sends none.
+ */
+export async function getProjectPodTarget(projectId: string): Promise<ProjectPodTarget> {
   // Preserve the historical non-k8s local-dev fallback exactly.
   if (!isKubernetes()) {
-    return resolveKnativePodUrl(projectId)
+    return { url: await resolveKnativePodUrl(projectId) }
   }
   const { resolveProjectPodUrl } = await import('./resolve-pod-url')
   const resolved = await resolveProjectPodUrl(projectId, { logTag: 'KnativePodUrl' })
-  return resolved.url
+  return { url: resolved.url, runtimeKey: resolved.runtimeKey }
 }
 
 /**

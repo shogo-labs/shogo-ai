@@ -356,4 +356,10 @@ double-kick or double-notify.
 - Cloudflare for SaaS custom hostnames have per-plan quotas; monitor usage if
   custom-domain adoption grows.
 - Shogo-operated zones (`shogo.ai`, `shogo.one`, ...) are rejected as custom
-  hostnames (`validateCustomHostname`).
+  hostnames (`validateCustomHostname`). The one exception is a **Shogo-owned
+  project** (`isPlatformRequester`: a super-admin caller, or a project in a
+  workspace owned by one), which may attach a free first-level
+  `<label>.shogo.ai` such as `learn.shogo.ai` — never a bare zone, anything
+  under `shogo.one`/`shogo.app`/`shogo.dev`, a deeper name, or a
+  `PLATFORM_HOSTNAME_LABELS` name the platform already serves (`api`, `www`,
+  `studio`, `tunnel`, `releases`, `preview`, `ai`, `cdn`, `staging*`, ...).

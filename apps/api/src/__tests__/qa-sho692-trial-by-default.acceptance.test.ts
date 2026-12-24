@@ -236,7 +236,7 @@ afterAll(async () => {
 // ============================================================================
 
 describe('SHO-692 /api/billing/checkout starts a trial when the flag is omitted', () => {
-  test('an eligible account with no `trial` field lands on a $0 card-only trial', async () => {
+  test('an eligible account with no `trial` field lands on a $0 trial that still collects a payment method', async () => {
     const { user, workspace } = await buyer()
 
     const { res } = await post(user.id, '/api/billing/checkout', {
@@ -253,7 +253,12 @@ describe('SHO-692 /api/billing/checkout starts a trial when the flag is omitted'
       end_behavior: { missing_payment_method: 'cancel' },
     })
     expect(params.payment_method_collection).toBe('always')
-    expect(params.payment_method_types).toEqual(['card'])
+    // SHO-709 §A (Russell approved in #shogo-dev): a trial still collects a
+    // payment method and a billing address, but now takes a card or Link and
+    // asks for 3DS risk-based instead of forcing it on every card holder.
+    expect(params.payment_method_types).toEqual(['card', 'link'])
+    expect(params.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
+    expect(params.billing_address_collection).toBe('required')
     // AC8: the session says the trial came from the default, not a button.
     expect(params.metadata.trialOffer).toBe('default')
   })
@@ -350,7 +355,11 @@ describe('SHO-692 /api/billing/workspace-checkout starts a trial when the flag i
     expect(res.status).toBe(200)
     expect(json.workspaceId).toBeTruthy()
     expect(lastSession().subscription_data).toMatchObject({ trial_period_days: 7 })
-    expect(lastSession().payment_method_types).toEqual(['card'])
+    // SHO-709 §A: same trial payment rules on the workspace route.
+    expect(lastSession().payment_method_types).toEqual(['card', 'link'])
+    expect(lastSession().payment_method_options).toEqual({
+      card: { request_three_d_secure: 'automatic' },
+    })
     expect(lastSession().metadata.trialOffer).toBe('default')
   })
 
