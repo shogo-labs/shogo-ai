@@ -168,6 +168,12 @@ describe('generateTitleCompletion', () => {
 })
 
 describe('title prompt cap', () => {
+  test('no title-model call sends more than 10k prompt characters', async () => {
+    expect(MAX_TITLE_PROMPT_CHARS).toBe(10_000)
+    await generateTitleCompletion({ system: SYSTEM, prompt: 'p'.repeat(250_000) })
+    expect(generateOptions[0].prompt.length).toBeLessThanOrEqual(10_000)
+  })
+
   test('a short prompt is sent unchanged', async () => {
     await generateTitleCompletion({ system: SYSTEM, prompt: PROMPT })
     expect(generateOptions[0].prompt).toBe(PROMPT)

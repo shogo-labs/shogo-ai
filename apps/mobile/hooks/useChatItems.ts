@@ -10,6 +10,7 @@ import {
   type Reminder,
   type SavedItem,
   type ScheduledMessage,
+  type ThreadPinItem,
 } from '../lib/team-chat-api'
 import { useTeamChatEvents } from '../lib/team-chat-connection'
 
@@ -70,6 +71,142 @@ export async function toggleSaved(messageId: string, on: boolean): Promise<void>
     await api.save(messageId, on)
   } catch (err) {
     setSavedLocal(messageId, !on)
+    throw err
+  }
+}
+
+/**
+ * How many messages are saved in this workspace, for a nav badge.
+ *
+ * `savedIds` above is a union across workspaces (message ids are unique, so the
+ * per-row bookmark stays correct), which makes it the wrong source for a count.
+ * This reads `/saved` for the workspace and follows `saved.changed`. An event
+ * wins over the in-flight load, so a save made while the list is loading is not
+ * overwritten by the older response.
+ */
+export function useSavedCount(workspaceId: string | null | undefined): number {
+  const [count, setCount] = useState(0)
+  const changedSinceLoad = useRef(false)
+
+  useEffect(() => {
+    changedSinceLoad.current = false
+    if (!workspaceId) {
+      setCount(0)
+      return
+    }
+    let cancelled = false
+    api
+      .saved(workspaceId)
+      .then((items) => {
+        if (!cancelled && !changedSinceLoad.current) setCount(items.length)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [workspaceId])
+
+  useTeamChatEvents(workspaceId, (event) => {
+    if (event.type !== 'saved.changed') return
+    changedSinceLoad.current = true
+    setCount((n) => Math.max(0, n + (event.saved ? 1 : -1)))
+  })
+
+  return count
+}
+
+// ─── Thread sidebar pins ─────────────────────────────────────────────────────
+
+const EMPTY_PINS: ThreadPinItem[] = []
+const threadPins = createStore<{ workspaceId: string | null; items: ThreadPinItem[] }>({ workspaceId: null, items: EMPTY_PINS })
+const threadPinRoots = createStore<Set<string>>(new Set())
+const threadPinsLoaded = new Set<string>()
+
+function applyThreadPins(workspaceId: string, items: ThreadPinItem[]) {
+  threadPins.set({ workspaceId, items })
+  threadPinRoots.set(new Set(items.map((i) => i.threadRootId)))
+}
+
+function upsertThreadPin(workspaceId: string, pin: ThreadPinItem) {
+  const current = threadPins.get()
+  const items = current.workspaceId === workspaceId ? current.items : []
+  applyThreadPins(workspaceId, [pin, ...items.filter((i) => i.threadRootId !== pin.threadRootId)])
+}
+
+function dropThreadPin(workspaceId: string, threadRootId: string) {
+  const current = threadPins.get()
+  if (current.workspaceId !== workspaceId) return
+  const items = current.items.filter((i) => i.threadRootId !== threadRootId)
+  if (items.length !== current.items.length) applyThreadPins(workspaceId, items)
+}
+
+function patchThreadPin(workspaceId: string, threadRootId: string, patch: Partial<ThreadPinItem>) {
+  const current = threadPins.get()
+  if (current.workspaceId !== workspaceId) return
+  if (!current.items.some((i) => i.threadRootId === threadRootId)) return
+  applyThreadPins(workspaceId, current.items.map((i) => (i.threadRootId === threadRootId ? { ...i, ...patch } : i)))
+}
+
+/**
+ * Keeps the viewer's pinned-thread list current; mount once per workspace view.
+ * A reply in a pinned thread bumps its row from `message.created` (no separate
+ * fan-out), and opening the thread clears it through the inbox read the app
+ * already sends.
+ */
+export function useThreadPinsFeed(workspaceId: string | null | undefined, me: string | null): void {
+  useEffect(() => {
+    if (!workspaceId || threadPinsLoaded.has(workspaceId)) return
+    threadPinsLoaded.add(workspaceId)
+    api.threadPins(workspaceId)
+      .then((items) => applyThreadPins(workspaceId, items))
+      .catch(() => threadPinsLoaded.delete(workspaceId))
+  }, [workspaceId])
+  useTeamChatEvents(workspaceId, (event) => {
+    if (!workspaceId) return
+    if (event.type === 'thread_pin.changed') {
+      if (event.pinned && event.pin) upsertThreadPin(workspaceId, event.pin)
+      else dropThreadPin(workspaceId, event.threadRootId)
+      return
+    }
+    if (event.type === 'message.created' && event.message.threadRootId) {
+      const mine = !!me && event.message.authorUserId === me
+      patchThreadPin(workspaceId, event.message.threadRootId, mine ? {} : { unread: true })
+      return
+    }
+    if (event.type === 'inbox.read' && event.threadRootId) patchThreadPin(workspaceId, event.threadRootId, { unread: false })
+  })
+}
+
+export function useThreadPins(workspaceId: string | null | undefined): ThreadPinItem[] {
+  const snapshot = useSyncExternalStore(threadPins.subscribe, threadPins.get, threadPins.get)
+  return snapshot.workspaceId === workspaceId ? snapshot.items : EMPTY_PINS
+}
+
+export function useIsThreadPinned(threadRootId: string | null | undefined): boolean {
+  return useSyncExternalStore(threadPinRoots.subscribe, () => (threadRootId ? threadPinRoots.get().has(threadRootId) : false), () => false)
+}
+
+/** Pin or unpin a thread to the viewer's sidebar, optimistically. */
+export async function setThreadPinned(
+  messageId: string,
+  threadRootId: string,
+  workspaceId: string,
+  on: boolean,
+): Promise<void> {
+  const roots = new Set(threadPinRoots.get())
+  if (on) roots.add(threadRootId)
+  else roots.delete(threadRootId)
+  threadPinRoots.set(roots)
+  if (!on) dropThreadPin(workspaceId, threadRootId)
+  try {
+    const res = await api.threadPin(messageId, on)
+    if (res.pinned && res.pin) upsertThreadPin(workspaceId, res.pin)
+    else dropThreadPin(workspaceId, res.threadRootId)
+  } catch (err) {
+    const back = new Set(threadPinRoots.get())
+    if (on) back.delete(threadRootId)
+    else back.add(threadRootId)
+    threadPinRoots.set(back)
     throw err
   }
 }

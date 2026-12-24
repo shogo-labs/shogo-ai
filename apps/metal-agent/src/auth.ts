@@ -73,6 +73,7 @@ const KNOWN_PATHS = new Set([
   '/resize',
   '/drain-foreign-members',
   '/members/holders',
+  '/backup-source',
 ])
 
 /**

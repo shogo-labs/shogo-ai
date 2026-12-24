@@ -29,7 +29,7 @@ import { E2E_BOOTSTRAP_HEADER, isE2eBootstrapRequest } from "./lib/e2e-bootstrap
 import { isBlockedEmailDomain } from "./services/signup-risk-scoring"
 import { DEVICE_ID_COOKIE, readDeviceId } from "./services/signup-risk.service"
 import { checkSignupRateLimit, checkVerificationEmailRateLimit } from "./lib/signup-rate-limit"
-import { invalidateSignupTrustHold, getSignupTrustHold } from "./lib/signup-trust"
+import { invalidateSignupTrustHold, getSignupTrustHold, SIGNUP_TRUST_MESSAGES } from "./lib/signup-trust"
 import { getSharedRedis } from "./lib/tunnel-redis"
 
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
@@ -432,6 +432,13 @@ async function sendDeferredSignupOnboarding(userId: string): Promise<void> {
   )
 }
 
+/** OTP password-reset routes the emailOTP plugin mounts; disabled (SEC-37). */
+export const EMAIL_OTP_RESET_PATHS = [
+  "/email-otp/request-password-reset",
+  "/forget-password/email-otp",
+  "/email-otp/reset-password",
+] as const
+
 /**
  * Passwordless email sign-in (SHO-613).
  *
@@ -749,6 +756,11 @@ export const auth = betterAuth({
 
   plugins: [expo(), expoAuthorizationProxyGuard, projectAuthPlugin, signupRateLimitPlugin, deviceIdCookiePlugin, emailOtpPlugin],
 
+  // emailOTP also mounts an OTP password-reset flow. Shogo resets passwords
+  // through the emailed link only; these routes sat outside the SHO-416
+  // per-address limits and let anyone mail codes to any address (SEC-37).
+  disabledPaths: [...EMAIL_OTP_RESET_PATHS],
+
   rateLimit: {
     window: 60,
     max: 1000,
@@ -756,33 +768,27 @@ export const auth = betterAuth({
     // Better Auth's default store is process memory, so every rule below was
     // really "per pod" (8 API pods in prod). Point it at the shared Redis we
     // already run for the tunnel relay. `getSharedRedis()` returns null on
-    // desktop and during a Redis outage, and a null `get` reads as a fresh
-    // window — so these rules fail open while Redis is down. The signup
+    // desktop and during a Redis outage, and `consume` then allows the
+    // request — so these rules fail open while Redis is down. The signup
     // limiter in `lib/signup-rate-limit.ts` keeps its own in-process fallback,
     // so sign-ups stay bounded either way. Deliberately NOT `secondaryStorage`:
     // that would move sessions into Redis too.
     customStorage: {
-      async get(key: string) {
+      // One atomic INCR per request (better-auth >= 1.7 `consume`): no
+      // read-then-write window for concurrent requests to slip through.
+      async consume(key: string, rule: { window: number; max: number }) {
         const redis = getSharedRedis()
-        if (!redis) return null
-        const raw = await redis.get(`auth:rl:${key}`).catch(() => null)
-        if (!raw) return null
+        if (!redis) return { allowed: true, retryAfter: null }
+        const redisKey = `auth:rl:${key}`
         try {
-          return JSON.parse(raw) as { key: string; count: number; lastRequest: number }
+          const count = await redis.incr(redisKey)
+          if (count === 1) await redis.expire(redisKey, Math.max(1, rule.window))
+          if (count <= rule.max) return { allowed: true, retryAfter: null }
+          const ttl = await redis.ttl(redisKey)
+          return { allowed: false, retryAfter: ttl > 0 ? ttl : rule.window }
         } catch {
-          return null
+          return { allowed: true, retryAfter: null }
         }
-      },
-      async set(key: string, value: { key: string; count: number; lastRequest: number }) {
-        const redis = getSharedRedis()
-        if (!redis) return
-        // The limiter re-reads and rewrites the row on every request, so the
-        // TTL only has to outlive the longest configured window (60s default,
-        // 10s for the auth rules). A day is cheap insurance against a stale
-        // row pinning a counter.
-        await redis
-          .set(`auth:rl:${key}`, JSON.stringify(value), 'EX', 86_400)
-          .catch(() => {})
       },
     },
     customRules: {
@@ -840,13 +846,40 @@ export const auth = betterAuth({
               select: { bannedAt: true },
             })
             if (user?.bannedAt) {
+              // The shared code + message (SHO-713): Better Auth needs its own
+              // error class, but the body must match every other ban surface.
               throw new APIError('FORBIDDEN', {
-                code: 'ACCOUNT_SUSPENDED',
-                message: 'Account suspended. Contact support@shogo.ai.',
+                code: 'account_banned',
+                message: SIGNUP_TRUST_MESSAGES.account_banned,
               })
             }
           }
           return { data: session }
+        },
+        /**
+         * Record the network this sign-in came from (SHO-693).
+         *
+         * `sessions.ipAddress` is not enough: signing out deletes the row, and
+         * the trial link check has to see the addresses an account used *after*
+         * signup — the Belarus ring signed each account up from a fresh VPS and
+         * then logged every one of them in from the same two addresses.
+         *
+         * Best-effort by contract: `recordAccountNetworkSighting` swallows its
+         * own failures, and local mode has no trials so it writes nothing.
+         */
+        after: async (session, ctx?: any) => {
+          if (isLocalMode || !session?.userId) return
+          try {
+            const { readSignupRequestInfo } = await import('./services/signup-risk.service')
+            const { recordAccountNetworkSighting } = await import('./services/trial-identity.service')
+            await recordAccountNetworkSighting({
+              userId: session.userId,
+              request: readSignupRequestInfo(ctx?.request?.headers ?? ctx?.headers ?? null),
+              source: 'session',
+            })
+          } catch (err) {
+            console.warn('[trial-identity] session sighting failed; sign-in continues', err)
+          }
         },
       },
     },
@@ -1075,6 +1108,7 @@ export const auth = betterAuth({
             const signupRiskParams = {
               userId: user.id,
               email: user.email,
+              name: user.name,
               provider: signupProviderFromPath(ctx?.path),
               emailVerified: Boolean(user.emailVerified),
               headers: ctx?.request?.headers ?? ctx?.headers ?? null,

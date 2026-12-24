@@ -18,6 +18,7 @@
 
 import { prisma } from '../lib/prisma'
 import { assertNativeChat } from './chat-mode'
+import { agentPeopleDmIds } from './conversation-agent-access'
 import { ConversationError, getWorkspaceRole } from './conversation.service'
 
 const db = prisma as any
@@ -34,12 +35,19 @@ const OPEN_KINDS = ['public', 'activity']
 
 export const fileNotFound = () => new ConversationError(404, 'not_found', 'File not found')
 
-function conversationWhere(principal: FilePrincipal, workspaceId: string): Record<string, unknown> {
+async function conversationWhere(principal: FilePrincipal, workspaceId: string): Promise<Record<string, unknown>> {
   if (principal.kind === 'user') {
     return { workspaceId, OR: [{ kind: { in: OPEN_KINDS } }, { members: { some: { memberType: 'user', userId: principal.userId } } }] }
   }
   const agent = { memberType: 'agent', projectId: principal.projectId }
-  return { workspaceId, archivedAt: null, OR: [{ kind: { in: OPEN_KINDS } }, { members: { some: agent } }] }
+  // A people DM has no agent member: it is readable only once a person tagged
+  // the agent there, so its files are scoped by the grant too (SHO-673).
+  const granted = await agentPeopleDmIds(workspaceId, principal.projectId)
+  return {
+    workspaceId,
+    archivedAt: null,
+    OR: [{ kind: { in: OPEN_KINDS } }, { members: { some: agent } }, ...(granted.length ? [{ id: { in: granted } }] : [])],
+  }
 }
 
 async function isolatedAnywhere(principal: FilePrincipal): Promise<boolean> {
@@ -58,7 +66,7 @@ export async function readableConversationIds(
 ): Promise<string[]> {
   if (principal.kind === 'user' && !(await getWorkspaceRole(workspaceId, principal.userId))) return []
   if (await isolatedAnywhere(principal)) return []
-  const where = conversationWhere(principal, workspaceId)
+  const where = await conversationWhere(principal, workspaceId)
   const rows = await db.conversation.findMany({
     where: opts.conversationId ? { AND: [where, { id: opts.conversationId }] } : where,
     select: { id: true },

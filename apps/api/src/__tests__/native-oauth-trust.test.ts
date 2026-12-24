@@ -69,6 +69,8 @@ describe('expo-authorization-proxy through Better Auth', () => {
     baseURL: 'http://localhost:3000',
     secret: 'test-secret-test-secret-test-secret-0123',
     database: memoryAdapter({ user: [], session: [], account: [], verification: [] }),
+    // @better-auth/expo >= 1.7 only forwards to a configured provider's origin.
+    socialProviders: { google: { clientId: 'test-client', clientSecret: 'test-secret' } },
     plugins: [expo(), expoAuthorizationProxyGuard],
   })
   const proxy = (target: string) =>

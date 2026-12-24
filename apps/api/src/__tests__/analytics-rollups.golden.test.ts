@@ -261,7 +261,7 @@ describe('getUsageSummary', () => {
     expect(out.totals.totalRequests).toBe(3)
     expect(out.totals.totalBilledUsd).toBeCloseTo(1.5, 6)
     expect(out.summaries.length).toBe(2)
-    // `toolCallWhereFor` counts completed calls, so the `status: 'error'` row is
+    // The tool-call count is completed calls only, so the `status: 'error'` row is
     // not in this total (the tool-call page, which classifies failures, sees 10).
     expect(out.totals.totalToolCalls).toBe(9)
   })

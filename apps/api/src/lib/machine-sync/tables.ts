@@ -52,6 +52,7 @@ export const MODEL_TABLE: Readonly<Record<string, string>> = {
   ConversationDocRevision: 'conversation_doc_revisions',
   ConversationDocArchive: 'conversation_doc_archives',
   SavedMessage: 'saved_messages',
+  ThreadSidebarPin: 'thread_sidebar_pins',
   ConversationDraft: 'conversation_drafts',
   ScheduledMessage: 'scheduled_messages',
   ChatReminder: 'chat_reminders',

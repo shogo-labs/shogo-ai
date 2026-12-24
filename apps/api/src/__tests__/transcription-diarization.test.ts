@@ -88,8 +88,8 @@ describe('transcribeCloud', () => {
   test('posts audio to the proxy and maps verbose_json segments', async () => {
     const audio = join(tempDir, 'audio.mp3')
     writeFileSync(audio, 'fake mp3')
-    process.env.AI_PROXY_URL = 'https://proxy.example'
-    process.env.AI_PROXY_TOKEN = 'proxy-token'
+    // The caller's own proxy credential pays; the server's token is never
+    // spent on audio (SHO-725).
     const calls: any[] = []
     globalThis.fetch = (async (url: string, init: any) => {
       calls.push({ url, init })
@@ -104,9 +104,12 @@ describe('transcribeCloud', () => {
       })
     }) as any
 
-    const result = await transcribeCloud(audio, 'en')
+    const result = await transcribeCloud(audio, 'en', {
+      proxyUrl: 'https://proxy.example/api/ai/v1',
+      proxyToken: 'proxy-token',
+    })
 
-    expect(calls[0].url).toBe('https://proxy.example/v1/audio/transcriptions')
+    expect(calls[0].url).toBe('https://proxy.example/api/ai/v1/audio/transcriptions')
     expect(calls[0].init.headers.Authorization).toBe('Bearer proxy-token')
     expect(result).toEqual({
       text: ' hello world ',

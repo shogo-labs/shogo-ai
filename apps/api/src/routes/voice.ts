@@ -84,7 +84,10 @@ import {
 import { resolveVoiceContext, composeVoiceSystemPrompt } from '../lib/voice-context'
 import { resolveShogoTwilioClient, verifyTwilioSignature } from '../lib/twilio'
 import { createLiveWebRtcSession } from '../lib/live-webrtc'
-import type { LiveSessionStart } from '../lib/live-session'
+import { DEFAULT_OPENAI_LIVE_MODEL, type LiveSessionStart } from '../lib/live-session'
+import { createLiveSessionTicket } from '../lib/live-session-ticket'
+import { resolveEzModeVoiceProvider } from '../lib/ez-mode-voice-provider'
+import { DEFAULT_EZ_MODE_GEMINI_MODEL } from '../lib/ez-mode-gemini'
 import {
   getUsdBalance,
   resolvePlanIdForWorkspace,
@@ -136,9 +139,13 @@ const TRANSLATOR_MODEL_ID =
  * proxy's `/ai/anthropic/v1` endpoint and custom OpenAI-compatible models
  * (e.g. Hoshi) through `/ai/v1`, with a direct `ANTHROPIC_API_KEY` local-dev
  * fallback. Returns `null` when no transport is configured.
+ *
+ * `proxy` is the chat session's own project/workspace token, so the translator
+ * turn is metered to the workspace that owns the session instead of spending
+ * the server's token on the caller's messages (SHO-725).
  */
-function resolveTranslatorModel() {
-  return resolveLanguageModel(TRANSLATOR_MODEL_ID)?.model ?? null
+function resolveTranslatorModel(proxy?: { url: string; token: string }) {
+  return resolveLanguageModel(TRANSLATOR_MODEL_ID, proxy ? { proxy } : undefined)?.model ?? null
 }
 
 function resolveElevenLabsClient(): { client: ElevenLabsClient; agentId: string } | { error: string } {
@@ -321,7 +328,16 @@ type ShogoPartsEnvelope =
   | { kind: 'agent-reply' }
 
 type AuthzResult =
-  | { ok: true }
+  | {
+      ok: true
+      /**
+       * Who pays for model calls the session triggers: the owning project when
+       * the session has one, else the session's workspace (see
+       * `resolveChatSessionProject`).
+       */
+      projectId: string | null
+      workspaceId: string
+    }
   | { ok: false; status: 404 | 403; message: string }
 
 /**
@@ -383,7 +399,7 @@ async function authorizeChatSession(
       message: 'Chat session is not accessible to this user',
     }
   }
-  return { ok: true }
+  return { ok: true, projectId: session.project?.id ?? null, workspaceId }
 }
 
 /**
@@ -636,15 +652,16 @@ export function voiceRoutes() {
   /**
    * POST /voice/live/session/:chatSessionId
    *
-   * Browser EZ Mode entry point for GPT-Live WebRTC sessions. The browser
-   * supplies only its SDP offer; the conversation prompt and model are
-   * composed server-side from the authenticated chat session.
+   * Browser EZ Mode entry point for a live voice session. The browser supplies
+   * only its SDP offer (GPT-Live) or nothing at all (Gemini Live); the
+   * conversation prompt and model are composed server-side from the
+   * authenticated chat session.
    *
-   * The session uses client delegation: GPT-Live runs the spoken
+   * The session uses client delegation: the live model runs the spoken
    * conversation only, and the browser answers each delegation through
    * `POST /voice/live/delegate/:chatSessionId`. Responses delegation is not
-   * used because OpenAI runs that backend itself, which limits it to OpenAI
-   * models; client delegation lets the translator run on Auto.
+   * used because the provider runs that backend itself, which limits it to
+   * OpenAI models; client delegation lets the translator run on Auto.
    */
   router.post('/voice/live/session/:chatSessionId', async (c) => {
     const auth = c.get('auth')
@@ -667,18 +684,39 @@ export function voiceRoutes() {
     } catch {
       return c.json({ error: 'Invalid JSON body' }, 400)
     }
-    if (typeof body.sdp !== 'string' || !body.sdp.trim()) {
-      return c.json({ error: 'sdp is required' }, 400)
-    }
 
     const project = await resolveChatSessionProject(chatSessionId)
     if (!project) {
       return c.json({ error: 'Chat session is not accessible to this user' }, 403)
     }
 
+    // Gemini Live is WebSocket-only, and the browser must neither hold a key
+    // nor compose the prompt: hand it a short-lived ticket for the relay, which
+    // builds the setup from this chat session when the socket opens.
+    const { provider } = await resolveEzModeVoiceProvider()
+    if (provider === 'gemini-live') {
+      const model =
+        process.env.SHOGO_EZ_MODE_GEMINI_LIVE_MODEL || DEFAULT_EZ_MODE_GEMINI_MODEL
+      const ticket = createLiveSessionTicket({
+        workspaceId: project.workspaceId,
+        userId: auth.userId,
+        projectId: project.id,
+        chatSessionId,
+        model,
+      })
+      return c.json({
+        transport: 'websocket',
+        url: `/api/ai/v1/live/sessions?ticket=${encodeURIComponent(ticket)}`,
+      })
+    }
+
+    if (typeof body.sdp !== 'string' || !body.sdp.trim()) {
+      return c.json({ error: 'sdp is required' }, 400)
+    }
+
     const contextBlock = await resolveVoiceContextSafe(project.id, c.req.raw.signal)
     const liveSession: LiveSessionStart = {
-      model: process.env.SHOGO_EZ_MODE_LIVE_MODEL || 'gpt-live-1',
+      model: process.env.SHOGO_EZ_MODE_LIVE_MODEL || DEFAULT_OPENAI_LIVE_MODEL,
       instructions: composeVoiceSystemPrompt(TRANSLATOR_LIVE_CONVERSATION_PROMPT, contextBlock),
       audio: {
         // No `format`: WebRTC negotiates media through SDP, and the Live API
@@ -884,7 +922,15 @@ export function voiceRoutes() {
       return c.json({ error: authz.message }, authz.status)
     }
 
-    const model = resolveTranslatorModel()
+    const model = resolveTranslatorModel({
+      url: `${resolveApiBaseUrl()}/api/ai/v1`,
+      token: await generateProxyToken(
+        authz.projectId ?? 'workspace',
+        authz.workspaceId,
+        auth.userId,
+        10 * 60 * 1000,
+      ),
+    })
     if (!model) {
       return c.json(
         {

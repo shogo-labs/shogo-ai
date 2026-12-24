@@ -3,13 +3,18 @@
 export {
   useVoiceConversation,
   useLiveVoiceConversation,
+  isWebSocketLiveSession,
   ShogoVoiceProvider,
   type UseVoiceConversationOptions,
   type UseVoiceConversationResult,
+  type LiveSessionMint,
   type LiveVoiceSessionResponse,
+  type LiveWebSocketSessionResponse,
   type LiveTranscriptTurn,
   type LiveDelegationRequest,
   type UseLiveVoiceConversationOptions,
   type UseLiveVoiceConversationResult,
+  type LivePauseMode,
+  type VoicePauseControls,
   type ShogoVoiceProviderProps,
 } from '@shogo-ai/voice/react/conversation'

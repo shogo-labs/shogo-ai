@@ -67,7 +67,7 @@ export interface PlatformConfig {
   }
 }
 
-export type EzModeVoiceProvider = 'gpt-live' | 'elevenlabs'
+export type EzModeVoiceProvider = 'gpt-live' | 'gemini-live' | 'elevenlabs'
 
 /** Super-admin feature flag overrides. `null` means "use platform default". */
 export interface FeatureFlagOverrides {

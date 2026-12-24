@@ -16,7 +16,7 @@
  * `dist_not_found` — which is the bug, and it fails on the code before the fix.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hono } from 'hono'
@@ -495,3 +495,51 @@ function mountWithStoreForTest(workspaceDir: string, store: any): Hono {
   hono.get('/agent/publish-artifact', (c) => handlePublishArtifact(c, deps))
   return hono
 }
+
+// ---------------------------------------------------------------------------
+// A pack that dies before its `finally` (SHO-551)
+// ---------------------------------------------------------------------------
+
+/**
+ * `/agent/publish-artifact` was the only spooling route that never swept the
+ * spool directory that the seven `/pool/*` routes sweep on the way in, so a pack
+ * killed by an OOM or a guest recycle left a whole build context behind for
+ * good. Nada App's `/data` climbed 4.84 GiB → 17.9 GiB of 20.96 GiB across three
+ * quarantines that way, and every later pack then timed out on a nearly full
+ * disk with nothing in the response naming the disk.
+ *
+ * The sweep has to leave a live pack alone, so it is bounded by the set of
+ * directories this process owns plus a short grace.
+ */
+describe('publish-artifact reclaims a context left by a killed pack', () => {
+  it('deletes an abandoned pack dir before packing again', async () => {
+    const { spoolDir } = await import('../spool')
+    await distFiles('&keep=true')
+
+    const orphan = mkdtempSync(join(spoolDir(), 'shogo-publish-artifact-'))
+    writeFileSync(join(orphan, 'artifact.tar.gz'), Buffer.alloc(4096))
+    // Older than the grace: a context from a previous life is reclaimed, one a
+    // sibling process has just created is not.
+    const old = new Date(Date.now() - 10 * 60_000)
+    utimesSync(join(orphan, 'artifact.tar.gz'), old, old)
+    utimesSync(orphan, old, old)
+    expect(existsSync(orphan)).toBe(true)
+
+    const res = await artifact()
+    expect(res.status).toBe(200)
+    expect(existsSync(orphan)).toBe(false)
+  })
+
+  it('leaves a pack dir inside the grace alone', async () => {
+    const { spoolDir } = await import('../spool')
+    await distFiles('&keep=true')
+
+    const fresh = mkdtempSync(join(spoolDir(), 'shogo-publish-artifact-'))
+    try {
+      expect((await artifact()).status).toBe(200)
+      expect(existsSync(fresh)).toBe(true)
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+})

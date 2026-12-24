@@ -96,6 +96,7 @@ describe('getSanitizedEnv — never inherits a database URL', () => {
     delete process.env.DATABASE_URL
     delete process.env.PROJECTS_DATABASE_URL
     delete process.env.SHOGO_APP_DATABASE_URL
+    delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
   })
 
   // Regression: an agent building a project ran `prisma migrate reset` and,
@@ -123,6 +124,39 @@ describe('getSanitizedEnv — never inherits a database URL', () => {
   test('strips the desktop app DB var (SHOGO_APP_DATABASE_URL)', () => {
     process.env.SHOGO_APP_DATABASE_URL = 'file:/Users/me/Library/Application Support/Shogo/data/shogo.db'
     expect(sandbox.getSanitizedEnv().SHOGO_APP_DATABASE_URL).toBeUndefined()
+  })
+
+  test('strips a host-supplied app DB var (SHOGO_HOSTED_APP_DATABASE_URL)', () => {
+    process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt:pw@pg/odin?schema=app_42'
+    expect(sandbox.getSanitizedEnv().SHOGO_HOSTED_APP_DATABASE_URL).toBeUndefined()
+  })
+})
+
+describe('buildExecEnv — host-supplied App database', () => {
+  afterEach(() => {
+    delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    delete process.env.WORKSPACE_RUNTIME
+    delete process.env.DATABASE_URL
+  })
+
+  // SHO-684 item 3: in a hosted App runtime the agent works against the SAME
+  // database as the App it is building, not the throwaway local sqlite.
+  test('a single-project runtime gets the hosted URL as DATABASE_URL', () => {
+    delete process.env.WORKSPACE_RUNTIME
+    process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt:pw@pg/odin?schema=app_42'
+    const env = sandbox.buildExecEnv('/nonexistent/hosted-app-workspace')
+    expect(env.DATABASE_URL).toBe('postgres://app_rt:pw@pg/odin?schema=app_42')
+    // The raw host credential must never reach the child in raw form.
+    expect(env.SHOGO_HOSTED_APP_DATABASE_URL).toBeUndefined()
+  })
+
+  // A workspace runtime hands each attached project its own connection string
+  // through WORKSPACE_DATABASE_URLS; it must never adopt one shared host DB.
+  test('a workspace runtime ignores the hosted URL', () => {
+    process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt:pw@pg/odin?schema=app_42'
+    process.env.WORKSPACE_RUNTIME = 'true'
+    const env = sandbox.buildExecEnv('/nonexistent/workspace-root')
+    expect(env.DATABASE_URL).toBe('file:/nonexistent/workspace-root/prisma/dev.db')
   })
 })
 

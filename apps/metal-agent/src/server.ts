@@ -44,8 +44,10 @@ import {
   type VmCause,
 } from './pool'
 import { PortForward } from './port-forward'
+import { settleForward, settleForwards } from './forward-lifecycle'
 import { announceRestarting, reportPlacement, startRegistration } from './register'
-import { RequestDrain } from './request-drain'
+import { RequestDrain, restartingResponse } from './request-drain'
+import { StartupGate } from './startup-gate'
 import {
   getRejectedRootfs,
   getRootfsFailed,
@@ -59,6 +61,7 @@ import {
   maybeImageGc,
   restartAgent,
   rollbackRootfs,
+  setPrevRootfsKeepGuard,
   type KeptImageName,
 } from './self-update'
 import { SerialWatcher } from './serial-watcher'
@@ -76,7 +79,11 @@ const fwd = new PortForward()
 // project's assign. The project is no longer resident here, so drop its DNAT
 // forward and tell the control plane now rather than at the next heartbeat.
 pool.onEvicted = (projectId) => {
-  fwd.remove(projectId)
+  // Settle from what the pool says AFTER the eviction: an eviction that raced a
+  // resume leaves the VM assigned, and then its forward must survive (SHO-699).
+  void settleForward(fwd, pool, projectId).catch((err) =>
+    console.error('[metal-agent] eviction forward settle failed:', err?.message ?? err),
+  )
   reportPlacement('suspended', projectId)
 }
 if (fwd.enabled) console.log(`[metal-agent] public port-forward on: ${config.publicHost}:${config.fwdPortBase}-${config.fwdPortBase + config.fwdPortSpan - 1} allow=${config.fwdAllowCidr || 'any'}`)
@@ -110,6 +117,14 @@ async function json(req: Request): Promise<any> {
 }
 
 const authMode: AuthMode = parseAuthMode(process.env.METAL_AUTH_MODE)
+
+/**
+ * Where a discarded copy's unique work may be parked. `/stop {discard:true,
+ * harvestTo}` is the split-brain repair's only write path (SHO-666), so it is
+ * fenced to the quarantine keyspace: a harvest can never overwrite a live
+ * project object, whatever the control plane asks for.
+ */
+const HARVEST_PREFIX = /^quarantine\/[A-Za-z0-9._:@/-]+$/
 
 /**
  * Throttle for the uncredentialed-request log line, keyed by path+reason.
@@ -174,6 +189,23 @@ const DRAIN_TIMEOUT_MS = 10_000
 const DRAIN_OPEN_TIMEOUT_MS = 180_000
 const drain = new RequestDrain()
 
+/**
+ * No placement call is served until `pool.start()` has finished `adopt()`.
+ *
+ * This server starts listening before adoption, and in that window `open()`
+ * cannot see the VMs that survived the restart: on the v2.7.6 deploy an /assign
+ * cold-booted a second VM for Nada App from a 33-minute-old backup while the
+ * real one was adopted and orphaned (SHO-720). The refusal is the drain's own
+ * retryable 503, so the control plane retries into this host instead of placing
+ * the project elsewhere.
+ */
+const startupGate = new StartupGate(() => pool.adoptionComplete)
+
+// The image GC must not free the previous golden rootfs out from under a
+// snapshot that holds the only copy of unsaved work (SHO-720, path 2): that
+// snapshot can only be resumed on the image it was frozen against.
+setPrevRootfsKeepGuard((path) => pool.rootfsReferencedByMarkedSnapshot(path))
+
 /** Routes whose normal duration is minutes, not milliseconds (an open). */
 function isLongControlCall(path: string, method: string): boolean {
   return method === 'POST' && (path === '/assign' || path === '/resume')
@@ -184,6 +216,9 @@ const server = Bun.serve({
   port: config.listenPort,
   fetch(req, srv) {
     const path = new URL(req.url).pathname
+    // Refuse placement calls until adopt() has finished, so nothing can start a
+    // second VM for a key whose first one is about to be adopted (SHO-720).
+    if (startupGate.refuses(path, req.method)) return restartingResponse()
     // Reads stay served while draining, and a guest's hydrate stream must:
     // an /assign still in flight is waiting on it.
     const exempt =
@@ -313,7 +348,7 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
             : await pool.open(runtimeKey, env ?? {}, bind, { cause: vmCause })
         if (r.mode === 'prewarmed') return Response.json(r)
         const url = await fwd.ensure(runtimeKey, r.handle.guestIp)
-        return Response.json(assignResponseBody(r, url))
+        return Response.json(assignResponseBody(r, url, runtimeKey))
       }
 
       if (path === '/gc' && req.method === 'POST') {
@@ -329,7 +364,10 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         const { projectId } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
         const outcome = await pool.suspendOrRetire(projectId)
-        fwd.remove(projectId)
+        // Only free the forward if the VM really stopped: a refusal (SHO-442) and
+        // a concurrent resume both leave it running, and freeing its forward then
+        // is how a live project loses its URL and its port goes to someone else.
+        await settleForward(fwd, pool, projectId)
         return Response.json(stoppedResponse(projectId, outcome))
       }
 
@@ -343,7 +381,15 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         const r = await pool.resume(projectId, env ?? {}, undefined, isVmCause(cause) ? cause : 'user_open')
         if (!r) return Response.json({ error: 'no restorable snapshot (cold miss)' }, { status: 409 })
         const url = await fwd.ensure(projectId, r.assigned.handle.guestIp)
-        return Response.json({ url, source: r.source, readyMs: r.readyMs, suspendReason: r.suspendReason })
+        return Response.json({
+          url,
+          // Echoed so the control plane can drop (and not cache) a URL that
+          // names another runtime (SHO-699).
+          runtimeKey: projectId,
+          source: r.source,
+          readyMs: r.readyMs,
+          suspendReason: r.suspendReason,
+        })
       }
 
       if (path === '/touch' && req.method === 'POST') {
@@ -381,6 +427,15 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         return Response.json({ hostId: config.hostId, holders: await pool.memberHolders(projectId) })
       }
 
+      if (path === '/backup-source' && req.method === 'POST') {
+        const { projectId, publishedTag, environment } = await json(req)
+        if (typeof projectId !== 'string' || !projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        const opts: { publishedTag?: string; environment?: string } = {}
+        if (typeof publishedTag === 'string' && publishedTag) opts.publishedTag = publishedTag
+        if (typeof environment === 'string' && environment) opts.environment = environment
+        return Response.json({ hostId: config.hostId, ...(await pool.backupSourceNow(projectId, opts)) })
+      }
+
       if (path.startsWith('/runtimes/') && path.includes('/members/') && req.method === 'DELETE') {
         const marker = '/members/'
         const markerIndex = path.indexOf(marker)
@@ -403,15 +458,36 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         // "stop" == suspend-to-snapshot: free host RAM but keep the project
         // resumable (parity with Knative scale-to-zero). Idempotent — a project
         // that isn't currently assigned is already stopped.
-        const { projectId } = await json(req)
+        //
+        // `discard: true` is the split-brain repair (SHO-666): stop the VM and
+        // forget it locally, writing NOTHING durable — no snapshot, no state
+        // archive. It refuses (409) when the guest holds git history or writable
+        // state the durable copies do not, unless `harvestTo` names a quarantine
+        // prefix to park that work under first.
+        const { projectId, discard, harvestTo } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        if (discard === true) {
+          if (harvestTo !== undefined && (typeof harvestTo !== 'string' || !HARVEST_PREFIX.test(harvestTo))) {
+            return Response.json(
+              { error: 'harvestTo must be a quarantine/ key — a harvest never writes a live object' },
+              { status: 400 },
+            )
+          }
+          if (await pool.isBusy(projectId)) {
+            return Response.json({ ok: true, busy: true, suspended: false, discarded: false })
+          }
+          const r = await pool.discardCopy(projectId, typeof harvestTo === 'string' ? { harvestTo } : {})
+          if (r.refused) return Response.json({ ok: false, ...r }, { status: 409 })
+          await settleForward(fwd, pool, projectId)
+          return Response.json({ ok: true, suspended: false, ...r })
+        }
         if (!pool.getAssigned(projectId)) return Response.json({ ok: true, alreadyStopped: true, suspended: false })
         // Never suspend a project mid-generation: snapshotting it would kill the
         // active agent message. Report busy so the control plane leaves it in the
         // user's open set and retries the eviction on a later (idle) open.
         if (await pool.isBusy(projectId)) return Response.json({ ok: true, busy: true, suspended: false })
         const outcome = await pool.suspendOrRetire(projectId)
-        fwd.remove(projectId)
+        await settleForward(fwd, pool, projectId)
         return Response.json(stoppedResponse(projectId, outcome))
       }
 
@@ -422,20 +498,47 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         const { projectId } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
         const r = await pool.destroy(projectId)
-        fwd.remove(projectId)
+        await settleForward(fwd, pool, projectId)
         reportPlacement('cold', projectId)
         return Response.json({ ok: true, ...r })
+      }
+
+      if (path === '/data-capture' && req.method === 'POST') {
+        // Host-side writable-state capture from a VM's disks (SHO-710), for a
+        // guest whose own exporter cannot run. Dry run = capture + integrity +
+        // row counts, no upload, so the runbook can compare a VM's database
+        // against the durable archive before anything is written.
+        //
+        // Host-agent HTTP only. Deliberately NOT an agent tool: this reads a
+        // user's database and, on the non-dry path, writes a backup.
+        const { projectId, dryRun } = await json(req)
+        if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
+        const a = pool.getAssigned(projectId)
+        if (!a) return Response.json({ error: 'not assigned on this host' }, { status: 404 })
+        const r = await pool.captureDataFromDisks(a, {
+          reason: dryRun === true ? 'dry-run' : 'manual',
+          dryRun: dryRun === true,
+        })
+        return Response.json(r, { status: r.ok || dryRun === true ? 200 : 500 })
       }
 
       if (path === '/recycle' && req.method === 'POST') {
         // Operator/watchdog restart: back everything up from the live guest,
         // then stop WITHOUT a snapshot so the next open cold-boots clean. An
         // aborted recycle removed nothing and the VM keeps running (409).
-        const { projectId, force, reason, env } = await json(req)
+        //
+        // `acceptStaleDataArchive` names the exact durable archive an operator
+        // accepts as stale — the only way past the retention refusal (SHO-710).
+        const { projectId, force, reason, env, acceptStaleDataArchive } = await json(req)
         if (!projectId) return Response.json({ error: 'projectId required' }, { status: 400 })
-        const r = await pool.recycle(projectId, { force: force === true, reason, env: env ?? {} })
+        const r = await pool.recycle(projectId, {
+          force: force === true,
+          reason,
+          env: env ?? {},
+          ...(typeof acceptStaleDataArchive === 'string' ? { acceptStaleDataArchive } : {}),
+        })
         if (!r.aborted) {
-          fwd.remove(projectId)
+          await settleForward(fwd, pool, projectId)
           reportPlacement('cold', projectId)
         }
         return Response.json({ ok: !r.aborted, ...r }, { status: r.aborted ? 409 : 200 })
@@ -468,7 +571,11 @@ async function handle(req: Request, srv: PeerLookup): Promise<Response> {
         })
         return Response.json({
           ok: true,
-          applied: { alwaysOn: applied.alwaysOn ?? !!alwaysOn, disk: applied.disk },
+          applied: {
+            alwaysOn: applied.alwaysOn ?? !!alwaysOn,
+            disk: applied.disk,
+            ...(applied.diskError ? { diskError: applied.diskError } : {}),
+          },
           live: applied.applied,
         })
       }
@@ -525,7 +632,26 @@ pool.start().then(
       (err) => console.error('[metal-agent] promoted-snapshot push failed:', err?.message ?? err),
     )
   },
-  (err) => console.error('[metal-agent] pool warmup failed:', err?.message ?? err),
+  (err) => {
+    // Adoption did not finish, so this host does NOT know which microVMs are
+    // running. It keeps refusing every placement call (503 x-metal-restarting)
+    // rather than let an /assign cold-boot a second VM over one of them — but
+    // staying up in that state is worse than going down: it keeps heartbeating
+    // as a healthy host that will never take work, so projects are parked on it
+    // forever. Exit instead and let the supervisor start us again with a fresh
+    // adopt() (the live registry is what makes that restart safe).
+    if (!pool.adoptionComplete) {
+      console.error(
+        '[metal-agent] pool warmup failed before this host finished adopting its live VMs — exiting so the ' +
+          'supervisor restarts us and adopt() runs again:',
+        err?.message ?? err,
+      )
+      process.exit(1)
+    }
+    // Adoption DID finish; this was only the warm-pool fill, which is not worth
+    // taking a working host down for.
+    console.error('[metal-agent] warm-pool fill failed after adoption:', err?.message ?? err)
+  },
 )
 
 // Announce this host to the control plane over the mesh (no-op if unconfigured).
@@ -574,9 +700,9 @@ if (config.idleSuspendMs > 0) {
     // project is gone from here so it re-places / cold-boots on the next open.
     pool
       .reapDeadAssigned()
-      .then((deadIds) => {
+      .then(async (deadIds) => {
+        await settleForwards(fwd, pool, deadIds)
         for (const id of deadIds) {
-          fwd.remove(id)
           reportPlacement('cold', id)
         }
         if (deadIds.length) console.log(`[metal-agent] reaped dead assigned VM(s): ${deadIds.join(', ')}`)
@@ -586,9 +712,9 @@ if (config.idleSuspendMs > 0) {
       // After the poll (fresh health), before the reaper: a runtime recycled
       // here is gone, so the reaper must not also try to suspend it.
       .then(() => pool.autoRecycleUnhealthy())
-      .then((ids) => {
+      .then(async (ids) => {
+        await settleForwards(fwd, pool, ids)
         for (const id of ids) {
-          fwd.remove(id)
           reportPlacement('cold', id)
         }
         if (ids.length) console.log(`[metal-agent] watchdog recycled: ${ids.join(', ')}`)
@@ -616,13 +742,13 @@ if (config.idleSuspendMs > 0) {
         const retired: string[] = []
         return pool.reapIdle(w.idleMs, { tier: w.tier, retired }).then((ids) => ({ ids, retired }))
       })
-      .then(({ ids, retired }) => {
+      .then(async ({ ids, retired }) => {
+        await settleForwards(fwd, pool, ids)
         for (const id of ids) {
-          fwd.remove(id)
           reportPlacement('suspended', id)
         }
+        await settleForwards(fwd, pool, retired)
         for (const id of retired) {
-          fwd.remove(id)
           reportPlacement('cold', id, { refresh: 'stale-rootfs' })
         }
         if (ids.length) console.log(`[metal-agent] idle-suspended: ${ids.join(', ')}`)
@@ -638,13 +764,13 @@ if (config.idleSuspendMs > 0) {
       })
       .catch((err) => console.error('[metal-agent] headroom eviction error:', err?.message ?? err))
       .then(() => pool.rotateStale())
-      .then(({ retired, alwaysOn }) => {
+      .then(async ({ retired, alwaysOn }) => {
+        await settleForwards(fwd, pool, retired)
         for (const id of retired) {
-          fwd.remove(id)
           reportPlacement('cold', id, { refresh: 'stale-rootfs' })
         }
+        await settleForwards(fwd, pool, alwaysOn)
         for (const id of alwaysOn) {
-          fwd.remove(id)
           reportPlacement('cold', id, { refresh: 'stale-rootfs-always-on' })
         }
         const all = [...retired, ...alwaysOn]
@@ -658,6 +784,39 @@ if (config.idleSuspendMs > 0) {
       }),
   )
 }
+
+// Forward reconcile (SHO-699). The steady-state invariant of the public data
+// path is "every assigned VM has exactly one forward, no two forwards share a
+// port, no forward points at a guest that is gone". Every stop path now settles
+// its own forward, but a host that restarts, adopts, or loses a VM mid-pass can
+// still drift, so the invariant is also checked on a timer — independently of
+// the idle reaper, which is disabled on density-soak hosts.
+let fwdReconciler: GuardedInterval | null = null
+if (fwd.enabled) {
+  fwdReconciler = guardedInterval(
+    'forward reconcile',
+    Math.max(30_000, config.reapIntervalMs),
+    () =>
+      Promise.resolve().then(() => {
+        const r = fwd.reconcile(pool.assignedGuestIps(), { liveGuestIps: pool.runningGuestIps() })
+        if (r.removed || r.installed || r.duplicated) {
+          metrics.inc('metal_fwd_reconcile_repairs_total', r.removed + r.installed + r.duplicated)
+        }
+      }),
+  )
+}
+
+// Stale-backup alert (SHO-720). A running VM whose source/member/data has not
+// reached the durable store for longer than METAL_BACKUP_STALE_MS publishes
+// `metal_backup_stale_seconds{project=…}` and logs one error per window — the
+// signal that was missing while Nada App spent 33 minutes failing every export
+// and then lost the work to a deploy. Runs on its own timer so it fires exactly
+// when the backup path is NOT running, whatever the reaper is configured to do.
+const backupStaleness = guardedInterval(
+  'backup staleness',
+  Math.max(60_000, config.reapIntervalMs),
+  () => Promise.resolve().then(() => void pool.reportBackupStaleness()),
+)
 
 // Idle-VM reclaim on a host with no reaper (SHO-534). The reclaim pass is
 // normally the step just before `reapIdle` in the tick above, because it needs a

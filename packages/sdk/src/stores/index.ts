@@ -6,4 +6,4 @@
  * MobX stores with optimistic updates for CRUD operations.
  */
 
-export { OptimisticStore, type OptimisticStoreConfig, type StoreState } from './optimistic-store.js'
+export { OptimisticStore, type OptimisticStoreConfig, type StoreState, type StoreId } from './optimistic-store.js'

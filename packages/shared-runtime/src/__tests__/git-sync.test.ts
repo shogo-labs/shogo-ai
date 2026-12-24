@@ -18,7 +18,10 @@
  *   - `flushAndShutdown` resolves within `timeoutMs` even on failure
  */
 
-import { describe, test, expect, beforeEach, mock } from 'bun:test'
+import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { GitWorkspaceSync, type SpawnGitFn } from '../git-sync'
 
 // ---------------------------------------------------------------------------
@@ -83,16 +86,28 @@ function wait(ms: number) {
 let fake: ReturnType<typeof makeSpawnFake>
 let onDegrade: ReturnType<typeof mock>
 let onRecovered: ReturnType<typeof mock>
+/**
+ * The workspace root. It is a git repo — a root with no `.git` is skipped
+ * outright now (nothing there to commit), so a fixture that models argv
+ * construction has to look like the real thing.
+ */
+let ws: string
 
 beforeEach(() => {
   fake = makeSpawnFake()
   onDegrade = mock(() => { })
   onRecovered = mock(() => { })
+  ws = mkdtempSync(join(tmpdir(), 'git-sync-ws-'))
+  mkdirSync(join(ws, '.git'), { recursive: true })
+})
+
+afterEach(() => {
+  rmSync(ws, { recursive: true, force: true })
 })
 
 function mkSync(overrides: { degradeAfter?: number; debounceMs?: number } = {}) {
   return new GitWorkspaceSync({
-    workspaceDir: '/tmp/ws-test',
+    workspaceDir: ws,
     cloudApiUrl: 'http://api.test:8002',
     runtimeAuthSecret: 's3cr3t',
     projectId: 'proj-1',
@@ -207,6 +222,61 @@ describe('argv construction', () => {
 })
 
 // ---------------------------------------------------------------------------
+// A root that is not a git repo at all
+// ---------------------------------------------------------------------------
+
+/**
+ * `checkpoint commit failed (500): git add exited 128: fatal: not a git
+ * repository` — 252 rows in 24 h on exactly two roots (`published:…`,
+ * `ws:proj:…`) that are not repos by design.
+ *
+ * `prepareCheckpointRepo` already answers 0 for a non-repo, and then the
+ * committer staged into it anyway. There is nothing to commit in such a root and
+ * therefore nothing to lose by saying so; the `repo` step that follows a recycle
+ * still fails loudly if the source cannot be backed up, so this is not silent
+ * data loss.
+ */
+describe('a workspace root that is not a git repo', () => {
+  test('checkpoint reports skipped no-repo and never stages', async () => {
+    const bare = mkdtempSync(join(tmpdir(), 'git-sync-norepo-'))
+    const logs: string[] = []
+    try {
+      const sync = new GitWorkspaceSync({
+        workspaceDir: bare,
+        cloudApiUrl: 'http://api.test:8002',
+        runtimeAuthSecret: 's3cr3t',
+        projectId: 'proj-bare',
+        debounceMs: 5,
+        spawnGit: fake.spawn,
+        logger: { log: (m: string) => void logs.push(m), warn: () => { }, error: () => { } },
+      })
+
+      expect(await sync.checkpoint()).toEqual({ committed: false, sha: '', files: 0, skipped: 'no-repo' })
+
+      // The whole point: `git add` is what exited 128.
+      expect(fake.calls.find((c) => c.args.includes('add'))).toBeUndefined()
+      expect(fake.calls.find((c) => c.args.includes('commit'))).toBeUndefined()
+      // Said once, so an operator can tell "nothing to do" from "backup failed".
+      expect(logs.join('\n')).toContain('not a git repository; nothing to commit')
+    } finally {
+      rmSync(bare, { recursive: true, force: true })
+    }
+  })
+
+  test('a root WITH .git stages and commits exactly as before', async () => {
+    const sync = mkSync()
+    fake.queueResponse('add', { exitCode: 0 })
+    fake.queueResponse('diff', { exitCode: 1 })
+    fake.queueResponse('diff', { exitCode: 0, stdout: 'a.txt\nb.txt\n' })
+    fake.queueResponse('commit', { exitCode: 0 })
+    fake.queueResponse('rev-parse', { exitCode: 0, stdout: 'abc123\n' })
+
+    expect(await sync.checkpoint()).toEqual({ committed: true, sha: 'abc123', files: 2 })
+    expect(fake.calls.find((c) => c.args.includes('add'))).toBeDefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
 // localOnly (pod-owned git_only): commit locally + afterCommit, no push
 // ---------------------------------------------------------------------------
 
@@ -215,7 +285,7 @@ function mkLocalSync(
   overrides: { degradeAfter?: number; debounceMs?: number } = {},
 ) {
   return new GitWorkspaceSync({
-    workspaceDir: '/tmp/ws-local',
+    workspaceDir: ws,
     cloudApiUrl: 'http://api.test:8002',
     runtimeAuthSecret: 's3cr3t',
     projectId: 'proj-local',
@@ -625,9 +695,6 @@ describe('createGitSyncFromEnv', () => {
 // defaultSpawnGit (real spawn against a tmp git repo)
 // ---------------------------------------------------------------------------
 
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 describe('defaultSpawnGit (real `git` via child_process)', () => {

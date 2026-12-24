@@ -3,13 +3,24 @@
 /**
  * Free-account candidate selection for the daily abuse check.
  *
- * "Free" means: no active/trialing/past_due subscription on any workspace
- * the user is a member of, no unexpired workspace_grant, role = user, not
- * banned, and not an internal email (shogo.ai / getodin.ai / super_admin).
+ * "Free" means: no *paying* subscription (a subscription with `firstPaidAt`
+ * set, in `active` or `past_due`) on any workspace the user is a member of, no
+ * unexpired workspace_grant, role = user, not banned, and not an internal
+ * email (shogo.ai / getodin.ai / super_admin).
+ *
+ * A trialing subscription, and a `past_due` one that has never paid, are free
+ * accounts (SHO-693): the Nov 2026 farm ran nine trials, and skipping anyone
+ * with a `trialing` subscription was exactly how its accounts stayed invisible.
  */
 
 import { Prisma } from '../../generated/prisma-pg/client'
-import { ABUSE_CANDIDATE_CAP, ABUSE_JUDGE_MAX_TURNS, ABUSE_JUDGE_WINDOW_DAYS } from '../../config/abuse-config'
+import {
+  ABUSE_CANDIDATE_CAP,
+  ABUSE_JUDGE_ASSISTANT_TAIL,
+  ABUSE_JUDGE_MAX_TURNS,
+  ABUSE_JUDGE_USER_TEXT_CHARS,
+  ABUSE_JUDGE_WINDOW_DAYS,
+} from '../../config/abuse-config'
 import { redactSecrets } from '../../lib/redact-secrets'
 
 /** Keyword weights used in the pre-filter score. */
@@ -23,6 +34,36 @@ const KEYWORD_WEIGHTS: Array<{ pattern: RegExp; weight: number; category: string
   // license circumvention × 2
   { pattern: /\b(crack|keygen|serial\s+key|license\s+bypass|activation\s+bypass|patch\s+exe|qoderbox|koderbox)\b/i, weight: 2, category: 'license_circumvention' },
 ]
+
+/**
+ * SQL for "this subscription is paying": the card has actually been charged
+ * (`firstPaidAt` set) and the subscription is live. A trialing subscription
+ * and a `past_due` one that never converted are free accounts (SHO-693), so the
+ * candidate query, the cluster query and `hasPayingSubscription` all use this
+ * one condition and cannot drift.
+ */
+export const PAYING_SUBSCRIPTION_SQL = Prisma.sql`s."firstPaidAt" IS NOT NULL AND s.status IN ('active', 'past_due')`
+
+/**
+ * Whether this user holds a *paying* subscription — one the card has actually
+ * been charged for (`firstPaidAt` set) and that is still live.
+ *
+ * A trialing subscription and a `past_due` one that never converted are free
+ * accounts (SHO-693). The rule lives here, next to the candidate SQL that
+ * applies the same condition, so the grouping query and the per-candidate
+ * decision can never disagree.
+ */
+export async function hasPayingSubscription(db: any, userId: string): Promise<boolean> {
+  const sub = await db.subscription.findFirst({
+    where: {
+      status: { in: ['active', 'past_due'] },
+      firstPaidAt: { not: null },
+      workspace: { members: { some: { userId } } },
+    },
+    select: { id: true },
+  })
+  return !!sub
+}
 
 export interface CandidateTurn {
   id: string
@@ -90,8 +131,8 @@ export async function gatherCandidates(
       pt."id",
       pt."source",
       pt."firstAt" as "createdAt",
-      LEFT(pt."userText", 2000) as "userText",
-      RIGHT(pt."assistantText", 1500) as "assistantText"
+      LEFT(pt."userText", ${ABUSE_JUDGE_USER_TEXT_CHARS}) as "userText",
+      RIGHT(pt."assistantText", ${ABUSE_JUDGE_ASSISTANT_TAIL}) as "assistantText"
     FROM proxy_turns pt
     JOIN users u ON u.id = pt."userId"
     WHERE
@@ -105,7 +146,7 @@ export async function gatherCandidates(
         SELECT 1 FROM members m
         JOIN subscriptions s ON s."workspaceId" = m."workspaceId"
         WHERE m."userId" = pt."userId"
-          AND s.status IN ('active','trialing','past_due')
+          AND ${PAYING_SUBSCRIPTION_SQL}
       )
       AND NOT EXISTS (
         SELECT 1 FROM workspace_grants wg
@@ -237,8 +278,8 @@ export async function gatherCandidates(
       pt."id",
       pt."source",
       pt."firstAt" as "createdAt",
-      LEFT(pt."userText", 2000) as "userText",
-      RIGHT(pt."assistantText", 1500) as "assistantText"
+      LEFT(pt."userText", ${ABUSE_JUDGE_USER_TEXT_CHARS}) as "userText",
+      RIGHT(pt."assistantText", ${ABUSE_JUDGE_ASSISTANT_TAIL}) as "assistantText"
     FROM (
       SELECT *,
         ROW_NUMBER() OVER (PARTITION BY "userId" ORDER BY "firstAt" DESC) as rn

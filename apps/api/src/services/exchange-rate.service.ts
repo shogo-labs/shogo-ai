@@ -76,8 +76,11 @@ function targetCodes(): string[] {
 }
 
 /**
- * One quote converting every target currency INTO usd; `base_rate` is USD per
- * unit of the currency (excluding Stripe's FX fee), so USD -> X is 1/base_rate.
+ * One quote converting every target currency INTO usd. `exchange_rate` is USD
+ * per unit of the currency **including Stripe's FX fee** — that is the rate
+ * Adaptive Pricing presents at, so USD -> X is 1/exchange_rate. `base_rate`
+ * excludes the fee and is only a fallback: it made every displayed local price
+ * cheaper than the one Checkout charges (SHO-709).
  */
 async function fetchStripeFxRates(secretKey: string, codes: string[]): Promise<Record<string, number>> {
   const body = new URLSearchParams({ to_currency: 'usd', lock_duration: 'none' })
@@ -99,7 +102,7 @@ async function fetchStripeFxRates(secretKey: string, codes: string[]): Promise<R
   const rates: Record<string, number> = {}
   for (const code of codes) {
     const quote = json?.rates?.[code.toLowerCase()]
-    const usdPerUnit = quote?.rate_details?.base_rate ?? quote?.exchange_rate
+    const usdPerUnit = quote?.exchange_rate ?? quote?.rate_details?.base_rate
     if (typeof usdPerUnit === 'number' && usdPerUnit > 0) rates[code] = 1 / usdPerUnit
   }
   return rates

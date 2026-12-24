@@ -22,6 +22,17 @@ import { join } from 'node:path'
 export const MOVE_IGNORE_FILE = '.shogoignore'
 
 /**
+ * `.git/` is excluded by default: a folder-linked checkout re-clones from its
+ * remote at the target, and copying a repository's object store is the slowest
+ * possible way to move code.
+ *
+ * A **managed** project has no remote to re-clone from, so its history and
+ * checkpoints exist only in this directory — `moveIgnoreRules(..., { keepGit:
+ * true })` lets them travel (SHO-695).
+ */
+export const GIT_DIR_RULE = '.git/'
+
+/**
  * Skips applied to every move, in every direction.
  *
  * `out/`, `dist/`, `.tmp/` and `.shogo/logs/` are build output and logs: the
@@ -30,7 +41,7 @@ export const MOVE_IGNORE_FILE = '.shogoignore'
  */
 export const DEFAULT_MOVE_IGNORE_RULES: readonly string[] = Object.freeze([
   'node_modules/',
-  '.git/',
+  GIT_DIR_RULE,
   '.cache/',
   '.next/',
   '.turbo/',
@@ -113,8 +124,14 @@ export function compileIgnoreRules(lines: readonly string[]): IgnoreRule[] {
 }
 
 /** The default rules plus a project's own `.shogoignore`, in that order. */
-export function moveIgnoreRules(projectDir?: string | null): IgnoreRule[] {
-  const lines: string[] = [...DEFAULT_MOVE_IGNORE_RULES]
+export function moveIgnoreRules(
+  projectDir?: string | null,
+  options: { keepGit?: boolean } = {},
+): IgnoreRule[] {
+  const defaults = options.keepGit
+    ? DEFAULT_MOVE_IGNORE_RULES.filter((rule) => rule !== GIT_DIR_RULE)
+    : DEFAULT_MOVE_IGNORE_RULES
+  const lines: string[] = [...defaults]
   if (projectDir) {
     const path = join(projectDir, MOVE_IGNORE_FILE)
     if (existsSync(path)) {

@@ -129,6 +129,36 @@ export interface BaseVoiceConversationOptions {
   dynamicVariables?: Record<string, unknown> | null
 }
 
+/**
+ * What a provider can actually do while a session is paused, and therefore what
+ * it costs:
+ *
+ * - `'standby'` — GPT-Live minted with `wake_policy: { type: 'speech' }` and an
+ *   `idle_timeout_s`: the session stops processing after that many seconds of
+ *   silence and bills at the standby rate until speech wakes it again.
+ * - `'silent'` — Gemini Live (nothing is sent while paused, and it bills by
+ *   token), or a GPT-Live session minted without a wake policy. The session is
+ *   silenced but keeps billing at the active rate.
+ * - `'mute-only'` — ElevenLabs, which has no pause: the microphone is muted and
+ *   output is turned down, and the session bills per connected minute.
+ */
+export type LivePauseMode = 'standby' | 'silent' | 'mute-only'
+
+/** Pause controls shared by every voice hook. */
+export interface VoicePauseControls {
+  /**
+   * Stop the model hearing the user and stop playback without ending the
+   * session. `resume()` continues the same session with its history.
+   */
+  pause: () => void
+  /** Undo `pause()`, restoring the mute state from before it. */
+  resume: () => void
+  /** Whether `pause()` is in effect. */
+  isPaused: boolean
+  /** What pausing does on this provider — see {@link LivePauseMode}. */
+  pauseMode: LivePauseMode
+}
+
 export interface BaseVoiceConversationResult {
   /**
    * Begin a new session. Requests microphone permission and fetches a

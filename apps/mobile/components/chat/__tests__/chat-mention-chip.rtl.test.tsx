@@ -36,6 +36,7 @@ mock.module("expo-router", () => ({ useRouter: () => ({ push }) }))
 // `$fetch` for title lookups, which these tests supply directly.
 mock.module("../../../lib/auth-client", () => ({
   authClient: { $fetch: async () => ({ data: { chats: [] } }) },
+  nativeSessionCookie: () => null,
 }))
 
 const projectCollection = { clear: mock(() => {}), loadAll: mock(async () => {}) }

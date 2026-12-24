@@ -27,7 +27,10 @@ installAgentFetchMock(async (input) => {
   return respond(uri)
 })
 
-mock.module("../../lib/auth-client", () => ({ authClient: { getCookie: () => null } }))
+mock.module("../../lib/auth-client", () => ({
+  authClient: { getCookie: () => null },
+  nativeSessionCookie: () => null,
+}))
 mock.module("../ChatContext", () => ({
   useChatContextSafe: () => ({ agentUrl: AGENT_URL }),
 }))

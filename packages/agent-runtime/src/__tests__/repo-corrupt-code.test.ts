@@ -30,7 +30,7 @@ describe('lfsPushFailureBody (SHO-584)', () => {
   })
 
   test('a transient push failure keeps lfs-push-failed so the host retries it', () => {
-    for (const reason of ['timeout', 'network', 'missing-objects', 'presign', 'auth', 'other'] as const) {
+    for (const reason of ['timeout', 'network', 'missing-objects', 'presign', 'auth', 'gone', 'other'] as const) {
       const body = lfsPushFailureBody(new LfsPushError('push failed', reason))
       expect(body.code).toBe('lfs-push-failed')
       expect(body.reason).toBe(reason)

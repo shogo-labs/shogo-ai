@@ -4,8 +4,8 @@
  * SHO-311 acceptance 5 — a member-scoped usage summary counts only that
  * member's tool calls.
  *
- * `getUsageSummary({ userId })` reaches its tool-call total through
- * `toolCallWhereFor`, which spread the *workspace/project* session scope but
+ * `getUsageSummary({ userId })` reaches its tool-call total through the shared
+ * tool-call count, which spread the *workspace/project* session scope but
  * dropped `scope.userId`. Every `/me/analytics/usage-summary` response (and the
  * per-member workspace tab) therefore reported the whole workspace's tool-call
  * count to the person looking at their own page.

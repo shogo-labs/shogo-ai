@@ -164,12 +164,14 @@ RUN --mount=type=cache,target=/home/appuser/.bun/install/cache,uid=1001,gid=1001
 #   lib/{meta-capi,checkout-conversions,signup-attribution}.ts
 #                                                  -> src/lib/conversion-events.ts
 #   lib/signup-intent.ts                           -> src/signup-intent.ts
+#   lib/signup-attribution.ts                      -> src/funnel-attribution.ts
 # Copied AFTER the install, owned by appuser: the implicit parent dirs of an
 # earlier COPY would be root-owned and `bun install` (running as appuser) could
 # not link into them.
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/buddy-look.ts ./packages/shared-app/src/buddy-look.ts
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/buddy-assets.ts ./packages/shared-app/src/buddy-assets.ts
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/signup-intent.ts ./packages/shared-app/src/signup-intent.ts
+COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/funnel-attribution.ts ./packages/shared-app/src/funnel-attribution.ts
 COPY --from=workspace --chown=appuser:appgroup /app/packages/shared-app/src/lib/conversion-events.ts ./packages/shared-app/src/lib/conversion-events.ts
 
 ARG BUILD_HASH=dev

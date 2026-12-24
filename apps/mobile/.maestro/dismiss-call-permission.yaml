@@ -1,0 +1,22 @@
+# The call-screen permission dialog ("Allow Shogo to manage calls") is a
+# one-shot Android system prompt that shows up a few seconds after a session
+# exists — after sign-in, and again after a cold relaunch if it was never
+# answered. While it is up, uiautomator reports every node of the app itself as
+# invisible, so a wait on `home-composer-input` times out against a home screen
+# that has in fact finished loading (run 49276767585).
+#
+# It is not deterministic enough to sit behind a single `when: visible` check —
+# home renders first and the dialog arrives a moment later — so this polls with
+# an optional tap. On iOS, and once the prompt has been answered, every tap here
+# is a no-op.
+appId: ${APP_ID}
+name: dismiss-call-permission
+---
+- repeat:
+    times: 6
+    commands:
+      - tapOn:
+          text: "NOT NOW"
+          optional: true
+      - waitForAnimationToEnd:
+          timeout: 2500

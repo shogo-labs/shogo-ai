@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { useState, useEffect } from 'react'
 import { Platform } from 'react-native'
-import { PlatformApi } from '@shogo-ai/sdk'
+import { PlatformApi, type EzModeVoiceProvider } from '@shogo-ai/sdk'
 import { createHttpClient } from './api'
 import { isActiveWorkspaceCloud } from './workspace-route'
 
@@ -19,7 +19,7 @@ export interface PlatformConfig {
     publishing: boolean
     marketplace: boolean
     ezMode: boolean
-    ezModeVoiceProvider: 'gpt-live' | 'elevenlabs'
+    ezModeVoiceProvider: EzModeVoiceProvider
     phoneChannel: boolean
     /** Companion-shell rollout kill switch — see the API's `/api/config` handler. */
     personalShell: boolean

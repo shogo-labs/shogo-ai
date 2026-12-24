@@ -23,6 +23,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { deriveMoveId } from '../services/workspace-move/ids'
+import { INSTANCE_SIZES } from '../config/instance-sizes'
 
 const API_DIR = resolve(import.meta.dir, '../..')
 const SERVER = join(import.meta.dir, 'helpers/workspace-move-two-process-server.ts')
@@ -242,6 +243,138 @@ test(
       (dir: any) => dir.dir === deriveMoveId(upStarted.json.move.id, desktopProjectIds[0]),
     )
     expectSameFiles('desktop→cloud first project', pushedDir?.files ?? [], expectedByProject.get(firstSourceProject) ?? [])
+  },
+  { timeout: 300_000 },
+)
+
+/**
+ * SHO-695: the move Russell actually makes — *Move → An existing workspace →
+ * Shogo AI* — with the credential the cloud really sees.
+ *
+ * Every earlier suite drove this with a **session** principal (or a stubbed HTTP
+ * answer) and an empty target, which is why three cards shipped a picker that
+ * listed 21 cloud workspaces no move could enter: the desktop's device key was
+ * minted in workspace A, and `computeAccess` pinned every apiKey to it, so
+ * `/targets/describe` and every `/receive/*` call answered 403 `workspace:move`.
+ * The target also held 4.76 GiB on a 1 GiB tier, so the old "allowance is a cap"
+ * rule refused it even once the 403 was gone.
+ *
+ * This runs both ends as real processes: the desktop signed in with a device key
+ * from A, the cloud where that user owns B (already past its allowance, able to
+ * pay the overage), and a managed project whose repo exists only on the desktop.
+ */
+test(
+  'a desktop device key lands a managed project in an existing cloud workspace, overage and history included',
+  async () => {
+    const cloudRoot = mkdtempSync(join(tmpdir(), 'move-existing-cloud-'))
+    const desktopRoot = mkdtempSync(join(tmpdir(), 'move-existing-desktop-'))
+    roots.push(cloudRoot, desktopRoot)
+    const cloudDirs = { data: join(cloudRoot, 'data'), files: join(cloudRoot, 'files') }
+    const desktopDirs = { data: join(desktopRoot, 'data'), files: join(desktopRoot, 'files') }
+    mkdirSync(cloudDirs.data, { recursive: true })
+    mkdirSync(desktopDirs.data, { recursive: true })
+
+    // The cloud: a real cloud branch (no local mode), and the desktop's device
+    // key minted in `ws-sho695-keyhome` — the exact shape production sees.
+    const cloud = await startServer({
+      QA_DATA_DIR: cloudDirs.data,
+      QA_FILES_DIR: cloudDirs.files,
+      QA_SURFACE: 'cloud',
+      QA_PRINCIPAL: 'device',
+      QA_KEY_WORKSPACE: 'ws-sho695-keyhome',
+      STORAGE_BILLING_MODE: 'enforce',
+    })
+    const keyHome = await call(cloud.port, '/__qa/seed-remote', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId: 'ws-sho695-keyhome' }),
+    })
+    expect(keyHome.status).toBe(200)
+    // The destination: owned by the same user, 4.76 GiB on a 1 GiB tier, and
+    // able to pay the overage (a fresh usage window).
+    const seededTarget = await call(cloud.port, '/__qa/seed-target', { method: 'POST', body: '{}' })
+    expect(seededTarget.status).toBe(200)
+    const targetWorkspaceId = seededTarget.json.workspaceId as string
+
+    const desktopPort = await freePort()
+    const desktop = await startServer({
+      QA_DATA_DIR: desktopDirs.data,
+      QA_FILES_DIR: desktopDirs.files,
+      QA_PORT: String(desktopPort),
+      SHOGO_API_URL: `http://127.0.0.1:${desktopPort}`,
+      SHOGO_CLOUD_URL: `http://127.0.0.1:${cloud.port}`,
+      SHOGO_API_KEY: API_KEY,
+    })
+    const seeded = await call(desktop.port, '/__qa/seed', { method: 'POST', body: JSON.stringify({ git: true }) })
+    expect(seeded.status).toBe(200)
+    const { workspaceId } = seeded.json as { workspaceId: string }
+
+    const selection = { mode: 'selected', conversationIds: [], projectIds: ['p-246-reel'] }
+    const planned = await call(desktop.port, '/api/workspace-moves/plan', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, direction: 'desktop_to_cloud', selection, targetWorkspaceId }),
+    })
+    expect(planned.status).toBe(200)
+    const plan = planned.json.plan
+    // §B: the allowance is a bill, not a wall — the plan is startable and says
+    // what the overage costs.
+    expect(plan.quota.ok).toBe(true)
+    expect(plan.quota.limitBytes).toBeNull()
+    expect(plan.quota.allowanceBytes).toBe(INSTANCE_SIZES.micro.storageLimitBytes)
+    expect(plan.quota.overageBytes).toBeGreaterThan(0)
+    expect(plan.warnings.join(' ')).toMatch(/billed as storage/i)
+    // §C: the managed project's repo is part of the move.
+    expect(plan.projects[0].history).toEqual({ commits: 3, travels: true })
+
+    const started = await call(desktop.port, '/api/workspace-moves', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, direction: 'desktop_to_cloud', selection, targetWorkspaceId }),
+    })
+    expect(started.status).toBe(201)
+    const move = await waitForMove(desktop.port, started.json.move.id)
+    expect(move.status).toBe('done')
+    expect(move.targetWorkspaceId).toBe(targetWorkspaceId)
+
+    // The bytes are where the cloud runtime reads them, and `git log` there
+    // shows all three commits — the only proof that history travelled.
+    const derived = deriveMoveId(started.json.move.id, 'p-246-reel')
+    const log = await call(cloud.port, `/__qa/git-log?projectId=${derived}&workspaceId=${targetWorkspaceId}`)
+    expect(log.status).toBe(200)
+    expect(log.json.commits.length).toBe(3)
+    expect(log.json.files).toBeGreaterThan(31)
+  },
+  { timeout: 300_000 },
+)
+
+/**
+ * The same device key, refused where it must be: a workspace its user only
+ * administers is a destination, one they are a stranger to is not. Run against
+ * the same cloud process shape so the pinning rule is exercised, not a stub.
+ */
+test(
+  'the same device key is still refused on a workspace its user does not administer',
+  async () => {
+    const cloudRoot = mkdtempSync(join(tmpdir(), 'move-refuse-cloud-'))
+    roots.push(cloudRoot)
+    const cloudDirs = { data: join(cloudRoot, 'data'), files: join(cloudRoot, 'files') }
+    mkdirSync(cloudDirs.data, { recursive: true })
+    const cloud = await startServer({
+      QA_DATA_DIR: cloudDirs.data,
+      QA_FILES_DIR: cloudDirs.files,
+      QA_SURFACE: 'cloud',
+      QA_PRINCIPAL: 'device',
+      QA_KEY_WORKSPACE: 'ws-sho695-keyhome',
+    })
+    await call(cloud.port, '/__qa/seed-remote', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId: 'ws-sho695-keyhome' }),
+    })
+    // `ws-246` is seeded owned by the same user — a destination. A workspace
+    // with no membership row at all is not, and neither is a member-only one.
+    const absent = await call(cloud.port, '/api/workspace-moves/targets/describe', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId: 'ws-sho695-nobody' }),
+    })
+    expect(absent.status).toBe(403)
   },
   { timeout: 300_000 },
 )

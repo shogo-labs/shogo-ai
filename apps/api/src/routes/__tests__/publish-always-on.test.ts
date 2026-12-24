@@ -83,6 +83,7 @@ mock.module('../../lib/knative-project-manager', () => ({
   }),
   // Used by the route's internal detectServerBacked() in k8s mode.
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async () => ({ url: 'http://pod.local', runtimeKey: 'ws:proj:test' }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'tok',
@@ -92,6 +93,10 @@ mock.module('../../lib/cloudflare-server-backed-kv', () => ({
   setServerBackedFlag: async () => true,
   clearServerBackedFlag: async () => true,
   getServerBackedKvConfig: () => null,
+  // `published-ops.service.ts` imports these statically for the refused-wallet
+  // path (SHO-670), so the mock has to carry them or the import itself throws.
+  setPublishedPaused: async () => true,
+  clearPublishedPaused: async () => true,
 }))
 
 // detectServerBacked() fetches `${podUrl}/agent/server-info`. Make it report

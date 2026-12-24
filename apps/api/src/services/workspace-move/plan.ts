@@ -17,7 +17,7 @@ import { collectWorkspaceSnapshot } from '../workspace-export/export'
 import { workspacesDir } from '../workspace-export/files'
 import { applySelectionClosure, closureRuleFor, isWorkspaceFurniture } from './closure'
 import { walkMoveFiles, moveDirFor } from './files'
-import { inspectFolderLinkedProject } from './git'
+import { inspectFolderLinkedProject, countManagedRepoCommits } from './git'
 import { describeIgnoreRules, moveIgnoreRules } from './ignores'
 import type {
   MoveDirection,
@@ -428,6 +428,33 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
         warnings.push(
           `${project.name} is folder-linked but has no git remote, so its files are copied and it becomes a managed project at the target.`,
         )
+        // Its local repo is a real repo with real commits; copying the files
+        // without `.git/` drops them, and saying so is the difference between a
+        // move and a silent history loss (SHO-695).
+        const strandedCommits = countManagedRepoCommits(folderPath)
+        if (strandedCommits) {
+          warnings.push(
+            `${project.name}: ${strandedCommits} commit(s) in its local repository will not travel — the target gets the files, not the history. Add a git remote to carry it.`,
+          )
+        }
+      }
+
+      // A managed project's repo is the only copy of its history: no remote
+      // re-clones it, so `.git/` travels with the files (SHO-695). A remote
+      // source cannot carry it — the cloud reads project files through a bundle
+      // that has no `.git` — so the plan says exactly that instead of quietly
+      // delivering code with no commits behind it.
+      let history: { commits: number; travels: boolean } | null = null
+      if (!folderPath) {
+        if (input.remote) {
+          history = { commits: 0, travels: false }
+          warnings.push(
+            `${project.name} is a managed project: Shogo Cloud reads its files without its .git, so its commit history and checkpoints stay at the source.`,
+          )
+        } else {
+          const commits = countManagedRepoCommits(sourceDir)
+          if (commits != null) history = { commits, travels: true }
+        }
       }
 
       const walk = input.remote
@@ -436,7 +463,12 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
             .then((manifest) => ({ entries: manifest.entries, ignored: manifest.ignored, errors: [] as string[] }))
         : mode === 'git-relink'
           ? { entries: [], ignored: { files: 0, bytes: 0 }, errors: [] }
-          : await walkMoveFiles(sourceDir, { rules: moveIgnoreRules(folderPath ?? sourceDir), hash: false })
+          : await walkMoveFiles(sourceDir, {
+              // Managed (not folder-linked) projects carry their repo; a
+              // folder-linked checkout re-clones from its remote instead.
+              rules: moveIgnoreRules(folderPath ?? sourceDir, { keepGit: !folderPath }),
+              hash: false,
+            })
 
       const files = walk.entries.length
       const bytes = walk.entries.reduce((sum, entry) => sum + entry.bytes, 0)
@@ -462,6 +494,7 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
               unpushed: gitState.unpushed,
             }
           : undefined,
+        ...(history ? { history } : {}),
         files,
         bytes,
         filesIgnored: walk.ignored.files,
@@ -515,11 +548,30 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
   // The target's real usage, not zero: a workspace that already holds 800 MB
   // only has room for the rest of its allowance (SHO-631).
   const usedBytes = input.targetSnapshot?.usedBytes ?? 0
+  // The allowance is a *billing* threshold, not a wall (SHO-423): the effective
+  // cap is null when the target can pay for the overage, and only then does the
+  // move show a bill instead of a refusal (SHO-695).
+  const allowanceBytes = input.targetSnapshot
+    ? (input.targetSnapshot.allowanceBytes ?? limitBytes)
+    : input.targetKind === 'desktop'
+      ? null
+      : (INSTANCE_SIZES[DEFAULT_NEW_WORKSPACE_SIZE]?.storageLimitBytes ?? null)
+  const storageRefusal = input.targetSnapshot?.storageRefusal ?? null
   const quotaOk = limitBytes === null || usedBytes + totalBytes <= limitBytes
+  const overageBytes = allowanceBytes == null ? 0 : Math.max(0, usedBytes + totalBytes - allowanceBytes)
   if (!quotaOk) {
     warnings.push(
-      `The move needs ${formatBytes(totalBytes)} and the target allows ${formatBytes(limitBytes ?? 0)}` +
-        `${usedBytes > 0 ? ` (${formatBytes(usedBytes)} already used)` : ''}. Free space in the source before starting, or upgrade the destination workspace's plan.`,
+      storageRefusal && storageRefusal.message
+        ? `${storageRefusal.message} (${storageRefusal.billingUrl})`
+        : `The move needs ${formatBytes(totalBytes)} and the target allows ${formatBytes(limitBytes ?? 0)}` +
+            `${usedBytes > 0 ? ` (${formatBytes(usedBytes)} already used)` : ''}. Free space in the source before starting, or upgrade the destination workspace's plan.`,
+    )
+  } else if (overageBytes > 0 && allowanceBytes != null) {
+    const rate = input.targetSnapshot?.usdPerGbMonth
+    warnings.push(
+      `This move adds ${formatBytes(totalBytes)}, putting the destination ${formatBytes(overageBytes)} over its ` +
+        `${formatBytes(allowanceBytes)} storage allowance${usedBytes > 0 ? ` (${formatBytes(usedBytes)} already used)` : ''}. ` +
+        `The extra is billed as storage${rate ? ` at $${rate.toFixed(2)} per GB-month` : ''}.`,
     )
   }
 
@@ -566,7 +618,16 @@ export async function buildMovePlan(input: BuildMovePlanInput): Promise<MovePlan
       files: ignoredFiles,
       bytes: ignoredBytes,
     },
-    quota: { limitBytes, usedBytes, neededBytes: totalBytes, ok: quotaOk },
+    quota: {
+      limitBytes,
+      usedBytes,
+      neededBytes: totalBytes,
+      ok: quotaOk,
+      allowanceBytes,
+      overageBytes,
+      storageRefusal,
+      usdPerGbMonth: input.targetSnapshot?.usdPerGbMonth ?? null,
+    },
     credentials: collected.credentials,
     handover: { schedules: handoverSchedules, triggers: handoverTriggers },
     warnings,

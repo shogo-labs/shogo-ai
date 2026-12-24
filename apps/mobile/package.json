@@ -30,7 +30,7 @@
   "dependencies": {
     "@ai-sdk/react": "^3.0.299",
     "@bacons/apple-targets": "^5.0.0",
-    "@better-auth/expo": "^1.4.19",
+    "@better-auth/expo": "^1.7.30",
     "@config-plugins/react-native-callkeep": "14.0.2",
     "@config-plugins/react-native-webrtc": "^15.0.2",
     "@elevenlabs/react": "^1.1.1",
@@ -65,7 +65,7 @@
     "@xterm/addon-webgl": "^0.19.0",
     "@xterm/xterm": "^6.0.0",
     "ai": "^6.0.296",
-    "better-auth": "^1.2.9",
+    "better-auth": "^1.7.30",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "date-fns": "^4.1.0",

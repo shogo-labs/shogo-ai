@@ -1052,15 +1052,16 @@ function LiveVoiceProviderCard() {
     <SectionCard
       icon={Monitor}
       title="EZ Mode voice provider"
-      description="Choose the live voice transport for EZ Mode. GPT-Live is the default; ElevenLabs remains available as a fallback."
+      description="Choose the live voice transport for EZ Mode. Auto prefers GPT-Live, then Gemini Live, and falls back to ElevenLabs."
     >
       {loading ? (
         <Spinner />
       ) : (
         <View className="gap-2">
           {([
-            { value: null, label: `Auto (${effective})`, hint: 'Use GPT-Live when available, otherwise ElevenLabs.' },
+            { value: null, label: `Auto (${effective})`, hint: 'GPT-Live when OpenAI is configured, then Gemini Live, then ElevenLabs.' },
             { value: 'gpt-live' as const, label: 'GPT-Live', hint: 'OpenAI GPT-Live with Responses delegation.' },
+            { value: 'gemini-live' as const, label: 'Gemini Live', hint: 'Gemini 4 Live over a WebSocket relay, billed by token usage.' },
             { value: 'elevenlabs' as const, label: 'ElevenLabs', hint: 'Existing ElevenLabs Conversational AI transport.' },
           ]).map((option) => {
             const selected = override === option.value

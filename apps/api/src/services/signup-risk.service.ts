@@ -17,6 +17,9 @@
 import { isIP } from 'node:net'
 import { prisma } from '../lib/prisma'
 import { canonicalizeEmail, emailDomain } from '../lib/email-canonical'
+import { normalizeDisplayName } from '../lib/identity-keys'
+import { isHostingIp } from '../config/hosting-ip'
+import { recordAccountNetworkSighting } from './trial-identity.service'
 import {
   E2E_BOOTSTRAP_HEADER,
   isE2eBootstrapRequest,
@@ -160,6 +163,8 @@ function daysAgo(now: Date, days: number): Date {
 export async function collectSignupRiskFeatures(params: {
   userId: string
   email: string
+  /** The display name as registered; compared normalised (SHO-693). */
+  name?: string | null
   provider: SignupProvider
   emailVerified: boolean
   request: SignupRequestInfo
@@ -197,6 +202,19 @@ export async function collectSignupRiskFeatures(params: {
   const collisions = prisma.user.count({
     where: { emailCanonical: canonical, id: { not: params.userId } },
   })
+  // SHO-693: a farm reuses one person's Google display name across accounts.
+  // Only a name with at least two tokens counts (see `normalizeDisplayName`),
+  // so a single common first name never adds risk.
+  const nameCanonical = normalizeDisplayName(params.name)
+  const sharedDisplayName = nameCanonical
+    ? prisma.user.count({
+        where: {
+          nameCanonical,
+          id: { not: params.userId },
+          createdAt: { gte: windowStart },
+        },
+      })
+    : Promise.resolve(0)
 
   // SHO-459: count banned accounts sharing ip/device/email to hold linked signups.
   // SignupRiskAssessment has no relation to User, so resolve the linked ids first.
@@ -228,8 +246,8 @@ export async function collectSignupRiskFeatures(params: {
     })
   })()
 
-  const [ipLinkedAccounts, deviceLinkedAccounts, burstSignups, canonicalCollisions, bannedLinkedAccounts] =
-    await Promise.all([linkedByIp, linkedByDevice, burst, collisions, bannedLinked])
+  const [ipLinkedAccounts, deviceLinkedAccounts, burstSignups, canonicalCollisions, bannedLinkedAccounts, sharedDisplayNameAccounts] =
+    await Promise.all([linkedByIp, linkedByDevice, burst, collisions, bannedLinked, sharedDisplayName])
 
   return {
     email: params.email,
@@ -241,6 +259,8 @@ export async function collectSignupRiskFeatures(params: {
     ipLinkedAccounts,
     burstSignups,
     bannedLinkedAccounts: bannedLinkedAccounts as number,
+    hostingIp: isHostingIp(ipPrefix) || isHostingIp(params.request.ip),
+    sharedDisplayNameAccounts,
   }
 }
 
@@ -257,6 +277,7 @@ function toJsonValue(value: unknown): any {
 export async function recordSignupRiskAssessment(params: {
   userId: string
   email: string
+  name?: string | null
   provider: SignupProvider
   request: SignupRequestInfo
   result: SignupRiskResult
@@ -264,6 +285,7 @@ export async function recordSignupRiskAssessment(params: {
   decision?: string
 }): Promise<void> {
   const emailCanonical = canonicalizeEmail(params.email)
+  const nameCanonical = normalizeDisplayName(params.name)
   const payload = {
     score: params.result.score,
     band: params.result.band,
@@ -285,7 +307,12 @@ export async function recordSignupRiskAssessment(params: {
     emailCanonical,
   }
   await prisma.$transaction([
-    prisma.user.update({ where: { id: params.userId }, data: { emailCanonical } }),
+    prisma.user.update({
+      where: { id: params.userId },
+      // `nameCanonical` only when the account has a usable name: a re-score
+      // with no name must not wipe the one the trial link check matches on.
+      data: { emailCanonical, ...(nameCanonical ? { nameCanonical } : {}) },
+    }),
     prisma.signupRiskAssessment.upsert({
       where: { userId: params.userId },
       create: { userId: params.userId, ...payload },
@@ -313,7 +340,7 @@ export async function runSignupRiskBackfill(options: { now?: Date; batchSize?: n
   // Find recent users.
   const recentUsers = await prisma.user.findMany({
     where: { createdAt: { gte: windowStart } },
-    select: { id: true, email: true, emailVerified: true },
+    select: { id: true, email: true, name: true, emailVerified: true },
     take: batchSize,
     orderBy: { createdAt: 'asc' },
   })
@@ -338,6 +365,7 @@ export async function runSignupRiskBackfill(options: { now?: Date; batchSize?: n
       await assessNewSignup({
         userId: user.id,
         email: user.email,
+        name: user.name,
         provider: 'credential', // unknown at backfill time; least-trusted default
         emailVerified: Boolean(user.emailVerified),
         headers: null,
@@ -358,6 +386,7 @@ export async function runSignupRiskBackfill(options: { now?: Date; batchSize?: n
 export async function assessNewSignup(params: {
   userId: string
   email: string
+  name?: string | null
   provider: SignupProvider
   emailVerified: boolean
   headers: HeaderSource
@@ -367,6 +396,7 @@ export async function assessNewSignup(params: {
   const features = await collectSignupRiskFeatures({
     userId: params.userId,
     email: params.email,
+    name: params.name,
     provider: params.provider,
     emailVerified: params.emailVerified,
     request,
@@ -376,9 +406,13 @@ export async function assessNewSignup(params: {
   await recordSignupRiskAssessment({
     userId: params.userId,
     email: params.email,
+    name: params.name,
     provider: params.provider,
     request,
     result,
   })
+  // Every network the account has been seen on is what the trial link check
+  // matches later (SHO-693). Best-effort: a failed write logs and returns.
+  await recordAccountNetworkSighting({ userId: params.userId, request, source: 'signup' })
   return result
 }

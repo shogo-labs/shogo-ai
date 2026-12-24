@@ -19,6 +19,7 @@ import { agentRefOf, sessionAgentRef } from '../lib/session-agent-ref'
 import { checkCourseLessonMove, lessonIdFromFields, recordLessonDone } from './lesson-checks.service'
 import { publishConversationEvent } from '../lib/conversation-bus'
 import { getFrontendUrl } from '../lib/cloud-urls'
+import { agentCanSeeConversation } from './conversation-agent-access'
 import {
   ConversationError,
   agentDisplayName,
@@ -76,6 +77,13 @@ export type BoardViewer = { kind: 'user'; userId: string } | { kind: 'agent'; pr
 const MAX_BULK = 100
 const MAX_AGENT_WAKES_PER_HOUR = 8
 const MAX_ITEMS_PER_BOARD_VIEW = 500
+/**
+ * Cards a finished column (done/dismissed) returns on the board's first paint;
+ * the rest page in behind "Show more" (SHO-705). A 500-card board used to send
+ * every Done card's description and history in one 4.3 MB answer.
+ */
+export const CLOSED_COLUMN_PAGE_SIZE = 30
+const MAX_COLUMN_PAGE_SIZE = 100
 
 const bad = (code: string, message: string) => new ConversationError(400, code, message)
 const notFound = (what: string) => new ConversationError(404, 'not_found', `${what} not found`)
@@ -162,6 +170,47 @@ export function serializeItem(i: any) {
     archivedAt: i.archivedAt ?? null,
     createdById: i.createdById ?? null,
     createdByAgentRef: i.createdByAgentRef ?? null,
+    createdAt: i.createdAt,
+    updatedAt: i.updatedAt,
+    ...(i.column ? { column: { id: i.column.id, name: i.column.name, category: i.column.category, ...(i.column.agentRef ? { agentRef: i.column.agentRef } : {}) } } : {}),
+    ...(i.board ? { board: { id: i.board.id, name: i.board.name, slug: i.board.slug, conversationId: i.board.conversationId ?? null, itemType: i.board.itemType } } : {}),
+  }
+}
+
+/** The `fields` keys a board tile draws; a card's full fields come with its detail. */
+const CARD_TILE_FIELDS = ['occurrences'] as const
+
+/**
+ * A card as a board tile needs it (SHO-705): what the tile and the live
+ * "working" indicator read, and nothing else. Description, history summary and
+ * the rest of `fields` stay on the card's own route, so a 500-card board is a
+ * few hundred KB instead of 4.3 MB.
+ */
+export function serializeItemSummary(i: any) {
+  const fields = i.fields && typeof i.fields === 'object' ? i.fields : {}
+  return {
+    id: i.id,
+    key: i.key,
+    number: i.number,
+    workspaceId: i.workspaceId,
+    boardId: i.boardId,
+    columnId: i.columnId,
+    position: i.position,
+    title: i.title,
+    fields: Object.fromEntries(CARD_TILE_FIELDS.filter((k) => fields[k] !== undefined).map((k) => [k, fields[k]])),
+    priority: i.priority,
+    assigneeUserId: i.assigneeUserId ?? null,
+    assigneeAgentRef: i.assigneeAgentRef ?? null,
+    dueAt: i.dueAt ?? null,
+    goalId: i.goalId ?? null,
+    projectId: i.projectId ?? null,
+    conversationId: i.conversationId ?? null,
+    threadRootMessageId: i.threadRootMessageId ?? null,
+    source: i.source,
+    columnEnteredAt: i.columnEnteredAt,
+    lastActivityAt: i.lastActivityAt,
+    completedAt: i.completedAt ?? null,
+    archivedAt: i.archivedAt ?? null,
     createdAt: i.createdAt,
     updatedAt: i.updatedAt,
     ...(i.column ? { column: { id: i.column.id, name: i.column.name, category: i.column.category, ...(i.column.agentRef ? { agentRef: i.column.agentRef } : {}) } } : {}),
@@ -262,16 +311,6 @@ async function canViewBoard(board: any, viewer: BoardViewer): Promise<boolean> {
   }
   if (!board.conversationId) return true
   return agentCanSeeConversation(board.conversationId, viewer.projectId)
-}
-
-async function agentCanSeeConversation(conversationId: string, projectId: string | null): Promise<boolean> {
-  const conversation = await db.conversation.findUnique({ where: { id: conversationId }, select: { kind: true } })
-  if (!conversation) return false
-  if (conversation.kind === 'public' || conversation.kind === 'activity') return true
-  return !!(await db.conversationMember.findFirst({
-    where: { conversationId, memberType: 'agent', projectId },
-    select: { id: true },
-  }))
 }
 
 /** People who can post in the channel work its cards; viewers only read. */
@@ -1796,28 +1835,121 @@ export async function getWorkItemHistory(item: any, viewer: BoardViewer, opts: {
   return { entries: page, nextBefore: page.length === limit ? new Date(page[page.length - 1].at).toISOString() : null }
 }
 
-export async function getBoardView(board: any, opts: { includeArchived?: boolean; assigneeUserId?: string; assigneeAgentRef?: string; priority?: string; q?: string } = {}) {
-  const items = await db.workItem.findMany({
-    where: {
-      boardId: board.id,
-      ...(opts.includeArchived ? {} : { archivedAt: null }),
-      ...(opts.assigneeUserId ? { assigneeUserId: opts.assigneeUserId } : {}),
-      ...(opts.assigneeAgentRef ? { assigneeAgentRef: opts.assigneeAgentRef } : {}),
-      ...(oneOf(PRIORITIES, opts.priority) ? { priority: opts.priority } : {}),
-      ...(opts.q ? { OR: [{ title: { contains: opts.q } }, { key: { contains: opts.q.toUpperCase() } }] } : {}),
-    },
-    // Newest first, so the row cap below drops the oldest cards rather than an arbitrary set.
-    orderBy: [{ createdAt: 'desc' }, { number: 'desc' }],
-    take: MAX_ITEMS_PER_BOARD_VIEW,
-  })
-  const working = await runningCardReplies(items.map((i: any) => i.threadRootMessageId).filter(Boolean))
+export interface BoardViewOpts {
+  includeArchived?: boolean
+  assigneeUserId?: string
+  assigneeAgentRef?: string
+  priority?: string
+  q?: string
+  /** `full` keeps descriptions and history on every card; the board asks for `summary`. */
+  view?: 'summary' | 'full'
+  /** False keeps every column complete (the agent tools read boards this way). */
+  pageClosed?: boolean
+}
+
+/** Columns whose cards are finished (done/dismissed) return a page instead of all of them. */
+function isClosedColumn(column: any): boolean {
+  return column.category === 'done' || column.category === 'dismissed'
+}
+
+/**
+ * A board's cards for its own tab (SHO-705). Opening a 500-card board used to
+ * download every card's description, history summary and fields — 4.3 MB — and
+ * mount them all. Each column now returns what a tile draws, finished columns
+ * return their newest page with a `total` the rest page in behind, and open
+ * columns stay complete (under the per-column row cap).
+ */
+export async function getBoardView(board: any, opts: BoardViewOpts = {}) {
+  const columns: any[] = board.columns ?? []
+  const baseWhere = {
+    boardId: board.id,
+    ...(opts.includeArchived ? {} : { archivedAt: null }),
+    ...(opts.assigneeUserId ? { assigneeUserId: opts.assigneeUserId } : {}),
+    ...(opts.assigneeAgentRef ? { assigneeAgentRef: opts.assigneeAgentRef } : {}),
+    ...(oneOf(PRIORITIES, opts.priority) ? { priority: opts.priority } : {}),
+    ...(opts.q ? { OR: [{ title: { contains: opts.q } }, { key: { contains: opts.q.toUpperCase() } }] } : {}),
+  }
+  const orderBy = [{ createdAt: 'desc' as const }, { number: 'desc' as const }]
+  // A search is bounded by what it matches, so it may show every hit in a
+  // finished column; browsing Done without a search asks for one page.
+  const closedTake = opts.q ? MAX_ITEMS_PER_BOARD_VIEW : CLOSED_COLUMN_PAGE_SIZE
+
+  const [counts, perColumn] = await Promise.all([
+    db.workItem.groupBy({ by: ['columnId'], where: baseWhere, _count: { _all: true } }),
+    Promise.all(columns.map((column: any) => db.workItem.findMany({
+      where: { ...baseWhere, columnId: column.id },
+      // Newest first, so a cap drops the oldest cards rather than an arbitrary set.
+      orderBy,
+      take: isClosedColumn(column) && opts.pageClosed !== false ? closedTake : MAX_ITEMS_PER_BOARD_VIEW,
+    }))),
+  ])
+  const totals = new Map<string, number>(
+    (counts as any[]).map((row) => [row.columnId, row._count?._all ?? 0]),
+  )
+  const rows = perColumn.flat()
+  rows.sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.number - a.number)
+  const working = await runningCardReplies(rows.map((i: any) => i.threadRootMessageId).filter(Boolean))
   const { attachPrBlocks } = await import('./work-item-pr.service')
-  const serialized = await attachPrBlocks(items.map((i: any) => ({ ...serializeItem(i), working: working.get(i.threadRootMessageId) ?? [] })))
+  const serialize = opts.view === 'full' ? serializeItem : serializeItemSummary
+  const serialized = await attachPrBlocks(rows.map((i: any) => ({ ...serialize(i), working: working.get(i.threadRootMessageId) ?? [] })))
+  const columnMeta: Record<string, { total: number; nextCursor: string | null }> = {}
+  columns.forEach((column: any, index: number) => {
+    const total = totals.get(column.id) ?? 0
+    const page = perColumn[index] ?? []
+    const paged = opts.pageClosed !== false && isClosedColumn(column) && !opts.q && total > page.length
+    columnMeta[column.id] = { total, nextCursor: paged ? boardCursor(page[page.length - 1]) : null }
+  })
   return {
     board: serializeBoard(board),
     items: serialized,
-    health: healthFor(board, items),
+    health: healthFor(board, rows),
+    columnMeta,
   }
+}
+
+/**
+ * The next page of a finished column (SHO-705). `cursor` is the board order of
+ * the last card it already has — `<createdAt>|<number>`, encoded once on the
+ * server — so the page continues exactly where the board stopped, whatever
+ * else is created in between.
+ */
+export async function getBoardColumnPage(board: any, columnId: string, opts: { cursor?: string; limit?: number; includeArchived?: boolean } = {}) {
+  const column = (board.columns ?? []).find((c: any) => c.id === columnId)
+  if (!column) throw notFound('Column')
+  const take = Math.min(Math.max(opts.limit ?? CLOSED_COLUMN_PAGE_SIZE, 1), MAX_COLUMN_PAGE_SIZE)
+  const after = parseBoardCursor(opts.cursor)
+  const rows = await db.workItem.findMany({
+    where: {
+      boardId: board.id,
+      columnId,
+      ...(opts.includeArchived ? {} : { archivedAt: null }),
+      ...(after
+        ? { OR: [{ createdAt: { lt: after.createdAt } }, { createdAt: after.createdAt, number: { lt: after.number } }] }
+        : {}),
+    },
+    orderBy: [{ createdAt: 'desc' }, { number: 'desc' }],
+    take: take + 1,
+  })
+  const page = rows.slice(0, take)
+  const working = await runningCardReplies(page.map((i: any) => i.threadRootMessageId).filter(Boolean))
+  const { attachPrBlocks } = await import('./work-item-pr.service')
+  const items = await attachPrBlocks(page.map((i: any) => ({ ...serializeItemSummary(i), working: working.get(i.threadRootMessageId) ?? [] })))
+  const total = await db.workItem.count({ where: { boardId: board.id, columnId, ...(opts.includeArchived ? {} : { archivedAt: null }) } })
+  return { items, total, nextCursor: rows.length > take ? boardCursor(page[page.length - 1]) : null }
+}
+
+/** `<createdAt ISO>|<number>`: the card a page stopped at, in board order. */
+function boardCursor(item: any): string {
+  return `${new Date(item.createdAt).toISOString()}|${item.number}`
+}
+
+function parseBoardCursor(raw: string | undefined): { createdAt: Date; number: number } | null {
+  if (!raw) return null
+  const [at, number] = raw.split('|')
+  const createdAt = new Date(at ?? '')
+  const num = Number(number)
+  if (Number.isNaN(createdAt.getTime()) || !Number.isFinite(num)) throw bad('invalid_cursor', 'cursor must be <createdAt>|<number>')
+  return { createdAt, number: num }
 }
 
 /** Agent replies still running in these card threads, grouped by thread root. */

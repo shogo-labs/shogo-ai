@@ -16,6 +16,7 @@
 
 import { prisma } from '../../lib/prisma'
 import { getShogoCloudUrl } from '../../lib/cloud-urls'
+import { hostedWorkspacesResolveHere } from '../../lib/cloud-topology'
 import { buildHandover, readHandover, switchBack, switchOver } from './handover'
 import {
   HttpMoveSource,
@@ -88,23 +89,83 @@ function cloudMoveClient(): HttpMoveTargets | null {
   return new HttpMoveTargets({ apiUrl, apiKey })
 }
 
+/** Why a destination list is empty, when it is empty because the lookup failed. */
+export interface MoveTargetsFailure {
+  code: string
+  message: string
+}
+
+export interface MoveTargetsOutcome {
+  targets: MoveTargetSummary[]
+  /**
+   * Set only when the list could not be looked up. `targets` is then `[]` and
+   * the caller must say *this*, not "no workspace was found": the difference
+   * between "you own none" and "we could not ask" is the difference between a
+   * dead end and a fix (SHO-682).
+   */
+  error: MoveTargetsFailure | null
+}
+
+/** No cloud credential on this desktop: it has never signed in, or it signed out. */
+const NOT_SIGNED_IN: MoveTargetsFailure = {
+  code: 'cloud_not_signed_in',
+  message: 'Sign in to Shogo Cloud to see the workspaces you can move into.',
+}
+
 /**
- * The workspaces the caller could land a move in (SHO-631).
+ * The workspaces the caller could land a move in (SHO-631, SHO-682).
  *
- * A desktop → cloud move is asked of the cloud: the desktop holds none of those
- * workspaces, so its own table would list the wrong ones. A move that lands on
- * a desktop lists this instance's workspaces, because here this instance *is*
- * the target.
+ * Whoever **holds** the destinations answers. This instance holds them when it
+ * is the cloud itself (`hostedWorkspacesResolveHere()`): a cloud API process has
+ * no `SHOGO_API_KEY`, so asking "the cloud" from the cloud answered `[]` — the
+ * empty picker SHO-631's QA flagged and SHO-682 still hit on cloud web. On a
+ * desktop the cloud holds them, so the desktop asks its own cloud with the
+ * device key, and a lookup that fails is reported instead of being flattened
+ * into an empty list.
  */
 export async function moveTargetsFor(input: {
   requesterId: string
   direction: MoveDirection
-}): Promise<MoveTargetSummary[]> {
+}): Promise<MoveTargetsOutcome> {
   if (input.direction === 'desktop_to_cloud') {
+    if (hostedWorkspacesResolveHere()) {
+      try {
+        return { targets: await listMoveTargets(prisma, input.requesterId), error: null }
+      } catch (err) {
+        return { targets: [], error: describeTargetsFailure(err) }
+      }
+    }
     const cloud = cloudMoveClient()
-    return cloud ? cloud.list() : []
+    if (!cloud) return { targets: [], error: NOT_SIGNED_IN }
+    try {
+      return { targets: await cloud.list(), error: null }
+    } catch (err) {
+      return { targets: [], error: describeTargetsFailure(err) }
+    }
   }
-  return listMoveTargets(prisma, input.requesterId)
+  try {
+    return { targets: await listMoveTargets(prisma, input.requesterId), error: null }
+  } catch (err) {
+    return { targets: [], error: describeTargetsFailure(err) }
+  }
+}
+
+/**
+ * The cloud's own words when it refused the list — it knows whether the key is
+ * dead, the account lost its admin role, or it is simply down, and the picker
+ * can only repeat what it is given.
+ */
+function describeTargetsFailure(err: unknown): MoveTargetsFailure {
+  if (err instanceof WorkspaceMoveError && err.code === 'workspace_move_remote_failed') {
+    return { code: 'cloud_refused_targets', message: err.message }
+  }
+  if (err instanceof WorkspaceMoveError) {
+    return { code: err.code, message: err.message }
+  }
+  return {
+    code: 'workspace_move_targets_failed',
+    message: 'Could not list the workspaces this move could land in.',
+  }
 }
 
 /**
@@ -229,6 +290,15 @@ export async function createMove(input: {
     db,
   })
   if (!plan.quota.ok) {
+    const refusal = plan.quota.storageRefusal
+    if (refusal) {
+      throw new WorkspaceMoveError(refusal.message, 402, 'bucket_payment_required', {
+        reason: refusal.reason,
+        usedBytes: plan.quota.usedBytes,
+        allowanceBytes: plan.quota.allowanceBytes ?? null,
+        billingUrl: refusal.billingUrl,
+      })
+    }
     throw new WorkspaceMoveError(
       'The target does not have room for this workspace. Free space at the target or pick a larger one.',
       413,

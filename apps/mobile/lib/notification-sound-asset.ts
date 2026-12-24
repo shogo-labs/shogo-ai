@@ -8,6 +8,8 @@
 import { Asset } from 'expo-asset'
 
 const MESSAGE_RECORDINGS = {
+  drift: require('../assets/sounds/drift.mp3'),
+  ember: require('../assets/sounds/ember.mp3'),
   knock: require('../assets/sounds/soft-knock.mp3'),
   pristine: require('../assets/sounds/pristine.mp3'),
   definite: require('../assets/sounds/definite.mp3'),
@@ -28,8 +30,8 @@ function assetUrl(moduleId: number): string | null {
   }
 }
 
-/** URL of a message tone recording (Soft Knock by default), or null when it can't be resolved. */
-export function messageSoundUrl(tone: RecordedMessageTone = 'knock'): string | null {
+/** URL of a message tone recording (Drift by default), or null when it can't be resolved. */
+export function messageSoundUrl(tone: RecordedMessageTone = 'drift'): string | null {
   const moduleId = MESSAGE_RECORDINGS[tone]
   return moduleId ? assetUrl(moduleId) : null
 }

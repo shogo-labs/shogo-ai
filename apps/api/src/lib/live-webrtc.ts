@@ -5,6 +5,7 @@ import type { ProxyTokenPayload } from './ai-proxy-token'
 import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
 import {
   ensureLiveSessionMeter,
+  logLiveMeterFailure,
   type LiveSessionMeterContext,
 } from './live-session-meter'
 import { startLiveSidebandMeter } from './live-session-relay'
@@ -59,8 +60,8 @@ export async function createLiveWebRtcSession(
       tokenPayload.userId ?? undefined,
     )
     if (!balance.ok) {
-      const { code, message } = billingService.usageLimitErrorPayload(balance.reason)
-      return Response.json(liveErrorBody(message, code), { status: 402 })
+      const { code, message, status } = billingService.usageLimitErrorPayload(balance.reason)
+      return Response.json(liveErrorBody(message, code), { status })
     }
   }
 
@@ -150,7 +151,7 @@ export async function createLiveWebRtcSession(
     } catch (error) {
       // Session creation succeeded; metering failures must not strand a
       // user's live call. The sideband will retry updates when available.
-      console.error('[Live] failed to initialize session meter:', error)
+      logLiveMeterFailure('session meter initialization', context, error)
     }
     startLiveSidebandMeter(context, apiKey)
   }

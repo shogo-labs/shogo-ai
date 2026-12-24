@@ -26,6 +26,7 @@ import {
 } from '@shogo/model-catalog'
 import { getDbModelBillingModel, getDbModelPricing } from './db-model-pricing'
 import { estimateTripoCredits, type TripoOp } from './tripo-3d'
+import { isRefusedZeroCostUsage } from '../config/usage-action-types'
 
 export type { ModelTier, AgentMode }
 export { MODEL_DOLLAR_COSTS, calculateDollarCost }
@@ -134,7 +135,15 @@ export function splitUsageCost(row: {
   billedUsd?: number | null
   rawUsd?: number | null
   actionMetadata?: unknown
+  /** The row's action type and source, so a refused capacity charge splits to 0. */
+  actionType?: string | null
+  source?: string | null
 }): UsageCostSplit {
+  // A refused hosting/storage row cost us nothing (SHO-670): `rawUsd` on it is
+  // our own list price, not a provider's bill.
+  if (isRefusedZeroCostUsage(row.actionType, row.source)) {
+    return { modelCostUsd: 0, shogoFeeUsd: 0, unitemizedUsd: 0 }
+  }
   const billed = finiteOrNull(row.billedUsd) ?? 0
   const meta = (() => {
     const raw = row.actionMetadata

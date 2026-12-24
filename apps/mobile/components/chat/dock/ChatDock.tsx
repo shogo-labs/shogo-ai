@@ -6,8 +6,7 @@
  * from `ChatDockStore` and renders two zones:
  *
  *  - a scrollable, height-capped "status" zone for collapsible panels
- *    (plan, changed files, checklist, browser, running, queue, context
- *    usage);
+ *    (plan, checklist, browser, running, queue, context usage);
  *  - a pinned "blocking" zone directly above the composer for prompts
  *    that park the agent turn (permission approval, pending question,
  *    an active connectivity wait). Blocking panels stay reachable; pending

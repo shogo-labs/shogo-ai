@@ -6,7 +6,7 @@ import { prisma } from '../lib/prisma'
 import { fetchCloudAgentModelDefaults, fetchCloudVisibleModels, getUpstreamCredential } from '../lib/federated-upstream'
 import { AUTO_MODEL_DEFAULTS } from '../lib/runtime/agent-model-defaults'
 import { resolvePlatformVisibleModels } from '../services/visible-models.service'
-import { getNativeProviderApiKeySync } from '../services/provider-credentials.service'
+import { defaultEzModeVoiceProvider } from '../lib/ez-mode-voice-provider'
 
 /**
  * Platform metadata used by the desktop/local shell.
@@ -40,15 +40,7 @@ export function localPlatformRoutes(): Hono {
         publishing: shogoKeyConnected,
         marketplace: true,
         ezMode: true,
-        ezModeVoiceProvider:
-          Boolean(
-            getNativeProviderApiKeySync('openai') ||
-              (!!process.env.SHOGO_API_KEY &&
-                process.env.AI_MODE !== 'api-keys' &&
-                process.env.AI_MODE !== 'local-llm'),
-          )
-            ? 'gpt-live'
-            : 'elevenlabs',
+        ezModeVoiceProvider: defaultEzModeVoiceProvider(),
         phoneChannel: false,
         personalShell: true,
         workBoards: true,

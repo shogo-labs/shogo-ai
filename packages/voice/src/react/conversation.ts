@@ -12,13 +12,18 @@ export {
 } from './useVoiceConversation.js'
 
 export {
+  isWebSocketLiveSession,
   useLiveVoiceConversation,
+  type LiveSessionMint,
   type LiveVoiceSessionResponse,
+  type LiveWebSocketSessionResponse,
   type LiveTranscriptTurn,
   type LiveDelegationRequest,
   type UseLiveVoiceConversationOptions,
   type UseLiveVoiceConversationResult,
 } from './useLiveVoiceConversation.js'
+
+export type { LivePauseMode, VoicePauseControls } from '../shared/types.js'
 
 export {
   ShogoVoiceProvider,

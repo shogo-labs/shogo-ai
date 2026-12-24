@@ -28,6 +28,7 @@ export const CHAT_URL_ONE_SHOT_PARAMS = [
   'newChat',
   'newChatNonce',
   'initialMessage',
+  'initialMessageOrigin',
   'startEzMode',
   'autoStartVoice',
 ] as const

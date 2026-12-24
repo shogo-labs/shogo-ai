@@ -39,7 +39,7 @@ mock.module('@shogo/shared-ui/primitives', () => ({
 }))
 mock.module('lucide-react-native', () => {
   const Icon = () => createElement('span')
-  return { Bot: Icon, ChevronDown: Icon, ChevronRight: Icon, Hash: Icon, Lock: Icon, Mail: Icon, Pencil: Icon, Plus: Icon, Radio: Icon, Users: Icon }
+  return { Bot: Icon, ChevronDown: Icon, ChevronRight: Icon, Hash: Icon, Lock: Icon, Mail: Icon, MessageSquare: Icon, Pencil: Icon, PinOff: Icon, Plus: Icon, Radio: Icon, Users: Icon }
 })
 mock.module(resolve(import.meta.dir, '../../PresenceDot'), () => ({ PresenceDot: () => createElement('span') }))
 mock.module(resolve(import.meta.dir, '../../AgentAvatar'), () => ({

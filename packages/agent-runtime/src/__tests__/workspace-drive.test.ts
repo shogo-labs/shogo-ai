@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import {
   handleWorkspaceDriveOp,
   resetWorkspaceDriveState,
+  startWorkspaceDriveAutoGrowSampler,
   thawWorkspaceDrive,
 } from '../workspace-drive'
 
@@ -98,5 +99,55 @@ describe('POST /pool/workspace-drive', () => {
   it('rejects an unknown op', async () => {
     const res = await handleWorkspaceDriveOp('explode' as any, deps([]))
     expect(res.status).toBe(400)
+  })
+})
+
+// ============================================================================
+// Auto-grow sampler (SHO-697)
+//
+// The sampler's only job is to decide WHEN to ask. The API decides whether to
+// grow, so these tests pin the trigger (>=90% full) and that nothing is asked
+// when there is no drive or the feature is off.
+// ============================================================================
+describe('workspace-drive auto-grow sampler', () => {
+  /** Run the sampler for `ms` with a fixed drive reading. */
+  async function sample(
+    read: { usedBytes: number; totalBytes: number } | null,
+    opts: { enabled?: boolean; ms?: number } = {},
+  ): Promise<Array<{ usedBytes: number; totalBytes: number }>> {
+    const calls: Array<{ usedBytes: number; totalBytes: number }> = []
+    const stop = startWorkspaceDriveAutoGrowSampler({
+      enabled: opts.enabled ?? true,
+      intervalMs: 10,
+      firstDelayMs: 0,
+      usage: async () => read,
+      grow: async (request) => {
+        calls.push(request.usage)
+        return { grew: true }
+      },
+    })
+    await Bun.sleep(opts.ms ?? 25)
+    stop()
+    return calls
+  }
+
+  it('asks the API once the drive is 90% full', async () => {
+    const calls = await sample({ usedBytes: 19 * 1024 ** 3, totalBytes: 20 * 1024 ** 3 })
+    expect(calls.length).toBeGreaterThan(0)
+    expect(calls[0].totalBytes).toBe(20 * 1024 ** 3)
+  })
+
+  it('stays quiet below the threshold', async () => {
+    expect(await sample({ usedBytes: 17 * 1024 ** 3, totalBytes: 20 * 1024 ** 3 })).toHaveLength(0)
+  })
+
+  it('never samples without a drive (knative, desktop, drive disabled)', async () => {
+    expect(await sample(null)).toHaveLength(0)
+  })
+
+  it('does nothing when auto-grow is off', async () => {
+    expect(
+      await sample({ usedBytes: 20 * 1024 ** 3, totalBytes: 20 * 1024 ** 3 }, { enabled: false }),
+    ).toHaveLength(0)
   })
 })

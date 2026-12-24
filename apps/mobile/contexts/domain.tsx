@@ -18,7 +18,7 @@ import { computeRemoteProxyBaseUrl } from '@shogo/shared-app/hooks'
 import { useAuth } from './auth'
 import { useActiveInstance } from './active-instance'
 import { API_URL, MOBILE_REQUEST_TIMEOUT_MS } from '../lib/api'
-import { authClient } from '../lib/auth-client'
+import { nativeSessionCookie } from '../lib/auth-client'
 import { isLocalMode } from '../lib/platform-config'
 import { installWorkspaceFetchRouter } from '../lib/workspace-route'
 
@@ -61,7 +61,7 @@ export function DomainProvider({ children }: { children: ReactNode }) {
   const { instance, remoteAgentBaseUrl } = useActiveInstance()
 
   const getAuthCookie = useCallback(() => {
-    return authClient.getCookie() || null
+    return nativeSessionCookie()
   }, [])
 
   // The HTTP interceptor wraps Studio's HttpClient and rewrites stateful

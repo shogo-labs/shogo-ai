@@ -69,6 +69,13 @@ const {
   seedRepoIfAbsent,
   getHeadSha,
   createTagLocal,
+  packRepoArchive,
+  publishedSourceRepoKey,
+  publishedSourceArchiveKey,
+  publishedSourceStampKey,
+  publishedSourceArchiveExists,
+  readPublishedSourceStamp,
+  restorePublishedRepoFromStore,
 } = await import('../repo-store')
 const { gatherCommitMeta } = await import('../checkpoint-record')
 
@@ -359,5 +366,156 @@ describe('manifest-aware persist + restore (mocked S3, real git bundles)', () =>
       rmSync(src, { recursive: true, force: true })
       rmSync(dst, { recursive: true, force: true })
     }
+  })
+})
+
+/**
+ * SHO-737 §A/§B/§D — the source a published pod boots belongs to one published
+ * ENVIRONMENT, not to the project.
+ *
+ * Keyed per project, a staging publish overwrote the repo and stamp production
+ * boots, and production's readiness check then refused to serve it. These cases
+ * drive the read half of that keying: which object a pod of a given environment
+ * actually restores, and what it does when only the pre-change keys exist.
+ */
+describe('the published source a pod boots is keyed per environment', () => {
+  /** A committed repo whose one tracked file says which source it is. */
+  async function sourceRepo(dir: string, label: string): Promise<string> {
+    const sha = gitInitWithCommit(dir, 'source.txt', `${label}\n`)
+    return sha
+  }
+
+  /** Put `dir`'s `.git` into the store at `key`, the way the publish does. */
+  async function storeRepo(dir: string, key: string): Promise<void> {
+    const tar = join(tmpdir(), `src-${randomUUID()}.tar.gz`)
+    await packRepoArchive(dir, tar)
+    s3store.set(key, readFileSync(tar))
+    rmSync(tar, { force: true })
+  }
+
+  test("restores the publishing environment's own repo, and a later publish of the other environment does not change it", async () => {
+    s3store.clear()
+    const prodSrc = tmp('pub-prod-src-')
+    const stgSrc = tmp('pub-stg-src-')
+    const pod = tmp('pub-prod-pod-')
+    try {
+      const prodSha = await sourceRepo(prodSrc, 'production')
+      const stgSha = await sourceRepo(stgSrc, 'staging')
+      await storeRepo(prodSrc, publishedSourceRepoKey('p1', 'production'))
+      // A staging publish lands under its OWN prefix, never production's.
+      await storeRepo(stgSrc, publishedSourceRepoKey('p1', 'staging'))
+
+      const cfg = { projectId: 'p1', bucket: 'b', logger: NOOP }
+      const r = await restorePublishedRepoFromStore(pod, cfg, 'production')
+
+      expect(r.restored).toBe(true)
+      expect(await getHeadSha(pod)).toBe(prodSha)
+      expect(readFileSync(join(pod, 'source.txt'), 'utf8').trim()).toBe('production')
+      expect(stgSha).not.toBe(prodSha)
+    } finally {
+      for (const d of [prodSrc, stgSrc, pod]) rmSync(d, { recursive: true, force: true })
+    }
+  })
+
+  test('a staging pod restores staging source even after production published last', async () => {
+    s3store.clear()
+    const prodSrc = tmp('pub2-prod-src-')
+    const stgSrc = tmp('pub2-stg-src-')
+    const pod = tmp('pub2-stg-pod-')
+    try {
+      const stgSha = await sourceRepo(stgSrc, 'staging')
+      await sourceRepo(prodSrc, 'production')
+      await storeRepo(stgSrc, publishedSourceRepoKey('p1', 'staging'))
+      await storeRepo(prodSrc, publishedSourceRepoKey('p1', 'production'))
+
+      const cfg = { projectId: 'p1', bucket: 'b', logger: NOOP }
+      await restorePublishedRepoFromStore(pod, cfg, 'staging')
+
+      expect(await getHeadSha(pod)).toBe(stgSha)
+      expect(readFileSync(join(pod, 'source.txt'), 'utf8').trim()).toBe('staging')
+    } finally {
+      for (const d of [prodSrc, stgSrc, pod]) rmSync(d, { recursive: true, force: true })
+    }
+  })
+
+  test('falls back to the legacy per-project repo — and says so — when the environment has none', async () => {
+    s3store.clear()
+    const src = tmp('pub-legacy-src-')
+    const pod = tmp('pub-legacy-pod-')
+    const warnings: string[] = []
+    try {
+      const sha = await sourceRepo(src, 'legacy')
+      // A source written by an API that predates per-environment keying.
+      await storeRepo(src, 'p1/repo.git.tar.gz')
+
+      const r = await restorePublishedRepoFromStore(pod, {
+        projectId: 'p1',
+        bucket: 'b',
+        logger: { log: () => {}, warn: (m: string) => warnings.push(m), error: () => {} },
+      }, 'production')
+
+      expect(r.restored).toBe(true)
+      expect(await getHeadSha(pod)).toBe(sha)
+      expect(warnings.join('\n')).toContain('p1/published/production/repo.git.tar.gz')
+    } finally {
+      for (const d of [src, pod]) rmSync(d, { recursive: true, force: true })
+    }
+  })
+
+  test('a pod with no PUBLISHED_ENVIRONMENT reads the legacy repo (rolled by an older API)', async () => {
+    s3store.clear()
+    const src = tmp('pub-nokey-src-')
+    const pod = tmp('pub-nokey-pod-')
+    try {
+      const sha = await sourceRepo(src, 'legacy')
+      await storeRepo(src, 'p1/repo.git.tar.gz')
+
+      const r = await restorePublishedRepoFromStore(pod, { projectId: 'p1', bucket: 'b', logger: NOOP }, null)
+
+      expect(r.restored).toBe(true)
+      expect(await getHeadSha(pod)).toBe(sha)
+    } finally {
+      for (const d of [src, pod]) rmSync(d, { recursive: true, force: true })
+    }
+  })
+
+  test('the environment stamp wins over a legacy stamp that disagrees', async () => {
+    s3store.clear()
+    s3store.set(publishedSourceStampKey('p1', 'production'), Buffer.from('prod-sha\n'))
+    s3store.set('p1/project-src.sha', Buffer.from('staging-sha\n'))
+
+    const sha = await readPublishedSourceStamp({ projectId: 'p1', bucket: 'b', logger: NOOP }, 'production')
+
+    expect(sha).toBe('prod-sha')
+  })
+
+  test('only a legacy stamp present is read (warn and serve), and its absence is null', async () => {
+    s3store.clear()
+    s3store.set('p1/project-src.sha', Buffer.from('legacy-sha\n'))
+    const warnings: string[] = []
+    const cfg = { projectId: 'p1', bucket: 'b', logger: { log: () => {}, warn: (m: string) => warnings.push(m), error: () => {} } }
+
+    expect(await readPublishedSourceStamp(cfg, 'production')).toBe('legacy-sha')
+    expect(warnings.join('\n')).toContain('no published source stamp for p1/production')
+
+    s3store.clear()
+    expect(await readPublishedSourceStamp({ projectId: 'p1', bucket: 'b', logger: NOOP }, 'production')).toBeNull()
+  })
+
+  test("reports whether the environment has its own archive, so the S3 fallback can tell", async () => {
+    s3store.clear()
+    const cfg = { projectId: 'p1', bucket: 'b', logger: NOOP }
+    expect(await publishedSourceArchiveExists(cfg, 'production')).toBe(false)
+
+    s3store.set(publishedSourceArchiveKey('p1', 'production'), Buffer.from('bytes'))
+    expect(await publishedSourceArchiveExists(cfg, 'production')).toBe(true)
+    // The other environment's fallback is still its own object, not this one.
+    expect(await publishedSourceArchiveExists(cfg, 'staging')).toBe(false)
+  })
+
+  test('every published key lives under the environment prefix', () => {
+    expect(publishedSourceRepoKey('p1', 'staging')).toBe('p1/published/staging/repo.git.tar.gz')
+    expect(publishedSourceArchiveKey('p1', 'production')).toBe('p1/published/production/project-src.tar.gz')
+    expect(publishedSourceStampKey('p1', 'production')).toBe('p1/published/production/project-src.sha')
   })
 })

@@ -14,11 +14,15 @@ const substrate = { kind: 'knative' as 'knative' | 'metal' }
 mock.module('../../lib/knative-project-manager', () => ({
   getKnativeProjectManager: () => ({}),
   getProjectPodUrl: async () => pod.url,
+  getProjectPodTarget: async (projectId: string) => ({ url: pod.url, runtimeKey: `ws:proj:${projectId}` }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'rt-test',
 }))
 mock.module('../../lib/substrate/router', () => ({
+  // The publish asks this for the substrate hosting the EDITING runtime — the
+  // only one that can write the source a published pod boots (SHO-736 §A).
+  getProjectSubstrate: async () => ({ kind: 'knative' }),
   getPublishSubstrate: async () => ({ kind: substrate.kind }),
 }))
 

@@ -23,11 +23,12 @@ export type AnchoredProjectRuntimeArgs = {
   readonlyProjectIds: string[]
 }
 
+/** `runtimeKey` is the identity behind `url`, when the resolver knows it (SHO-699). */
 export type ResolvedPod =
-  | { mode: 'k8s'; url: string }
-  | { mode: 'metal'; url: string }
-  | { mode: 'host-tunnel'; url: string; instanceId?: string }
-  | { mode: 'host'; url: string; runtime: IProjectRuntime }
+  | { mode: 'k8s'; url: string; runtimeKey?: string }
+  | { mode: 'metal'; url: string; runtimeKey?: string }
+  | { mode: 'host-tunnel'; url: string; instanceId?: string; runtimeKey?: string }
+  | { mode: 'host'; url: string; runtime: IProjectRuntime; runtimeKey?: string }
 
 export interface ResolvePodUrlOpts {
   logTag?: string
@@ -112,12 +113,17 @@ async function resolveAnchoredProject(
   })
 
   if (resolved.mode === 'host') {
-    return { mode: 'host', url: resolved.url, runtime: resolved.runtime }
+    return { mode: 'host', url: resolved.url, runtime: resolved.runtime, runtimeKey: resolved.runtimeKey }
   }
   if (resolved.mode === 'host-tunnel') {
-    return { mode: 'host-tunnel', url: resolved.url, instanceId: resolved.instanceId }
+    return {
+      mode: 'host-tunnel',
+      url: resolved.url,
+      instanceId: resolved.instanceId,
+      runtimeKey: resolved.runtimeKey,
+    }
   }
-  return { mode: resolved.mode, url: resolved.url }
+  return { mode: resolved.mode, url: resolved.url, runtimeKey: resolved.runtimeKey }
 }
 
 /**

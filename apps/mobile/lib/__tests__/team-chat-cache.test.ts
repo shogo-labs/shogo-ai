@@ -68,4 +68,29 @@ describe('team chat cache', () => {
     expect(await cache.readCachedList('u1', 'w1')).toBeNull()
     expect(store.get('unrelated')).toBe('keep')
   })
+
+  // SHO-705 §C: the message list is gated on the conversation shell, so the
+  // shell has to come from the device rather than from `GET /conversations/:id`.
+  test('the conversation shell paints from the device before the network answers', async () => {
+    const detail = { id: 'c1', title: 'Team chat', workspaceId: 'w1' } as any
+    cache.cacheConversation('u1', 'c1', detail)
+    expect(cache.peekCachedConversation('u1', 'c1')).toBe(detail)
+    await flush()
+    // A reload: this session's mirror is empty, the device still has it.
+    cache.resetTeamChatCacheState()
+    expect(cache.peekCachedConversation('u1', 'c1')).toBeNull()
+    expect((await cache.readCachedConversation('u1', 'c1'))?.id).toBe('c1')
+    // The read seeds the mirror, so the next paint in this session is synchronous.
+    expect(cache.peekCachedConversation('u1', 'c1')?.id).toBe('c1')
+  })
+
+  test('a cached shell is scoped to its user and cleared on sign-out', async () => {
+    cache.cacheConversation('u1', 'c1', { id: 'c1' } as any)
+    await flush()
+    expect(cache.peekCachedConversation('u2', 'c1')).toBeNull()
+    expect(await cache.readCachedConversation('u2', 'c1')).toBeNull()
+    await cache.clearTeamChatCache()
+    expect(cache.peekCachedConversation('u1', 'c1')).toBeNull()
+    expect(await cache.readCachedConversation('u1', 'c1')).toBeNull()
+  })
 })

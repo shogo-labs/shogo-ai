@@ -19,7 +19,7 @@
  */
 
 import { spawn, type Subprocess } from 'bun'
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync } from 'fs'
 import { join } from 'path'
 import { classConfig, config, stackCacheGeneration, type VmClass } from './config'
 import { DataDriveProvisioner, WORKSPACE_DRIVE_SUFFIX, WORKSPACE_DRIVE_WORKSPACE_REL } from './data-drive'
@@ -872,6 +872,47 @@ export class FirecrackerVMManager {
    */
   rootfsDeviceMapped(vmId: string): Promise<boolean> {
     return this.rootfs.deviceMapped(vmId)
+  }
+
+  /**
+   * Does a firecracker process this manager tracks still have `path` open?
+   *
+   * The pool's maps cannot answer that for a drive: a drive's file name is not
+   * derivable from a VM id (`fcvm-888-<token>.ws.ext4`), and a claimed VM is in
+   * no map until `/pool/assign` returns. The kernel can answer — a running FC
+   * holds its drives open for the VM's whole life — so the orphan GC asks
+   * /proc before unlinking one. Belt and braces behind the pool's own
+   * protection (SHO-701).
+   */
+  driveOpenByRunningVm(path: string): boolean {
+    const pids: number[] = []
+    for (const proc of this.procs.values()) {
+      if (proc.exitCode === null && !proc.killed && proc.pid) pids.push(proc.pid)
+    }
+    for (const pid of this.adopted.values()) if (pidAlive(pid)) pids.push(pid)
+    if (pids.length === 0) return false
+    let real = path
+    try {
+      real = realpathSync(path)
+    } catch {
+      return false // gone already — nothing can be holding it
+    }
+    for (const pid of pids) {
+      let fds: string[]
+      try {
+        fds = readdirSync(`/proc/${pid}/fd`)
+      } catch {
+        continue // no /proc (not Linux) or the process just exited
+      }
+      for (const fd of fds) {
+        try {
+          if (readlinkSync(`/proc/${pid}/fd/${fd}`) === real) return true
+        } catch {
+          /* fd closed under us */
+        }
+      }
+    }
+    return false
   }
 
   /**

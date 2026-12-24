@@ -590,7 +590,7 @@ describe('SHO-631 acceptance: publish projects into an existing workspace', () =
     expect(withChannel.json.error.code).toBe('workspace_move_existing_projects_only')
   })
 
-  test('AC4: an over-quota target is refused at plan time, on its own usage', async () => {
+  test('AC4 (SHO-695): a target past its allowance is not a wall — the overage is billable, and the plan says so', async () => {
     const planned = await call('/plan', {
       workspaceId: t.source,
       direction: 'desktop_to_cloud',
@@ -599,21 +599,21 @@ describe('SHO-631 acceptance: publish projects into an existing workspace', () =
       selection: selectProjects([t.movedProject]),
     })
     expect(planned.status).toBe(200)
-    expect(planned.json.plan.quota).toMatchObject({ ok: false, limitBytes: MICRO_LIMIT_BYTES, usedBytes: MICRO_LIMIT_BYTES })
-    expect(planned.json.plan.totals.bytes).toBeGreaterThan(0)
-    expect(planned.json.plan.warnings.join(' ')).toContain('already used')
-
-    const started = await call('/', {
-      workspaceId: t.source,
-      direction: 'desktop_to_cloud',
-      targetKind: 'cloud',
-      targetWorkspaceId: t.fullTarget,
-      selection: selectProjects([t.movedProject]),
+    // SHO-423 made the tier number an allowance, not a cap: bytes above it are
+    // billed as storage, and the destination here can pay. Refusing it shut out
+    // every real workspace (SHO-695) — including Shogo AI's own 4.76 GiB.
+    expect(planned.json.plan.quota).toMatchObject({
+      ok: true,
+      limitBytes: null,
+      allowanceBytes: MICRO_LIMIT_BYTES,
+      usedBytes: MICRO_LIMIT_BYTES,
     })
-    expect(started.status).toBe(413)
-    expect(started.json.error.code).toBe('workspace_move_over_quota')
-    // Nothing was written: no project landed in the full workspace.
-    expect(await prisma.project.count({ where: { workspaceId: t.fullTarget } })).toBe(0)
+    expect(planned.json.plan.quota.overageBytes).toBeGreaterThan(0)
+    expect(planned.json.plan.totals.bytes).toBeGreaterThan(0)
+    expect(planned.json.plan.warnings.join(' ')).toMatch(/billed as storage/i)
+    // Starting it is the two-process suite's job (plan → start → done against a
+    // real second process); a target that *cannot* pay gets the bucket's 402,
+    // proven in `sho695-move-existing-device-key.test.ts`.
   })
 
   test('AC1/AC5: the move lands two projects without creating a workspace or touching the target’s own rows', async () => {

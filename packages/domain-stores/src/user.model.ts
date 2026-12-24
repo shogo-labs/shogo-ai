@@ -33,6 +33,7 @@ export const UserModel = types
     buddyLook: types.optional(types.string, ""),
     homeRegion: types.optional(types.string, ""),
     emailCanonical: types.optional(types.string, ""),
+    nameCanonical: types.optional(types.string, ""),
     firstCapHitAt: types.optional(types.number, 0),
     firstPreviewSeenAt: types.optional(types.number, 0),
     lifecycleEmailOptOutAt: types.optional(types.number, 0),

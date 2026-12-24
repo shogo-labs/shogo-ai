@@ -30,6 +30,7 @@ function recordingDeps(overrides: Partial<PublishedSiteTeardownDeps> = {}) {
     },
     clearSitePassword: track('site-password'),
     clearServerBackedFlag: track('server-backed-flag'),
+    clearPausedMarker: track('paused-marker'),
     clearCustomDomains: track('custom-domains'),
     deletePublishPointer: track('publish-pointer'),
     ...overrides,
@@ -50,6 +51,7 @@ describe('teardownPublishedSite', () => {
       'static-bundle',
       'site-password',
       'server-backed-flag',
+      'paused-marker',
       'custom-domains',
       'publish-pointer',
     ])
@@ -61,6 +63,7 @@ describe('teardownPublishedSite', () => {
       'static-bundle:my-site',
       'site-password',
       'server-backed-flag',
+      'paused-marker',
       'custom-domains',
       'publish-pointer',
     ])
@@ -124,6 +127,7 @@ describe('teardownPublishedSite', () => {
       deleteDataArchive: boom,
       clearSitePassword: boom,
       clearServerBackedFlag: boom,
+      clearPausedMarker: boom,
       clearCustomDomains: boom,
       deletePublishPointer: boom,
     }
@@ -133,7 +137,7 @@ describe('teardownPublishedSite', () => {
       deps,
     })
 
-    expect(outcomes).toHaveLength(8)
+    expect(outcomes).toHaveLength(9)
     expect(outcomes.every((o) => !o.ok)).toBe(true)
   })
 })

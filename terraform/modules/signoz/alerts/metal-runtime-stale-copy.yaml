@@ -1,0 +1,69 @@
+# SigNoz alert: metal runtime stale copy
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts`. Schema notes: see the module
+# README. One `alert:` per file: the script parses each file as a SINGLE
+# document, so a second `---` here breaks the apply for every alert.
+
+# Warning: a second host has held a SNAPSHOT of this key for 6 hours. Only one
+# copy runs, so this is disk and a stale-tree hazard rather than corruption.
+
+alert: MetalRuntimeStaleCopy
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          aggregations:
+            - metricName: metal.runtime.invariant_violations
+              timeAggregation: avg
+              spaceAggregation: max
+          filter:
+            expression: "kind = 'duplicate_stale_copy'"
+          legend: "stale snapshot copies"
+          stepInterval: 60s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: warning
+        op: above
+        matchType: at_least_once
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 6h
+    frequency: 5m
+labels:
+  severity: warning
+  team: platform
+  incident_class: metal
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 12h
+    alertStates: [firing]
+annotations:
+  summary: "Metal stale copy: {{$value}} runtime(s) cached on a host that is not their owner"
+  description: |
+    A non-owner host holds a local snapshot of a runtime it should not have — the
+    leftover of an earlier failover, or an agent self-update that adopted a copy.
+    Nothing is being written twice today, but it will leak the disk until GC and
+    could be resumed by a routing mistake.
+
+    Triage: `[metal-audit] INVARIANT VIOLATION duplicate_host (stale_copy)`
+    names the key and the hosts. Discard the copy on the non-owner with the
+    repair path (`discardCopy`), which drops the local snapshot without touching
+    durable. Do NOT loop `/recycle` or `/stop` at a stale copy: it is kept alive
+    by adopt and re-appears on the next release.
+
+    Runbook: docs/runbooks/metal-fleet.md

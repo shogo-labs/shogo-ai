@@ -27,14 +27,14 @@ describe('uploadLimitBytes (SHO-627)', () => {
     for (const kind of KINDS) expect(uploadLimitBytes(kind)).toBeNull()
   })
 
-  it('keeps the 50 MB cloud ceiling when local mode is off', () => {
+  it('keeps the 500 MB cloud ceiling when local mode is off', () => {
     delete process.env.SHOGO_LOCAL_MODE
-    for (const kind of KINDS) expect(uploadLimitBytes(kind)).toBe(50 * MB)
+    for (const kind of KINDS) expect(uploadLimitBytes(kind)).toBe(500 * MB)
   })
 
   it('reads the flag at call time, not import time', () => {
     delete process.env.SHOGO_LOCAL_MODE
-    expect(uploadLimitBytes('conversation-file')).toBe(50 * MB)
+    expect(uploadLimitBytes('conversation-file')).toBe(500 * MB)
     process.env.SHOGO_LOCAL_MODE = 'true'
     expect(uploadLimitBytes('conversation-file')).toBeNull()
   })

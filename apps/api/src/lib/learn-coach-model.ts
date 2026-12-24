@@ -14,6 +14,23 @@ import { DEFAULT_ASSISTANT_MODEL, resolveLanguageModel } from './resolve-languag
 export const LEARN_COACH_MODEL_ID = DEFAULT_ASSISTANT_MODEL
 export const LEARN_COACH_MAX_OUTPUT_TOKENS = 400
 
+/**
+ * What `POST /api/learn/coach` accepts, so the proxy's `learn_coach` policy and
+ * the route that builds the request agree on one set of numbers: the last
+ * `LEARN_COACH_MAX_MESSAGES` turns, each cut to
+ * `LEARN_COACH_MAX_MESSAGE_CHARS`, plus the lesson context the system prompt
+ * carries.
+ */
+export const LEARN_COACH_MAX_MESSAGES = 20
+export const LEARN_COACH_MAX_MESSAGE_CHARS = 4_000
+export const LEARN_COACH_MAX_CONTEXT_CHARS = 16_000
+
+/** Longest input text one coach call can send, with headroom for the system prompt. */
+export const LEARN_COACH_MAX_INPUT_CHARS =
+  LEARN_COACH_MAX_MESSAGES * LEARN_COACH_MAX_MESSAGE_CHARS +
+  LEARN_COACH_MAX_CONTEXT_CHARS +
+  8_000
+
 export async function generateLearnCoachReply(input: {
   system: string
   messages: Array<{ role: 'user' | 'assistant'; content: string }>

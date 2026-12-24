@@ -20,16 +20,21 @@ const state = {
   settings: new Map<string, string>(),
   sweeps: 0,
   indexCalls: [] as number[],
+  creates: 0,
+  updateFails: null as any,
 }
 
 const platformSetting = {
   updateMany: async ({ where, data }: any) => {
+    if (state.updateFails) throw state.updateFails
     const current = state.settings.get(where.key)
     if (current === undefined || !(current < where.value.lt)) return { count: 0 }
     state.settings.set(where.key, data.value)
     return { count: 1 }
   },
+  findUnique: async ({ where }: any) => (state.settings.has(where.key) ? { key: where.key } : null),
   create: async ({ data }: any) => {
+    state.creates++
     if (state.settings.has(data.key)) {
       const err: any = new Error('Unique constraint failed on the fields: (`key`)')
       err.code = 'P2002'
@@ -89,6 +94,8 @@ beforeEach(() => {
   state.settings.clear()
   state.sweeps = 0
   state.indexCalls = []
+  state.creates = 0
+  state.updateFails = null
   setSystemTime(T0)
 })
 
@@ -119,6 +126,55 @@ describe('claimRegionPeriod', () => {
   it('a claim of a different period length does not block the minute claim', async () => {
     expect(await claimRegionPeriod('channels-indexer-full', 60 * MINUTE, T0, 'us-ashburn-1')).toBe(true)
     expect(await claimRegionPeriod('channels-indexer', MINUTE, T0, 'us-ashburn-1')).toBe(true)
+  })
+
+  // SHO-714: a lost claim must not cost a duplicate-key INSERT. Before the fix
+  // every loser fell through to `create` and ate a P2002 — ~17,000 Postgres
+  // ERRORs a day in prod.
+  it('never inserts once the row exists: 3 pods racing an already-claimed minute', async () => {
+    expect(await claimRegionPeriod('chat-dead-reply-sweep', MINUTE, T0, 'us-ashburn-1')).toBe(true)
+    expect(state.creates).toBe(1)
+
+    state.creates = 0
+    const later = new Date(T0.getTime() + 20_000)
+    const wins = await Promise.all([
+      claimRegionPeriod('chat-dead-reply-sweep', MINUTE, later, 'us-ashburn-1'),
+      claimRegionPeriod('chat-dead-reply-sweep', MINUTE, later, 'us-ashburn-1'),
+      claimRegionPeriod('chat-dead-reply-sweep', MINUTE, later, 'us-ashburn-1'),
+    ])
+    expect(wins.filter(Boolean)).toHaveLength(0)
+    expect(state.creates).toBe(0)
+  })
+
+  it('never inserts on the 59 ticks inside an hour it did not win', async () => {
+    const HOUR = 60 * MINUTE
+    expect(await claimRegionPeriod('channels-indexer-full', HOUR, T0, 'us-ashburn-1')).toBe(true)
+    expect(state.creates).toBe(1)
+
+    state.creates = 0
+    for (let minute = 1; minute < 60; minute++) {
+      const at = new Date(T0.getTime() + minute * MINUTE)
+      expect(await claimRegionPeriod('channels-indexer-full', HOUR, at, 'us-ashburn-1')).toBe(false)
+    }
+    expect(state.creates).toBe(0)
+  })
+
+  it('fails open on a non-P2002 database error, and says so', async () => {
+    const broken: any = new Error('connection terminated unexpectedly')
+    broken.code = 'P1001'
+    state.updateFails = broken
+    const warn = console.warn
+    const warnings: unknown[][] = []
+    console.warn = ((...args: unknown[]) => {
+      warnings.push(args)
+    }) as typeof console.warn
+    try {
+      expect(await claimRegionPeriod('vm-usage-bill', 60 * MINUTE, T0, 'us-ashburn-1')).toBe(true)
+    } finally {
+      console.warn = warn
+    }
+    expect(warnings).toHaveLength(1)
+    expect(String(warnings[0][0])).toContain('vm-usage-bill')
   })
 })
 

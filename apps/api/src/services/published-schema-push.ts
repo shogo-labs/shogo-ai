@@ -35,6 +35,21 @@ export interface PushPublishedSchemaInput {
   schema: string
   /** Seed SQL from the runtime, or null to push the schema only. */
   seedSql: string | null
+  /**
+   * Empty the database before the seed loads.
+   *
+   * A first Postgres deploy that pushed its schema and seeded it, then died
+   * before the revision rolled, leaves those rows behind. The next attempt
+   * seeds the same ids again, so a plain INSERT only fails on a duplicate key
+   * — with the schema already applied and the publish reported `seed_failed`.
+   * `--force-reset` recreates the schema and empties it in one step, which is
+   * provably empty without enumerating tables.
+   *
+   * Only ever set for an environment that is not yet serving on Postgres
+   * (`dbProvider !== 'postgres'`), where the rows can only have come from a
+   * failed attempt at the same move.
+   */
+  resetBeforeSeed?: boolean
   /** Direct (non-pooled) Postgres URL. */
   databaseUrl: string
 }
@@ -91,7 +106,11 @@ export async function pushPublishedSchema(
     // Prisma 7 has no `--skip-generate` on `db push` and no `--schema` on
     // `db execute`; either flag makes the command print its help and exit 1.
     try {
-      await run(['db', 'push', '--config', configPath], workDir, env)
+      await run(
+        input.resetBeforeSeed ? ['db', 'push', '--force-reset', '--config', configPath] : ['db', 'push', '--config', configPath],
+        workDir,
+        env,
+      )
     } catch (err: any) {
       return {
         ok: false,

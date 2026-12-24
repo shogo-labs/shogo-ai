@@ -17,6 +17,13 @@ import {
   meetingStreamOpen,
   meetingStreamSocketData,
 } from './services/meeting-live-stream'
+import { NOT_LIVE_RELAY, upgradeLiveRelaySocket } from './lib/live-ws-upgrade'
+import {
+  isLiveRelayData,
+  liveRelayClose,
+  liveRelayMessage,
+  liveRelayOpen,
+} from './lib/live-session-relay'
 import { bootstrapLocalDatabase } from './lib/local-bootstrap'
 import {
   createLocalPtyBridgeHandlers,
@@ -91,6 +98,10 @@ const server = Bun.serve({
       if ((bunServer as any).upgrade(req, { data })) return undefined
       return new Response('WebSocket upgrade failed', { status: 500 })
     }
+    // EZ Mode / SDK Live voice. The desktop mints this socket itself and
+    // `/api/ai` is LOCAL_ONLY, so the upgrade has to exist here too (SHO-676).
+    const liveUpgrade = await upgradeLiveRelaySocket(req, bunServer as any)
+    if (liveUpgrade !== NOT_LIVE_RELAY) return liveUpgrade
     const upgrade = await upgradeLocalPtySocket(req, bunServer, runtimeManager)
     if (upgrade !== null) return upgrade
     return app.fetch(req, bunServer)
@@ -99,6 +110,7 @@ const server = Bun.serve({
     open(ws: any) {
       if (isConversationSocketData(ws.data)) conversationSocketHandlers.open(ws)
       else if (isCloudSocketRelayData(ws.data)) cloudSocketRelayHandlers.open(ws)
+      else if (isLiveRelayData(ws.data)) liveRelayOpen(ws)
       else if (isMeetingStreamSocketData(ws.data)) meetingStreamOpen(ws)
       else if (isLocalPtyBridgeData(ws.data)) {
         countTerminalSession(runtimeManager, ws.data, 1)
@@ -108,12 +120,14 @@ const server = Bun.serve({
     message(ws: any, message: any) {
       if (isConversationSocketData(ws.data)) void conversationSocketHandlers.message(ws, message)
       else if (isCloudSocketRelayData(ws.data)) cloudSocketRelayHandlers.message(ws, message)
+      else if (isLiveRelayData(ws.data)) liveRelayMessage(ws, message)
       else if (isMeetingStreamSocketData(ws.data)) meetingStreamMessage(ws, message)
       else if (isLocalPtyBridgeData(ws.data)) ptyBridge.message(ws, message)
     },
     close(ws: any, code?: number, reason?: string) {
       if (isConversationSocketData(ws.data)) conversationSocketHandlers.close(ws)
       else if (isCloudSocketRelayData(ws.data)) cloudSocketRelayHandlers.close(ws)
+      else if (isLiveRelayData(ws.data)) liveRelayClose(ws)
       else if (isMeetingStreamSocketData(ws.data)) meetingStreamClose(ws)
       else if (isLocalPtyBridgeData(ws.data)) {
         countTerminalSession(runtimeManager, ws.data, -1)

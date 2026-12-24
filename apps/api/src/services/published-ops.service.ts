@@ -27,6 +27,7 @@ import {
   deleteEnvironmentRow,
   getEnvironment,
   listEnvironments,
+  restoreEnvironmentsAfterWalletPaid,
   scaleSettingsOf,
   setEnvironmentScale,
   type PublishedEnvironmentRow,
@@ -35,6 +36,7 @@ import {
 } from './published-environments.service'
 import { computePublishedCost, roundUsd } from '../config/published-pricing'
 import { resolvePublishedRuntimeImage } from '../lib/published-image'
+import { clearPublishedPaused, setPublishedPaused } from '../lib/cloudflare-server-backed-kv'
 import { publishedImageDigestRef, publishedImageRepositoryOf } from '@shogo/shared-runtime/published-image-ref'
 
 /**
@@ -261,23 +263,39 @@ export async function getEnvironmentLogs(
 }
 
 /**
- * Out-of-funds clamp, applied end to end (SHO-308 §9).
+ * Out-of-funds clamp, applied end to end (SHO-308 §9, SHO-670).
  *
  * `clampEnvironmentsForExhaustedWallet` only rewrites the rows; Knative keeps
- * serving until the new scale is pushed, so this is the function the billing job
- * calls. Prod is never taken down — it is held at max-scale 1 — and staging is
- * dropped to zero. Returns the environments that were actually re-scaled.
+ * serving until the new scale is pushed, and the edge keeps serving the app
+ * until the paused marker is written. A refused site keeps no warm pod; once the
+ * unpaid stretch outlives the grace period, its subdomain — and every custom
+ * hostname, which the Worker resolves to that subdomain — serves the "paused,
+ * billing" page instead of the app. An already-paused site is reported on every
+ * tick with `scaleDirty: false`, so the marker is re-asserted until a write
+ * succeeds instead of the row being "paused" on paper only (QA D1).
  */
+export interface WalletClampResult {
+  environment: PublishedEnvironmentRow
+  settings: PublishedScaleSettings
+  /** The scale reached Knative (false on a marker-only tick, or when it failed). */
+  applied: boolean
+  /** The row was rewritten; `false` means this tick only re-asserted the marker. */
+  scaleDirty: boolean
+}
+
 export async function applyExhaustedWalletClamp(
   projectId: string,
-): Promise<Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }>> {
-  const changed = await clampEnvironmentsForExhaustedWallet(projectId)
+  opts: { refusedSince?: Date | null; now?: Date } = {},
+): Promise<WalletClampResult[]> {
+  const changed = await clampEnvironmentsForExhaustedWallet(projectId, opts)
   if (changed.length === 0) return []
   const k8s = isKubernetes()
-  const results: Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }> = []
+  const results: WalletClampResult[] = []
   for (const change of changed) {
     let applied = false
-    if (k8s) {
+    // A tick that only re-asserts the paused marker has no new scale to push:
+    // the row was already at 0/1 and Knative already knows it.
+    if (k8s && change.scaleDirty) {
       try {
         const mgr = await manager()
         await mgr.setPublishedScale(projectId, change.settings, change.environment.name as PublishedEnvironmentName)
@@ -291,7 +309,52 @@ export async function applyExhaustedWalletClamp(
         )
       }
     }
-    results.push({ ...change, applied })
+    if (change.paused) {
+      const marked = await setPublishedPaused(change.environment.subdomain)
+      if (!marked) {
+        console.warn(
+          `[published-ops] ${projectId}/${change.environment.name} is paused but the edge marker could not be written (retrying next tick)`,
+        )
+      }
+    }
+    results.push({
+      environment: change.environment,
+      settings: change.settings,
+      applied,
+      scaleDirty: change.scaleDirty,
+    })
+  }
+  return results
+}
+
+/**
+ * The wallet paid (SHO-670): restore the pre-refusal scale, push it, and take
+ * the site off the paused page so it serves its app again with no action from
+ * the owner.
+ */
+export async function applyWalletRestore(
+  projectId: string,
+): Promise<Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }>> {
+  const restored = await restoreEnvironmentsAfterWalletPaid(projectId)
+  if (restored.length === 0) return []
+  const k8s = isKubernetes()
+  const results: Array<{ environment: PublishedEnvironmentRow; settings: PublishedScaleSettings; applied: boolean }> = []
+  for (const change of restored) {
+    let applied = false
+    if (k8s) {
+      try {
+        const mgr = await manager()
+        await mgr.setPublishedScale(projectId, change.settings, change.environment.name as PublishedEnvironmentName)
+        applied = true
+      } catch (err: any) {
+        console.warn(
+          `[published-ops] restore ${projectId}/${change.environment.name} could not reach Knative:`,
+          err?.message ?? err,
+        )
+      }
+    }
+    await clearPublishedPaused(change.environment.subdomain)
+    results.push({ environment: change.environment, settings: change.settings, applied })
   }
   return results
 }
@@ -503,8 +566,11 @@ export async function deleteEnvironment(
     await mgr.deletePublishedDomainMapping(env.subdomain).catch(() => {})
   }
   try {
-    const { clearServerBackedFlag } = await import('../lib/cloudflare-server-backed-kv')
+    const { clearServerBackedFlag, clearPublishedPaused } = await import('../lib/cloudflare-server-backed-kv')
     await clearServerBackedFlag(env.subdomain)
+    // The paused marker shares that namespace: a deleted environment must not
+    // leave a 503 in front of a subdomain the project can stage again (QA D2).
+    await clearPublishedPaused(env.subdomain)
   } catch {
     // Edge KV is best-effort; the row removal is what matters.
   }

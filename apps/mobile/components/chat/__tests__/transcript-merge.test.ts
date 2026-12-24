@@ -34,6 +34,14 @@ const reply = (id: string, at?: number): M => ({
 
 const ids = (rows: M[]) => rows.map((row) => row.id)
 
+/** What a message says, whatever shape the test built it in. */
+const textOf = (row: M): string =>
+  row.content ??
+  ((row.parts as any[]) ?? [])
+    .filter((part) => part?.type === "text")
+    .map((part) => String(part.text ?? ""))
+    .join(" ")
+
 describe("mergeTranscriptRows", () => {
   test("a live reply is replaced in place by the saved row for its turn", () => {
     // Screen: the prompt, then the streaming bubble (no createdAt, and its id
@@ -100,6 +108,60 @@ describe("mergeTranscriptRows", () => {
   test("an empty delta leaves the screen exactly as it was", () => {
     const live = [user("u1", 1000), reply("live", undefined)]
     expect(mergeTranscriptRows(live, [])).toBe(live)
+  })
+
+  /**
+   * SHO-675. Reopening a chat painted the last reply twice: the device copy
+   * still held the turn live — this window's echo of the prompt as the user
+   * row and the streamed bubble as the reply, neither with a `createdAt` — and
+   * the page read brought the rows the server saved for that same turn. No id
+   * matched (the live copy carries SDK ids), so the rows were added beside the
+   * live copy. The page's own prompt is the anchor: the saved turn replaces its
+   * live copy where it sits.
+   */
+  describe("SHO-675: a page that saved a turn the device copy still holds live", () => {
+    const liveTurn = (): M[] => [
+      user("u1", 1000),
+      reply("a1", 1001),
+      { id: "sdk-echo", role: "user", content: "does it survive?" },
+      { id: "sdk-reply", role: "assistant", parts: [{ type: "text", text: "it survives" }] },
+    ]
+    const savedTurn = (): M[] => [
+      { id: "row-prompt", role: "user", content: "does it survive?", createdAt: 2000 },
+      { id: "row-reply", role: "assistant", content: "it survives (saved)", createdAt: 2001 },
+    ]
+
+    test("the saved prompt and reply replace the live copy, in place", () => {
+      const merged = mergeTranscriptRows(liveTurn(), savedTurn())
+      expect(ids(merged)).toEqual(["u1", "a1", "row-prompt", "row-reply"])
+      expect(merged.filter((row) => row.role === "user" && row.content === "does it survive?")).toHaveLength(1)
+      expect(merged.filter((row) => textOf(row).startsWith("it survives"))).toHaveLength(1)
+    })
+
+    test("the row order the page arrived in does not matter", () => {
+      const merged = mergeTranscriptRows(liveTurn(), [...savedTurn()].reverse())
+      expect(ids(merged)).toEqual(["u1", "a1", "row-prompt", "row-reply"])
+    })
+
+    test("a page still ending on the prompt keeps the live reply", () => {
+      const merged = mergeTranscriptRows(liveTurn(), [savedTurn()[0]])
+      expect(ids(merged)).toEqual(["u1", "a1", "row-prompt", "sdk-reply"])
+      expect(merged[merged.length - 1].id).toBe("sdk-reply")
+    })
+
+    test("a page behind the screen never takes the reply it is watching", () => {
+      const merged = mergeTranscriptRows(liveTurn(), [
+        { id: "row-old-prompt", role: "user", content: "does it survive?", createdAt: 900 },
+        { id: "row-old-reply", role: "assistant", content: "old answer", createdAt: 901 },
+      ])
+      expect(merged.some((row) => row.id === "sdk-reply")).toBe(true)
+      expect(merged.filter((row) => row.role === "assistant")).toHaveLength(3)
+    })
+
+    test("a page with no prompt row of its own is not an anchor", () => {
+      const merged = mergeTranscriptRows(liveTurn(), [savedTurn()[1]])
+      expect(ids(merged)).toEqual(["u1", "a1", "sdk-echo", "sdk-reply", "row-reply"])
+    })
   })
 
   /**

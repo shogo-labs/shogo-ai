@@ -18,12 +18,12 @@ import { Alert, Platform, Pressable, Switch, View } from 'react-native'
 import { CloudOff, Cloud as CloudIcon } from 'lucide-react-native'
 import { Text } from './account-sheet-chrome'
 import { API_URL } from '../../lib/api'
-import { authClient } from '../../lib/auth-client'
+import { nativeSessionCookie } from '../../lib/auth-client'
 import { Spinner } from '@/components/ui/spinner'
 
 function getAuthHeaders(): Record<string, string> {
   if (Platform.OS === 'web') return {}
-  const cookie = (authClient as any).getCookie?.()
+  const cookie = nativeSessionCookie()
   return cookie ? { Cookie: cookie } : {}
 }
 

@@ -354,7 +354,7 @@ describe('generated client boot guard', () => {
       writeFileSync(join(pkgDir, 'index.js'), body)
     }
     stub('prisma-adapter-bun-sqlite', 'export class PrismaBunSqlite { constructor(_o) {} }\n')
-    stub('@prisma/adapter-pg', 'export class PrismaPg { constructor(_o) {} }\n')
+    stub('@prisma/adapter-pg', 'export class PrismaPg { constructor(_o, opts) { console.log(JSON.stringify(opts ?? null)) } }\n')
 
     const entryDir = layout === 'postgres' ? join(root, 'src', 'lib') : root
     mkdirSync(entryDir, { recursive: true })
@@ -373,7 +373,7 @@ describe('generated client boot guard', () => {
     }
     if (databaseUrl !== undefined) env.DATABASE_URL = databaseUrl
     const run = spawnSync(process.execPath, [entry], { cwd: root, env, encoding: 'utf-8' })
-    return { status: run.status, stderr: run.stderr ?? '' }
+    return { status: run.status, stdout: run.stdout ?? '', stderr: run.stderr ?? '' }
   }
 
   it('exits when the SQLite client is booted with a Postgres URL', () => {
@@ -394,6 +394,14 @@ describe('generated client boot guard', () => {
   it('boots normally when the URL matches the client', () => {
     expect(boot(generateSqliteDbModule(), 'file:./prisma/dev.db', 'sqlite').status).toBe(0)
     expect(boot(generateDbModule(), 'postgres://user:pw@host/db', 'postgres').status).toBe(0)
+  })
+
+  it('hands the URL\'s ?schema= to the Postgres adapter', () => {
+    const scoped = boot(generateDbModule(), 'postgres://user:pw@host/db?schema=app_42', 'postgres')
+    expect(scoped.status).toBe(0)
+    expect(JSON.parse(scoped.stdout.trim())).toEqual({ schema: 'app_42' })
+    const unscoped = boot(generateDbModule(), 'postgres://user:pw@host/db', 'postgres')
+    expect(JSON.parse(unscoped.stdout.trim())).toEqual({})
   })
 
   it('boots normally with no DATABASE_URL at all (local dev, CI)', () => {

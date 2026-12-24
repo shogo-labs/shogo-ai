@@ -3,6 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import {
+  MetalAgentRestartingError,
   MetalHostUnreachableError,
   MetalWarmPoolController,
   NoMetalHostError,
@@ -361,6 +362,31 @@ describe('MetalWarmPoolController', () => {
     await expect(c.getMetalProjectUrl('p-owned')).rejects.toBeInstanceOf(MetalHostUnreachableError)
     expect(assigns).toEqual([])
     expect((await getMetalPlacementRegistry().getPlacement('p-owned'))?.hostId).toBe('ash-1')
+  })
+
+  it('does NOT fail over when the agent is still adopting its VMs (503 x-metal-restarting) (SHO-720)', async () => {
+    // The startup gate: the owner is up and re-adopting the microVMs that
+    // survived its restart, so it refuses /assign with the drain's retryable 503.
+    // Its VMs are alive, so a second host must never be booted for this key —
+    // that is exactly how the adopted VM (and its unsaved work) got orphaned.
+    _setAgentRestartRetry({ shortMs: 0, longMs: 0 })
+    const assigns: string[] = []
+    const fetchImpl = (async (url: string) => {
+      const host = new URL(url).host
+      if (host === '10.8.0.2:9900') {
+        return new Response('restarting', { status: 503, headers: { 'x-metal-restarting': '1' } })
+      }
+      assigns.push(host)
+      return new Response(JSON.stringify({ url: 'http://guest:8080', mode: 'assigned' }), { status: 200 })
+    }) as any
+    const c = new MetalWarmPoolController(fakeEnv(), fetchImpl)
+    c.registerHost({ ...REG, hostId: 'ash-1', meshIp: '10.8.0.2' })
+    c.registerHost({ ...REG, hostId: 'ash-2', meshIp: '10.8.0.3' })
+    await getMetalPlacementRegistry().setPlacement('p-adopting', 'ash-1', 'local')
+
+    await expect(c.getMetalProjectUrl('p-adopting')).rejects.toBeInstanceOf(MetalAgentRestartingError)
+    expect(assigns).toEqual([]) // the other host was never asked
+    expect((await getMetalPlacementRegistry().getPlacement('p-adopting'))?.hostId).toBe('ash-1')
   })
 
   it('without a placement, asks the hosts and lands on the one already running the key', async () => {
@@ -890,5 +916,45 @@ describe('agent restart tolerance', () => {
     expect(short.slept).toBeLessThanOrEqual(1_000)
     expect(long.slept).toBeLessThanOrEqual(10_000)
     expect(long.calls).toBeGreaterThan(short.calls)
+  })
+})
+
+describe('MetalWarmPoolController.backupProjectSource', () => {
+  beforeEach(() => {
+    _setMetalPlacementRegistry(new MetalPlacementRegistry(() => null))
+  })
+  afterEach(() => {
+    _setMetalPlacementRegistry(null)
+  })
+
+  it('separates a runtime that failed to write from a host that could not be asked', async () => {
+    const asked: string[] = []
+    const fetchImpl = (async (url: string, init: any) => {
+      const host = new URL(url).hostname
+      asked.push(`${host}${new URL(url).pathname}:${JSON.parse(init.body).projectId}`)
+      if (host === '10.8.0.2') return Response.json({ hostId: 'ash-1', saved: ['ws:proj:p1'], failed: [] })
+      if (host === '10.8.0.3') {
+        return Response.json({ hostId: 'ash-2', saved: [], failed: [{ runtimeKey: 'ws:w1', reason: 'source quarantined' }] })
+      }
+      if (host === '10.8.0.4') return new Response('not found', { status: 404 })
+      throw new Error('connect ECONNREFUSED')
+    }) as any
+    const c = new MetalWarmPoolController(fakeEnv(), fetchImpl)
+    c.registerHost({ ...REG, hostId: 'ash-1', meshIp: '10.8.0.2' })
+    c.registerHost({ ...REG, hostId: 'ash-2', meshIp: '10.8.0.3' })
+    c.registerHost({ ...REG, hostId: 'ash-3', meshIp: '10.8.0.4' })
+    c.registerHost({ ...REG, hostId: 'ash-4', meshIp: '10.8.0.5' })
+
+    const out = await c.backupProjectSource('p1')
+    expect(asked.sort()).toEqual([
+      '10.8.0.2/backup-source:p1',
+      '10.8.0.3/backup-source:p1',
+      '10.8.0.4/backup-source:p1',
+      '10.8.0.5/backup-source:p1',
+    ])
+    expect(out.saved).toEqual(['ws:proj:p1'])
+    expect(out.failed).toEqual([{ hostId: 'ash-2', runtimeKey: 'ws:w1', reason: 'source quarantined' }])
+    expect(out.unreachable.map((u) => u.hostId).sort()).toEqual(['ash-3', 'ash-4'])
+    expect(out.unreachable.find((u) => u.hostId === 'ash-3')?.reason).toBe('host agent predates /backup-source')
   })
 })

@@ -922,13 +922,13 @@ so your `ELEVENLABS_API_KEY` never touches the browser.
 
 `client.voice.live` exposes OpenAI GPT-Live through Shogo's authenticated
 gateway. The OpenAI key stays server-side, and Live sessions are billed by
-duration. `gpt-live-1` is intentionally not included in the main chat model
-picker or `client.llm()`.
+duration. `gpt-live-1.1` is the default and `gpt-live-1` remains available;
+neither is included in the main chat model picker or `client.llm()`.
 
 ```ts
 const live = client.voice.live!
 const session = live.connect({
-  model: 'gpt-live-1',
+  model: 'gpt-live-1.1',
   audio: {
     format: { type: 'audio/pcm', rate: 24000 },
     output: { voice: 'marin' },
@@ -951,6 +951,112 @@ For browser/mobile WebRTC, create an SDP offer with the platform's
 and apply the returned `transport.sdp` as the remote description. Audio then
 flows directly between the client and OpenAI while Shogo meters the session
 through a server-side sideband.
+
+### Gemini Live sessions
+
+`gemini-4-live` runs on the same Live gateway and the same billing meter, but
+Gemini Live is WebSocket-only (`BidiGenerateContent`): no WebRTC, and no
+server-run backend. The Google key stays server-side, and a session is billed
+from Gemini's own `usageMetadata` (audio and text tokens at their own rates,
+thinking as text output) rather than by the minute.
+
+The opening frame is Gemini's `setup` instead of `session.start`. Shogo
+validates it, rewrites the model to `models/gemini-4-live`, and merges in
+`sessionResumption` plus `contextWindowCompression` so a long call survives
+Google's connection rotation:
+
+```ts
+const socket = new WebSocket(
+  `${apiUrl.replace(/^http/, 'ws')}/api/ai/v1/live/sessions`,
+  // The second subprotocol authenticates the socket; the first is the protocol name.
+  ['shogo-live', `shogo-insecure-api-key.${apiKey}`],
+)
+
+socket.onopen = () => {
+  socket.send(JSON.stringify({
+    setup: {
+      model: 'gemini-4-live',
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Puck' } } },
+      },
+      systemInstruction: { parts: [{ text: 'You are a concise product partner.' }] },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+    },
+  }))
+}
+
+// Shogo mints the session id (Gemini has none) and sends it before setupComplete.
+// Then: audio/pcm at 16 kHz up as `realtimeInput.audio`, 24 kHz PCM back as
+// `serverContent.modelTurn.parts[].inlineData`, transcripts as
+// `serverContent.inputTranscription` / `outputTranscription`.
+```
+
+In the browser, `useLiveVoiceConversation` takes either mint: a WebRTC answer
+(`{ sessionId, sdp }`) or a socket
+(`{ transport: 'websocket', url, protocols?, sessionId? }`). It streams 16 kHz
+PCM, plays 24 kHz output, flushes playback on `interrupted`, and answers
+`toolCall.functionCalls` — including `delegate_to_shogo` — with `toolResponse`.
+
+### Pause and resume
+
+Every voice hook takes `pause()` / `resume()` and reports `isPaused` and
+`pauseMode`. Paused means the model does not hear the user and nothing plays;
+`resume()` continues the **same** session with its history. `useLiveVoiceConversation`
+also reports `isStandby`, which is GPT-Live's own view of the parked session.
+
+```tsx
+import { useLiveVoiceConversation } from '@shogo-ai/sdk/voice/react'
+
+const { start, pause, resume, isPaused, pauseMode, isStandby } = useLiveVoiceConversation({
+  mintSession: async (sdp) => {
+    const res = await fetch('/api/live/session', { method: 'POST', body: JSON.stringify({ sdp }) })
+    return res.json()
+  },
+})
+
+// UI: a pause button that shows what pausing costs on this provider.
+<button onClick={() => (isPaused ? resume() : pause())}>
+  {isPaused ? `Resume${isStandby ? ' (standby)' : ''}` : 'Pause'}
+</button>
+```
+
+`pauseMode` says what pausing actually buys you:
+
+| `pauseMode` | Provider | What `pause()` does | Billed while paused |
+| --- | --- | --- | --- |
+| `'standby'` | GPT-Live, minted with a speech wake policy and an idle timeout | Sends silence (the mic track stays live) and mutes the speaker, so the idle timeout drops the session into standby | The standby rate ($0.02/min for `gpt-live-1` / `gpt-live-1.1`) after the timeout, the active rate ($0.05/min) until then |
+| `'silent'` | Gemini Live, or GPT-Live minted without a wake policy | Stops sending audio, sends `audioStreamEnd`, flushes playback and drops incoming audio | Gemini bills by token, so a silent session is near free; a GPT-Live session without a wake policy keeps billing at the active rate |
+| `'mute-only'` | ElevenLabs (`useShogoVoice`) | Mutes the microphone and turns output volume to 0 | Per connected minute — Convai has no pause |
+
+GPT-Live standby is configured **at session creation** — there is no client
+event and `session.update` only accepts Responses delegation settings, so the
+hook cannot turn it on later. Mint the session with
+`wake_policy: { type: 'speech' }` and `idle_timeout_s` (a whole number of
+seconds, 5–60):
+
+```ts
+// Server: mint the GPT-Live session the hook will pause.
+const session = await live.createWebRtcSession({
+  session: {
+    model: 'gpt-live-1.1',
+    wake_policy: { type: 'speech' },
+    // Silence for 15 s parks the session at the standby rate; speech wakes it
+    // again with the same session id and history. Billed at the active rate
+    // until the timeout elapses.
+    idle_timeout_s: 15,
+  },
+  sdp,
+})
+```
+
+The meter reads `session.paused` / `session.resumed` off the server-side
+sideband, so the standby split is billed once by Shogo and the client cannot
+influence it. `isStandby` flips on `session.paused` and back on
+`session.resumed`; a wake the user did not cause (say, our own commentary) does
+not unmute the speaker while paused. `pause()` and `setMuted()` are separate:
+`resume()` restores whichever mute state was set before or during the pause.
 
 ### What you get
 

@@ -25,12 +25,14 @@
     "./workspace-root-sync": "./src/workspace-root-sync.ts",
     "./workspace-root-secrets": "./src/workspace-root-secrets.ts",
     "./remote-device-call": "./src/remote-device-call.ts",
+    "./runtime-identity": "./src/runtime-identity.ts",
     "./published-database": "./src/published-database.ts",
     "./published-schema": "./src/published-schema.ts",
     "./byte-range": "./src/byte-range.ts",
     "./published-image-ref": "./src/published-image-ref.ts",
     "./standalone": "./src/standalone.ts",
-    "./whatsapp-graph": "./src/whatsapp-graph.ts"
+    "./whatsapp-graph": "./src/whatsapp-graph.ts",
+    "./repo-store": "./src/repo-store.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -54,7 +56,7 @@
     "ai": "^6.0.73",
     "hono": "^4.7.10",
     "prom-client": "^15.1.3",
-    "tar": "^7.4.3"
+    "tar": "^8.1.5"
   },
   "devDependencies": {
     "@types/bun": "latest",

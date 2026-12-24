@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * Web dock cards (Error, Changed files, Queue, …) float above the
+ * Web dock cards (Error, Queue, Worktree, …) float above the
  * composer. They must be exactly as wide as the composer column ChatInput
  * renders in — plain `w-full`, with NO independent `max-w-2xl`/measured-
  * width cap of its own. `ProjectComposerDock` is the only place that caps

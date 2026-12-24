@@ -34,9 +34,15 @@ const mockPrisma = {
   },
   signupAttribution: {
     findMany: mock(async (args: any) => {
-      // The handler asks three different questions; answer each in shape.
+      // The handler asks each question in shape (SHO-708 added two more).
       if (args?.where?.activatedAt) {
         return [{ userId: 'user-1', activatedAt: weeksAgo(0, 1), fbc: 'fb.1.1.a' }]
+      }
+      if (args?.where?.engagedAt) {
+        return [{ userId: 'user-1', engagedAt: weeksAgo(0, 1), fbc: 'fb.1.1.a' }]
+      }
+      if (args?.where?.returnedAt) {
+        return [{ userId: 'user-2', returnedAt: weeksAgo(0, 2), fbc: null }]
       }
       if (args?.where?.userId?.in) {
         return [
@@ -143,6 +149,12 @@ describe('GET /api/admin/conversions/weekly', () => {
       newPaidSubscriptionsWithFbc: 1,
       activatedUsers: 1,
       activatedUsersWithFbc: 1,
+      // The two early signals SHO-708 adds, so Russell can check the volumes
+      // the card was planned from against what Meta was sent.
+      engagedUsers: 1,
+      engagedUsersWithFbc: 1,
+      returnedUsers: 1,
+      returnedUsersWithFbc: 0,
     })
     // Counts only: no ids, no emails.
     const serialised = JSON.stringify(body)

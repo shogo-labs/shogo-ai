@@ -14,6 +14,7 @@ import { randomBytes } from 'crypto'
 import { generateText } from 'ai'
 import { prisma, type Meeting, type MeetingTemplate, type Prisma } from '../lib/prisma'
 import { publishMeetingLive } from '../lib/meeting-live-bus'
+import { touchBrowserRecording } from '../lib/browser-recording-state'
 import { transcribe, isLocalTranscriptionAvailable, type CloudTranscriptionAuth } from './transcription.service'
 import {
   isDiarizationAvailable,
@@ -958,6 +959,10 @@ export async function upsertRecordingDraft(
   recordingId: string,
   input: { notes?: unknown; app?: unknown; title?: unknown },
 ) {
+  // Every draft save is a heartbeat from the recorder, so it also keeps the
+  // browser recording's server-side status alive (and lets it expire when the
+  // tab goes away). See lib/browser-recording-state.ts.
+  touchBrowserRecording(recordingId)
   const notes = cleanMeetingNotes(input.notes)
   const app = typeof input.app === 'string' && input.app.trim() ? input.app.trim().slice(0, 80) : undefined
   const title = typeof input.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 200) : undefined
@@ -1469,10 +1474,14 @@ export async function enhanceMeeting(
 
   try {
     const template = await getMeetingTemplate(meeting.workspaceId, templateId)
+    // Meter the notes to the meeting's workspace. There is no server-token
+    // fallback: a meeting nobody is signed in for must not spend Shogo's own
+    // budget on a model call (SHO-725).
     const auth = await workspaceProxyAuth(meeting.workspaceId, meeting.userId)
-    const resolved =
-      (auth ? resolveLanguageModel(DEFAULT_ASSISTANT_MODEL, { proxy: { url: auth.proxyUrl, token: auth.proxyToken } }) : null) ??
-      resolveLanguageModel(DEFAULT_ASSISTANT_MODEL)
+    if (!auth) throw new Error('No model is configured for meeting notes')
+    const resolved = resolveLanguageModel(DEFAULT_ASSISTANT_MODEL, {
+      proxy: { url: auth.proxyUrl, token: auth.proxyToken },
+    })
     if (!resolved) throw new Error('No model is configured for meeting notes')
 
     const result = await generateText({

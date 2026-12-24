@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import { createElement, forwardRef } from 'react'
+import { readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 /**
  * Comprehensive `react-native` mock, shared by the process-wide preload
@@ -338,6 +340,44 @@ export function createReactNativeMock(overrides: Partial<typeof reactNativeMockB
     Platform: { ...reactNativeMockBase.Platform, ...(overrides.Platform as object | undefined) },
     Animated: { ...reactNativeMockBase.Animated, ...(overrides.Animated as object | undefined) },
   }
+}
+
+/**
+ * Every physical copy of `react-native` a module in this repo can reach.
+ *
+ * Bun's isolated store holds more than one (one per peer-resolution variant),
+ * and a workspace package resolves its own: `@shogo/shared-ui` imports the copy
+ * that hangs off the repo root, not the one `apps/mobile` gets. Mocking the
+ * specifier and `require.resolve('react-native')` therefore only covers this
+ * app's copy, and a component that imports `cn` from
+ * `@shogo/shared-ui/primitives` parsed the real Flow source — `Unexpected
+ * typeof` at `react-native/index.js:27`, at module load, in every suite that
+ * mocks react-native and nothing else (15 of them when `ShareFileViewer`
+ * joined the markdown graph; SHO-490).
+ *
+ * The same trap bites a plain `Platform.OS` read: a third-party package
+ * (`@better-auth/expo`) resolves its own copy, keeps seeing `OS === 'web'` and
+ * silently takes the browser path. Mock every copy, not the one you imported.
+ */
+export function reactNativeCopies(extraDirs: string[] = []): string[] {
+  const repoRoot = resolve(import.meta.dir, '../../..')
+  const from = [repoRoot, resolve(import.meta.dir, '../..'), ...extraDirs]
+  try {
+    for (const entry of readdirSync(resolve(repoRoot, 'packages'), { withFileTypes: true })) {
+      if (entry.isDirectory()) from.push(resolve(repoRoot, 'packages', entry.name))
+    }
+  } catch {
+    // No packages dir (a single-app checkout): the two roots above are enough.
+  }
+  const copies = new Set<string>()
+  for (const dir of from) {
+    try {
+      copies.add(require.resolve('react-native', { paths: [dir] }))
+    } catch {
+      // That package has no react-native of its own — nothing to mock.
+    }
+  }
+  return [...copies]
 }
 
 /**

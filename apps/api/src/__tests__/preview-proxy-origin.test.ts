@@ -350,3 +350,73 @@ describe('published proxy header policy for a trusted vs untrusted caller', () =
     expect(response.get('content-security-policy')).toBeNull()
   })
 })
+
+// -----------------------------------------------------------------------------
+// SHO-707 §C/§D: the edge stamps the visitor's scheme and every cookie the app
+// sets has to arrive, or sign-in on a published custom domain bounces to http://
+// (or loses the refresh cookie) after the move off Cloudflare Pages.
+// -----------------------------------------------------------------------------
+describe('published proxy: the visitor\u2019s scheme and every cookie survive the hop', () => {
+  test('an edge-authenticated caller forwards x-forwarded-proto; a direct caller cannot claim it', () => {
+    const incoming = new Headers({
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'learn.shogo.ai',
+      'x-forwarded-for': '203.0.113.7',
+    })
+
+    const trusted = publishedProxyRequestHeaders(incoming, { trustVisitor: true })
+    expect(trusted.get('x-forwarded-proto')).toBe('https')
+    expect(trusted.get('x-forwarded-host')).toBe('learn.shogo.ai')
+
+    const untrusted = publishedProxyRequestHeaders(incoming, { trustVisitor: false })
+    // Today's rules for a non-edge caller: host/for pass (they are not a
+    // security claim), the scheme is not accepted from them.
+    expect(untrusted.get('x-forwarded-proto')).toBeNull()
+  })
+
+  test('two Set-Cookie headers arrive as two on a trusted response', () => {
+    const upstream = new Headers([
+      ['content-type', 'application/json'],
+      ['set-cookie', 'learn_session=abc; Path=/; HttpOnly'],
+      ['set-cookie', 'learn_refresh=def; Path=/; HttpOnly'],
+    ])
+
+    const out = publishedProxyResponseHeaders(upstream, { trustVisitor: true })
+    const cookies = out.getSetCookie()
+    expect(cookies).toEqual(['learn_session=abc; Path=/; HttpOnly', 'learn_refresh=def; Path=/; HttpOnly'])
+  })
+
+  test('and as none at all for an untrusted caller', () => {
+    const upstream = new Headers([
+      ['set-cookie', 'learn_session=abc; Path=/'],
+      ['set-cookie', 'learn_refresh=def; Path=/'],
+    ])
+
+    const out = publishedProxyResponseHeaders(upstream, { trustVisitor: false })
+    expect(out.getSetCookie()).toEqual([])
+    expect(out.get('content-security-policy')).toContain('sandbox')
+  })
+
+  test('a decoded gzip body is not re-labelled with the upstream framing', () => {
+    // What the API hop sees from a pod: the body fetch already decoded, the
+    // headers still describing the compressed bytes.
+    const upstream = new Headers({
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': '1234',
+    })
+
+    const out = publishedProxyResponseHeaders(upstream, { trustVisitor: true })
+    expect(out.get('content-encoding')).toBeNull()
+    expect(out.get('content-length')).toBeNull()
+    expect(out.get('content-type')).toBe('application/json')
+  })
+
+  test('an unencoded response keeps its length', () => {
+    const out = publishedProxyResponseHeaders(
+      new Headers({ 'content-type': 'text/plain', 'content-length': '42' }),
+      { trustVisitor: true },
+    )
+    expect(out.get('content-length')).toBe('42')
+  })
+})

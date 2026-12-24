@@ -178,20 +178,27 @@ mock.module('ai', () => ({
   convertToModelMessages: (m: any) => m,
 }))
 
-// Translator model resolution flows through the shared resolver now. Mirror
-// its env-driven null behavior so the route's 503 (no transport) vs 200
-// (resolves) contract still holds.
+// Translator model resolution flows through the shared resolver now. Any
+// transport it is handed (the route always passes a caller-scoped proxy
+// credential, SHO-725) resolves; without one the env decides, so the route's
+// 503 (no model) contract is still reachable. Every call is recorded so a test
+// can check WHICH credentials the route chose.
+const resolveLanguageModelCalls: Array<{ modelId: string; opts?: any }> = []
 mock.module('../lib/resolve-language-model', () => ({
   DEFAULT_ASSISTANT_MODEL: 'hoshi-1.0',
-  resolveLanguageModel: () => {
-    const hasProxy = Boolean(process.env.AI_PROXY_URL && process.env.AI_PROXY_TOKEN)
-    const hasKey = Boolean(process.env.ANTHROPIC_API_KEY)
-    if (!hasProxy && !hasKey) return null
+  resolveLanguageModel: (modelId: string, opts?: any) => {
+    resolveLanguageModelCalls.push({ modelId, opts })
+    const hasTransport =
+      Boolean(opts?.proxy?.url && opts?.proxy?.token) ||
+      Boolean(process.env.AI_PROXY_URL && process.env.AI_PROXY_TOKEN) ||
+      Boolean(process.env.ANTHROPIC_API_KEY)
+    if (!hasTransport) return null
     return { model: { provider: 'anthropic' }, billingModelId: 'test-model', provider: 'anthropic' }
   },
 }))
 
 const { authMiddleware } = await import('../middleware/auth')
+const { verifyProxyToken } = await import('../lib/ai-proxy-token')
 const { voiceRoutes } = await import('../routes/voice')
 const { deriveRuntimeToken } = await import('../lib/runtime-token')
 
@@ -424,10 +431,12 @@ describe('POST /voice/twilio/status/:projectId — metering failure', () => {
 // ============================================================================
 
 describe('POST /voice/translator/chat/:chatSessionId', () => {
-  test('returns 503 when no translator model configured (env unset)', async () => {
+  test('spends a token for the session\u2019s project + workspace, not the server\u2019s own (SHO-725)', async () => {
     withUserSession()
     sessionRow = { id: SESSION, project: { id: PROJECT, workspaceId: WORKSPACE } }
     memberRow = { id: 'mem-1' }
+    // The server's own transport is absent: the translator must no longer need
+    // it — it posts to this API's proxy with the session's own credential.
     const prevProxyUrl = process.env.AI_PROXY_URL
     const prevProxyToken = process.env.AI_PROXY_TOKEN
     const prevAnthropic = process.env.ANTHROPIC_API_KEY
@@ -439,11 +448,17 @@ describe('POST /voice/translator/chat/:chatSessionId', () => {
       const res = await app.request(`/api/voice/translator/chat/${SESSION}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: [] }),
+        body: JSON.stringify({
+          messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+        }),
       })
-      expect(res.status).toBe(503)
-      const body = await res.json() as any
-      expect(body.error).toContain('Translator model is not configured')
+      expect(res.status).toBe(200)
+
+      const call = resolveLanguageModelCalls.at(-1)!
+      expect(call.opts?.proxy?.url).toMatch(/\/api\/ai\/v1$/)
+      const payload = await verifyProxyToken(call.opts.proxy.token)
+      expect(payload).toMatchObject({ projectId: PROJECT, workspaceId: WORKSPACE, userId: USER })
+      expect(payload!.exp - payload!.iat).toBeLessThanOrEqual(10 * 60)
     } finally {
       if (prevProxyUrl) process.env.AI_PROXY_URL = prevProxyUrl
       if (prevProxyToken) process.env.AI_PROXY_TOKEN = prevProxyToken

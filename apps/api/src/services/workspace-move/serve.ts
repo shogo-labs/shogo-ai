@@ -182,8 +182,11 @@ export async function sourceFileManifest(
     return cloudProjectFileManifest(input.projectId)
   }
   const base = input.base ?? workspacesDir()
-  const { dir } = await sourceProjectDir(db, input.workspaceId, input.projectId, base)
-  const walk = await walkMoveFiles(dir, { rules: moveIgnoreRules(dir), hash: true })
+  const { dir, folderLinked } = await sourceProjectDir(db, input.workspaceId, input.projectId, base)
+  // A managed project's repo travels with it — it has no remote to re-clone the
+  // history from (SHO-695). The workspace root is never a project repo.
+  const keepGit = !folderLinked && !isWorkspaceRootPath(input.projectId)
+  const walk = await walkMoveFiles(dir, { rules: moveIgnoreRules(dir, { keepGit }), hash: true })
   const entries: MoveFileEntry[] = walk.entries
   return { projectId: input.projectId, entries, ignored: walk.ignored }
 }

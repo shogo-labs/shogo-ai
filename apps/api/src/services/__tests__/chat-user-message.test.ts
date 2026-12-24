@@ -8,7 +8,7 @@
  * turn and the transcript with no question in it. The chat route now writes the
  * row itself, keyed by the id the client's bubble already carries.
  */
-import { beforeAll, describe, expect, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { seedWorkspace, setupChannelsTestDb, type SeededWorkspace } from '../../__tests__/helpers/channels-test-db'
 
 setupChannelsTestDb()
@@ -103,5 +103,73 @@ describe('persistUserMessageForTurn (SHO-274)', () => {
     expect(result.id).not.toBe('ui-msg-collide')
     const rows = await db.chatMessage.findMany({ where: { sessionId: mine, role: 'user' } })
     expect(rows.map((row: { content: string }) => row.content)).toEqual(['mine'])
+  })
+})
+
+describe('chat_message_sent from every chat surface', () => {
+  const realFetch = globalThis.fetch
+  let captured: any[] = []
+
+  beforeEach(() => {
+    captured = []
+    process.env.POSTHOG_API_KEY = 'phc_test'
+    globalThis.fetch = mock(async (url: string, init: RequestInit) => {
+      if (String(url).includes('/capture/')) captured.push(JSON.parse(String(init.body)))
+      return new Response('{}', { status: 200 })
+    }) as unknown as typeof fetch
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    delete process.env.POSTHOG_API_KEY
+  })
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+  const chatEvents = () => captured.filter((e) => e.event === 'chat_message_sent')
+
+  // Ad sign-ups land in the workspace chat; before this, only project-chat sent
+  // the event, so their turns never reached PostHog.
+  test('a workspace-chat turn is reported, typed, with no project', async () => {
+    const session = await newSession()
+    await persistUserMessageForTurn(session, userTurn('ws-turn-1', 'build me a CRM'), {
+      userId: seed.owner,
+      surface: 'workspace',
+    })
+    await settle()
+
+    expect(chatEvents()).toHaveLength(1)
+    expect(chatEvents()[0].distinct_id).toBe(seed.owner)
+    expect(chatEvents()[0].properties).toMatchObject({ surface: 'workspace', typed: true })
+    expect(chatEvents()[0].properties.project_id).toBeUndefined()
+  })
+
+  test('a retried POST of the same message is not counted twice', async () => {
+    const session = await newSession()
+    const body = userTurn('ws-turn-2', 'again')
+    const options = { userId: seed.owner, surface: 'project' as const, projectId: seed.projectId }
+    await persistUserMessageForTurn(session, body, options)
+    await persistUserMessageForTurn(session, body, options)
+    await settle()
+
+    expect(chatEvents()).toHaveLength(1)
+    expect(chatEvents()[0].properties).toMatchObject({ surface: 'project', project_id: seed.projectId })
+  })
+
+  test('an auto turn is reported as not typed', async () => {
+    const session = await newSession()
+    await persistUserMessageForTurn(
+      session,
+      { ...userTurn('ws-turn-3', 'onboarding brief'), messageOrigin: 'auto' },
+      { userId: seed.owner, surface: 'workspace' },
+    )
+    await settle()
+    expect(chatEvents()[0].properties.typed).toBe(false)
+  })
+
+  test('a caller that names no surface (not a person\'s chat) sends nothing', async () => {
+    const session = await newSession()
+    await persistUserMessageForTurn(session, userTurn('ws-turn-4', 'hi'), { userId: seed.owner })
+    await settle()
+    expect(chatEvents()).toHaveLength(0)
   })
 })

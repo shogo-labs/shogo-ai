@@ -28,9 +28,13 @@
  * disjoint, so no global lock is needed. The advisory lock is kept only as a
  * region-local serialiser against the several pods in one region.
  *
- * Out of funds: `consumeUsage` reports the wallet is exhausted → the
- * environment is clamped (prod to max-scale 1, staging to zero) but production
- * is never taken down.
+ * Out of funds: `consumeUsage` reports the wallet is exhausted → the environment
+ * enters a refused stretch (SHO-670). It keeps no warm pod (`min 0`, so it
+ * cold-starts on traffic), the transition writes exactly one `refused`
+ * `UsageEvent`, and later hourly ticks probe the wallet read-only until it can
+ * pay the backlog in one debit. Once the stretch outlives
+ * `PUBLISHED_REFUSED_GRACE_MS` the edge serves the "paused, billing" page; a
+ * successful charge restores the pre-refusal scale and clears that page.
  */
 
 import { prisma } from '../lib/prisma'
@@ -144,13 +148,33 @@ export interface BillSummary {
   rowsBilled: number
   totalUsd: number
   clamped: number
+  /** Environments whose charge was refused again this run (no debit, no new row). */
+  refused: number
+  /** Environments taken off the paused page because the wallet paid. */
+  restored: number
   skipped: boolean
 }
 
 export async function runPublishedUsageBill(now: Date = new Date()): Promise<BillSummary> {
-  const lock = await withGlobalJobLock<Omit<BillSummary, 'skipped'>>(
+  const lock = await withGlobalJobLock<BillSummary>(
     'published-usage-bill',
     async () => {
+      // One bill run per region-hour. The advisory lock only *queues* the pods
+      // in a region: pod A bills and releases, pod B then re-reads the same
+      // unbilled rows a second later and is refused all over again (SHO-670).
+      // The claim is the authority, and it is region-scoped like `collect`.
+      if (!(await claimRegionPeriod('published-usage-bill', 60 * 60_000, now))) {
+        return {
+          environmentsCharged: 0,
+          rowsBilled: 0,
+          totalUsd: 0,
+          clamped: 0,
+          refused: 0,
+          restored: 0,
+          skipped: true,
+        }
+      }
+
       const home = homeRegionWorkspaceWhere()
       // Only bill environments this region collected: the write sets are
       // disjoint, so the peer's rows stay unbilled until its own hour tick.
@@ -164,9 +188,6 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         },
         orderBy: { minute: 'asc' },
       })
-      if (pending.length === 0) {
-        return { environmentsCharged: 0, rowsBilled: 0, totalUsd: 0, clamped: 0 }
-      }
 
       const byEnv = new Map<string, typeof pending>()
       for (const row of pending) {
@@ -175,16 +196,38 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         byEnv.set(row.environmentId, list)
       }
 
-      const { consumeUsage } = await import('../services/billing.service')
-      const { applyExhaustedWalletClamp } = await import('../services/published-ops.service')
+      const { consumeUsage, checkUsageBalance } = await import('../services/billing.service')
+      const { applyExhaustedWalletClamp, applyWalletRestore } = await import('../services/published-ops.service')
       const { getProjectOwnerUserId } = await import('../lib/project-user-context')
 
       let environmentsCharged = 0
       let rowsBilled = 0
       let totalUsd = 0
       let clamped = 0
+      let refused = 0
+      let restored = 0
 
+      // Run the refusal state machine end to end: write the clamp, push the
+      // scale, and (re-)write the edge marker. Called on the transition AND on
+      // every later tick of the same stretch, because both the grace-period
+      // pause and a marker whose KV write failed are only healed by the next
+      // tick that runs it (SHO-670 QA D1).
+      const clampRefused = async (projectId: string, refusedSince?: Date | null) => {
+        const changes = await applyExhaustedWalletClamp(projectId, { refusedSince, now })
+        clamped += changes.filter((c) => c.scaleDirty).length
+        const notApplied = changes.filter((c) => c.scaleDirty && !c.applied)
+        if (notApplied.length > 0) {
+          console.error(
+            `[published-usage] clamp persisted but NOT applied for ${projectId}: ` +
+              notApplied.map((c) => c.environment.name).join(', '),
+          )
+        }
+        return changes
+      }
+
+      const seen = new Set<string>()
       for (const [environmentId, rows] of byEnv) {
+        seen.add(environmentId)
         const env = await prisma.publishedEnvironment.findUnique({ where: { id: environmentId } })
         if (!env) continue
         const project = await prisma.project.findUnique({
@@ -217,6 +260,22 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         }
 
         const memberId = await getProjectOwnerUserId(env.projectId).catch(() => 'system')
+        const midStretch = env.walletRefusedAt != null
+        if (midStretch) {
+          // The stretch already wrote its one `refused` row when the charge was
+          // first turned down. Probing is read-only — no UsageEvent — so an
+          // hourly retry cannot bill the backlog again on paper (SHO-670).
+          const probe = await checkUsageBalance(project.workspaceId, billedUsd, memberId)
+          if (!probe.ok) {
+            refused++
+            // Still run the state machine: this is the tick that may reach the
+            // end of the grace period (pause the site) or repair a paused marker
+            // whose KV write failed last hour.
+            await clampRefused(env.projectId)
+            continue
+          }
+        }
+
         const result = await consumeUsage({
           workspaceId: project.workspaceId,
           projectId: env.projectId,
@@ -233,24 +292,17 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         })
 
         if (!result.success) {
-          // Only a genuinely empty wallet clamps. A transient failure (peer call,
+          // Only a genuinely empty wallet refuses. A transient failure (peer call,
           // DB hiccup, unknown reason) must leave the site at full scale and the
           // rows unbilled so the next tick retries the charge.
           const exhausted =
             result.reason === 'usage_limit_reached' || result.reason === 'overage_cap_reached'
           if (exhausted) {
-            // Prod is never taken down: it is held at max-scale 1, staging drops
-            // to zero. `applyExhaustedWalletClamp` also pushes the new scale to
-            // Knative, so the clamp actually reaches the running service.
-            const changes = await applyExhaustedWalletClamp(env.projectId)
-            clamped += changes.filter((c) => c.applied).length
-            const notApplied = changes.filter((c) => !c.applied)
-            if (notApplied.length > 0) {
-              console.error(
-                `[published-usage] clamp persisted but NOT applied for ${env.projectId}: ` +
-                  notApplied.map((c) => c.environment.name).join(', '),
-              )
-            }
+            refused++
+            // The stretch started at the OLDEST unbilled minute, not now: that is
+            // when charging really began to fail, so the grace period is honest
+            // about how long the owner has been unpaid.
+            await clampRefused(env.projectId, rows[0]?.minute ?? now)
           }
           console.warn(
             `[published-usage] charge refused for ${env.projectId}/${env.name} ` +
@@ -266,15 +318,66 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         environmentsCharged++
         rowsBilled += rows.length
         totalUsd += billedUsd
+
+        if (midStretch) {
+          // Paid, so the site comes back at the scale it had before the refusal.
+          const back = await applyWalletRestore(env.projectId)
+          if (back.length > 0) restored++
+        }
       }
 
-      return { environmentsCharged, rowsBilled, totalUsd: roundUsd(totalUsd), clamped }
+      // A refused environment with nothing left to charge (its backlog was
+      // stamped by a charge whose restore failed, or it served no minutes while
+      // paused) would otherwise stay cut off for good. Probe it; if the wallet
+      // has room, put it back.
+      const refusedEnvs = await prisma.publishedEnvironment.findMany({
+        where: {
+          walletRefusedAt: { not: null },
+          ...(ownedEnvIds ? { id: { in: ownedEnvIds } } : {}),
+        },
+      })
+      for (const env of refusedEnvs) {
+        if (seen.has(env.id)) continue
+        const project = await prisma.project.findUnique({
+          where: { id: env.projectId },
+          select: { workspaceId: true },
+        })
+        if (!project?.workspaceId) continue
+        const memberId = await getProjectOwnerUserId(env.projectId).catch(() => 'system')
+        const probe = await checkUsageBalance(project.workspaceId, 0, memberId)
+        if (!probe.ok) {
+          // Still refused and nothing left to charge: this tick is the only
+          // thing that can re-assert a paused marker whose KV write failed.
+          await clampRefused(env.projectId)
+          continue
+        }
+        const back = await applyWalletRestore(env.projectId)
+        if (back.length > 0) restored++
+      }
+
+      return {
+        environmentsCharged,
+        rowsBilled,
+        totalUsd: roundUsd(totalUsd),
+        clamped,
+        refused,
+        restored,
+        skipped: false,
+      }
     },
   )
   if (!lock.acquired) {
-    return { environmentsCharged: 0, rowsBilled: 0, totalUsd: 0, clamped: 0, skipped: true }
+    return {
+      environmentsCharged: 0,
+      rowsBilled: 0,
+      totalUsd: 0,
+      clamped: 0,
+      refused: 0,
+      restored: 0,
+      skipped: true,
+    }
   }
-  return { ...lock.result, skipped: false }
+  return lock.result
 }
 
 /** Hourly: collect every minute, bill the completed rows once an hour. */

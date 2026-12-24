@@ -72,6 +72,29 @@ describe('pushPublishedSchema', () => {
     expect(existsSync(calls[0]!.cwd)).toBe(false)
   })
 
+  it('empties the database first when a failed attempt left its rows behind', async () => {
+    // KIF CRM: the first Postgres deploy pushed the schema and seeded 35,744 rows,
+    // then died before its revision rolled. Re-seeding into those rows can only
+    // fail on a duplicate key, so the retry must clear them in the same push.
+    const calls: string[][] = []
+    const result = await pushPublishedSchema(
+      { schema: 's', seedSql: 'BEGIN; COMMIT;', resetBeforeSeed: true, databaseUrl: TARGET },
+      { runPrisma: async (args) => { calls.push(args); return '' } },
+    )
+    expect(result).toEqual({ ok: true })
+    expect(calls[0]).toContain('--force-reset')
+    // The seed still loads, after the reset, in the same run.
+    expect(calls.map((c) => c.slice(0, 2))).toEqual([['db', 'push'], ['db', 'execute']])
+    // Without the flag nothing is reset: a republish of a serving environment
+    // must never empty it.
+    const plain: string[][] = []
+    await pushPublishedSchema(
+      { schema: 's', seedSql: null, databaseUrl: TARGET },
+      { runPrisma: async (args) => { plain.push(args); return '' } },
+    )
+    expect(plain[0]).not.toContain('--force-reset')
+  })
+
   it('skips the load when there is no seed, and reports which step failed', async () => {
     const pushOnly: string[][] = []
     const ok = await pushPublishedSchema(

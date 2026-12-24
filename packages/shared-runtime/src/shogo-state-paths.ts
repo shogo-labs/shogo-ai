@@ -277,7 +277,14 @@ export function resolveGitDir(repoDir: string): string | null {
   }
 }
 
-function isGitRepo(repoDir: string): boolean {
+/**
+ * Whether `repoDir` holds a git repo at all: a `.git` directory, or a `.git`
+ * file pointing at a real gitdir (a worktree or submodule). The one check every
+ * writer should make before it stages anything — `git add` in a root with no
+ * `.git` exits 128 and fails the whole backup, which is not a backup problem
+ * worth reporting: there is nothing to commit and nothing to lose.
+ */
+export function isGitRepo(repoDir: string): boolean {
   return resolveGitDir(repoDir) !== null
 }
 

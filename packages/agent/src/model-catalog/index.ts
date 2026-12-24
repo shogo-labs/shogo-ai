@@ -43,6 +43,7 @@ export {
   type ModelGeneration,
   type ModelKind,
   type BillingModel,
+  type LivePricing,
   type AgentMode,
   type ModelCapabilities,
   type CapabilityReliability,
@@ -82,6 +83,9 @@ export {
   getModelKind,
   isLiveModel,
   calculateLiveSessionCost,
+  getLivePricing,
+  calculateLiveTokenCost,
+  type LiveTokenUsage,
   getAvailableModels,
   getModelsByProvider,
   getProviderLabel,
@@ -98,7 +102,7 @@ export {
   type ModelPriceRates,
 } from './helpers'
 
-export { ADAPTIVE_THINKING_MODEL_MARKERS, supportsAdaptiveThinking } from './thinking'
+export { ADAPTIVE_THINKING_MODEL_MARKERS, hasPreservedThinking, supportsAdaptiveThinking } from './thinking'
 
 export {
   endpointsOf,

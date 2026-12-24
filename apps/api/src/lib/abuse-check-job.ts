@@ -18,10 +18,11 @@
 import type { PrismaClient } from './prisma'
 import { withGlobalJobLock } from './global-job-lock'
 import { detectClusters } from '../services/abuse/clusters'
-import { gatherCandidates } from '../services/abuse/candidates'
+import { gatherCandidates, hasPayingSubscription } from '../services/abuse/candidates'
 import { judgeCandidate, buildEvidence } from '../services/abuse/judge'
 import { applyPolicy } from '../services/abuse/policy'
 import { banUser } from '../services/abuse/ban'
+import { endLinkedTrials } from '../services/trial.service'
 
 const MAIN_REGION_ID = 'us-ashburn-1'
 const ABUSE_CHECK_HOUR = parseInt(process.env.ABUSE_CHECK_HOUR || '7', 10) // 1h before digest at 8
@@ -45,13 +46,15 @@ async function sendOpsAlert(summary: {
   banned: number
   flagged: number
   paidFlagged: number
+  linkedTrialsEnded: number
 }): Promise<void> {
   const msg = [
     `abuse-check ${summary.date}:`,
     `${summary.candidates} candidates,`,
     `${summary.banned} auto-banned,`,
     `${summary.flagged} flagged for review,`,
-    `${summary.paidFlagged} paid flagged.`,
+    `${summary.paidFlagged} paid flagged,`,
+    `${summary.linkedTrialsEnded} linked trials ended.`,
   ].join(' ')
   console.log(`[abuse-check] ${msg}`)
   const url = process.env.SHOGO_OPS_ALERT_WEBHOOK
@@ -73,6 +76,8 @@ export type AbuseCheckResult = {
   banned: number
   flagged: number
   paidFlagged: number
+  /** Running trials ended because they became linked (SHO-693). */
+  linkedTrialsEnded: number
 }
 
 /**
@@ -85,6 +90,88 @@ export type AbuseCheckResult = {
  * SHO-459 migration has been applied). Called once per run; result is passed
  * to `detectClusters` and `gatherCandidates` so neither duplicates the query.
  */
+/**
+ * The daily re-link of running trials (SHO-693 §C).
+ *
+ * A trial only becomes linked once the accounts behind it have all logged in.
+ * This ends the linked ones with no charge: cancel, `blocked_linked_identity`
+ * with the evidence, then the trial-unavailable email. Honours `dryRun`.
+ *
+ * Stripe and the mailer are optional so a dry run, a CI run and a local stack
+ * without keys all work: no key simply means the row is not cancelled.
+ */
+async function relinkRunningTrials(
+  db: any,
+  opts: { now: Date; dryRun: boolean },
+): Promise<number> {
+  let stripe: any = null
+  const key = process.env.STRIPE_SECRET_KEY
+  if (key && !opts.dryRun) {
+    try {
+      const { default: Stripe } = await import('stripe')
+      stripe = new Stripe(key)
+    } catch (err: any) {
+      console.warn('[trial] re-link: no Stripe client; trials will not be cancelled', err?.message ?? err)
+    }
+  }
+
+  try {
+    const sweep = await endLinkedTrials({
+      stripe,
+      dryRun: opts.dryRun,
+      now: opts.now,
+      notify: async ({ workspaceId, planId }) => {
+        if (opts.dryRun) return
+        const { sendTrialUnavailableEmail } = await import('../services/email.service')
+        const contact = await workspaceOwnerContact(db, workspaceId)
+        if (!contact) return
+        await sendTrialUnavailableEmail({
+          to: contact.email,
+          workspaceName: contact.workspaceName,
+          planName: planId.charAt(0).toUpperCase() + planId.slice(1),
+          dashboardUrl: `${process.env.FRONTEND_URL ?? 'https://shogo.ai'}/billing`,
+          reason: 'blocked_linked_identity',
+        })
+      },
+    })
+    console.log(
+      `[abuse-check] trial re-link: ${sweep.ended} of ${sweep.scanned} running trials ` +
+        `${opts.dryRun ? 'would end' : 'ended'}${sweep.samples.length ? ` (${sweep.samples.length} linked)` : ''}`,
+    )
+    return sweep.ended
+  } catch (err: any) {
+    // A re-link failure must never cost the day's abuse run.
+    console.error('[abuse-check] trial re-link failed:', err?.message ?? err)
+    return 0
+  }
+}
+
+/** Owner email and workspace name for the trial-unavailable email. */
+async function workspaceOwnerContact(
+  db: any,
+  workspaceId: string,
+): Promise<{ email: string; workspaceName: string } | null> {
+  try {
+    const workspace = await db.workspace.findUnique({
+      where: { id: workspaceId },
+      select: {
+        name: true,
+        members: {
+          where: { role: 'owner', projectId: null },
+          select: { user: { select: { email: true } } },
+          orderBy: { createdAt: 'asc' },
+          take: 1,
+        },
+      },
+    })
+    const email = workspace?.members?.[0]?.user?.email
+    return workspace && email ? { email, workspaceName: workspace.name } : null
+  } catch (err: any) {
+    console.warn('[trial] re-link: could not read the owner contact', err?.message ?? err)
+    return null
+  }
+}
+
 async function checkHasBannedAt(db: any): Promise<boolean> {
   const rows = await db.$queryRaw<[{ exists: boolean }]>`
     SELECT EXISTS (
@@ -131,15 +218,11 @@ export async function runAbuseCheckCore(
   let paidFlagged = 0
 
   for (const candidate of candidates) {
-    // Check whether still free at decision time.
-    const hasActiveSub = await db.subscription.findFirst({
-      where: {
-        status: { in: ['active', 'trialing', 'past_due'] },
-        workspace: { members: { some: { userId: candidate.userId } } },
-      },
-      select: { id: true },
-    })
-    const isFreeAccount = !hasActiveSub
+    // Still free at decision time (SHO-693): only a subscription the card has
+    // actually paid for counts. A trialing subscription — and a `past_due` one
+    // whose trial never converted — is a free account, and the Nov 2026 ring
+    // stayed out of this check by holding a trial on every account.
+    const isFreeAccount = !(await hasPayingSubscription(db, candidate.userId))
 
     // 3. Judge.
     const result = await judgeCandidate(
@@ -217,16 +300,19 @@ export async function runAbuseCheckCore(
     }
   }
 
+  const linkedTrialsEnded = await relinkRunningTrials(db, { now, dryRun })
+
   const summary = {
     date: runDate,
     candidates: candidates.length,
     banned: autoBanned,
     flagged,
     paidFlagged,
+    linkedTrialsEnded,
   }
   if (!dryRun) await sendOpsAlert(summary)
 
-  return { candidates: candidates.length, banned: autoBanned, flagged, paidFlagged }
+  return { candidates: candidates.length, banned: autoBanned, flagged, paidFlagged, linkedTrialsEnded }
 }
 
 /**
@@ -241,7 +327,7 @@ export async function runAbuseCheck(
   const locked = await withGlobalJobLock('abuse-check-daily', () =>
     runAbuseCheckCore(prismaClient, options),
   )
-  if (!locked.acquired) return { candidates: 0, banned: 0, flagged: 0, paidFlagged: 0 }
+  if (!locked.acquired) return { candidates: 0, banned: 0, flagged: 0, paidFlagged: 0, linkedTrialsEnded: 0 }
   return locked.result
 }
 

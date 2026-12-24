@@ -73,6 +73,13 @@ class FakeHost {
   agentUp = true
   /** Next /assign boots the VM but the caller sees a timeout (the agent keeps booting). */
   slowNext = false
+  /**
+   * Next /assign answers 500 while the VM is still booting (QA saw
+   * `FC API socket never appeared`). `/status` then reports `assigning` (SHO-666).
+   */
+  assignFailsNext = false
+  /** An assign in flight: the host holds the key, but no guest answers yet. */
+  assigning = false
   constructor(
     readonly id: string,
     readonly ip: string,
@@ -97,6 +104,9 @@ class Fleet {
   /** Assert I1 (see the header). Off in the hostile mode. */
   strictI1 = true
 
+  /** `hostId|projectId` for every copy the repair dropped. */
+  discards: string[] = []
+
   constructor(n: number) {
     this.hosts = Array.from({ length: n }, (_, i) => new FakeHost(`host-${i + 1}`, `10.8.0.${i + 2}`))
   }
@@ -113,9 +123,16 @@ class Fleet {
     }
     const { projectId } = JSON.parse(init.body) as { projectId: string }
     if (u.pathname === '/status') {
-      return Response.json({ state: host.vms.get(projectId) ?? 'none', hostId: host.id })
+      const s = host.vms.get(projectId)
+      return Response.json({ state: s ?? (host.assigning ? 'assigning' : 'none'), hostId: host.id })
     }
     if (u.pathname === '/assign') {
+      if (host.assignFailsNext) {
+        // The VM is booting; the guest never came up in time for this call.
+        host.assignFailsNext = false
+        host.assigning = true
+        return new Response('FC API socket never appeared', { status: 500 })
+      }
       const had = host.vms.get(projectId)
       if (!had) {
         const other = this.holders(projectId).find(
@@ -131,6 +148,7 @@ class Fleet {
         }
       }
       this.staleDups.delete(`${host.id}|${projectId}`)
+      host.assigning = false
       host.vms.set(projectId, 'assigned')
       if (host.slowNext) {
         host.slowNext = false
@@ -142,6 +160,17 @@ class Fleet {
         source: 'local',
         reused: had === 'assigned',
       })
+    }
+    if (u.pathname === '/stop') {
+      // `discard: true` is the split repair: the VM goes and nothing durable is
+      // written (there is no durable store in this fake to write to).
+      if (init.body && JSON.parse(init.body).discard === true) {
+        const had = host.vms.get(projectId)
+        host.vms.delete(projectId)
+        this.discards.push(`${host.id}|${projectId}`)
+        return Response.json({ discarded: true, ...(had ? {} : { alreadyStopped: true }) })
+      }
+      return Response.json({ stopped: true })
     }
     return new Response('not found', { status: 404 })
   }) as any
@@ -535,6 +564,202 @@ describe('metal placement invariant: named regressions through the real route + 
     await w.open(1, 'p0')
     expect(w.fleet.holders('p0')).toHaveLength(1)
     expect(w.fleet.violations).toEqual([])
+  })
+})
+
+/**
+ * SHO-666: the three holes that let a project run on two hosts at once.
+ *
+ * Every one of them is "the control plane could not hear the host that owns the
+ * key and placed a copy somewhere else". What they have in common is that the
+ * owner was never gone — a restart, a slow boot, or a lost race, never a dead
+ * VM — so each test asserts both halves: the placement is KEPT, and no second
+ * copy exists.
+ */
+describe('SHO-666: never place a second copy while the first still holds the key', () => {
+  /** Move every replica's clock without touching the fake fleet. */
+  function freeze(w: World, at: () => number): void {
+    for (const r of w.replicas) (r as any).now = at
+  }
+
+  it('hole 2: a placed host out of the live set inside the grace window keeps the placement', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const t0 = Date.now()
+    // Its agent went down for a self-update: no heartbeat for 2 minutes. That is
+    // past HOST_TTL_MS (90s), which used to mean "re-place the project".
+    freeze(w, () => t0 + 120_000)
+    for (const r of w.replicas) r.invalidateUrlCache('p0')
+
+    const err: any = await (w.replicas[1] as any).getMetalProjectUrl('p0').catch((e: any) => e)
+
+    expect(err?.code).toBe('METAL_OWNER_GRACE')
+    expect(w.fleet.holders('p0').map((h) => h.id)).toEqual([owner.id])
+    expect(await w.placementHost('p0')).toBe(owner.id)
+  })
+
+  it('hole 2: past METAL_HOST_DEAD_MS the project IS re-placed', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const other = w.fleet.hosts.find((h) => h !== owner)!
+    const t0 = Date.now()
+    const clock = () => t0 + 11 * 60_000 // past the 10-minute grace window
+    freeze(w, clock)
+    // The surviving host is heartbeating; the owner has been gone 11 minutes.
+    for (const r of w.replicas) r.registerHost(REG(other))
+    // A copy that outlives the re-place is the audit's to discard (Part C), not
+    // a placement bug, so the model's I1 check does not apply here.
+    w.fleet.strictI1 = false
+
+    await w.open(1, 'p0')
+
+    expect(await w.placementHost('p0')).toBe(other.id)
+    expect(other.vms.get('p0')).toBe('assigned')
+  })
+
+  it('hole 1: a lease loser whose winner has not published a placement yet parks instead of assigning', async () => {
+    // This is the discriminating case. With a placement already published,
+    // `candidates()` (:1004-1019) puts the owner first anyway, so main assigns on
+    // the owner and the old version of this test went green on main. The bug is
+    // the window BEFORE the winner publishes: main's `_resolve` consults
+    // `candidates()` and boots a second copy while the first is still starting.
+    const w = new World()
+    await w.open(0, 'p0')
+    const holder = w.fleet.holders('p0')[0]
+    // The winner has not written its placement yet.
+    expect(await w.placementHost('ws:proj:p0')).toBeNull()
+
+    const err: any = await (w.replicas[1] as any)
+      .resolveRuntime('ws:proj:p0', async () => ({ PROJECT_ID: 'p0' }), undefined, { onlyPlacement: true })
+      .catch((e: any) => e)
+
+    expect(err?.code).toBe('METAL_OWNER_GRACE')
+    expect(err?.message).toContain('has not published')
+    // No new copy anywhere: the existing holder is still the only one.
+    expect(w.fleet.holders('p0').map((h) => h.id)).toEqual([holder.id])
+    expect(w.fleet.violations).toEqual([])
+  })
+
+  it('hole 1: a lease loser with an existing placement assigns ONLY on that host', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    // The loser joins the key the resolver leases on — `ws:proj:<anchor>` for a
+    // project canvas — so the winner's placement lives under that key.
+    await w.registry.setPlacement('ws:proj:p0', owner.id, 'local')
+    // Make the owner the worst host by load: candidate ordering alone would
+    // pick someone else, which is exactly the bug.
+    for (const r of w.replicas) r.registerHost({ ...REG(owner), load: { available: 0, assigned: 70, suspended: 0 } })
+    for (const r of w.replicas) r.invalidateUrlCache('ws:proj:p0')
+
+    const url = await (w.replicas[1] as any).resolveRuntime(
+      'ws:proj:p0',
+      async () => ({ PROJECT_ID: 'p0' }),
+      undefined,
+      { onlyPlacement: true },
+    )
+
+    expect(url).toContain(owner.ip)
+    expect(w.fleet.holders('p0').map((h) => h.id)).toEqual([owner.id])
+  })
+
+  it('hole 3: an /assign 500 while the host reports `assigning` keeps the placement', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    // The VM is mid-boot: no guest yet, so /status reports `assigning`, and the
+    // /assign the control plane retried answers 500.
+    owner.vms.delete('p0')
+    owner.assigning = true
+    owner.assignFailsNext = true
+    for (const r of w.replicas) r.invalidateUrlCache('p0')
+
+    const err: any = await (w.replicas[1] as any).getMetalProjectUrl('p0').catch((e: any) => e)
+
+    expect(err).toBeTruthy()
+    expect(await w.placementHost('p0')).toBe(owner.id)
+    // Nothing booted it anywhere else.
+    expect(w.fleet.hosts.filter((h) => h.vms.has('p0')).map((h) => h.id)).toEqual([])
+  })
+
+  it('the repair can discard the placement owner when the owner is the empty copy, and re-points the placement', async () => {
+    // The shape the evidence found twice in prod (83137f42, 171d5ff4): the
+    // non-owner holds the work, the owner booted later and saved over durable.
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const keeper = w.fleet.hosts.find((h) => h.id !== owner.id)!
+    keeper.vms.set('p0', 'assigned')
+    const replica = w.replicas[0] as any
+
+    // Discarding the owner without naming the copy to keep is refused.
+    const noKeep: any = await replica.discardCopy('p0', owner.id).catch((e: any) => e)
+    expect(noKeep.message).toContain('it is the placement owner')
+    expect(owner.vms.has('p0')).toBe(true)
+
+    // Naming a host that does not hold it is refused too.
+    const missing = w.fleet.hosts.find((h) => h.id !== owner.id && h.id !== keeper.id)!
+    const notHeld: any = await replica.discardCopy('p0', owner.id, { keepHostId: missing.id }).catch((e: any) => e)
+    expect(notHeld.message).toContain('does not hold it')
+    expect(owner.vms.has('p0')).toBe(true)
+
+    // A keeper that is only `assigning` is a boot in flight with no guest: it
+    // would leave zero running copies if that boot never lands.
+    keeper.vms.set('p0', 'assigning')
+    const booting: any = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id }).catch((e: any) => e)
+    expect(booting.message).toContain('still booting')
+    expect(owner.vms.has('p0')).toBe(true)
+    keeper.vms.set('p0', 'assigned')
+
+    // With the real keeper named it discards the owner and moves the placement.
+    const r = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id })
+    expect(r.discarded).toBe(true)
+    expect(r.placementMoved).toBe(true)
+    expect(w.fleet.discards).toEqual([`${owner.id}|p0`])
+    expect(owner.vms.has('p0')).toBe(false)
+    expect(keeper.vms.get('p0')).toBe('assigned')
+    expect(await w.placementHost('p0')).toBe(keeper.id)
+  })
+
+  it('hole 1: the join path runs the same workspace budget admission as _resolve', async () => {
+    // A lease loser that resumes a suspended copy allocates host memory exactly
+    // like the winner, so the join path must not be a way around the budget.
+    const w = new World()
+    await w.open(0, 'p0')
+    const replica = w.replicas[0] as any
+    const admitted: any[] = []
+    replica.budgetFor = () => ({ workspaceId: 'ws-1', memMiB: 2048 })
+    replica.admitToBudget = async (...args: any[]) => {
+      admitted.push(args)
+    }
+
+    await replica._resolveOnPlacement('p0', async () => ({ PROJECT_ID: 'p0' }))
+
+    expect(admitted).toHaveLength(1)
+    expect(admitted[0]).toEqual(['ws-1', 'p0', 2048])
+  })
+
+  it('a swap that drops the copy but cannot move the placement reports BOTH, never discarded:false', async () => {
+    const w = new World()
+    await w.open(0, 'p0')
+    const owner = w.fleet.holders('p0')[0]
+    const keeper = w.fleet.hosts.find((h) => h.id !== owner.id)!
+    keeper.vms.set('p0', 'assigned')
+    const replica = w.replicas[0] as any
+    replica.registry.setPlacement = async () => {
+      throw new Error('redis down')
+    }
+
+    const r = await replica.discardCopy('p0', owner.id, { keepHostId: keeper.id })
+
+    // The VM is gone — saying `discarded: false` would tell the operator the
+    // repair did nothing while the placement still names a host with no copy.
+    expect(r.discarded).toBe(true)
+    expect(r.placementMoved).toBe(false)
+    expect(r.reason).toContain('could NOT move the placement')
+    expect(owner.vms.has('p0')).toBe(false)
   })
 })
 

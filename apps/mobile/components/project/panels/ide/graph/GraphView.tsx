@@ -28,7 +28,7 @@ import {
   type GitCommitDetail,
 } from "@shogo/shared-app/hooks";
 import { API_URL, api } from "../../../../../lib/api";
-import { authClient } from "../../../../../lib/auth-client";
+import { nativeSessionCookie } from "../../../../../lib/auth-client";
 import { useDomainHttp } from "../../../../../contexts/domain";
 import { CreateCheckpointModal } from "../../CheckpointModals";
 import { buildDisplayRows } from "./displayRows";
@@ -52,7 +52,7 @@ export function GraphView({
   const nativeHeaders = useMemo(() => {
     if (Platform.OS === "web") return undefined;
     return (): Record<string, string> => {
-      const cookie = (authClient as any).getCookie?.();
+      const cookie = nativeSessionCookie();
       return cookie ? { Cookie: cookie } : {};
     };
   }, []);

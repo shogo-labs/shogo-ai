@@ -28,6 +28,7 @@ mock.module("react-native", () =>
 const COOKIE = "better-auth.session_token=native-cookie"
 mock.module(resolve(import.meta.dir, "../auth-client"), () => ({
   authClient: { getCookie: () => COOKIE },
+  nativeSessionCookie: () => COOKIE,
 }))
 
 // The preload replaces `agent-fetch` wholesale so a test can install a handler

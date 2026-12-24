@@ -8,6 +8,7 @@
  */
 
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import type { Permission } from '@shogo/authz'
 import { AudioTranscodeError, getTranscodedAudio } from '../lib/audio-transcode'
 import { forwardToShogoCloud } from '../lib/cloud-request-forward'
@@ -96,6 +97,7 @@ import { canExtract, extractAndStoreAttachmentText } from '../services/conversat
 import { publicPreview } from '../services/conversation-file-preview'
 import { attachmentIdsFrom, readAgentUpload, storeAgentAttachment } from '../services/agent-attachments'
 import { loadVisibleFile, type FilePrincipal } from '../services/conversation-file-access'
+import { agentCanSeeConversation, agentPeopleDmIds, isPeopleDm } from '../services/conversation-agent-access'
 import { readFileText, searchFiles } from '../services/conversation-file-index'
 import {
   listFileConversations,
@@ -115,6 +117,13 @@ import { REQUESTER_TICKET_HEADER, verifyRequesterTicketInWorkspace } from '../li
 import type { ConversationSocketData } from '../realtime/conversation-socket'
 
 const db = prisma as any
+
+/**
+ * What the buffered multipart attachment route will accept. The parser hands
+ * the handler a complete `File`, so this number is a memory ceiling, not an
+ * upload ceiling: big files go up the streamed PUT instead (SHO-702).
+ */
+const MULTIPART_ATTACHMENT_MAX_BYTES = 40 * 1024 * 1024
 
 setAttachmentUrlBuilder(conversationFileUrl)
 
@@ -955,7 +964,26 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
     }
   }
 
-  router.post('/conversations/:conversationId/attachments', async (c) => {
+  router.post(
+    '/conversations/:conversationId/attachments',
+    // The multipart parser hands us a `File`, which means the whole part is in
+    // memory before this handler runs — so this route is only for small inline
+    // parts (a ≤8 MB base64 image, a voice note). A real video goes up the
+    // streamed PUT below, which pipes straight to storage (SHO-702).
+    bodyLimit({
+      maxSize: MULTIPART_ATTACHMENT_MAX_BYTES,
+      onError: (c) =>
+        c.json(
+          {
+            error: {
+              code: 'too_large',
+              message: `Send files over ${formatUploadLimit(MULTIPART_ATTACHMENT_MAX_BYTES)} as a streamed upload`,
+            },
+          },
+          413,
+        ),
+    }),
+    async (c) => {
     const userId = await requireUser(c)
     if (userId instanceof Response) return userId
     try {
@@ -1007,14 +1035,13 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
   })
 
   /**
-   * Streamed attachment write (SHO-627).
+   * Streamed attachment write (SHO-627, SHO-702).
    *
-   * Local mode has no upload ceiling, so the multipart POST above cannot carry
-   * the file: `formData()` reads the whole part before this process sees a
-   * `File`. Here the raw body is piped to storage instead, with the metadata
-   * the form would have carried in the query string. Cloud keeps the multipart
-   * route — its plan cap bounds the body — so the client only takes this path
-   * when `clientUploadLimit()` says there is no ceiling.
+   * The bytes are the raw request body, so no parser ever holds the file:
+   * local mode pipes it to a temp file and renames, cloud pipes it to the
+   * object store. The metadata the multipart form would have carried comes in
+   * the query string. This is the path for anything bigger than the buffered
+   * multipart route above — which is every real video.
    */
   router.put('/conversations/:conversationId/attachments', async (c) => {
     const userId = await requireUser(c)
@@ -1030,7 +1057,7 @@ export function conversationRoutes(config: ConversationRoutesConfig): Hono {
         return c.json({ error: { code: 'too_large', message: `Files are limited to ${formatUploadLimit(limit)}` } }, 413)
       }
       const key = buildConversationFileKey(access.conversation.workspaceId, access.conversation.id, name)
-      const size = await putConversationFileStream(key, c.req.raw.body, mimeType)
+      const size = await putConversationFileStream(key, c.req.raw.body, mimeType, declared)
       if (size === 0) {
         await deleteConversationFile(key)
         console.warn('[ConversationFiles] refused empty upload', {
@@ -1507,12 +1534,7 @@ export async function resolveAgentConversation(workspaceId: string, channel: str
     ? byId
     : await db.conversation.findFirst({ where: { workspaceId, slug: channel.toLowerCase() } })
   if (!conversation) return null
-  if (conversation.kind === 'public' || conversation.kind === 'activity') return conversation
-  const member = await db.conversationMember.findFirst({
-    where: { conversationId: conversation.id, memberType: 'agent', projectId },
-    select: { id: true },
-  })
-  return member ? conversation : null
+  return (await agentCanSeeConversation(conversation, projectId)) ? conversation : null
 }
 
 const AGENT_MESSAGE_INCLUDE = {
@@ -1548,6 +1570,23 @@ async function renderForAgent(rows: any[]) {
 
 function docUrl(conversationId: string): string {
   return `${getFrontendUrl()}/c/${encodeURIComponent(conversationId)}?doc=1`
+}
+
+/** The people in a DM, oldest member first. */
+async function peopleNamesIn(conversationId: string): Promise<string[]> {
+  const members = await db.conversationMember.findMany({
+    where: { conversationId, memberType: 'user', userId: { not: null } },
+    select: { user: { select: { name: true, email: true } } },
+    orderBy: { createdAt: 'asc' },
+  })
+  return members.map((m: any) => m.user?.name || m.user?.email).filter(Boolean)
+}
+
+/** What an agent calls a conversation: a DM needs its people named, since it has no channel name (SHO-673). */
+async function conversationNameForAgent(conversation: any): Promise<string | null> {
+  if (conversation.name || !isPeopleDm(conversation)) return conversation.name ?? null
+  const names = await peopleNamesIn(conversation.id)
+  return names.length ? `Direct message with ${names.join(' and ')}` : 'Direct message'
 }
 
 export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono {
@@ -1673,19 +1712,38 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
     const q = (c.req.query('q') ?? '').trim()
     if (!q) return c.json({ results: [] })
     const limit = Math.min(Number(c.req.query('limit')) || 20, 50)
+    // Public channels, plus the people DMs this agent was tagged in — never one it wasn't (SHO-673).
+    const grantedDms = await agentPeopleDmIds(auth.workspaceId, searcher)
     const rows = await db.conversationMessage.findMany({
       where: {
         workspaceId: auth.workspaceId,
         deletedAt: null,
         text: textContains(q),
-        conversation: { kind: { in: ['public', 'activity'] } },
+        conversation: grantedDms.length
+          ? { OR: [{ kind: { in: ['public', 'activity'] } }, { id: { in: grantedDms } }] }
+          : { kind: { in: ['public', 'activity'] } },
       },
-      include: { authorUser: { select: { name: true, email: true } }, conversation: { select: { name: true } } },
+      include: {
+        authorUser: { select: { name: true, email: true } },
+        conversation: { select: { id: true, kind: true, name: true, dmKey: true } },
+      },
       orderBy: { createdAt: 'desc' },
       take: limit,
     })
     const rendered = await renderForAgent(rows)
-    return c.json({ results: rendered.map((r, i) => ({ ...r, channel: rows[i].conversation?.name ?? null })) })
+    const dmIds = [...new Set<string>(rows.filter((r: any) => r.conversation && isPeopleDm(r.conversation)).map((r: any) => r.conversation.id))]
+    const dmNames = new Map<string, string>(
+      await Promise.all(dmIds.map(async (id: string) => {
+        const names = await peopleNamesIn(id)
+        return [id, names.length ? `Direct message (${names.join(', ')})` : 'Direct message'] as [string, string]
+      })),
+    )
+    return c.json({
+      results: rendered.map((r, i) => {
+        const conversation = rows[i].conversation
+        return { ...r, channel: conversation ? (dmNames.get(conversation.id) ?? conversation.name ?? null) : null }
+      }),
+    })
   })
 
   // ─── Files ───────────────────────────────────────────────────────────────
@@ -1806,7 +1864,13 @@ export function agentChannelRoutes(routeConfig: AgentChannelRoutesConfig): Hono 
           take: limit,
         })).reverse()
     return c.json({
-      channel: { id: conversation.id, kind: conversation.kind, name: conversation.name, topic: conversation.topic, lastMessageAt: conversation.lastMessageAt },
+      channel: {
+        id: conversation.id,
+        kind: conversation.kind,
+        name: await conversationNameForAgent(conversation),
+        topic: conversation.topic,
+        lastMessageAt: conversation.lastMessageAt,
+      },
       messages: await renderForAgent(rows),
     })
   })

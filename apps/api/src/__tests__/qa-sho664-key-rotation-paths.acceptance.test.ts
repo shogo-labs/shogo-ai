@@ -75,7 +75,7 @@ mock.module('../lib/secret-crypto', () => ({
 mock.module('../services/billing.service', () => ({
   hasBalance: async () => true,
   checkUsageBalance: async () => ({ ok: true }),
-  usageLimitErrorPayload: () => ({ message: 'Usage limit reached.', code: 'usage_limit_reached' }),
+  usageLimitErrorPayload: () => ({ message: 'Usage limit reached.', code: 'usage_limit_reached', status: 402 }),
   consumeUsage: async () => ({ success: true, remainingIncludedUsd: 99 }),
   hasAdvancedModelAccess: async () => true,
 }))

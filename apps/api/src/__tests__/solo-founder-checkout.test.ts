@@ -71,7 +71,7 @@ describe('AC1 checkout session params', () => {
   test('cards only, with 3DS requested on every payment', () => {
     const p = params()
     expect(p.payment_method_types).toEqual(['card'])
-    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'any' } })
+    expect(p.payment_method_options).toEqual({ card: { request_three_d_secure: 'automatic' } })
   })
 
   test('the offer metadata lands on the session and on the subscription', () => {
@@ -114,5 +114,45 @@ describe('AC1 checkout session params', () => {
     const p = params({ referralId: 'aff_42', customerCreation: 'always' })
     expect(p.client_reference_id).toBe('aff_42')
     expect(p.customer_creation).toBe('always')
+  })
+
+  // SHO-687: a workspace that has been billed before keeps its Stripe customer,
+  // so invoices, the portal and refunds stay on one record. Stripe refuses
+  // `customer` alongside `customer_email`/`customer_creation`, so both go.
+  test('an existing customer is reused, and the email/creation fields are dropped', () => {
+    const p = params({ customerId: 'cus_existing', customerCreation: 'always' })
+    expect(p.customer).toBe('cus_existing')
+    expect(p).not.toHaveProperty('customer_email')
+    expect(p).not.toHaveProperty('customer_creation')
+  })
+
+  // SHO-683: the route merges the sign-up attribution into `metadata` before
+  // calling this builder, so the funnel arm has to land on the session and on
+  // the subscription for the Solo Founder checkout too.
+  test('sign-up attribution keys land on the session and the subscription', () => {
+    const attribution = {
+      funnel: 'B',
+      intentTag: 'funnel_b',
+      phDid: 'ph_did_1',
+      utmSource: 'meta',
+      utmCampaign: 'fun-b',
+      sourceTag: 'facebook-ads',
+    }
+    const p = params({
+      metadata: {
+        workspaceId: 'ws-1',
+        planId: 'business',
+        billingInterval: 'annual',
+        seats: '1',
+        offer: SOLO_FOUNDER_OFFER,
+        ...attribution,
+      },
+    })
+
+    expect(p.metadata).toMatchObject(attribution)
+    expect(p.subscription_data?.metadata).toMatchObject(attribution)
+    // The offer's own keys survive the merge.
+    expect(p.subscription_data?.metadata?.offer).toBe(SOLO_FOUNDER_OFFER)
+    expect(p.subscription_data?.metadata?.workspaceId).toBe('ws-1')
   })
 })

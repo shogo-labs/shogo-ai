@@ -12,7 +12,9 @@ const {
   generateProxyToken,
   verifyProxyToken,
   extractProjectIdFromProxyToken,
+  MAX_SYSTEM_TOKEN_LIFETIME_SEC,
 } = await import('../ai-proxy-token')
+const { createHmac } = await import('node:crypto')
 
 const savedNodeEnv = process.env.NODE_ENV
 const savedAiSecret = process.env.AI_PROXY_SECRET
@@ -84,6 +86,27 @@ describe('verifyProxyToken — error paths', () => {
     expect(await verifyProxyToken(token)).toBeNull()
   })
 
+  it('accepts the 7-day runtime pod lifetime', async () => {
+    const token = await generateProxyToken('p', 'w', 'u', 7 * 24 * 60 * 60 * 1000)
+    expect(await verifyProxyToken(token)).not.toBeNull()
+  })
+
+  it('rejects a token whose lifetime is longer than a week (SEC-40)', async () => {
+    const token = await generateProxyToken('p', 'w', 'u', 30 * 24 * 60 * 60 * 1000)
+    expect(await verifyProxyToken(token)).toBeNull()
+  })
+
+  it('rejects a correctly signed token with no issue time (SEC-40)', async () => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+    const realHeader = (await generateProxyToken('p', 'w')).split('.')[0]
+    expect(realHeader).toBe(header)
+    const payload = Buffer.from(
+      JSON.stringify({ projectId: 'p', workspaceId: 'w', type: 'ai-proxy', exp: Math.floor(Date.now() / 1000) + 3600 }),
+    ).toString('base64url')
+    const sig = createHmac('sha256', 'wave2a-test-secret').update(`${header}.${payload}`).digest('base64url')
+    expect(await verifyProxyToken(`${header}.${payload}.${sig}`)).toBeNull()
+  })
+
   it('returns null when the whole token is malformed', async () => {
     expect(await verifyProxyToken('not-a-jwt.not-base64.gibberish')).toBeNull()
   })
@@ -140,5 +163,72 @@ describe('getProxySecret fallback behaviour', () => {
       process.env.BETTER_AUTH_SECRET = bas
       process.env.PREVIEW_TOKEN_SECRET = pts
     }
+  })
+})
+
+/** A JWT signed the way every proxy token was signed before server tokens got their own key. */
+function signWithProxySecret(payload: Record<string, unknown>, header = { alg: 'HS256', typ: 'JWT' }): string {
+  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
+  const input = `${enc(header)}.${enc(payload)}`
+  const sig = createHmac('sha256', process.env.AI_PROXY_SECRET!).update(input).digest('base64url')
+  return `${input}.${sig}`
+}
+
+function claims(projectId: string, workspaceId: string, lifetimeSec = 3600): Record<string, unknown> {
+  const iat = Math.floor(Date.now() / 1000)
+  return { projectId, workspaceId, type: 'ai-proxy', iat, exp: iat + lifetimeSec }
+}
+
+describe('server (system) tokens', () => {
+  afterEach(() => {
+    delete process.env.AI_PROXY_SYSTEM_SECRET
+  })
+
+  it('round-trips a server token minted by generateProxyToken', async () => {
+    const token = await generateProxyToken('system', 'system', undefined, 60 * 60 * 1000)
+    const payload = await verifyProxyToken(token)
+    expect(payload?.projectId).toBe('system')
+    expect(payload?.workspaceId).toBe('system')
+  })
+
+  it('refuses a server token signed with the plain proxy secret (every token minted before this change)', async () => {
+    expect(await verifyProxyToken(signWithProxySecret(claims('system', 'system')))).toBeNull()
+  })
+
+  it('refuses a token that names the system sentinel in only one field', async () => {
+    expect(await verifyProxyToken(signWithProxySecret(claims('system', 'w1')))).toBeNull()
+    expect(await verifyProxyToken(signWithProxySecret(claims('p1', 'system')))).toBeNull()
+  })
+
+  it('still accepts project tokens signed with the proxy secret, so pod tokens keep working', async () => {
+    const payload = await verifyProxyToken(signWithProxySecret(claims('p1', 'w1', 7 * 24 * 3600)))
+    expect(payload?.projectId).toBe('p1')
+  })
+
+  it('refuses a server token that lives longer than the limit, even when correctly signed', async () => {
+    const token = await generateProxyToken('system', 'system', undefined, 7 * 24 * 60 * 60 * 1000)
+    expect(await verifyProxyToken(token)).toBeNull()
+    const atLimit = await generateProxyToken('system', 'system', undefined, MAX_SYSTEM_TOKEN_LIFETIME_SEC * 1000)
+    expect(await verifyProxyToken(atLimit)).not.toBeNull()
+  })
+
+  it('rotating AI_PROXY_SYSTEM_SECRET revokes server tokens and leaves project tokens alone', async () => {
+    process.env.AI_PROXY_SYSTEM_SECRET = 'system-key-a'
+    const server = await generateProxyToken('system', 'system', undefined, 60 * 60 * 1000)
+    const project = await generateProxyToken('p1', 'w1')
+    expect(await verifyProxyToken(server)).not.toBeNull()
+    process.env.AI_PROXY_SYSTEM_SECRET = 'system-key-b'
+    expect(await verifyProxyToken(server)).toBeNull()
+    expect(await verifyProxyToken(project)).not.toBeNull()
+  })
+})
+
+describe('verifyProxyToken — header', () => {
+  it('refuses a correctly signed token whose header is not the proxy header', async () => {
+    expect(await verifyProxyToken(signWithProxySecret(claims('p1', 'w1'), { alg: 'none', typ: 'JWT' } as any))).toBeNull()
+    const kindPrefixed = signWithProxySecret(claims('p1', 'w1')).split('.')
+    const input = `requester-ticket.${kindPrefixed[1]}`
+    const sig = createHmac('sha256', process.env.AI_PROXY_SECRET!).update(input).digest('base64url')
+    expect(await verifyProxyToken(`${input}.${sig}`)).toBeNull()
   })
 })

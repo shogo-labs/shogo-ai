@@ -31,7 +31,7 @@
 
 import { prisma } from '../lib/prisma'
 import { clearSitePassword } from '../lib/cloudflare-site-auth-kv'
-import { clearServerBackedFlag } from '../lib/cloudflare-server-backed-kv'
+import { clearServerBackedFlag, clearPublishedPaused } from '../lib/cloudflare-server-backed-kv'
 import { getCustomHostnamesConfig, deleteHostnameMapping } from '../lib/cloudflare-custom-hostnames'
 import { deletePublishedStaticBundle, deletePublishedDataArchive } from '../lib/publish-storage'
 import { deletePublishPointer } from './publish-git.service'
@@ -50,6 +50,7 @@ export type TeardownStep =
   | 'published-data'
   | 'site-password'
   | 'server-backed-flag'
+  | 'paused-marker'
   | 'custom-domains'
   | 'publish-pointer'
 
@@ -65,6 +66,7 @@ export interface PublishedSiteTeardownDeps {
   deleteDataArchive: (subdomain: string) => Promise<void>
   clearSitePassword: (subdomain: string) => Promise<void>
   clearServerBackedFlag: (subdomain: string) => Promise<void>
+  clearPausedMarker: (subdomain: string) => Promise<void>
   clearCustomDomains: (projectId: string) => Promise<void>
   deletePublishPointer: (projectId: string, subdomain: string) => Promise<void>
 }
@@ -117,6 +119,12 @@ const defaultDeps: PublishedSiteTeardownDeps = {
   clearServerBackedFlag: async (subdomain) => {
     await clearServerBackedFlag(subdomain)
   },
+  clearPausedMarker: async (subdomain) => {
+    // A refused-wallet site's `paused:<subdomain>` marker lives in the same
+    // namespace. Unpublishing must remove it, or a subdomain this project
+    // publishes again serves the "paused, billing" page forever (SHO-670 QA D2).
+    await clearPublishedPaused(subdomain)
+  },
   clearCustomDomains: clearCustomDomainKv,
   deletePublishPointer,
 }
@@ -160,6 +168,7 @@ export async function teardownPublishedSite(
       : []),
     ['site-password', () => deps.clearSitePassword(subdomain)],
     ['server-backed-flag', () => deps.clearServerBackedFlag(subdomain)],
+    ['paused-marker', () => deps.clearPausedMarker(subdomain)],
     ['custom-domains', () => deps.clearCustomDomains(projectId)],
     ...(opts.dropPublishPointer === false
       ? []

@@ -40,6 +40,8 @@ export {
 export type {
   BaseVoiceConversationOptions,
   BaseVoiceConversationResult,
+  LivePauseMode,
+  VoicePauseControls,
 } from './types.js'
 
 export type {

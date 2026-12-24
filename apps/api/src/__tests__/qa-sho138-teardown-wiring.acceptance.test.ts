@@ -74,6 +74,12 @@ mock.module('../lib/cloudflare-server-backed-kv', () => ({
   clearServerBackedFlag: async (subdomain: string) => {
     calls.push(`server-backed-flag:${subdomain}`)
   },
+  // Teardown also drops the refused-wallet pause marker (SHO-670); it is
+  // imported statically, so the mock must export it.
+  clearPublishedPaused: async (subdomain: string) => {
+    calls.push(`paused-marker:${subdomain}`)
+  },
+  setPublishedPaused: async () => true,
 }))
 
 mock.module('../lib/cloudflare-custom-hostnames', () => ({
@@ -96,6 +102,7 @@ mock.module('../services/publish-git.service', () => ({
   deletePublishPointer: async (projectId: string, subdomain: string) => {
     calls.push(`publish-pointer:${projectId}:${subdomain}`)
   },
+  restorePublishPointer: async () => {},
   flushGitSync: async () => null,
 }))
 
@@ -133,6 +140,7 @@ describe('teardownPublishedSite — production wiring', () => {
       `published-data:${SUBDOMAIN}`,
       `site-password:${SUBDOMAIN}`,
       `server-backed-flag:${SUBDOMAIN}`,
+      `paused-marker:${SUBDOMAIN}`,
       // No custom domains on this project: the config gate returns early.
     ])
     // The delete path deliberately does not resolve a pod URL for a gone row.
@@ -153,6 +161,7 @@ describe('teardownPublishedSite — production wiring', () => {
       `static-bundle:${SUBDOMAIN}`,
       `site-password:${SUBDOMAIN}`,
       `server-backed-flag:${SUBDOMAIN}`,
+      `paused-marker:${SUBDOMAIN}`,
       `publish-pointer:${PROJECT_ID}:${SUBDOMAIN}`,
     ])
   })

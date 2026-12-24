@@ -3,8 +3,8 @@
 
 /**
  * Per-chat store for the "chat dock" — the floating stack of panels above
- * the composer (plan, changed files, checklist, live browser, running
- * tasks, message queue, context usage, plus blocking prompts like
+ * the composer (plan, checklist, live browser, running tasks, message
+ * queue, context usage, plus blocking prompts like
  * permission approval and pending questions).
  *
  * Everything that wants to appear above the composer used to invent its
@@ -162,7 +162,7 @@ export function createChatDockStore(): ChatDockStore {
    * `ChatPanel`'s own subscription to this store's version. That combo is
    * a `render -> registerPanel -> notify -> render` cycle with no exit,
    * which trips React's "Maximum update depth exceeded" (error #185) and
-   * takes down the whole chat panel. See `ChangesDockPanel`.
+   * takes down the whole chat panel.
    */
   function panelsObservablyEqual(
     a: DockPanelDescriptor,

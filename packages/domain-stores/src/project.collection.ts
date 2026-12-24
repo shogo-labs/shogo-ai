@@ -503,7 +503,7 @@ const relationFields = ["workspace","folder","members","inviteLinks","featureSes
 function transformForMST(obj: any): any {
   if (!obj || typeof obj !== "object") return obj
 
-  const dateFields = ["createdAt","updatedAt","movedAt","publishedAt","publishStatusAt","lastMessageAt"]
+  const dateFields = ["createdAt","updatedAt","movedAt","publishedAt","publishStatusAt","lastMessageAt","diskAutoGrewAt"]
   const result: Record<string, any> = {}
 
   for (const [key, value] of Object.entries(obj)) {

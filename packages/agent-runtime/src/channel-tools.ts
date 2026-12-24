@@ -194,7 +194,7 @@ export function createChannelReadTool(ctx: ToolContext): AgentTool {
     label: 'Read Channel',
     description:
       'Read recent messages from a team chat channel (by name like "general" or by id), or one thread when ' +
-      'thread_id is given. Use to catch up on discussion before answering or reporting.',
+      'thread_id is given. Also reads a DM you were tagged in, by id. Use to catch up on discussion before answering or reporting.',
     parameters: Type.Object({
       channel: Type.String({ description: 'Channel name (without #) or conversation id.' }),
       thread_id: Type.Optional(Type.String({ description: 'Root message id to read a single thread.' })),
@@ -225,6 +225,7 @@ export function createChannelPostTool(ctx: ToolContext): AgentTool {
       'Tagging an agent hands work to it: it runs next and replies in the thread, so tag an agent only when you give it a task, never to thank or update it. ' +
       'A new top-level post makes you the owner of its thread, so unaddressed human replies there come to you. ' +
       'Do not use this to reply to the message you were mentioned in; your normal reply is posted there automatically. ' +
+      'A DM you were tagged in is addressed by its conversation id, and both people see the post. ' +
       'To share images or videos you made, pass their workspace paths in attachments; they show in the message. ' +
       'Returns thread_id (for follow-ups), url (a link to the thread for people outside Shogo), and a background task per agent you tagged.',
     parameters: Type.Object({
@@ -338,7 +339,9 @@ export function createChannelSearchTool(ctx: ToolContext): AgentTool {
   return {
     name: 'team_chat_search',
     label: 'Search Team Chat',
-    description: 'Search messages in public team chat channels for a word or phrase. Returns matches with their channel.',
+    description:
+      'Search messages in public team chat channels, and in a DM you were tagged in, for a word or phrase. ' +
+      'Returns matches with their channel.',
     parameters: Type.Object({
       query: Type.String({ description: 'Words or phrase to look for.' }),
       limit: Type.Optional(Type.Number({ description: 'Max results (default 20, max 50).' })),
@@ -637,7 +640,7 @@ export function createFetchChatFilesTool(ctx: ToolContext): AgentTool {
     name: 'fetch_chat_files',
     label: 'Chat Files',
     description:
-      'Find, read and download files shared in team chat: every channel and DM you can read. ' +
+      'Find, read and download files shared in team chat: every channel and DM you can read, including a DM you were tagged in. ' +
       'With no arguments, lists recent files and the conversations that have them; narrow with conversation or kind. ' +
       'With query, searches file contents by meaning and returns snippets plus char_start to read from. ' +
       'With file_id, returns the file\'s extracted text a page at a time (offset, limit; follow next_offset). ' +

@@ -383,7 +383,11 @@ describe('authMiddleware — runtime-token path', () => {
     expect(stored.auth?.userId).toBe(ownerId)
   })
 
-  test('valid token but project row missing → falls through', async () => {
+  test('valid token whose project row is gone → 410 project_gone (SHO-554)', async () => {
+    // A verified HMAC proves the caller was issued this project id, so the
+    // request is for a DELETED project, not an unauthenticated one. Answering
+    // 401 here made a deleted project's hourly LFS push look like a bad
+    // credential for 14 days and could never be told apart from one.
     const projectId = 'proj_missing'
     const token = deriveRuntimeToken(projectId)
     mockPrisma.project.findUnique.mockImplementation(() =>
@@ -393,9 +397,18 @@ describe('authMiddleware — runtime-token path', () => {
     const { c, stored } = makeCtx({
       headers: { 'x-runtime-token': token },
       query: { projectId },
+      url: 'http://localhost/api/projects/proj_missing/files',
     })
     await authMiddleware(c, async () => {})
+
     expect(stored.auth?.via).toBeUndefined()
+    expect(c._response().status).toBe(410)
+    expect(c._response().body).toEqual({
+      error: {
+        code: 'project_gone',
+        message: 'This project has been deleted — its runtime is being torn down',
+      },
+    })
   })
 
   test('v1 token authenticates as the embedded projectId, ignoring query hint', async () => {
@@ -1029,15 +1042,19 @@ describe('workspace root repo (ws:<workspaceId>) LFS', () => {
       expect(stored.auth?.isAuthenticated).toBe(false)
     })
 
-    test('a missing workspace is refused', async () => {
+    test('a deleted workspace answers 410 in the LFS envelope (SHO-554)', async () => {
       mockPrisma.workspace.findUnique.mockImplementation(() => Promise.resolve(null))
       const { c, stored } = makeCtx({
         headers: { 'x-runtime-token': deriveWorkspaceRuntimeToken(WS) },
         url: `http://localhost/api/projects/${ROOT_ID}/git/info/lfs/objects/batch`,
         method: 'POST',
       })
-      await authMiddleware(c, async () => {})
-      expect(stored.auth?.isAuthenticated).toBe(false)
+      const res = (await authMiddleware(c, async () => {})) as Response
+      expect(res).toBeInstanceOf(Response)
+      expect(res.status).toBe(410)
+      expect(res.headers.get('content-type')).toContain('application/vnd.git-lfs+json')
+      expect(await res.json()).toEqual({ message: 'project deleted' })
+      expect(stored.auth?.isAuthenticated).toBeUndefined()
     })
   })
 
@@ -1184,6 +1201,84 @@ describe('workspace root repo (ws:<workspaceId>) LFS', () => {
         headers: { authorization: `Bearer ${deriveWorkspaceRuntimeToken(WS)}` },
       })
       expect(res.status).toBe(401)
+    })
+
+    // SHO-554 — a verified token for a DELETED project says so, and a live one
+    // is unaffected. Driven through the real router chain.
+    const liveProject = (projectId: string, workspaceId = 'ws_live') => ({
+      id: projectId,
+      workspaceId,
+      visibility: 'workspace',
+      members: [{ userId: 'user_owner_live' }],
+      workspace: { members: [{ userId: 'user_owner_live' }] },
+    })
+    const uploadBody = { operation: 'upload', objects: [{ oid: OID, size: 42 }] }
+
+    test('a deleted project answers 410 on batch, in the LFS envelope', async () => {
+      mockPrisma.project.findUnique.mockImplementation(() => Promise.resolve(null))
+      const token = deriveRuntimeToken('proj_deleted')
+      const res = await batch(makeLfsApp(), 'proj_deleted', uploadBody, token)
+      expect(res.status).toBe(410)
+      expect(res.headers.get('content-type')).toContain('application/vnd.git-lfs+json')
+      expect(await res.json()).toEqual({ message: 'project deleted' })
+    })
+
+    test('a deleted project answers 410 on verify too', async () => {
+      mockPrisma.project.findUnique.mockImplementation(() => Promise.resolve(null))
+      const res = await makeLfsApp().request(
+        `/api/projects/proj_deleted/git/info/lfs/objects/verify`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/vnd.git-lfs+json',
+            authorization: `Bearer ${deriveRuntimeToken('proj_deleted')}`,
+          },
+          body: JSON.stringify({ oid: OID, size: 42 }),
+        },
+      )
+      expect(res.status).toBe(410)
+    })
+
+    test('a deleted project answers 410 on a plain project route as project_gone', async () => {
+      mockPrisma.project.findUnique.mockImplementation(() => Promise.resolve(null))
+      const app = new Hono()
+      app.use('/api/*', authMiddleware)
+      app.use('/api/projects/:projectId/*', requireProjectAccess)
+      app.get('/api/projects/:projectId/files', (c) => c.json({ ok: true }))
+      const res = await app.request('/api/projects/proj_deleted/files', {
+        headers: { authorization: `Bearer ${deriveRuntimeToken('proj_deleted')}` },
+      })
+      expect(res.status).toBe(410)
+      expect(((await res.json()) as any).error.code).toBe('project_gone')
+    })
+
+    test('a live project still gets 200 with its own token', async () => {
+      mockPrisma.project.findUnique.mockImplementation(() =>
+        Promise.resolve(liveProject('proj_live')),
+      )
+      lfsHeads.clear()
+      const res = await batch(makeLfsApp(), 'proj_live', uploadBody, deriveRuntimeToken('proj_live'))
+      expect(res.status).toBe(200)
+    })
+
+    test('a bad signature is still 401', async () => {
+      const good = deriveRuntimeToken('proj_bad_sig')
+      const bad = good.slice(0, -1) + (good.endsWith('0') ? '1' : '0')
+      const res = await batch(makeLfsApp(), 'proj_bad_sig', uploadBody, bad)
+      expect(res.status).toBe(401)
+      // Never reached the database: an unverified token names no project.
+      expect(mockPrisma.project.findUnique).not.toHaveBeenCalled()
+    })
+
+    test("a valid token for project A on project B's LFS batch is still 403 (the Nov dal-1 class)", async () => {
+      mockPrisma.project.findUnique.mockImplementation(() =>
+        Promise.resolve(liveProject('proj_a', 'ws_a')),
+      )
+      const res = await batch(makeLfsApp(), 'proj_b', uploadBody, deriveRuntimeToken('proj_a'))
+      expect(res.status).toBe(403)
+      expect(await res.json()).toEqual({
+        error: { code: 'forbidden', message: 'Runtime token scope mismatch' },
+      })
     })
   })
 })

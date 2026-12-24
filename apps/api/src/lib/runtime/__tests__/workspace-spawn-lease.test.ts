@@ -109,6 +109,44 @@ describe('withWorkspaceSpawnLease', () => {
     expect(result).toBe('ran-unserialized')
   })
 
+  it('SHO-666: a metal caller that loses the lease JOINs the placement instead of running fn', async () => {
+    // `fn` is what places a runtime. On metal it picks a host, so running it
+    // unserialized is how one project got a copy on two hosts at once.
+    let placedByFn = false
+    let joined = false
+    const result = await withWorkspaceSpawnLease(
+      'ws-1',
+      async () => {
+        placedByFn = true
+        return 'placed-somewhere'
+      },
+      {
+        _withAdvisoryLock: async () => ({ held: false }),
+        onUnleased: async () => {
+          joined = true
+          return 'joined-the-existing-placement'
+        },
+      },
+    )
+    expect(placedByFn).toBe(false)
+    expect(joined).toBe(true)
+    expect(result).toBe('joined-the-existing-placement')
+  })
+
+  it('SHO-666: onUnleased is not called when the lease is won', async () => {
+    let joined = false
+    const runner = makeFakeLockRunner()
+    const result = await withWorkspaceSpawnLease('ws-1', async () => 'placed', {
+      _withAdvisoryLock: runner.run,
+      onUnleased: async () => {
+        joined = true
+        return 'joined'
+      },
+    })
+    expect(result).toBe('placed')
+    expect(joined).toBe(false)
+  })
+
   it('does not run fn twice when held', async () => {
     let runs = 0
     const runner = makeFakeLockRunner()
