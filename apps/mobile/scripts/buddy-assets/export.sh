@@ -38,6 +38,8 @@ SIZE=${SIZE:-1080}
 # presets to export; the others in OUT are left as they are
 PRESETS=${PRESETS-classic}
 QUALITY=${QUALITY:-82}
+# frames per second kept from the source clip; the package's clips are cut for 12
+FPS=${FPS:-12}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 for bin in python3 ffmpeg; do
@@ -58,7 +60,7 @@ export_anim() {
   [ -s "$OUT/$preset/$anim.webp" ] && return 0
   mkdir -p "$OUT/$preset"
   if ! python3 "$HERE/clip2gif.py" "$clip" "$OUT/$preset" "$anim" $CROP --lossy 0 \
-      --sr "$SR" --size "$SIZE" --quality "$QUALITY" --webp-only >/dev/null; then
+      --sr "$SR" --size "$SIZE" --quality "$QUALITY" --fps "$FPS" --webp-only >/dev/null; then
     echo "FAIL $preset/$anim" >&2
     return 1
   fi

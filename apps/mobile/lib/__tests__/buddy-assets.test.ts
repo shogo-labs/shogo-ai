@@ -16,7 +16,12 @@ const MAP_FILE = join(import.meta.dir, '../buddy-assets.ts')
  */
 const MAIN_PRESET = 'classic'
 const MAIN_BUDGET_BYTES = 14 * 1024 * 1024
-const BUDGET_BYTES = 65 * 1024 * 1024
+/**
+ * Per-preset allowance, multiplied by the number of presets, so the ceiling follows the size of
+ * the set: the 512 px export averages ~5.7 MB a preset, and adding one must not need this edited.
+ */
+const PRESET_BUDGET_BYTES = 6 * 1024 * 1024
+const BUDGET_BYTES = PRESET_BUDGET_BYTES * (BUDDY_PRESET_IDS.length - 1)
 /**
  * Smallest edge each file may have. shogo.ai draws the other presets on a 150 px stage and the
  * avatars as 48 px chips; an iPhone renders those at 3x (450 px / 144 px), so the old 256 px
@@ -194,7 +199,7 @@ describe('buddy assets', () => {
     expect(total).toBeLessThan(MAIN_BUDGET_BYTES)
   })
 
-  test('the other presets stay under the 65 MB budget', () => {
+  test('the other presets stay under their per-preset budget', () => {
     let total = 0
     for (const preset of BUDDY_PRESET_IDS) {
       if (preset === MAIN_PRESET) continue
