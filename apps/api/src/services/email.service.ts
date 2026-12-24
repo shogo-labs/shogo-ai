@@ -10,6 +10,7 @@
 import { createEmail, createEmailOptional, type IEmailService } from '@shogo-ai/sdk/email/server'
 import { renderPriceChangeEmail, type PriceChangeEmailParams } from './email-templates/price-change'
 import { TRIAL_MAX_SEATS } from '../config/usage-plans'
+import { isPlaceholderEmail } from '../lib/apple-placeholder-email'
 
 const APP_NAME = process.env.APP_NAME || 'Shogo'
 
@@ -66,12 +67,31 @@ export function __resetEmailServiceForTesting(): void {
 // Internal helper — all public functions delegate to this
 // ============================================================================
 
+const placeholderSkipsLogged = new Set<string>()
+
+/** Sign in with Apple can leave an account on a placeholder address (SHO-735) — never mail it. */
+function skipPlaceholderAddress(
+  to: string,
+  template: string,
+): { success: false; error: string } | null {
+  if (!isPlaceholderEmail(to)) return null
+  const key = `${template}:${to.toLowerCase()}`
+  if (!placeholderSkipsLogged.has(key)) {
+    placeholderSkipsLogged.add(key)
+    console.log(`[Email] skipped placeholder address (${template})`)
+  }
+  return { success: false, error: 'placeholder address' }
+}
+
 async function sendTemplateEmail(
   template: string,
   to: string,
   data: Record<string, unknown>,
   options: { headers?: Record<string, string> } = {},
 ): Promise<{ success: boolean; error?: string }> {
+  const skipped = skipPlaceholderAddress(to, template)
+  if (skipped) return skipped
+
   const email = getEmailService()
 
   if (!email) {
@@ -410,6 +430,9 @@ export async function sendRenderedEmail(params: {
   html: string
   text?: string
 }): Promise<{ success: boolean; error?: string }> {
+  const skipped = skipPlaceholderAddress(params.to, 'rendered')
+  if (skipped) return skipped
+
   const email = getEmailService()
   if (!email) {
     console.warn('[Email] price-change email skipped - email not configured')

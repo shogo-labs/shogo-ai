@@ -69,8 +69,15 @@ export interface AuthContextValue {
    * platform-agnostic and never imports any native module. Backend
    * (better-auth `apple` social provider) verifies issuer / audience /
    * signature against Apple's JWKS.
+   *
+   * `fullName` is Apple's `credential.fullName` — only filled in on the first
+   * authorization, so it is forwarded to the server only when present.
    */
-  signInWithApple: (params: { idToken: string; nonce?: string }) => Promise<void>
+  signInWithApple: (params: {
+    idToken: string
+    nonce?: string
+    fullName?: { givenName?: string | null; familyName?: string | null } | null
+  }) => Promise<void>
   signOut: () => Promise<void>
   updateUser: (fields: { name?: string; image?: string }) => Promise<void>
   refreshSession: () => Promise<void>
@@ -463,7 +470,15 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
     }
   }, [authClient, onAuthError, socialSignInNavigatesPage])
 
-  const handleSignInWithApple = useCallback(async ({ idToken, nonce }: { idToken: string; nonce?: string }) => {
+  const handleSignInWithApple = useCallback(async ({
+    idToken,
+    nonce,
+    fullName,
+  }: {
+    idToken: string
+    nonce?: string
+    fullName?: { givenName?: string | null; familyName?: string | null } | null
+  }) => {
     // Same rule as Google: a second tap while the native Apple sheet is open
     // must not start a second exchange (SHO-430).
     if (socialSignInInFlight.current) return
@@ -475,9 +490,26 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
       // `signIn.social` with the `idToken` payload. The server-side `apple`
       // provider validates the JWT (iss = https://appleid.apple.com,
       // aud = bundle id, signature against Apple JWKS, optional nonce match).
+      // Apple only sends the person's name on the first authorization, so it
+      // travels with the token when present (SHO-735).
+      const firstName = fullName?.givenName?.trim()
+      const lastName = fullName?.familyName?.trim()
       const result = await (authClient as any).signIn.social({
         provider: 'apple',
-        idToken: { token: idToken, ...(nonce ? { nonce } : {}) },
+        idToken: {
+          token: idToken,
+          ...(nonce ? { nonce } : {}),
+          ...(firstName || lastName
+            ? {
+                user: {
+                  name: {
+                    ...(firstName ? { firstName } : {}),
+                    ...(lastName ? { lastName } : {}),
+                  },
+                },
+              }
+            : {}),
+        },
       }, signupFetchOptions())
       if (result?.error) {
         // Thrown so it lands in the one catch below, which is what reports it —

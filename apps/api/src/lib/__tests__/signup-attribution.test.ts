@@ -48,6 +48,7 @@ describe('parseUtmCookie', () => {
       utmSource: 'sho258',
       utmMedium: 'email',
       utmCampaign: null,
+      utmId: null,
       utmContent: null,
       utmTerm: null,
       referrer: null,
@@ -728,4 +729,18 @@ describe('recordFunnelClaim', () => {
     expect(updateMany).not.toHaveBeenCalled()
     expect(create).not.toHaveBeenCalled()
   })
+})
+
+test('stores Meta utm_id as the canonical Stripe-ready campaign id', async () => {
+  await recordSignupAttribution({
+    userId: 'user-meta-campaign',
+    cookieHeader: `__shogo_utm=${encodeURIComponent(JSON.stringify({
+      utmSource: 'meta',
+      utmCampaign: 'human-readable-name',
+      utmId: '120252997779090481',
+    }))}`,
+    method: 'google',
+  })
+  const call = upsert.mock.calls[0]![0] as any
+  expect(call.create.utmCampaign).toBe('120252997779090481')
 })

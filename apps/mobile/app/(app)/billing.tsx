@@ -202,6 +202,8 @@ function checkoutEntryFromParam(raw: string | null | undefined): CheckoutParams[
       return 'trial_offer_card'
     case 'sidebar':
       return 'sidebar'
+    case 'offer_link':
+      return 'offer_link'
     default:
       return 'billing_deeplink'
   }
@@ -900,6 +902,14 @@ export default observer(function BillingPage() {
     // through sign-up) opens that intro checkout: Basic unless the link named
     // Business, and the India offer's price/currency comes from the server.
     const offer = offerFromParam(offerParam)
+    // iOS sells through the App Store, and an in-app purchase cannot apply a
+    // Stripe intro coupon — so a `?offer=` link or an intro CTA must never
+    // auto-start (it would open a full-price StoreKit sheet labelled as the
+    // offer). Strip the params and show the page as normal (SHO-734).
+    if (Platform.OS === 'ios' && (offer || introCta)) {
+      stripCheckoutParams()
+      return
+    }
     const plan = trialPlan ?? checkoutPlan ?? (offer ? 'basic' : null)
     if (!plan) return
     if (isBillingLoading || !currentWorkspace?.id) return

@@ -73,7 +73,7 @@ function fakeAuthClient(opts: {
    */
   nativeHandback?: 'none' | 'received'
 }) {
-  const state = { cookieStored: opts.cookieStored, sessionReads: 0, socialCalls: 0 }
+  const state = { cookieStored: opts.cookieStored, sessionReads: 0, socialCalls: 0, lastSocialBody: undefined as any }
   return {
     state,
     getSession: async () => {
@@ -81,8 +81,9 @@ function fakeAuthClient(opts: {
       return { data: state.cookieStored ? { user: USER } : null }
     },
     signIn: {
-      social: async () => {
+      social: async (body?: any) => {
         state.socialCalls += 1
+        state.lastSocialBody = body
         if (opts.gate) await opts.gate
         now += opts.sheetMs ?? 12_000
         if (opts.socialThrows) throw opts.socialThrows
@@ -428,6 +429,38 @@ describe('Apple sign-in', () => {
     // catch, which reported the same failure again (SHO-430 QA round 1).
     expect(errors).toHaveLength(1)
     expect(errors[0].context).toEqual({ provider: 'apple', stage: 'sign_in' })
+  })
+
+  it('forwards the name Apple sends on first authorization', async () => {
+    const client = fakeAuthClient({ cookieStored: true })
+    const probe = await renderProvider(client)
+
+    await act(async () => {
+      await probe.signInWithApple({
+        idToken: 'token',
+        nonce: 'nonce',
+        fullName: { givenName: 'Ada', familyName: 'Lovelace' },
+      }).catch(() => {})
+    })
+
+    expect(client.state.lastSocialBody).toEqual({
+      provider: 'apple',
+      idToken: { token: 'token', nonce: 'nonce', user: { name: { firstName: 'Ada', lastName: 'Lovelace' } } },
+    })
+  })
+
+  it('omits the user block when Apple sent no name', async () => {
+    const client = fakeAuthClient({ cookieStored: true })
+    const probe = await renderProvider(client)
+
+    await act(async () => {
+      await probe.signInWithApple({ idToken: 'token', nonce: 'nonce', fullName: null }).catch(() => {})
+    })
+
+    expect(client.state.lastSocialBody).toEqual({
+      provider: 'apple',
+      idToken: { token: 'token', nonce: 'nonce' },
+    })
   })
 })
 

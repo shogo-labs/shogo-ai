@@ -32,6 +32,8 @@ export interface Attribution {
   utmSource?: string
   utmMedium?: string
   utmCampaign?: string
+  /** Meta's stable campaign identifier (`utm_id`). */
+  utmId?: string
   utmContent?: string
   utmTerm?: string
   referrer?: string
@@ -114,6 +116,7 @@ export function parseAttributionCookieValue(value: string | null): Attribution {
       assign('utmSource', 'utmSource', 'utm_source')
       assign('utmMedium', 'utmMedium', 'utm_medium')
       assign('utmCampaign', 'utmCampaign', 'utm_campaign')
+      assign('utmId', 'utmId', 'utm_id')
       assign('utmContent', 'utmContent', 'utm_content')
       assign('utmTerm', 'utmTerm', 'utm_term')
       assign('referrer', 'referrer', 'referrer_url')
@@ -141,6 +144,7 @@ export function parseAttributionCookieValue(value: string | null): Attribution {
     if (key === 'utm_source') out.utmSource = val
     else if (key === 'utm_medium') out.utmMedium = val
     else if (key === 'utm_campaign') out.utmCampaign = val
+    else if (key === 'utm_id') out.utmId = val
     else if (key === 'utm_content') out.utmContent = val
     else if (key === 'utm_term') out.utmTerm = val
     else if (key === 'referrer') out.referrer = val
@@ -267,6 +271,7 @@ export function captureAttribution(): void {
     utmSource: params.get('utm_source') || undefined,
     utmMedium: params.get('utm_medium') || undefined,
     utmCampaign: params.get('utm_campaign') || undefined,
+    utmId: params.get('utm_id') || undefined,
     utmContent: params.get('utm_content') || undefined,
     utmTerm: params.get('utm_term') || undefined,
     referrer: document.referrer || undefined,
