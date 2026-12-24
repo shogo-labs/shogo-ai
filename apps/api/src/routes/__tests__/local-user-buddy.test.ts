@@ -4,7 +4,7 @@
  * Route tests for the Shogo buddy in `routes/local-user.ts`: `PUT /me/buddy`
  * and the `buddyLook` field on `GET /me`.
  *
- * A saved buddy is one of the 12 rendered presets (`{ preset }`). The old
+ * A saved buddy is one of the 13 rendered presets (`{ preset }`). The old
  * accessory shape is still accepted on write and still answered on read, so a
  * desktop or App Store build from before SHO-628 keeps drawing the closest
  * preset instead of falling back to a default.

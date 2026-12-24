@@ -25,7 +25,9 @@
 #     (default 4) run at once: the 8 classic clips take about 10 min on an M5 Max.
 #   * The clips are 360p, so every frame is upscaled 4x with Real-ESRGAN first (SR=path to
 #     realesrgan-ncnn-vulkan, from the v0.2.5.0 release of xinntao/Real-ESRGAN, models/ next to
-#     it). Without it the set is a 360p blur at 2x screens. The GPU pass is ~40 s a clip.
+#     it). Without it the set is a 360p blur at 2x screens. The GPU pass is ~40 s a clip. SR may
+#     stay empty only when the source clip is already at least SIZE wide (a 720p render); anything
+#     narrower without it is refused below rather than shipped blurry.
 #   * A clip whose .webp already exists is skipped: export into an empty folder, or
 #     delete the preset's folder first.
 set -euo pipefail
@@ -51,6 +53,17 @@ python3 -c 'import numpy, scipy, PIL' 2>/dev/null || {
 }
 
 CROP=${CROP:-"--crop 180 560 520"}
+
+# An empty SR means "no upscale", which is only honest when the source already meets SIZE.
+if [ -z "$SR" ]; then
+  probe=$(find "$SRC" -name '*.mp4' -print -quit)
+  width=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of default=nw=1:nk=1 "$probe" 2>/dev/null || echo 0)
+  if [ "${width:-0}" -lt "$SIZE" ]; then
+    echo "SR is empty but $probe is ${width:-unknown} px wide (SIZE=$SIZE): pass SR=<realesrgan-ncnn-vulkan> or a SIZE the clip already meets" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$OUT"
 
 export_anim() {

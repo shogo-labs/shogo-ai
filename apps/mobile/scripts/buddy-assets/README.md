@@ -11,8 +11,8 @@ The 13 rendered Shogo buddies live in `apps/mobile/assets/buddy/<preset>/`:
 `lib/buddy-assets.ts` maps them to `require()`s, because Metro needs a literal
 path per file. `lib/__tests__/buddy-assets.test.ts` fails if a preset × anim is
 missing, if the map and the folder disagree, if the main buddy (`classic`, 1080 px)
-passes **14 MB** (it is about 11 MB) or the other presets pass **6 MB a preset**
-together (they average 5.7 MB, about 68 MB in all).
+passes **14 MB** (it is about 11 MB) or the other presets pass **65 MB** together
+(they measure 65 MiB against the 65 MiB ceiling — tilak was exported at 9 fps to fit).
 
 Only `classic` is exported at 1080 px (SHO-646): it is the buddy the app and shogo.ai
 show large, so it is upscaled 4× with Real-ESRGAN and keyed at the 2080 px crop. The
