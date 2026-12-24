@@ -439,7 +439,7 @@ export interface CheckoutParams {
    * offer report can split opens and payments by entry point. Whitelisted
    * server-side; an unknown value is dropped rather than rejected.
    */
-  entry?: 'billing_basic' | 'billing_deeplink' | 'chat_usage_notice' | 'trial_offer_card' | 'sidebar'
+  entry?: 'billing_basic' | 'billing_deeplink' | 'chat_usage_notice' | 'offer_link' | 'trial_offer_card' | 'sidebar'
 }
 
 /**

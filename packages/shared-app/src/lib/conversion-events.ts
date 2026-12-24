@@ -32,6 +32,8 @@ export interface AttributionCookiePayload {
   utmSource?: string
   utmMedium?: string
   utmCampaign?: string
+  /** Meta's stable ad-platform campaign id, passed as `utm_id`. */
+  utmId?: string
   utmContent?: string
   utmTerm?: string
   referrer?: string

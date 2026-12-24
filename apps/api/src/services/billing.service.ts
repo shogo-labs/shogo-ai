@@ -130,7 +130,7 @@ export async function getSubscriptions(workspaceId: string) {
  * Resolve the workspace whose billing primitives (subscription, usage wallet,
  * grants, seats) actually govern `workspaceId`.
  *
- * Two cases beyond the workspace itself:
+ * Three cases beyond the workspace itself:
  *
  * 1. **Child workspace** (`parentWorkspaceId` set): pools the parent's plan,
  *    wallet and seats — it has no subscription/wallet of its own.
@@ -146,6 +146,16 @@ export async function getSubscriptions(workspaceId: string) {
  *    the paying workspace (SEC-29), so an unpaired or reassigned machine, a
  *    plain member, or an ex-member cannot lend that plan and wallet out.
  *
+ * 3. **Personal workspace** (`kind: 'personal'`): never a billing entity of
+ *    its own. Every account has exactly one paid-or-free Team workspace and a
+ *    Personal one beside it (`auth.ts` sign-up), and the plan, seats and usage
+ *    wallet belong to the Team. Personal therefore always bills to the owner's
+ *    Team workspace, so an upgrade started from either space lands on the Team
+ *    and both show the same plan. Before this, a buyer who paid from Personal
+ *    saw Free in their Team workspace (the one holding their projects), hit the
+ *    cap and started a second checkout — two of the three India ₹99 buyers did
+ *    exactly that in Dec 2026.
+ *
  * Hierarchy is intentionally a single level (never recurse): only
  * Business/Enterprise workspaces may have children, and a hosted workspace
  * always lives under a cloud workspace that has a subscription/grant directly.
@@ -155,7 +165,7 @@ export async function resolveBillingWorkspaceId(workspaceId: string): Promise<st
   if (workspaceId === SYSTEM_WORKSPACE_ID) return workspaceId
   const ws = await prisma.workspace.findUnique({
     where: { id: workspaceId },
-    select: { parentWorkspaceId: true, hostInstanceId: true },
+    select: { parentWorkspaceId: true, hostInstanceId: true, kind: true, personalOwnerId: true },
   });
   if (!ws) return workspaceId;
 
@@ -193,7 +203,97 @@ export async function resolveBillingWorkspaceId(workspaceId: string): Promise<st
     }
   }
 
+  // Case 3: a Personal workspace is never billable — it uses the owner's Team
+  // workspace, which is the one plan an account has.
+  if (ws.kind === 'personal') {
+    const teamId = await ownerTeamWorkspaceId(workspaceId, ws.personalOwnerId ?? null)
+    if (teamId) {
+      return (await personalSubscriptionStillBilling(workspaceId, teamId)) ? workspaceId : teamId
+    }
+  }
+
   return workspaceId;
+}
+
+const OWNER_TEAM_TTL_MS = 5 * 60_000
+const ownerTeamCache = new Map<string, { teamId: string | null; expiresAt: number }>()
+
+/** Test seam: drop the memoised Personal→Team lookups. */
+export function clearOwnerTeamCache() {
+  ownerTeamCache.clear()
+}
+
+/**
+ * The Team workspace that holds `personalWorkspaceId`'s billing: the owner's
+ * first top-level owned team, the same workspace `resolveShogoCreditSource`
+ * lends sign-up credit from and that the free-workspace limit lets an account
+ * have exactly one of. Memoised because the pair only changes when someone
+ * creates or transfers a workspace.
+ */
+async function ownerTeamWorkspaceId(
+  personalWorkspaceId: string,
+  personalOwnerId: string | null,
+): Promise<string | null> {
+  const cached = ownerTeamCache.get(personalWorkspaceId)
+  if (cached && cached.expiresAt > Date.now()) return cached.teamId
+
+  const ownerId = personalOwnerId ?? (await prisma.member.findFirst({
+    where: { workspaceId: personalWorkspaceId, role: 'owner', projectId: null },
+    select: { userId: true },
+    orderBy: { createdAt: 'asc' },
+  }))?.userId ?? null
+
+  const owned = ownerId
+    ? await prisma.member.findFirst({
+        where: {
+          userId: ownerId,
+          role: 'owner',
+          projectId: null,
+          workspace: { kind: 'team', parentWorkspaceId: null },
+        },
+        select: { workspaceId: true },
+        orderBy: { createdAt: 'asc' },
+      })
+    : null
+
+  let teamId = owned?.workspaceId && owned.workspaceId !== personalWorkspaceId ? owned.workspaceId : null
+
+  // A desktop-hosted Team workspace bills to its host (case 2), so it is not a
+  // billing source and must not be followed here: when it is the account's only
+  // team, Personal and hosted would point at each other forever. Desktop users
+  // keep the SHO-689 shape — the hosted workspace bills to its cloud workspace,
+  // Personal or not.
+  if (teamId) {
+    const team = await prisma.workspace.findUnique({
+      where: { id: teamId },
+      select: { hostInstanceId: true },
+    })
+    if (team?.hostInstanceId) teamId = null
+  }
+
+  ownerTeamCache.set(personalWorkspaceId, { teamId, expiresAt: Date.now() + OWNER_TEAM_TTL_MS })
+  return teamId
+}
+
+/**
+ * True while a subscription bought *before* Personal stopped being billable
+ * still sits on the Personal workspace and the Team has no plan of its own.
+ *
+ * Transitional: `scripts/backfill-personal-subscriptions.ts` moves those rows
+ * to the Team, after which this returns false for everyone. Until then it keeps
+ * those buyers served instead of leaving them charged for a plan nothing reads.
+ */
+async function personalSubscriptionStillBilling(personalWorkspaceId: string, teamId: string): Promise<boolean> {
+  const live = await prisma.subscription.findMany({
+    where: {
+      workspaceId: { in: [personalWorkspaceId, teamId] },
+      status: { in: LIVE_DB_SUBSCRIPTION_STATUSES },
+    },
+    select: { workspaceId: true },
+  })
+  const onPersonal = live.some((s) => s.workspaceId === personalWorkspaceId)
+  const onTeam = live.some((s) => s.workspaceId === teamId)
+  return onPersonal && !onTeam
 }
 
 /** The reads `resolveShogoCreditSource` needs live in `shogo-credit.service`. */

@@ -54,6 +54,7 @@ import { toolsProxyRoutes } from '../routes/tools-proxy'
 import { socialEventRoutes, socialRoutes } from '../routes/social'
 import { techStackRoutes } from '../routes/tech-stacks'
 import { apiKeyRoutes } from '../routes/api-keys'
+import { mcpRoutes } from '../routes/mcp'
 import { integrationRoutes } from '../routes/integrations'
 import { projectAuthConfigRoutes } from '../routes/project-auth-config'
 import { localAuthRoutes } from '../routes/local-auth'
@@ -217,6 +218,9 @@ export function createLocalApp(): LocalAppBundle {
   // killed mid-sweep on every relaunch (SHO-482).
   app.route('/api', conversationRoutes({ resolveUserId: getAuthUserId }))
   app.route('/api', workBoardRoutes({ resolveUserId: getAuthUserId }))
+  // The Shogo MCP server (SHO-724) — same path, same key, on the desktop's own
+  // API origin. A key minted on this install works against this route.
+  app.route('/api/mcp', mcpRoutes())
   app.route('/api', mailRoutes({ resolveUserId: getAuthUserId }))
   app.post('/api/webhooks/livekit', async (c) => {
     const { handleLiveKitWebhook } = await import('../services/huddle.service')

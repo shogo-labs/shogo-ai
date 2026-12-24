@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createHash } from 'crypto'
 import { config } from './config'
 import {
   ExportTooLargeError,
@@ -335,5 +336,65 @@ describe('fetchRepoExport spools to disk', () => {
     const fakeMgr = { procCount: () => 0, isRunning: () => true } as unknown as FirecrackerVMManager
     new SpoolPool(fakeMgr, cfg, { kind: 'none' } as unknown as SnapshotStore)
     expect(existsSync(stale)).toBe(false)
+  })
+})
+
+/**
+ * A bundle's exact size is in the manifest, so its download is billed to
+ * `exportDeadlineMs(hydrateTimeoutMs, entry.bytes)` rather than to the flat hydrate clock.
+ * Behind the flat clock this download aborts at the 50 ms base; with the size term a
+ * legitimate 400 KB bundle gets ~1 s and completes. Reverting the call site makes it fail.
+ */
+describe('publishRepoBundle deadline', () => {
+  let dir: string
+  let server: ReturnType<typeof Bun.serve>
+  let payload: Buffer
+  let delayMs: number
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'metal-bundle-dl-'))
+    payload = Buffer.alloc(400_000, 7)
+    delayMs = 200
+    server = Bun.serve({
+      port: 0,
+      fetch: async () => {
+        await Bun.sleep(delayMs)
+        return new Response(payload)
+      },
+    })
+  })
+  afterEach(() => {
+    server.stop(true)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  class BundlePool extends SpoolPool {
+    uploadedBundles: string[] = []
+    protected override async uploadRepoBundleGuarded(
+      _projectId: string,
+      _entry: unknown,
+      body: ReturnType<typeof Bun.file>,
+    ): Promise<any> {
+      this.uploadedBundles.push(body.name ?? '')
+    }
+  }
+
+  test('a slow 400 KB bundle survives a 50 ms hydrate clock', async () => {
+    const cfg = { ...makeCfg(dir), hydrateTimeoutMs: 50 } as typeof config
+    const fakeMgr = { procCount: () => 0, isRunning: () => true } as unknown as FirecrackerVMManager
+    const pool = new BundlePool(fakeMgr, cfg, { kind: 'none' } as unknown as SnapshotStore)
+    const a = pool.add('p-deadline', {
+      handle: { ...HANDLE, agentUrl: `http://127.0.0.1:${server.port}` },
+    })
+    const path = (pool as any).exportSpoolPath(a.handle.id, 'bundle')
+    mkdirSync(join(path, '..'), { recursive: true })
+
+    const entry = {
+      sha256: createHash('sha256').update(payload).digest('hex'),
+      bytes: payload.length,
+      kind: 'base',
+    }
+    await expect((pool as any).publishRepoBundle(a, entry)).resolves.toBeUndefined()
+    expect(pool.uploadedBundles).toHaveLength(1)
   })
 })

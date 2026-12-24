@@ -173,6 +173,13 @@ export function metalRoutes(): Hono {
           }
         : undefined,
       metrics: body.metrics && typeof body.metrics === 'object' ? body.metrics : undefined,
+      // The GAUGE half of the node-agent snapshot. Separate channel from
+      // `metrics` because a gauge is live state, not a total: the durability
+      // gauges and `metal_cache_local_bytes` only reach SigNoz through
+      // `metal.host.gauge`, and dropping this field left that whole series
+      // empty — `metal.host.gauge has never been received` — while the counters
+      // arrived fine.
+      gauges: body.gauges && typeof body.gauges === 'object' ? body.gauges : undefined,
       idle: parseHostIdle(body.idle),
       stagedRootfs: parseStagedRootfs(body.stagedRootfs),
       rootfsRejected: parseRootfsRejected(body.rootfsRejected),

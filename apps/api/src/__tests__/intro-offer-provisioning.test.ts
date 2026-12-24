@@ -13,6 +13,7 @@
 
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { provisionIntroOffer, type ProvisioningStripe } from '../services/intro-offer-provisioning'
+import { INTRO_OFFER_KEYS, introOfferCouponParams } from '../config/intro-offers'
 
 interface FakePrice {
   id: string
@@ -247,5 +248,13 @@ describe('drift', () => {
 
     expect(report.product).toEqual({ id: 'shogo_basic_india', action: 'reactivated' })
     expect(creates).not.toContain('product')
+  })
+})
+
+describe('stripe limits', () => {
+  // Stripe rejects a coupon name over 40 characters; the live India run failed
+  // on exactly that after creating the product and price.
+  test.each([...INTRO_OFFER_KEYS])('%s coupon name fits Stripe\'s 40-character limit', (key) => {
+    expect(introOfferCouponParams(key).name.length).toBeLessThanOrEqual(40)
   })
 })

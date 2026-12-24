@@ -29,6 +29,8 @@ const {
   getSignupIntent,
   pickSignupIntent,
   readSignupIntent,
+  setFreshOffer,
+  takeFreshOffer,
   withSignupIntent,
 } = await import('../signup-intent')
 
@@ -55,6 +57,7 @@ beforeEach(() => {
   platform.OS = 'web'
   window.localStorage.clear()
   clearCookies()
+  takeFreshOffer()
   goTo('/')
 })
 
@@ -250,5 +253,59 @@ describe('withSignupIntent', () => {
     for (const key of SIGNUP_INTENT_KEYS) {
       expect(replayed).toContain(`${key}=v-${key}`)
     }
+  })
+})
+
+/**
+ * SHO-734: the fresh offer is the one *this link* carried, so the front door
+ * can send an existing account to the offer checkout. A `offer` that only
+ * sits in storage (kept by build-first onboarding) is never fresh.
+ */
+describe('fresh offer', () => {
+  test('an offer in the URL is fresh, and is taken once', () => {
+    goTo('/?offer=india_intro')
+    captureSignupIntent()
+    expect(takeFreshOffer()).toBe('india_intro')
+    expect(takeFreshOffer()).toBeNull()
+  })
+
+  test('the dash spelling is normalised', () => {
+    captureSignupIntent({ offer: 'india-intro' })
+    expect(takeFreshOffer()).toBe('india_intro')
+  })
+
+  test('an unknown offer is not fresh and never validated into the intent', () => {
+    goTo('/?offer=free_forever')
+    captureSignupIntent()
+    expect(takeFreshOffer()).toBeNull()
+    // The raw map keeps whatever the link said; the typed view drops it.
+    expect(getSignupIntent()?.offer).toBeUndefined()
+  })
+
+  test('a stored leftover offer is not fresh — only this load’s URL counts', () => {
+    // First touch stores the offer (SHO-614)...
+    captureSignupIntent({ offer: 'india_intro' })
+    expect(takeFreshOffer()).toBe('india_intro')
+
+    // ...and build-first onboarding keeps it in storage for the offer card.
+    // A later visit that carries no offer must not treat it as one.
+    captureSignupIntent({ plan: 'basic' })
+    expect(takeFreshOffer()).toBeNull()
+    expect(readSignupIntent().offer).toBe('india_intro')
+  })
+
+  test('a native deep link sets the fresh offer directly (no storage)', () => {
+    platform.OS = 'android'
+    setFreshOffer('india-intro')
+    expect(takeFreshOffer()).toBe('india_intro')
+    expect(takeFreshOffer()).toBeNull()
+    expect(window.localStorage.getItem(SIGNUP_INTENT_STORAGE_KEY)).toBeNull()
+  })
+
+  test('a native deep link with an unknown offer sets nothing', () => {
+    platform.OS = 'android'
+    setFreshOffer('india_intro')
+    setFreshOffer('free_forever')
+    expect(takeFreshOffer()).toBeNull()
   })
 })
