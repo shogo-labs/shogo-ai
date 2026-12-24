@@ -90,6 +90,45 @@ describe('PreviewManager.sync', () => {
     }
   })
 
+  // SHO-684 item 4: when a host owns the database, the sync result must say the
+  // schema was regenerated but NOT pushed, and the host must apply the change.
+  it('reports schemaPushed=false + a note when a host-supplied database is set', async () => {
+    mkdirSync(join(dir, 'project/prisma'), { recursive: true })
+    writeFileSync(join(dir, 'project/prisma/schema.prisma'), 'datasource db {}')
+    const m = mk() as any
+    m.killApiServer = async () => {}
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    process.env.SHOGO_HOSTED_APP_DATABASE_URL = 'postgres://app_rt@pg/odin?schema=app_42'
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const r = await m.sync()
+      expect(r.schemaPushed).toBe(false)
+      expect(r.schemaNote).toContain('host owns this database schema')
+    } finally {
+      log.mockRestore()
+      if (saved === undefined) delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+      else process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
+  })
+
+  it('omits schemaPushed when no host database is set (unchanged)', async () => {
+    mkdirSync(join(dir, 'project/prisma'), { recursive: true })
+    writeFileSync(join(dir, 'project/prisma/schema.prisma'), 'datasource db {}')
+    const m = mk() as any
+    m.killApiServer = async () => {}
+    const saved = process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    delete process.env.SHOGO_HOSTED_APP_DATABASE_URL
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const r = await m.sync()
+      expect(r.schemaPushed).toBeUndefined()
+      expect(r.schemaNote).toBeUndefined()
+    } finally {
+      log.mockRestore()
+      if (saved !== undefined) process.env.SHOGO_HOSTED_APP_DATABASE_URL = saved
+    }
+  })
+
   it('reports the live phase + last generate error from a previously-failed regen', async () => {
     mkdirSync(join(dir, 'project/prisma'), { recursive: true })
     writeFileSync(join(dir, 'project/prisma/schema.prisma'), 'datasource db {}')

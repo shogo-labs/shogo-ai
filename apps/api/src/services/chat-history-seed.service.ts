@@ -35,6 +35,15 @@ const HISTORY_SCAN_LIMIT = 400
 const SUMMARY_INPUT_LIMIT = 150
 /** Hard cap on the stored summary, so the block stays a stable, small prefix. */
 export const CONTEXT_SUMMARY_MAX_CHARS = 6_000
+/** Completion budget for one fold. */
+export const CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS = 900
+/**
+ * Longest transcript one fold sends. Messages are folded in batches of
+ * `SUMMARY_INPUT_LIMIT`, and a single message can be a pasted file, so the
+ * joined transcript is cut to this before it goes to the model. The proxy
+ * enforces the same ceiling on the `context_summary` server-token policy.
+ */
+export const CONTEXT_SUMMARY_MAX_INPUT_CHARS = 120_000
 
 export interface SeedMessage {
   role: 'user' | 'assistant'
@@ -187,6 +196,18 @@ const SUMMARY_SYSTEM = [
   'Never narrate the conversation, never invent, and never say "the user asked". Facts only.',
 ].join(' ')
 
+/**
+ * Budget for one fold's prompt (the transcript and its heading).
+ *
+ * `CONTEXT_SUMMARY_MAX_INPUT_CHARS` is the ceiling on the WHOLE request, and the
+ * request also carries `SUMMARY_SYSTEM` plus the few short strings around the
+ * prompt (model id, message role). Capping the prompt at the ceiling itself made
+ * a full-size fold a 413 that silently dropped the summary (QA, SHO-725), so the
+ * prompt budget is the ceiling less the system prompt and that envelope.
+ */
+export const CONTEXT_SUMMARY_MAX_PROMPT_CHARS =
+  CONTEXT_SUMMARY_MAX_INPUT_CHARS - SUMMARY_SYSTEM.length - 1_000
+
 async function modelSummarizer(input: {
   sessionId: string
   label: string
@@ -195,6 +216,7 @@ async function modelSummarizer(input: {
 }): Promise<string | null> {
   const { resolveLanguageModel } = await import('../lib/resolve-language-model')
   const { getSummarizerModelId } = await import('../lib/summarizer-model')
+  const { capText } = await import('../lib/cap-text')
   const { generateText } = await import('ai')
   const modelId = await getSummarizerModelId()
   // Same internal usage tag as title/activity generation: this is platform
@@ -203,17 +225,22 @@ async function modelSummarizer(input: {
     headers: { 'x-shogo-usage-tag': 'context_summary' },
   })
   if (!resolved) return null
-  const transcript = input.messages
-    .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.text}`)
-    .join('\n\n')
+  const transcript = capText(
+    input.messages
+      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.text}`)
+      .join('\n\n'),
+    CONTEXT_SUMMARY_MAX_PROMPT_CHARS,
+  )
   const result = await generateText({
     model: resolved as any,
     system: SUMMARY_SYSTEM,
-    prompt:
+    prompt: capText(
       `Conversation: ${input.label}\n\n` +
-      (input.previous ? `What is already recorded about the earlier part:\n${input.previous}\n\n` : '') +
-      `Newly folded part:\n${transcript}`,
-    maxOutputTokens: 900,
+        (input.previous ? `What is already recorded about the earlier part:\n${input.previous}\n\n` : '') +
+        `Newly folded part:\n${transcript}`,
+      CONTEXT_SUMMARY_MAX_PROMPT_CHARS,
+    ),
+    maxOutputTokens: CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
   })
   const text = (result.text ?? '').trim()
   return text ? text.slice(0, CONTEXT_SUMMARY_MAX_CHARS) : null

@@ -29,6 +29,17 @@ interface SetSpendLimitDialogProps {
   currentLimitUsd: number | null
   /** Optional accumulated overage so far this period (purely informational). */
   accumulatedUsageUsd?: number
+  /**
+   * Why on-demand usage cannot be turned on right now (SHO-694). The cap of an
+   * already-on setting can still be edited, so this explains the refusal
+   * instead of disabling the control.
+   */
+  blockedMessage?: string | null
+  /**
+   * Set while the workspace's first block is still prepaid (SHO-694 §E): the
+   * cap below applies to overage that starts with a $25 charge up front.
+   */
+  prepayMessage?: string | null
   /** Optional alternate save handler for a cloud-linked local workspace. */
   onSave?: (limitUsd: number | null) => Promise<void>
   onSaved?: () => void
@@ -40,6 +51,8 @@ export function SetSpendLimitDialog({
   workspaceId,
   currentLimitUsd,
   accumulatedUsageUsd,
+  blockedMessage,
+  prepayMessage,
   onSave,
   onSaved,
 }: SetSpendLimitDialogProps) {
@@ -135,6 +148,18 @@ export function SetSpendLimitDialog({
                 included usage runs out.
               </Text>
             </View>
+
+            {blockedMessage ? (
+              <View className="rounded-md bg-destructive/10 p-3">
+                <Text className="text-xs text-foreground font-medium">
+                  {blockedMessage}
+                </Text>
+              </View>
+            ) : null}
+
+            {prepayMessage ? (
+              <Text className="text-xs text-muted-foreground">{prepayMessage}</Text>
+            ) : null}
 
             {accumulatedUsageUsd != null && accumulatedUsageUsd > 0 && (
               <Text className="text-xs text-muted-foreground">

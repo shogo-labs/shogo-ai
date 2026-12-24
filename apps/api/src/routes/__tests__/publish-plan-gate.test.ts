@@ -75,6 +75,7 @@ mock.module('../../lib/knative-project-manager', () => ({
   // flushGitSync() resolves the pod URL; the fetch below returns no sha so
   // tagPublishedCommit() gracefully no-ops and the publish still succeeds.
   getProjectPodUrl: async () => 'http://pod.local',
+  getProjectPodTarget: async () => ({ url: 'http://pod.local', runtimeKey: 'ws:proj:test' }),
 }))
 mock.module('../../lib/project-runtime-token', () => ({
   deriveProjectRuntimeToken: async () => 'tok',

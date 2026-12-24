@@ -4,6 +4,7 @@
 import { Hono } from 'hono'
 import type { IRuntimeManager } from '../lib/runtime'
 import { resolveProjectPodUrl } from '../lib/resolve-pod-url'
+import { signupTrustHoldResponse } from '../lib/signup-trust'
 
 function copyPreviewHeaders(source: Headers): Headers {
   const headers = new Headers()
@@ -35,6 +36,9 @@ export function localPreviewRoutes(config: { runtimeManager: IRuntimeManager }):
         url: resolved.url,
       })
     } catch (error: any) {
+      // A banned owner is a refusal, not a cold runtime (SHO-713).
+      const holdResponse = signupTrustHoldResponse(error)
+      if (holdResponse) return holdResponse
       return c.json({
         ok: false,
         ready: false,

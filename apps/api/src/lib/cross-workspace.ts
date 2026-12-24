@@ -260,7 +260,8 @@ export async function relayedCrossWorkspaceRequester(c: {
  * this cloud cannot verify. What it can verify is the desktop's sign-in key:
  * the key names the person, and the requester name the desktop forwards has to
  * be that same person. A key therefore never speaks for anyone but its owner,
- * and app install tokens (which are not a person's credential) never qualify.
+ * and only a desktop sign-in key (`kind: 'device'`) qualifies: user, CI and app
+ * install keys never do.
  */
 export async function relayedDeviceRequester(c: {
   req: { header: (n: string) => string | undefined }
@@ -271,7 +272,10 @@ export async function relayedDeviceRequester(c: {
   if (!claimed) return null
   const { resolveApiKey } = await import('../routes/api-keys')
   const key = await resolveApiKey(auth.slice('Bearer '.length)).catch(() => null)
-  return key?.userId && key.userId === claimed ? claimed : null
+  // Only the desktop's own sign-in key relays a device call: a plain user or
+  // CI key must not be able to run tools on its owner's paired desktops (SEC-39).
+  if (key?.kind !== 'device') return null
+  return key.userId && key.userId === claimed ? claimed : null
 }
 
 /** Membership facts for a person in a target workspace (the person's own view). */

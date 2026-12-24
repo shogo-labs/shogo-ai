@@ -52,10 +52,11 @@ const {
   mergeFirstTouch,
   ensureFbcCookie,
   readCookie,
+  flushFunnelClaim,
 } = await import('../attribution')
 
 function clearCookies(): void {
-  for (const name of ['__shogo_utm', '_fbc', '_fbp']) {
+  for (const name of ['__shogo_utm', '_fbc', '_fbp', '__shogo_funnel_attribution']) {
     document.cookie = `${name}=; max-age=0; path=/`
     document.cookie = `${name}=; max-age=0; path=/; Domain=.shogo.ai`
   }
@@ -285,5 +286,43 @@ describe('queueSignupAttribution', () => {
     await Promise.all([first, second])
     expect(posts).toBe(1)
     expect(getPendingSignupAttribution()).toBeNull()
+  })
+})
+
+describe('flushFunnelClaim', () => {
+  const claimSearch = '?intent=funnel_b&artifact=cmx5tzhi100akohgl1bbtrhjc&funnel=B&ph_did=ph_gp9ngeky7w'
+
+  test('sends a claim opened while signed in, once per account and run', async () => {
+    setLocation(claimSearch, '/sign-up')
+    captureAttribution()
+    const post = mock((_body: unknown) => Promise.resolve())
+
+    expect(await flushFunnelClaim('user-1', post)).toBe(true)
+    expect(post.mock.calls[0]![0]).toEqual({ funnel: 'B', runId: 'cmx5tzhi100akohgl1bbtrhjc', phDid: 'ph_gp9ngeky7w' })
+
+    expect(await flushFunnelClaim('user-1', post)).toBe(false)
+    expect(post).toHaveBeenCalledTimes(1)
+
+    // Another account signing in on the same browser is credited too.
+    expect(await flushFunnelClaim('user-2', post)).toBe(true)
+    expect(post).toHaveBeenCalledTimes(2)
+  })
+
+  test('does nothing without a claim cookie', async () => {
+    setLocation('?utm_source=meta', '/')
+    captureAttribution()
+    const post = mock((_body: unknown) => Promise.resolve())
+    expect(await flushFunnelClaim('user-1', post)).toBe(false)
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  test('a failed post is retried on the next sign-in', async () => {
+    setLocation(claimSearch, '/sign-up')
+    captureAttribution()
+    const failing = mock((_body: unknown) => Promise.reject(new Error('offline')))
+    await expect(flushFunnelClaim('user-1', failing)).rejects.toThrow('offline')
+
+    const post = mock((_body: unknown) => Promise.resolve())
+    expect(await flushFunnelClaim('user-1', post)).toBe(true)
   })
 })

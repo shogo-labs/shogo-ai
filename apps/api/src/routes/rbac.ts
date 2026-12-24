@@ -37,6 +37,7 @@ import { parseBody } from '../lib/parse-body'
 import { prisma } from '../lib/prisma'
 import { canInviteToWorkspace, normalizeInvitePolicy } from '../lib/workspace-invite-policy'
 import { invitationHooks } from '../generated/invitation.hooks'
+import { INVITE_EVENTS, trackInviteEvent } from '../lib/product-events'
 
 const USER_SELECT = { id: true, name: true, email: true, image: true } as const
 
@@ -247,6 +248,12 @@ export function rbacRoutes(): Hono {
       const member = await prisma.member.create({
         data: { userId, projectId, workspaceId: access.workspaceId!, role },
         include: { user: { select: USER_SELECT } },
+      })
+      void trackInviteEvent(principalOf(c).userId, INVITE_EVENTS.SENT, {
+        method: 'direct',
+        workspaceId: access.workspaceId,
+        projectId,
+        role,
       })
       return c.json({ ok: true, data: member }, 201)
     } catch (err) {

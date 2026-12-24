@@ -15,10 +15,9 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useAuth } from '../contexts/auth'
-import { useDomainHttp } from '../contexts/domain'
-import { api } from '../lib/api'
 import { autoSignInLocally } from '../lib/auth-client'
 import { isLocalMode, usePlatformConfig } from '../lib/platform-config'
+import { loadMe } from '../lib/me-cache'
 
 type UserRole = 'user' | 'super_admin'
 
@@ -53,7 +52,6 @@ export function useAdminCheck() {
   // `isLocalMode()` is the build/desktop signal and is known on the first
   // render, unlike the fetched config — the gate must not decide before it.
   const localMode = usePlatformConfig().localMode || isLocalMode()
-  const http = useDomainHttp()
   const [role, setRole] = useState<UserRole | null>(null)
   const [scopes, setScopes] = useState<string[]>([])
   const [checking, setChecking] = useState(true)
@@ -82,7 +80,7 @@ export function useAdminCheck() {
     }
     let cancelled = false
     setChecking(true)
-    api.getMe(http)
+    loadMe(user?.id ?? null)
       .then((data) => {
         if (!cancelled && data.ok && data.data?.role) {
           setRole(data.data.role as UserRole)
@@ -94,7 +92,7 @@ export function useAdminCheck() {
         if (!cancelled) setChecking(false)
       })
     return () => { cancelled = true }
-  }, [http, isAuthenticated, authLoading, user?.id])
+  }, [isAuthenticated, authLoading, user?.id])
 
   const isSuperAdmin = role === 'super_admin'
   // Portal access: full super admins OR users granted at least one scope.

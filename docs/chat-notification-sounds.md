@@ -2,13 +2,15 @@
 
 This document lists every audio notification in Shogo chat: what each sound is, and the conditions under which it plays on web, desktop, and phones.
 
-On web and desktop, chat messages play the tone chosen under "Message tone" in Settings > Chat. The default is the Soft Knock recording (`apps/mobile/assets/sounds/soft-knock.mp3`, 2 seconds). The default huddle ring plays the Llamada Clara recording (`apps/mobile/assets/sounds/llamada-clara.mp3`, 18.5 seconds). All other in-app sounds are synthesized with Web Audio. Phones don't use these sounds. They rely on the system notification sound, vibration, or the system call screen.
+On web and desktop, chat messages play the tone chosen under "Message tone" in Settings > Chat. The default is the Drift recording (`apps/mobile/assets/sounds/drift.mp3`, 1.1 seconds); Soft Knock is still one of the choices. The default huddle ring plays the Llamada Clara recording (`apps/mobile/assets/sounds/llamada-clara.mp3`, 18.5 seconds). All other in-app sounds are synthesized with Web Audio. Phones don't use these sounds. They rely on the system notification sound, vibration, or the system call screen.
 
 ## Sound inventory
 
 | Sound | What it is for | How it sounds | Source |
 |---|---|---|---|
-| Soft Knock | Every chat message alert: DMs, mentions, thread replies, keywords, agent questions (default tone) | Recorded soft knock, 2 s | `apps/mobile/assets/sounds/soft-knock.mp3`, played by `apps/mobile/lib/notification-sound.ts` |
+| Drift | Every chat message alert: DMs, mentions, thread replies, keywords, agent questions (default tone) | Recorded kalimba taps, two notes rising D5 → A5, 1.1 s | `apps/mobile/assets/sounds/drift.mp3`, played by `apps/mobile/lib/notification-sound.ts` |
+| Ember | Message alerts, when chosen | Recorded marimba note on A4, 1.1 s | `apps/mobile/assets/sounds/ember.mp3` |
+| Soft Knock | Message alerts, when chosen | Recorded soft knock, 2 s | `apps/mobile/assets/sounds/soft-knock.mp3` |
 | Chirp tone | Message alerts, when chosen | The synthesized `dm`, `mention`, `thread`, and `other` cues below, always | `apps/mobile/lib/notification-sound.ts` |
 | Pristine, Definite, Juntos | Message alerts, when chosen | Recorded chimes: 2 s (trimmed), 2.1 s, 3.2 s | `apps/mobile/assets/sounds/{pristine,definite,juntos}.mp3` |
 | Confirmation, Question, Glass | Message alerts, when chosen | Short recorded UI cues: 0.5 s, 0.5 s, 0.3 s | `apps/mobile/assets/sounds/{confirmation,question,glass}.mp3` |
@@ -37,7 +39,7 @@ Saving chat settings sends a `settings.changed` event to that person's other ope
 
 Every alert starts on the server, in `apps/api/src/services/conversation-notifications.ts`. For each new message, the server picks the strongest reason for each member. The author is never alerted about their own message.
 
-| Reason | When it applies | Fallback cue on web and desktop (before Soft Knock loads) |
+| Reason | When it applies | Fallback cue on web and desktop (before the chosen tone loads) |
 |---|---|---|
 | `mention` | You are @mentioned and you are a member of the channel. This cuts through mute, but not a level of "none". | `mention` |
 | `dm` | A message in a direct or group direct message, unless you muted it | `dm` |
@@ -67,7 +69,7 @@ For each recipient who isn't silenced, the server does two things:
 `apps/mobile/components/team-chat/TeamChatNotifier.tsx` handles the realtime event. It only listens to the workspace that is open.
 
 1. If the conversation is on screen and the window is focused, nothing plays and no banner shows.
-2. Otherwise, it plays the Soft Knock at the "Message sound" level (Default or Subtle). The sound is skipped when:
+2. Otherwise, it plays the chosen tone at the "Message sound" level (Default or Subtle). The sound is skipped when:
    - Message sound is Off.
    - Another message sound played less than 2 seconds ago.
    - The audio context isn't unlocked yet, because there hasn't been a click or key press since the page loaded.
@@ -143,7 +145,7 @@ The floating Shogo Island in the desktop app plays its own cues. Sounds are on o
 | Setting | Scope | Effect |
 |---|---|---|
 | Message sound: Default, Subtle, Off | Per workspace | Web and desktop cue volume. Off also makes phone pushes silent. Subtle has no effect on phones. |
-| Message tone: Soft Knock, Chirp, Pristine, Definite, Juntos, Confirmation, Question, Glass | Per workspace, web and desktop only | Which sound a message plays. Choosing one plays a preview. Phones keep the system sound. |
+| Message tone: Drift (default), Ember, Soft Knock, Chirp, Pristine, Definite, Juntos, Confirmation, Question, Glass | Per workspace, web and desktop only | Which sound a message plays. Choosing one plays a preview. Phones keep the system sound. |
 | Huddle sound: Ring, Chime, Off | Per workspace | Ringtone on web and desktop. Off also stops phone vibration and makes ring pushes silent. |
 | Notification level: All, Mentions, None | Per channel, with a workspace default | Which messages produce a reason at all |
 | Mute | Per conversation | No alerts, except direct mentions. No huddle ring. |
@@ -166,5 +168,6 @@ These behaviors probably don't match what a user expects from the settings:
 
 ## Credits
 
+- Drift and Ember were generated for Shogo with `make_tones.py`, tuned to A = 432 Hz (48 kHz stereo, 128 kbps MP3, about −17 LUFS). Their source folder is not committed: the two MP3s in `apps/mobile/assets/sounds/` are the artifacts.
 - Pristine, Definite, and Juntos are from [Notification Sounds](https://notificationsounds.com), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). They were re-encoded and peak-normalized, and Pristine was trimmed to 2 seconds with a fade-out.
 - Confirmation (`confirmation_002`), Question (`question_001`), and Glass (`glass_001`) are from Kenney's [Interface Sounds](https://kenney.nl/assets/interface-sounds), released under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). They were re-encoded to MP3 and peak-normalized.

@@ -18,7 +18,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { createElement } from 'react'
 import { createReactNativeMock } from '../../../test/react-native-mock'
 
@@ -140,6 +140,15 @@ mock.module('@shogo/shared-app/chat', () => ({
   fillErrorCodeMessage: () => '',
   ERROR_CODE_MESSAGES: {},
 }))
+// The seat picker, with a handle so a test can pick a seat count (SHO-692's
+// "6+ seats is a paid upgrade" case needs more than the default 1).
+let setSeats: ((next: number) => void) | null = null
+mock.module('../../../components/billing/SeatCounter', () => ({
+  SeatCounter: ({ value, onChange }: any) => {
+    setSeats = onChange
+    return createElement('span', { 'data-testid': 'seat-counter' }, String(value))
+  },
+}))
 mock.module('../../../components/billing/BillingHistory', () => ({
   BillingHistory: () => null,
 }))
@@ -188,6 +197,7 @@ beforeEach(() => {
     refetch: () => {},
   }
   params = {}
+  setSeats = null
   createCheckoutSession.mockClear()
   billingState = {
     subscription: null,
@@ -320,6 +330,51 @@ describe('billing page — trial is the one primary action when eligible', () =>
     // on a plain billing page and cannot start a second Checkout.
     expect(window.location.pathname).toBe('/billing')
     expect(window.location.search).toBe('')
+  })
+
+  test('?checkout=business sends no `trial` field, so the server decides (SHO-692)', () => {
+    params = { checkout: 'business' }
+    billingState.trialEligible = true
+    window.history.replaceState({}, '', '/billing?checkout=business')
+
+    render(createElement(BillingPage))
+
+    expect(createCheckoutSession).toHaveBeenCalledTimes(1)
+    const [, body] = createCheckoutSession.mock.calls[0] as [string, any]
+    expect(body.planId).toBe('business')
+    expect('trial' in body).toBe(false)
+  })
+
+  test('"or pay now" is the one explicit opt-out: it posts `trial: false`', () => {
+    billingState.trialEligible = true
+
+    render(createElement(BillingPage))
+    fireEvent.click(screen.getByTestId('plan-basic-pay-now'))
+
+    expect(createCheckoutSession).toHaveBeenCalledTimes(1)
+    const [, body] = createCheckoutSession.mock.calls[0] as [string, any]
+    expect(body.planId).toBe('basic')
+    expect(body.trial).toBe(false)
+  })
+
+  test('above the trial seat cap Business shows the paid upgrade, never a trial button', () => {
+    billingState.trialEligible = true
+    billingState.trialMaxSeats = 5
+
+    render(createElement(BillingPage))
+    // Six seats: the server would turn a default trial into a paid checkout, so
+    // the card must say so instead of offering the trial (SHO-692 / SHO-422).
+    act(() => setSeats!(6))
+
+    const business = within(screen.getByTestId('plan-card-business'))
+    expect(business.queryByText('Start 7-day free trial')).toBeNull()
+    expect(business.queryByText('or pay now')).toBeNull()
+    expect(business.getByText('Upgrade to Business')).toBeTruthy()
+
+    fireEvent.click(business.getByText('Upgrade to Business'))
+    const [, body] = createCheckoutSession.mock.calls[0] as [string, any]
+    expect(body.seats).toBe(6)
+    expect('trial' in body).toBe(false)
   })
 })
 

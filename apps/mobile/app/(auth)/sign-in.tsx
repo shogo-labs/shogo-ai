@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 import { useRouter, useLocalSearchParams } from 'expo-router'
-import { useMemo, useRef } from 'react'
+import { useMemo } from 'react'
 import { useColorScheme, Alert, Platform, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useAuth } from '../../contexts/auth'
 import { EmailNotVerifiedError } from '@shogo/shared-app/auth'
 import { useTheme } from '../../contexts/theme'
 import { usePlatformConfig } from '../../lib/platform-config'
-import { trackSignUp, trackLogin } from '../../lib/tracking'
+import { trackSignUp, trackLogin, trackEmailCodeAuth } from '../../lib/tracking'
 import { markNewSignup, readCometToken, storeCometToken } from '../../lib/cometly'
 import { discardPendingSignupAttribution, flushSignupAttribution, queueSignupAttribution } from '../../lib/attribution'
 import { api, createHttpClient, API_URL } from '../../lib/api'
@@ -51,10 +51,6 @@ export default function SignInScreen() {
   // falls back to "Sign Up on a device that has never signed in".
   const { next, mode } = useLocalSearchParams<{ next?: string; mode?: string }>()
   const initialTab = useMemo(() => resolveInitialAuthTab(mode), [mode])
-  // The tab the form is showing right now. It decides whether an email-code
-  // sign-in is tracked as a sign-up or a sign-in; `initialTab` alone is stale
-  // after the first switch. A ref, not state: nothing renders from it.
-  const activeTab = useRef<AuthTab>(initialTab)
 
   /**
    * Instagram/Facebook's in-app browser, when that is where this page is
@@ -71,7 +67,6 @@ export default function SignInScreen() {
   }, [])
 
   const handleTabChange = (tab: AuthTab) => {
-    activeTab.current = tab
     // Merges, so every other parameter (`next`, `plan`, `utm_*`) stays put.
     router.setParams({ mode: tab })
   }
@@ -188,22 +183,19 @@ export default function SignInScreen() {
    * both the session and the intent on the page the ad opened.
    *
    * It creates the account when the address is new (better-auth's `signIn.emailOtp`
-   * does), so `trackSignUp` vs `trackLogin` follows the tab the person is on.
+   * does), so signup vs login follows the account's age, not the tab.
    */
   const handleSendEmailCode = async (email: string) => {
     await sendEmailCode(email)
   }
 
   const handleVerifyEmailCode = async (email: string, code: string) => {
-    await signInWithEmailCode(email, code)
-    if (activeTab.current === 'signup') {
-      trackSignUp('email')
+    const user = await signInWithEmailCode(email, code)
+    if (trackEmailCodeAuth(user) === 'signup') {
       markNewSignup()
       // The session exists by now, so the attribution post has something to
       // attach to.
       sendEmailAttribution()
-    } else {
-      trackLogin('email')
     }
     navigateAfterAuth()
   }

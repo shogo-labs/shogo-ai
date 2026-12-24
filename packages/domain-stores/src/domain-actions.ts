@@ -549,14 +549,20 @@ export function createDomainActions(store: IDomainStore) {
     // =========================================================================
 
     /**
-     * Create a Stripe checkout session and return the redirect URL
+     * Create a Stripe checkout session and return the redirect URL.
+     *
+     * `trial` is three-state (SHO-692): omit it and the server starts the 7-day
+     * trial when the buyer is eligible and the seats fit the cap, `true` asks
+     * for the trial explicitly and `false` opts out ("or pay now").
      */
     createCheckoutSession: async (params: {
       workspaceId: string
       planId: string
       billingInterval: "monthly" | "annual"
+      seats?: number
       userEmail?: string
       referralId?: string
+      trial?: boolean
     }) => {
       const env = getEnv<ISDKEnvironment>(store)
       const res = await env.http.post<{ url?: string }>("/api/billing/checkout", params)

@@ -37,6 +37,49 @@ export function normalizePlanData(plan: PlanData): PlanData {
   }
 }
 
+/**
+ * Who produced the message (SHO-708).
+ *
+ * `'auto'` is a message the app sent on the person's behalf — the onboarding
+ * build brief and the marketplace install message. Everything the person types
+ * or sends themselves is `'typed'`, and a message with no origin at all (an
+ * older client) is treated as typed by the API.
+ */
+export type MessageOrigin = "typed" | "auto"
+
+/**
+ * Read `initialMessageOrigin` off a route param.
+ *
+ * Only the one known value is honoured: a URL that says anything else is a
+ * message the person sent, which is also what a missing param means.
+ */
+export function parseMessageOrigin(
+  value: string | string[] | undefined,
+): MessageOrigin | undefined {
+  const first = Array.isArray(value) ? value[0] : value
+  return first === "auto" ? "auto" : undefined
+}
+
+/** The page the person was on: origin + path only, never the query or hash. */
+export function pageUrlOf(
+  location: { origin?: string; pathname?: string } | null | undefined,
+): string | undefined {
+  if (!location?.origin) return undefined
+  return `${location.origin}${location.pathname || "/"}`
+}
+
+/**
+ * `pageUrl` for the chat POST body, on web only.
+ *
+ * A query string can carry a checkout session, a funnel claim or a one-time code
+ * and a hash can carry anything, so only the path is sent (the API strips them
+ * again server-side). Native has no `window` and sends nothing.
+ */
+export function currentPageUrl(): string | undefined {
+  if (typeof window === "undefined") return undefined
+  return pageUrlOf(window.location as { origin?: string; pathname?: string })
+}
+
 export interface ChatSendBodyInput {
   chatSessionId: string | null | undefined
   chatSessionName?: string
@@ -47,6 +90,8 @@ export interface ChatSendBodyInput {
   featureId?: string | null
   phase?: string | null
   agentMode: string
+  /** Who produced the message; omitted means the person (`'typed'`). */
+  messageOrigin?: MessageOrigin
   dualPlan?: boolean
   clientTurnId?: string
   viewer?: unknown
@@ -70,6 +115,9 @@ export function buildChatSendBody(input: ChatSendBodyInput): Record<string, unkn
     focusedProjectId: input.focusedProjectId,
     agentMode: input.agentMode,
     dualPlan: input.dualPlan,
+    // Always sent, so the API never has to guess: a message the app produced
+    // for the person must not count as their first typed turn (SHO-708).
+    messageOrigin: input.messageOrigin ?? "typed",
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     ...(input.clientTurnId !== undefined ? { clientTurnId: input.clientTurnId } : {}),
     ...(input.viewer !== undefined ? { viewer: input.viewer } : {}),
@@ -77,6 +125,8 @@ export function buildChatSendBody(input: ChatSendBodyInput): Record<string, unkn
   if (input.confirmedPlan) {
     body.confirmedPlan = normalizePlanData(input.confirmedPlan)
   }
+  const pageUrl = currentPageUrl()
+  if (pageUrl) body.pageUrl = pageUrl
   if (input.ideContext) body.ideContext = input.ideContext
   if (input.references && input.references.length > 0) body.references = input.references
   if (input.extra) Object.assign(body, input.extra)

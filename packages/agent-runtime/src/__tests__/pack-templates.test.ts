@@ -9,7 +9,7 @@
 import { describe, test, expect } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { listPackTemplates, renderAllPackFiles, getPackTemplate } from '../pack-templates'
+import { listPackTemplates, renderAllPackFiles, getPackTemplate, packManifestOf } from '../pack-templates'
 import { applyAnswersToManifest, parseSystemManifest, renderProfileSection, resolveScheduleValues } from '../system-manifest'
 
 const TEMPLATES_DIR = join(import.meta.dir, '..', '..', 'templates')
@@ -35,6 +35,24 @@ describe('pack templates', () => {
       expect(parsed.manifest!.setup?.questions.length).toBeGreaterThan(0)
       expect(parsed.manifest!.projects.length).toBeGreaterThan(0)
       expect(parsed.manifest!.teamChannels.length).toBeGreaterThan(0)
+    }
+  })
+
+  /**
+   * SHO-716: `manifest` is authored source and omits sections a pack does not
+   * use. Only a parsed manifest has the defaults, so anything that installs,
+   * previews or lists a pack must read `packManifestOf`.
+   */
+  test('packManifestOf gives every pack a manifest with its defaults filled in', () => {
+    for (const pack of packs) {
+      const manifest = packManifestOf(pack)
+      for (const section of ['projects', 'teamChannels', 'triggers', 'schedules'] as const) {
+        expect({ pack: pack.id, section, isArray: Array.isArray(manifest[section]) }).toEqual({ pack: pack.id, section, isArray: true })
+      }
+      for (const channel of manifest.teamChannels) {
+        expect({ pack: pack.id, channel: channel.name, boards: Array.isArray(channel.boards) }).toEqual({ pack: pack.id, channel: channel.name, boards: true })
+      }
+      expect(() => applyAnswersToManifest(manifest, {})).not.toThrow()
     }
   })
 

@@ -19,7 +19,7 @@ import { loadAccess, type AccessCache, type AccessContext, type AccessScope, typ
 import { getRbacMode } from './mode'
 import { prisma } from '../prisma'
 
-export { loadAccess, type AccessContext, type AccessScope, type Principal, type AccessCache } from './access'
+export { loadAccess, type AccessContext, type AccessScope, type AccessOptions, type Principal, type AccessCache } from './access'
 export { getRbacMode, invalidateRbacMode, _setRbacModeForTests, RBAC_MODE_SETTING_KEY, type RbacMode } from './mode'
 export { resolveAgentActor, type AgentActor, type AgentCaller } from './agent-actor'
 export { checkAbility, enforceAbility, type AbilityDenial } from './ability'

@@ -20,7 +20,7 @@ const store = {
   userId: 'user-1' as string | null,
   hasAccess: true,
   kind: 'personal' as 'personal' | 'team',
-  resolvedUrl: null as null | { url: string; mode: string },
+  resolvedUrl: null as null | { url: string; mode: string; runtimeKey?: string },
   resolveThrow: null as null | Error,
   fetchImpl: null as null | ((url: string, init?: RequestInit) => Promise<Response>),
   sessionWorkspaceMatches: true,
@@ -133,7 +133,7 @@ describe('GET/POST /api/workspaces/:workspaceId/agent-proxy/*', () => {
     store.userId = 'user-1'
     store.hasAccess = true
     store.kind = 'personal'
-    store.resolvedUrl = { url: 'http://pod.internal:8080', mode: 'pod' }
+    store.resolvedUrl = { url: 'http://pod.internal:8080', mode: 'pod', runtimeKey: 'ws:ws-1' }
     store.resolveThrow = null
     store.fetchImpl = null
     store.sessionWorkspaceMatches = true
@@ -264,6 +264,68 @@ describe('GET/POST /api/workspaces/:workspaceId/agent-proxy/*', () => {
     )
     expect(capturedInit.method).toBe('GET')
     expect(capturedInit.headers.get('x-runtime-token')).toBe('mock-workspace-runtime-token')
+    // The identity of the runtime this call is for travels with it, so a box a
+    // cached port now points at refuses instead of answering (SHO-699).
+    expect(capturedInit.headers.get('x-shogo-runtime-for')).toBe('ws:ws-1')
+  })
+
+  test('a body another runtime answered is never relayed, and the call is retried on a fresh target (SHO-699)', async () => {
+    const own = new TextEncoder().encode('own-body')
+    const foreign = new TextEncoder().encode('another-project-body')
+    const seen: string[] = []
+    store.fetchImpl = async (url, init) => {
+      seen.push(String(init?.headers && (init.headers as Headers).get('x-shogo-runtime-for')))
+      if (seen.length === 1) {
+        // Same port, wrong VM behind it: the answer is stamped by a sibling.
+        return new Response(foreign, {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'x-shogo-runtime-for': 'ws:ws-other' },
+        })
+      }
+      // The re-resolved address is the right one.
+      store.resolvedUrl = { url: 'http://pod-2.internal:8080', mode: 'pod', runtimeKey: 'ws:ws-1' }
+      return new Response(own, {
+        status: 200,
+        headers: { 'content-type': 'text/plain', 'x-shogo-runtime-for': 'ws:ws-1' },
+      })
+    }
+
+    const app = buildApp()
+    const res = await app.fetch(
+      new Request('http://x/api/workspaces/ws-1/agent-proxy/agent/workspace/download/images/a.png'),
+    )
+
+    expect(res.status).toBe(200)
+    expect(new TextDecoder().decode(new Uint8Array(await res.arrayBuffer()))).toBe('own-body')
+    expect(seen).toEqual(['ws:ws-1', 'ws:ws-1'])
+  })
+
+  test('a runtime that keeps refusing as misrouted is a retryable 503, not its body (SHO-699)', async () => {
+    store.fetchImpl = async () =>
+      new Response(new TextEncoder().encode('another-project-body'), {
+        status: 200,
+        headers: { 'content-type': 'text/plain', 'x-shogo-runtime-for': 'ws:ws-other' },
+      })
+
+    const app = buildApp()
+    const res = await app.fetch(
+      new Request('http://x/api/workspaces/ws-1/agent-proxy/agent/workspace/download/images/a.png'),
+    )
+
+    expect(res.status).toBe(503)
+    const data = (await res.json()) as any
+    expect(data.error.code).toBe('runtime_misrouted')
+    expect(data.error.retryable).toBe(true)
+  })
+
+  test('an answer with no stamp is still accepted (older runtime images)', async () => {
+    store.fetchImpl = async () => new Response('plain', { status: 200 })
+    const app = buildApp()
+    const res = await app.fetch(
+      new Request('http://x/api/workspaces/ws-1/agent-proxy/agent/workspace/download/images/a.png'),
+    )
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('plain')
   })
 
   test('forwards a media range and answers 206 with the range headers, like the project route (SHO-625)', async () => {

@@ -35,9 +35,22 @@ import { hostFullness, resolveMemReserveMiB, selectEvictionVictim } from './evic
 import { FcApi } from './fc-api'
 import { FirecrackerVMManager, readSerialTail, serialLastLine, type FcVmHandle, type FcSnapshot } from './firecracker-vm-manager'
 import { headroomPctFor, planEvictions, type EvictionCandidate } from './gc-policy'
+import {
+  captureTargetsFor,
+  captureWorkspaceRoot,
+  disposeCapture,
+  DRIVE_WORKSPACE_REL,
+  looksCorrupt,
+  reflinkClone,
+  runCommandBounded,
+  withMount,
+  type CaptureTargetResult,
+} from './host-data-capture'
 import { hostMemory } from './host-memory'
 import { hostKsm, type KsmCounters } from './host-ksm'
-import { LiveRegistry, pidAlive, type MemberDataState } from './live-registry'
+import { classifyRecycleFailure, type RecycleAbortClass } from './recycle-classify'
+import { prevRootfsPath, stackCachePathFor } from './self-update'
+import { LiveRegistry, pidAlive, type LiveVmEntry, type MemberDataState } from './live-registry'
 import type { BunFile } from 'bun'
 import { archiveBodySize, type ArchiveBody } from './archive-body'
 import { memProbe } from './mem-probe'
@@ -52,6 +65,7 @@ import {
   type SnapshotStore,
 } from './snapshot-store'
 import {
+  describePublishedSourceArchive,
   describeWorkspaceArchive,
   uploadWorkspaceArchiveGuarded,
   type BackupWriteOutcome,
@@ -65,22 +79,28 @@ import {
   copyProjectDataToDaily,
   describeProjectDataArchive,
   uploadProjectDataGuarded,
+  uploadProjectDataSideCopy,
   utcDate,
   type DailyCopyResult,
   type DataLineage,
   type DataWriteOutcome,
 } from './project-data-archive'
 import {
+  copyRepoArchive,
   describeRepoArchive,
   describeRepoBundles,
   fetchRepoManifest,
   preserveRepoArchive,
   preserveRepoManifest,
+  publishedSourceArchiveKey,
+  publishedSourceRepoKey,
   REPO_BUNDLE_GRACE_MS,
   REPO_MAX_BYTES,
+  repoArchiveKey,
   repoBodySha256,
   repoBodySize,
   statRepoArchive,
+  statRepoTarball,
   sweepRepoBundles,
   uploadRepoArchiveGuarded,
   uploadRepoBundle,
@@ -128,6 +148,14 @@ export const REPO_RECONCILE_DIR = '.shogo/local/repo-reconcile'
 /** Backoff between reconcile attempts for an untrusted VM. */
 const REPO_HEAL_MIN_BACKOFF_MS = 60_000
 const REPO_HEAL_MAX_BACKOFF_MS = 30 * 60_000
+
+/**
+ * Why a VM whose open never finished may not overwrite any durable archive: its
+ * tree is a partial hydrate (SHO-584). Named once so the startup adoption and
+ * the open-path re-attachment cannot drift apart in wording (SHO-720).
+ */
+const MID_OPEN_REASON =
+  'adopted mid-open: the assign that created this VM was cut off by a restart, so its tree is a partial hydrate'
 
 /** Outcome of one bundle-format persist. `unchanged` means durable already. */
 type RepoPersist = 'written' | 'unchanged' | 'quarantined' | 'lost' | 'empty'
@@ -223,6 +251,13 @@ const REPO_HYDRATED_SLACK_MS = 15_000
 const REPO_ROOT_COMMIT_AT_HEADER = 'x-shogo-repo-root-commit-at'
 
 /**
+ * Header on `/pool/export-published-repo`: the commit of the project-rooted repo
+ * the guest built for a published pod. Must match `PUBLISHED_SOURCE_SHA_HEADER`
+ * in packages/agent-runtime/src/server.ts.
+ */
+const PUBLISHED_SOURCE_SHA_HEADER = 'x-shogo-published-source-sha'
+
+/**
  * A root commit this close to (or after) the VM's state start was made on this
  * boot. The slack absorbs guest/host clock skew.
  */
@@ -248,6 +283,67 @@ export class ExportTooLargeError extends Error {
   }
 }
 
+/** The 413 `/pool/export-home` answers with: WHICH ceiling tripped, and by how much. */
+export interface HomeExportTooLarge {
+  /** `home_too_many_entries` | `home_raw_too_large` | `home_packed_too_large` (or `home_too_large` from an older guest). */
+  code: string
+  bytes?: number
+  limit?: number
+}
+
+/**
+ * Read the guest's 413 body. An older guest answered `{ error }` with no code,
+ * so an unparseable body still yields a classifiable reason instead of turning a
+ * named ceiling back into a bare "too large" (SHO-711).
+ */
+export async function readHomeTooLarge(res: Response): Promise<HomeExportTooLarge> {
+  const body = (await res.json().catch(() => null)) as { code?: unknown; bytes?: unknown; limit?: unknown } | null
+  return {
+    code: typeof body?.code === 'string' ? body.code : 'home_too_large',
+    ...(typeof body?.bytes === 'number' ? { bytes: body.bytes } : {}),
+    ...(typeof body?.limit === 'number' ? { limit: body.limit } : {}),
+  }
+}
+
+/**
+ * How long an export of an archive this big may take.
+ *
+ * The flat `hydrateTimeoutMs` (60 s) is generous for a template-sized project
+ * and impossible for the ones that matter: Nada App's 1.87 GB workspace-member
+ * archive needs ~40 s just to move at the ~50 MB/s the guest's tarball achieves
+ * on that host, so one slow read overran the deadline on EVERY attempt for 33
+ * minutes and no backup of it ever landed (SHO-720). The allowance grows with
+ * the size the LAST export of the same key produced — the only size we know
+ * before the export starts — and stays the plain base when there is none, so a
+ * first export behaves exactly as before.
+ */
+export function exportDeadlineMs(baseMs: number, knownBytes?: number): number {
+  if (!knownBytes || knownBytes <= 0) return baseMs
+  const extra = Math.ceil(knownBytes / EXPORT_DEADLINE_BYTES_STEP) * EXPORT_DEADLINE_STEP_MS
+  return Math.min(baseMs + extra, EXPORT_DEADLINE_CEILING_MS)
+}
+
+/**
+ * The "only copy of non-durable work" mark a NEW snapshot keeps.
+ *
+ * It survives a suspend only while the final backup (source, writable data,
+ * home, published data) still failed — that backup succeeding IS the proof the
+ * work is durable now, and the moment the mark must clear so the snapshot can be
+ * evicted normally again (SHO-720, path 2).
+ */
+export function markAfterSuspend(
+  mark: { step: string; reason: string; since: number } | undefined,
+  finalBackupFailed: boolean,
+): { step: string; reason: string; since: number } | undefined {
+  return finalBackupFailed ? mark : undefined
+}
+
+/** Per-chunk allowance for {@link exportDeadlineMs}: 1 s per 20 MB. */
+const EXPORT_DEADLINE_BYTES_STEP = 20 * 1024 * 1024
+const EXPORT_DEADLINE_STEP_MS = 1_000
+/** Ceiling for {@link exportDeadlineMs} — a 10 GB archive gets 10 minutes. */
+const EXPORT_DEADLINE_CEILING_MS = 10 * 60_000
+
 /**
  * A fetch deadline that can also be tripped by hand.
  *
@@ -272,9 +368,11 @@ function exportDeadline(ms: number): { signal: AbortSignal; abort: (reason?: unk
 }
 
 /**
- * Result of growing a workspace drive (SHO-349).
- *   - `{ fromMiB, toMiB }` — the drive grew (host mirror; the guest's own ext4
- *      size is what `df` reports after the following resize2fs).
+ * Result of growing a workspace drive (SHO-349, SHO-701).
+ *   - `{ fromMiB, toMiB }` — the drive grew. `toMiB` is the size the GUEST
+ *      reports after its resize (read back from the VM, not the host file), so a
+ *      grow the guest never saw throws instead of returning a false success;
+ *      `fromMiB` is the guest's size before.
  *   - `'unchanged'` — already at least that big, nothing to do.
  *   - `'unsupported'` — this host/guest has no workspace drive to grow.
  */
@@ -295,6 +393,45 @@ export const ROTATE_RETRY_MS = 10 * 60_000
  * once, so it does not depend on anyone reading these retries.
  */
 export const ROTATE_BLOCKED_RETRY_MS = 6 * 60 * 60_000
+
+/**
+ * The recycle steps whose repeated, identical failure means rotation can never
+ * complete: they are the backup rotation needs before it may drop the snapshot.
+ * A `lock`/`idle`/`resume` abort is not a dead end — the backup never ran, so
+ * there is nothing to conclude from it (see `rotateStale`).
+ */
+const ROTATION_BACKUP_STEPS = new Set([
+  'foreign_members',
+  'members',
+  'checkpoint',
+  'repo',
+  'data',
+  'home',
+  'published-data',
+  'stop-tasks',
+  'source',
+])
+
+/**
+ * How many rotations may abort on the SAME step with the SAME detail before the
+ * dead end is declared. At the {@link ROTATE_RETRY_MS} cadence that is ~50
+ * minutes: long enough to ride out a transient guest or store outage, short
+ * enough that a step which will never succeed stops burning a full backup every
+ * ten minutes — 82 stuck VMs at 292 aborts/h were all on this path.
+ */
+const ROTATION_FAILURE_STREAK = 6
+
+/**
+ * Recorded when a VM with no parent etag (create-only) hits an existing durable
+ * repo it may not overwrite. Nothing promotes it — its history began on this
+ * boot, so superseding would discard the durable history it never contained —
+ * and left alone the conflict repeats on every sweep and every rotation, adding
+ * a fresh `conflict/` copy each time: 2,286 `etag=none` refusals in 24 h from 15
+ * runtimes, forever (SHO-711). Marking it untrusted routes it into the SHO-442
+ * reconcile heal, which re-attaches the live history to the durable repo and
+ * makes it a normal writer again.
+ */
+const CREATE_ONLY_REPO_CONFLICT = 'create-only VM found an existing durable repo (etag=none)'
 
 const REPO_EXPORT_MAX_BACKOFF_MS = 30 * 60_000
 const REPO_EXPORT_MIN_BACKOFF_MS = 60_000
@@ -591,6 +728,132 @@ export interface DataSnapshotFailure {
 }
 
 /**
+ * Why a writable-state backup is not landing, for EVERY failure — not only the
+ * named snapshot code (SHO-710).
+ *
+ * SHO-541 made a database that cannot be snapshotted visible. That left the
+ * same blind spot for everything else: a full disk, a spool that cannot be
+ * written, an export past the store's limit, a guest that stopped answering.
+ * All of them read as "some 500 in the log" and none of them counted, so
+ * `92caf1cd` spent a week failing on `ENOSPC` with nothing surfacing it.
+ */
+export type DataBackupFailureReason =
+  /** The guest could not snapshot the database (`sqlite_snapshot_failed`, or a plain 500 that says so). */
+  | 'sqlite_snapshot_failed'
+  /** No space left on the guest's disk or the host's export spool. */
+  | 'disk_full'
+  /** Over the durable store's size limit; refused, never silently truncated. */
+  | 'export_too_large'
+  /** The export or upload hit its deadline. */
+  | 'timeout'
+  /** The guest's agent did not answer at all. */
+  | 'guest_unreachable'
+  /** The archive was produced and S3 refused or failed the write. */
+  | 'upload_failed'
+  /** Anything else — kept so a failure is never dropped for being unrecognised. */
+  | 'export_failed'
+
+/** Every reason, so gauges can be zeroed and alerts can enumerate them. */
+export const DATA_BACKUP_FAILURE_REASONS: DataBackupFailureReason[] = [
+  'sqlite_snapshot_failed',
+  'disk_full',
+  'export_too_large',
+  'timeout',
+  'guest_unreachable',
+  'upload_failed',
+  'export_failed',
+]
+
+/**
+ * Which durable artifact a "covered" question is about (SHO-710, QA scope).
+ *
+ * Coverage is per KIND, not per VM: `92caf1cd`'s writable state was landing
+ * every cycle while its home directory and its `.git` had not been written for
+ * a week. One `lastCoveredAt` for the VM would have reported it healthy — and
+ * member and repo failures were 788 of the 1,683 failure rows in the 24 h
+ * recount, so the majority of the trouble is invisible to a data-only signal.
+ */
+export type BackupKind = 'data' | 'member_data' | 'repo' | 'home'
+
+/** Every kind, in report order. */
+export const BACKUP_KINDS: BackupKind[] = ['data', 'member_data', 'repo', 'home']
+
+/**
+ * How long one kind has been uncovered, and the last time it ticked.
+ *
+ * `firstSeenAt` is when the current uncovered streak started, so `/status` can
+ * say "uncovered for 3 h" without re-deriving it from a dozen timestamps;
+ * `lastTickAt` gates the counter that the alert reads.
+ */
+export interface BackupUncoveredState {
+  firstSeenAt: number
+  lastTickAt?: number
+}
+
+/** Why one kind is uncovered, as the alert's label — never dropped for being unknown. */
+export type BackupUncoveredReason = DataBackupFailureReason | 'untrusted' | 'unsupported' | 'unknown'
+
+/**
+ * A writable-state backup that is not landing right now.
+ *
+ * `lastCoveredAt` is the important field and it is deliberately NOT the failure
+ * time: it is the last moment this slot's durable archive was known to hold the
+ * slot's state — advancing on a 304/204 too, because an idle database with no
+ * changes is still covered. "How long has this been uncovered" is the number
+ * that decides whether a person is woken up; a failure streak that starts on a
+ * project backed up ten seconds ago is not yet an incident.
+ */
+export interface DataBackupFailure {
+  reason: DataBackupFailureReason
+  message: string
+  since: number
+  attempts: number
+  lastCoveredAt?: number
+  lastHostCaptureAt?: number
+  /** `raw/` and `recovered/` keys from a lossy host capture, for the operator. */
+  lossyKeys?: string[]
+}
+
+/** One target of a host-side capture, as reported by `POST /data-capture`. */
+export interface HostCaptureTargetReport {
+  storageId: string
+  integrity: string
+  bytes?: number
+  rows?: number
+  tables?: Record<string, number>
+  canonicalKey?: string
+  rawKey?: string
+  recoveredKey?: string
+  error?: string
+}
+
+/**
+ * Outcome of a host-side writable-state capture (SHO-710).
+ *
+ * `lossy` is the case a person must act on: the database could not be read, so
+ * the bytes went to `raw/` (and `recovered/` when `.recover` ran) instead of
+ * the canonical key, and the durable archive is untouched.
+ */
+export interface HostCaptureReport {
+  runtimeKey: string
+  ok: boolean
+  lossy?: boolean
+  dryRun: boolean
+  quiesce: 'guest-freeze' | 'firecracker-pause' | 'stopped' | 'none'
+  /**
+   * Set when `keepQuiesced` asked the capture to leave the guest frozen for the
+   * destroy that follows. Present = the caller now owns the thaw if it does not
+   * destroy (SHO-710 review).
+   */
+  quiesceHeld?: 'guest-freeze' | 'firecracker-pause'
+  reason: string
+  error?: string
+  targets: HostCaptureTargetReport[]
+  durationMs: number
+}
+
+
+/**
  * Why a VM on a superseded rootfs is still running, when rotation has given up
  * on its own. `stale_rootfs_blocked` is the state Samsara's VM sat in for four
  * days: rotation needs a final backup, the backup could not be taken, and
@@ -653,6 +916,30 @@ export type SuspendReason = 'idle' | 'evicted'
 /** `open({ rootfs: 'staged' })` on a host that holds no staged rootfs for the class. */
 export class StagedRootfsUnavailableError extends Error {
   readonly code = 'no_staged_rootfs'
+}
+
+/**
+ * An assign that finished booting a VM for a key that already has one.
+ *
+ * The key's VM is the one that existed first: it is the one adopted from the
+ * registry, or the one a concurrent open already put in `assigned`. The freshly
+ * booted VM is destroyed and the caller re-opens against the existing one, so a
+ * completed boot can never overwrite a live VM and re-point its traffic at an
+ * older tree (SHO-720).
+ */
+export class DuplicateOpenError extends Error {
+  readonly code = 'duplicate_open'
+  constructor(
+    readonly projectId: string,
+    /** The VM that keeps serving the key. */
+    readonly keptVmId: string,
+    /** The VM this open booted and destroyed. */
+    readonly refusedVmId: string,
+  ) {
+    super(
+      `${projectId} is already running as ${keptVmId}; refused the VM this open booted (${refusedVmId}) instead of replacing it`,
+    )
+  }
 }
 
 /**
@@ -977,6 +1264,21 @@ export interface AssignedVm {
   /** UTC date (YYYY-MM-DD) of the last daily restore point copied for this project. */
   dataLastDailyCopyDate?: string
   /**
+   * Epoch ms of the last SOURCE or workspace-MEMBER archive that reached the
+   * durable store from this VM. A running VM whose value goes stale for long
+   * means its work exists only in the guest — the state Nada App sat in for 33
+   * minutes before the v2.7.6 restart replaced it (SHO-720).
+   */
+  lastBackupAt?: number
+  /** Last time the stale-backup alert was logged for this VM (throttle). */
+  backupStaleLoggedAt?: number
+  /**
+   * Carried from a suspended snapshot that holds non-durable work (SHO-720,
+   * path 2), so a resumed VM stays protected — its next suspend may only drop
+   * the protection once a full backup has actually succeeded.
+   */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
+  /**
    * Workspace runtimes (`ws:` keys): writable-state lineage per MEMBER project,
    * keyed by member id. Each member's database lives in its own subfolder and
    * is backed up to `{memberId}/project-data.tar.gz`, so each needs its own
@@ -1008,6 +1310,43 @@ export interface AssignedVm {
    * rotation needs a final backup first).
    */
   dataSnapshotFailure?: DataSnapshotFailure
+  /**
+   * Why writable-state backups are failing, whatever the reason (SHO-710).
+   * Set for every failed export, not only the named snapshot code, so ENOSPC
+   * and a full spool are visible instead of one 500 line among hundreds.
+   */
+  dataBackupFailure?: DataBackupFailure
+  /**
+   * When this VM's durable writable-state archive was last known current —
+   * written, or confirmed unchanged by a 304/204. Seeded from the archive's
+   * LastModified at hydrate, so a VM adopted on an agent restart does not read
+   * as "never backed up".
+   */
+  dataLastCoveredAt?: number
+  /** Last successful host-side capture from this VM's disks. */
+  dataHostCaptureAt?: number
+  /** Don't attempt another host capture for this VM before this wall-clock. */
+  dataHostCaptureRetryAt?: number
+  /**
+   * When this VM's durable HOME archive (`home-state.enc`) was last known
+   * current. Without it a VM whose `~/.ssh`/`~/.oci`/`~/.kube` credentials
+   * stopped being backed up looked healthy, because its database was fine.
+   */
+  homeLastCoveredAt?: number
+  /**
+   * Per-kind uncovered bookkeeping (SHO-710). Keyed by `BackupKind`, because
+   * coverage is tracked — and alerted on — for each durable artifact
+   * separately: a project can be saving its database every cycle while its
+   * `.git` and home have not been written for a week.
+   */
+  backupUncovered?: Partial<Record<BackupKind, BackupUncoveredState>>
+  /**
+   * The last recycle that refused because the durable writable-state archive
+   * was older than retention (or absent) and no capture could replace it. What
+   * `/status` reports, so an operator sees the refusal instead of a VM that
+   * "just does not rotate".
+   */
+  staleDataRefused?: { since: number; archiveAt: number | null; etag: string | null }
   /**
    * ETag of the encrypted home-directory archive (`home-state.enc`) this VM's
    * `~/.ssh`, `~/.oci`, ... descend from. Same role as `dataParentEtag`.
@@ -1124,6 +1463,20 @@ export interface AssignedVm {
   repoCorruptFailure?: { code: string; message: string; since: number; attempts: number; retryAt: number }
   /** Rollout rotation waits until then after an aborted attempt. Persisted (SHO-584). */
   rotateRetryAt?: number
+  /**
+   * The rotation dead end in progress: the same backup step failing the same
+   * way on every attempt. Rotation cannot complete while one step never
+   * succeeds, so after a handful of identical failures `rotateStale` blocks it
+   * like the two named cases (SHO-541, SHO-584) instead of retrying every ten
+   * minutes forever. Any different failure restarts the count; a completed
+   * rotation clears it. Persisted so an adopt does not restart the streak.
+   *
+   * The streak is keyed on `step + class`, NOT on the detail: a detail carries
+   * per-attempt values (a quarantine key, a byte count, an HTTP body), so
+   * keying on it meant two aborts of the same dead end never matched and six
+   * attempts were never reached (SHO-711).
+   */
+  rotationFailure?: { step: string; class: RecycleAbortClass; detail: string; since: number; attempts: number }
   /** Rotation has given up on this VM's rootfs, and why. Persisted (SHO-584). */
   rotationBlocked?: { reason: string; since: number }
 }
@@ -1172,6 +1525,14 @@ export interface RecycleReport {
   forced: boolean
   aborted: boolean
   steps: RecycleStep[]
+  /**
+   * The first step that really failed, as opposed to the `skipped:` entries a
+   * non-forced pass records for everything after it. `steps` mixes the two, so
+   * `steps.every((s) => s.step === 'data')` is never true once the guest also
+   * reports `stop-tasks`/`source` — which is why the SHO-541 block-on-an-
+   * unsnappable-database gate never fired (see `rotateStale`).
+   */
+  firstFailure?: RecycleStep
   destroyed?: { stoppedVm: boolean; removedLocal: boolean; removedDurable: boolean }
   /**
    * Things that happened because this recycle ran and that the caller should
@@ -1216,6 +1577,13 @@ export interface RecycleOpts {
   force?: boolean
   /** Release rotation: settle background tasks before the source backup. */
   stopBackgroundTasks?: boolean
+  /**
+   * The ETag of the durable writable-state archive an operator ACCEPTS as stale
+   * (SHO-710). The only way past the retention refusal, and it has to name the
+   * exact archive: a wrong or missing ETag is still refused, so nobody can
+   * "just force it" and lose data by not reading.
+   */
+  acceptStaleDataArchive?: string
 }
 
 /**
@@ -1225,6 +1593,44 @@ export interface RecycleOpts {
  * nothing.
  */
 export const SQLITE_SNAPSHOT_FAILED = 'sqlite_snapshot_failed'
+
+/**
+ * Name what a failed writable-state export actually was (SHO-710).
+ *
+ * The guest's own `code` wins when it sent one. The TEXT is matched too, and
+ * for a specific reason: a guest from before the named code shipped answers a
+ * plain 500 whose body IS the SQLite message, and those guests are precisely
+ * the ones that could not be repaired any other way — the four workspaces in
+ * SHO-710 all logged `database disk image is malformed` with no `code` at all.
+ *
+ * Order matters: `database or disk is full` contains neither string a naive
+ * ENOSPC test would look for, and a malformed database that ALSO hit a full
+ * disk is a snapshot failure first (the disk filled because of the retries).
+ */
+export function classifyDataBackupFailure(err: any): {
+  reason: DataBackupFailureReason
+  message: string
+} {
+  const message = String(err?.message ?? err ?? 'export failed').slice(0, 500)
+  const code = typeof err?.code === 'string' ? err.code : ''
+  if (code === SQLITE_SNAPSHOT_FAILED || looksCorrupt(message)) {
+    return { reason: 'sqlite_snapshot_failed', message }
+  }
+  if (code === 'disk_full' || /ENOSPC|No space left on device|database or disk is full|SQLITE_FULL/i.test(message)) {
+    return { reason: 'disk_full', message }
+  }
+  if (code === 'export_too_large' || /\(413\)|too large|over the \d+-byte durability limit/i.test(message)) {
+    return { reason: 'export_too_large', message }
+  }
+  if (/timed out|timeout|ETIMEDOUT|operation was aborted|The operation timed out/i.test(message)) {
+    return { reason: 'timeout', message }
+  }
+  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|Unable to connect|fetch failed|socket hang up|connect ECONN/i.test(message)) {
+    return { reason: 'guest_unreachable', message }
+  }
+  if (code === 'upload_failed') return { reason: 'upload_failed', message }
+  return { reason: 'export_failed', message }
+}
 
 /** An error from the guest's export endpoint, carrying the code it sent. */
 export interface GuestExportError extends Error {
@@ -1334,6 +1740,14 @@ export interface SuspendedVm {
    * durable snapshot store.
    */
   durableBackupIncomplete?: boolean
+  /**
+   * The VM was suspended as the FALLBACK for a retire that refused because its
+   * work is not durable (`suspendOrRetire`), so this snapshot may be the only
+   * copy of that work (SHO-720, path 2). It is resumed on its own rootfs rather
+   * than evicted as stale, the two GCs leave it and its rootfs alone, and only a
+   * full successful backup clears the mark.
+   */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
 }
 
 export interface GcReport {
@@ -1447,6 +1861,17 @@ function publishedSubdomainFromEnv(env: Record<string, string>): string | undefi
   const published = env.SHOGO_PUBLISHED_MODE === 'true' || env.SHOGO_PUBLISHED_MODE === '1'
   const subdomain = env.PUBLISHED_SUBDOMAIN
   return published && subdomain ? subdomain : undefined
+}
+
+/**
+ * The published environment a microVM serves (`production` / `staging`), or null
+ * for an ordinary runtime and for a published one rolled by an API that predates
+ * per-environment source (SHO-737 §A).
+ */
+export function publishedEnvironmentFromEnv(env: Record<string, string>): string | null {
+  const published = env.SHOGO_PUBLISHED_MODE === 'true' || env.SHOGO_PUBLISHED_MODE === '1'
+  if (!published) return null
+  return (env.PUBLISHED_ENVIRONMENT ?? '').trim() || null
 }
 
 /**
@@ -1639,6 +2064,22 @@ async function probeGuestClockSkew(url: string, timeoutMs = 2000): Promise<numbe
 export class MetalWarmPool {
   private available: PooledVm[] = []
   private assigned = new Map<string, AssignedVm>()
+  /**
+   * Has `adopt()` finished re-attaching the VMs that survived a restart?
+   *
+   * Until it has, `assigned` is not the truth about what runs on this host, and
+   * anything that starts a VM for a key can start a SECOND one for it (SHO-720).
+   * The HTTP server gates every placement call on this (see startup-gate.ts).
+   */
+  private adoptedAtStartup = false
+  /**
+   * Bytes the last successful export of one source/data archive produced, keyed
+   * `source|data:<vmId>:<dir>`. Only ever a HINT for the export deadline
+   * (`exportDeadlineMs`): a big archive the guest legitimately needs longer for
+   * must not be killed at the flat 60 s on every attempt (SHO-720). Nothing
+   * reads it for correctness, so it can be lost on restart.
+   */
+  private lastExportBytes = new Map<string, number>()
   private suspended = new Map<string, SuspendedVm>()
   /**
    * Projects a concurrent assign/resume has already picked to evict (SHO-444).
@@ -1662,9 +2103,18 @@ export class MetalWarmPool {
   private index: CacheIndex
   /** Durable registry of assigned/live VMs, for adopt-on-restart (rolling deploy). */
   private live: LiveRegistry
-  /** Handle ids in a boot/restore/assign window: off the pool + not yet in a
-   * map, but legitimately live. Kept out of the orphan reaper's sights. */
-  private inFlight = new Set<string>()
+  /**
+   * Handles in a boot/restore/assign window: off the pool + not yet in a map,
+   * but legitimately live. Kept out of the orphan reaper's sights.
+   *
+   * It carries the HANDLE, not just the id: the files a live VM owns must be
+   * protected by path, and a drive's path cannot be derived from the id
+   * (`fcvm-888-<token>.ws.ext4`). An id-only set left a claimed VM's drive
+   * unprotected through the whole `/pool/assign` await, and the orphan GC
+   * unlinked it under the running guest (SHO-701: lost project files, and a
+   * "successful" disk grow the guest never saw).
+   */
+  private inFlight = new Map<string, FcVmHandle>()
   /** Collapses concurrent open (assign|resume) calls for the same project. */
   private openFlight = new Singleflight<OpenResult | PrewarmedResult | null>()
   /** Last finished non-reused open per runtime key, for `lateWake`. */
@@ -1900,7 +2350,7 @@ export class MetalWarmPool {
     // startVM self-cleans a partial boot; a VM that boots but never becomes
     // healthy is our responsibility to stop, or its FC process leaks (never
     // enters `available`/`assigned`, so nothing else would ever kill it).
-    this.inFlight.add(handle.id)
+    this.inFlight.set(handle.id, handle)
     let healthMs: number | undefined
     try {
       healthMs = await this.waitForHealth(handle, () => this.mgr.isRunning(handle))
@@ -2193,117 +2643,8 @@ export class MetalWarmPool {
     const midOpen: AssignedVm[] = []
     for (const e of this.live.all()) {
       if (this.assigned.has(e.projectId)) continue // already tracked (defensive)
-      if (!pidAlive(e.pid) || !existsSync(e.socketPath)) {
-        this.live.remove(e.projectId)
-        continue
-      }
-      // A live firecracker process with its API socket present IS a real microVM
-      // holding (possibly unsaved) user state — so we ADOPT it unconditionally and
-      // never let it be reaped here. The health probe is advisory only: a transient
-      // unresponsiveness during the restart window (host load, overlapping restarts)
-      // must not SIGKILL a running VM. A guest that is truly wedged stays adopted;
-      // `open()`'s health gate discards it on the next assign (once host-mediated
-      // durability has a current copy). The idle reaper and `/stop` still cannot
-      // until stale `activeStreams` expire on poll failure — they are not the
-      // self-heal path. (Only pid-dead / socket-gone entries, handled above, are
-      // dropped so leftover procs, if any, get reaped.)
-      let healthy = false
-      for (let i = 0; i < 3 && !healthy; i++) {
-        healthy = await probeHealth(e.agentUrl, 2000)
-        if (!healthy) await Bun.sleep(250)
-      }
-      if (!healthy) {
-        console.warn(
-          `[pool] adopting ${e.projectId} (pid ${e.pid}) despite failed health probe — live FC proc, keeping it rather than reaping`,
-        )
-      }
-      const handle: FcVmHandle = {
-        id: e.vmId,
-        agentUrl: e.agentUrl,
-        guestIp: e.guestIp,
-        pid: e.pid,
-        platform: 'linux',
-        net: e.net,
-        rootfs: e.rootfs,
-        socketPath: e.socketPath,
-        serialLog: e.serialLog,
-        vcpus: e.vcpus,
-        memoryMB: e.memoryMB,
-        vmClass: e.vmClass ?? 'standard',
-        dataDrive: e.dataDrive,
-        workspaceDrive: e.workspaceDrive,
-        stackCache: e.stackCache,
-      }
-      this.mgr.adoptVM(handle)
-      // A VM reclaimed before the restart still has its balloon inflated, but the
-      // accounting lived in this process's memory. Read the target back, so a
-      // request can deflate it and the idle pass can re-bank it, instead of
-      // leaving the guest short of RAM until it hits OOM. `deflate_on_oom` is the
-      // backstop, not the plan. Gated: with reclaim off this is an FC call per
-      // adopted VM that nothing would ever act on.
-      let balloonedMiB: number | undefined
-      if (this.cfg.idleReclaim) {
-        const target = await this.mgr.balloonTargetMiB(handle).catch(() => undefined)
-        if (target && target > 0) balloonedMiB = target
-      }
-      this.assigned.set(e.projectId, {
-        projectId: e.projectId,
-        alwaysOn: e.alwaysOn,
-        runtimeToken: e.runtimeToken,
-        publishedSubdomain: e.publishedSubdomain,
-        publishedDataLoaded: e.publishedDataLoaded,
-        handle,
-        balloonedMiB,
-        assignedAt: e.assignedAt,
-        lastTouchedAt: Date.now(),
-        // Fresh idle window across the restart, like lastTouchedAt: the guest's
-        // real-activity history doesn't survive in the registry, and reaping an
-        // adopted VM on its original assignedAt would suspend the live set on
-        // every rolling deploy.
-        lastRealActivityAt: Date.now(),
-        // Same fresh seed, but the first baselining poll corrects it from the
-        // guest's own report — otherwise every metal-agent deploy would hand a
-        // VM that has been idle for days another full busy-idle ceiling. Only
-        // adopt needs that correction: assign and resume are a user action
-        // happening now, so their `now` seed is already the truth.
-        lastUserActivityAt: Date.now(),
-        needsUserActivityBaseline: true,
-        // Billing counters start at the restart, not at the registry's original
-        // assignedAt: the counters live in memory, so charging `now - assignedAt`
-        // on the first tick would bill the VM's whole life again to whichever
-        // class it happens to be in (SHO-532). The restart gap itself (seconds)
-        // goes unbilled — bounded, and the safe direction.
-        meter: { agentMs: 0, appMs: 0, idleMs: 0, advancedAt: Date.now() },
-        restoredFrom: e.restoredFrom,
-        bootRootfsIdentity: e.bootRootfsIdentity,
-        workspaceOrigin: e.workspaceOrigin,
-        backupParentEtag: e.backupParentEtag,
-        dataParentEtag: e.dataParentEtag,
-        dataUntrustedReason: e.dataUntrustedReason,
-        dataSnapshotFailure: e.dataSnapshotFailure,
-        homeParentEtag: e.homeParentEtag,
-        homeUntrustedReason: e.homeUntrustedReason,
-        memberData: e.memberData,
-        workspaceMemberIds: e.workspaceMemberIds,
-        repoParentEtag: e.repoParentEtag,
-        repoUntrustedReason: e.repoUntrustedReason,
-        sourceUntrustedReason: e.sourceUntrustedReason,
-        stateSince: e.stateSince ?? e.assignedAt,
-        repoLinked: e.repoLinked,
-        lastHealthOk: healthy,
-        quarantine: e.quarantine,
-        openState: e.openState,
-        // A person's activity before the restart decides whether a mid-open VM
-        // may be retired (SHO-584): their work exists only in that guest.
-        userSeenSinceAssign: e.userSeenSinceAssign,
-        repoCorruptFailure: e.repoCorruptFailure,
-        rotateRetryAt: e.rotateRetryAt,
-        rotationBlocked: e.rotationBlocked,
-        refuseCount: e.refuseCount,
-        refusedSince: e.refusedSince,
-        refuseRetryAt: e.refuseRetryAt,
-        refusalLogged: e.refusalLogged,
-      })
+      const a = await this.reattachLiveEntry(e)
+      if (!a) continue
       adoptedIds.add(e.vmId)
       adoptedProjects.push(e.projectId)
       // The assign that created this VM never finished hydrating (SHO-584). Its
@@ -2326,7 +2667,193 @@ export class MetalWarmPool {
       console.log(`[pool] adopted ${adoptedProjects.length} live microVM(s) across restart: ${adoptedProjects.join(', ')}`)
     }
     for (const a of midOpen) await this.handleAdoptedMidOpen(a)
+    // Placement calls are refused until this flips, so this is the line the
+    // HTTP server's startup gate is waiting for (SHO-720).
+    this.adoptedAtStartup = true
     return { adopted: adoptedProjects, reaped }
+  }
+
+  /**
+   * Re-attach ONE live-registry entry: verify the firecracker process and its
+   * API socket are really there, put the VM back in `assigned`, and hand it
+   * back. Null when the entry is stale (pid dead / socket gone), which the
+   * caller prunes.
+   *
+   * Shared by `adopt()` (every entry, at startup) and `open()` (one entry,
+   * reached by a placement call that lands before adoption has recorded it).
+   * There is exactly ONE way to adopt a live VM, so the two paths cannot
+   * disagree about a VM that holds unsaved user work (SHO-720).
+   */
+  private async reattachLiveEntry(e: LiveVmEntry): Promise<AssignedVm | null> {
+    if (!pidAlive(e.pid) || !existsSync(e.socketPath)) {
+      this.live.remove(e.projectId)
+      return null
+    }
+    // A live firecracker process with its API socket present IS a real microVM
+    // holding (possibly unsaved) user state — so we ADOPT it unconditionally and
+    // never let it be reaped here. The health probe is advisory only: a transient
+    // unresponsiveness during the restart window (host load, overlapping restarts)
+    // must not SIGKILL a running VM. A guest that is truly wedged stays adopted;
+    // `open()`'s health gate discards it on the next assign (once host-mediated
+    // durability has a current copy). The idle reaper and `/stop` still cannot
+    // until stale `activeStreams` expire on poll failure — they are not the
+    // self-heal path. (Only pid-dead / socket-gone entries, handled above, are
+    // dropped so leftover procs, if any, get reaped.)
+    let healthy = false
+    for (let i = 0; i < 3 && !healthy; i++) {
+      healthy = await probeHealth(e.agentUrl, 2000)
+      if (!healthy) await Bun.sleep(250)
+    }
+    if (!healthy) {
+      console.warn(
+        `[pool] adopting ${e.projectId} (pid ${e.pid}) despite failed health probe — live FC proc, keeping it rather than reaping`,
+      )
+    }
+    const handle: FcVmHandle = {
+      id: e.vmId,
+      agentUrl: e.agentUrl,
+      guestIp: e.guestIp,
+      pid: e.pid,
+      platform: 'linux',
+      net: e.net,
+      rootfs: e.rootfs,
+      socketPath: e.socketPath,
+      serialLog: e.serialLog,
+      vcpus: e.vcpus,
+      memoryMB: e.memoryMB,
+      vmClass: e.vmClass ?? 'standard',
+      dataDrive: e.dataDrive,
+      workspaceDrive: e.workspaceDrive,
+      stackCache: e.stackCache,
+    }
+    this.mgr.adoptVM(handle)
+    // A VM reclaimed before the restart still has its balloon inflated, but the
+    // accounting lived in this process's memory. Read the target back, so a
+    // request can deflate it and the idle pass can re-bank it, instead of
+    // leaving the guest short of RAM until it hits OOM. `deflate_on_oom` is the
+    // backstop, not the plan. Gated: with reclaim off this is an FC call per
+    // adopted VM that nothing would ever act on.
+    let balloonedMiB: number | undefined
+    if (this.cfg.idleReclaim) {
+      const target = await this.mgr.balloonTargetMiB(handle).catch(() => undefined)
+      if (target && target > 0) balloonedMiB = target
+    }
+    const a: AssignedVm = {
+      projectId: e.projectId,
+      alwaysOn: e.alwaysOn,
+      runtimeToken: e.runtimeToken,
+      publishedSubdomain: e.publishedSubdomain,
+      publishedDataLoaded: e.publishedDataLoaded,
+      handle,
+      balloonedMiB,
+      assignedAt: e.assignedAt,
+      lastTouchedAt: Date.now(),
+      // Fresh idle window across the restart, like lastTouchedAt: the guest's
+      // real-activity history doesn't survive in the registry, and reaping an
+      // adopted VM on its original assignedAt would suspend the live set on
+      // every rolling deploy.
+      lastRealActivityAt: Date.now(),
+      // Same fresh seed, but the first baselining poll corrects it from the
+      // guest's own report — otherwise every metal-agent deploy would hand a
+      // VM that has been idle for days another full busy-idle ceiling. Only
+      // adopt needs that correction: assign and resume are a user action
+      // happening now, so their `now` seed is already the truth.
+      lastUserActivityAt: Date.now(),
+      needsUserActivityBaseline: true,
+      // Billing counters start at the restart, not at the registry's original
+      // assignedAt: the counters live in memory, so charging `now - assignedAt`
+      // on the first tick would bill the VM's whole life again to whichever
+      // class it happens to be in (SHO-532). The restart gap itself (seconds)
+      // goes unbilled — bounded, and the safe direction.
+      meter: { agentMs: 0, appMs: 0, idleMs: 0, advancedAt: Date.now() },
+      restoredFrom: e.restoredFrom,
+      bootRootfsIdentity: e.bootRootfsIdentity,
+      workspaceOrigin: e.workspaceOrigin,
+      backupParentEtag: e.backupParentEtag,
+      dataParentEtag: e.dataParentEtag,
+      dataUntrustedReason: e.dataUntrustedReason,
+      dataSnapshotFailure: e.dataSnapshotFailure,
+      dataBackupFailure: e.dataBackupFailure as AssignedVm['dataBackupFailure'],
+      dataLastCoveredAt: e.dataLastCoveredAt,
+      dataHostCaptureAt: e.dataHostCaptureAt,
+      dataHostCaptureRetryAt: e.dataHostCaptureRetryAt,
+      homeLastCoveredAt: e.homeLastCoveredAt,
+      backupUncovered: e.backupUncovered,
+      staleDataRefused: e.staleDataRefused,
+      homeParentEtag: e.homeParentEtag,
+      homeUntrustedReason: e.homeUntrustedReason,
+      memberData: e.memberData,
+      workspaceMemberIds: e.workspaceMemberIds,
+      repoParentEtag: e.repoParentEtag,
+      repoUntrustedReason: e.repoUntrustedReason,
+      sourceUntrustedReason: e.sourceUntrustedReason,
+      stateSince: e.stateSince ?? e.assignedAt,
+      lastBackupAt: e.lastBackupAt,
+      holdsUndurableWork: e.holdsUndurableWork,
+      repoLinked: e.repoLinked,
+      lastHealthOk: healthy,
+      quarantine: e.quarantine,
+      openState: e.openState,
+      // A person's activity before the restart decides whether a mid-open VM
+      // may be retired (SHO-584): their work exists only in that guest.
+      userSeenSinceAssign: e.userSeenSinceAssign,
+      repoCorruptFailure: e.repoCorruptFailure,
+      rotateRetryAt: e.rotateRetryAt,
+      rotationBlocked: e.rotationBlocked,
+      rotationFailure: e.rotationFailure,
+      refuseCount: e.refuseCount,
+      refusedSince: e.refusedSince,
+      refuseRetryAt: e.refuseRetryAt,
+      refusalLogged: e.refusalLogged,
+    }
+    this.assigned.set(e.projectId, a)
+    return a
+  }
+
+  /**
+   * Mark every archive of a VM whose open was cut off as unwritable, so nothing
+   * its partial tree holds can ever reach a durable backup. Shared by the two
+   * ways such a VM is discovered: adopted from the registry at startup
+   * ({@link handleAdoptedMidOpen}) and re-attached through an open (SHO-720).
+   */
+  private distrustMidOpenTree(a: AssignedVm, reason: string): void {
+    this.distrustSource(a, reason)
+    this.distrustData(a, reason)
+    this.distrustHome(a, reason)
+    this.distrustRepo(a, reason)
+    // `ws:` runtimes keep their writable state per member, not on the VM.
+    for (const id of a.workspaceMemberIds ?? []) {
+      const member = this.memberDataState(a, id)
+      member.sourceUntrustedReason ??= reason
+      member.untrustedReason ??= reason
+    }
+    a.repoHydratePending = false
+    a.openState = undefined
+    this.writeLive(a)
+  }
+
+  /**
+   * Adopt the durable live-registry entry for `projectId` if this process has
+   * not tracked it yet. Never starts, resumes or replaces anything: a VM that
+   * the registry says is running IS the project's runtime, and the snapshot an
+   * open would restore from is older than what that VM holds (SHO-720).
+   */
+  private async adoptFromLiveRegistry(projectId: string): Promise<void> {
+    if (this.assigned.has(projectId)) return
+    const e = this.live.get(projectId)
+    if (!e) return
+    const a = await this.reattachLiveEntry(e)
+    if (!a) return
+    if (e.openState === 'opening') {
+      // The open that created it was cut off, so its tree is a partial hydrate:
+      // distrust every archive, exactly as adopt() does at startup.
+      metrics.inc(M.midOpenAdopted)
+      this.distrustMidOpenTree(a, MID_OPEN_REASON)
+    }
+    console.error(
+      `[pool] open(${projectId}) found a RUNNING VM in the live registry (${a.handle.id}, pid ${a.handle.pid}) ` +
+        `that was not tracked — re-attached it instead of starting a second VM (SHO-720)`,
+    )
   }
 
   /**
@@ -2342,22 +2869,8 @@ export class MetalWarmPool {
    *     in this guest, so destroying it is not ours to decide.
    */
   private async handleAdoptedMidOpen(a: AssignedVm): Promise<void> {
-    const reason =
-      'adopted mid-open: the assign that created this VM was cut off by a restart, so its tree is a partial hydrate'
     metrics.inc(M.midOpenAdopted)
-    this.distrustSource(a, reason)
-    this.distrustData(a, reason)
-    this.distrustHome(a, reason)
-    this.distrustRepo(a, reason)
-    // `ws:` runtimes keep their writable state per member, not on the VM.
-    for (const id of a.workspaceMemberIds ?? []) {
-      const member = this.memberDataState(a, id)
-      member.sourceUntrustedReason ??= reason
-      member.untrustedReason ??= reason
-    }
-    a.repoHydratePending = false
-    a.openState = undefined
-    this.writeLive(a)
+    this.distrustMidOpenTree(a, MID_OPEN_REASON)
     if (a.userSeenSinceAssign) {
       console.error(
         `[pool] adopted ${a.projectId} MID-OPEN but a person has used it since — keeping it running and NOT ` +
@@ -2439,6 +2952,13 @@ export class MetalWarmPool {
       dataParentEtag: a.dataParentEtag,
       dataUntrustedReason: a.dataUntrustedReason,
       dataSnapshotFailure: a.dataSnapshotFailure,
+      dataBackupFailure: a.dataBackupFailure,
+      dataLastCoveredAt: a.dataLastCoveredAt,
+      dataHostCaptureAt: a.dataHostCaptureAt,
+      dataHostCaptureRetryAt: a.dataHostCaptureRetryAt,
+      homeLastCoveredAt: a.homeLastCoveredAt,
+      backupUncovered: a.backupUncovered,
+      staleDataRefused: a.staleDataRefused,
       homeParentEtag: a.homeParentEtag,
       homeUntrustedReason: a.homeUntrustedReason,
       memberData: a.memberData,
@@ -2447,6 +2967,8 @@ export class MetalWarmPool {
       repoUntrustedReason: a.repoUntrustedReason,
       sourceUntrustedReason: a.sourceUntrustedReason,
       stateSince: a.stateSince,
+      lastBackupAt: a.lastBackupAt,
+      holdsUndurableWork: a.holdsUndurableWork,
       repoLinked: a.repoLinked,
       quarantine: a.quarantine,
       openState: a.openState,
@@ -2454,6 +2976,7 @@ export class MetalWarmPool {
       repoCorruptFailure: a.repoCorruptFailure,
       rotateRetryAt: a.rotateRetryAt,
       rotationBlocked: a.rotationBlocked,
+      rotationFailure: a.rotationFailure,
       refuseCount: a.refuseCount,
       refusedSince: a.refusedSince,
       refuseRetryAt: a.refuseRetryAt,
@@ -2660,7 +3183,11 @@ export class MetalWarmPool {
     projectId: string,
     destDir: string,
   ): Promise<{ outcome: 'exported' | 'conflict' | 'empty'; detail?: string }> {
-    const bytes = await this.fetchExport(assigned.handle, assigned.runtimeToken, destDir)
+    const bytes = await this.fetchExport(assigned.handle, assigned.runtimeToken, destDir, {
+      // The last archive we wrote for this member is the only size we know
+      // before the export starts; a big one must not be killed at 60 s.
+      knownBytes: this.memberDataState(assigned, projectId).lastBytes,
+    })
     let outcome: 'exported' | 'conflict' | 'empty' = 'empty'
     let detail: string | undefined
     try {
@@ -2778,7 +3305,16 @@ export class MetalWarmPool {
     opts: { cause?: VmCause } = {},
   ): Promise<OpenResult> {
     ;({ env, bind } = this.ownMembersOnly(projectId, env, bind))
-    const r = await this.openOnce(projectId, env, bind, null, opts.cause)
+    let r: OpenResult | PrewarmedResult
+    try {
+      r = await this.openOnce(projectId, env, bind, null, opts.cause)
+    } catch (err) {
+      // This open's boot lost the key to a VM that was already running: the
+      // second VM is destroyed, so re-open and hand back the one that exists.
+      // Bounded — that VM is now in `assigned`, so the next pass returns it.
+      if (!(err instanceof DuplicateOpenError)) throw err
+      return this.open(projectId, env, bind, opts)
+    }
     // Joined a concurrent staged open that had nothing to boot: this caller
     // needs a running VM, so open again (now as the flight's owner).
     if (r.mode === 'prewarmed') return this.open(projectId, env, bind, opts)
@@ -2833,6 +3369,13 @@ export class MetalWarmPool {
       // rather than restoring a duplicate from the store (which a re-/assign
       // for a live project — e.g. a control-plane replica routing to the placed
       // host — would otherwise trigger).
+      //
+      // "Already live" includes a VM the durable live registry names but this
+      // process has not tracked: one that survived a restart, or an open that
+      // landed before adopt() recorded it. Adopt that entry rather than resume
+      // its (older) snapshot — restoring over a running VM starts a SECOND VM
+      // for the key and orphans the one holding the unsaved work (SHO-720).
+      await this.adoptFromLiveRegistry(projectId)
       const live = this.assigned.get(projectId)
       const liveT0 = performance.now()
       if (live) {
@@ -3047,7 +3590,17 @@ export class MetalWarmPool {
       )
       timer.add('boot', performance.now() - t0 - waited)
     }
-    return this.assignVm(projectId, env, bind, timer, vm, staged?.identity, cause)
+    // Hold the VM from the moment it leaves the pool (claim() splices it out of
+    // `available`) until it is recorded in `assigned`, not just across the
+    // `/pool/assign` call: in that whole window it belongs to no map, and the
+    // orphan GC reaps by path. Its drive was created when the warm VM booted,
+    // so the age gate cannot save it (SHO-701).
+    this.inFlight.set(vm.handle.id, vm.handle)
+    try {
+      return await this.assignVm(projectId, env, bind, timer, vm, staged?.identity, cause)
+    } finally {
+      this.inFlight.delete(vm.handle.id)
+    }
   }
 
   private resolveVmClass(projectId: string, env: Record<string, string>): VmClass {
@@ -3079,10 +3632,11 @@ export class MetalWarmPool {
     stagedIdentity: string | undefined,
     cause: VmCause,
   ): Promise<AssignedVm> {
-    // The claimed/booted VM is now off the pool and not yet in `assigned`. If
-    // the guest /pool/assign call fails or times out we must stop it, or its FC
-    // process leaks (tracked by no map). Guard the whole in-flight window.
-    this.inFlight.add(vm.handle.id)
+    // The caller holds this VM in `inFlight` for the whole assign (see
+    // `assign()`): it is off `available` and not yet in `assigned`, so the
+    // orphan GC must already have been told it is live. If the guest
+    // /pool/assign call fails or times out we must stop it, or its FC process
+    // leaks (tracked by no map).
     const guestAssignT0 = performance.now()
     try {
       const res = await fetch(`${vm.handle.agentUrl}/pool/assign`, {
@@ -3100,8 +3654,27 @@ export class MetalWarmPool {
       await this.mgr.stopVM(vm.handle).catch(() => {})
       throw err
     } finally {
-      this.inFlight.delete(vm.handle.id)
       timer.add('guest_assign', performance.now() - guestAssignT0)
+    }
+
+    // A key's VM is the first one it got, and this boot must not replace it.
+    //
+    // Singleflight serializes opens for one key, so the surviving window is the
+    // startup one: an /assign that began before adopt() recorded the key's live
+    // VM finishes booting afterwards — the v2.7.6 loss, where the fresh (older)
+    // VM overwrote the adopted entry and the port forward followed it, orphaning
+    // 33 minutes of never-saved work (SHO-720). Keep the VM that is there,
+    // destroy the one that just booted (it holds nothing), and let the caller
+    // re-open against the one that exists.
+    const existing = this.assigned.get(projectId)
+    if (existing && existing.handle.id !== vm.handle.id) {
+      metrics.inc(M.duplicateOpenRefused)
+      console.error(
+        `[pool] REFUSED a second VM for ${projectId}: ${existing.handle.id} (pid ${existing.handle.pid}) is already ` +
+          `assigned, this open booted ${vm.handle.id} — destroying the new one, keeping the VM that exists (SHO-720)`,
+      )
+      await this.mgr.stopVM(vm.handle).catch(() => {})
+      throw new DuplicateOpenError(projectId, existing.handle.id, vm.handle.id)
     }
 
     const now = Date.now()
@@ -3230,6 +3803,10 @@ export class MetalWarmPool {
         const d = await timer.time('hydrate_data', () => this.hydrateProjectData(projectId, vm.handle, env))
         if (d.hydrated) {
           a.dataParentEtag = d.parentEtag
+          // The archive we just hydrated IS this VM's coverage baseline: a VM
+          // adopted onto an old archive must not read as "never backed up", and
+          // one hydrated from a 20-day-old archive must (SHO-710).
+          if (d.lastModified) a.dataLastCoveredAt = d.lastModified
           this.writeLive(a)
         }
         // Not hydrated + no error = no durable archive exists yet. Nothing to
@@ -3359,7 +3936,7 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     env: Record<string, string>,
   ): Promise<{ hydrated: boolean; parentEtag?: string; lastModified?: number | null }> {
-    const ref = await this.sourceRef(projectId)
+    const ref = await this.sourceRef(projectId, publishedEnvironmentFromEnv(env))
     if (!ref) {
       console.log(`[pool] no durable backup for ${projectId} — cold start keeps template`)
       return { hydrated: false }
@@ -3374,8 +3951,13 @@ export class MetalWarmPool {
   /**
    * Describe the durable source backup without downloading it. A `protected`
    * seam so tests can supply a canned reference without touching S3.
+   *
+   * `environment` is set only for a published microVM: its source belongs to one
+   * published environment (SHO-737 §C), never to whichever environment published
+   * last.
    */
-  protected sourceRef(projectId: string): Promise<ArchiveRef | null> {
+  protected sourceRef(projectId: string, environment?: string | null): Promise<ArchiveRef | null> {
+    if (environment) return describePublishedSourceArchive(projectId, environment, this.cfg, PRESIGN_TTL_SEC)
     return describeWorkspaceArchive(projectId, this.cfg, PRESIGN_TTL_SEC)
   }
 
@@ -3520,8 +4102,16 @@ export class MetalWarmPool {
    * `protected` seam so tests can inject bytes (or null) without a live guest.
    * Returns null when the guest reports nothing to back up (204, empty project).
    */
-  protected async fetchExport(handle: FcVmHandle, token?: string, dir?: string): Promise<ArchiveBody | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+  protected async fetchExport(
+    handle: FcVmHandle,
+    token?: string,
+    dir?: string,
+    opts: { knownBytes?: number } = {},
+  ): Promise<ArchiveBody | null> {
+    const cacheKey = `source:${handle.id}:${dir ?? '.'}`
+    const knownBytes = opts.knownBytes ?? this.lastExportBytes.get(cacheKey)
+    const budget = exportDeadlineMs(this.cfg.hydrateTimeoutMs, knownBytes)
+    const dl = exportDeadline(budget)
     const mem = memProbe.begin('spool:source', handle.id)
     let bytes = 0
     try {
@@ -3545,6 +4135,7 @@ export class MetalWarmPool {
         this.cfg.exportSourceMaxBytes,
       )
       bytes = body ? archiveBodySize(body) : 0
+      if (bytes > 0) this.rememberExportBytes(cacheKey, bytes)
       return body
     } catch (err) {
       // A read that stopped early — deadline, or a body the guest is still
@@ -3720,6 +4311,7 @@ export class MetalWarmPool {
         // (and adopt-on-restart) keep passing the guard.
         a.backupParentEtag = outcome.etag ?? a.backupParentEtag
         a.workspaceOrigin = 'backup'
+        a.lastBackupAt = Date.now()
         this.writeLive(a)
         console.log(`[pool] saved source backup for ${a.projectId} (${archiveBodySize(bytes)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`)
         return 'written'
@@ -3822,6 +4414,7 @@ export class MetalWarmPool {
           a.handle,
           a.runtimeToken,
           `/app/workspace/${projectId}`,
+          { knownBytes: this.memberDataState(a, projectId).lastBytes },
         )
         if (!bytes) {
           console.warn(
@@ -3877,6 +4470,7 @@ export class MetalWarmPool {
       case 'promoted':
         state.sourceParentEtag = outcome.etag ?? state.sourceParentEtag
         state.sourceLinked = true
+        a.lastBackupAt = Date.now()
         this.writeLive(a)
         return { ok: true, outcome }
       case 'conflict':
@@ -4053,8 +4647,11 @@ export class MetalWarmPool {
     token?: string,
     knownTag?: string,
     dir?: string,
+    opts: { knownBytes?: number } = {},
   ): Promise<DataExportResult> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const cacheKey = `data:${handle.id}:${dir ?? '.'}`
+    const knownBytes = opts.knownBytes ?? this.lastExportBytes.get(cacheKey)
+    const dl = exportDeadline(exportDeadlineMs(this.cfg.hydrateTimeoutMs, knownBytes))
     const mem = memProbe.begin('spool:data', handle.id)
     let bytes = 0
     try {
@@ -4083,6 +4680,7 @@ export class MetalWarmPool {
       )
       bytes = body ? archiveBodySize(body) : 0
       if (!body) return null
+      if (bytes > 0) this.rememberExportBytes(cacheKey, bytes)
       return { body, tag: res.headers.get('etag') }
     } catch (err) {
       dl.abort(err)
@@ -4090,6 +4688,20 @@ export class MetalWarmPool {
     } finally {
       dl.dispose()
       memProbe.end(mem, bytes)
+    }
+  }
+
+  /**
+   * Remember an export's size as the deadline hint for the next one. Bounded:
+   * these are hints, and a long-lived host watching many VMs must not grow this
+   * forever (a plain FIFO trim is enough — nothing depends on the entry).
+   */
+  private rememberExportBytes(key: string, bytes: number): void {
+    this.lastExportBytes.set(key, bytes)
+    if (this.lastExportBytes.size <= 2000) return
+    for (const k of this.lastExportBytes.keys()) {
+      this.lastExportBytes.delete(k)
+      if (this.lastExportBytes.size <= 1000) break
     }
   }
 
@@ -4115,7 +4727,7 @@ export class MetalWarmPool {
     projectId: string,
     handle: FcVmHandle,
     env: Record<string, string>,
-  ): Promise<{ hydrated: boolean; parentEtag?: string }> {
+  ): Promise<{ hydrated: boolean; parentEtag?: string; lastModified?: number | null }> {
     const ref = await this.projectDataRef(projectId)
     if (!ref) {
       console.log(`[pool] no durable writable state for ${projectId} — using the source's database`)
@@ -4126,7 +4738,7 @@ export class MetalWarmPool {
       `[pool] hydrated writable state for ${projectId} ` +
         `(${ref.bytes} bytes, etag=${ref.etag ?? 'none'})`,
     )
-    return { hydrated: true, parentEtag: ref.etag ?? undefined }
+    return { hydrated: true, parentEtag: ref.etag ?? undefined, lastModified: ref.lastModified ?? null }
   }
 
   /** Describe the durable writable-state archive. `protected` for tests. */
@@ -4279,7 +4891,13 @@ export class MetalWarmPool {
   protected uploadRepoGuarded(
     projectId: string,
     bytes: RepoBody,
-    opts: { lineage: RepoLineage; preserveOnRefusal?: boolean; quarantine?: QuarantineBookkeeping },
+    opts: {
+      lineage: RepoLineage
+      preserveOnRefusal?: boolean
+      quarantine?: QuarantineBookkeeping
+      /** Defaults to the editing runtime's durable repo key (see `uploadRepoArchiveGuarded`). */
+      key?: string
+    },
   ): Promise<RepoWriteOutcome> {
     return uploadRepoArchiveGuarded(projectId, bytes, opts, this.cfg)
   }
@@ -4613,16 +5231,32 @@ export class MetalWarmPool {
   }
 
   /**
-   * Refuse to stop a VM whose current HEAD is not in the durable repo. The VM
-   * keeps running (on the old image if needed) and the next sweep retries —
-   * never a cold start over unsaved work.
+   * A stop was refused because the VM's work is not durable yet.
+   *
+   * `why` names the actual cause. It used to be hard-coded to "its current HEAD
+   * is not in the durable repo" for BOTH call sites, so a refusal raised by a
+   * failed writable-state backup printed `head=9f7294c15607
+   * exported=9f7294c15607` — a line that contradicts itself and sent people
+   * looking at git (QA, SHO-710). The one for the repo keeps the triple because
+   * that is what distinguishes the two repo refusal sites.
    */
-  private refuseUndurable(a: AssignedVm, action: string): void {
+  private refuseUndurable(a: AssignedVm, action: string, why: 'repo' | 'data' = 'repo'): void {
     metrics.inc(M.repoDurabilityRefused)
+    const head = a.repoHeadSha?.slice(0, 12) ?? 'unknown'
+    const exported = a.repoExportedHeadSha?.slice(0, 12) ?? 'none'
+    if (why === 'repo') {
+      console.error(
+        `[pool] REFUSED to ${action} ${a.projectId}: its current HEAD is not in the durable repo ` +
+          `(untrusted=${a.repoUntrustedReason ?? 'no'}, head=${head}, exported=${exported}). ` +
+          `Keeping it running; the next sweep retries.`,
+      )
+      return
+    }
     console.error(
-      `[pool] REFUSED to ${action} ${a.projectId}: its current HEAD is not in the durable repo ` +
-        `(untrusted=${a.repoUntrustedReason ?? 'no'}, head=${a.repoHeadSha?.slice(0, 12) ?? 'unknown'}, ` +
-        `exported=${a.repoExportedHeadSha?.slice(0, 12) ?? 'none'}). Keeping it running; the next sweep retries.`,
+      `[pool] REFUSED to ${action} ${a.projectId}: a final backup failed, so stopping it would drop ` +
+        `writes it still holds (HEAD ${head} IS in the durable repo — the backup that failed was ` +
+        `writable state: ${a.dataBackupFailure?.reason ?? a.dataSnapshotFailure?.code ?? 'unknown'}). ` +
+        `Keeping it running; the next sweep retries.`,
     )
   }
 
@@ -4656,11 +5290,16 @@ export class MetalWarmPool {
         if (!a.repoParentEtag && !a.repoLinked && (await this.promoteUnlinkedRepo(a, bytes, rootCommitAt))) {
           return 'written'
         }
+        // Create-only against a durable repo promotion would not supersede: route
+        // it into the SHO-442 heal instead of refusing on every attempt forever
+        // (see CREATE_ONLY_REPO_CONFLICT).
+        if (!a.repoParentEtag) this.distrustRepo(a, CREATE_ONLY_REPO_CONFLICT)
         metrics.inc(M.repoConflict)
         if (outcome.quarantineKey) a.repoQuarantineKey = outcome.quarantineKey
         console.error(
           `[pool] REFUSED to overwrite repo.git.tar.gz for ${a.projectId} — lineage ` +
-            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.`,
+            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.` +
+            (a.repoUntrustedReason ? ' Marked untrusted; the reconcile heal will re-attach it.' : ''),
         )
         return outcome.quarantineKey ? 'quarantined' : 'lost'
       case 'refused':
@@ -4677,6 +5316,111 @@ export class MetalWarmPool {
         return 'lost'
     }
     return 'lost'
+  }
+
+  /**
+   * Write the repo a PUBLISHED pod of `environment` restores:
+   * `<projectId>/published/<environment>/repo.git.tar.gz`, project-rooted and
+   * tagged `published/<subdomain>` (SHO-736 §B, keyed per environment by SHO-737
+   * §A).
+   *
+   * The guest's own `.git` cannot be used as-is. A metal runtime is a merged
+   * root — the project lives at `<root>/<projectId>/` and the one `.git` there is
+   * the MERGED ROOT repo — so a pod that restored it would find the app one
+   * directory deep (or, for a member detached from that repo, nothing at all).
+   * That is why a metal-edited publish used to fall back to a source archive
+   * nothing refreshed. So the guest builds a project-rooted single-commit repo of
+   * the project's tree at the published tag (`/pool/export-published-repo`) and
+   * this uploads it under the key the pod of THAT environment reads.
+   *
+   * The environment is not optional here: without it the write would land on the
+   * editing runtime's own durable repo and on every other environment's source.
+   *
+   * The commit it returns is the sha the publish stamps on the pod
+   * (`SHOGO_PUBLISHED_COMMIT_SHA`), so the pod can prove what it restored.
+   */
+  private async savePublishedSourceRepo(
+    a: AssignedVm,
+    projectId: string,
+    tag: string,
+    environment: string | null,
+  ): Promise<{ written: boolean; etag: string | null; sha: string | null; reason?: string }> {
+    if (!environment) {
+      return { written: false, etag: null, sha: null, reason: 'the publish named no environment' }
+    }
+    const key = publishedSourceRepoKey(projectId, environment)
+    const dir = a.projectId.startsWith('ws:') ? `/app/workspace/${projectId}` : undefined
+    let exported: { bytes: RepoBody; sha: string; dispose: () => void } | null
+    try {
+      exported = await this.fetchPublishedRepoExport(a.handle, a.runtimeToken, { dir, tag })
+    } catch (err: any) {
+      return { written: false, etag: null, sha: null, reason: err?.message ?? String(err) }
+    }
+    if (!exported) return { written: false, etag: null, sha: null, reason: 'the guest exported no published source' }
+    try {
+      // The published-source key is written by every publish of this environment,
+      // so the lineage is the object it replaces (or a create when there is none).
+      const current = await statRepoTarball(projectId, this.cfg, key).catch(() => null)
+      const outcome = await this.uploadRepoGuarded(projectId, exported.bytes, {
+        lineage: current?.etag ? { kind: 'descends', etag: current.etag } : { kind: 'create-only' },
+        key,
+      })
+      if (outcome.status === 'written' || outcome.status === 'created') {
+        console.log(
+          `[pool] wrote the published source repo for ${projectId}/${environment} at ${exported.sha.slice(0, 12)} ` +
+            `(${repoBodySize(exported.bytes)} bytes, ${outcome.status}, key=${key}, etag=${outcome.etag ?? 'none'})`,
+        )
+        return { written: true, etag: outcome.etag ?? null, sha: exported.sha }
+      }
+      return {
+        written: false,
+        etag: null,
+        sha: exported.sha,
+        reason: outcome.status === 'conflict' ? 'the published repo changed while it was written' : outcome.status,
+      }
+    } finally {
+      exported.dispose()
+    }
+  }
+
+  /**
+   * Ask the guest for the published pod's repo: its project tree as a
+   * project-rooted single-commit repo at `tag`. Null when the tree has nothing
+   * to commit (a brand-new project).
+   */
+  protected async fetchPublishedRepoExport(
+    handle: FcVmHandle,
+    token: string | undefined,
+    opts: { dir?: string; tag: string },
+  ): Promise<{ bytes: RepoBody; sha: string; dispose: () => void } | null> {
+    const res = await fetch(`${handle.agentUrl}/pool/export-published-repo`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ ...(opts.dir ? { dir: opts.dir } : {}), tag: opts.tag }),
+      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+    })
+    if (res.status === 204 || res.status === 404) return null
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new Error(`/pool/export-published-repo failed (${res.status}): ${text.slice(0, 300)}`)
+    }
+    const sha = (res.headers.get(PUBLISHED_SOURCE_SHA_HEADER) ?? '').trim()
+    const path = this.exportSpoolPath(handle.id, 'published-repo')
+    const dispose = () => rmSync(path, { force: true })
+    try {
+      await spoolResponse(res, path, REPO_MAX_BYTES)
+    } catch (err) {
+      dispose()
+      throw err
+    }
+    if (!sha) {
+      dispose()
+      throw new Error('/pool/export-published-repo returned no commit sha')
+    }
+    return { bytes: Bun.file(path), sha, dispose }
   }
 
   /**
@@ -4907,10 +5651,14 @@ export class MetalWarmPool {
         if (!a.repoParentEtag && !a.repoLinked && (await this.promoteUnlinkedManifest(a, manifest))) {
           return 'written'
         }
+        // See storeRepoBytes: a create-only VM against an existing durable repo is
+        // routed into the SHO-442 reconcile heal, not refused forever.
+        if (!a.repoParentEtag) this.distrustRepo(a, CREATE_ONLY_REPO_CONFLICT)
         metrics.inc(M.repoManifestConflict)
         console.error(
           `[pool] REFUSED to overwrite repo manifest for ${a.projectId} — lineage ` +
-            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.`,
+            `(etag=${a.repoParentEtag ?? 'none'}) does not match. Quarantined at ${outcome.quarantineKey}.` +
+            (a.repoUntrustedReason ? ' Marked untrusted; the reconcile heal will re-attach it.' : ''),
         )
         return outcome.quarantineKey ? 'quarantined' : 'lost'
       case 'refused':
@@ -5200,6 +5948,22 @@ export class MetalWarmPool {
   ): Promise<void> {
     let outcome: 'adopted' | 'busy' | 'failed' | 'abandoned' = 'failed'
     try {
+      // A background download gets ONE total deadline, not "however long the
+      // guest says it needs". Prod sat on `still downloading` for 40+ minutes
+      // with the only signal being a generic `The operation timed out.`, while
+      // the VM's repo stayed untrusted and (on a cold boot) the guest seeded a
+      // fresh repo over the project's history (SHO-720). Past the deadline the
+      // VM is handed back to the healing loop's backoff, which retries.
+      const deadlineMs = this.cfg.repoBackgroundDeadlineMs
+      if (deadlineMs > 0 && !(await settlesWithin(stage.download, deadlineMs))) {
+        // Nobody will read this download now; make sure its late failure is not
+        // an unhandled rejection when the guest finally gives up.
+        void stage.download.catch(() => {})
+        throw new Error(
+          `git history download stalled: still fetching ${stage.bundles} bundle(s) ` +
+            `${stage.describe}) after ${Math.round(deadlineMs / 1000)}s — giving up on this attempt`,
+        )
+      }
       await stage.download
       if (this.assigned.get(a.projectId) !== a) {
         outcome = 'abandoned'
@@ -5428,33 +6192,585 @@ export class MetalWarmPool {
   }
 
   /**
-   * Record a failed writable-state export on the VM, so a database nobody can
-   * snapshot is VISIBLE instead of being one 500 line among hundreds.
+   * Record a failed writable-state export on the VM, so a backup that is not
+   * landing is VISIBLE instead of being one 500 line among hundreds.
    *
-   * Only a named snapshot failure gets an entry, and only the first one of a
-   * streak raises the alert: a guest that keeps failing is retried on its
-   * backoff and every retry is already logged, but the fleet-wide signal (the
-   * gauge, the journal line naming the project and the SQLite message) fires
-   * once per streak. Otherwise a VM stuck for four days would page every ten
-   * minutes (SHO-541).
+   * EVERY reason gets an entry (SHO-710): the named snapshot code, a full disk,
+   * a spool that cannot be written, a timeout, a guest that stopped answering.
+   * Before this, only `sqlite_snapshot_failed` was recorded and a VM failing on
+   * `ENOSPC` for a week looked exactly like a VM that was fine.
+   *
+   * Logged (and counted) once per streak — a change of reason starts a new one,
+   * because "it is now also out of disk" is news. Otherwise a guest that keeps
+   * failing is retried on its backoff and every retry is already logged, while
+   * the fleet signal fires once (SHO-541: four days of failures must not page
+   * every ten minutes).
    */
   private noteDataExportError(a: AssignedVm, slot: DataSlot, err: any): void {
-    if (err?.code !== SQLITE_SNAPSHOT_FAILED) return
-    const message = String(err?.message ?? err).slice(0, 500)
-    const prev = a.dataSnapshotFailure
-    a.dataSnapshotFailure = {
-      code: SQLITE_SNAPSHOT_FAILED,
+    const { reason, message } = classifyDataBackupFailure(err)
+    const now = Date.now()
+    const prev = a.dataBackupFailure
+    const sameReason = prev?.reason === reason
+    const uncoveredSec = a.dataLastCoveredAt ? Math.round((now - a.dataLastCoveredAt) / 1000) : undefined
+
+    a.dataBackupFailure = {
+      reason,
       message,
-      since: prev?.since ?? Date.now(),
-      attempts: (prev?.attempts ?? 0) + 1,
+      since: sameReason ? (prev?.since ?? now) : now,
+      attempts: sameReason ? (prev?.attempts ?? 0) + 1 : 1,
+      ...(a.dataLastCoveredAt ? { lastCoveredAt: a.dataLastCoveredAt } : {}),
+      ...(a.dataHostCaptureAt ? { lastHostCaptureAt: a.dataHostCaptureAt } : {}),
+      ...(sameReason && prev?.lossyKeys ? { lossyKeys: prev.lossyKeys } : {}),
+    }
+    const snapshot = reason === SQLITE_SNAPSHOT_FAILED ? this.nextSnapshotFailure(a, message, now) : null
+    if (snapshot) a.dataSnapshotFailure = snapshot.failure
+
+    if (!sameReason) {
+      metrics.inc(M.dataBackupFailed, 1, { reason })
+      console.error(
+        `[pool] writable-state backup FAILING for ${slot.label} (${reason}): ${message}. ` +
+          (uncoveredSec === undefined
+            ? 'This slot has no covered archive recorded.'
+            : `Nothing has covered this slot for ${uncoveredSec}s.`),
+      )
+    }
+    if (snapshot && !snapshot.continued) {
+      metrics.inc(M.dataSnapshotFailed)
+      console.error(
+        `[pool] writable-state snapshot FAILED for ${slot.label} (${SQLITE_SNAPSHOT_FAILED}): ${message}. ` +
+          `Its database is not being backed up; the exports are retried with backoff.`,
+      )
     }
     this.writeLive(a)
-    if (prev) return
-    metrics.inc(M.dataSnapshotFailed)
-    console.error(
-      `[pool] writable-state snapshot FAILED for ${slot.label} (${SQLITE_SNAPSHOT_FAILED}): ${message}. ` +
-        `Its database is not being backed up; the exports are retried with backoff.`,
+  }
+
+  /**
+   * The SHO-541 field, kept as its own state because the rotation gate and the
+   * suspend refusal read exactly this condition. `continued` says whether this
+   * was a retry of the same streak, which decides the once-per-streak alert.
+   */
+  private nextSnapshotFailure(
+    a: AssignedVm,
+    message: string,
+    now: number,
+  ): { failure: DataSnapshotFailure; continued: boolean } {
+    const prev = a.dataSnapshotFailure
+    return {
+      failure: {
+        code: SQLITE_SNAPSHOT_FAILED,
+        message,
+        since: prev?.since ?? now,
+        attempts: (prev?.attempts ?? 0) + 1,
+      },
+      continued: !!prev,
+    }
+  }
+
+  /**
+   * One durable artifact for this VM is current again.
+   *
+   * Also ends the uncovered streak for that kind, INCLUDING its tick gate, so
+   * the next streak is reported as soon as it crosses the threshold instead of
+   * inheriting the previous streak's interval. `writeLive` is what makes the
+   * streak survive an agent restart (SHO-710).
+   */
+  private noteBackupCovered(a: AssignedVm, kind: BackupKind, at = Date.now()): void {
+    if (kind === 'data') {
+      a.dataLastCoveredAt = at
+      if (a.dataBackupFailure) a.dataBackupFailure = undefined
+    } else if (kind === 'home') {
+      a.homeLastCoveredAt = at
+    } else if (kind === 'member_data') {
+      a.dataLastUploadAt = at
+    }
+    if (a.backupUncovered?.[kind]) delete a.backupUncovered[kind]
+    this.writeLive(a)
+  }
+
+  /**
+   * A data slot's archive is current: written, or confirmed unchanged (304) /
+   * empty (204). The runtime's own database is `data`; a workspace member's is
+   * `member_data`, which is a separate coverage question — a workspace whose
+   * member database has not been written for a week is not a backed-up
+   * workspace even if the root one is fine.
+   */
+  private noteSlotCovered(a: AssignedVm, slot: DataSlot, at = Date.now()): void {
+    slot.state.lastUploadAt = at
+    this.noteBackupCovered(a, slot.dir ? 'member_data' : 'data', at)
+  }
+
+  /**
+   * When each durable artifact for this VM last held its state, or undefined
+   * when the kind does not apply to it (no repo, no durable home, not a
+   * workspace). Undefined must be distinguishable from "never": a project with
+   * no commits has no repo to back up, and ticking an alert for it forever is
+   * how a signal gets ignored.
+   */
+  private backupCoveredAt(a: AssignedVm, kind: BackupKind): number | undefined {
+    switch (kind) {
+      case 'data':
+        // Not every runtime HAS a `data` archive, and asking one that does not
+        // is a false alarm, not a missing signal:
+        //   - `ws:` runtimes keep their database per member, and
+        //     `saveProjectDataToStore` hands them straight to
+        //     `saveWorkspaceMemberDataToStore` (pool.ts, the `ws:` early return),
+        //     so they answer this question as `member_data` and never set
+        //     `dataLastCoveredAt` themselves.
+        //   - `published:` runtimes return false from `saveProjectDataToStore`
+        //     before any slot work; their user data is the published-data path.
+        // Without this, every workspace and every published site ticks
+        // `{kind="data"}` an hour after assign, every 10 min, on every host,
+        // forever — which pages the fleet and buries the four runtimes this
+        // card exists for.
+        if (a.projectId.startsWith('ws:') || publishedSourceId(a.projectId)) return undefined
+        return a.dataLastCoveredAt ?? a.assignedAt
+      case 'member_data': {
+        if (!a.projectId.startsWith('ws:')) return undefined
+        const own = ownMemberIds(a.projectId).filter((id) => (a.workspaceMemberIds ?? []).includes(id))
+        if (!own.length) return undefined
+        // Covered means EVERY member is: one member that cannot be backed up
+        // is not a backed-up workspace.
+        return Math.min(...own.map((id) => a.memberData?.[id]?.lastUploadAt ?? a.assignedAt))
+      }
+      case 'repo':
+        // No archive and no HEAD ever reported: nothing to back up yet.
+        if (!a.repoLastSavedAt && !a.repoParentEtag && !a.repoHeadSha) return undefined
+        return a.repoLastSavedAt ?? a.assignedAt
+      case 'home':
+        if (!homeStateEligible(a.publishedSubdomain) || a.homeExportUnsupported) return undefined
+        return a.homeLastCoveredAt ?? a.assignedAt
+    }
+  }
+
+  /** Best-known reason a kind is uncovered, for the alert's label. */
+  private backupUncoveredReason(a: AssignedVm, kind: BackupKind): BackupUncoveredReason {
+    switch (kind) {
+      case 'data':
+        if (a.dataBackupFailure) return a.dataBackupFailure.reason
+        if (a.dataSnapshotFailure) return 'sqlite_snapshot_failed'
+        if (a.dataExportUnsupported) return 'unsupported'
+        return 'unknown'
+      case 'member_data':
+        return a.dataBackupFailure?.reason ?? 'unknown'
+      case 'repo':
+        if (a.repoUntrustedReason) return 'untrusted'
+        return a.repoExportFailures ? 'export_failed' : 'unknown'
+      case 'home':
+        if (a.homeUntrustedReason) return 'untrusted'
+        return a.homeExportFailures ? 'export_failed' : 'unknown'
+    }
+  }
+
+  /**
+   * Publish how long each backup kind has been uncovered, and tick a COUNTER
+   * for the alert (SHO-710, QA scope note).
+   *
+   * Why a counter and not the obvious gauge: `metal.host.gauge` is the metric
+   * the durability gauges ride on, and SigNoz has NEVER received it —
+   * `metal_host_gauge` returns zero rows while `metal_host_counter` scans
+   * millions for the same window (#2470 measured the same on 2026-12-08). A
+   * gauge rule here would be born dead, which is how four workspaces went a
+   * full retention window with no backup and no alert. So:
+   *
+   *   - `metal_backup_uncovered_total{kind,reason}` ticks once per
+   *     `backupUncoveredTickMs` while a kind has been uncovered for longer than
+   *     `backupUncoveredAfterMs`. `increase(...[15m]) > 0` fires while it stays
+   *     uncovered and clears by itself within one tick of the backup landing —
+   *     coverage age, not a failure count, so transient 60 s timeouts do not
+   *     page.
+   *   - `metal_backup_uncovered_oldest_seconds{kind}` stays a gauge: it is the
+   *     number a human wants on `/metrics` and `/status`, and nothing alerts on
+   *     it.
+   */
+  private publishBackupCoverage(now: number): void {
+    const afterMs = this.cfg.backupUncoveredAfterMs
+    const tickMs = this.cfg.backupUncoveredTickMs
+    const oldestByKind = new Map<BackupKind, number>()
+    for (const a of this.assigned.values()) {
+      let dirty = false
+      for (const kind of BACKUP_KINDS) {
+        const coveredAt = this.backupCoveredAt(a, kind)
+        if (coveredAt === undefined) {
+          if (a.backupUncovered?.[kind]) {
+            delete a.backupUncovered[kind]
+            dirty = true
+          }
+          continue
+        }
+        const uncoveredMs = Math.max(0, now - coveredAt)
+        // The gauge is a human-facing number, so it reports every applicable
+        // kind from the moment it lapses — a 40-minute gap is worth seeing on a
+        // graph. Only the COUNTER TICK is threshold-gated, because that is what
+        // decides whether a person is woken up.
+        oldestByKind.set(kind, Math.max(oldestByKind.get(kind) ?? 0, Math.round(uncoveredMs / 1000)))
+        if (uncoveredMs < afterMs) {
+          // Below the threshold this is a normal export cycle, not an incident.
+          if (a.backupUncovered?.[kind]) {
+            delete a.backupUncovered[kind]
+            dirty = true
+          }
+          continue
+        }
+        a.backupUncovered ??= {}
+        const state = (a.backupUncovered[kind] ??= { firstSeenAt: now })
+        if (state.lastTickAt === undefined || now - state.lastTickAt >= tickMs) {
+          state.lastTickAt = now
+          dirty = true
+          metrics.inc(M.backupUncovered, 1, { kind, reason: this.backupUncoveredReason(a, kind) })
+        }
+      }
+      if (dirty) this.writeLive(a)
+    }
+    for (const kind of BACKUP_KINDS) {
+      metrics.gauge(M.backupUncoveredOldestSec, oldestByKind.get(kind) ?? 0, { kind })
+    }
+  }
+
+  /**
+   * What `/status` reports about coverage: the last time each applicable kind
+   * was written, and — when it is over the threshold — how long it has been
+   * uncovered and why. Per kind, because "the database is fine" is not "this
+   * workspace is backed up" (`92caf1cd`: data yes, home and repo no).
+   */
+  private backupCoverageReport(
+    a: AssignedVm,
+  ): Record<string, { coveredAt?: number; uncoveredMs?: number; reason?: BackupUncoveredReason }> | undefined {
+    const now = Date.now()
+    const out: Record<string, { coveredAt?: number; uncoveredMs?: number; reason?: BackupUncoveredReason }> = {}
+    for (const kind of BACKUP_KINDS) {
+      const coveredAt = this.backupCoveredAt(a, kind)
+      if (coveredAt === undefined) continue
+      const uncoveredMs = Math.max(0, now - coveredAt)
+      out[kind] = {
+        coveredAt,
+        ...(uncoveredMs >= this.cfg.backupUncoveredAfterMs
+          ? { uncoveredMs, reason: this.backupUncoveredReason(a, kind) }
+          : {}),
+      }
+    }
+    return Object.keys(out).length ? out : undefined
+  }
+
+  // --- host-side writable-state capture (SHO-710) --------------------------
+
+  /**
+   * Take a writable-state backup straight off a VM's disks.
+   *
+   * This is the recovery path for a guest whose own exporter cannot run — an
+   * old rootfs whose `snapshotSqlite` fails on a healthy database — and it is
+   * what breaks the rotation deadlock: the final backup a recycle needs can be
+   * taken by the host, so the VM can move onto guest code that works.
+   *
+   * Order, and why: freeze (or pause) → reflink clone → thaw → mount the CLONE
+   * → snapshot. The guest is down for the clone only, which on a reflink
+   * filesystem is a metadata operation; every expensive step (VACUUM, tar,
+   * upload) happens with the guest running. A host without reflink is skipped
+   * (`no_reflink`) rather than freezing the guest for a multi-GB copy.
+   *
+   * Nothing here writes the canonical archive for a damaged database. A clean
+   * capture goes through `uploadDataGuarded` like any other export (so lineage
+   * still protects it); a damaged one lands on `raw/` and `recovered/` side
+   * keys and leaves the durable archive alone.
+   *
+   * Both waits are bounded: `hostDataCaptureQuiesceMs` caps the frozen window (a
+   * `cp` that cannot finish in it is killed and reported `quiesce_timeout`
+   * rather than holding the guest frozen), and `hostDataCaptureTimeoutMs` caps
+   * the whole capture, whose expensive steps run with the guest serving.
+   *
+   * `keepQuiesced` is for the recycle path only, where the VM is destroyed
+   * immediately after: the guest stays frozen so nothing can be written between
+   * the captured point and `destroy()`. The caller MUST thaw if it does not
+   * destroy — see `recycleInner`.
+   */
+  async captureDataFromDisks(
+    a: AssignedVm,
+    opts: { reason: string; dryRun?: boolean; quiesce?: boolean; keepQuiesced?: boolean },
+  ): Promise<HostCaptureReport> {
+    const started = Date.now()
+    const scratch = mkdtempSync(join(this.cfg.runDir, 'capture-'))
+    // A dry run never destroys anything, so it must never hold the guest.
+    const keepQuiesced = !!opts.keepQuiesced && !opts.dryRun
+    const report: HostCaptureReport = {
+      runtimeKey: a.projectId,
+      ok: false,
+      dryRun: !!opts.dryRun,
+      quiesce: opts.quiesce === false ? 'stopped' : 'none',
+      reason: opts.reason,
+      targets: [],
+      durationMs: 0,
+    }
+    const drive = a.handle.workspaceDrive
+    if (!drive) {
+      // A VM with no workspace drive keeps its files on the rootfs, which is a
+      // dm device on some hosts and cannot be reflinked. The guest's own
+      // exporter is the only reader for those, and it is what failed here.
+      // Named stop condition, see the runbook (`no_workspace_drive`).
+      report.error = 'no_workspace_drive'
+      report.durationMs = Date.now() - started
+      disposeCapture(scratch)
+      return report
+    }
+
+    let clone: string | null = null
+    let holdQuiesce = false
+    const quiesced = opts.quiesce !== false
+    try {
+      if (quiesced) {
+        report.quiesce = await this.quiesceGuest(a)
+        if (report.quiesce === 'none') {
+          report.error = 'could not freeze or pause the guest'
+          return report
+        }
+      }
+      clone = join(scratch, 'workspace-ws.ext4')
+      const why = await reflinkClone(drive, clone, runCommandBounded(this.cfg.hostDataCaptureQuiesceMs))
+      if (why) {
+        report.error = why
+        return report
+      }
+      holdQuiesce = keepQuiesced
+    } finally {
+      // ALWAYS, except on the one path that destroys the VM next: a guest left
+      // frozen is an outage.
+      if (!holdQuiesce && quiesced && report.quiesce !== 'none' && report.quiesce !== 'stopped') {
+        await this.thawGuest(a, report.quiesce).catch((err: any) => {
+          console.error(`[pool] THAW FAILED for ${a.projectId} after a data capture: ${err?.message ?? err}`)
+        })
+      }
+    }
+    if (!clone) {
+      report.durationMs = Date.now() - started
+      disposeCapture(scratch)
+      return report
+    }
+
+    const targets = captureTargetsFor(a.projectId, a.workspaceMemberIds ?? [])
+    try {
+      const results = await withMount(
+        clone,
+        scratch,
+        { loop: true, readOnly: false },
+        (root) =>
+          captureWorkspaceRoot({
+            root: join(root, DRIVE_WORKSPACE_REL),
+            targets,
+            scratchDir: join(scratch, 'out'),
+            sqlite3: this.cfg.sqlite3Path || null,
+            dryRun: opts.dryRun,
+            timeoutMs: this.cfg.hostDataCaptureTimeoutMs,
+          }),
+      )
+      report.targets = results.map((r) => this.reportTarget(r))
+      report.ok = results.length > 0 && results.every((r) => r.ok)
+      if (opts.dryRun) {
+        report.ok = results.length > 0 && results.every((r) => r.integrity !== 'missing')
+        return { ...report, durationMs: Date.now() - started }
+      }
+      await this.uploadHostCapture(a, results, report)
+      // Only a capture that actually produced a durable archive may hold the
+      // guest quiesced for the caller's destroy.
+      if (keepQuiesced && report.ok && (report.quiesce === 'guest-freeze' || report.quiesce === 'firecracker-pause')) {
+        report.quiesceHeld = report.quiesce
+      }
+      return { ...report, durationMs: Date.now() - started }
+    } catch (err: any) {
+      report.error = String(err?.message ?? err).slice(0, 500)
+      return { ...report, durationMs: Date.now() - started }
+    } finally {
+      if (holdQuiesce && !report.quiesceHeld && quiesced && report.quiesce !== 'none' && report.quiesce !== 'stopped') {
+        // The capture failed after the clone: the VM is not going to be
+        // destroyed by us, so hand it back.
+        await this.thawGuest(a, report.quiesce).catch((err: any) => {
+          console.error(`[pool] THAW FAILED for ${a.projectId} after a failed data capture: ${err?.message ?? err}`)
+        })
+      }
+      disposeCapture(scratch)
+    }
+  }
+
+  /** Freeze the guest's filesystem if it supports it, else pause the VM. */
+  protected async quiesceGuest(a: AssignedVm): Promise<HostCaptureReport['quiesce']> {
+    try {
+      if ((await this.guestDriveOp(a, 'freeze')) === 'ok') return 'guest-freeze'
+    } catch (err: any) {
+      console.warn(`[pool] guest freeze for ${a.projectId} unsupported:`, err?.message ?? err)
+    }
+    try {
+      await new FcApi(a.handle.socketPath).pause()
+      return 'firecracker-pause'
+    } catch (err: any) {
+      console.warn(`[pool] pause for ${a.projectId} failed:`, err?.message ?? err)
+      return 'none'
+    }
+  }
+
+  protected async thawGuest(a: AssignedVm, how: HostCaptureReport['quiesce']): Promise<void> {
+    if (how === 'guest-freeze') {
+      await this.guestDriveOp(a, 'thaw')
+      return
+    }
+    if (how === 'firecracker-pause') await new FcApi(a.handle.socketPath).resume()
+  }
+
+  private reportTarget(r: CaptureTargetResult): HostCaptureReport['targets'][number] {
+    const rows = r.tables ? Object.values(r.tables).reduce((sum, n) => sum + Math.max(0, n), 0) : undefined
+    return {
+      storageId: r.storageId,
+      integrity: r.integrity,
+      bytes: r.bytes,
+      ...(r.tables ? { tables: r.tables, rows } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    }
+  }
+
+  /**
+   * Put what the capture produced where it belongs.
+   *
+   * A clean archive is uploaded under the slot's own lineage, exactly like a
+   * guest export, so the anti-clobber guard still applies. A damaged database
+   * goes to `raw/` (and `recovered/` when `.recover` ran) and is reported as
+   * `data_recovered_lossy`: the VM's state is durable again, but not through
+   * the canonical key, so a person chooses the copy to restore from.
+   */
+  private async uploadHostCapture(
+    a: AssignedVm,
+    results: CaptureTargetResult[],
+    report: HostCaptureReport,
+  ): Promise<void> {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    let covered = 0
+    for (const r of results) {
+      const target = report.targets.find((t) => t.storageId === r.storageId)
+      const state = target ? this.dataStateFor(a, r.storageId) : null
+      try {
+        if (r.archive && r.integrity === 'ok') {
+          const body = Bun.file(r.archive) as unknown as ArchiveBody
+          const outcome = await this.uploadDataGuarded(r.storageId, body, {
+            lineage: this.dataLineageFor(state as MemberDataState),
+            preserveOnRefusal: false,
+          })
+          if (outcome.status === 'written' || outcome.status === 'created') {
+            if (state) {
+              state.parentEtag = outcome.etag ?? state.parentEtag
+              state.untrustedReason = undefined
+              state.lastUploadAt = Date.now()
+              state.lastBytes = r.bytes
+            }
+            covered++
+            if (target) target.canonicalKey = r.archive && `${r.storageId}/project-data.tar.gz`
+          } else if (target) {
+            target.error = `canonical upload ${outcome.status}`
+          }
+        } else {
+          const keys: string[] = []
+          if (r.rawArchive) {
+            const key = await uploadProjectDataSideCopy(r.storageId, 'raw', Bun.file(r.rawArchive), this.cfg, stamp)
+            if (key) keys.push(key)
+            if (target) target.rawKey = key ?? undefined
+          }
+          if (r.recoveredArchive) {
+            const key = await uploadProjectDataSideCopy(
+              r.storageId,
+              'recovered',
+              Bun.file(r.recoveredArchive),
+              this.cfg,
+              stamp,
+            )
+            if (key) keys.push(key)
+            if (target) target.recoveredKey = key ?? undefined
+          }
+          if (keys.length) this.noteLossyCapture(a, r, keys)
+          else if (target) target.error = target.error ?? 'side copy not configured'
+        }
+      } catch (err: any) {
+        if (target) target.error = String(err?.message ?? err).slice(0, 300)
+        this.noteDataExportError(a, this.memberDataSlot(a, r.storageId), err)
+      }
+    }
+    a.dataHostCaptureAt = Date.now()
+    a.dataHostCaptureRetryAt = undefined
+    if (covered) {
+      a.dataLastCoveredAt = Date.now()
+      if (a.dataBackupFailure?.reason === SQLITE_SNAPSHOT_FAILED) a.dataBackupFailure = undefined
+      if (a.dataSnapshotFailure) a.dataSnapshotFailure = undefined
+      metrics.inc(M.hostDataCapture, 1, { outcome: 'canonical' })
+    } else {
+      metrics.inc(M.hostDataCapture, 1, { outcome: 'lossy' })
+    }
+    report.ok = covered > 0
+    report.lossy = covered === 0
+    this.writeLive(a)
+    console.warn(
+      `[pool] host data capture for ${a.projectId} (${report.reason}): ` +
+        report.targets
+          .map(
+            (t) =>
+              `${t.storageId}=${t.integrity}` +
+              (t.rows !== undefined ? `/${t.rows} rows` : '') +
+              (t.rawKey ? ` raw=${t.rawKey}` : '') +
+              (t.recoveredKey ? ` recovered=${t.recoveredKey}` : '') +
+              (t.error ? ` (${t.error})` : ''),
+          )
+          .join(', '),
     )
+  }
+
+  /** Per-member lineage state, or the VM's own when it is a single project. */
+  private dataStateFor(a: AssignedVm, storageId: string): MemberDataState {
+    if (!a.projectId.startsWith('ws:')) {
+      return {
+        parentEtag: a.dataParentEtag,
+        untrustedReason: a.dataUntrustedReason,
+        lastUploadAt: a.dataLastUploadAt,
+        lastBytes: a.dataLastBytes,
+        lastDailyCopyDate: a.dataLastDailyCopyDate,
+      }
+    }
+    return this.memberDataState(a, storageId)
+  }
+
+  /** Record that only a lossy copy exists, so the alert names the keys. */
+  private noteLossyCapture(a: AssignedVm, r: CaptureTargetResult, keys: string[]): void {
+    a.dataBackupFailure = {
+      reason: SQLITE_SNAPSHOT_FAILED,
+      message: `host capture could not read the database (${r.integrity})${
+        r.error ? `: ${r.error}` : ''
+      }; ${keys.length} lossy cop${keys.length === 1 ? 'y' : 'ies'} written`,
+      since: a.dataBackupFailure?.since ?? Date.now(),
+      attempts: (a.dataBackupFailure?.attempts ?? 0) + 1,
+      ...(a.dataLastCoveredAt ? { lastCoveredAt: a.dataLastCoveredAt } : {}),
+      lastHostCaptureAt: Date.now(),
+      lossyKeys: keys,
+    }
+    metrics.inc(M.dataBackupFailed, 1, { reason: 'data_recovered_lossy' })
+  }
+
+  /**
+   * The periodic sweep for a VM whose own exporter has been failing long
+   * enough that the host should take over (SHO-710). Rate-limited per VM so a
+   * permanently broken guest costs one capture per `hostDataCaptureMinIntervalMs`.
+   */
+  private async maybeHostCapture(a: AssignedVm, now: number): Promise<void> {
+    if (!this.cfg.hostDataCaptureEnabled) return
+    if (!a.dataBackupFailure) return
+    if (now - a.dataBackupFailure.since < this.cfg.hostDataCaptureAfterMs) return
+    if (a.dataHostCaptureRetryAt && now < a.dataHostCaptureRetryAt) return
+    if (a.dataHostCaptureAt && now - a.dataHostCaptureAt < this.cfg.hostDataCaptureMinIntervalMs) return
+    if (this.openFlight.has(a.projectId) || this.suspendFlight.has(a.projectId) || this.recycleFlight.has(a.projectId)) return
+
+    a.dataHostCaptureRetryAt = now + this.cfg.hostDataCaptureRetryMs
+    this.writeLive(a)
+    const report = await this.captureDataFromDisks(a, { reason: 'periodic' }).catch((err: any) => {
+      console.error(`[pool] host data capture for ${a.projectId} threw:`, err?.message ?? err)
+      return null
+    })
+    if (!report?.ok) {
+      metrics.inc(M.hostDataCapture, 1, { outcome: 'failed' })
+      console.error(
+        `[pool] host data capture for ${a.projectId} did not produce a durable archive:` +
+          ` ${report?.error ?? 'no targets'}${report?.error === 'no_reflink' ? ' (skipped)' : ''}`,
+      )
+    }
   }
 
   /**
@@ -5503,6 +6819,11 @@ export class MetalWarmPool {
       }
       if (a.dataExportUnsupported) break
     }
+    // Covered means EVERY member of this runtime is: a workspace with one
+    // member that cannot be backed up is not a backed-up workspace. That is
+    // `member_data` coverage, which is a different question from the runtime's
+    // own database (`data`) — and the one this method answers.
+    if (!firstError) this.noteBackupCovered(a, 'member_data')
     if (firstError) throw firstError
     return wrote
   }
@@ -5569,13 +6890,17 @@ export class MetalWarmPool {
     const known = this.dataTags.get(slot.flightKey)
     let exported: DataExportResult
     try {
-      exported = await this.fetchDataExport(a.handle, a.runtimeToken, known, slot.dir)
+      exported = await this.fetchDataExport(a.handle, a.runtimeToken, known, slot.dir, {
+        knownBytes: a.dataLastBytes,
+      })
     } catch (err: any) {
       this.noteDataExportError(a, slot, err)
       throw err
     }
     if (exported === 'unchanged') {
       metrics.inc(M.dataUnchanged)
+      // A 304 is a covered backup: the archive already holds this state.
+      this.noteSlotCovered(a, slot, now)
       return false
     }
     if (exported === 'unsupported') {
@@ -5589,7 +6914,11 @@ export class MetalWarmPool {
       }
       return false
     }
-    if (!exported) return false
+    if (!exported) {
+      // 204: nothing writable to persist, which is a covered state too.
+      this.noteSlotCovered(a, slot, now)
+      return false
+    }
     const { body, tag } = exported
     // A snapshot arrived, so whatever the last failure was, it is over. Cleared
     // before the upload, not after: the guest producing a snapshot is the fact
@@ -5608,6 +6937,12 @@ export class MetalWarmPool {
         lineage,
         preserveOnRefusal: opts.final === true,
       })
+    } catch (err: any) {
+      // The archive was produced and the STORE failed it. That is a backup
+      // failure like any other and used to propagate as a bare throw with no
+      // state on the VM (SHO-710).
+      this.noteDataExportError(a, slot, Object.assign(err, { code: err?.code ?? 'upload_failed' }))
+      throw err
     } finally {
       // In a finally, not after the upload: a throw from the restore point or the
       // PUT used to strand a multi-GiB temp file until the agent restarted.
@@ -5635,6 +6970,7 @@ export class MetalWarmPool {
           `[pool] saved writable state for ${slot.label} ` +
             `(${archiveBodySize(body)} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
         )
+        this.noteSlotCovered(a, slot, now)
         return true
       }
       case 'conflict': {
@@ -5670,6 +7006,10 @@ export class MetalWarmPool {
       }
       case 'too-large':
         metrics.inc(M.dataTooLarge)
+        this.noteDataExportError(a, slot, {
+          code: 'export_too_large',
+          message: `writable state is ${outcome.bytes} bytes, over the ${outcome.limit}-byte durability limit`,
+        })
         console.error(
           `[pool] writable state for ${slot.label} is ${outcome.bytes} bytes, over the ` +
             `${outcome.limit}-byte durability limit — NOT persisted. This project's data is ` +
@@ -5854,6 +7194,10 @@ export class MetalWarmPool {
             err?.message ?? err,
           )
         }
+        // The guest cannot get the backup out, so the host takes it off the
+        // disks — but only once the failure has lasted long enough to call it a
+        // condition rather than a blip (SHO-710).
+        await this.maybeHostCapture(a, now)
       }
     }
     return n
@@ -5897,17 +7241,31 @@ export class MetalWarmPool {
    * Write `projectId`'s source backup now, from every running runtime on this
    * host that holds it, and say whether each write landed.
    *
-   * A published microVM boots from `{projectId}/project-src.tar.gz`, which is
-   * otherwise only written at suspend (or by the periodic pass), so a publish
-   * made while the editing runtime was up served the code of its last suspend.
-   * The publish calls this before it boots the published VM.
+   * A published pod boots from the project's own `{projectId}/project-src.tar.gz`
+   * AND `{projectId}/repo.git.tar.gz`, which are otherwise only written at
+   * suspend (or by the periodic pass), so a publish made while the editing
+   * runtime was up served the code of its last suspend. The publish calls this
+   * before it rolls the revision, and refuses to roll when a write it needs did
+   * not land (SHO-736 §A).
+   *
+   * `repos` is the repo half: the file that a published pod restores as source.
+   * It is written from a project-rooted snapshot of the project's tree (see
+   * `savePublishedSourceRepo`) because the guest's own `.git` is the merged-root
+   * repo, which a published pod cannot use.
    */
-  async backupSourceNow(projectId: string): Promise<{
+  async backupSourceNow(
+    projectId: string,
+    opts: { publishedTag?: string; environment?: string } = {},
+  ): Promise<{
     saved: string[]
     failed: Array<{ runtimeKey: string; reason: string }>
+    repos: Array<{ runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }>
   }> {
     const saved: string[] = []
     const failed: Array<{ runtimeKey: string; reason: string }> = []
+    const repos: Array<{ runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }> = []
+    const tag = opts.publishedTag ?? ''
+    const environment = opts.environment ?? null
     for (const runtimeKey of await this.memberHolders(projectId)) {
       if (publishedSourceId(runtimeKey)) continue
       if (this.suspendFlight.has(runtimeKey) || this.recycleFlight.has(runtimeKey)) {
@@ -5930,13 +7288,55 @@ export class MetalWarmPool {
             continue
           }
         }
+        // The repo a published pod restores. A plain (non-workspace) runtime's
+        // own `.git` IS the project root, so its durable repo is already the right
+        // shape and `saveRepoToStore` writes it under the key the pod reads.
+        const repo = runtimeKey.startsWith('ws:')
+          ? await this.savePublishedSourceRepo(a, projectId, tag, environment)
+          : await this.saveProjectRootedRepo(a, environment)
+        repos.push({ runtimeKey, ...repo })
         a.lastPeriodicSourceBackupAt = Date.now()
         saved.push(runtimeKey)
       } catch (err: any) {
         failed.push({ runtimeKey, reason: err?.message ?? String(err) })
       }
     }
-    return { saved, failed }
+    return { saved, failed, repos }
+  }
+
+  /**
+   * A non-workspace runtime's `.git` is the project root, so the durable repo it
+   * already writes is what a published pod restores — no rebuild needed. This
+   * just reports whether that write landed, with the sha it wrote, and copies it
+   * into the publishing environment's prefix (SHO-737 §A) so that prefix — not
+   * the editing runtime's own repo — is what that environment's pod boots.
+   */
+  private async saveProjectRootedRepo(
+    a: AssignedVm,
+    environment: string | null,
+  ): Promise<{ written: boolean; etag: string | null; sha: string | null; reason?: string }> {
+    const wrote = await this.saveRepoToStore(a)
+    // `false` also means "unchanged": the durable repo already holds this HEAD,
+    // which is just as good a source for the pod as a fresh write.
+    const sha = a.repoExportedHeadSha ?? a.repoHeadSha ?? null
+    const current = sha != null && a.repoExportedHeadSha === a.repoHeadSha
+    if (!wrote && !current) {
+      return { written: false, etag: a.repoParentEtag ?? null, sha, reason: 'the durable repo does not hold this HEAD' }
+    }
+    if (!environment) {
+      return { written: false, etag: null, sha, reason: 'the publish named no environment' }
+    }
+    try {
+      await this.copyRepoToKey(repoArchiveKey(a.projectId), publishedSourceRepoKey(a.projectId, environment))
+    } catch (err: any) {
+      return { written: false, etag: null, sha, reason: err?.message ?? String(err) }
+    }
+    return { written: true, etag: a.repoParentEtag ?? null, sha }
+  }
+
+  /** Server-side copy of one repo archive; a `protected` seam so tests can watch it. */
+  protected copyRepoToKey(fromKey: string, toKey: string): Promise<void> {
+    return copyRepoArchive(fromKey, toKey, this.cfg)
   }
 
   /** Exponential backoff for a failing guest, capped at 30 minutes. */
@@ -6014,7 +7414,13 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     token?: string,
     knownTag?: string,
-  ): Promise<{ body: ArchiveBody; tag: string | null } | 'unchanged' | 'unsupported' | 'too-large' | null> {
+  ): Promise<
+    | { body: ArchiveBody; tag: string | null }
+    | { tooLarge: HomeExportTooLarge }
+    | 'unchanged'
+    | 'unsupported'
+    | null
+  > {
     const mem = memProbe.begin('spool:home', handle.id)
     let bytes = 0
     try {
@@ -6029,7 +7435,7 @@ export class MetalWarmPool {
       if (res.status === 304) return 'unchanged'
       if (res.status === 204) return null
       if (res.status === 404) return 'unsupported'
-      if (res.status === 413) return 'too-large'
+      if (res.status === 413) return { tooLarge: await readHomeTooLarge(res) }
       if (!res.ok) throw new Error(`/pool/export-home failed (${res.status}): ${await res.text()}`)
       memProbe.held(mem, Number(res.headers.get('content-length')) || 0)
       const body = await this.spoolExport(res, handle, 'home', `home ${handle.id}`)
@@ -6076,7 +7482,10 @@ export class MetalWarmPool {
 
     const exported = await this.fetchHomeExport(a.handle, a.runtimeToken, this.homeTags.get(a.projectId))
     if (exported === 'unchanged') {
+      // A 304 is coverage, like the writable-state export's: an idle home that
+      // has not changed is still in the durable archive.
       metrics.inc(M.homeUnchanged)
+      this.noteBackupCovered(a, 'home')
       return false
     }
     if (exported === 'unsupported') {
@@ -6085,15 +7494,29 @@ export class MetalWarmPool {
       console.log(`[pool] guest for ${a.projectId} does not persist its home directory (no endpoint or no key)`)
       return false
     }
-    if (exported === 'too-large') {
+    if (exported && typeof exported === 'object' && 'tooLarge' in exported) {
+      // Name the ceiling and the numbers. The rotation abort used to say only
+      // "home directory is over the guest's export limit", which is true of all
+      // three ceilings and could not be acted on (SHO-711).
+      const over = exported.tooLarge
+      const where =
+        `${over.code}` +
+        (over.bytes !== undefined ? ` (${over.bytes} bytes)` : '') +
+        (over.limit !== undefined ? ` over the ${over.limit}-byte limit` : '')
       metrics.inc(M.homeTooLarge)
-      console.error(`[pool] home directory for ${a.projectId} is over the guest's limit — NOT persisted`)
+      console.error(`[pool] home directory for ${a.projectId} is ${where} — NOT persisted`)
       // A final export that did not persist fails the step: the cold boot would
       // hydrate an older home than the one this VM holds (SHO-584).
-      if (opts.final) throw new Error("home directory is over the guest's export limit")
+      if (opts.final) throw new Error(`home directory is over the guest's export limit (${where})`)
       return false
     }
-    if (!exported) return false
+    if (!exported) {
+      // 204: nothing in the home to persist, which is a covered state too —
+      // otherwise every VM that has never had credentials would read as an
+      // uncovered home an hour after it was assigned.
+      this.noteBackupCovered(a, 'home')
+      return false
+    }
 
     let outcome
     try {
@@ -6111,6 +7534,7 @@ export class MetalWarmPool {
       case 'written':
         a.homeParentEtag = outcome.etag ?? a.homeParentEtag
         a.homeUntrustedReason = undefined
+        this.noteBackupCovered(a, 'home')
         this.writeLive(a)
         if (exported.tag) this.homeTags.set(a.projectId, exported.tag)
         metrics.inc(opts.final ? M.homeUploadFinal : M.homeUploadPeriodic)
@@ -6297,7 +7721,7 @@ export class MetalWarmPool {
       // backups are the only copy. If any of them failed, stopping would drop
       // the work — refuse instead of "skipping the durable push".
       if (!untouchedPrewarm && finalBackupFailed && this.bootSnapshotIsStale(a)) {
-        this.refuseUndurable(a, 'suspend (stale rootfs, a final backup failed)')
+        this.refuseUndurable(a, 'suspend (stale rootfs, a final backup failed)', 'data')
         throw new RepoNotDurableError(
           `refusing to suspend ${a.projectId}: a final backup failed and its snapshot is from a superseded rootfs`,
         )
@@ -6336,6 +7760,11 @@ export class MetalWarmPool {
         workspaceOrigin: a.workspaceOrigin,
         suspendReason: opts.reason,
         durableBackupIncomplete: finalBackupFailed || undefined,
+        // A mark carried in from a refused retire survives ONLY while the final
+        // backups still fail: this suspend's full backup succeeding is exactly
+        // what clears it, so the snapshot can be evicted normally afterwards
+        // (SHO-720, path 2).
+        holdsUndurableWork: markAfterSuspend(a.holdsUndurableWork, finalBackupFailed),
       }
       const untrustedSource = this.sourceUntrustedReason(a)
 
@@ -6484,6 +7913,8 @@ export class MetalWarmPool {
    */
   async suspendOrRetire(projectId: string, opts: { reason?: SuspendReason } = {}): Promise<SuspendOutcome> {
     const a = this.assigned.get(projectId)
+    /** The step that refused the retire, when we fell back to a plain suspend. */
+    let fallbackFromRefusedRetire: RecycleStep | undefined
     if (a && this.rootfsGeneration(this.bootRootfsIdentity(a), a.handle.vmClass) === 'stale') {
       const r = await this.recycle(projectId, { reason: 'stale-rootfs' })
       if (!r.aborted) {
@@ -6492,9 +7923,15 @@ export class MetalWarmPool {
         return { kind: 'retired' }
       }
       console.warn(`[pool] retiring ${projectId} aborted (${JSON.stringify(r.steps.at(-1))}) — suspending instead`)
+      // The retire refused because the work is not durable, so this snapshot may
+      // become the ONLY copy of it. Mark it (persisted with the index) so nothing
+      // evicts it and an open resumes it on its own rootfs instead of throwing it
+      // away for fresh guest code (SHO-720, path 2).
+      fallbackFromRefusedRetire = r.steps.at(-1)
     }
     try {
       const s = await this.suspend(projectId, opts)
+      if (fallbackFromRefusedRetire) this.markHoldsUndurableWork(projectId, fallbackFromRefusedRetire)
       return { kind: 'suspended', s, staged: this.stagedSuspended.get(projectId) === s }
     } catch (err) {
       // A refused stop is an answer, not an error: the VM keeps running and the
@@ -6674,6 +8111,7 @@ export class MetalWarmPool {
       workspaceOrigin: s.workspaceOrigin,
       durablePending: s.durablePending,
       suspendReason: s.suspendReason,
+      holdsUndurableWork: s.holdsUndurableWork,
       v: 1,
     }
     index.put(e)
@@ -6696,6 +8134,69 @@ export class MetalWarmPool {
    */
   private localSnapshotIsStale(s: SuspendedVm): boolean {
     return !!s.rootfsIdentity && s.rootfsIdentity !== this.classRootfsIdentity(s.snapshot.vmClass ?? 'standard')
+  }
+
+  /**
+   * Where this host can still boot the image `identity` from, or null.
+   *
+   * A snapshot that holds non-durable work can only be resumed on the image it
+   * was frozen against, and a rebuild renames the outgoing image to
+   * `<base>.prev` (see self-update) — one generation back is what we can honour.
+   * The image GC keeps that file while a marked snapshot references it, so this
+   * is the path a path-2 resume uses (SHO-720).
+   */
+  private rootfsPathForIdentity(identity: string | undefined, vmClass: VmClass): string | null {
+    if (!identity) return null
+    const base = classConfig(this.cfg, vmClass).baseRootfs
+    if (identity === this.classRootfsIdentity(vmClass)) return base
+    const staged = this.stagedRootfs(vmClass)
+    if (staged && staged.identity === identity) return staged.path
+    const prev = prevRootfsPath(base)
+    if (existsSync(prev) && computeRootfsIdentity(this.cfg, prev) === identity) return prev
+    return null
+  }
+
+  /**
+   * Is `rootfsPath` the image some snapshot that holds non-durable work can only
+   * be resumed on? Registered with the image GC (`setPrevRootfsKeepGuard`), so
+   * the previous generation is not deleted out from under that snapshot.
+   */
+  rootfsReferencedByMarkedSnapshot(rootfsPath: string): boolean {
+    const identity = computeRootfsIdentity(this.cfg, rootfsPath)
+    if (identity === 'unknown') return false
+    for (const s of [...this.suspended.values(), ...this.stagedSuspended.values()]) {
+      if (s.holdsUndurableWork && s.rootfsIdentity === identity) return true
+    }
+    return false
+  }
+
+  /**
+   * Mark a just-suspended snapshot as the only copy of work that never reached
+   * durable storage. Persisted with the cache index, so the protection survives
+   * an agent restart, and read back everywhere that could throw it away.
+   */
+  private markHoldsUndurableWork(projectId: string, step: RecycleStep | undefined): void {
+    const mark = {
+      step: step?.step ?? 'unknown',
+      reason: step?.detail ?? 'retire aborted: the work is not durable',
+      since: Date.now(),
+    }
+    const s = this.suspended.get(projectId)
+    if (s) {
+      s.holdsUndurableWork = mark
+      this.writeIndex(s)
+    }
+    const staged = this.stagedSuspended.get(projectId)
+    if (staged) {
+      staged.holdsUndurableWork = mark
+      this.writeIndex(staged, this.stagedIndex)
+    }
+    if (!s && !staged) return
+    metrics.inc(M.undurableSnapshotMarked)
+    console.warn(
+      `[pool] snapshot of ${projectId} marked as the only copy of non-durable work (${mark.step}: ${mark.reason}) — ` +
+        `it will be resumed on its own rootfs and never evicted until a full backup succeeds (SHO-720)`,
+    )
   }
 
   /**
@@ -6808,7 +8309,10 @@ export class MetalWarmPool {
       } else if (d.kind === 'data') {
         try {
           const r = await this.hydrateProjectData(a.projectId, a.handle, env)
-          if (r.hydrated) a.dataParentEtag = r.parentEtag
+          if (r.hydrated) {
+            a.dataParentEtag = r.parentEtag
+            if (r.lastModified) a.dataLastCoveredAt = r.lastModified
+          }
         } catch (err: any) {
           this.distrustData(a, `writable-state re-hydrate failed at resume (${err?.message ?? err})`)
           console.error(`[pool] writable-state re-hydrate failed for ${a.projectId} at resume:`, err?.message ?? err)
@@ -6868,13 +8372,52 @@ export class MetalWarmPool {
     // so drop it — reclaiming NVMe — and fall through to the durable pull (also
     // identity-gated) / cold boot, which brings the project up on new guest code.
     if (s && this.localSnapshotIsStale(s)) {
-      console.log(
-        `[pool] local snapshot for ${projectId} is stale (rootfs ${s.rootfsIdentity} != ` +
-          `${this.classRootfsIdentity(s.snapshot.vmClass ?? 'standard')}) — evicting and cold-booting for fresh guest code`,
-      )
-      this.lastStaleReason.set(projectId, 'rootfs')
-      await this.evictLocal(projectId)
-      s = undefined
+      const vmClass = s.snapshot.vmClass ?? 'standard'
+      // A snapshot that holds the only copy of unsaved work is never thrown away
+      // for fresh guest code. Resume it on the image it was taken on instead
+      // (the self-update path parks the outgoing generation at `<base>.prev`,
+      // and the image GC keeps that file while this mark exists) — then its own
+      // backups can drain the work out, and only then does the mark clear and
+      // normal stale-rootfs eviction apply again (SHO-720, path 2).
+      const keptRootfs = s.holdsUndurableWork ? this.rootfsPathForIdentity(s.rootfsIdentity, vmClass) : null
+      if (keptRootfs) {
+        metrics.inc(M.undurableSnapshotResumedOldRootfs)
+        console.warn(
+          `[pool] resuming ${projectId} on its OLD rootfs (${s.rootfsIdentity}) instead of evicting the snapshot — ` +
+            `it is the only copy of work that never reached durable storage (${s.holdsUndurableWork!.reason})`,
+        )
+        s.snapshot.rootfs = keptRootfs
+        // The old generation's stack cache moved with its image when the new one
+        // was activated (`<live>.prev` and its cache are parked together), so a
+        // resume that keeps the old rootfs must point at the old cache or the
+        // guest comes back with the new generation's dependencies under the old
+        // userspace.
+        const baseRootfs = classConfig(this.cfg, vmClass).baseRootfs
+        const prevCache = stackCachePathFor(keptRootfs)
+        if (keptRootfs === prevRootfsPath(baseRootfs) && existsSync(prevCache) && s.snapshot.stackCache) {
+          s.snapshot.stackCache = prevCache
+        }
+      } else if (s.holdsUndurableWork) {
+        // The image it needs is gone from this host, so it cannot be resumed —
+        // but it is NOT deleted: the marker (and the entry) stay, the files stay,
+        // and an operator can still harvest the work. Cold-boot from durable
+        // storage, which holds strictly older state (SHO-720).
+        metrics.inc(M.undurableSnapshotUnresumable)
+        console.error(
+          `[pool] KEEPING the local snapshot of ${projectId}: it holds work that never reached durable storage ` +
+            `(${s.holdsUndurableWork.reason}) and its rootfs ${s.rootfsIdentity} is no longer on this host, so it ` +
+            `cannot be resumed here. Cold-booting from durable state; the snapshot is untouched.`,
+        )
+        return null
+      } else {
+        console.log(
+          `[pool] local snapshot for ${projectId} is stale (rootfs ${s.rootfsIdentity} != ` +
+            `${this.classRootfsIdentity(vmClass)}) — evicting and cold-booting for fresh guest code`,
+        )
+        this.lastStaleReason.set(projectId, 'rootfs')
+        await this.evictLocal(projectId)
+        s = undefined
+      }
     }
 
     if (s) {
@@ -6897,9 +8440,23 @@ export class MetalWarmPool {
         console.log(`[pool] local snapshot for ${projectId} drifted (${drift.map((d) => d.detail).join('; ')}) — resuming and re-applying`)
       } else if (drift.length) {
         skipStale(drift[0].kind)
-        console.warn(`[pool] local snapshot for ${projectId} is behind durable storage — ${drift[0].detail}; evicting it`)
-        await this.evictLocal(projectId)
-        s = undefined
+        if (local.holdsUndurableWork) {
+          // Never evict the only copy of non-durable work, whatever the drift
+          // says. It is kept (and protected from both GCs) rather than resumed
+          // over newer durable state, and the open falls through to the durable
+          // pull/cold boot so nothing overwrites that state either (SHO-720).
+          metrics.inc(M.undurableSnapshotEvictRefused)
+          console.error(
+            `[pool] KEEPING the local snapshot of ${projectId} (behind durable storage — ${drift[0].detail}): it holds ` +
+              `work that never reached durable storage (${local.holdsUndurableWork.reason}). Not resuming it over the ` +
+              `newer durable state, and not evicting it.`,
+          )
+          s = undefined
+        } else {
+          console.warn(`[pool] local snapshot for ${projectId} is behind durable storage — ${drift[0].detail}; evicting it`)
+          await this.evictLocal(projectId)
+          s = undefined
+        }
       }
     }
 
@@ -7033,17 +8590,18 @@ export class MetalWarmPool {
     timer.add('restore', apiMs)
     // restoreVM self-cleans a partial restore; but a VM that restores yet never
     // becomes healthy (or fails rehydrate) is untracked here — stop it so the FC
-    // process doesn't leak before open() falls back to a cold boot.
-    this.inFlight.add(handle.id)
+    // process doesn't leak before open() falls back to a cold boot. Held in
+    // `inFlight` until `assigned.set` below, so the orphan GC can see by path
+    // that its rootfs/drives are live while it is in neither map (SHO-701).
+    this.inFlight.set(handle.id, handle)
     let readyMs: number
     try {
       readyMs = await this.waitForHealth(handle, () => this.mgr.isRunning(handle))
       timer.add('health', readyMs)
     } catch (err) {
+      this.inFlight.delete(handle.id)
       await this.mgr.stopVM(handle).catch(() => {})
       throw err
-    } finally {
-      this.inFlight.delete(handle.id)
     }
 
     // The first health check after the restore is also the only cheap place to
@@ -7081,6 +8639,9 @@ export class MetalWarmPool {
       // The restored guest runs the image its snapshot was taken on (already
       // gated fresh above); unstamped legacy snapshots count as current.
       bootRootfsIdentity: s.rootfsIdentity ?? this.classRootfsIdentity(s.snapshot.vmClass ?? 'standard'),
+      // A resumed VM keeps the "this is the only copy" mark until one of its own
+      // suspends completes a full backup (SHO-720, path 2).
+      holdsUndurableWork: s.holdsUndurableWork,
       // Carry the runtime token so /pool/export (source backup on suspend) and
       // adopt-on-restart keep working after a resume, not just after an assign.
       runtimeToken: env.RUNTIME_AUTH_SECRET || undefined,
@@ -7110,6 +8671,9 @@ export class MetalWarmPool {
     }
     this.assigned.set(projectId, a)
     this.writeLive(a)
+    // Recorded in a map now: the GC protects it from here on without the
+    // in-flight entry.
+    this.inFlight.delete(handle.id)
     // Re-apply the injected env to the restored guest. A snapshot restore
     // brings back the process with the env baked at first assign, so any change
     // since then (AI-proxy URL/token, SHOGO_API_URL, rotated secrets) would be
@@ -7761,6 +9325,12 @@ export class MetalWarmPool {
           // passes every OTHER idle VM needed (SHO-533).
           this.noteSuspendRefused(a, outcome.reason, now)
           continue
+        } else if (this.assigned.has(a.projectId)) {
+          // Suspended, then re-assigned before we got here (a `/resume` won the
+          // race). The VM is RUNNING again, so reporting it as suspended would
+          // tell the control plane to drop its URL and make the caller free a
+          // forward that is now live (SHO-699).
+          console.warn(`[pool] ${a.projectId} was suspended and re-assigned during the reap pass — not reporting it as suspended`)
         } else done.push(a.projectId)
         this.clearSuspendRefusal(a)
         metrics.inc(`${M.idleSuspendedByTier}{tier="${opts.tier ?? 'static'}"}`)
@@ -8020,17 +9590,29 @@ export class MetalWarmPool {
         if (r.aborted) {
           const failed = r.steps.filter((s) => !s.ok)
           const detail = failed.map((s) => `${s.step}: ${s.detail ?? 'failed'}`).join('; ') || 'no step failed'
+          // `steps` mixes real failures with the `skipped: <step> failed` entries
+          // a non-forced pass records for everything after the first one, so the
+          // named cases below classify on `firstFailure` — the one step that
+          // actually failed (SHO-541's gate was `failed.every((s) => s.step ===
+          // 'data')`, which no rotation attempt can ever satisfy because `source`
+          // always follows `data`).
+          const first = r.firstFailure
           // A database nobody can snapshot is not going to become snapshot-able
           // by retrying, and rotating anyway would replace it with whatever the
           // durable archive happens to hold. Name the state it is stuck in, alert
           // once, and stop burning a 1.7 GB source export every ten minutes on a
           // rotation that cannot succeed (SHO-541: four days of exactly that).
-          const dataOnly = failed.length > 0 && failed.every((s) => s.step === 'data') && !!a.dataSnapshotFailure
+          const dataOnly = first?.step === 'data' && !!a.dataSnapshotFailure
           // A corrupt `.git` is the same shape of dead end as an un-snapshottable
           // database: no retry repairs it, and every attempt runs the backup (and
           // used to re-quarantine the source) before aborting. Block it for the
           // same six hours instead of every ten minutes (SHO-584).
           const repoCorrupt = !!a.repoCorruptFailure && failed.some((s) => s.step === 'repo')
+          // Everything else that fails the same way, forever. 82 of 82 stuck VMs
+          // were on this path: a step that never succeeds means the rotation can
+          // never complete, so retrying it every ten minutes is the dead loop, not
+          // a recovery (SHO-541's hatch returned nothing in 24 h for this reason).
+          const streak = first && ROTATION_BACKUP_STEPS.has(first.step) ? this.noteRotationFailure(a, first, now) : undefined
           if (dataOnly || repoCorrupt) {
             this.markRotationBlocked(
               a,
@@ -8045,6 +9627,18 @@ export class MetalWarmPool {
             console.warn(
               `[pool] rollout rotation of ${a.projectId} BLOCKED (${detail}); ` +
                 `retrying in ${ROTATE_BLOCKED_RETRY_MS / 3_600_000}h`,
+            )
+          } else if (streak && streak.attempts >= ROTATION_FAILURE_STREAK) {
+            this.markRotationBlocked(
+              a,
+              `its ${first!.step} backup fails the same way every time (${streak.class}: ${first!.detail}), so ` +
+                `rotation never completes; the VM stays on its current runtime`,
+            )
+            a.rotateRetryAt = now + ROTATE_BLOCKED_RETRY_MS
+            this.writeLive(a)
+            console.warn(
+              `[pool] rollout rotation of ${a.projectId} BLOCKED after ${streak.attempts} ${streak.class} ` +
+                `failures of the ${first!.step} step (${detail}); retrying in ${ROTATE_BLOCKED_RETRY_MS / 3_600_000}h`,
             )
           } else {
             a.rotateRetryAt = now + ROTATE_RETRY_MS
@@ -8065,6 +9659,8 @@ export class MetalWarmPool {
       this.staleSince.delete(a.projectId)
       a.rotateRetryAt = undefined
       a.rotationBlocked = undefined
+      // A rotation that completed proves the dead end (if there was one) is gone.
+      a.rotationFailure = undefined
       this.writeLive(a)
       metrics.inc(M.rolloutRotated)
       ;(alwaysOn ? out.alwaysOn : out.retired).push(a.projectId)
@@ -8093,6 +9689,36 @@ export class MetalWarmPool {
   // registry entry), not in maps: a restart used to reset them to "retry now",
   // which is why a rotation that could never succeed retried on every deploy —
   // ~12 times a day (SHO-584).
+
+  /**
+   * Track the rotation dead end in progress: the same backup step failing for
+   * the same reason on consecutive attempts. `attempts` is what `rotateStale`
+   * escalates on; anything else (a different step, or a different reason CLASS)
+   * restarts the count at 1, because that is a different problem, not the same
+   * one getting worse.
+   *
+   * Class, not detail (SHO-711): the details that carried the dead loop all
+   * changed every attempt — `home archive is <N> bytes…`, a quarantine key, an
+   * HTTP body — so a detail-keyed streak restarted at 1 forever.
+   */
+  private noteRotationFailure(
+    a: AssignedVm,
+    first: RecycleStep,
+    now: number,
+  ): NonNullable<AssignedVm['rotationFailure']> {
+    const detail = first.detail ?? 'failed'
+    const cls = classifyRecycleFailure(first)
+    const prev = a.rotationFailure
+    // An entry persisted before this field existed (a deploy adopted the VM)
+    // classifies from its own recorded detail, so the streak survives the
+    // upgrade instead of silently restarting at 1 (SHO-711).
+    const prevClass = prev ? (prev.class ?? classifyRecycleFailure(prev)) : undefined
+    a.rotationFailure =
+      prev && prev.step === first.step && prevClass === cls
+        ? { ...prev, class: cls, detail, attempts: prev.attempts + 1 }
+        : { step: first.step, class: cls, detail, since: now, attempts: 1 }
+    return a.rotationFailure
+  }
 
   /**
    * Record — and report once — that a VM cannot leave a superseded rootfs.
@@ -8236,6 +9862,19 @@ export class MetalWarmPool {
 
   /** True when every artifact found on the disk is durable (written or quarantined). */
   private async rescueFromDisk(a: AssignedVm): Promise<boolean> {
+    // The VM is already stopped, so there is nothing to quiesce — and this is
+    // the LAST chance to save a database whose guest could not export it. It
+    // runs before the source extraction because the source is a rebuild, while
+    // the database is the user's data (SHO-710).
+    const captured = await this.captureDataFromDisks(a, { reason: 'rescue', quiesce: false }).catch((err: any) => {
+      console.warn(`[pool] rescue data capture for ${a.projectId} failed:`, err?.message ?? err)
+      return null
+    })
+    if (captured && !captured.ok) {
+      console.warn(
+        `[pool] rescue data capture for ${a.projectId} produced no durable archive: ${captured.error ?? 'no targets'}`,
+      )
+    }
     const outDir = mkdtempSync(join(this.cfg.runDir, 'rescue-out-'))
     try {
       const { source, repo } = await this.mgr.extractWorkspace(
@@ -8292,6 +9931,88 @@ export class MetalWarmPool {
   }
 
   /**
+   * Has `adopt()` finished? Until it has, `assigned` says nothing about the VMs
+   * that survived a restart, so no placement call may be served — see
+   * startup-gate.ts and the loss it prevents (SHO-720).
+   */
+  get adoptionComplete(): boolean {
+    return this.adoptedAtStartup
+  }
+
+  /**
+   * Guest IPs of microVMs this pool knows are RUNNING, whatever key they are
+   * assigned under. The forward reconciler refuses to move a key's traffic away
+   * from one of these: an address that belongs to a live VM is a VM holding
+   * work, and re-pointing its port is how that work is lost (SHO-720).
+   */
+  runningGuestIps(): Set<string> {
+    const out = new Set<string>()
+    for (const a of this.assigned.values()) out.add(a.handle.guestIp)
+    for (const vm of this.available) if (this.mgr.isRunning(vm.handle)) out.add(vm.handle.guestIp)
+    for (const handle of this.inFlight.values()) out.add(handle.guestIp)
+    for (const e of this.live.all()) if (pidAlive(e.pid) && existsSync(e.socketPath)) out.add(e.guestIp)
+    return out
+  }
+
+  /**
+   * Report every running VM that has had nothing backed up for too long.
+   *
+   * A live VM whose work exists only in the guest is one restart away from
+   * losing it, and that state used to be completely silent: Nada App's 1.87 GB
+   * member failed every export for 33 minutes and no signal fired before the
+   * deploy replaced the VM (SHO-720). Each VM publishes
+   * `metal_backup_stale_seconds{project=…}` every pass, and a VM past
+   * `cfg.backupStaleMs` logs one `error` per stale window — a host that keeps
+   * failing shows up in SigNoz while the project is still salvageable.
+   *
+   * Call from a timer, not from a backup path: the point is that the path is
+   * NOT running.
+   */
+  reportBackupStaleness(now = Date.now()): Array<{ projectId: string; staleMs: number; lastBackupAt: number }> {
+    const stale: Array<{ projectId: string; staleMs: number; lastBackupAt: number }> = []
+    for (const a of this.assigned.values()) {
+      const lastBackupAt = this.lastBackupAt(a)
+      const staleMs = now - lastBackupAt
+      metrics.gauge(`metal_backup_stale_seconds{project="${a.projectId}"}`, Math.round(staleMs / 1000))
+      if (staleMs <= this.cfg.backupStaleMs) {
+        a.backupStaleLoggedAt = undefined
+        continue
+      }
+      stale.push({ projectId: a.projectId, staleMs, lastBackupAt })
+      const loggedAt = a.backupStaleLoggedAt
+      if (loggedAt !== undefined && now - loggedAt < this.cfg.backupStaleMs) continue
+      a.backupStaleLoggedAt = now
+      console.error(
+        `[pool] BACKUP STALE: ${a.projectId} (${a.handle.id}) has not saved anything durable for ` +
+          `${Math.round(staleMs / 60_000)}m (last success ${new Date(lastBackupAt).toISOString()}) — its work ` +
+          `exists only in this guest. source=${a.sourceUntrustedReason ?? 'ok'} ` +
+          `data=${a.dataUntrustedReason ?? 'ok'} repo=${a.repoUntrustedReason ?? 'ok'}`,
+      )
+    }
+    return stale
+  }
+
+  /** When this VM last put ANY of its archives into the durable store. */
+  private lastBackupAt(a: AssignedVm): number {
+    let last = Math.max(a.lastBackupAt ?? 0, a.dataLastUploadAt ?? 0)
+    for (const m of Object.values(a.memberData ?? {})) last = Math.max(last, m.lastUploadAt ?? 0)
+    // Nothing saved yet: judge from when the VM started, so a fresh open does
+    // not alert and a VM that never manages one does.
+    return last || a.assignedAt
+  }
+
+  /**
+   * Every VM currently assigned on this host, as runtimeKey → guest IP. Used by
+   * the forward reconciler (SHO-699): a forward is only legitimate while its VM
+   * is assigned, and every assigned VM must have exactly one.
+   */
+  assignedGuestIps(): Map<string, string> {
+    const out = new Map<string, string>()
+    for (const a of this.assigned.values()) out.set(a.projectId, a.handle.guestIp)
+    return out
+  }
+
+  /**
    * Grow this VM's workspace drive to `targetMiB` live, with the guest frozen
    * (SHO-349). Serialized per VM: two grows of the same drive at once would
    * interleave freeze/thaw.
@@ -8306,7 +10027,14 @@ export class MetalWarmPool {
   async ensureWorkspaceDriveSize(a: AssignedVm, targetMiB: number): Promise<DriveResizeResult> {
     if (!this.cfg.workspaceDriveMiB || this.cfg.workspaceDriveMiB <= 0) return 'unsupported'
     const path = a.handle.workspaceDrive
-    if (!path || !this.driveProvisioner.exists(path)) return 'unsupported'
+    // An assigned VM on a host with drives on ALWAYS has a drive file. Missing
+    // is not "unsupported": it is the exact shape of the incident, where the
+    // GC had unlinked the drive under a running guest and a grow wrote a new
+    // file at the path the guest was not reading (SHO-701). Fail loudly so the
+    // API reports it instead of a silent success.
+    if (!path || !this.driveProvisioner.exists(path)) {
+      throw new Error(`workspace drive file missing for ${a.handle.id} (project ${a.projectId})`)
+    }
     const cap =
       this.cfg.workspaceDriveMaxMiB > 0 ? this.cfg.workspaceDriveMaxMiB : this.cfg.workspaceDriveMiB
     const target = Math.min(Math.floor(targetMiB), cap)
@@ -8344,13 +10072,14 @@ export class MetalWarmPool {
           await this.guestDriveOp(a, 'thaw')
           frozen = false
           await this.guestDriveOp(a, 'resize')
+          const toMiB = await this.guestGrewTo(a, currentFile, nowGuestMiB)
           metrics.inc(`${M.workspaceDriveGrow}{result="converged"}`)
           metrics.gauge(M.workspaceDriveGrowMs, Date.now() - t0)
           console.log(
-            `[pool] converged workspace drive for ${a.projectId} ${nowGuestMiB}MiB → ${currentFile}MiB ` +
+            `[pool] converged workspace drive for ${a.projectId} ${nowGuestMiB}MiB → ${toMiB}MiB ` +
               `(guest was behind the file, ${Date.now() - t0}ms)`,
           )
-          return { fromMiB: nowGuestMiB, toMiB: currentFile }
+          return { fromMiB: nowGuestMiB, toMiB }
         } catch (err: any) {
           metrics.inc(`${M.workspaceDriveGrow}{result="error"}`)
           console.error(
@@ -8388,14 +10117,14 @@ export class MetalWarmPool {
         await this.guestDriveOp(a, 'thaw')
         frozen = false
         await this.guestDriveOp(a, 'resize')
-        const toMiB = this.driveProvisioner.sizeMiB(path)
+        const toMiB = await this.guestGrewTo(a, this.driveProvisioner.sizeMiB(path), grew.fromMiB)
         metrics.inc(`${M.workspaceDriveGrow}{result="ok"}`)
         metrics.gauge(M.workspaceDriveGrowMs, Date.now() - t0)
         console.log(
-          `[pool] grew workspace drive for ${a.projectId} ${grew.fromMiB}MiB → ${grew.toMiB}MiB ` +
-            `(file reads ${toMiB}MiB, ${Date.now() - t0}ms)`,
+          `[pool] grew workspace drive for ${a.projectId} ${grew.fromMiB}MiB → ${toMiB}MiB ` +
+            `(guest total, ${Date.now() - t0}ms)`,
         )
-        return { fromMiB: grew.fromMiB, toMiB: grew.toMiB }
+        return { fromMiB: grew.fromMiB, toMiB }
       } catch (err: any) {
         metrics.inc(`${M.workspaceDriveGrow}{result="error"}`)
         console.error(
@@ -8422,6 +10151,35 @@ export class MetalWarmPool {
   private guestIsBehind(fileMiB: number, guestMiB: number): boolean {
     const shortMiB = fileMiB - guestMiB
     return shortMiB > Math.max(0.05 * fileMiB, 1024)
+  }
+
+  /**
+   * The guest's size after a resize, refusing to report a grow the guest never
+   * saw.
+   *
+   * The FILE being the requested size proves nothing: when the drive's inode
+   * was replaced under a running VM, `ftruncate` grew a new file the guest was
+   * not reading, and calling that done is what let a 40 GiB request answer
+   * `toMiB: 40960` while the guest stayed at 20 GiB — and the next suspend then
+   * had no drive to snapshot (SHO-701). Throws with the guest's real number, so
+   * the API reports a grow error instead of a success.
+   */
+  private async guestGrewTo(a: AssignedVm, fileMiB: number, fromMiB: number): Promise<number> {
+    const guest = await this.guestDriveUsage(a)
+    const guestMiB = guest ? Math.floor(guest.totalBytes / (1024 * 1024)) : null
+    if (guestMiB === null) {
+      throw new Error(
+        `workspace drive for ${a.handle.id} is ${fileMiB}MiB on the host but the guest did not ` +
+          `report its size after the resize (was ${fromMiB}MiB)`,
+      )
+    }
+    if (this.guestIsBehind(fileMiB, guestMiB)) {
+      throw new Error(
+        `workspace drive for ${a.handle.id} is ${fileMiB}MiB on the host but the guest is still ` +
+          `${guestMiB}MiB (was ${fromMiB}MiB) — the guest did not grow`,
+      )
+    }
+    return guestMiB
   }
 
   /** GET /pool/workspace-drive on the guest — the size the VM actually mounts. */
@@ -8472,7 +10230,7 @@ export class MetalWarmPool {
   async applyResize(
     projectId: string,
     opts: { alwaysOn?: boolean; workspaceDriveMiB?: number },
-  ): Promise<{ applied: boolean; alwaysOn?: boolean; disk: DriveResizeResult }> {
+  ): Promise<{ applied: boolean; alwaysOn?: boolean; disk: DriveResizeResult; diskError?: string }> {
     const a = this.assigned.get(projectId)
     if (!a) return { applied: false, disk: 'unsupported' }
     if (opts.alwaysOn !== undefined && !!a.alwaysOn !== opts.alwaysOn) {
@@ -8480,17 +10238,21 @@ export class MetalWarmPool {
       this.writeLive(a)
     }
     let disk: DriveResizeResult = 'unchanged'
+    let diskError: string | undefined
     if (opts.workspaceDriveMiB !== undefined) {
       try {
         disk = await this.ensureWorkspaceDriveSize(a, opts.workspaceDriveMiB)
       } catch (err: any) {
-        // A failed grow must not fail the tier change: always-on still applied,
-        // and the next open re-asserts the size (and retries the grow).
+        // A failed grow must not fail the tier change: always-on still applied.
+        // But it must NOT be reported as 'unsupported' either — that reads as
+        // "this host can't grow drives", when the truth is the guest did not
+        // grow and the operator needs the reason (SHO-701).
         console.warn(`[pool] resize: workspace-drive grow for ${projectId} failed:`, err?.message ?? err)
-        disk = 'unsupported'
+        disk = 'unchanged'
+        diskError = err?.message ?? String(err)
       }
     }
-    return { applied: true, alwaysOn: !!a.alwaysOn, disk }
+    return { applied: true, alwaysOn: !!a.alwaysOn, disk, ...(diskError ? { diskError } : {}) }
   }
 
   // --- GC / cache management ------------------------------------------------
@@ -8707,6 +10469,11 @@ export class MetalWarmPool {
     if (this.openFlight.has(projectId) || this.suspendFlight.has(projectId) || this.recycleFlight.has(projectId)) {
       return false // in-flight
     }
+    if (s.holdsUndurableWork && !opts.alsoDurable) {
+      // Same rule as evictLocal: the snapshot is the only copy (SHO-720).
+      metrics.inc(M.undurableSnapshotEvictRefused)
+      return false
+    }
 
     if (!opts.alsoDurable) {
       if (this.store.kind === 'none') {
@@ -8752,6 +10519,16 @@ export class MetalWarmPool {
     }
     for (const drive of [snap.dataDrive, snap.workspaceDrive]) {
       if (!drive) continue
+      // Never unlink a drive a live VM is using, whatever the cache entry says:
+      // a resumed project can still carry a stale `suspended` entry pointing at
+      // the drive its RUNNING VM restored onto, and deleting it there loses
+      // every file the project has (SHO-701). Same shape as the tap guard below.
+      const held = this.driveHeldBy(drive)
+      if (held) {
+        metrics.inc(`${M.gcDriveSparred}{reason="${held}"}`)
+        console.warn(`[gc] spared drive ${drive}: held by a live VM (${held})`)
+        continue
+      }
       try {
         this.mgr.releaseDataDrive(drive)
       } catch {
@@ -8780,6 +10557,36 @@ export class MetalWarmPool {
     for (const vm of this.available) if (tapIndex(vm.handle.net) === n) return true
     for (const a of this.assigned.values()) if (tapIndex(a.handle.net) === n) return true
     return false
+  }
+
+  /**
+   * Why this drive file must not be deleted, or null when nothing holds it:
+   * `assigned` / `warm` / `in-flight` from the pool's own bookkeeping, then
+   * `open` from the host (a firecracker process has the file open).
+   */
+  private driveHeldBy(drive: string): 'assigned' | 'warm' | 'in-flight' | 'open' | null {
+    const owns = (h: FcVmHandle) => h.workspaceDrive === drive || h.dataDrive === drive
+    for (const a of this.assigned.values()) if (owns(a.handle)) return 'assigned'
+    for (const vm of this.available) if (owns(vm.handle)) return 'warm'
+    for (const h of this.inFlight.values()) if (owns(h)) return 'in-flight'
+    return this.driveOpenByRunningVm(drive) ? 'open' : null
+  }
+
+  /**
+   * Ask the manager whether a running firecracker has this file open.
+   *
+   * Defensive on purpose: this is a belt-and-braces guard, so a manager that
+   * cannot answer (the test doubles predate it) must leave the caller on its
+   * existing path rather than fail the sweep.
+   */
+  private driveOpenByRunningVm(path: string): boolean {
+    const probe = (this.mgr as Partial<FirecrackerVMManager>).driveOpenByRunningVm
+    if (typeof probe !== 'function') return false
+    try {
+      return probe.call(this.mgr, path)
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -8816,6 +10623,15 @@ export class MetalWarmPool {
       protectedPaths.add(s.snapshot.rootfs)
       if (s.snapshot.dataDrive) protectedPaths.add(s.snapshot.dataDrive)
       if (s.snapshot.workspaceDrive) protectedPaths.add(s.snapshot.workspaceDrive)
+    }
+    // A claimed/booting/restoring VM is in NO map, but its files are live. Its
+    // drive was created when the warm VM booted, so it is already past the age
+    // gate — the maps are the only guard that can spare it, which is why the
+    // in-flight entry carries the handle (SHO-701).
+    for (const h of this.inFlight.values()) {
+      protectedPaths.add(h.rootfs)
+      if (h.dataDrive) protectedPaths.add(h.dataDrive)
+      if (h.workspaceDrive) protectedPaths.add(h.workspaceDrive)
     }
 
     // A cold boot creates a VM's rootfs/CoW, then boots + configures it, and
@@ -8863,6 +10679,15 @@ export class MetalWarmPool {
         } catch {
           continue // vanished under us — nothing to reclaim
         }
+        // Belt and braces, independent of every map: a drive a firecracker
+        // process still holds open belongs to a running VM. The kernel is the
+        // authority here — the pool's bookkeeping cannot name a drive from a VM
+        // id, and a VM mid-assign is in no map at all (SHO-701).
+        if (kind === 'dataDrive' && this.driveOpenByRunningVm(full)) {
+          metrics.inc(`${M.gcDriveSparred}{reason="open"}`)
+          console.warn(`[gc] spared drive ${name}: a running firecracker has it open`)
+          continue
+        }
         try {
           if (kind === 'rootfs') await this.mgr.releaseRootfs(full)
           else if (kind === 'dataDrive') this.mgr.releaseDataDrive(full)
@@ -8887,7 +10712,7 @@ export class MetalWarmPool {
   /** Handle ids the pool still tracks a live FC process for (warm + assigned +
    * in-flight). Suspended VMs have no process (killed at snapshot). */
   private liveHandleIds(): Set<string> {
-    const ids = new Set<string>(this.inFlight)
+    const ids = new Set<string>(this.inFlight.keys())
     for (const vm of this.available) ids.add(vm.handle.id)
     for (const a of this.assigned.values()) ids.add(a.handle.id)
     return ids
@@ -9060,6 +10885,23 @@ export class MetalWarmPool {
     metrics.gauge(M.dataSnapshotFailedVms, snapshotFailing)
     metrics.gauge(M.dataSnapshotFailedOldestSec, oldestSnapshotFailingSec)
     metrics.gauge(M.rotationBlockedVms, [...this.assigned.values()].filter((v) => v.rotationBlocked).length)
+
+    // Every backup failure, by reason (SHO-710). An ENOSPC or a full spool
+    // fails the backup exactly as completely as a malformed database and used
+    // to be invisible; every reason is emitted each pass so a cleared one drops
+    // back to zero instead of leaving a stale count on the graph.
+    const failingByReason = new Map<DataBackupFailureReason, number>()
+    for (const a of this.assigned.values()) {
+      const f = a.dataBackupFailure
+      if (f) failingByReason.set(f.reason, (failingByReason.get(f.reason) ?? 0) + 1)
+    }
+    for (const reason of DATA_BACKUP_FAILURE_REASONS) {
+      metrics.gauge(M.dataBackupFailingVms, failingByReason.get(reason) ?? 0, { reason })
+    }
+    // Coverage per backup KIND — the signal the alert reads. It ticks a counter,
+    // not a gauge, because `metal.host.gauge` has never reached SigNoz
+    // (measured 2026-12-08, #2470); see `publishBackupCoverage`.
+    this.publishBackupCoverage(now)
 
     // Idle reclaim + host memory (SHO-534). Emitted BEFORE the dm-only early
     // return below, because a reflink host (every prod host today) is exactly
@@ -9375,6 +11217,17 @@ export class MetalWarmPool {
   async evictLocal(projectId: string): Promise<boolean> {
     const s = this.suspended.get(projectId)
     if (!s) return false
+    // Never destroy the only copy of work that never reached durable storage,
+    // whichever path asked (stale-rootfs, behind-durable, GC): it is resumed on
+    // its old rootfs instead, and only a full backup clears the mark (SHO-720).
+    if (s.holdsUndurableWork) {
+      metrics.inc(M.undurableSnapshotEvictRefused)
+      console.warn(
+        `[pool] refusing to evict the local snapshot of ${projectId}: it holds the only copy of non-durable work ` +
+          `(${s.holdsUndurableWork.reason})`,
+      )
+      return false
+    }
     await this.deleteLocalArtifacts(s.snapshot)
     this.suspended.delete(projectId)
     this.index.remove(projectId)
@@ -9551,13 +11404,18 @@ export class MetalWarmPool {
     opts: RecycleOpts = {},
   ): Promise<RecycleReport> {
     if (this.openFlight.has(runtimeKey) || this.suspendFlight.has(runtimeKey)) {
+      const steps: RecycleStep[] = [{ step: 'lock', ok: false, detail: 'an open or suspend is in flight; retry shortly' }]
+      // Counted and classified like every other abort (SHO-711 AC5): this one is
+      // transient, but it is still an abort, and leaving it out is how a class
+      // looks rare when it is only unmeasured.
+      this.noteRecycleAbort(runtimeKey, steps)
       return {
         runtimeKey,
         state: this.getProjectStatus(runtimeKey).state,
         resumed: false,
         forced: !!opts.force,
         aborted: true,
-        steps: [{ step: 'lock', ok: false, detail: 'an open or suspend is in flight; retry shortly' }],
+        steps,
       }
     }
     return this.recycleFlight.run(runtimeKey, () => this.recycleInner(runtimeKey, opts))
@@ -9609,6 +11467,7 @@ export class MetalWarmPool {
             ? `${a.activeTurns ?? 0} agent turn(s) in flight`
             : `${a.activeStreams ?? 0} agent turn(s) in flight`,
         })
+        this.noteRecycleAbort(runtimeKey, steps)
         return report(true)
       }
     }
@@ -9625,20 +11484,61 @@ export class MetalWarmPool {
         }
       } catch (err: any) {
         steps.push({ step: 'resume', ok: false, detail: err?.message ?? String(err) })
-        if (!force) return report(true)
+        if (!force) {
+          this.noteRecycleAbort(runtimeKey, steps)
+          return report(true)
+        }
       }
     }
 
     if (a) {
-      const ok = await this.backupForRecycle(a, steps, {
-        stopBackgroundTasks: opts.stopBackgroundTasks,
-        reason: opts.reason,
-        noteTmp,
-        force,
-      })
-      if (!ok && !force) {
-        console.error(`[pool] recycle ${runtimeKey} ABORTED — a backup step failed; nothing removed`)
-        return report(true, { resumed })
+      // Set when the data step's host capture left the guest frozen for the
+      // destroy that should follow. Anything that ends this recycle without a
+      // completed destroy has to hand the VM back: a frozen guest nobody
+      // destroys is an outage (SHO-710 review).
+      let heldQuiesce: 'guest-freeze' | 'firecracker-pause' | null = null
+      let destroyed = false
+      try {
+        const backup = await this.backupForRecycle(a, steps, {
+          stopBackgroundTasks: opts.stopBackgroundTasks,
+          reason: opts.reason,
+          noteTmp,
+          force,
+          holdQuiesce: (how) => {
+            heldQuiesce = how
+          },
+        })
+        // A recycle that lands on an archive older than retention restores stale
+        // data with a successful exit code — the failure SHO-710 exists for.
+        // This runs for `force` too, because force is exactly how it would have
+        // happened; the only way past it is an operator naming the archive they
+        // accept (SHO-710).
+        const stale = await this.staleDataRefusal(a, steps, opts)
+        if (stale) {
+          // The report MUST include the step that failed: an abort caused by a stale
+          // archive is classifiable only if it names what left it stale,
+          // and `noteRecycleAbort` reads this to pick the class (SHO-711).
+          const named = backup.firstFailure ?? steps.find((s) => s.step === 'data-stale')
+          return report(true, { resumed, ...(named ? { firstFailure: named } : {}) })
+        }
+        if (!backup.ok && !force) {
+          this.noteRecycleAbort(runtimeKey, steps, backup.firstFailure)
+          return report(true, { resumed, ...(backup.firstFailure ? { firstFailure: backup.firstFailure } : {}) })
+        }
+        const gone = await this.destroy(runtimeKey)
+        destroyed = true
+        steps.push({ step: 'destroy', ok: true, detail: JSON.stringify(gone) })
+        console.log(`[pool] recycled ${runtimeKey} (force=${force}): ${JSON.stringify(steps)}`)
+        return report(false, { resumed, destroyed: gone })
+      } finally {
+        // Only on a path that did NOT destroy: `destroy()` throwing is one of
+        // them, and that is exactly when a frozen VM is left behind.
+        if (heldQuiesce && !destroyed) {
+          await this.thawGuest(a, heldQuiesce).catch((err: any) => {
+            console.error(`[pool] THAW FAILED for ${a.projectId} after an aborted recycle: ${err?.message ?? err}`)
+          })
+          steps.push({ step: 'thaw', ok: true, detail: `resumed after an aborted recycle (${heldQuiesce})` })
+        }
       }
     }
 
@@ -9646,6 +11546,127 @@ export class MetalWarmPool {
     steps.push({ step: 'destroy', ok: true, detail: JSON.stringify(destroyed) })
     console.log(`[pool] recycled ${runtimeKey} (force=${force}): ${JSON.stringify(steps)}`)
     return report(false, { resumed, destroyed })
+  }
+
+  /**
+   * Refuse a recycle whose durable writable-state archive is too old to restore.
+   *
+   * The data step failing is not on its own a reason to refuse — a VM with an
+   * archive written five minutes ago can be replaced safely, and a cold boot
+   * will hydrate that. What must not happen is a cold boot hydrating an archive
+   * OLDER than the retention window, because that silently rolls the project
+   * back weeks. `force` does not override this: a forced recycle is how a live
+   * site would have been rolled back to 19 November.
+   *
+   * Returns true when it refused (and the caller must abort).
+   */
+  private async staleDataRefusal(
+    a: AssignedVm,
+    steps: RecycleStep[],
+    opts: RecycleOpts,
+  ): Promise<boolean> {
+    const dataStep = steps.find((s) => s.step === 'data')
+    // Only a step that actually ran and failed can have left this VM without a
+    // current archive. Anything earlier (a failed repo export, an idle check)
+    // aborts for its own reason and must not be reported as stale data.
+    if (!dataStep || dataStep.ok) return false
+
+    const archive = await this.durableDataArchive(a).catch(() => null)
+    const at = archive?.at ?? null
+    const etag = archive?.etag ?? null
+    // No archive in the bucket is two opposite situations: a VM that never had
+    // one (a fresh or empty project — a cold boot restores nothing because
+    // there is nothing to restore) and a VM whose archive expired or was
+    // deleted, where a cold boot would come up empty over live data. Only the
+    // second is a rollback, and only the VM that descended from an archive can
+    // tell them apart. A VM that never had one keeps `force`'s old meaning: do
+    // it anyway, and report the failed step.
+    if (at === null && !this.dataWasEverCovered(a)) return false
+    const maxStale = this.cfg.dataArchiveMaxStaleMs
+    const stale = at === null || Date.now() - at > maxStale
+    if (!stale) return false
+
+    const age = at === null ? 'does not exist' : `is ${Math.round((Date.now() - at) / 3_600_000)}h old`
+    if (opts.acceptStaleDataArchive && etag && opts.acceptStaleDataArchive === etag) {
+      steps.push({
+        step: 'data-stale',
+        ok: true,
+        detail: `operator accepted the stale archive ${etag} (${age})`,
+      })
+      console.warn(`[pool] recycle of ${a.projectId} proceeding on an ACCEPTED stale archive ${etag} (${age})`)
+      return false
+    }
+
+    steps.push({
+      step: 'data-stale',
+      ok: false,
+      detail:
+        `durable writable-state archive ${age}` +
+        (etag ? ` (etag=${etag})` : '') +
+        `; a cold boot would restore it. Pass acceptStaleDataArchive with that exact etag to proceed.`,
+    })
+    a.staleDataRefused = { since: Date.now(), archiveAt: at, etag }
+    metrics.inc(M.recycleRefusedStaleData)
+    this.writeLive(a)
+    console.error(
+      `[pool] REFUSED to recycle ${a.projectId}: its durable writable-state archive ${age}` +
+        (etag ? ` (etag=${etag})` : '') +
+        `. Replacing the VM now would restore stale data.`,
+    )
+    return true
+  }
+
+  /**
+   * Did a durable archive ever hold this VM's data?
+   *
+   * `dataParentEtag` (and each member's `parentEtag`) is the archive the VM
+   * descended from and is advanced on every successful export, so it is the
+   * one record that survives the archive's own expiry. An untrusted VM drops
+   * it deliberately (see `trustedDataEtag`), and that case is already refused
+   * for its own reason.
+   */
+  private dataWasEverCovered(a: AssignedVm): boolean {
+    if (a.projectId.startsWith('ws:')) {
+      return Object.values(a.memberData ?? {}).some((s) => !!s.parentEtag)
+    }
+    return !!a.dataParentEtag
+  }
+
+  /** The durable writable-state archive's age and ETag, for one runtime. */
+  private async durableDataArchive(a: AssignedVm): Promise<{ at: number | null; etag: string | null }> {
+    const ids = a.projectId.startsWith('ws:')
+      ? (a.workspaceMemberIds ?? []).filter((id) => !id.includes('/'))
+      : [a.projectId]
+    let oldest: { at: number | null; etag: string | null } | null = null
+    for (const id of ids) {
+      const ref = await this.projectDataRef(id)
+      const at = ref?.lastModified ?? null
+      const entry = { at, etag: ref?.etag ?? null }
+      if (!oldest) oldest = entry
+      else if (at !== null && (oldest.at === null || at < oldest.at)) oldest = entry
+      else if (at === null) oldest = { at: null, etag: oldest.etag }
+    }
+    return oldest ?? { at: null, etag: null }
+  }
+
+  /**
+   * Name why a recycle aborted: one line with a machine-readable class and the
+   * step, plus the labelled counter (`metal_recycle_aborted_total{class}`), so
+   * the abort/success ratio is measurable per cause after a deploy (SHO-711).
+   *
+   * Before this the only line was `ABORTED — a backup step failed`, 8,768 of
+   * them in 24 h, and none said which of the five fail-closed causes it was;
+   * the guest's `[pool/export-home] refused:` line never reaches SigNoz at all
+   * (0 rows in 7 days), so a 413 was invisible fleet-wide.
+   */
+  private noteRecycleAbort(runtimeKey: string, steps: RecycleStep[], first?: RecycleStep): void {
+    const failed = first ?? steps.find((s) => !s.ok)
+    const cls: RecycleAbortClass = failed ? classifyRecycleFailure(failed) : 'other'
+    const detail = (failed?.detail ?? 'no step failed').replace(/\s+/g, ' ').slice(0, 200)
+    metrics.inc(`${M.recycleAborted}{class="${cls}"}`)
+    console.error(
+      `[pool] recycle ${runtimeKey} ABORTED class=${cls} step=${failed?.step ?? 'none'} — ${detail}; nothing removed`,
+    )
   }
 
   /**
@@ -9662,6 +11683,13 @@ export class MetalWarmPool {
       reason?: string
       noteTmp?: (tmp: DroppedTmpReport) => void
       /**
+       * Called when the data step's host capture left the guest FROZEN, which it
+       * does so nothing can be written between the captured point and the
+       * destroy that follows. Whoever receives this must thaw the VM unless it
+       * really is about to destroy it (SHO-710 review).
+       */
+      holdQuiesce?: (how: 'guest-freeze' | 'firecracker-pause') => void
+      /**
        * Run every step even after one fails, keeping today's behaviour for an
        * operator-initiated force recycle. A non-forced recycle STOPS at the
        * first failure (SHO-584): it is going to abort, and each remaining export
@@ -9669,12 +11697,15 @@ export class MetalWarmPool {
        */
       force?: boolean
     } = {},
-  ): Promise<boolean> {
+  ): Promise<{ ok: boolean; firstFailure?: RecycleStep }> {
     // The first step that failed. Once set, a non-forced pass records every
     // remaining step as skipped and does no more work: after the repo export
     // failed on a corrupt `.git`, running data → home → source anyway is how one
     // VM re-quarantined 525 MB every ten minutes for six days (SHO-584).
     let failed: string | null = null
+    // The step object for that first REAL failure — never one of the `skipped:`
+    // entries below, which is the distinction `rotateStale` classifies on.
+    let firstFailure: RecycleStep | undefined
     const run = async (step: string, fn: () => Promise<string | null>) => {
       if (failed && !opts.force) {
         steps.push({ step, ok: false, detail: `skipped: ${failed} failed` })
@@ -9682,11 +11713,19 @@ export class MetalWarmPool {
       }
       try {
         const problem = await fn()
-        steps.push(problem ? { step, ok: false, detail: problem } : { step, ok: true })
-        if (problem && !failed) failed = step
+        const rec: RecycleStep = problem ? { step, ok: false, detail: problem } : { step, ok: true }
+        steps.push(rec)
+        if (problem && !failed) {
+          failed = step
+          firstFailure = rec
+        }
       } catch (err: any) {
-        steps.push({ step, ok: false, detail: err?.message ?? String(err) })
-        if (!failed) failed = step
+        const rec: RecycleStep = { step, ok: false, detail: err?.message ?? String(err) }
+        steps.push(rec)
+        if (!failed) {
+          failed = step
+          firstFailure = rec
+        }
       }
     }
     const isWorkspace = a.projectId.startsWith('ws:')
@@ -9714,6 +11753,13 @@ export class MetalWarmPool {
 
     await run('repo', async () => {
       if (a.repoHydratePending) return null
+      // A published runtime never commits, and its source is the project's
+      // read-only copy: there is nothing of its own to make durable. Writing one
+      // anyway is what made these VMs conflict on every rotation — 1,573 of the
+      // 2,286 `etag=none` refusals in 24 h were `published:*` keys (SHO-711).
+      // `saveRepoInner` has always returned early for this class; this path did
+      // not, so it was the only writer left.
+      if (publishedSourceId(a.projectId)) return null
       if (this.repoLineageOf(a).kind === 'untrusted') {
         // A cold boot restores the durable copy, so this is still a failed step
         // (a non-forced recycle aborts). But the work must exist somewhere: the
@@ -9745,40 +11791,11 @@ export class MetalWarmPool {
         })
       await exportRepo()
       if (out === undefined) await exportRepo()
-      return out === 'written' || out === 'empty' ? null : `repo ${out}`
-    })
-
-    await run('data', async () => {
-      // Twice: the first may join an in-flight periodic export (possibly
-      // throttled). The second is a cheap 304 when the first already landed.
-      // Caught rather than thrown: a snapshot failure has to be classified
-      // before it can be named, and `run` would otherwise record the raw
-      // SQLite message as the reason.
-      let saveError: unknown
-      try {
-        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
-        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
-      } catch (err) {
-        saveError = err
-      }
-      if (a.dataExportUnsupported) return 'guest cannot export its database (predates /pool/export-data)'
-      // A database the guest cannot snapshot is a database this recycle cannot
-      // carry across: the cold boot would hydrate whatever the durable archive
-      // last held, and nothing can prove that is still this data. Refusing is
-      // the only option that cannot lose writes; `rotateStale` turns this into
-      // `stale_rootfs_blocked` with the SQLite error on the VM's status.
-      if (a.dataSnapshotFailure) {
-        return `database not persisted — ${a.dataSnapshotFailure.message}`
-      }
-      if (saveError) throw saveError
-      const untrusted = isWorkspace
-        ? Object.entries(a.memberData ?? {})
-            .filter(([, s]) => s.untrustedReason)
-            .map(([id, s]) => `${id}: ${s.untrustedReason}`)
-        : a.dataUntrustedReason
-          ? [a.dataUntrustedReason]
-          : []
-      return untrusted.length ? `database not persisted — ${untrusted.join('; ')}` : null
+      // The lineage is in the detail so a refusal is classifiable without a
+      // second log line: `repo quarantined (etag=none)` is a create-only VM
+      // against an existing durable repo (healable), `repo quarantined
+      // (etag=<sha>)` is a real mismatch (possible split brain).
+      return out === 'written' || out === 'empty' ? null : `repo ${out} (etag=${a.repoParentEtag ?? 'none'})`
     })
 
     if (homeStateEligible(a.publishedSubdomain)) {
@@ -9827,7 +11844,78 @@ export class MetalWarmPool {
       return out === 'written' || out === 'empty' ? null : `source ${out}`
     })
 
-    return steps.every((s) => s.ok)
+    // Data goes LAST (SHO-710 review). It is the step that can fall back to a
+    // host capture, and a capture taken while the guest is still running is a
+    // capture the guest can write past: `home`, `published-data`, `stop-tasks`
+    // and `source` all work on the live VM and used to run after it, so a
+    // rotation lost everything written in between. Being last, and holding the
+    // quiesce when the capture succeeds, is what makes "pause → capture →
+    // destroy without ever resuming" literally true — `recycleInner` thaws only
+    // if it does not destroy.
+    await run('data', async () => {
+      // Twice: the first may join an in-flight periodic export (possibly
+      // throttled). The second is a cheap 304 when the first already landed.
+      // Caught rather than thrown: a snapshot failure has to be classified
+      // before it can be named, and `run` would otherwise record the raw
+      // SQLite message as the reason.
+      let saveError: unknown
+      try {
+        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
+        await this.saveProjectDataToStore(a, { final: true, reason: 'recycle' })
+      } catch (err) {
+        saveError = err
+      }
+      const guestFailed =
+        !!a.dataExportUnsupported ||
+        !!a.dataSnapshotFailure ||
+        !!a.dataBackupFailure ||
+        !!saveError ||
+        (isWorkspace
+          ? Object.values(a.memberData ?? {}).some((s) => s.untrustedReason)
+          : !!a.dataUntrustedReason)
+      if (guestFailed) {
+        // The guest cannot get its own database out — the deadlock SHO-710 is
+        // about: this VM can only reach fixed guest code through a recycle, and
+        // a recycle needs this backup. So the HOST takes it, off the disks, and
+        // the rotation proceeds (a clean capture goes through the same lineage
+        // guard; a damaged one lands on the raw/recovered keys and this step
+        // still fails, because a cold boot must not silently pick a lossy copy).
+        const captured = await this.captureDataFromDisks(a, { reason: 'recycle', keepQuiesced: true })
+        if (captured.quiesceHeld) opts.holdQuiesce?.(captured.quiesceHeld)
+        if (captured.ok && !captured.lossy) {
+          console.warn(
+            `[pool] recycle data step satisfied by a host capture for ${a.projectId}: the guest's exporter failed (${captured.reason})` +
+              (captured.quiesceHeld ? ' (guest held frozen for destroy)' : ''),
+          )
+          return null
+        }
+        const untrusted = isWorkspace
+          ? Object.entries(a.memberData ?? {})
+              .filter(([, s]) => s.untrustedReason)
+              .map(([id, s]) => `${id}: ${s.untrustedReason}`)
+          : a.dataUntrustedReason
+            ? [a.dataUntrustedReason]
+            : []
+        // Named before generic: "the database is malformed" explains why the
+        // host capture could not rescue it, and "no_workspace_drive" on its own
+        // says nothing about the database at all. The class suffix is SHO-711's:
+        // a database nobody can snapshot and one whose lineage is unproven are
+        // different failures with different fixes, and the abort log has to tell
+        // them apart.
+        if (a.dataExportUnsupported) return 'guest cannot export its database (predates /pool/export-data)'
+        if (a.dataSnapshotFailure) {
+          return `database not persisted (snapshot failed) — ${a.dataSnapshotFailure.message}`
+        }
+        if (a.dataBackupFailure) return `database not persisted (${a.dataBackupFailure.reason}) — ${a.dataBackupFailure.message}`
+        if (untrusted.length) return `database not persisted (untrusted) — ${untrusted.join('; ')}`
+        if (captured.error) return `host capture failed — ${captured.error}`
+        if (saveError) throw saveError
+      }
+      // `guestFailed` is false, so there is no untrusted reason left to report.
+      return null
+    })
+
+    return { ok: steps.every((s) => s.ok), ...(firstFailure ? { firstFailure } : {}) }
   }
 
   /**
@@ -9861,6 +11949,14 @@ export class MetalWarmPool {
         ...(staged ? { stagedSnapshotIdentity: staged.rootfsIdentity } : {}),
         durability: this.durabilityOf(a),
         ...(a.dataSnapshotFailure ? { dataSnapshot: a.dataSnapshotFailure } : {}),
+        // Every backup failure reason, the last covered write, and the last
+        // recycle refusal — the three things an operator needs and used to have
+        // to reconstruct from journal text (SHO-710).
+        ...(a.dataBackupFailure ? { dataBackup: a.dataBackupFailure } : {}),
+        ...(a.dataLastCoveredAt ? { dataLastCoveredAt: a.dataLastCoveredAt } : {}),
+        ...(a.dataHostCaptureAt ? { dataHostCaptureAt: a.dataHostCaptureAt } : {}),
+        ...(this.backupCoverageReport(a) ? { backupCoverage: this.backupCoverageReport(a) } : {}),
+        ...(a.staleDataRefused ? { staleDataRefused: a.staleDataRefused } : {}),
         ...(this.rotationBlockedOf(a.projectId) ? { rotationBlocked: this.rotationBlockedOf(a.projectId) } : {}),
       }
     }

@@ -846,6 +846,38 @@ export default { port: Number(process.env.PORT) || 3001, fetch: app.fetch }
       expect(env.DATABASE_URL).toBe(`file:${FIXED_CWD}/prisma/dev.db`)
     })
 
+    test('single-project runtime uses the host-supplied SHOGO_HOSTED_APP_DATABASE_URL', () => {
+      const env = resolveApiServerEnv({
+        parentEnv: { SHOGO_HOSTED_APP_DATABASE_URL: ' postgres://app_rt@pg/odin?schema=app_42 ', DATABASE_URL: 'postgres://platform/db' },
+        portStr: PORT,
+        cwd: FIXED_CWD,
+      })
+      expect(env.DATABASE_URL).toBe('postgres://app_rt@pg/odin?schema=app_42')
+    })
+
+    test('workspace projects ignore SHOGO_HOSTED_APP_DATABASE_URL (their DB comes from the map)', () => {
+      const env = resolveApiServerEnv({
+        parentEnv: { SHOGO_HOSTED_APP_DATABASE_URL: 'postgres://pg/host_app' },
+        portStr: PORT,
+        cwd: FIXED_CWD,
+        projectId: 'proj-a',
+      })
+      expect(env.DATABASE_URL).toBe(`file:${FIXED_CWD}/prisma/dev.db`)
+    })
+
+    // Blocker regression (SHO-684): the desktop sets SHOGO_APP_DATABASE_URL to
+    // its OWN shogo.db and every agent runtime inherits it. That must never be
+    // mistaken for a host-supplied app database — otherwise the App server and
+    // generate point at the desktop database.
+    test('the desktop SHOGO_APP_DATABASE_URL is not a host-supplied app database', () => {
+      const env = resolveApiServerEnv({
+        parentEnv: { SHOGO_APP_DATABASE_URL: 'file:/Users/me/Library/Application Support/Shogo/data/shogo.db' },
+        portStr: PORT,
+        cwd: FIXED_CWD,
+      })
+      expect(env.DATABASE_URL).toBe(`file:${FIXED_CWD}/prisma/dev.db`)
+    })
+
     test('malformed WORKSPACE_DATABASE_URLS falls back to sqlite (never breaks the sidecar)', () => {
       const env = resolveApiServerEnv({
         parentEnv: { WORKSPACE_DATABASE_URLS: '{ not json' },

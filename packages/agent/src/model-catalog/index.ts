@@ -102,7 +102,7 @@ export {
   type ModelPriceRates,
 } from './helpers'
 
-export { ADAPTIVE_THINKING_MODEL_MARKERS, supportsAdaptiveThinking } from './thinking'
+export { ADAPTIVE_THINKING_MODEL_MARKERS, hasPreservedThinking, supportsAdaptiveThinking } from './thinking'
 
 export {
   endpointsOf,

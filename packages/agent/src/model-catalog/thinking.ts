@@ -34,3 +34,20 @@ export const ADAPTIVE_THINKING_MODEL_MARKERS: readonly string[] = [
 export function supportsAdaptiveThinking(apiModel: string): boolean {
   return ADAPTIVE_THINKING_MODEL_MARKERS.some((marker) => apiModel.includes(marker))
 }
+
+/**
+ * Claude 5.x point releases (`claude-opus-5-5`, `claude-haiku-5-5-20261007`).
+ * The lookahead keeps a dated 5.0 snapshot (`claude-opus-5-20260801`) out.
+ */
+const PRESERVED_THINKING_MODEL = /(?:opus|sonnet|haiku|fable|mythos)-5[-.][1-9](?!\d)/
+
+/**
+ * True when Anthropic binds this model's thinking blocks to everything before
+ * them, and can 400 a replayed block once `system`, `tools` or an earlier
+ * message has changed ("The block is bound to a different conversation").
+ *
+ * https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+ */
+export function hasPreservedThinking(apiModel: string): boolean {
+  return PRESERVED_THINKING_MODEL.test(apiModel)
+}

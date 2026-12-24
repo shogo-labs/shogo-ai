@@ -2,17 +2,28 @@
 # Native smoke (Maestro)
 # =============================================================================
 # The release workflows (ios.yml / android.yml) only compile natively when the
-# Expo fingerprint changes, and nothing ever launches the binary before it
-# reaches the stores. Native-only regressions (layout, keyboard, blur backdrop,
+# Expo fingerprint changes, and nothing ever launched the binary before it
+# reached the stores. Native-only regressions (layout, keyboard, blur backdrop,
 # Play Billing patch) therefore shipped with a green CI.
 #
 # This builds staging-pointed release binaries for a simulator / emulator and
 # runs apps/mobile/.maestro/smoke.yaml in light and dark appearance, uploading
-# the screenshots. Android also runs on PRs that touch native inputs as a
-# Gradle compile check.
+# the screenshots.
 #
-# Optional secrets NATIVE_E2E_EMAIL / NATIVE_E2E_PASSWORD (a staging account)
-# extend the flow through sign-in to the home composer.
+# The iOS lane compiles with the same Xcode the release build uses
+# (scripts/ci/select-release-xcode.sh), boots an iPhone on the newest available
+# iOS runtime, and cold-launches the app for 20 s before Maestro, failing on a
+# crash or a Shogo-*.ips report (SHO-730: 2.7.6/2.7.7 trapped in UIKit at launch
+# on iOS 27 while this lane built and booted on Xcode 26 / iOS 26).
+#
+# The flow SIGNS IN (SHO-728). A throwaway account is minted per run through the
+# e2e backdoor, the flow signs in with it, proves home's authed loads resolved,
+# relaunches cold to prove the SecureStore session survived, and signs out; the
+# account is deleted afterwards. Both lanes run on PRs that touch the mobile
+# auth/dependency surface, which is how an auth regression is supposed to be
+# caught before the App Store: 2.7.6 shipped a build that could not sign in at
+# all because the credentials were simply never set and this workflow only
+# reached the login screen.
 # =============================================================================
 name: Native smoke
 
@@ -24,10 +35,26 @@ on:
     paths:
       - 'patches/**'
       - 'apps/mobile/package.json'
+      # A dependency can move under us through the lockfile alone (SEC-7 was
+      # exactly that class of upgrade), so a lock-only change runs the lanes too.
+      - 'bun.lock'
       - 'apps/mobile/app.json'
       - 'apps/mobile/plugins/**'
+      - 'apps/mobile/lib/auth-client.ts'
+      - 'apps/mobile/lib/authed-fetch-init.ts'
+      - 'apps/mobile/lib/authed-event-source.ts'
+      - 'apps/mobile/lib/android-oauth-redirect.ts'
+      - 'apps/mobile/lib/api.ts'
       - 'apps/mobile/.maestro/**'
+      # The sign-in form is shared-ui, not mobile: without these the lane that
+      # exists to catch an auth regression never runs when the form changes.
+      - 'packages/shared-ui/src/screens/LoginScreen.tsx'
+      - 'packages/shared-ui/src/primitives/Input.tsx'
       - 'scripts/ci/native-maestro.sh'
+      - 'scripts/ci/native-e2e-account.ts'
+      # The release toolchain is chosen by this script now (SHO-730); a change
+      # to it changes what the lane builds and boots with.
+      - 'scripts/ci/select-release-xcode.sh'
       - '.github/workflows/native-smoke.yml'
 
 concurrency:
@@ -40,6 +67,12 @@ permissions:
 env:
   STAGING_API_URL: https://studio.staging.shogo.ai
   MAESTRO_VERSION: cli-2.10.0
+  # Maestro builds and installs its XCUITest runner on a cold macOS runner before
+  # the first flow runs. The default driver-startup timeout (120 s) is what run
+  # 49276767585 died on — `LocalXCTestInstaller$IOSDriverTimeoutException: iOS
+  # driver not ready in time` — and then `Device became unreachable during
+  # setPermissions` on the retry. The build above passed; only the driver was late.
+  MAESTRO_DRIVER_STARTUP_TIMEOUT: '600000'
 
 jobs:
   android:
@@ -133,6 +166,12 @@ jobs:
       - name: Install Maestro
         run: bash scripts/ci/install-maestro.sh
 
+      - name: Mint the e2e account this run signs in with
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: bun run scripts/ci/native-e2e-account.ts
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -145,8 +184,8 @@ jobs:
           PLATFORM: android
           APP_ID: ai.shogo.mobile
           MAESTRO_OUT: ${{ runner.temp }}/maestro-out
-          EMAIL: ${{ secrets.NATIVE_E2E_EMAIL }}
-          PASSWORD: ${{ secrets.NATIVE_E2E_PASSWORD }}
+          EMAIL: ${{ env.EMAIL }}
+          PASSWORD: ${{ env.PASSWORD }}
         with:
           api-level: 34
           arch: x86_64
@@ -154,29 +193,45 @@ jobs:
           disable-animations: true
           script: adb install -r apps/mobile/android/app/build/outputs/apk/release/app-release.apk && bash scripts/ci/native-maestro.sh
 
+      - name: Delete the e2e account
+        if: always()
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: |
+          if [ -n "${EMAIL:-}" ]; then
+            bun run scripts/ci/native-e2e-account.ts --delete "$EMAIL"
+          fi
+
       - name: Upload screenshots and reports
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: native-smoke-android
-          path: ${{ runner.temp }}/maestro-out
-          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/maestro-out
+            apps/mobile/.maestro/*.png
+            ~/.maestro/tests
+          if-no-files-found: error
 
   ios:
     name: iOS (simulator)
-    if: github.event_name != 'pull_request'
+    # Both lanes on the same path-filtered PRs (SHO-728). The nightly iOS lane
+    # had been red since Nov 13 with nobody watching; running it on mobile
+    # auth/dependency PRs is what makes that visible while it still matters.
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Select newest Xcode
-        run: |
-          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_*.app' | sort -V | tail -1)
-          sudo xcode-select -s "${XCODE:-/Applications/Xcode.app}/Contents/Developer"
-          xcodebuild -version > "$RUNNER_TEMP/xcode-version.txt"
-          cat "$RUNNER_TEMP/xcode-version.txt"
+      - name: Select release Xcode (shared with the release build)
+        # Same script ios.yml runs (SHO-730): the lane must compile with the
+        # toolchain that ships. 2.7.6/2.7.7 were built with the iOS 27 SDK while
+        # this lane ran Xcode 26, so it was green on a binary that trapped at
+        # launch on iOS 27.
+        id: xcode
+        run: bash scripts/ci/select-release-xcode.sh
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -240,7 +295,13 @@ jobs:
         env:
           EXPO_PUBLIC_API_URL: ${{ env.STAGING_API_URL }}
           EXPO_PUBLIC_APP_ENV: staging_app
-          PROJECT_ROOT: ${{ github.workspace }}
+          # expo-updates' "Generate updates resources" phase runs Metro from
+          # PROJECT_ROOT. It must be the APP (apps/mobile), not the repo root:
+          # from the repo root Metro skips apps/mobile/metro.config.js and cannot
+          # resolve metro-runtime/src/modules/asyncRequire, so any dynamic
+          # import() fails the phase — the nightly `Build for simulator` failure
+          # in run 49157873011 (SHO-728), and the same reason ios.yml sets this.
+          PROJECT_ROOT: ${{ github.workspace }}/apps/mobile
           ENTRY_FILE: ${{ github.workspace }}/apps/mobile/index.js
         run: |
           set -o pipefail
@@ -257,31 +318,112 @@ jobs:
             PROVISIONING_PROFILE_SPECIFIER= \
             | xcbeautify || exit "${PIPESTATUS[0]}"
 
-      - name: Boot simulator and install
+      - name: Boot simulator and install (newest iOS runtime)
+        # Boot an iPhone on the newest iOS runtime the runner has (SHO-730). The
+        # old step took the first device in the list — the oldest runtime —
+        # which can never reproduce an iOS-27-only trap.
         run: |
+          set -euo pipefail
+          RUNTIMES=$(xcrun simctl list runtimes -j)
+          RUNTIME_ID=$(echo "$RUNTIMES" \
+            | jq -r '[.runtimes[] | select(.platform == "iOS") | select(.isAvailable != false) | select((.availability // "") != "(unavailable)")]
+                     | sort_by(.version | split(".") | map(tonumber))
+                     | last | .identifier // empty')
+          if [ -z "$RUNTIME_ID" ]; then
+            echo "::error::no available iOS simulator runtime"
+            echo "$RUNTIMES"
+            exit 1
+          fi
+          RUNTIME_NAME=$(echo "$RUNTIMES" | jq -r --arg id "$RUNTIME_ID" '.runtimes[] | select(.identifier == $id) | .name')
           UDID=$(xcrun simctl list devices available -j \
-            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("^iPhone"))][0].udid')
-          [ -n "$UDID" ] && [ "$UDID" != null ] || { echo "::error::no iPhone simulator available"; exit 1; }
+            | jq -r --arg rt "$RUNTIME_ID" '[(.devices[$rt] // [])[] | select(.isAvailable != false) | select(.name | test("^iPhone"))] | sort_by(.name) | last | .udid // empty')
+          if [ -z "$UDID" ]; then
+            echo "::error::no iPhone simulator on runtime $RUNTIME_NAME ($RUNTIME_ID)"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Booting iPhone simulator $UDID on $RUNTIME_NAME ($RUNTIME_ID)"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          echo "SIM_RUNTIME=$RUNTIME_NAME" >> "$GITHUB_ENV"
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl install "$UDID" "$RUNNER_TEMP/dd/Build/Products/Release-iphonesimulator/Shogo.app"
 
+      - name: Cold-launch crash check
+        # 2.7.6/2.7.7 trapped in UIKit ~5 s after launch on iOS 27, before JS or
+        # Sentry started, so nothing inside the app could see it (SHO-730). Launch
+        # the installed binary, wait 20 s, then require the process to still be
+        # alive and no Shogo-*.ips crash report to exist. Any report fails the
+        # lane and is printed.
+        run: |
+          set -euo pipefail
+          APP_ID="ai.shogo.app"
+          REPORT_DIR="$HOME/Library/Logs/DiagnosticReports"
+          rm -f "$REPORT_DIR"/Shogo-*.ips 2>/dev/null || true
+
+          LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" "$APP_ID")
+          echo "$LAUNCH_OUT"
+          PID=$(echo "$LAUNCH_OUT" | awk '{print $2}')
+          sleep 20
+
+          CRASHED=0
+          if [ -n "$PID" ] && ! kill -0 "$PID" 2>/dev/null; then
+            echo "::error title=App not running after 20s::Shogo (pid $PID) exited within 20 s of a cold launch on $SIM_RUNTIME."
+            CRASHED=1
+          fi
+
+          REPORTS=$(ls "$REPORT_DIR"/Shogo-*.ips 2>/dev/null || true)
+          if [ -n "$REPORTS" ]; then
+            echo "::error title=Cold-launch crash report::Shogo left a crash report after a cold launch on $SIM_RUNTIME — see the printed report and the native-smoke-ios artifact."
+            while IFS= read -r report; do
+              [ -n "$report" ] || continue
+              echo "===== $report ====="
+              cat "$report"
+            done <<< "$REPORTS"
+            CRASHED=1
+          fi
+
+          if [ "$CRASHED" != "0" ]; then
+            exit 1
+          fi
+          echo "Cold launch on $SIM_RUNTIME stayed alive for 20 s with no crash report."
+
       - name: Install Maestro
         run: bash scripts/ci/install-maestro.sh
+
+      - name: Mint the e2e account this run signs in with
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: bun run scripts/ci/native-e2e-account.ts
 
       - name: Run Maestro
         env:
           PLATFORM: ios
           APP_ID: ai.shogo.app
           MAESTRO_OUT: ${{ runner.temp }}/maestro-out
-          EMAIL: ${{ secrets.NATIVE_E2E_EMAIL }}
-          PASSWORD: ${{ secrets.NATIVE_E2E_PASSWORD }}
+          EMAIL: ${{ env.EMAIL }}
+          PASSWORD: ${{ env.PASSWORD }}
         run: bash scripts/ci/native-maestro.sh
+
+      - name: Delete the e2e account
+        if: always()
+        env:
+          STAGING_API_URL: ${{ env.STAGING_API_URL }}
+          SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
+        run: |
+          if [ -n "${EMAIL:-}" ]; then
+            bun run scripts/ci/native-e2e-account.ts --delete "$EMAIL"
+          fi
 
       - name: Upload screenshots and reports
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: native-smoke-ios
-          path: ${{ runner.temp }}/maestro-out
-          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/maestro-out
+            apps/mobile/.maestro/*.png
+            ~/.maestro/tests
+            ~/Library/Logs/DiagnosticReports/Shogo-*.ips
+          if-no-files-found: error

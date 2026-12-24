@@ -100,8 +100,19 @@ export async function handleExportHome(
     })
   } catch (err: any) {
     if (err instanceof HomeStateTooLargeError) {
-      console.error(`[pool/export-home] refused: ${err.message}`)
-      return Response.json({ error: err.message }, { status: 413 })
+      // Name the ceiling, not just "too large": the host puts `code` in the
+      // rotation's step detail and the abort log, so ops can see which limit
+      // 25–29 workspaces an hour were tripping (SHO-711).
+      console.error(`[pool/export-home] refused (${err.code}): ${err.message}`)
+      return Response.json(
+        {
+          error: err.message,
+          code: err.code,
+          limit: err.limit,
+          ...(err.bytes !== undefined ? { bytes: err.bytes } : {}),
+        },
+        { status: 413 },
+      )
     }
     console.error('[pool/export-home] failed:', err?.message ?? err)
     return Response.json({ error: err?.message ?? 'export failed' }, { status: 500 })
@@ -115,11 +126,19 @@ export async function handleHydrateHome(req: Request, opts: { env?: NodeJS.Proce
   if (!cfg) return disabled()
 
   const declared = Number(req.headers.get('content-length') ?? '0')
-  if (declared > HOME_STATE_MAX_BLOB_BYTES) return Response.json({ error: 'home archive too large' }, { status: 413 })
+  if (declared > HOME_STATE_MAX_BLOB_BYTES) {
+    return Response.json(
+      { error: 'home archive too large', code: 'home_packed_too_large', limit: HOME_STATE_MAX_BLOB_BYTES, bytes: declared },
+      { status: 413 },
+    )
+  }
   const blob = new Uint8Array(await req.arrayBuffer())
   if (blob.byteLength === 0) return Response.json({ error: 'empty archive' }, { status: 400 })
   if (blob.byteLength > HOME_STATE_MAX_BLOB_BYTES) {
-    return Response.json({ error: 'home archive too large' }, { status: 413 })
+    return Response.json(
+      { error: 'home archive too large', code: 'home_packed_too_large', limit: HOME_STATE_MAX_BLOB_BYTES, bytes: blob.byteLength },
+      { status: 413 },
+    )
   }
 
   try {

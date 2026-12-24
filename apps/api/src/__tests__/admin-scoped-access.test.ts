@@ -88,6 +88,9 @@ const CREATOR_DETAIL = '/api/admin/creators/u_123'
 const INFRA = '/api/admin/analytics/infra-current'
 const HEARTBEATS = '/api/admin/heartbeats/overview'
 const CONTENT_APPLICATION = '/api/admin/affiliates/aff_1/content-application'
+// The India offer's readout (SHO-727): platform revenue, so super_admin only.
+const INTRO_OFFER_REPORT =
+  '/api/admin/analytics/intro-offer-report?offer=india_intro&country=IN&from=2026-12-13&to=2026-12-13'
 
 /** POST an approve action to the (creators:write-gated) content-application route. */
 function approveCreator(app: Hono) {
@@ -105,6 +108,9 @@ describe('admin scoped access matrix', () => {
     expect((await app.request(OVERVIEW)).status).toBe(200)
     expect((await app.request(USAGE)).status).toBe(200)
     expect((await app.request(CREATORS)).status).toBe(200)
+    // Past the gate; with no Stripe key in this environment the handler answers
+    // 503 rather than 403, which is what proves authorization passed.
+    expect((await app.request(INTRO_OFFER_REPORT)).status).not.toBe(403)
   })
 
   test('analytics:read umbrella sees both marketing + ai analytics but not creators or infra/heartbeats', async () => {
@@ -117,6 +123,8 @@ describe('admin scoped access matrix', () => {
     expect((await app.request(CREATOR_DETAIL)).status).toBe(403)
     expect((await app.request(INFRA)).status).toBe(403)
     expect((await app.request(HEARTBEATS)).status).toBe(403)
+    // The intro-offer readout is platform revenue: not delegable to a scope.
+    expect((await app.request(INTRO_OFFER_REPORT)).status).toBe(403)
   })
 
   test('marketing:read admin sees shared + marketing endpoints but not ai-only endpoints', async () => {

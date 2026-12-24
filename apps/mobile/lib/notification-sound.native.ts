@@ -7,7 +7,7 @@
 
 export type MessageSoundKind = 'dm' | 'mention' | 'thread' | 'other'
 export type MessageSoundLevel = 'default' | 'subtle' | 'off'
-export type MessageTone = 'knock' | 'chirp' | 'pristine' | 'definite' | 'juntos' | 'confirmation' | 'question' | 'glass'
+export type MessageTone = 'drift' | 'ember' | 'knock' | 'chirp' | 'pristine' | 'definite' | 'juntos' | 'confirmation' | 'question' | 'glass'
 
 export interface Tone {
   frequency: number

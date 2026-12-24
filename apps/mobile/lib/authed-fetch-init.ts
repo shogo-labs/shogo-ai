@@ -9,7 +9,7 @@
  * and these builders are exactly what the tests need to assert against.
  */
 import { Platform } from 'react-native'
-import { authClient } from './auth-client'
+import { nativeSessionCookie } from './auth-client'
 
 /**
  * The headers a native request to an authenticated URL needs, for a caller that
@@ -19,7 +19,7 @@ import { authClient } from './auth-client'
  */
 export function nativeAuthHeaders(): Record<string, string> {
   if (Platform.OS === 'web') return {}
-  const cookie = (authClient as any).getCookie?.()
+  const cookie = nativeSessionCookie()
   return cookie ? { Cookie: cookie } : {}
 }
 
@@ -42,8 +42,8 @@ export function authedCredentials(): RequestCredentials {
  * On web: `credentials: 'include'` so the browser sends the session cookie
  * cross-origin (web app :8081 -> API :8002).
  *
- * On native: the session cookie from Expo SecureStore (via Better Auth's
- * `getCookie()`) as a `Cookie` header, **and** `credentials: 'omit'`.
+ * On native: the session cookie from Expo SecureStore (via
+ * `nativeSessionCookie()`) as a `Cookie` header, **and** `credentials: 'omit'`.
  *
  * The `'omit'` is not cosmetic. `expo/fetch` turns an *undefined* credentials
  * into `'include'` (node_modules/expo/src/winter/fetch/fetch.ts), and on iOS

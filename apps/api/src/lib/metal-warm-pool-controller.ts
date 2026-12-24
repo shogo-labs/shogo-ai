@@ -26,6 +26,7 @@
 import { trace, SpanStatusCode, metrics } from '@opentelemetry/api'
 import { buildProjectEnv, buildPublishedProjectEnv } from './runtime/build-project-env'
 import { buildWorkspaceEnv } from './runtime/build-workspace-env'
+import { workspaceRuntimeKey, publishedRuntimeKey } from './runtime-key'
 import { workspaceRuntimeMembers } from './runtime/workspace-runtime-members'
 import {
   getMetalPlacementRegistry,
@@ -47,23 +48,12 @@ import {
 } from './workspace-compute-budget'
 
 /**
- * The controller keys every runtime by an opaque string. A dev/preview runtime
- * uses the bare `projectId`; a LIVE published site uses a distinct
- * `published:{projectId}` key so its always-on, published-mode microVM never
- * collides with the same project's editing VM (different env, different
- * snapshot). Keep this the single source of the convention.
+ * The controller keys every runtime by an opaque string — see `runtime-key.ts`,
+ * which is the single source of the convention (the API's proxied calls name
+ * runtimes with the same keys, SHO-699). Re-exported so every existing importer
+ * keeps working.
  */
-export function publishedRuntimeKey(projectId: string): string {
-  return `published:${projectId}`
-}
-
-/**
- * Workspace-session runtimes are keyed by workspace. Project canvases instead
- * get an anchored merged-root runtime, isolated by their anchor project.
- */
-export function workspaceRuntimeKey(workspaceId: string, anchorProjectId?: string): string {
-  return anchorProjectId ? `ws:proj:${anchorProjectId}` : `ws:${workspaceId}`
-}
+export { workspaceRuntimeKey, publishedRuntimeKey }
 
 /**
  * Parse a Kubernetes-style storage quantity into MiB, for the workspace-drive
@@ -529,7 +519,13 @@ const COLD_OPEN_WEIGHT = Math.max(0, parseFloat(process.env.METAL_PLACEMENT_COLD
 const COLD_OPEN_WINDOW_MS = parseInt(process.env.METAL_PLACEMENT_COLD_OPEN_WINDOW_MS || '600000', 10)
 
 /** Resolve outcomes the caller retries into the same placement: the user is still waiting. */
-const RETRIED_WAKE_MODES = new Set(['assign_timeout', 'owner_unreachable', 'assign_failed_owner', 'all_hosts_failed'])
+const RETRIED_WAKE_MODES = new Set([
+  'assign_timeout',
+  'owner_unreachable',
+  'assign_failed_owner',
+  'agent_restarting',
+  'all_hosts_failed',
+])
 /**
  * Upper bound on a host's /stop reply, which includes the durable snapshot
  * upload. Kept under the ~100s edge proxy limit because the user stop route
@@ -578,6 +574,30 @@ export class MetalHostUnreachableError extends Error {
   ) {
     super(`metal host ${hostId} unreachable: ${(cause as any)?.message ?? cause}`)
     this.name = 'MetalHostUnreachableError'
+  }
+}
+
+/**
+ * The owner host answered `/assign` with the startup gate's 503
+ * (`x-metal-restarting`): it is still re-adopting the microVMs that survived
+ * its restart, so it will not place anything yet.
+ *
+ * This is NOT a host failure. The VMs the project runs on are alive there and
+ * the next attempt re-attaches them, so the placement is kept and the caller
+ * retries into the SAME host. Failing over here is precisely how a project ends
+ * up with two VMs and loses the unsaved one (SHO-720).
+ */
+export class MetalAgentRestartingError extends Error {
+  readonly code = 'METAL_AGENT_RESTARTING'
+  constructor(
+    readonly hostId: string,
+    detail?: string,
+  ) {
+    super(
+      detail ??
+        `metal host ${hostId} is still adopting its live VMs after a restart — keeping the placement instead of failing over`,
+    )
+    this.name = 'MetalAgentRestartingError'
   }
 }
 
@@ -712,6 +732,12 @@ export interface MetalHostDrainReport {
 
 interface AssignResult {
   url: string
+  /**
+   * The identity the URL serves, echoed by an agent on the SHO-699 release. A
+   * key that differs from the one we asked for is a misroute: the URL is refused
+   * and never cached.
+   */
+  runtimeKey?: string
   mode?: 'assigned' | 'resumed' | 'prewarmed'
   /** Set with `mode:'prewarmed'`: the staged snapshot already held for this runtime. */
   stagedSnapshotIdentity?: string
@@ -831,7 +857,7 @@ type EnvBuilder = (
 type PublishedEnvBuilder = (
   projectId: string,
   subdomain: string,
-  opts?: { alwaysOn?: boolean },
+  opts?: { alwaysOn?: boolean; commitSha?: string },
 ) => Promise<Record<string, string>>
 type FetchImpl = typeof fetch
 interface BudgetDeps {
@@ -1492,6 +1518,25 @@ export class MetalWarmPoolController {
           } catch (err) {
             lastErr = err
 
+            // The owner is mid-restart and holding its live VMs: nothing was
+            // placed and nothing was started, so retry into THIS host rather than
+            // letting the loop place the project on another one — that is the
+            // duplicate VM (and the lost work) this whole guard is for (SHO-720).
+            if (err instanceof MetalAgentRestartingError) {
+              this.projectHost.set(projectId, host.hostId)
+              if (!provisional) void this.registry.setPlacement(projectId, host.hostId, 'local').catch(() => {})
+              this.urlCache.delete(projectId)
+              if (gotLease) void this.registry.releaseLease(projectId, this.holderId).catch(() => {})
+              console.warn(
+                `[MetalPool] agent on host ${host.hostId} is still adopting its VMs (503 x-metal-restarting) — ` +
+                  `keeping the placement for ${projectId} instead of failing over`,
+              )
+              wakeMode = 'agent_restarting'
+              span.setAttribute('resolve.method', 'agent_restarting')
+              span.setStatus({ code: SpanStatusCode.ERROR, message: 'agent still adopting' })
+              throw err
+            }
+
             // A staged pre-warm targets the host that owns the key and nothing
             // else: no failover, and no placement change beyond undoing ours.
             if (opts.rootfs) {
@@ -2120,7 +2165,10 @@ export class MetalWarmPoolController {
     return Promise.all(
       keys.map(async (key): Promise<ResizeOutcome> => {
         const host = await this.hostForProject(key)
-        if (!host) return { key }
+        // Not live anywhere: nothing to grow now. Say so explicitly rather than
+        // returning a bare key that reads as success — the size is saved and the
+        // next open applies it (SHO-701).
+        if (!host) return { key, pending: 'next_open' }
         try {
           const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/resize`, {
             method: 'POST',
@@ -2137,8 +2185,14 @@ export class MetalWarmPoolController {
             return { key, error: body?.error ?? `host answered ${res.status}` }
           }
           // The host reports the drive grow result per key; 'unsupported' means
-          // the live VM never saw the new size (SHO-401).
-          return { key, ...(body?.disk !== undefined ? { disk: body.disk } : {}) }
+          // this host cannot grow drives live (drives off, or a guest without
+          // the endpoint), and `diskError` is a grow that failed — the guest did
+          // not grow, or the drive file was missing (SHO-401, SHO-701).
+          return {
+            key,
+            ...(body?.disk !== undefined ? { disk: body.disk } : {}),
+            ...(body?.applied?.diskError ? { error: body.applied.diskError } : {}),
+          }
         } catch (err: any) {
           const message = err?.message ?? String(err)
           console.warn(`[MetalPool] resize ${key} on ${host.hostId} failed: ${message}`)
@@ -2160,7 +2214,8 @@ export class MetalWarmPoolController {
     const key = workspaceRuntimeKey(workspaceId)
     const workspaceDriveMiB = diskStringToMiB(resources.disk)
     const host = await this.hostForProject(key)
-    if (!host) return [{ key }]
+    // Not live: saved, applied on the next open (SHO-701).
+    if (!host) return [{ key, pending: 'next_open' }]
     try {
       const res = await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/resize`, {
         method: 'POST',
@@ -2173,7 +2228,13 @@ export class MetalWarmPoolController {
       })
       const body: any = await res.json().catch(() => ({}))
       if (!res.ok) return [{ key, error: body?.error ?? `host answered ${res.status}` }]
-      return [{ key, ...(body?.disk !== undefined ? { disk: body.disk } : {}) }]
+      return [
+        {
+          key,
+          ...(body?.disk !== undefined ? { disk: body.disk } : {}),
+          ...(body?.applied?.diskError ? { error: body.applied.diskError } : {}),
+        },
+      ]
     } catch (err: any) {
       const message = err?.message ?? String(err)
       console.warn(`[MetalPool] resize ${key} on ${host.hostId} failed: ${message}`)
@@ -2341,34 +2402,47 @@ export class MetalWarmPoolController {
 
   /**
    * Have every host that runs `projectId` write its source backup now
-   * (`{projectId}/project-src.tar.gz`), which is what a published microVM boots
-   * from. Without it the archive is only as new as the editing runtime's last
-   * suspend. `failed` is a runtime that holds the project and could not write
-   * it; `unreachable` is a host that did not answer or predates
-   * `/backup-source`, which may or may not hold it.
+   * (`{projectId}/project-src.tar.gz`) AND the repo a published pod restores
+   * (`{projectId}/repo.git.tar.gz`), before the publish rolls its revision
+   * (SHO-736 §A). Without it the archive is only as new as the editing runtime's
+   * last suspend, which is how several revisions booted hours-old code.
+   * `failed` is a runtime that holds the project and could not write it;
+   * `unreachable` is a host that did not answer or predates `/backup-source`,
+   * which may or may not hold it. `repos` reports the repo half per runtime,
+   * including the sha it was written at — the stamp the published pod verifies.
    */
-  async backupProjectSource(projectId: string): Promise<{
+  async backupProjectSource(
+    projectId: string,
+    opts: { publishedTag?: string; environment?: 'production' | 'staging' } = {},
+  ): Promise<{
     saved: string[]
     failed: Array<{ hostId: string; runtimeKey: string; reason: string }>
     unreachable: Array<{ hostId: string; reason: string }>
+    repos: Array<{ hostId: string; runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }>
   }> {
     const hosts = await this.liveHostsShared()
     const saved: string[] = []
     const failed: Array<{ hostId: string; runtimeKey: string; reason: string }> = []
     const unreachable: Array<{ hostId: string; reason: string }> = []
+    const repos: Array<{ hostId: string; runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }> = []
     await Promise.all(
       hosts.map(async (h) => {
         try {
           const res = await this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/backup-source`, {
             method: 'POST',
             headers: this.agentHeaders(),
-            body: JSON.stringify({ projectId }),
+            body: JSON.stringify({
+              projectId,
+              ...(opts.publishedTag ? { publishedTag: opts.publishedTag } : {}),
+              ...(opts.environment ? { environment: opts.environment } : {}),
+            }),
             signal: AbortSignal.timeout(10 * 60_000),
           })
           const body = (await res.json().catch(() => ({}))) as {
             hostId?: string
             saved?: string[]
             failed?: Array<{ runtimeKey: string; reason: string }>
+            repos?: Array<{ runtimeKey: string; written: boolean; etag: string | null; sha: string | null; reason?: string }>
             error?: string
           }
           const hostId = body.hostId ?? h.hostId
@@ -2378,12 +2452,13 @@ export class MetalWarmPoolController {
           }
           saved.push(...(body.saved ?? []))
           for (const f of body.failed ?? []) failed.push({ hostId, ...f })
+          for (const r of body.repos ?? []) repos.push({ hostId, ...r })
         } catch (err) {
           unreachable.push({ hostId: h.hostId, reason: (err as any)?.message ?? String(err) })
         }
       }),
     )
-    return { saved, failed, unreachable }
+    return { saved, failed, unreachable, repos }
   }
 
   /**
@@ -2457,11 +2532,25 @@ export class MetalWarmPoolController {
       throw new MetalHostUnreachableError(host.hostId, err)
     }
     if (!res.ok) {
+      // The startup gate (or the drain) declined because the agent is still
+      // adopting / still shutting down, not because the host is broken. Keep the
+      // placement and let the caller retry into this host (SHO-720).
+      if (res.status === 503 && res.headers.get('x-metal-restarting')) {
+        throw new MetalAgentRestartingError(host.hostId, await res.text().catch(() => undefined))
+      }
       throw new Error(`metal /assign ${res.status}: ${await res.text().catch(() => '')}`)
     }
     const body = (await res.json()) as AssignResult
     if (body?.mode === 'prewarmed') throw new RuntimePrewarmedError(projectId, body.stagedSnapshotIdentity)
     if (!body?.url) throw new Error('metal /assign returned no url')
+    // A host that hands back a URL naming another runtime is misrouting us
+    // (SHO-699). Refuse it here, before it can be cached or proxied: older
+    // agents send no `runtimeKey`, and the runtime's own 421 is the guard then.
+    if (body.runtimeKey && body.runtimeKey !== projectId) {
+      throw new Error(
+        `metal /assign for ${projectId} returned a URL for ${body.runtimeKey} — refusing the placement`,
+      )
+    }
     return body
   }
 
@@ -2525,7 +2614,7 @@ export class MetalWarmPoolController {
   async getMetalPublishedUrl(
     projectId: string,
     subdomain: string,
-    opts?: { alwaysOn?: boolean },
+    opts?: { alwaysOn?: boolean; commitSha?: string },
   ): Promise<{ url: string; hostId?: string; region?: string }> {
     const key = publishedRuntimeKey(projectId)
     const url = await this.resolveRuntime(key, () => this.publishedEnvBuilder(projectId, subdomain, opts))
@@ -2891,7 +2980,7 @@ export async function listMetalProjects() {
 export async function getMetalPublishedUrl(
   projectId: string,
   subdomain: string,
-  opts?: { alwaysOn?: boolean },
+  opts?: { alwaysOn?: boolean; commitSha?: string },
 ) {
   return getMetalWarmPoolController().getMetalPublishedUrl(projectId, subdomain, opts)
 }

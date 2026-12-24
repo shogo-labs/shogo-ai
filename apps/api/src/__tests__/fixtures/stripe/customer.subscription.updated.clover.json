@@ -1,0 +1,109 @@
+{
+  "id": "evt_1Qk9mPAp5PDuxitpXb0mF4aZ",
+  "object": "event",
+  "api_version": "2026-01-28.clover",
+  "created": 1796265600,
+  "data": {
+    "object": {
+      "id": "sub_1UiTWkAp5PDuxitpQq3cB1rL",
+      "object": "subscription",
+      "billing_cycle_anchor": 1796265600,
+      "cancel_at": null,
+      "cancel_at_period_end": false,
+      "canceled_at": null,
+      "collection_method": "charge_automatically",
+      "created": 1796265600,
+      "currency": "usd",
+      "customer": "cus_Rk2mQ8pLx1",
+      "days_until_due": null,
+      "default_payment_method": "pm_1UiTWjAp5PDuxitpQ0k",
+      "discount": null,
+      "ended_at": null,
+      "items": {
+        "object": "list",
+        "data": [
+          {
+            "id": "si_1UiTWlAp5PDuxitpOverage",
+            "object": "subscription_item",
+            "created": 1796265600,
+            "current_period_start": 1796265600,
+            "current_period_end": 1827801600,
+            "quantity": null,
+            "subscription": "sub_1UiTWkAp5PDuxitpQq3cB1rL",
+            "price": {
+              "id": "price_1TQc9dAp5PDuxitpQ0v3rage",
+              "object": "price",
+              "active": true,
+              "billing_scheme": "per_unit",
+              "currency": "usd",
+              "lookup_key": null,
+              "product": "prod_Rk2mQ8pLx1Overage",
+              "recurring": {
+                "aggregate_usage": "sum",
+                "interval": "month",
+                "interval_count": 1,
+                "usage_type": "metered"
+              },
+              "type": "recurring",
+              "unit_amount": null
+            }
+          },
+          {
+            "id": "si_1UiTWlAp5PDuxitpBusiness",
+            "object": "subscription_item",
+            "created": 1796265600,
+            "current_period_start": 1796265600,
+            "current_period_end": 1827801600,
+            "quantity": 3,
+            "subscription": "sub_1UiTWkAp5PDuxitpQq3cB1rL",
+            "price": {
+              "id": "price_1UiTWlAp5PDuxitpZx9yVq3W",
+              "object": "price",
+              "active": true,
+              "billing_scheme": "per_unit",
+              "currency": "usd",
+              "lookup_key": "business_seat_annual_v2",
+              "product": "prod_Rk2mQ8pLx1Business",
+              "recurring": {
+                "aggregate_usage": null,
+                "interval": "year",
+                "interval_count": 1,
+                "usage_type": "licensed"
+              },
+              "type": "recurring",
+              "unit_amount": 15600
+            }
+          }
+        ],
+        "has_more": false,
+        "total_count": 2,
+        "url": "/v1/subscription_items?subscription=sub_1UiTWkAp5PDuxitpQq3cB1rL"
+      },
+      "latest_invoice": "in_1UiTWmAp5PDuxitpB7Q",
+      "livemode": true,
+      "metadata": {
+        "workspaceId": "ws_01HQ8Z9r4mB2c7Yd6tKpVnXe"
+      },
+      "status": "active",
+      "trial_end": null,
+      "trial_start": null
+    },
+    "previous_attributes": {
+      "items": {
+        "data": [
+          {
+            "id": "si_1UiTWlAp5PDuxitpBusiness",
+            "quantity": 2
+          }
+        ]
+      }
+    }
+  },
+  "livemode": true,
+  "pending_webhooks": 1,
+  "request": {
+    "id": null,
+    "idempotency_key": null
+  },
+  "type": "customer.subscription.updated"
+}

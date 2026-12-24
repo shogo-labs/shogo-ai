@@ -30,6 +30,92 @@ let creditGrants: any[] = []
 let assessmentsByUser = new Map<string, any>()
 let usersById = new Map<string, any>()
 
+// SHO-706: the model registry and public alias map the Shogo-credit Hoshi check
+// reads, seeded the way production has them (read 2026-12-11) — Hoshi 2.0 is a
+// `ModelDefinition` row whose own DB alias carries the `hoshi-*` name, Hoshi 1.0
+// is reachable only through the public alias, and `claude-opus-4-7` is a plain
+// catalog model.
+const HOSHI_2_0_ID = '4fa677d1-e4a6-4ea1-88b5-e57101e810cd'
+const HOSHI_1_0_ID = '38e6339d-9135-4aff-8641-eba3ae7bebe5'
+const GLM_DB_ROW_ID = '8c1f4e02-9d3a-4b7e-8f21-6a5c7d9e0b13'
+const modelDefinitionRows: any[] = [
+  {
+    id: HOSHI_2_0_ID,
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'deepseek/deepseek-v4.1-flash-1017',
+    displayName: 'Hoshi 2.0',
+    shortDisplayName: 'Hoshi 2.0',
+    tier: 'economy',
+    family: 'deepseek',
+    generation: '2',
+    kind: null,
+    maxOutputTokens: 128_000,
+    enabled: true,
+    sortOrder: 1,
+    aliases: ['hoshi-2-0', 'deepseek-flash'],
+    capabilities: null,
+    description: null,
+    contextWindow: 128_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.15,
+    cachedInputPerMillion: 0.001,
+    cacheWritePerMillion: 0.15,
+    outputPerMillion: 0.3,
+  },
+  {
+    id: HOSHI_1_0_ID,
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'mimo-v2.5',
+    displayName: 'Hoshi 1.0',
+    shortDisplayName: 'Hoshi 1.0',
+    tier: 'standard',
+    family: 'mimo',
+    generation: '1',
+    kind: null,
+    maxOutputTokens: 65_536,
+    enabled: true,
+    sortOrder: 2,
+    aliases: ['mimo-v2.5'],
+    capabilities: null,
+    description: null,
+    contextWindow: 128_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.3,
+    cachedInputPerMillion: 0.03,
+    cacheWritePerMillion: 0.3,
+    outputPerMillion: 1.2,
+  },
+  {
+    id: GLM_DB_ROW_ID,
+    provider: 'custom',
+    providerId: null,
+    apiModel: 'glm-5-air',
+    displayName: 'GLM 5 Air',
+    shortDisplayName: 'GLM 5 Air',
+    tier: 'standard',
+    family: 'glm',
+    generation: '5',
+    kind: null,
+    maxOutputTokens: 65_536,
+    enabled: true,
+    sortOrder: 3,
+    aliases: ['glm-5-air-db'],
+    capabilities: null,
+    description: null,
+    contextWindow: 200_000,
+    reasoningEffort: null,
+    inputPerMillion: 0.6,
+    cachedInputPerMillion: 0.06,
+    cacheWritePerMillion: 0.6,
+    outputPerMillion: 2.4,
+  },
+]
+const publicModelRows: any[] = [
+  { publicId: 'hoshi-1-0', displayName: 'Hoshi 1.0', backingModelId: HOSHI_1_0_ID, enabled: true },
+]
+
 // Hooks let individual tests inject behavior (errors, etc.)
 let walletUpdateHook: ((args: any) => any) | null = null
 let walletCreateHook: ((args: any) => any) | null = null
@@ -110,6 +196,17 @@ const subscriptionStore = {
     return { ...s, firstPaidAt }
   },
   findMany: async (args: any) => subsByWs.get(args.where.workspaceId) ?? [],
+  findUnique: async (args: any) => {
+    // `syncFromStripe` reads the row by workspaceId to refuse a silent swap of a
+    // live subscription (SHO-687); nothing else here calls `findUnique`.
+    const row = (subsByWs.get(args.where.workspaceId) ?? [])[0] ?? null
+    if (!row || !args.select) return row
+    const out: any = {}
+    for (const key of Object.keys(args.select)) {
+      if (args.select[key]) out[key] = row[key]
+    }
+    return out
+  },
   update: async (args: any) => {
     for (const [ws, subs] of subsByWs.entries()) {
       const idx = subs.findIndex((s: any) => s.id === args.where.id)
@@ -137,6 +234,20 @@ const subscriptionStore = {
 const mockPrisma: any = {
   subscription: subscriptionStore,
   usageWallet: walletStore,
+  // SHO-706: what `ensureShogoCreditModelData` loads.
+  modelDefinition: {
+    findMany: async (args: any) =>
+      modelDefinitionRows.filter(
+        (row) => args?.where?.enabled === undefined || row.enabled === args.where.enabled,
+      ),
+  },
+  modelProvider: { findMany: async () => [] },
+  platformSetting: {
+    findUnique: async (args: any) =>
+      args.where.key === 'public-models'
+        ? { key: 'public-models', value: JSON.stringify(publicModelRows) }
+        : null,
+  },
   workspaceGrant: {
     findMany: async (args: any) => grantsByWs.get(args.where.workspaceId) ?? [],
   },
@@ -496,6 +607,9 @@ let stripeSubRetrieveImpl: ((id: string) => any) | null = null
 let stripeInvoicesPayImpl: ((id: string) => any) | null = null
 let stripeInvoiceItemsCreateImpl: ((args: any) => any) | null = null
 let stripeInvoiceRetrieveStatus = 'open'
+/** Card on file as `resolveDefaultPaymentMethod` reads it (SHO-694). */
+let stripeSubPaymentMethod: string | null = 'pm_test'
+let stripeCustomerPaymentMethod: string | null = null
 
 class FakeStripe {
   constructor(public key: string, public opts?: any) {}
@@ -504,7 +618,17 @@ class FakeStripe {
       stripeCalls.push({ method: 'subscriptions.retrieve', args: [id] })
       return stripeSubRetrieveImpl
         ? stripeSubRetrieveImpl(id)
-        : { id, items: { data: [{ id: 'si_1', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] } }
+        : {
+            id,
+            default_payment_method: stripeSubPaymentMethod,
+            items: { data: [{ id: 'si_1', price: { id: 'price_seat', recurring: { usage_type: 'licensed' } } }] },
+          }
+    },
+  }
+  customers = {
+    retrieve: async (id: string) => {
+      stripeCalls.push({ method: 'customers.retrieve', args: [id] })
+      return { id, invoice_settings: { default_payment_method: stripeCustomerPaymentMethod } }
     },
   }
   subscriptionItems = {
@@ -564,7 +688,10 @@ beforeEach(() => {
   stripeSubRetrieveImpl = null
   stripeInvoicesPayImpl = null
   stripeInvoiceItemsCreateImpl = null
+  stripeSubPaymentMethod = 'pm_test'
+  stripeCustomerPaymentMethod = null
   process.env.STRIPE_SECRET_KEY = 'sk_test_mock'
+  billing?.clearOverageEligibilityCache?.()
 })
 
 // Helper to build a wallet row in the store.
@@ -855,6 +982,8 @@ describe('hasBalance', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, dailyUsedThisMonthUsd: 30, overageAccumulatedUsd: 5,
       overageEnabled: true, overageHardLimitUsd: 50,
+      // The first block is prepaid (§E); this is about the cap after it.
+      overagePaidBlocks: 1,
     })
     expect(await billing.hasBalance('ws-1', 20)).toBe(true)
   })
@@ -876,6 +1005,7 @@ describe('hasBalance', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, dailyUsedThisMonthUsd: 30, overageAccumulatedUsd: 999, overageBilledUsd: 999,
       overageEnabled: true, overageHardLimitUsd: null,
+      overagePaidBlocks: 1,
     })
     expect(await billing.hasBalance('ws-1', 1000)).toBe(true)
   })
@@ -991,6 +1121,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0.1, monthlyIncludedUsd: 1,
       overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       // Windows full so the charge has to fall through to overage.
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
@@ -1018,6 +1149,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 9.98,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
     })
@@ -1072,6 +1204,7 @@ describe('consumeUsage', () => {
     seedWallet('ws-1', {
       dailyIncludedUsd: 0, monthlyIncludedUsd: 0,
       overageEnabled: true, overageHardLimitUsd: 10, overageAccumulatedUsd: 10,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
       // Windows must be full for the overage branch to be reached at all.
       fiveHourWindowStart: new Date(), fiveHourUsedUsd: 500,
       weeklyWindowStart: new Date(), weeklyUsedUsd: 500,
@@ -1197,8 +1330,9 @@ describe('consumeUsage', () => {
     expect(res.success).toBe(true)
     expect(res.source).toBe('overage')
     const w = walletByWs.get('ws-1')
-    // Prior accumulation/billed zeroed on the boundary, then 0.1 charged.
-    expect(w.overageBilledUsd).toBe(0)
+    // $5 of the $100 billed was usage; the other $95 was paid ahead of use and
+    // rolls into the new period as credit (§E), then 0.1 accrues on top.
+    expect(w.overageBilledUsd).toBe(95)
     expect(w.overageAccumulatedUsd).toBeCloseTo(0.1)
   })
 
@@ -1358,7 +1492,10 @@ describe('consumeUsage Shogo credit', () => {
 
   test('spends Shogo credit after the windows are full and before overage', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    seedWallet('ws-1', {
+      ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
+    })
     const grant = seedCredit('ws-1', 2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
@@ -1375,7 +1512,10 @@ describe('consumeUsage Shogo credit', () => {
 
   test('splits a charge: the credit remainder pays first, overage meters the rest', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', status: 'active', stripeCustomerId: 'cus_1', planId: 'pro', seats: 1 }])
-    seedWallet('ws-1', { ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000 })
+    seedWallet('ws-1', {
+      ...fullWindows, overageEnabled: true, overageHardLimitUsd: 1000,
+      overagePaidBlocks: 1, // the first block was prepaid (§E)
+    })
     const grant = seedCredit('ws-1', 0.2)
     const res = await billing.consumeUsage({
       workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
@@ -1477,6 +1617,92 @@ describe('consumeUsage Shogo credit', () => {
     expect(blocked.ok).toBe(false)
     expect(blocked.reason).toBe('shogo_credit_hoshi_only')
     expect(blocked.shogoCreditUsd).toBeCloseTo(2)
+  })
+
+  // SHO-706: the app, the runtime and the AI proxy send Hoshi 2.0 as its
+  // ModelDefinition id, so a `hoshi-*` prefix test refused every real Hoshi
+  // call once the free window was gone (14,877 refusals in ten days).
+  test('a Hoshi 2.0 call sent as its model-definition id spends the signup grant', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+
+    const check = await billing.checkUsageBalance('ws-1', 0.001, undefined, {
+      shogoCredit: 'hoshi',
+      shogoCreditModel: HOSHI_2_0_ID,
+    })
+    expect(check.ok).toBe(true)
+
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.4, shogoCreditModel: HOSHI_2_0_ID,
+    })
+    expect(res.success).toBe(true)
+    expect(res.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(9.6)
+  })
+
+  test('a DB alias slug for that row is Hoshi too', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.25, shogoCreditModel: 'deepseek-flash',
+    })
+    expect(res.success).toBe(true)
+    expect(res.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(9.75)
+  })
+
+  // Hoshi 1.0 has no `hoshi-*` alias of its own: only the public alias
+  // `hoshi-1-0` marks its row as Hoshi.
+  test('the row an enabled public hoshi alias forwards to is Hoshi', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.25, shogoCreditModel: HOSHI_1_0_ID,
+    })
+    expect(res.success).toBe(true)
+    expect(res.source).toBe('promo')
+    expect(grant.remainingUsd).toBeCloseTo(9.75)
+  })
+
+  test('the public spellings keep working', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    seedCredit('ws-1', 10)
+    for (const model of ['hoshi-2-0', 'hoshi-2.0']) {
+      const check = await billing.checkUsageBalance('ws-1', 0.001, undefined, {
+        shogoCredit: 'hoshi',
+        shogoCreditModel: model,
+      })
+      expect(check.ok).toBe(true)
+    }
+  })
+
+  test('a non-Hoshi DB model is still refused, and the balance is untouched', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.4, shogoCreditModel: GLM_DB_ROW_ID,
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('shogo_credit_hoshi_only')
+    expect(grant.remainingUsd).toBe(10)
+  })
+
+  // A model that is not Shogo-branded never spends credit, however the caller
+  // spells it — here a plain catalog model picked directly.
+  test('the catalog model behind a hoshi alias stays non-Hoshi', async () => {
+    seedWallet('ws-1', { ...fullWindows, overageEnabled: false })
+    const grant = seedCredit('ws-1', 10)
+    const res = await billing.consumeUsage({
+      workspaceId: 'ws-1', projectId: null, memberId: 'm-1',
+      actionType: 'chat', billedUsd: 0.4, shogoCreditModel: 'claude-opus-4-7',
+    })
+    expect(res.success).toBe(false)
+    expect(res.reason).toBe('shogo_credit_hoshi_only')
+    expect(grant.remainingUsd).toBe(10)
   })
 })
 
@@ -1756,16 +1982,17 @@ describe('reconcileOutstandingOverage', () => {
     expect(stripeCalls.find((c) => c.method === 'invoices.retrieve')).toBeUndefined()
   })
 
-  test('releases on void, leaves open invoices paused', async () => {
+  test('keeps the hold on a void invoice and leaves open invoices paused', async () => {
     seedWallet('ws-rc2', { overageOutstandingInvoiceId: 'in_8', overageOutstandingUsd: 25, overagePaidBlocks: 2 })
     stripeInvoiceRetrieveStatus = 'open'
     expect(await billing.reconcileOutstandingOverage('ws-rc2', 'in_8')).toBe(false)
     expect(walletByWs.get('ws-rc2').overageOutstandingInvoiceId).toBe('in_8')
 
+    // SHO-694: a default no longer lifts the hold — only a super-admin can.
     seedWallet('ws-rc3', { overageOutstandingInvoiceId: 'in_7', overageOutstandingUsd: 25, overagePaidBlocks: 2 })
     stripeInvoiceRetrieveStatus = 'void'
-    expect(await billing.reconcileOutstandingOverage('ws-rc3', 'in_7')).toBe(true)
-    expect(walletByWs.get('ws-rc3').overageOutstandingInvoiceId).toBeNull()
+    expect(await billing.reconcileOutstandingOverage('ws-rc3', 'in_7')).toBe(false)
+    expect(walletByWs.get('ws-rc3').overageOutstandingInvoiceId).toBe('in_7')
     expect(walletByWs.get('ws-rc3').overagePaidBlocks).toBe(2)
     stripeInvoiceRetrieveStatus = 'open'
   })
@@ -1816,7 +2043,10 @@ describe('syncFromStripe', () => {
     expect(sub.seats).toBe(1)
   })
 
-  test('updates an existing row by workspaceId', async () => {
+  // SHO-687: replacing a *live* row's `stripeSubscriptionId` is how a workspace
+  // ended up billed twice, so it needs an explicit `supersedes` naming the
+  // subscription the caller has already retired.
+  test('updates an existing row by workspaceId, given the supersede', async () => {
     subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', stripeSubscriptionId: 'sub_old', planId: 'basic', seats: 1, status: 'active', cancelAtPeriodEnd: false }])
     const sub = await billing.syncFromStripe({
       stripeSubscriptionId: 'sub_new',
@@ -1829,10 +2059,26 @@ describe('syncFromStripe', () => {
       currentPeriodStart: new Date(),
       currentPeriodEnd: new Date(),
       cancelAtPeriodEnd: true,
-    })
+    }, { supersedes: 'sub_old' })
     expect(sub.planId).toBe('pro')
     expect(sub.seats).toBe(2)
     expect(sub.cancelAtPeriodEnd).toBe(true)
+  })
+
+  test('refuses to repoint a live row at a different subscription without one', async () => {
+    subsByWs.set('ws-1', [{ id: 's-1', workspaceId: 'ws-1', stripeSubscriptionId: 'sub_old', planId: 'basic', seats: 1, status: 'active', cancelAtPeriodEnd: false }])
+    await expect(billing.syncFromStripe({
+      stripeSubscriptionId: 'sub_new',
+      stripeCustomerId: 'cus_1',
+      workspaceId: 'ws-1',
+      planId: 'pro',
+      seats: 2,
+      status: 'active' as any,
+      billingInterval: 'monthly' as any,
+      currentPeriodStart: new Date(),
+      currentPeriodEnd: new Date(),
+    })).rejects.toThrow(billing.DuplicateSubscriptionError)
+    expect(subsByWs.get('ws-1')?.[0]?.stripeSubscriptionId).toBe('sub_old')
   })
 })
 

@@ -10,6 +10,7 @@
 // @ts-ignore Bun resolves this module at test runtime; app tsconfig does not include Bun ambient types.
 import { describe, expect, test } from "bun:test"
 import { usageLimitNoticeFor } from "../usage-limit-notice"
+import type { IntroCta } from "../../../lib/intro-offer-cta"
 
 const formatResetsAt = (d: Date) => d.toISOString()
 
@@ -99,6 +100,39 @@ describe("usageLimitNoticeFor", () => {
     // No copy anywhere may tell the user to type "continue" (SHO-121).
     expect(notice!.body.toLowerCase()).not.toContain("tap continue")
     expect(notice!.body.toLowerCase()).not.toContain('type "continue"')
+  })
+
+  // SHO-713: a ban is a hard stop — the API answers 403 account_banned on every
+  // path, so the notice offers support and no retry (a retry earns another 403).
+  describe("a banned account (SHO-713)", () => {
+    test("offers Contact support only, never an upgrade or a retry", () => {
+      const notice = usageLimitNoticeFor({
+        error: JSON.stringify({
+          error: {
+            code: "account_banned",
+            message: "Account suspended. Contact support@shogo.ai.",
+          },
+        }),
+        errorDismissed: false,
+        stoppedTurn: null,
+        currentSessionId: "s-1",
+        trialEligible: true,
+        promoPendingUsd: 8,
+        emailVerified: false,
+        formatResetsAt,
+      })
+      expect(notice).toMatchObject({
+        variant: "blocked",
+        title: "Account suspended",
+        primaryLabel: "Contact support",
+        secondaryLabel: null,
+      })
+      expect(notice!.body).toContain("suspended")
+      expect(notice!.body).toContain("support@shogo.ai")
+      expect(notice!.body).not.toMatch(/upgrade/i)
+      expect(notice!.body).not.toMatch(/trial/i)
+      expect(notice!.body).not.toMatch(/verify your email/i)
+    })
   })
 
   test("nothing for other errors, dismissed errors, or another session's limit", () => {
@@ -232,5 +266,74 @@ describe("usageLimitNoticeFor", () => {
       expect(notice).toMatchObject({ primaryLabel: "Upgrade" })
       expect(notice!.body).not.toContain("Verify your email")
     })
+  })
+})
+
+describe("usageLimitNoticeFor · the offer that replaces the trial (SHO-727)", () => {
+  const introCta: IntroCta = {
+    kind: "intro",
+    offer: "india_intro",
+    label: "Get Basic for ₹99",
+    action: "get Basic for ₹99",
+    sub: "₹99 first month, then ₹699/mo. Pay with UPI or card. Cancel anytime.",
+    keepGoing: "Get Basic for ₹99 for your first month (then ₹699/mo), pay with UPI or card, to keep going now.",
+    renewalNote: "then ₹699/mo · pay with UPI",
+    disclosure: "₹99/mo for your first month, then ₹699/mo.",
+  }
+
+  const blocked = (extra: Record<string, unknown> = {}) =>
+    usageLimitNoticeFor({
+      error: JSON.stringify({
+        error: {
+          code: "usage_limit_reached",
+          message: "You've reached your usage limit.",
+          resetsAt: "2099-01-01T00:00:00.000Z",
+        },
+      }),
+      errorDismissed: false,
+      stoppedTurn: null,
+      currentSessionId: "s-1",
+      trialEligible: true,
+      introCta,
+      formatResetsAt,
+      ...extra,
+    })
+
+  test("the button is the offer, and the sentence is a charge rather than a free trial", () => {
+    const notice = blocked()!
+    expect(notice.primaryLabel).toBe("Get Basic for ₹99")
+    // Behaviour is carried separately, so no surface has to match on the copy.
+    expect(notice.primaryAction).toBe("trial")
+    expect(notice.body).toContain("Get Basic for ₹99 for your first month")
+    expect(notice.body).toContain("pay with UPI or card")
+    expect(notice.body).not.toContain("7-day free Business trial")
+    expect(notice.body).not.toMatch(/free trial/i)
+  })
+
+  test("a stopped turn gets the same offer copy and Continue", () => {
+    const notice = usageLimitNoticeFor({
+      error: null,
+      errorDismissed: false,
+      stoppedTurn: { sessionId: "s-1", resetsAt: "2099-01-01T00:00:00.000Z" },
+      currentSessionId: "s-1",
+      introCta,
+      formatResetsAt,
+    })!
+    expect(notice).toMatchObject({ variant: "stopped", primaryLabel: "Get Basic for ₹99", primaryAction: "trial" })
+    expect(notice.body).toContain("Get Basic for ₹99")
+    expect(notice.body).not.toMatch(/free trial/i)
+  })
+
+  test("verifying the email still wins: it is the free way out", () => {
+    const notice = blocked({ promoPendingUsd: 8, emailVerified: false })!
+    expect(notice).toMatchObject({ primaryLabel: "Verify email", primaryAction: "verify" })
+    expect(notice.body).toContain("unlock $8 more credit")
+    expect(notice.body).not.toContain("UPI")
+  })
+
+  test("without an offer the trial copy is exactly as before", () => {
+    const notice = blocked({ introCta: null })!
+    expect(notice).toMatchObject({ primaryLabel: "Start free trial", primaryAction: "trial" })
+    expect(notice.body).toContain("7-day free Business trial")
   })
 })

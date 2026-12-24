@@ -204,6 +204,12 @@ export class FakeGuest {
    * guest whose checkpoint commit fails, which must abort a non-forced recycle.
    */
   checkpointFailure?: string
+  /**
+   * When set, `/pool/export-data` refuses with the guest's named snapshot
+   * failure — models a database nobody can `VACUUM INTO`, which is why a
+   * rotation has to block instead of retrying forever (SHO-541).
+   */
+  dataExportFailure?: { message: string; status?: number }
   /** Set false to model a guest older than `/pool/checkpoint-commit` (answers 404). */
   checkpointSupported = true
   alive = true
@@ -412,6 +418,17 @@ export class FakeGuest {
         return new Response(bytes, { status: 200 })
       }
       case '/pool/export-data':
+        if (this.dataExportFailure) {
+          // A guest past FIX 2 answers 422 for a permanent snapshot failure; the
+          // host only reads the named code out of the body, so either status works.
+          return Response.json(
+            {
+              error: `Could not snapshot the project database: ${this.dataExportFailure.message}`,
+              code: 'sqlite_snapshot_failed',
+            },
+            { status: this.dataExportFailure.status ?? 422 },
+          )
+        }
         return new Response(null, { status: 204 })
       case '/pool/checkpoint-commit': {
         if (!this.checkpointSupported) return new Response('not found', { status: 404 })

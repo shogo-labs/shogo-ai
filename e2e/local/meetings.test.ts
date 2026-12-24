@@ -55,6 +55,18 @@ async function seedMeeting(page: Page, workspaceId: string, title: string) {
 }
 
 test.describe("meetings", () => {
+  test.afterEach(async ({ page }) => {
+    // A failed assertion must not leave a recording running. The server keeps a
+    // browser recording alive while its recorder checks in, and the floating
+    // indicator then sits on every page for that user — so a red here used to
+    // fail the next two specs (SHO-718). `page.request` shares the page's
+    // cookies and still works if the page itself is already gone.
+    const status = await page.request.get(`${API_BASE}/api/local/meetings/recording/status`).catch(() => null)
+    if (!status?.ok()) return
+    if (!((await status.json().catch(() => ({}))) as { isRecording?: boolean }).isRecording) return
+    await page.request.post(`${API_BASE}/api/local/meetings/recording/stop`).catch(() => {})
+  })
+
   test("browse, search and edit a meeting", async ({ page }) => {
     test.setTimeout(180_000)
     const workspaceId = await personalWorkspaceId(page)
@@ -113,17 +125,32 @@ test.describe("meetings", () => {
     const before = (await api(page, "GET", `/api/workspaces/${workspaceId}/meetings`)).meetings.length
 
     await page.goto("/meetings")
+    // SHO-705's regression was silent: `getTicket` threw before the workspace id
+    // resolved, so this request was never made and the recorder quietly dropped
+    // to chunk upload. Assert the request and its workspace id, not a sentence
+    // that depends on how fast the host answers — "Listening…" is only the
+    // placeholder shown while no notice is set, so asserting it races the 501.
+    const ticketRequest = page.waitForRequest((r) => r.url().includes("/stream-ticket"), { timeout: 30_000 })
     await page.getByLabel("Start recording").first().click()
     await expect(page.getByText("Your notes", { exact: true })).toBeVisible()
     await expect(page.getByText("Let everyone know you're recording")).toBeVisible()
-    const live = page.getByLabel("Live transcript")
-    await expect(live).toContainText("Listening")
-    await page.getByLabel("Meeting notes").fill("Follow up on pricing.")
 
-    // The fake mic's tone is loud enough to send a chunk after ~8 s. Locally
-    // there is no transcriber, so the panel explains that instead of words.
-    await expect(live).not.toContainText("Listening", { timeout: 30_000 })
-    await expect(live).toContainText(/Settings|\d:\d\d/)
+    const ticket = await ticketRequest
+    expect(ticket.url()).toContain(`/workspaces/${workspaceId}/`)
+    const ticketStatus = (await ticket.response())?.status() ?? 0
+    expect([200, 501]).toContain(ticketStatus)
+
+    const live = page.getByLabel("Live transcript")
+    if (ticketStatus === 501) {
+      // The honest answer where this host has neither a streaming bench nor a
+      // provider key: the panel says so and chunk upload still makes the transcript.
+      await expect(live).toContainText("Live streaming is unavailable")
+      await expect(live).toContainText("Check Settings")
+    } else {
+      // A host with a bench streams words here instead of the fallback sentence.
+      await expect(live).toContainText("Listening")
+    }
+    await page.getByLabel("Meeting notes").fill("Follow up on pricing.")
 
     // The floating indicator has a stop button too; use the header one.
     await page.getByText(/^Stop · \d/).click()

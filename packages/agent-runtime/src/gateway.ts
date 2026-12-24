@@ -7408,16 +7408,25 @@ export class AgentGateway {
     const schemaModels = pm.getSchemaModels()
     const url = pm.apiServerUrl
 
+    const hostedSchema = pm.hostOwnsSchema
     const regenGuide = [
       '### How schema regeneration works',
       '',
       'When you edit `prisma/schema.prisma` using `write_file` or `edit_file`,',
       'the tool **automatically** runs the full pipeline before returning:',
       '1. Runs `bun run generate` — refreshes routes, types, hooks, the API client, and the Prisma client',
-      '2. Runs `prisma db push` — applies the schema additively to `prisma/dev.db`',
+      hostedSchema
+        ? '2. **Does not run `prisma db push`** — the host owns this database schema, so a schema edit is regenerated but NOT pushed; the host must apply the change'
+        : '2. Runs `prisma db push` — applies the schema additively to `prisma/dev.db`',
       '3. Restarts `server.tsx` so it loads the new routes',
       '4. Returns the list of **active routes** in the tool response',
       '',
+      ...(hostedSchema
+        ? [
+            '**This runtime does not manage your database schema.** A new model adds CRUD routes after regeneration, but its table is only created when the host applies the schema. Do not run `prisma db push` or `prisma migrate` against it yourself.',
+            '',
+          ]
+        : []),
       '**The tool response tells you exactly which routes are live.** Use those exact paths in your code.',
       '',
       '**Important:** ALWAYS read the existing `prisma/schema.prisma` first and APPEND your new models. Do not replace the file or remove existing models.',

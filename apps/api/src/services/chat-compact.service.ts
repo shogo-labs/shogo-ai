@@ -16,6 +16,7 @@
  */
 import { prisma } from '../lib/prisma'
 import { summarizeSessionFromDb } from './chat-history-seed.service'
+import { signupTrustHoldOf, signupTrustHoldPayload } from '../lib/signup-trust'
 
 export interface CompactionRowData {
   trigger: 'auto' | 'manual'
@@ -210,6 +211,11 @@ export async function compactChatSession(
         signal,
       })
     } catch (error: any) {
+      // A banned owner is a refusal, not a compact failure (SHO-713).
+      const hold = signupTrustHoldOf(error)
+      if (hold) {
+        return { body: signupTrustHoldPayload(hold), status: 403, outcome: 'error' }
+      }
       return {
         body: { compacted: false, queued: false, reason: error?.message ?? 'compact failed' },
         status: 502,

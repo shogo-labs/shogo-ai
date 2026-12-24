@@ -40,6 +40,7 @@ import {
 import { useWorkspaceExperience } from "../../hooks/useWorkspaceExperience"
 import { clearChatPrefill, useChatPrefill } from "../../hooks/useChatPrefill"
 import { API_URL, api, type PersonalAgentProfile } from "../../lib/api"
+import type { MessageOrigin } from "../../lib/chat-send-body"
 import {
   chatHistoryOrigin,
   loadWorkspaceChatBoot,
@@ -62,6 +63,7 @@ import { chatMentionMetaFor } from "../../lib/chat-mention-meta"
 import { agentSessionSource } from "../../lib/root-destination"
 import { ensureLandingSession, LANDING_SESSION_NAME } from "../../lib/landing-session"
 import { ChatPanel } from "../chat/ChatPanel"
+import { HostedWorkspaceOfflineBanner } from "../settings/HostedWorkspaceOfflineBanner"
 import type { OpenProjectPaneRequest } from "../chat/ChatContext"
 import type { PlanData } from "../chat/PlanCard"
 import { PlanStreamProvider } from "../chat/PlanStreamContext"
@@ -160,6 +162,8 @@ export interface WorkspaceAgentChatScreenProps {
   startNewSession?: boolean
   /** Sent as the first message when the opened session is still empty. */
   initialMessage?: string
+  /** Who wrote `initialMessage`; `'auto'` means the app composed it (SHO-708). */
+  initialMessageOrigin?: MessageOrigin
   /**
    * The file a shared link opened (`?file=`), already a workspace-relative
    * path. Opened in the file pane once, then dropped from the URL (SHO-284).
@@ -175,7 +179,7 @@ export interface WorkspaceAgentChatScreenProps {
 }
 
 export const WorkspaceAgentChatScreen = observer(
-  function WorkspaceAgentChatScreen({ initialSessionId, startNewSession, initialMessage, initialFilePath, linkWorkspaceId, header }: WorkspaceAgentChatScreenProps = {}) {
+  function WorkspaceAgentChatScreen({ initialSessionId, startNewSession, initialMessage, initialMessageOrigin, initialFilePath, linkWorkspaceId, header }: WorkspaceAgentChatScreenProps = {}) {
     const [capturedInitialMessage] = useState(() => initialMessage)
     const router = useRouter()
     const { user } = useAuth()
@@ -1171,6 +1175,20 @@ export const WorkspaceAgentChatScreen = observer(
             style={{ height: insets.top + 112 }}
           />
         ) : null}
+        {/* A workspace hosted on a desktop runs its agents on that machine, so
+            the landing screen has to say when the machine is away — this is the
+            screen the customer sat on for ten hours while it was (SHO-689).
+            `insetTop` clears the same floating phone header the welcome card
+            above clears; desktop and web put the header in flow. */}
+        <HostedWorkspaceOfflineBanner
+          insetTop={
+            usesMobileWorkspaceChrome &&
+            !header &&
+            !(isPersonalWorkspace && showWelcome)
+              ? insets.top + 112
+              : 0
+          }
+        />
         {linkError ? (
           <View
             className="mx-auto mt-3 w-full max-w-2xl flex-row items-start gap-2 px-4"
@@ -1256,6 +1274,7 @@ export const WorkspaceAgentChatScreen = observer(
             prefillRequest={prefillRequest}
             onPrefillConsumed={handlePrefillConsumed}
             initialMessage={capturedInitialMessage}
+            initialMessageOrigin={initialMessageOrigin}
             className="flex-1"
             isActive
             ownsPlanStream

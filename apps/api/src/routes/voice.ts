@@ -139,9 +139,13 @@ const TRANSLATOR_MODEL_ID =
  * proxy's `/ai/anthropic/v1` endpoint and custom OpenAI-compatible models
  * (e.g. Hoshi) through `/ai/v1`, with a direct `ANTHROPIC_API_KEY` local-dev
  * fallback. Returns `null` when no transport is configured.
+ *
+ * `proxy` is the chat session's own project/workspace token, so the translator
+ * turn is metered to the workspace that owns the session instead of spending
+ * the server's token on the caller's messages (SHO-725).
  */
-function resolveTranslatorModel() {
-  return resolveLanguageModel(TRANSLATOR_MODEL_ID)?.model ?? null
+function resolveTranslatorModel(proxy?: { url: string; token: string }) {
+  return resolveLanguageModel(TRANSLATOR_MODEL_ID, proxy ? { proxy } : undefined)?.model ?? null
 }
 
 function resolveElevenLabsClient(): { client: ElevenLabsClient; agentId: string } | { error: string } {
@@ -324,7 +328,16 @@ type ShogoPartsEnvelope =
   | { kind: 'agent-reply' }
 
 type AuthzResult =
-  | { ok: true }
+  | {
+      ok: true
+      /**
+       * Who pays for model calls the session triggers: the owning project when
+       * the session has one, else the session's workspace (see
+       * `resolveChatSessionProject`).
+       */
+      projectId: string | null
+      workspaceId: string
+    }
   | { ok: false; status: 404 | 403; message: string }
 
 /**
@@ -386,7 +399,7 @@ async function authorizeChatSession(
       message: 'Chat session is not accessible to this user',
     }
   }
-  return { ok: true }
+  return { ok: true, projectId: session.project?.id ?? null, workspaceId }
 }
 
 /**
@@ -909,7 +922,15 @@ export function voiceRoutes() {
       return c.json({ error: authz.message }, authz.status)
     }
 
-    const model = resolveTranslatorModel()
+    const model = resolveTranslatorModel({
+      url: `${resolveApiBaseUrl()}/api/ai/v1`,
+      token: await generateProxyToken(
+        authz.projectId ?? 'workspace',
+        authz.workspaceId,
+        auth.userId,
+        10 * 60 * 1000,
+      ),
+    })
     if (!model) {
       return c.json(
         {

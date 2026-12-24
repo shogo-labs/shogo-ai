@@ -17,7 +17,11 @@ export type PolicyDecision = 'ban' | 'flag' | 'none'
 
 export interface PolicyInput {
   verdict: JudgeVerdict
-  /** True when the account still has no active/trialing/past_due subscription at decision time. */
+  /**
+   * True when the account still has no *paying* subscription at decision time
+   * — nothing with an `active`/`past_due` status and `firstPaidAt` set. A
+   * trialing or never-paid `past_due` subscription is still free (SHO-693).
+   */
   isFreeAccount: boolean
 }
 

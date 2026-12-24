@@ -87,3 +87,43 @@ describe('apiAuthGate', () => {
     expect(res.status).toBe(200)
   })
 })
+
+describe('instance-tunnel host serves the tunnel WebSocket only (SEC-36)', () => {
+  test('recognises the tunnel hosts and nothing else', async () => {
+    const { isInstanceTunnelHost } = await import('../api-auth-gate')
+    for (const h of ['tunnel.shogo.ai', 'tunnel.staging.shogo.ai', 'eu.tunnel.shogo.ai', 'TUNNEL.shogo.ai:443']) {
+      expect(isInstanceTunnelHost(h)).toBe(true)
+    }
+    for (const h of ['studio.shogo.ai', 'api.shogo.ai', 'x.preview.shogo.ai', 'tunnel.evil.com', 'localhost:8002', undefined]) {
+      expect(isInstanceTunnelHost(h)).toBe(false)
+    }
+  })
+
+  test('honours the configured SHOGO_TUNNEL_WS_URL host', async () => {
+    const { isInstanceTunnelHost } = await import('../api-auth-gate')
+    const prev = process.env.SHOGO_TUNNEL_WS_URL
+    process.env.SHOGO_TUNNEL_WS_URL = 'wss://ws.selfhost.example'
+    try {
+      expect(isInstanceTunnelHost('ws.selfhost.example')).toBe(true)
+    } finally {
+      if (prev === undefined) delete process.env.SHOGO_TUNNEL_WS_URL
+      else process.env.SHOGO_TUNNEL_WS_URL = prev
+    }
+  })
+
+  test('refuses every path but /api/instances/ws on the tunnel host', async () => {
+    const { allowOnInstanceTunnelHost } = await import('../api-auth-gate')
+    expect(allowOnInstanceTunnelHost('/api/instances/ws', 'tunnel.staging.shogo.ai')).toBe(true)
+    expect(allowOnInstanceTunnelHost('/api/preview/p1/render/', 'tunnel.staging.shogo.ai')).toBe(false)
+    expect(allowOnInstanceTunnelHost('/api/published/s/api/x', 'eu.tunnel.shogo.ai')).toBe(false)
+    expect(allowOnInstanceTunnelHost('/api/workspaces', 'tunnel.shogo.ai')).toBe(false)
+    expect(allowOnInstanceTunnelHost('/', 'tunnel.shogo.ai')).toBe(false)
+    expect(allowOnInstanceTunnelHost('/api/preview/p1/render/', 'studio.shogo.ai')).toBe(true)
+  })
+
+  test('the tunnel host counts as a Studio/API host for the user-app proxy gate', async () => {
+    const { isStudioOrApiHost } = await import('../api-auth-gate')
+    expect(isStudioOrApiHost('tunnel.staging.shogo.ai')).toBe(true)
+    expect(isStudioOrApiHost('eu.tunnel.shogo.ai')).toBe(true)
+  })
+})

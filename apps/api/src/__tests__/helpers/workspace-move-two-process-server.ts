@@ -188,6 +188,9 @@ if (cloudStorage) {
 const { Hono } = await import('hono')
 const { prisma } = await import('../../lib/prisma')
 const { workspaceMoveRoutes } = await import('../../routes/workspace-moves')
+const { moveDirFor } = await import('../../services/workspace-move/files')
+const { workspacesDir } = await import('../../services/workspace-export/files')
+const { spawnSync } = await import('node:child_process')
 
 // A desktop is the default. `QA_SURFACE=cloud` makes this process answer like
 // the cloud API, which is the one difference that matters to `/receive/init`:
@@ -213,7 +216,21 @@ const app = new Hono()
 app.use('*', async (c, next) => {
   const header = c.req.header('authorization') ?? ''
   if (!header.startsWith('Bearer ')) return c.json({ error: 'unauthorized' }, 401)
-  c.set('auth', { userId, isAuthenticated: true, via: 'session' } as any)
+  // A cloud process sees the desktop's **device key**, minted in whatever
+  // workspace the desktop last signed in to — never a session (SHO-695). Driving
+  // these routes with `via: 'session'` is the shape that hid the 403 for three
+  // cards: the real move on Russell's desktop is always a device key.
+  if (process.env.QA_PRINCIPAL === 'device') {
+    c.set('auth', {
+      userId,
+      isAuthenticated: true,
+      via: 'apiKey',
+      workspaceId: process.env.QA_KEY_WORKSPACE,
+      apiKeyKind: process.env.QA_KEY_KIND ?? 'device',
+    } as any)
+  } else {
+    c.set('auth', { userId, isAuthenticated: true, via: 'session' } as any)
+  }
   await next()
 })
 app.route('/api/workspace-moves', workspaceMoveRoutes())
@@ -248,6 +265,72 @@ app.post('/__qa/seed-remote', async (c) => {
   return c.json({ ok: true, workspaceId: w })
 })
 
+// A cloud workspace a move lands **into** (SHO-695): the user already owns it,
+// it is already past its 1 GiB tier, and it already holds a project called
+// `Shogo Learn` so the rename path is exercised too.
+app.post('/__qa/seed-target', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { usedBytes?: number; wallet?: 'spendable' | 'exhausted' | 'none' }
+  const id = `ws-695-target`
+  await ensureUser()
+  await prisma.workspace.create({
+    data: { id, name: 'Shogo AI', slug: 'sho695-target', kind: 'team', instanceSize: 'micro' } as any,
+  })
+  await prisma.member.create({ data: { userId, workspaceId: id, role: 'owner' } as any })
+  await prisma.project.create({ data: { id: 'p-695-existing', workspaceId: id, name: 'Shogo Learn' } as any })
+  const used = BigInt(body.usedBytes ?? Math.round(4.76 * 1024 ** 3))
+  await prisma.storageUsage.create({
+    data: { workspaceId: id, totalBytes: used, billableBytes: used, lastCalculatedAt: new Date() } as any,
+  })
+  if ((body.wallet ?? 'spendable') === 'spendable') {
+    await prisma.usageWallet.create({
+      data: {
+        workspaceId: id,
+        anniversaryDay: 1,
+        lastDailyReset: new Date(),
+        lastMonthlyReset: new Date(),
+        fiveHourWindowStart: new Date(),
+        weeklyWindowStart: new Date(),
+      } as any,
+    })
+  } else if (body.wallet === 'exhausted') {
+    await prisma.usageWallet.create({
+      data: {
+        workspaceId: id,
+        anniversaryDay: 1,
+        lastDailyReset: new Date(),
+        lastMonthlyReset: new Date(),
+        overageEnabled: false,
+        fiveHourWindowStart: new Date(),
+        fiveHourUsedUsd: 100_000,
+        weeklyWindowStart: new Date(),
+        weeklyUsedUsd: 100_000,
+      } as any,
+    })
+  }
+  return c.json({ workspaceId: id })
+})
+
+/**
+ * What actually arrived: the project's own `git log` and file count on the
+ * receiving side. A managed project's history travelling (SHO-695 §C) is only
+ * proven by `git log` in the directory the runtime reads, never by "the move
+ * said done".
+ */
+app.get('/__qa/git-log', async (c) => {
+  const projectId = c.req.query('projectId') ?? ''
+  const workspaceId = c.req.query('workspaceId') ?? ''
+  const dir = moveDirFor({ projectId, workspaceId, base: workspacesDir() })
+  if (!existsSync(dir)) return c.json({ dir, commits: [], files: 0 })
+  let commits: string[] = []
+  try {
+    const res = spawnSync('git', ['-C', dir, 'log', '--oneline'], { encoding: 'utf8' })
+    commits = String(res.stdout ?? '').trim().split('\n').filter(Boolean)
+  } catch {
+    commits = []
+  }
+  return c.json({ dir, commits, files: walkFiles(dir).length })
+})
+
 const PROJECTS = [
   { id: 'p-246-reel', name: 'Reel', files: 30, big: 2 * 1024 * 1024 },
   { id: 'p-246-site', name: 'Site', files: 40, big: 512 * 1024 },
@@ -263,7 +346,7 @@ const IGNORED = [
 
 app.post('/__qa/seed', async (c) => {
   try {
-    const body = (await c.req.json().catch(() => ({}))) as { instanceSize?: string }
+    const body = (await c.req.json().catch(() => ({}))) as { instanceSize?: string; git?: boolean }
     return await seedWorkspace(c, body)
   } catch (error) {
     console.error('SEED FAILED', error)
@@ -304,7 +387,7 @@ app.post('/__qa/ensure-users', async (c) => {
   return c.json({ ok: true })
 })
 
-async function seedWorkspace(c: any, body: { instanceSize?: string } = {}) {
+async function seedWorkspace(c: any, body: { instanceSize?: string; git?: boolean } = {}) {
   const w = cloudStorage ? 'ws-252' : 'ws-246'
   await ensureUser()
   for (const id of ['u-admin-246', 'u-viewer-246']) {
@@ -371,6 +454,31 @@ async function seedWorkspace(c: any, body: { instanceSize?: string } = {}) {
       mkdirSync(join(rootDir, relPath, '..'), { recursive: true })
       writeFileSync(join(rootDir, relPath), bytes)
       expected.push({ projectDir: '__workspace_root__', path: relPath, sha: sha(bytes), bytes: bytes.length })
+    }
+  }
+
+  // A managed project's own repo (SHO-695 §C): no `ProjectFolder` row, no
+  // remote — the only copy of its history is `<projectDir>/.git`, which is what
+  // the move has to carry.
+  if (body.git) {
+    const repo = cloudStorage ? podProjectDir(PROJECTS[0].id) : join(filesDir, PROJECTS[0].id)
+    const git = (...args: string[]) =>
+      spawnSync('git', args, {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Shogo Agent',
+          GIT_AUTHOR_EMAIL: 'agent@shogo.ai',
+          GIT_COMMITTER_NAME: 'Shogo Agent',
+          GIT_COMMITTER_EMAIL: 'agent@shogo.ai',
+        },
+      })
+    git('init', '-b', 'main')
+    for (const step of ['first', 'second', 'third']) {
+      writeFileSync(join(repo, `history-${step}.txt`), `${step}\n`)
+      git('add', '-A')
+      git('commit', '-m', `feat: ${step}`)
     }
   }
 

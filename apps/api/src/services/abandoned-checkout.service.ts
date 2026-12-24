@@ -28,6 +28,7 @@ import {
   unsubscribeUrl,
 } from '../lib/lifecycle-email'
 import { sendAbandonedCheckoutEmail } from './email.service'
+import { LIVE_DB_SUBSCRIPTION_STATUSES } from '../config/subscription-statuses'
 
 export interface AbandonedCheckoutResult {
   sent: boolean
@@ -74,10 +75,13 @@ export async function handleCheckoutSessionExpired(
   if (!userId) return { sent: false, reason: 'no_user' }
 
   // They finished in another session/tab: that workspace is subscribed, so no
-  // recovery needed.
+  // recovery needed. The same live set the checkout guard uses (SHO-687): a
+  // `paused` subscription still counts, and `unpaid`/`incomplete` only through
+  // the row `past_due` the reconciler writes, because this service has no
+  // Stripe client to ask.
   if (workspaceId) {
     const existing = await prisma.subscription.findFirst({
-      where: { workspaceId, status: { in: ['active', 'trialing', 'past_due'] } },
+      where: { workspaceId, status: { in: LIVE_DB_SUBSCRIPTION_STATUSES } },
       select: { id: true },
     })
     if (existing) return { sent: false, reason: 'already_subscribed' }

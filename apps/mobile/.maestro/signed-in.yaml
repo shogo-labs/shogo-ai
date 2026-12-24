@@ -1,0 +1,86 @@
+# Signed-in native smoke (SHO-728).
+#
+# Runs after `smoke.yaml` -> `sign-in.yaml`, on a real simulator/emulator against
+# staging, with an account minted for this run by
+# `scripts/ci/native-e2e-account.ts`. It asserts the thing that broke in 2.7.6:
+# the app holds a session in SecureStore and every authed request carries it.
+#
+#   1. home is up, signed in, and its authed loads resolved — `[Home] Failed to
+#      load projects` / `Failed to load memberships` were the visible half of
+#      SHOGO-IOS-1F, because a request without the cookie dies in `expo/fetch`
+#      (`ArgumentCastException: The 2nd argument cannot be cast to type
+#      NativeRequestInit`)
+#   2. the composer takes input (the keyboard/focus path this lane exists for)
+#   3. a cold relaunch is still signed in — the SecureStore cookie round-trip,
+#      exactly what 1.7 stopped doing
+#   4. Sign out returns to the login screen (only when the profile menu is
+#      reachable in this layout; a phone never shows the desktop rail)
+#
+# The composer is deliberately NOT sent: on home, submitting a prompt creates a
+# project and starts an agent run, so a smoke that sends would leave real work
+# behind in staging on every nightly — twice a lane, twice a mode. The send
+# path is covered by the app's own chat tests; what this lane proves is the
+# session the send would need.
+#
+# The composer's TextInput is reported invisible to uiautomator on Android (the
+# "Message" placeholder is drawn as a separate node), so the field is reached by
+# tapping the visible label. That label is only there while the composer is
+# empty — which is also why `sign-in.yaml` no longer types into it.
+#
+# Screenshots land next to the flow's own (${SHOT_PREFIX}).
+appId: ${APP_ID}
+name: native-smoke-signed-in
+---
+# 1. Home, signed in, authed loads resolved.
+- extendedWaitUntil:
+    notVisible: "Log in or sign up with email"
+    timeout: 60000
+# The call-screen permission dialog ("Allow Shogo to manage calls") can appear
+# right after the session establishes. While it is up uiautomator reports the
+# app's own nodes as invisible, so it has to go before anything is asserted on
+# home — run 49276767585 failed the composer wait with the dialog covering a
+# screen that had, in fact, loaded.
+- runFlow: dismiss-call-permission.yaml
+- extendedWaitUntil:
+    visible:
+      id: "home-composer-input|project-composer-input"
+    timeout: 90000
+- extendedWaitUntil:
+    notVisible: "Failed to load"
+    timeout: 30000
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-05-home-signed-in
+
+# 2. The composer takes input, then the text is erased.
+- tapOn:
+    text: "Message"
+- inputText: ${MESSAGE}
+- assertVisible: ${MESSAGE}
+- eraseText: 120
+- runFlow: dismiss-keyboard.yaml
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-06-composer
+
+# 3. Cold relaunch, no clearState: the session has to survive SecureStore. A
+# missing cookie sends the app back to the login screen here.
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    notVisible: "Log in or sign up with email"
+    timeout: 60000
+- runFlow: dismiss-call-permission.yaml
+- extendedWaitUntil:
+    visible:
+      id: "home-composer-input|project-composer-input"
+    timeout: 90000
+- takeScreenshot: ${SHOT_PREFIX || 'smoke'}-07-relaunch-still-signed-in
+
+# 4. Sign out, when this layout exposes the profile menu.
+- runFlow:
+    when:
+      visible: "Profile and settings"
+    commands:
+      - tapOn: "Profile and settings"
+      - tapOn: "Sign out"
+      - extendedWaitUntil:
+          visible: "Log in or sign up with email"
+          timeout: 30000
+      - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-08-signed-out

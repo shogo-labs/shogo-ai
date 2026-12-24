@@ -899,6 +899,7 @@ jobs:
             ${{ matrix.build_args == 'web' && format('EXPO_PUBLIC_BUILD_HASH={0}', github.sha) || '' }}
             ${{ matrix.build_args == 'web' && format('EXPO_PUBLIC_APP_VERSION={0}', needs.resolve-config.outputs.app_version) || '' }}
             ${{ matrix.build_args == 'web' && format('EXPO_PUBLIC_SENTRY_DSN_WEB={0}', secrets.EXPO_PUBLIC_SENTRY_DSN_WEB) || '' }}
+            ${{ matrix.build_args == 'web' && format('EXPO_PUBLIC_POSTHOG_API_KEY={0}', secrets.POSTHOG_API_KEY) || '' }}
             ${{ matrix.build_args == 'web' && format('SENTRY_AUTH_TOKEN={0}', secrets.SENTRY_AUTH_TOKEN) || '' }}
             ${{ matrix.build_args == 'web' && 'SENTRY_ORG=shogo-ai' || '' }}
             ${{ matrix.build_args == 'web' && 'SENTRY_PROJECT=javascript-react' || '' }}
@@ -956,6 +957,7 @@ jobs:
             --build-arg EXPO_PUBLIC_BUILD_HASH="${{ github.sha }}" \
             --build-arg EXPO_PUBLIC_APP_VERSION="${{ needs.resolve-config.outputs.app_version }}" \
             --build-arg EXPO_PUBLIC_SENTRY_DSN_WEB="${{ secrets.EXPO_PUBLIC_SENTRY_DSN_WEB }}" \
+            --build-arg EXPO_PUBLIC_POSTHOG_API_KEY="${{ secrets.POSTHOG_API_KEY }}" \
             --build-arg SENTRY_AUTH_TOKEN="${{ secrets.SENTRY_AUTH_TOKEN }}" \
             --build-arg SENTRY_ORG=shogo-ai \
             --build-arg SENTRY_PROJECT=javascript-react \
@@ -1514,6 +1516,8 @@ jobs:
           if [ -n "${{ secrets.LOAD_TEST_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LOAD_TEST_SECRET="${{ secrets.LOAD_TEST_SECRET }}"); fi
           if [ -n "${{ secrets.SMTP_PASSWORD }}" ]; then SECRET_ARGS+=(--from-literal=SMTP_PASSWORD="${{ secrets.SMTP_PASSWORD }}"); fi
           if [ -n "${{ secrets.LOOPS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=LOOPS_API_KEY="${{ secrets.LOOPS_API_KEY }}"); fi
+          # Server-side product events (invites) — apps/api/src/lib/product-events.ts.
+          if [ -n "${{ secrets.POSTHOG_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=POSTHOG_API_KEY="${{ secrets.POSTHOG_API_KEY }}"); fi
           if [ -n "${{ secrets.ELEVENLABS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_API_KEY="${{ secrets.ELEVENLABS_API_KEY }}"); fi
           if [ -n "${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_VOICE_MODE_AGENT_ID="${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}"); fi
           if [ -n "${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_WEBHOOK_SECRET="${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}"); fi
@@ -2285,6 +2289,8 @@ jobs:
           if [ -n "${{ secrets.LOAD_TEST_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LOAD_TEST_SECRET="${{ secrets.LOAD_TEST_SECRET }}"); fi
           if [ -n "${{ secrets.SMTP_PASSWORD }}" ]; then SECRET_ARGS+=(--from-literal=SMTP_PASSWORD="${{ secrets.SMTP_PASSWORD }}"); fi
           if [ -n "${{ secrets.LOOPS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=LOOPS_API_KEY="${{ secrets.LOOPS_API_KEY }}"); fi
+          # Server-side product events (invites) — apps/api/src/lib/product-events.ts.
+          if [ -n "${{ secrets.POSTHOG_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=POSTHOG_API_KEY="${{ secrets.POSTHOG_API_KEY }}"); fi
           if [ -n "${{ secrets.ELEVENLABS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_API_KEY="${{ secrets.ELEVENLABS_API_KEY }}"); fi
           if [ -n "${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_VOICE_MODE_AGENT_ID="${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}"); fi
           if [ -n "${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_WEBHOOK_SECRET="${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}"); fi

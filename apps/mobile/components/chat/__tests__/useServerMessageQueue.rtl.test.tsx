@@ -94,6 +94,14 @@ mock.module("@shogo/shared-app/domain", () => ({
   useSDKDomains: () => ({ studioChat: { chatQueuedMessageCollection: collection } }),
 }))
 let postResponse: { data?: any } = { data: { ok: true } }
+/**
+ * A POST that rejects the way the SDK client does on a non-2xx answer — a 502
+ * from the queue route is what a failed dispatch looks like over the wire
+ * (SHO-699 AC11).
+ */
+let postFailure: Error | null = null
+/** Models the route dispatching the clicked row and deleting it before the answer. */
+let postTakesRow: string | null = null
 /** Wakes waiting behind this session, as `/api/agent-wakes` lists them. */
 let wakeList: any[] = []
 const wakeCalls: string[] = []
@@ -110,6 +118,15 @@ mock.module("mobx-state-tree", () => ({
           if (sendWakeHold) await sendWakeHold
           if (sendWakeFailure) throw sendWakeFailure
           return { data: { ok: true } }
+        }
+        if (postFailure) throw postFailure
+        if (postTakesRow) {
+          const taken = postTakesRow
+          postTakesRow = null
+          runInAction(() => {
+            const index = collection.all.findIndex((r) => r.id === taken)
+            if (index !== -1) collection.all.splice(index, 1)
+          })
         }
         return postResponse
       },
@@ -163,9 +180,11 @@ function reset() {
   dispatchedBeforeObserved = false
   serverSeq = 0
   postResponse = { data: { ok: true } }
+  postFailure = null
   wakeList = []
   wakeCalls.length = 0
   wakeDeletes.length = 0
+  postTakesRow = null
   sendWakeFailure = null
   sendWakeHold = null
   loadAllImpl = null
@@ -552,6 +571,67 @@ describe("useServerMessageQueue", () => {
     expect(dockText(view)).toEqual(["first", "second"])
     expect(turns).toEqual([])
     expect(pendingIds).toEqual([])
+  })
+
+  /**
+   * SHO-699 AC11: the 2026-12-11 incident showed "Send now did nothing" — the
+   * dispatch POST answered a 502 and the row vanished from the dock with no
+   * turn, no error and a button that stayed dead. The row has to come back
+   * carrying the reason, and the click has to work again once the runtime is
+   * reachable.
+   */
+  test("a 502 on Send now puts the row back with its error, and the button works again", async () => {
+    reset()
+    const view = render(<Probe isStreaming={false} />)
+    act(() => runInAction(() => { collection.all.push(row("q1", 0, "first"), row("q2", 1, "second")) }))
+
+    // The route answers 502 with the dispatch error the server recorded.
+    postFailure = Object.assign(new Error("Request failed with status code 502"), {
+      status: 502,
+      body: {
+        ok: false,
+        error: {
+          code: "runtime_misrouted",
+          message: "Couldn't reach your agent — retrying",
+        },
+      },
+    })
+    // The reload the failure path runs is what carries the reason back.
+    loadAllImpl = async () => {
+      runInAction(() => {
+        const failed = collection.all.find((r) => r.id === "q2")
+        if (failed) {
+          failed.status = "failed"
+          failed.error = "Couldn't reach your agent — retrying"
+        }
+      })
+    }
+
+    let failure: unknown
+    await act(async () => {
+      try {
+        await queueApi!.sendNow("q2")
+      } catch (error) {
+        failure = error
+      }
+    })
+
+    expect(failure).toBeDefined()
+    // Nothing was lost: the row is still in the dock, with the reason on it.
+    expect(dockText(view)).toEqual(["first", "second"])
+    expect(queueApi!.queuedMessages.find((m) => m.id === "q2")?.error).toBe(
+      "Couldn't reach your agent — retrying",
+    )
+    expect(turns).toEqual([])
+
+    // And the click is not spent: the next Send now reaches the server, which
+    // dispatches the row and deletes it.
+    postFailure = null
+    loadAllImpl = null
+    postTakesRow = "q2"
+    await act(async () => { await queueApi!.sendNow("q2") })
+    expect(dockText(view)).toEqual(["first"])
+    expect(turns).toEqual([{ id: "q2", text: "second" }])
   })
 
   /**

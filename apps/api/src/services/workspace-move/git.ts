@@ -14,6 +14,8 @@
  */
 
 import { spawnSync } from '@shogo/shared-runtime/child-process'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 
 export interface GitInspection {
   isRepo: boolean
@@ -54,4 +56,20 @@ export function inspectFolderLinkedProject(folderPath: string): GitInspection {
     unpushed,
     reason: remote.ok && remote.out ? undefined : 'no-remote',
   }
+}
+
+/**
+ * Commits in a **managed** project's own repo, or null when it has none.
+ *
+ * A managed project's history has no remote to re-clone from: checkpoints and
+ * "AI: …" commits live only in `<projectDir>/.git`, so a move that skips `.git/`
+ * delivers the code and loses the history (SHO-695). This is the number the plan
+ * puts in front of the user.
+ */
+export function countManagedRepoCommits(projectDir: string): number | null {
+  if (!existsSync(join(projectDir, '.git'))) return null
+  const count = git(projectDir, ['rev-list', '--count', 'HEAD'])
+  if (!count.ok) return null
+  const commits = Number.parseInt(count.out, 10)
+  return Number.isFinite(commits) ? commits : null
 }

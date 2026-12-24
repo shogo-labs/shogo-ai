@@ -247,7 +247,9 @@ export async function stagingManifest(
   base = workspacesDir(),
 ): Promise<MoveFileManifest> {
   const dir = moveStagingDir(projectId, workspaceId, base)
-  const walk = await walkMoveFiles(dir, { rules: moveIgnoreRules(dir), hash: true })
+  // `.git/` included: a managed project's repo is staged and stored like any
+  // other file, and a manifest that hid it would resend it on every resume.
+  const walk = await walkMoveFiles(dir, { rules: moveIgnoreRules(dir, { keepGit: true }), hash: true })
   return { projectId, entries: walk.entries, ignored: walk.ignored }
 }
 

@@ -21,7 +21,22 @@ import { homedir } from 'os'
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getArtifactBucket, getArtifactPresignedReadUrl, getArtifactS3Client } from './s3'
 
+/**
+ * One ceiling for every file a person attaches to a message — team chat and
+ * agent chat, native, web and desktop (SHO-702). The client shares the number
+ * (`apps/mobile/lib/upload-limits.ts`), so a pick that the composer accepts is
+ * never refused here, and a 413 always means "this really is too big".
+ */
+export const MAX_ATTACHMENT_BYTES = 500 * 1024 * 1024
+
+/**
+ * What this process is still willing to hold in memory: reading a file back for
+ * text preview extraction, the audio decoder, a re-sent part. It is **not** an
+ * upload ceiling — the streaming paths take any file up to
+ * `MAX_ATTACHMENT_BYTES` without ever materialising it.
+ */
 export const MAX_CONVERSATION_FILE_BYTES = 50 * 1024 * 1024
+
 export const CONVERSATION_FILE_PREFIX = 'artifacts/conversations/'
 
 const isLocalMode = () => process.env.SHOGO_LOCAL_MODE === 'true'
@@ -146,11 +161,16 @@ export async function putConversationFile(key: string, bytes: Uint8Array, mimeTy
 /**
  * Write a request body straight to storage without holding it in memory.
  *
- * Local mode (which has no upload ceiling, SHO-627) streams the body into a
- * sibling temp file and renames it into place: a 3 GB upload costs a socket
- * read and a file write instead of two in-memory copies, and an aborted upload
- * leaves no truncated file behind. Cloud callers are bounded by the plan cap,
- * so they are read into memory and handed to the object store.
+ * Local mode streams the body into a sibling temp file and renames it into
+ * place: a 3 GB upload costs a socket read and a file write instead of two
+ * in-memory copies, and an aborted upload leaves no truncated file behind.
+ *
+ * Cloud streams it to the object store the same way when the request declared
+ * its length (a Blob body always does): the bytes go socket → S3 with a
+ * counting transform in the middle, so a 400 MB video costs a constant amount
+ * of memory (SHO-702). Without a declared length object storage cannot be told
+ * how big the part is, so the body is read and the caller gets the size it
+ * would have had before.
  *
  * Returns the number of bytes written.
  */
@@ -158,32 +178,52 @@ export async function putConversationFileStream(
   key: string,
   body: ReadableStream<Uint8Array> | null,
   mimeType: string,
+  declaredBytes = 0,
 ): Promise<number> {
   if (!body) throw new Error('Empty request body')
+
+  const counter = () => {
+    const state = { written: 0 }
+    const transform = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        state.written += chunk.length
+        callback(null, chunk)
+      },
+    })
+    return { state, transform }
+  }
+
   if (!isLocalMode()) {
-    const bytes = new Uint8Array(await new Response(body).arrayBuffer())
-    await putConversationFile(key, bytes, mimeType)
-    return bytes.byteLength
+    if (!Number.isFinite(declaredBytes) || declaredBytes <= 0) {
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer())
+      await putConversationFile(key, bytes, mimeType)
+      return bytes.byteLength
+    }
+    const { state, transform } = counter()
+    await getArtifactS3Client().send(
+      new PutObjectCommand({
+        Bucket: getArtifactBucket(),
+        Key: key,
+        Body: Readable.fromWeb(body as any).pipe(transform),
+        ContentType: mimeType,
+        ContentLength: declaredBytes,
+      }),
+    )
+    return state.written || declaredBytes
   }
 
   const path = localPath(key)
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.partial-${process.pid}-${Date.now()}`
-  let written = 0
-  const counter = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      written += chunk.length
-      callback(null, chunk)
-    },
-  })
+  const { state, transform } = counter()
   try {
-    await pipeline(Readable.fromWeb(body as any), counter, createWriteStream(tmp))
+    await pipeline(Readable.fromWeb(body as any), transform, createWriteStream(tmp))
     await rename(tmp, path)
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => { /* best effort */ })
     throw err
   }
-  return written
+  return state.written
 }
 
 export type ConversationFileRead =

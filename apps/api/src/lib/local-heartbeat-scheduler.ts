@@ -120,15 +120,25 @@ export class LocalHeartbeatScheduler extends BaseHeartbeatScheduler {
       // an anchored merged-root workspace.
       const token = await deriveProjectRuntimeToken(projectId)
 
-      const response = await fetch(`${podUrl}/agent/heartbeat/trigger`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-runtime-token': token,
+      // Desktop goes through the same guard as cloud (no cloud-only branch):
+      // the local runtime checks the identity header too, and it is the anchored
+      // merged-root runtime this API started for the project.
+      const { runtimeFetch } = await import('./runtime-fetch')
+      const { projectRuntimeKey } = await import('./runtime-key')
+      const response = await runtimeFetch({
+        logTag: 'heartbeat/trigger',
+        runtimeKey: projectRuntimeKey(projectId),
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-runtime-token': token,
+          },
+          // A workspace runtime serves many projects; say which one is due.
+          body: JSON.stringify({ projectId }),
+          signal: AbortSignal.timeout(TRIGGER_TIMEOUT_MS),
         },
-        // A workspace runtime serves many projects; say which one is due.
-        body: JSON.stringify({ projectId }),
-        signal: AbortSignal.timeout(TRIGGER_TIMEOUT_MS),
+        resolve: async () => `${podUrl}/agent/heartbeat/trigger`,
       })
 
       if (!response.ok) {

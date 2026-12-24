@@ -296,10 +296,17 @@ export function defaultWriteFreezeDeps(input: {
         console.warn(`[Publish] Could not read published status before the freeze: ${err?.message ?? err}`)
       }
       try {
-        const res = await fetch(`${manager.publishedServiceUrl(input.projectId)}/agent/published-data/flush`, {
-          method: 'POST',
-          headers: { 'x-runtime-token': await deriveRuntimeToken(input.projectId) },
-          signal: AbortSignal.timeout(45_000),
+        const { runtimeFetch } = await import('../lib/runtime-fetch')
+        const { publishedRuntimeKey } = await import('../lib/runtime-key')
+        const res = await runtimeFetch({
+          logTag: 'published-write-freeze/flush',
+          runtimeKey: publishedRuntimeKey(input.projectId),
+          init: {
+            method: 'POST',
+            headers: { 'x-runtime-token': await deriveRuntimeToken(input.projectId) },
+            signal: AbortSignal.timeout(45_000),
+          },
+          resolve: async () => `${manager.publishedServiceUrl(input.projectId)}/agent/published-data/flush`,
         })
         const body = (await res.json().catch(() => ({}))) as {
           flushed?: boolean
@@ -331,9 +338,16 @@ export function defaultWriteFreezeDeps(input: {
       const { deriveRuntimeToken } = await import('../lib/runtime-token')
       const manager = getKnativeProjectManager()
       try {
-        const res = await fetch(`${manager.publishedServiceUrl(input.projectId)}/agent/status`, {
-          headers: { 'x-runtime-token': await deriveRuntimeToken(input.projectId) },
-          signal: AbortSignal.timeout(15_000),
+        const { runtimeFetch } = await import('../lib/runtime-fetch')
+        const { publishedRuntimeKey } = await import('../lib/runtime-key')
+        const res = await runtimeFetch({
+          logTag: 'published-write-freeze/status',
+          runtimeKey: publishedRuntimeKey(input.projectId),
+          init: {
+            headers: { 'x-runtime-token': await deriveRuntimeToken(input.projectId) },
+            signal: AbortSignal.timeout(15_000),
+          },
+          resolve: async () => `${manager.publishedServiceUrl(input.projectId)}/agent/status`,
         })
         return res.ok
       } catch {

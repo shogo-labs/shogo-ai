@@ -222,6 +222,19 @@ const server = Bun.serve({
     const url = new URL(req.url)
     if (url.pathname === '/__stack/state') return Response.json(state)
     if (url.pathname === '/__stack/llm') return Response.json(llm.requestsFor(url.searchParams.get('tag') ?? ''))
+    // SHO-689: the desktop is a process, and "the computer was switched off" is
+    // only real if it stops answering. A browser case drives the machine the way
+    // a person would — kill it, then start it again on the data it left behind
+    // (`kill` keeps the database and files, `restart` reuses them) — so the rest
+    // of the suite still has a machine afterwards.
+    if (url.pathname === '/__stack/machine/stop' && req.method === 'POST') {
+      await machine.kill().catch(() => {})
+      return Response.json({ ok: true })
+    }
+    if (url.pathname === '/__stack/machine/start' && req.method === 'POST') {
+      await machine.restart()
+      return Response.json({ ok: true })
+    }
     if (url.pathname.startsWith('/api/')) {
       if (/^websocket$/i.test(req.headers.get('upgrade') ?? '')) {
         const data: SocketRelay = { url: `${cloud.base}${url.pathname}${url.search}`, headers: relayHeaders(req) }

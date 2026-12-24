@@ -93,6 +93,7 @@ mock.module("../../../contexts/domain", () => ({
 }))
 mock.module(resolve(import.meta.dir, "../../../lib/auth-client"), () => ({
   authClient: { getCookie: () => COOKIE },
+  nativeSessionCookie: () => COOKIE,
 }))
 // The real module is `createAgentImageSource(core)` + this platform + the stored
 // cookie, so the test builds it the same way and does not depend on module

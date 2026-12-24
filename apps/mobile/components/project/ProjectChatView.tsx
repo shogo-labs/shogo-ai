@@ -10,6 +10,7 @@ import { useActiveWorkspace } from "../../hooks/useActiveWorkspace";
 import { useWorkspaceExperience } from "../../hooks/useWorkspaceExperience";
 import { ChatPanel } from "../chat/ChatPanel";
 import { consumePendingFiles } from "../../lib/pending-image-store";
+import type { MessageOrigin } from "../../lib/chat-send-body";
 import { resolveChatScope } from "../../lib/chat-scope";
 import {
   useProjectChatUrlMirror,
@@ -25,6 +26,8 @@ export interface ProjectChatViewProps {
   newChatNonce?: string;
   chatScope?: "workspace" | "project";
   initialMessage?: string;
+  /** Who wrote `initialMessage`; `'auto'` means the app composed it (SHO-708). */
+  initialMessageOrigin?: MessageOrigin;
   /** Rendered above the chat (for example a breadcrumb). */
   header?: ReactNode;
   /**
@@ -47,6 +50,7 @@ export const ProjectChatView = observer(function ProjectChatView({
   newChatNonce,
   chatScope,
   initialMessage,
+  initialMessageOrigin,
   header,
   urlChatSessionId,
   hasOneShotUrlParams,
@@ -136,6 +140,7 @@ export const ProjectChatView = observer(function ProjectChatView({
         chatSessionId={chatSessionId}
         onChatSessionChange={setChatSessionId}
         initialMessage={capturedInitialMessage}
+        initialMessageOrigin={initialMessageOrigin}
         initialFiles={capturedInitialFiles}
         composer={experience.composer}
         presentation="agent"

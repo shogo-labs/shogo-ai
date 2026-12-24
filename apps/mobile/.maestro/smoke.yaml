@@ -2,15 +2,25 @@
 # simulator/emulator. Covers what the web RTL suite cannot (it forces
 # Platform.OS === 'web'): native layout, keyboard, blur backdrop, auth sheet.
 #
-#   maestro test -e APP_ID=ai.shogo.app apps/mobile/.maestro/smoke.yaml
+#   maestro test -e APP_ID=ai.shogo.app -e EMAIL=… -e PASSWORD=… apps/mobile/.maestro/smoke.yaml
 #
-# EMAIL/PASSWORD are optional; when set, the flow also signs in and checks
-# the home composer accepts input.
+# EMAIL/PASSWORD are minted per run by `scripts/ci/native-e2e-account.ts` and
+# are REQUIRED for the signed-in half (SHO-728): before this, they were unset,
+# `sign-in.yaml` silently never ran, and a build that could not hold a session
+# shipped green.
 appId: ${APP_ID}
 name: native-smoke
 ---
 - launchApp:
     clearState: true
+    # `clearState` is Android-only: on iOS it is ignored, so the session — a
+    # cookie `expo-secure-store` keeps in the keychain — survived the previous
+    # appearance and this flow's own "Log in or sign up with email" assertion
+    # failed against a signed-in home (run 49309233912, dark mode). The keychain
+    # outlives even an uninstall, so it has to be cleared explicitly. Every
+    # launch that expects a signed-out start gets this; the relaunch that proves
+    # the session sticks (`signed-in.yaml`) must not.
+    clearKeychain: true
 # CallKeep may ask Android for permission to show incoming huddles on the call
 # screen. Dismiss that optional system dialog so the smoke flow can reach the
 # sign-in screen; this conditional is a no-op when the dialog is not shown.
@@ -25,24 +35,40 @@ name: native-smoke
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-01-landing
 - tapOn: "Log in or sign up with email"
 # SHO-613 makes a device that has never signed in land on Sign Up, while one
-# that has lands on Log in. Accept either, then drive the flow from Log in.
+# that has lands on Log in. Both forms are addressed by testID: on Android a
+# TextInput's hint never reaches the view hierarchy, so the old placeholder
+# selectors only ever matched on iOS (SHO-728).
 - extendedWaitUntil:
-    visible: "Enter your password|Create a password \\(min 8 chars\\)"
-    timeout: 15000
+    visible: "Log in"
+    timeout: 20000
 - runFlow:
     when:
-      visible: "Create a password \\(min 8 chars\\)"
+      visible:
+        id: "auth-signup-password-input"
     commands:
       - tapOn: "Log in"
 - extendedWaitUntil:
-    visible: "Enter your password"
+    visible:
+      id: "auth-password-input"
     timeout: 15000
 - tapOn: "Sign up"
-- assertVisible: "Create a password \\(min 8 chars\\)"
+- extendedWaitUntil:
+    visible:
+      id: "auth-signup-password-input"
+    timeout: 15000
 - takeScreenshot: ${SHOT_PREFIX || 'smoke'}-02-sign-up
 - tapOn: "Log in"
-- assertVisible: "Enter your password"
+- extendedWaitUntil:
+    visible:
+      id: "auth-password-input"
+    timeout: 15000
 - runFlow:
     when:
       true: ${!!(EMAIL && PASSWORD)}
     file: sign-in.yaml
+# The signed-in half (SHO-728). Same condition: without a minted account there
+# is nothing to sign in with, and `native-maestro.sh` refuses to run that way.
+- runFlow:
+    when:
+      true: ${!!(EMAIL && PASSWORD)}
+    file: signed-in.yaml

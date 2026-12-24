@@ -63,7 +63,7 @@ mock.module('../services/billing.service', () => ({
   hasBalance: async () => true,
   hasAdvancedModelAccess: async () => true,
   checkUsageBalance: async () => ({ ok: true, remainingIncludedUsd: 100 }),
-  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'usage limit reached' }),
+  usageLimitErrorPayload: (reason?: string) => ({ code: reason ?? 'usage_limit_reached', message: 'usage limit reached', status: reason === 'account_banned' ? 403 : 402 }),
   consumeUsage: async () => ({ success: true, remainingIncludedUsd: 100 }),
   getSubscription: async () => null,
   getUsageWallet: async () => null,

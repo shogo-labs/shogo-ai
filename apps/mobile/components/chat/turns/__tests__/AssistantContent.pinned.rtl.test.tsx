@@ -94,11 +94,6 @@ mock.module("../../../../lib/todo-state-store", () => ({
   }),
   parseTodos: (args: any) => (Array.isArray(args?.todos) ? args.todos : []),
 }))
-mock.module("../../../../lib/file-change-store", () => ({
-  useFileChangeStore: () => ({ recordChange: () => {} }),
-  classifyFileToolName: () => null,
-  extractFilePath: () => null,
-}))
 
 const { AssistantContent } = await import("../AssistantContent")
 

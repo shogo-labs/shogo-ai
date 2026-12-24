@@ -80,6 +80,14 @@ export interface CacheEntry {
   /** Taken on a staged rootfs and promoted at activation: the durable copy is still to be pushed. */
   durablePending?: boolean
   /**
+   * This snapshot holds work that never reached durable storage — it was taken
+   * as the FALLBACK for a retire that refused because the work was not durable
+   * (SHO-720, path 2). It must be resumed on its own rootfs and never evicted
+   * until a full backup succeeds. Persisted here so the protection survives an
+   * agent restart (the GCs read this index, not just the in-memory map).
+   */
+  holdsUndurableWork?: { step: string; reason: string; since: number }
+  /**
    * Why the VM was suspended: the reaper's idle window (`idle`) or an on-demand
    * eviction to make room for another assign on this host (`evicted`). Read back
    * on resume so wake latency can be split by cause. Absent on older entries.

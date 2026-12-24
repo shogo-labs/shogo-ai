@@ -41,7 +41,7 @@ const nativeAppCredential = {
 }
 
 /** owner can write and read; viewer is a read-only member of the same workspace. */
-const ROLES: Record<string, string> = { user_owner: 'owner', user_viewer: 'viewer' }
+const ROLES: Record<string, string> = { user_owner: 'owner', user_admin: 'admin', user_member: 'member', user_viewer: 'viewer' }
 
 const fakePrisma = {
   nativeAppCredential,
@@ -167,6 +167,24 @@ describe('SHO-395: the Android upload keystore through the API', () => {
     const revoked = await call('user_viewer', `${base}/android_keystore`, { method: 'DELETE' })
     expect(revoked.status).toBe(403)
     expect(rows.size).toBe(1)
+  })
+
+  it('a plain member cannot upload, export or revoke the keystore; an admin can (SEC-26)', async () => {
+    await call('user_owner', `${base}/android_keystore`, { method: 'PUT', body: keystore() })
+
+    const save = await call('user_member', `${base}/android_keystore`, { method: 'PUT', body: keystore() })
+    expect(save.status).toBe(403)
+
+    const exported = await call('user_member', `${base}/android_keystore/export`, { method: 'POST', body: {} })
+    expect(exported.status).toBe(403)
+    expect(exported.json).not.toHaveProperty('keystoreBase64')
+
+    const revoked = await call('user_member', `${base}/android_keystore`, { method: 'DELETE' })
+    expect(revoked.status).toBe(403)
+    expect(rows.size).toBe(1)
+
+    const adminExport = await call('user_admin', `${base}/android_keystore/export`, { method: 'POST', body: {} })
+    expect(adminExport.status).toBe(200)
   })
 
   it('never reaches another workspace', async () => {

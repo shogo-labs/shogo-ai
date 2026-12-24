@@ -83,6 +83,24 @@ function captureLogger() {
 
 const silentLogger = { log: () => { }, warn: () => { }, error: () => { } }
 
+/**
+ * A workspace root that IS a git repo, fresh per fixture. A root with no `.git`
+ * is skipped before any staging now — correctly, there is nothing there to
+ * commit — so a fixture that models argv has to look like a repo. An empty
+ * `.git` is enough (the sync only asks whether one exists); one per fixture, so
+ * the persisted `.git/shogo-sync-state.json` counters start clean.
+ */
+const repoDirs: string[] = []
+function repoDir(): string {
+  const d = mkdtempSync(join(tmpdir(), 'sho180-ws-'))
+  mkdirSync(join(d, '.git'), { recursive: true })
+  repoDirs.push(d)
+  return d
+}
+afterEach(() => {
+  for (const d of repoDirs.splice(0)) rmSync(d, { recursive: true, force: true })
+})
+
 function mkSync(
   fake: ReturnType<typeof makeSpawnFake>,
   opts: {
@@ -93,7 +111,7 @@ function mkSync(
   } = {},
 ) {
   return new GitWorkspaceSync({
-    workspaceDir: opts.workspaceDir ?? '/tmp/ws-test',
+    workspaceDir: opts.workspaceDir ?? repoDir(),
     cloudApiUrl: 'http://api.test:8002',
     runtimeAuthSecret: 's3cr3t',
     projectId: 'proj-1',
@@ -394,7 +412,7 @@ describe('localOnly wording', () => {
     const logs = captureLogger()
     const onPark = mock((_info: SyncParkInfo) => { })
     const sync = new GitWorkspaceSync({
-      workspaceDir: '/tmp/ws-local',
+      workspaceDir: repoDir(),
       cloudApiUrl: 'http://api.test:8002',
       runtimeAuthSecret: 's3cr3t',
       projectId: 'proj-local',
@@ -424,7 +442,7 @@ describe('localOnly wording', () => {
     const logs = captureLogger()
     let fail = true
     const sync = new GitWorkspaceSync({
-      workspaceDir: '/tmp/ws-local',
+      workspaceDir: repoDir(),
       cloudApiUrl: 'http://api.test:8002',
       runtimeAuthSecret: 's3cr3t',
       projectId: 'proj-local',

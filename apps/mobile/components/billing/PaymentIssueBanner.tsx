@@ -3,12 +3,18 @@
 /**
  * PaymentIssueBanner — the one thing that outranks the plan summary (SHO-451).
  *
- * Two different problems, one place at the top of the page:
+ * Three different problems, one place at the top of the page:
  * - `subscription_past_due`: the last charge failed. The card has to be updated
  *   before the grace period runs out, so the action is the Stripe portal.
+ * - `payment_action_required`: the charge is waiting on the *buyer*, not on a
+ *   different card — 3-D Secure, or the RBI e-mandate an Indian recurring card
+ *   needs on every charge. The action is the hosted invoice, where approving it
+ *   completes the payment. Sending someone to "update card" here is a dead end.
  * - `overage_unpaid`: an on-demand usage block is invoiced but unpaid, which
- *   pauses overage. The action is the hosted invoice, where the customer can
- *   also confirm a bank-required authentication.
+ *   pauses overage. The action is the hosted invoice.
+ *
+ * The amount is printed in the invoice's own currency: a ₹99 invoice is not
+ * `$99`.
  *
  * This used to be a red box inside the usage card, where it was easy to miss.
  */
@@ -16,7 +22,7 @@ import { View, Text } from 'react-native'
 import { AlertTriangle } from 'lucide-react-native'
 import { Button } from '@shogo/shared-ui/primitives'
 import type { BillingSummaryPastDue } from '@shogo/shared-app/hooks'
-import { formatUsd } from '../../lib/billing-config'
+import { formatInvoiceAmount } from '../../lib/billing-config'
 
 export function PaymentIssueBanner({
   pastDue,
@@ -34,9 +40,13 @@ export function PaymentIssueBanner({
   if (!pastDue) return null
 
   const isSubscription = pastDue.reason === 'subscription_past_due'
-  const message = isSubscription
-    ? 'Your last payment failed. Update your card to keep paid features.'
-    : `On-demand usage is paused until this ${formatUsd(pastDue.amountUsd)} invoice is paid.`
+  const isActionRequired = pastDue.reason === 'payment_action_required'
+  const amount = formatInvoiceAmount(pastDue.amount, pastDue.currency)
+  const message = isActionRequired
+    ? `Your bank needs you to confirm this ${amount} payment. Confirm it to keep paid features.`
+    : isSubscription
+      ? 'Your last payment failed. Update your card to keep paid features.'
+      : `On-demand usage is paused until this ${amount} invoice is paid.`
 
   return (
     <View
@@ -50,7 +60,15 @@ export function PaymentIssueBanner({
           <Button size="sm" onPress={onUpdateCard} disabled={isBusy} testID="billing-update-card">
             {isBusy ? 'Opening…' : 'Update card'}
           </Button>
-        ) : pastDue.invoiceUrl && !isIos ? (
+        ) : isActionRequired && pastDue.invoiceUrl && !isIos ? (
+          <Button
+            size="sm"
+            onPress={() => onPayInvoice(pastDue.invoiceUrl!)}
+            testID="billing-confirm-payment"
+          >
+            Confirm payment
+          </Button>
+        ) : !isActionRequired && pastDue.invoiceUrl && !isIos ? (
           <Button
             size="sm"
             onPress={() => onPayInvoice(pastDue.invoiceUrl!)}

@@ -14,10 +14,11 @@ import { Check } from 'lucide-react-native'
 import { Card, CardContent, Button, Badge, cn } from '@shogo/shared-ui/primitives'
 import {
   PLAN_PRICING,
-  formatUsd,
   getPlanDisplayName,
   getWindowLimitsForPlan,
 } from '../../lib/billing-config'
+import { formatRegionalPrice } from '../../lib/regional-pricing'
+import type { RegionalPricingResponse } from '../../lib/api'
 
 const BASIC_WEEKLY_USD = getWindowLimitsForPlan('basic')?.weeklyUsd ?? 0
 
@@ -31,12 +32,18 @@ function usageLine(planId: string): string {
   return `${multiple}× the usage of Basic`
 }
 
-function priceLine(planId: 'basic' | 'business', interval: 'monthly' | 'annual', seats: number): string {
-  const pricing = PLAN_PRICING[planId]
-  const unit = interval === 'annual' ? pricing.annual : pricing.monthly
-  const quantity = pricing.perSeat ? Math.max(1, seats) : 1
+function priceLine(
+  planId: 'basic' | 'business',
+  interval: 'monthly' | 'annual',
+  seats: number,
+  pricing: RegionalPricingResponse | null,
+): string {
+  const plan = PLAN_PRICING[planId]
+  const unit = interval === 'annual' ? plan.annual : plan.monthly
+  const quantity = plan.perSeat ? Math.max(1, seats) : 1
   const suffix = interval === 'annual' ? '/yr' : '/mo'
-  return `${formatUsd(unit * quantity)}${suffix}${pricing.perSeat && quantity > 1 ? ` · ${quantity} seats` : ''}`
+  // The buyer's own currency, the same number the billing cards show (SHO-709).
+  return `${formatRegionalPrice(unit * quantity, pricing)}${suffix}${plan.perSeat && quantity > 1 ? ` · ${quantity} seats` : ''}`
 }
 
 function PlanRow({
@@ -44,6 +51,7 @@ function PlanRow({
   isCurrent,
   interval,
   seats,
+  pricing,
   isBusy,
   onSelect,
 }: {
@@ -51,6 +59,7 @@ function PlanRow({
   isCurrent: boolean
   interval: 'monthly' | 'annual'
   seats: number
+  pricing: RegionalPricingResponse | null
   isBusy: boolean
   onSelect: () => void
 }) {
@@ -75,7 +84,7 @@ function PlanRow({
         </View>
         <Text className="text-xs text-muted-foreground">{usageLine(planId)}</Text>
         <Text className="text-sm font-medium text-foreground">
-          {priceLine(planId, interval, seats)}
+          {priceLine(planId, interval, seats, pricing)}
         </Text>
       </View>
       {isCurrent ? (
@@ -98,6 +107,7 @@ export function PlanComparison({
   seats,
   isIos,
   isBusy,
+  pricing,
   onSelect,
   onContactSales,
 }: {
@@ -106,6 +116,8 @@ export function PlanComparison({
   seats: number
   isIos: boolean
   isBusy?: boolean
+  /** The regional-pricing response, so every row shows the buyer's currency. */
+  pricing?: RegionalPricingResponse | null
   onSelect: (planId: 'basic' | 'business') => void
   onContactSales: () => void
 }) {
@@ -124,6 +136,7 @@ export function PlanComparison({
           isCurrent={current === 'basic'}
           interval={billingInterval}
           seats={1}
+          pricing={pricing ?? null}
           isBusy={Boolean(isBusy)}
           onSelect={() => onSelect('basic')}
         />
@@ -132,6 +145,7 @@ export function PlanComparison({
           isCurrent={current === 'business' || current === 'pro'}
           interval={billingInterval}
           seats={seats}
+          pricing={pricing ?? null}
           isBusy={Boolean(isBusy)}
           onSelect={() => onSelect('business')}
         />

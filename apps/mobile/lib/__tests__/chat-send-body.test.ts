@@ -2,7 +2,12 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import { describe, expect, test } from "bun:test"
-import { buildChatSendBody, normalizePlanData } from "../chat-send-body"
+import {
+  buildChatSendBody,
+  normalizePlanData,
+  pageUrlOf,
+  parseMessageOrigin,
+} from "../chat-send-body"
 
 const base = {
   chatSessionId: "session-1",
@@ -58,6 +63,45 @@ describe("buildChatSendBody", () => {
     })
     expect("references" in body).toBe(false)
     expect(body.text).toBe("wire text")
+  })
+})
+
+describe("messageOrigin (SHO-708)", () => {
+  test("a send is the person's own message unless it says otherwise", () => {
+    expect(buildChatSendBody({ ...base }).messageOrigin).toBe("typed")
+    expect(buildChatSendBody({ ...base, messageOrigin: "auto" }).messageOrigin).toBe("auto")
+  })
+
+  test("only the one known value survives a route param", () => {
+    expect(parseMessageOrigin("auto")).toBe("auto")
+    expect(parseMessageOrigin(["auto", "typed"])).toBe("auto")
+    expect(parseMessageOrigin("typed")).toBeUndefined()
+    expect(parseMessageOrigin("AUTO")).toBeUndefined()
+    expect(parseMessageOrigin(undefined)).toBeUndefined()
+  })
+})
+
+describe("pageUrl", () => {
+  test("is the origin and the path, never the query or the hash", () => {
+    expect(pageUrlOf({ origin: "https://studio.shogo.ai", pathname: "/projects/abc" })).toBe(
+      "https://studio.shogo.ai/projects/abc",
+    )
+    // The query is dropped by construction: only these two fields are read.
+    expect(
+      pageUrlOf({
+        origin: "https://studio.shogo.ai",
+        pathname: "/billing",
+        // @ts-expect-error a real Location carries more than the two fields used
+        search: "?session_id=cs_secret",
+        hash: "#thread",
+      }),
+    ).toBe("https://studio.shogo.ai/billing")
+  })
+
+  test("a missing origin or an empty path still gives one usable page", () => {
+    expect(pageUrlOf({ pathname: "/agent" })).toBeUndefined()
+    expect(pageUrlOf(null)).toBeUndefined()
+    expect(pageUrlOf({ origin: "https://studio.shogo.ai" })).toBe("https://studio.shogo.ai/")
   })
 })
 

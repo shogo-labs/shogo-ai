@@ -8,6 +8,12 @@
  * the moment a new account actually *used* the product: their first agent turn.
  * It is a custom event because Meta has no standard one for it.
  *
+ * Since SHO-708 it is the first *typed* message: the app sends a few turns on
+ * the person's behalf (the onboarding build brief, the marketplace install
+ * message) and counting one of those as activation inflated the event to ~71%
+ * of sign-ups. The caller decides — see `reportTurnConversions`, which never
+ * calls this for an `auto` turn.
+ *
  * Exactly-once is enforced by the database, not by this function's bookkeeping:
  * `SignupAttribution.activatedAt` is claimed with a conditional update
  * (`where activatedAt: null`) *before* the send, so a second turn, a second
@@ -34,6 +40,8 @@ export interface ActivatedInput {
   clientIp?: string | null
   /** The turn's user agent, forwarded to Meta unhashed. */
   userAgent?: string | null
+  /** The page the typed message came from (`event_source_url`, SHO-708). */
+  sourceUrl?: string | null
   /** Test seam. */
   now?: number
 }
@@ -84,6 +92,7 @@ export async function reportActivatedConversion(input: ActivatedInput): Promise<
       fbp: attribution.fbp,
       clientIp: input.clientIp ?? null,
       userAgent: input.userAgent ?? null,
+      sourceUrl: input.sourceUrl ?? null,
       eventTime: now,
     })
     void sendMetaEvents([event]).catch(() => {})

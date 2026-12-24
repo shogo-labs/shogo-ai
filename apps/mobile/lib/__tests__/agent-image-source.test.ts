@@ -64,6 +64,7 @@ mock.module("react-native", () => ({
 
 mock.module("../auth-client", () => ({
   authClient: { getCookie: () => "session=abc" },
+  nativeSessionCookie: () => "session=abc",
 }));
 
 mock.module("../agent-fetch", () => ({

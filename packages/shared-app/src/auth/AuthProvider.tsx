@@ -83,7 +83,8 @@ export interface AuthContextValue {
    */
   sendEmailCode: (email: string) => Promise<void>
   /** Exchange a mailed code for a session (creating the account if the email is new). */
-  signInWithEmailCode: (email: string, code: string) => Promise<void>
+  /** Resolves to the signed-in user, so the caller can tell a new account from a returning one. */
+  signInWithEmailCode: (email: string, code: string) => Promise<AuthUser | null>
   clearError: () => void
 }
 
@@ -571,7 +572,9 @@ export function AuthProvider({ authClient, children, onSignOut, onAuthError, soc
     try {
       const { data, error: err } = await authClient.signIn.emailOtp({ email, otp: code })
       if (err) throw toAuthRequestError(err, 'That code did not work')
-      if (data?.user) setUser(data.user as AuthUser)
+      const signedIn = (data?.user as AuthUser | undefined) ?? null
+      if (signedIn) setUser(signedIn)
+      return signedIn
     } catch (e: any) {
       const msg = e.message || 'That code did not work'
       setError(msg)

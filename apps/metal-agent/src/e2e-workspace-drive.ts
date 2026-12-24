@@ -186,6 +186,50 @@ async function main() {
     if (overflow.code === 0) fail('a 2048 MiB write fit on a drive filled to its limit — the run proves nothing')
     if (!/No space left|ENOSPC/i.test(overflow.out)) fail(`unexpected overflow failure: ${overflow.out}`)
 
+    // --- 4b. the drive grows itself (SHO-697) -------------------------------
+    // Nothing clicked, nothing set: the guest samples its own drive at 90%+
+    // and asks the API to grow it. This proves the GUEST half — the sampler
+    // fires past the threshold and posts the real numbers to the real route
+    // path — against a stub API inside the guest. The host then runs exactly
+    // what that route runs (freeze → grow → PATCH → thaw → resize2fs), and the
+    // write that just failed must fit. The decision itself (plan, wallet,
+    // cooldown) is covered by the API unit tests, which need no VM.
+    const samplerProbe = `
+const calls: any[] = []
+const server = Bun.serve({
+  port: 0,
+  async fetch(req: Request) {
+    calls.push({ path: new URL(req.url).pathname, body: await req.json().catch(() => null) })
+    return Response.json({ grew: true, fromGiB: 20, toGiB: 30 })
+  },
+})
+process.env.SHOGO_API_URL = \`http://127.0.0.1:\${server.port}\`
+process.env.RUNTIME_AUTH_SECRET = process.env.E2E_RUNTIME_SECRET ?? 'e2e-sampler'
+process.env.SHOGO_RUNTIME_SUBSTRATE = 'metal'
+const { startWorkspaceDriveAutoGrowSampler } = await import('/app/packages/agent-runtime/src/workspace-drive.ts')
+const stop = startWorkspaceDriveAutoGrowSampler({ intervalMs: 300 })
+await Bun.sleep(3000)
+stop()
+server.stop(true)
+console.log('SAMPLER_PROBE=' + JSON.stringify({ calls }))
+`
+    const probeB64 = Buffer.from(samplerProbe, 'utf8').toString('base64')
+    const probeOut = await must(
+      h.agentUrl,
+      `echo ${probeB64} | base64 -d > /tmp/sampler-probe.ts && ` +
+        `cd /app && E2E_RUNTIME_SECRET=${AUTH['x-runtime-token']} bun /tmp/sampler-probe.ts 2>&1 | tail -5`,
+      60_000,
+    )
+    const probeJson = probeOut.match(/SAMPLER_PROBE=(.+)/)?.[1]
+    if (!probeJson) fail(`auto-grow sampler probe produced no result:\n${probeOut}`)
+    const probe = JSON.parse(probeJson) as { calls: Array<{ path: string; body: any }> }
+    const sample = probe.calls.find((call) => call.path === '/api/internal/runtime/disk/auto-grow')
+    if (!sample) fail(`the sampler never called the auto-grow route (${probe.calls.length} calls):\n${probeOut}`)
+    const usedRatio = sample.body.usedBytes / sample.body.totalBytes
+    report.steps.autoGrowSample = { usedRatio: Math.round(usedRatio * 1000) / 1000, enospc: !!sample.body.enospc }
+    if (usedRatio < 0.9) fail(`the sampler fired at ${(usedRatio * 100).toFixed(1)}% full, below the 90% threshold`)
+    log('auto-grow', `sampler called the route at ${(usedRatio * 100).toFixed(0)}% full with ${sample.body.usedBytes}/${sample.body.totalBytes} bytes`)
+
     // Exactly the host sequence pool.ensureWorkspaceDriveSize runs: quiesce the
     // guest filesystem, extend the sparse backing file, tell Firecracker, thaw,
     // then grow ext4 online. Nothing here may lose a byte already written.

@@ -280,6 +280,16 @@ export const config = {
   fwdAllowCidr: env('METAL_FWD_ALLOW_CIDR', ''),
 
   /**
+   * How long a just-freed forward port stays out of the allocator before it can
+   * be handed to another project (SHO-699). Removing the iptables rule does not
+   * drop existing conntrack entries, and the API holds a resolved runtime URL
+   * for `METAL_URL_CACHE_TTL_MS` (15s by default) — so an immediately reused
+   * port can keep delivering a previous tenant's traffic to the new one. 120s is
+   * comfortably longer than both. `0` disables the quarantine (not advised).
+   */
+  fwdPortQuarantineMs: parseInt(env('METAL_FWD_PORT_QUARANTINE_MS', '120000'), 10),
+
+  /**
    * Source CIDR(s) allowed to reach the agent's OWN control port, comma-sep.
    * Empty = no packet filter (the METAL_AUTH_MODE bearer still applies).
    *
@@ -473,6 +483,24 @@ export const config = {
   repoForegroundMs: parseInt(env('METAL_REPO_HYDRATE_FOREGROUND_MS', '10000'), 10),
 
   /**
+   * How long a running VM may go without ANY archive of it reaching the durable
+   * store before the agent calls it out. Prod found this the hard way: a 1.87 GB
+   * workspace member could not be exported for 33 minutes (flat 60 s deadline,
+   * `tar` exit 1 on files that changed mid-read) and NOTHING alerted — the next
+   * deploy replaced the VM and its work was gone (SHO-720). 15 minutes is well
+   * inside the shortest backup cadence, so a healthy VM never trips it.
+   */
+  backupStaleMs: parseInt(env('METAL_BACKUP_STALE_MS', '900000'), 10),
+
+  /**
+   * Total deadline for ONE background git-history download (the deferred repo
+   * hydrate). Past it the agent logs the stuck step and hands the VM to the
+   * healing loop's backoff instead of waiting forever on a download that reports
+   * "still going" for 40+ minutes (SHO-720).
+   */
+  repoBackgroundDeadlineMs: parseInt(env('METAL_REPO_BACKGROUND_DEADLINE_MS', '600000'), 10),
+
+  /**
    * Balloon-reclaim before snapshot. Firecracker's CreateSnapshot writes the
    * whole guest RAM region; freed-but-stale pages don't gzip, so a mostly-idle
    * 4 GiB guest still yields a ~400 MiB mem.gz. Inflating the balloon just
@@ -596,6 +624,72 @@ export const config = {
    */
   projectDataLargeBytes: parseInt(env('METAL_PROJECT_DATA_LARGE_BYTES', String(100 * 1024 * 1024)), 10),
   projectDataLargeMinIntervalMs: parseInt(env('METAL_PROJECT_DATA_LARGE_MIN_INTERVAL_MS', '900000'), 10),
+
+  /**
+   * How stale a runtime's durable writable-state archive may be before a
+   * recycle REFUSES to replace the runtime (SHO-710).
+   *
+   * Rotation is the only way a VM reaches new guest code, and the cold boot
+   * that follows a recycle hydrates whatever the durable archive holds. If the
+   * archive is older than the retention window it is no longer a backup of the
+   * data — restoring it is a data loss event with a successful exit code, which
+   * is exactly what a `force` recycle would have done to Samsara. Refusing and
+   * escalating is the only option that cannot lose writes.
+   */
+  dataArchiveMaxStaleMs: parseInt(env('METAL_DATA_ARCHIVE_MAX_STALE_MS', String(7 * 24 * 60 * 60 * 1000)), 10),
+  /**
+   * Host-side writable-state capture from a VM's own disks (SHO-710).
+   *
+   * The only recovery path that reaches a guest whose exporter is broken — and
+   * the only way a VM on pre-#2204 guest code can ever rotate onto a fixed
+   * rootfs. `enabled: false` leaves the periodic sweep off (the recycle and
+   * rescue paths still use it: they are the deadlock breaker).
+   */
+  hostDataCaptureEnabled: env('METAL_HOST_DATA_CAPTURE', '1') !== '0',
+  /** An export failing for at least this long makes a VM eligible for a host capture. */
+  hostDataCaptureAfterMs: parseInt(env('METAL_HOST_DATA_CAPTURE_AFTER_MS', String(60 * 60 * 1000)), 10),
+  /** Never capture the same VM more often than this, per successful capture. */
+  hostDataCaptureMinIntervalMs: parseInt(env('METAL_HOST_DATA_CAPTURE_MIN_INTERVAL_MS', String(6 * 60 * 60 * 1000)), 10),
+  /** Retry delay after a FAILED capture, so a wedged disk is not re-cloned every pass. */
+  hostDataCaptureRetryMs: parseInt(env('METAL_HOST_DATA_CAPTURE_RETRY_MS', String(30 * 60 * 1000)), 10),
+  /**
+   * Hard cap on the quiesce window (guest freeze / Firecracker pause) around the
+   * reflink clone. Everything in that window is guest downtime, so it is
+   * seconds, not minutes — and a clone that cannot finish inside it is skipped
+   * rather than extended.
+   */
+  hostDataCaptureQuiesceMs: parseInt(env('METAL_HOST_DATA_CAPTURE_QUIESCE_MS', '5000'), 10),
+  /**
+   * Hard cap on the whole capture, not only the frozen window.
+   *
+   * Ten minutes is generous for a few-GB `VACUUM INTO` and a tar, and small
+   * enough that a pathological database cannot hold a recycle open or leave a
+   * capture scratch directory growing forever. Hitting it reports
+   * `capture_timeout` and writes nothing further.
+   */
+  hostDataCaptureTimeoutMs: parseInt(env('METAL_HOST_DATA_CAPTURE_TIMEOUT_MS', String(10 * 60 * 1000)), 10),
+  /** `sqlite3` binary used for the `.recover` rebuild of a damaged database. */
+  sqlite3Path: env('METAL_SQLITE3_PATH', 'sqlite3'),
+  /**
+   * How long one durable artifact (database, member database, `.git`, home) may
+   * go without a successful save before it counts as UNCOVERED (SHO-710).
+   *
+   * One hour is the window #2470 measured for this fleet: a 15-minute window
+   * resolved and re-fired on a metronomic 30-minute cycle (17 episodes in 8 h,
+   * ~300 notifications/day) because the stale-rootfs rotation sweep bursts on
+   * :20 and :50, while a 1 h window flapped 0.7% of evaluations. Transient 60 s
+   * export timeouts recover well inside it, so they never raise the signal.
+   */
+  backupUncoveredAfterMs: parseInt(env('METAL_BACKUP_UNCOVERED_AFTER_MS', String(60 * 60 * 1000)), 10),
+  /**
+   * How often an uncovered kind re-ticks `metal_backup_uncovered_total`.
+   *
+   * The alert reads `increase(...[15m]) > 0`, so the tick has to be comfortably
+   * shorter than that window and longer than a rotation sweep: 10 minutes fires
+   * within one window of the threshold crossing and stops within one window of
+   * the backup landing.
+   */
+  backupUncoveredTickMs: parseInt(env('METAL_BACKUP_UNCOVERED_TICK_MS', String(10 * 60 * 1000)), 10),
 
   /**
    * Parallel ranged GET for large durable artifacts (the ~400 MiB compressed

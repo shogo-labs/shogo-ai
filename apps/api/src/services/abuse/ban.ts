@@ -33,7 +33,14 @@ async function stopUserRuntimes(userId: string): Promise<void> {
   }
 }
 
-/** Cancel any active Stripe trial for workspaces the user owns. */
+/**
+ * Cancel any Stripe trial — and any never-paid `past_due` subscription — for
+ * workspaces the user owns (SHO-693).
+ *
+ * A past_due subscription whose trial never converted is still a free account
+ * (nothing was ever charged), so a ban has to end it too; a subscription with
+ * `firstPaidAt` set is a paying customer's and is left to the admin.
+ */
 async function cancelUserTrials(userId: string): Promise<void> {
   try {
     // No Stripe key (local, CI) → nothing to cancel.
@@ -49,26 +56,28 @@ async function cancelUserTrials(userId: string): Promise<void> {
     })
     const workspaceIds = owned.flatMap((m) => (m.workspaceId ? [m.workspaceId] : []))
     if (!workspaceIds.length) return
-    const trials = (
-      await prisma.trialRedemption.findMany({
-        where: { status: 'trialing', workspaceId: { in: workspaceIds } },
-        select: { stripeSubscriptionId: true },
-      })
-    ).flatMap((t) => (t.stripeSubscriptionId ? [{ stripeSubscriptionId: t.stripeSubscriptionId }] : []))
+    const subs = await prisma.subscription.findMany({
+      where: {
+        workspaceId: { in: workspaceIds },
+        firstPaidAt: null,
+        status: { in: ['trialing', 'past_due'] },
+      },
+      select: { stripeSubscriptionId: true, status: true },
+    })
 
     await Promise.allSettled(
-      trials.map(async (t) => {
+      subs.map(async (sub) => {
         try {
-          await stripe.subscriptions.update(t.stripeSubscriptionId, {
+          await stripe.subscriptions.update(sub.stripeSubscriptionId, {
             cancel_at_period_end: true,
             metadata: { cancellation_reason: 'account_banned' },
           })
           await prisma.trialRedemption.updateMany({
-            where: { stripeSubscriptionId: t.stripeSubscriptionId, status: 'trialing' },
+            where: { stripeSubscriptionId: sub.stripeSubscriptionId, status: 'trialing' },
             data: { status: 'ended' },
           })
         } catch (err) {
-          console.warn('[banUser] cancel trial failed', t.stripeSubscriptionId, err instanceof Error ? err.message : err)
+          console.warn('[banUser] cancel trial failed', sub.stripeSubscriptionId, err instanceof Error ? err.message : err)
         }
       }),
     )

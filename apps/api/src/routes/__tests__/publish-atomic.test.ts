@@ -164,6 +164,9 @@ mock.module('../../lib/publish-storage', () => ({
 const substrateCalls: Array<{ projectId: string; opts: any }> = []
 let substratePublish: (projectId: string, opts: any) => Promise<any>
 mock.module('../../lib/substrate/router', () => ({
+  // The publish asks this for the substrate hosting the EDITING runtime — the
+  // only one that can write the source a published pod boots (SHO-736 §A).
+  getProjectSubstrate: async () => ({ kind: 'knative' }),
   unpublishProjectEverywhere: async () => {},
   getPublishSubstrate: async () => ({
     kind: 'knative',
@@ -178,6 +181,7 @@ mock.module('../../lib/substrate/router', () => ({
 const podUrl = 'http://pod.invalid'
 mock.module('../../lib/knative-project-manager', () => ({
   getProjectPodUrl: async () => podUrl,
+  getProjectPodTarget: async () => ({ url: podUrl, runtimeKey: 'ws:proj:test' }),
   mergePatchKnativeService: async () => {},
   getKnativeProjectManager: () => ({}),
 }))
@@ -191,6 +195,7 @@ mock.module('../../services/billing.service', () => ({
 mock.module('../../services/publish-git.service', () => ({
   flushGitSync: async () => ({ sha: 'sha-1' }),
   deletePublishPointer: async () => {},
+  restorePublishPointer: async () => {},
   syncProjectToGit: async () => {},
 }))
 mock.module('../../services/checkpoint.service', () => ({ recordCheckpointForCommit: async () => {} }))

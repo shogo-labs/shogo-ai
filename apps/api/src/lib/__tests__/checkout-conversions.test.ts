@@ -155,6 +155,26 @@ describe('buildCheckoutConversionEvents', () => {
   })
 })
 
+describe('offer on the Purchase', () => {
+  test('an intro-offer checkout tags custom_data.offer, so a custom conversion can count it', () => {
+    const { meta } = buildCheckoutConversionEvents(
+      paidSession({
+        amount_total: 300,
+        metadata: { workspaceId: 'ws_1', planId: 'basic', billingInterval: 'monthly', seats: '1', offer: 'basic_intro' },
+      }),
+      null,
+      NOW,
+    )
+    expect(meta).toHaveLength(1)
+    expect((meta[0] as any).custom_data).toMatchObject({ value: 3, offer: 'basic_intro', content_name: 'basic' })
+  })
+
+  test('a plain checkout carries no offer key', () => {
+    const { meta } = buildCheckoutConversionEvents(paidSession(), null, NOW)
+    expect((meta[0] as any).custom_data).not.toHaveProperty('offer')
+  })
+})
+
 describe('metaBrowserCookies', () => {
   test('lifts _fbp and _fbc out of a busy cookie header', () => {
     const header = 'theme=dark; _fbp=fb.1.1.browser; better-auth.session=abc; _fbc=fb.1.1.click'

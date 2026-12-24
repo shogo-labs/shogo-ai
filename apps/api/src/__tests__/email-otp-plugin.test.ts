@@ -122,6 +122,12 @@ mock.module('../services/signup-risk-scoring', () => ({
 mock.module('../lib/signup-trust', () => ({
   invalidateSignupTrustHold: () => {},
   getSignupTrustHold: async () => null,
+  // `auth.ts` reads the shared ban copy (SHO-713).
+  SIGNUP_TRUST_MESSAGES: {
+    email_verification_required: 'Verify your email to start using AI.',
+    account_review_required: 'Your account is under review.',
+    account_banned: 'Account suspended. Contact support@shogo.ai.',
+  },
 }))
 
 mock.module('../lib/tunnel-redis', () => ({
@@ -230,6 +236,22 @@ describe('the emailOTP plugin configuration', () => {
   test('never logs the code when the email went out', async () => {
     await capturedOtpOptions.sendVerificationOTP({ email: 'new@example.com', otp: '999999', type: 'sign-in' })
     expect(warned.join('\n')).not.toContain('999999')
+  })
+})
+
+describe('the OTP password-reset flow is switched off (SEC-37)', () => {
+  test('every reset route the plugin mounts is in disabledPaths', () => {
+    const disabled: string[] = capturedConfig.disabledPaths ?? []
+    for (const path of ['/email-otp/request-password-reset', '/forget-password/email-otp', '/email-otp/reset-password']) {
+      expect(disabled).toContain(path)
+    }
+  })
+
+  test('sign-in by code and the link-based reset stay enabled', () => {
+    const disabled: string[] = capturedConfig.disabledPaths ?? []
+    for (const path of ['/email-otp/send-verification-otp', '/sign-in/email-otp', '/request-password-reset', '/reset-password']) {
+      expect(disabled).not.toContain(path)
+    }
   })
 })
 

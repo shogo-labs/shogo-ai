@@ -18,6 +18,12 @@ EDITABLE_STATES = %w[
   METADATA_REJECTED
   INVALID_BINARY
 ].freeze
+# A version inside an open review submission is a half-done run: a previous
+# run created/renamed/attached it and then died before submitting (SHO-733:
+# 2.7.8 hit a 401 right after attaching build 1030). Re-running resumes it —
+# re-attaching the build when it differs, reusing the open submission and its
+# item, then submitting.
+RESUMABLE_VERSION_STATES = (EDITABLE_STATES + %w[READY_FOR_REVIEW]).freeze
 SUBMITTED_STATES = %w[WAITING_FOR_REVIEW IN_REVIEW PENDING_APPLE_RELEASE PENDING_DEVELOPER_RELEASE].freeze
 OPEN_SUBMISSION_STATES = %w[READY_FOR_REVIEW].freeze
 ACTIVE_SUBMISSION_STATES = %w[WAITING_FOR_REVIEW IN_REVIEW UNRESOLVED_ISSUES].freeze
@@ -39,6 +45,10 @@ whats_new = "Bug fixes and improvements." if whats_new.empty?
 whats_new = whats_new[0, WHATS_NEW_LIMIT]
 poll_interval = Integer(ENV.fetch("APP_STORE_POLL_INTERVAL_SECONDS", "30"))
 timeout_seconds = Integer(ENV.fetch("APP_STORE_PROCESSING_TIMEOUT_SECONDS", "1800"))
+# --dry-run reads the app, the build, the version and the submission (GET only)
+# and prints what it would do, so the state machine can be checked against the
+# live account without changing it.
+dry_run = ARGV.include?("--dry-run")
 
 client = AppStoreConnectClient.new(user_agent: "shogo-ios-app-store-review") do
   app_store_connect_token(key_id, issuer_id, private_key)
@@ -92,8 +102,11 @@ begin
     abort "::error::Version #{version_string} is already #{version_state(same)} with a different build. " \
           "Remove it from review in App Store Connect, or release under a new version number."
   end
-  if same && !EDITABLE_STATES.include?(version_state(same))
+  if same && !RESUMABLE_VERSION_STATES.include?(version_state(same))
     abort "::error::Version #{version_string} already exists in state #{version_state(same)}. Bump the version to release again."
+  end
+  if same && version_state(same) == "READY_FOR_REVIEW"
+    puts "Version #{version_string} already exists in state READY_FOR_REVIEW (open submission); resuming it."
   end
 
   version = same || versions.find { |v| EDITABLE_STATES.include?(version_state(v)) }
@@ -102,6 +115,12 @@ begin
     if in_review
       abort "::error::Version #{in_review.dig("attributes", "versionString")} is #{version_state(in_review)}. " \
             "Apple allows one version in review at a time; release or withdraw it, then re-run this job."
+    end
+    if dry_run
+      puts "Dry run: no version #{version_string} and no editable version to rename; would create it and " \
+           "attach build #{build_number}, then submit for review."
+      summary(["**Version:** #{version_string}", "**Build:** #{build_number}", "**State:** dry run (would create and submit)"])
+      exit 0
     end
     version = client.post(
       "/v1/appStoreVersions",
@@ -116,28 +135,44 @@ begin
     puts "Created App Store version #{version_string}."
   elsif version.dig("attributes", "versionString") != version_string
     old = version.dig("attributes", "versionString")
-    version = client.patch(
-      "/v1/appStoreVersions/#{version.fetch("id")}",
-      { data: { type: "appStoreVersions", id: version.fetch("id"), attributes: { versionString: version_string } } },
-    ).fetch("data")
-    puts "Renamed editable App Store version #{old} to #{version_string}."
+    if dry_run
+      puts "Dry run: would rename editable App Store version #{old} to #{version_string}."
+    else
+      version = client.patch(
+        "/v1/appStoreVersions/#{version.fetch("id")}",
+        { data: { type: "appStoreVersions", id: version.fetch("id"), attributes: { versionString: version_string } } },
+      ).fetch("data")
+      puts "Renamed editable App Store version #{old} to #{version_string}."
+    end
   else
     puts "Using existing App Store version #{version_string} (#{version_state(version)})."
   end
   version_id = version.fetch("id")
 
   # 3. Build + release notes --------------------------------------------------
-  client.patch(
-    "/v1/appStoreVersions/#{version_id}/relationships/build",
-    { data: { type: "builds", id: build_id } },
-  )
-  puts "Attached build #{build_number} to version #{version_string}."
+  attached_build = client.get("/v1/appStoreVersions/#{version_id}/build").dig("data", "id")
+  if attached_build == build_id
+    puts "Build #{build_number} is already attached to version #{version_string}."
+  elsif dry_run
+    puts "Dry run: would attach build #{build_number} to version #{version_string} (currently #{attached_build || 'none'})."
+  else
+    client.patch(
+      "/v1/appStoreVersions/#{version_id}/relationships/build",
+      { data: { type: "builds", id: build_id } },
+    )
+    puts "Attached build #{build_number} to version #{version_string}."
+  end
 
   localizations = client
     .get("/v1/appStoreVersions/#{version_id}/appStoreVersionLocalizations?limit=50")
     .fetch("data", [])
   localizations.each do |loc|
     next unless loc.dig("attributes", "whatsNew").to_s.strip.empty?
+
+    if dry_run
+      puts "Dry run: would set What's New for #{loc.dig("attributes", "locale")}."
+      next
+    end
 
     client.patch(
       "/v1/appStoreVersionLocalizations/#{loc.fetch("id")}",
@@ -157,20 +192,35 @@ begin
   end
 
   submission = submissions.find { |s| OPEN_SUBMISSION_STATES.include?(s.dig("attributes", "state")) }
-  submission ||= client.post(
-    "/v1/reviewSubmissions",
-    {
-      data: {
-        type: "reviewSubmissions",
-        attributes: { platform: "IOS" },
-        relationships: { app: { data: { type: "apps", id: app_id } } },
+  if submission
+    puts "Reusing open review submission #{submission.fetch("id")} (#{submission.dig("attributes", "state")})."
+  elsif dry_run
+    puts "Dry run: would create a review submission for version #{version_string} and submit it."
+    summary(["**Version:** #{version_string}", "**Build:** #{build_number}", "**State:** dry run (would submit)"])
+    exit 0
+  else
+    submission = client.post(
+      "/v1/reviewSubmissions",
+      {
+        data: {
+          type: "reviewSubmissions",
+          attributes: { platform: "IOS" },
+          relationships: { app: { data: { type: "apps", id: app_id } } },
+        },
       },
-    },
-  ).fetch("data")
+    ).fetch("data")
+    puts "Created review submission #{submission.fetch("id")}."
+  end
   submission_id = submission.fetch("id")
 
   items = client.get("/v1/reviewSubmissions/#{submission_id}/items?include=appStoreVersion&limit=50").fetch("data", [])
-  unless items.any? { |item| item.dig("relationships", "appStoreVersion", "data", "id") == version_id }
+  if items.any? { |item| item.dig("relationships", "appStoreVersion", "data", "id") == version_id }
+    puts "Version #{version_string} is already an item of review submission #{submission_id}."
+  elsif dry_run
+    puts "Dry run: would add version #{version_string} to review submission #{submission_id} and submit it."
+    summary(["**Version:** #{version_string}", "**Build:** #{build_number}", "**State:** dry run (would submit)"])
+    exit 0
+  else
     client.post(
       "/v1/reviewSubmissionItems",
       {
@@ -183,6 +233,12 @@ begin
         },
       },
     )
+  end
+
+  if dry_run
+    puts "Dry run: would submit version #{version_string} (build #{build_number}) as review submission #{submission_id}."
+    summary(["**Version:** #{version_string}", "**Build:** #{build_number}", "**State:** dry run (would submit)"])
+    exit 0
   end
 
   result = client.patch(

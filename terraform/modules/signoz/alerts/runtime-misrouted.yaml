@@ -1,0 +1,129 @@
+# SigNoz alert: an API→runtime call landed on a runtime it was not addressed to
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts`. Schema notes: see the module
+# README. One `alert:` per file: the script parses each file as a SINGLE
+# document, so a second `---` here breaks the apply for every alert.
+#
+# Why (SHO-699): on 2026-12-11 a project's preview served another customer's
+# project on ~half of the requests for nine minutes, and workspace chat returned
+# `401 auth_mismatch` thirty times in one retry loop, which the app showed as
+# "your session has expired" while the queue's Send now did nothing. SigNoz shows
+# ~35 workspaces with that signature since 2026-11-28. Both are the same fault:
+# the runtime that answered was not the runtime the call was addressed to.
+#
+# The API now counts every one of those it can see, on one counter:
+#   * `runtimeFetch` counting a `421 runtime_misrouted` from the guard, or a
+#     response stamped with a different runtime's key;
+#   * the chat routes counting a runtime's own `401 auth_mismatch`, which is what
+#     a runtime image built before the guard answers a token minted for a
+#     different workspace.
+# One occurrence is already one too many — a customer saw somebody else's data,
+# or was told to sign in again over a token that was never theirs. So the
+# threshold is "at least once", not a rate: a rate would let a single event
+# through, and a single event is the incident.
+#
+# This is the page that must arrive before a user has to report it. The host-side
+# companions are the agent's `[fwd] reconcile: …` log line and its
+# `metal_fwd_reconcile_repairs_total` counter (a repair means the invariant
+# drifted and was put right behind the guard's back), plus the runtime's
+# `logRuntimeAuthRejection` line carrying `apiVerdict: not_checked` — the shape
+# that had no API-side signal at all before this card.
+
+alert: RuntimeMisrouted
+alertType: METRIC_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      # A/B are the same counter reduced two ways over the window, all disabled:
+      # only the formula is evaluated. A - B is "refusals that happened in this
+      # window" — the counter itself is cumulative for the life of the process.
+      - type: builder_query
+        spec:
+          name: A
+          signal: metrics
+          disabled: true
+          aggregations:
+            - metricName: runtime.misroute_refused
+              timeAggregation: max
+              spaceAggregation: max
+          groupBy:
+            - name: k8s.cluster.name
+              fieldContext: resource
+              fieldDataType: string
+          stepInterval: 60s
+      - type: builder_query
+        spec:
+          name: B
+          signal: metrics
+          disabled: true
+          aggregations:
+            - metricName: runtime.misroute_refused
+              timeAggregation: min
+              spaceAggregation: min
+          groupBy:
+            - name: k8s.cluster.name
+              fieldContext: resource
+              fieldDataType: string
+          stepInterval: 60s
+      - type: builder_formula
+        spec:
+          name: F1
+          expression: A - B
+          legend: "{{k8s.cluster.name}} misroutes"
+  selectedQueryName: F1
+  thresholds:
+    kind: basic
+    spec:
+      - name: critical
+        op: above
+        matchType: at_least_once
+        target: 0
+        channels: [platform-oncall]
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 5m
+    frequency: 1m
+labels:
+  severity: critical
+  team: platform
+  incident_class: routing
+notificationSettings:
+  groupBy: [k8s.cluster.name]
+  renotify:
+    enabled: true
+    interval: 1h
+    alertStates: [firing]
+annotations:
+  summary: "API→runtime calls were refused as misrouted — a request may have reached another project's runtime"
+  description: |
+    At least one call from the API to an agent runtime was answered by a runtime
+    it was not addressed to, in the last 5 minutes. The API dropped the foreign
+    body and re-resolved, so the user saw a retry (or a retryable 503) rather
+    than another project's data — but the routing fault is real and this is the
+    page that comes before a customer reports it.
+
+    Triage:
+    1. Find the refusals: search API logs for `runtime misroute refused:` (the
+       guard's judgement, with both keys) and `as misrouted (` (a chat POST that
+       the runtime itself refused). Both carry the key the call was meant for.
+    2. Which host? The metal host's agent log shows `[fwd] reconcile: …` lines and
+       `idle-suspended: …` lists. A project named as idle-suspended that is still
+       answering means a forward was freed while its VM ran.
+    3. Confirm the invariant on the host: exactly one forward per assigned VM, no
+       two forwards on one port, no forward pointing at an unassigned guest
+       (`/opt/fc-spike/run/port-forward.json` vs the agent's assigned list).
+    4. `metal_fwd_reconcile_repairs_total` on the host's `/metrics` counts the
+       repairs the periodic reconcile already made. A nonzero delta means the
+       invariant drifted again — keep the alert open and fix the stop path that
+       freed the forward.
+    5. A runtime log line `auth_mismatch` with `apiVerdict: not_checked` means the
+       image there predates the guard: the API refused the answer, but that host
+       should be rolled forward so the runtime refuses it first.
+
+    Runbook: docs/runbooks/metal-fleet.md

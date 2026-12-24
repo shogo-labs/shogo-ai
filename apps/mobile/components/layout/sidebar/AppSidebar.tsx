@@ -27,6 +27,7 @@ import {
   UPGRADE_PLAN_PRICE_LABEL,
 } from "../../../lib/billing-config";
 import { formatModKey } from "../../../lib/keyboard-shortcuts";
+import { trialCta } from "../../../lib/intro-offer-cta";
 import {
   Popover,
   PopoverBackdrop,
@@ -96,6 +97,7 @@ import {
 import { workspaceProjectFilter } from "../../../lib/project-load";
 import { usePlatformConfig } from "../../../lib/platform-config";
 import { useCloudBillingSummary } from "../../../hooks/useCloudBillingSummary";
+import { useFirstPaint } from "../../../lib/first-paint";
 import {
   nativePhoneCanvas,
   WEB_WIDE_MIN_WIDTH,
@@ -201,7 +203,11 @@ export const AppSidebar = observer(function AppSidebar({
     ? nativeDrawerSideInset(insets.left)
     : 0;
   const { features, localMode } = usePlatformConfig();
-  const cloudBilling = useCloudBillingSummary(localMode);
+  // The shell's decoration — plan, usage, mail, invitations — is not what the
+  // first screen is waiting for, and on a slow machine every early request
+  // queues behind the message list (SHO-705).
+  const painted = useFirstPaint();
+  const cloudBilling = useCloudBillingSummary(localMode && painted);
 
   const { user, signOut } = useAuth();
   // Full super admins and users with any assigned admin scope.
@@ -301,8 +307,10 @@ export const AppSidebar = observer(function AppSidebar({
   );
 
   useEffect(() => {
+    // Invitations are sidebar decoration: ask once the first screen is up.
+    if (!painted) return;
     loadInvites();
-  }, [loadInvites]);
+  }, [loadInvites, painted]);
 
   useEffect(() => invitationEvents.subscribe(loadInvites), [loadInvites]);
 
@@ -334,6 +342,7 @@ export const AppSidebar = observer(function AppSidebar({
               currency: result.currency,
               workspaceId: wsId,
               sessionId,
+              offer: result.offer,
             });
           }
         } catch {
@@ -415,7 +424,7 @@ export const AppSidebar = observer(function AppSidebar({
   }, [showInvite, activeWorkspaceId, http]);
 
   const billingData = useBillingData(
-    features.billing ? currentWorkspace?.id : undefined,
+    features.billing && painted ? currentWorkspace?.id : undefined,
   );
 
   // Device-local projects-list prefs (pins + filter) seeded from storage.
@@ -679,7 +688,7 @@ export const AppSidebar = observer(function AppSidebar({
 
   const allPlans = useWorkspacePlans(
     allWorkspaces.map((w: any) => w.id),
-    !!features.billing,
+    !!features.billing && painted,
     billingData.subscription?.planId,
   );
 
@@ -692,7 +701,7 @@ export const AppSidebar = observer(function AppSidebar({
   } = usePooledWorkspaceCreation({
     workspaces: allWorkspaces,
     currentWorkspaceId: currentWorkspace?.id,
-    enabled: !!features.billing,
+    enabled: !!features.billing && painted,
     onCreated: setSelectedWorkspaceId,
   });
   const isPaidPlan =
@@ -702,6 +711,17 @@ export const AppSidebar = observer(function AppSidebar({
     localMode &&
     cloudBilling.summary?.signedIn === true &&
     cloudBilling.summary.plan?.planId === "free";
+
+  // The upsell tile sells what this visitor can actually buy (SHO-727). Where
+  // the card trial is the wrong checkout (India), the server's intro offer
+  // replaces it: same tile, its price, and a link straight into that checkout.
+  const upgradeCta = trialCta({
+    introOffer: billingData.introOffer,
+    trialEligible: billingData.trialEligible,
+    hasStripeSubscription: isPaidPlan,
+    platform: Platform.OS,
+  });
+  const introUpgrade = !showLocalUpgrade && upgradeCta.kind === "intro" ? upgradeCta : null;
 
   useEffect(() => {
     if (!isOpen) setFilterMenuOpen(false);
@@ -1583,7 +1603,9 @@ export const AppSidebar = observer(function AppSidebar({
                 router.push(
                   (showLocalUpgrade
                     ? "/(app)/settings?tab=billing"
-                    : "/(app)/billing") as any,
+                    : introUpgrade
+                      ? `/(app)/billing?offer=${introUpgrade.offer}&entry=sidebar`
+                      : "/(app)/billing") as any,
                 );
                 onNavPress();
               }}
@@ -1601,7 +1623,7 @@ export const AppSidebar = observer(function AppSidebar({
                     drawerDensity.text.body,
                   )}
                 >
-                  {UPGRADE_CTA_LABEL}
+                  {introUpgrade ? introUpgrade.label : UPGRADE_CTA_LABEL}
                 </Text>
                 <Text
                   className={cn(
@@ -1609,7 +1631,9 @@ export const AppSidebar = observer(function AppSidebar({
                     drawerDensity.text.label,
                   )}
                 >
-                  {UPGRADE_PLAN_PRICE_LABEL} · teams, SSO, analytics
+                  {introUpgrade
+                    ? introUpgrade.renewalNote
+                    : `${UPGRADE_PLAN_PRICE_LABEL} · teams, SSO, analytics`}
                 </Text>
               </View>
               <Plus
