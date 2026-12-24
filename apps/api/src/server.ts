@@ -8870,7 +8870,7 @@ function trialSeatLimitResponse(c: any) {
  * dropped rather than trusted: it ends up in Stripe metadata and in the offer
  * report's per-entry totals.
  */
-const CHECKOUT_ENTRIES = ['billing_basic', 'billing_deeplink', 'chat_usage_notice', 'trial_offer_card', 'sidebar'] as const
+const CHECKOUT_ENTRIES = ['billing_basic', 'billing_deeplink', 'chat_usage_notice', 'offer_link', 'trial_offer_card', 'sidebar'] as const
 type CheckoutEntry = (typeof CHECKOUT_ENTRIES)[number]
 
 /**
