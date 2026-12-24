@@ -249,6 +249,7 @@ export function emitBuildLine(
 }
 import { createServer } from 'net'
 import { pkg, resolveBinInvocation } from '@shogo/shared-runtime'
+import { appSchemaSql, type AppSchemaSqlResult, type RunMigrateDiff } from './app-schema-sql'
 import { fetchAppRuntimeToken } from './app-runtime-token'
 import { resolveProjectProcessEnv } from './project-process-env'
 import {
@@ -4305,6 +4306,19 @@ export class PreviewManager {
    */
   get hostOwnsSchema(): boolean {
     return this.hostDatabaseUrl() !== null
+  }
+
+  /**
+   * The SQL that would bring the host-supplied app database in line with
+   * `prisma/schema.prisma` (see app-schema-sql.ts), or null when the host
+   * supplies no database.
+   */
+  async hostDatabaseSchemaSql(deps?: { runMigrateDiff?: RunMigrateDiff }): Promise<AppSchemaSqlResult | null> {
+    const databaseUrl = this.hostDatabaseUrl()
+    if (!databaseUrl) return null
+    this.healSchemaHeader()
+    this.healPrismaConfig()
+    return appSchemaSql(this.bundlerCwd, databaseUrl, deps)
   }
 
   /** {@link resolveProjectProcessEnv} for this project, plus `extra`. */
