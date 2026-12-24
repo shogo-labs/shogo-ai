@@ -7,8 +7,8 @@
  * reopen the running chat, and the redirect used to drop it.
  */
 
-import { expect, test } from "bun:test"
-import { appRedirectHref, onboardingRedirectHref } from "../root-redirect"
+import { describe, expect, test } from "bun:test"
+import { appRedirectHref, offerRedirectHref, onboardingRedirectHref } from "../root-redirect"
 
 test("a chat session in the URL survives the redirect", () => {
   expect(appRedirectHref({ chatSessionId: "sess_123" })).toEqual({
@@ -99,4 +99,77 @@ test("the intent keys are not the ones the arrival flow guards", () => {
 test("a plain onboarding arrival has no params", () => {
   expect(onboardingRedirectHref({})).toBe("/(onboarding)")
   expect(onboardingRedirectHref(undefined)).toBe("/(onboarding)")
+})
+
+// SHO-734: an offer link is for an existing account too — a signed-in,
+// onboarded user goes to the billing page's offer checkout, not home.
+describe("offerRedirectHref", () => {
+  const web = { platform: "web", localMode: false }
+  const target = { pathname: "/(app)/billing", params: { offer: "india_intro", entry: "offer_link" } }
+
+  test("an offer in the URL goes to the offer checkout", () => {
+    expect(offerRedirectHref({ params: { offer: "india_intro" }, ...web })).toEqual(target)
+  })
+
+  test("the dash spelling is the same offer", () => {
+    expect(offerRedirectHref({ params: { offer: "india-intro" }, ...web })).toEqual(target)
+  })
+
+  test("react-native may hand the param over as an array", () => {
+    expect(offerRedirectHref({ params: { offer: ["india_intro", "basic_intro"] }, ...web })).toEqual(target)
+  })
+
+  test("a fresh offer captured on this load (native deep link) counts too", () => {
+    expect(offerRedirectHref({ params: {}, freshOffer: "india_intro", ...web })).toEqual(target)
+  })
+
+  test("the URL param wins over the captured one", () => {
+    expect(
+      offerRedirectHref({ params: { offer: "basic_intro" }, freshOffer: "india_intro", ...web }),
+    ).toEqual({ pathname: "/(app)/billing", params: { offer: "basic_intro", entry: "offer_link" } })
+  })
+
+  test("an unknown offer is not an offer", () => {
+    expect(offerRedirectHref({ params: { offer: "free_forever" }, ...web })).toBeNull()
+    expect(offerRedirectHref({ params: { offer: "free_forever" }, freshOffer: "india_intro", ...web })).toEqual(target)
+    expect(offerRedirectHref({ params: {}, freshOffer: "free_forever", ...web })).toBeNull()
+  })
+
+  test("nothing to act on is home as usual", () => {
+    expect(offerRedirectHref({ params: {}, ...web })).toBeNull()
+    expect(offerRedirectHref({ params: { plan: "basic", trial: "1" }, ...web })).toBeNull()
+    expect(offerRedirectHref({ params: undefined, freshOffer: null, ...web })).toBeNull()
+  })
+
+  test("iOS is left out: an in-app purchase cannot sell the Stripe offer", () => {
+    expect(offerRedirectHref({ params: { offer: "india_intro" }, platform: "ios", localMode: false })).toBeNull()
+    expect(
+      offerRedirectHref({ params: {}, freshOffer: "india_intro", platform: "ios", localMode: false }),
+    ).toBeNull()
+  })
+
+  test("Android is in: the checkout opens in the browser sheet", () => {
+    expect(offerRedirectHref({ params: { offer: "india_intro" }, platform: "android", localMode: false })).toEqual(target)
+  })
+
+  test("a desktop/local API has no intro offers", () => {
+    expect(offerRedirectHref({ params: { offer: "india_intro" }, platform: "web", localMode: true })).toBeNull()
+  })
+
+  test("a link that names a chat or an embed is not an offer link", () => {
+    expect(offerRedirectHref({ params: { offer: "india_intro", chatSessionId: "sess_1" }, ...web })).toBeNull()
+    expect(offerRedirectHref({ params: { offer: "india_intro", embed: "ide" }, ...web })).toBeNull()
+  })
+
+  test("the return from a Checkout is not a new offer link", () => {
+    // `cancelUrl` / `successUrl` carry the offer back to `/`; bouncing into a
+    // second Checkout would loop a cancelled purchase.
+    expect(
+      offerRedirectHref({ params: { offer: "india_intro", checkout: "canceled" }, ...web }),
+    ).toBeNull()
+    expect(
+      offerRedirectHref({ params: { offer: "india_intro", checkout: "success", session_id: "cs_1" }, ...web }),
+    ).toBeNull()
+    expect(offerRedirectHref({ params: { offer: "india_intro", session_id: "cs_1" }, ...web })).toBeNull()
+  })
 })

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * A link whose author declined a preview is the one link that stays in the body.
- *
- * Taking it out and rendering nothing would delete the link from the message
- * entirely — the reader would lose the ability to open it at all. So a refusal
- * means "no quote card", never "no link".
+ * A link whose author declined a preview stays in the body but does not render
+ * a quote card. The same is true for links that do get quote cards.
  */
 
 import { describe, expect, test } from 'bun:test'
@@ -15,10 +12,11 @@ const HOSTS = new Set(['studio.shogo.ai'])
 const LINK = 'https://studio.shogo.ai/c/c1?msg=m1'
 
 describe('extractMessageQuotes with a refusal', () => {
-  test('without a refusal the link becomes a quote, as before', () => {
-    const { body, quotes } = extractMessageQuotes(`see ${LINK} please`, HOSTS)
+  test('without a refusal the link stays in the body and gets a quote', () => {
+    const text = `see ${LINK} please`
+    const { body, quotes } = extractMessageQuotes(text, HOSTS)
     expect(quotes).toHaveLength(1)
-    expect(body).toBe('see please')
+    expect(body).toBe(text)
   })
 
   test('a refused link stays in the body and quotes nothing', () => {
@@ -29,15 +27,14 @@ describe('extractMessageQuotes with a refusal', () => {
     expect(body).toBe(`see ${LINK} please`)
   })
 
-  test('a refusal is per link: the rest still quote', () => {
+  test('a refusal is per link: the rest still get quote cards and both links stay', () => {
     const other = 'https://studio.shogo.ai/c/c2?msg=m2'
     const { body, quotes } = extractMessageQuotes(`a ${LINK} b ${other} c`, HOSTS, {
       skip: (href) => href === LINK,
     })
     expect(quotes).toHaveLength(1)
     expect(quotes[0]!.href).toBe(other)
-    expect(body).toContain(LINK)
-    expect(body).not.toContain(other)
+    expect(body).toBe(`a ${LINK} b ${other} c`)
   })
 
   test('a refused link inside a markdown link keeps its label too', () => {
@@ -46,9 +43,9 @@ describe('extractMessageQuotes with a refusal', () => {
     expect(body).toBe(`[the thread](${LINK})`)
   })
 
-  test('a skip that matches nothing changes nothing', () => {
+  test('a skip that matches nothing still leaves the link visible', () => {
     const skipped = extractMessageQuotes(`see ${LINK}`, HOSTS, { skip: () => false })
     expect(skipped.quotes).toHaveLength(1)
-    expect(skipped.body).toBe('see')
+    expect(skipped.body).toBe(`see ${LINK}`)
   })
 })
