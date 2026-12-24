@@ -1,0 +1,110 @@
+# SigNoz alert: the recycle path has stopped completing
+#
+# Apply with `bun scripts/signoz-apply-alerts.ts --apply --only pool-recycle`.
+#
+# Why a DROUGHT and not an abort count: `[pool] recycle … ABORTED` is chronic
+# background (6 990 rows / 24 h on 2026-12-08, ~292/h, every hour of every day).
+# A count rule would sit in `firing` permanently and become wallpaper — the
+# #622 failure mode, where the signal was "standing" for three days and nobody
+# could tell a worse day from a normal one. What is NOT normal is the success
+# side: `[pool] recycled <key>` ran 19 times / 24 h against those 6 990
+# attempts (0.27 %), and 19 of 24 hourly buckets had ZERO.
+#
+# So this rule reads the other side of the path: fewer than 2 successful
+# recycles in 12 hours. A healthy fleet completes recycles continuously; a fleet
+# that completes two a day is a path that does not work, whatever the individual
+# abort reasons are. Because it never looks at WHICH step failed, it also covers
+# a future dead end in a step that does not exist yet — which is exactly how
+# this one went unnoticed for three weeks.
+#
+# Threshold is deliberately slow (12 h, 2 successes): 72 h of data shows a max
+# run of 27 consecutive hours with no success, so a 6 h window would fire most
+# of the day. At 12 h / <2 it fires on a genuinely dead path and stays quiet on
+# a merely bad one. The honest, per-workspace signal lives in
+# metal-pool-db-unsnapshottable.yaml and in the VM's `rotationBlocked` status;
+# this is the step-agnostic backstop under them.
+#
+# NOT a metric rule: there is no recycle counter in SigNoz.
+# `metal_auto_recycle_aborted_total` is only the API-watchdog path (a different
+# caller), it is exposed as `metal.host.counter{counter="…"}`, and the metric
+# route is the wrong one for a path this quiet — see metal-no-host-fallback.yaml
+# for the increase()/first-bucket falsification.
+
+alert: MetalPoolRecycleStalled
+alertType: LOGS_BASED_ALERT
+ruleType: threshold_rule
+schemaVersion: v2alpha1
+version: v5
+condition:
+  compositeQuery:
+    panelType: graph
+    queryType: builder
+    queries:
+      - type: builder_query
+        spec:
+          name: A
+          signal: logs
+          aggregations:
+            - expression: count()
+          # The success line is `[pool] recycled <runtimeKey> (force=…): [...]`.
+          filter:
+            expression: "body LIKE '%[pool] recycled %'"
+          legend: recycles_completed
+          stepInterval: 1800s
+  selectedQueryName: A
+  thresholds:
+    kind: basic
+    spec:
+      - name: critical
+        op: below
+        # Two completions in twelve hours. Not zero: the path is allowed to be
+        # slow, it is not allowed to be dead.
+        matchType: in_total
+        target: 2
+        channels: [platform-oncall]
+  # A fleet whose metal agents have stopped logging entirely is also a fleet
+  # with no recycles completing, and that produces no series at all rather than
+  # a zero.
+  alertOnAbsent: true
+  absentFor: 60
+evaluation:
+  kind: rolling
+  spec:
+    evalWindow: 12h
+    frequency: 10m
+labels:
+  severity: critical
+  team: platform
+  incident_class: metal_pool
+notificationSettings:
+  renotify:
+    enabled: true
+    interval: 12h
+    alertStates: [firing]
+annotations:
+  summary: "Recycle has completed fewer than 2 times in 12h — the path is stuck, not slow"
+  description: |
+    `[pool] recycled` (the success line, written after destroy) is below 2 in a
+    12 hour window. Recycle is how a VM leaves a superseded rootfs, how a
+    suspended project's local cache is returned, and how a stuck sidecar is
+    replaced; a fleet that completes a couple a day is not recycling at all.
+
+    Unlike an abort count this says nothing about the reason — deliberately. The
+    per-reason breakdown lives in the abort lines themselves
+    (`[pool] rollout rotation of <key> aborted (<step>: <detail>)`).
+
+    Triage:
+      1. Pick a stuck key: `[pool] recycle <key> ABORTED` in the same window.
+         The matching `rollout rotation of <key> aborted (…)` line names the
+         failing step and its detail.
+      2. Group by step — `checkpoint`, `repo`, `data`, `home`, `source`,
+         `published-data` — and take the largest group first. Measured
+         2026-12-08: repo 2 564, home 2 194, source 631, data 426, checkpoint 392.
+      3. For `data: /pool/export-data failed (500)` see
+         metal-pool-db-unsnapshottable.yaml (a corrupt database).
+      4. For `checkpoint: git add exited 128: fatal: not a git repository` the
+         guest has no `.git` at the workspace root (a `published:` runtime, or a
+         workspace whose members each hold their own repo). That step should
+         report "nothing to commit", not a failure — a code fix, not a page.
+
+    Runbook: docs/runbooks/metal-fleet.md
