@@ -299,3 +299,41 @@ describe('POST /projects/:projectId/remote-tool', () => {
     })
   })
 })
+
+describe('the remote-tool span names the tool and its caller (PERF-24)', () => {
+  test('a forwarded call tags remote_tool.name, target and caller on the request span', async () => {
+    const { NodeTracerProvider } = await import('@opentelemetry/sdk-trace-node')
+    const { InMemorySpanExporter, SimpleSpanProcessor } = await import('@opentelemetry/sdk-trace-base')
+    const { trace } = await import('@opentelemetry/api')
+    const { Hono } = await import('hono')
+    const { tracingMiddleware } = await import('../../middleware/tracing')
+
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    try {
+      const traced = new Hono()
+      traced.use('*', tracingMiddleware)
+      traced.route('/', app)
+      const res = await traced.request(`/projects/${w.projects.open}/remote-tool`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-runtime-token': tokenA,
+          'X-Requester-Ticket': ticketFor(w.users.member),
+        },
+        body: JSON.stringify({ tool: 'exec_wait', args: {}, callerProjectId: w.projects.restricted }),
+      })
+      expect(res.status).toBe(200)
+      const span = exporter.getFinishedSpans().find((s) => s.name.includes('remote-tool'))
+      expect(span?.attributes).toMatchObject({
+        'remote_tool.name': 'exec_wait',
+        'remote_tool.target': `project:${w.projects.open}`,
+        'remote_tool.caller_project_id': w.projects.restricted,
+      })
+    } finally {
+      await provider.shutdown()
+      trace.disable()
+    }
+  })
+})
