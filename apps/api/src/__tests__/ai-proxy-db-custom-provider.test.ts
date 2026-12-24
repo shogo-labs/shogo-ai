@@ -1150,6 +1150,91 @@ describe('ai-proxy DB-defined model routing', () => {
     expect(body.output_config?.effort).toBe('low')
   })
 
+  // ── Preserved thinking (the 2026-12-21 production 400) ─────────────────────
+  // Claude 5.x signs thinking against `system` + `tools`, which the runtime
+  // changes mid-conversation. Anthropic then 400s the replayed block ("bound to
+  // a different conversation") on every retry unless told to drop it.
+  describe('replayed thinking on a model with preserved thinking', () => {
+    const history = () => [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'hmm', signature: 'sig-1' },
+          { type: 'tool_use', id: 'toolu_1', name: 'exec', input: {} },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] },
+    ]
+    const forwardedBeta = () => (lastFetchInit?.headers as Record<string, string>)?.['anthropic-beta']
+
+    test('asks Anthropic to drop blocks that no longer match, keeping the history intact', async () => {
+      const res = await postAnthropic(buildApp(), HAIKU55_UUID, {
+        thinking: { type: 'enabled', budget_tokens: 20000 },
+        messages: history(),
+      })
+      expect(res.status).toBe(200)
+      const body = lastForwardedBody()
+      expect(body.thinking).toEqual({
+        type: 'adaptive',
+        display: 'summarized',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      })
+      expect(body.messages).toEqual(history())
+      expect(forwardedBeta()).toBe('thinking-binding-controls-2026-08-01')
+    })
+
+    test('logs what Anthropic dropped from a streamed turn and relays the stream', async () => {
+      const start = {
+        type: 'message_start',
+        message: {
+          usage: { input_tokens: 5 },
+          input_transformations: [
+            { type: 'thinking_dropped', path: 'messages.1.content.0', reason: 'prefix_binding_mismatch' },
+          ],
+        },
+      }
+      fetchQueue.push(new Response(
+        `event: message_start\ndata: ${JSON.stringify(start)}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ))
+      const warnings: string[] = []
+      const warn = console.warn
+      console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')) }
+      try {
+        const res = await postAnthropic(buildApp(), HAIKU55_UUID, {
+          stream: true,
+          thinking: { type: 'adaptive' },
+          messages: history(),
+        })
+        expect(await res.text()).toContain('message_stop')
+      } finally {
+        console.warn = warn
+      }
+      expect(warnings.join('\n')).toContain('Anthropic dropped 1 thinking block(s) after a prefix change (model=claude-haiku-5-5')
+    })
+
+    test('leaves models without preserved thinking alone', async () => {
+      await postAnthropic(buildApp(), OPUS5_UUID, {
+        thinking: { type: 'enabled', budget_tokens: 20000 },
+        messages: history(),
+      })
+      expect(lastForwardedBody().thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+      expect(forwardedBeta()).toBeUndefined()
+    })
+
+    test('removes old thinking when thinking is off, where block_binding is a 400', async () => {
+      await postAnthropic(buildApp(), HAIKU55_UUID, {
+        thinking: { type: 'disabled' },
+        messages: history(),
+      })
+      const body = lastForwardedBody()
+      expect(body.thinking).toEqual({ type: 'disabled' })
+      expect(body.messages[1].content).toEqual([{ type: 'tool_use', id: 'toolu_1', name: 'exec', input: {} }])
+      expect(forwardedBeta()).toBeUndefined()
+    })
+  })
+
   test('logs the upstream body when Anthropic rejects a pass-through request', async () => {
     const upstream = JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'nope' } })
     fetchQueue.push(new Response(upstream, { status: 400, headers: { 'Content-Type': 'application/json' } }))

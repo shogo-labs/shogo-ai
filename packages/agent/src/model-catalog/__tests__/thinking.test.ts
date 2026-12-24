@@ -9,7 +9,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { MODEL_CATALOG, type ModelEntry } from '../models'
-import { ADAPTIVE_THINKING_MODEL_MARKERS, supportsAdaptiveThinking } from '../thinking'
+import { ADAPTIVE_THINKING_MODEL_MARKERS, hasPreservedThinking, supportsAdaptiveThinking } from '../thinking'
 
 const anthropic = (Object.values(MODEL_CATALOG) as ModelEntry[]).filter((m) => m.provider === 'anthropic')
 
@@ -49,5 +49,32 @@ describe('adaptive thinking allowlist', () => {
     expect(supportsAdaptiveThinking('claude-haiku-5-5-20261007')).toBe(true)
     expect(supportsAdaptiveThinking('claude-haiku-4-5-20251001')).toBe(false)
     expect(supportsAdaptiveThinking('claude-sonnet-4-5-20250929')).toBe(false)
+  })
+})
+
+describe('hasPreservedThinking', () => {
+  test.each([
+    'claude-opus-5-5',
+    'claude-opus-5-6',
+    'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
+    'claude-haiku-5-5',
+    'claude-haiku-5-5-20261007',
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-1',
+  ])('%s binds thinking to its prefix', (model) => {
+    expect(hasPreservedThinking(model)).toBe(true)
+  })
+
+  test.each([
+    'claude-opus-5',
+    'claude-opus-5-20260801',
+    'claude-sonnet-5',
+    'claude-opus-4-8',
+    'claude-haiku-4-5-20251001',
+    'gpt-5-5',
+  ])('%s does not', (model) => {
+    expect(hasPreservedThinking(model)).toBe(false)
   })
 })

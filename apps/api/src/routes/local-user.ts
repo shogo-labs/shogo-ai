@@ -232,23 +232,22 @@ export function userProfileRoutes(): Hono {
 
     // Build-first onboarding (SHO-662): the prompt is sent, but the plan the
     // visitor tapped on the pricing page is still owed to them when the first
-    // build finishes. `keepPlanOffer` clears the prompt/template and keeps
-    // exactly `{ plan, trial }` for the offer card. Everyone else gets the
-    // whole intent cleared.
+    // build finishes. A paid offer is also owed after a plain onboarding: its
+    // checkout must not fall back to the generic trial when a later request has
+    // no country header.
+    const current = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { signupIntent: true },
+    })
+    const carried = parseStoredSignupIntent(current?.signupIntent)
+    const keepPlanOffer = body?.keepPlanOffer === true || Boolean(carried?.offer)
     let signupIntent: string | null = null
-    if (body?.keepPlanOffer === true) {
-      const current = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { signupIntent: true },
+    if (keepPlanOffer && carried?.plan) {
+      signupIntent = JSON.stringify({
+        plan: carried.plan,
+        ...(carried.trial === true ? { trial: true } : {}),
+        ...(carried.offer ? { offer: carried.offer } : {}),
       })
-      const carried = parseStoredSignupIntent(current?.signupIntent)
-      if (carried?.plan) {
-        signupIntent = JSON.stringify({
-          plan: carried.plan,
-          ...(carried.trial === true ? { trial: true } : {}),
-          ...(carried.offer ? { offer: carried.offer } : {}),
-        })
-      }
     }
 
     await prisma.user.update({

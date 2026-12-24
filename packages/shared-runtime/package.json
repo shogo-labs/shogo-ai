@@ -31,7 +31,8 @@
     "./byte-range": "./src/byte-range.ts",
     "./published-image-ref": "./src/published-image-ref.ts",
     "./standalone": "./src/standalone.ts",
-    "./whatsapp-graph": "./src/whatsapp-graph.ts"
+    "./whatsapp-graph": "./src/whatsapp-graph.ts",
+    "./repo-store": "./src/repo-store.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
