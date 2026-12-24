@@ -81,6 +81,16 @@ describe('captureAttribution', () => {
     expect(data!.utmCampaign).toBe('spring')
   })
 
+  test('captures Meta utm_id as the stable campaign identifier', () => {
+    setLocation('?utm_source=meta&utm_campaign=india_intro&utm_id=120252997779090481')
+    captureAttribution()
+
+    const data = getStoredAttribution()!
+    expect(data.utmCampaign).toBe('india_intro')
+    expect(data.utmId).toBe('120252997779090481')
+    expect(JSON.parse(readCookie('__shogo_utm')!)).toMatchObject({ utmId: '120252997779090481' })
+  })
+
   test('captures document.referrer', () => {
     setReferrer('https://www.google.com/')
     setLocation('')
