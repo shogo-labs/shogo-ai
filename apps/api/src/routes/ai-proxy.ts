@@ -134,6 +134,7 @@ import {
   type AgentMode,
   type ModelTier,
 } from '@shogo/model-catalog'
+import { countPrefixMismatchDrops, tolerateThinkingPrefixMismatch } from '../lib/anthropic-thinking-binding'
 import { randomUUID } from 'node:crypto'
 import { resolveAutoTierModel, resolveInstanceAgentModelDefaults } from '../lib/runtime/agent-model-defaults'
 import { putVideoJob, getVideoJob, claimVideoCharge, type VideoJobRecord } from '../lib/video-job-store'
@@ -8163,8 +8164,6 @@ export function aiProxyRoutes() {
       // the stable and dynamic zones of the system prompt.
       splitSystemBlocksForCaching(parsed)
 
-      const forwardBody = JSON.stringify(parsed)
-
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'x-api-key': anthropicApiKey,
@@ -8177,6 +8176,21 @@ export function aiProxyRoutes() {
       if (!headers['anthropic-version']) {
         headers['anthropic-version'] = '2023-06-01'
       }
+
+      // The runtime changes `system` and `tools` mid-conversation, which makes
+      // Claude 5.x reject the thinking blocks it replays. Lose those blocks
+      // rather than the turn.
+      tolerateThinkingPrefixMismatch(parsed, headers, parsed.model)
+      const logDroppedThinking = (message: unknown) => {
+        const dropped = countPrefixMismatchDrops(message)
+        if (dropped > 0) {
+          console.warn(
+            `[AI Proxy] Anthropic dropped ${dropped} thinking block(s) after a prefix change (model=${parsed.model}, session=${chatSessionId ?? 'none'})`,
+          )
+        }
+      }
+
+      const forwardBody = JSON.stringify(parsed)
 
       if (!isStream) {
         const response = await fetchAnthropicWithRetry(
@@ -8201,6 +8215,7 @@ export function aiProxyRoutes() {
         }
 
         const responseBody = await response.json() as any
+        logDroppedThinking(responseBody)
         const inTok = responseBody.usage?.input_tokens || 0
         const cacheWriteTok = responseBody.usage?.cache_creation_input_tokens || 0
         const cachedTok = responseBody.usage?.cache_read_input_tokens || 0
@@ -8263,6 +8278,7 @@ export function aiProxyRoutes() {
               const event = JSON.parse(data)
               const outputChars = streamedCharsFromAnthropicEvent(event)
               if (outputChars) meter.noteOutputChars(outputChars)
+              if (event.type === 'message_start') logDroppedThinking(event.message)
               if (event.type === 'message_start' && event.message?.usage) {
                 const usage = event.message.usage
                 streamInputTokens = usage.input_tokens || 0

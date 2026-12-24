@@ -42,6 +42,8 @@ export interface KnativeBackend {
       size?: PublishedSize
       environment?: PublishedEnvironmentName
       image?: string
+      /** Sha of the source this publish wrote — the pod verifies it (SHO-736 §C). */
+      commitSha?: string
     },
   ): Promise<string>
   createPublishedDomainMapping(
@@ -173,6 +175,7 @@ export class KnativeSubstrate implements ProjectSubstrate {
         size,
         environment,
         image: opts.image,
+        ...(opts.sourceSha ? { commitSha: opts.sourceSha } : {}),
       })
       await this.backend.createPublishedDomainMapping(subdomain, projectId, environment)
       await kv.setServerBackedFlag(subdomain, 'knative')

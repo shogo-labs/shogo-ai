@@ -338,6 +338,34 @@ export async function describeWorkspaceArchive(
 }
 
 /**
+ * Describe the source archive a PUBLISHED microVM of `environment` boots
+ * (SHO-737 §C).
+ *
+ * The publish writes this environment's own copy, so a staging publish can never
+ * become the source a production microVM cold-boots. A published environment
+ * whose own copy is absent is one published before per-environment keying: fall
+ * back to the legacy `<projectId>/project-src.tar.gz` and say so, rather than
+ * boot nothing (SHO-737 §B).
+ */
+export async function describePublishedSourceArchive(
+  projectId: string,
+  environment: string,
+  cfg: MetalConfig,
+  expiresInSec: number,
+): Promise<ArchiveRef | null> {
+  const s3 = workspaceS3(cfg)
+  if (!s3) return null
+  const key = `${projectId}/published/${environment}/project-src.tar.gz`
+  const ref = await describeObject(s3.client, key, expiresInSec)
+  if (ref) return ref
+  console.warn(
+    `[pool] no ${environment} published source archive at ${key} — booting the legacy ` +
+      `${archiveKey(projectId)} (published before per-environment keying)`,
+  )
+  return describeObject(s3.client, archiveKey(projectId), expiresInSec)
+}
+
+/**
  * Lineage-guarded upload of a project's source backup.
  *
  * Compares the writer's lineage (`opts.parentEtag` — the ETag of the backup its

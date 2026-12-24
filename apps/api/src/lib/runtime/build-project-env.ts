@@ -524,13 +524,26 @@ export async function buildProjectEnv(
 export async function buildPublishedProjectEnv(
   projectId: string,
   subdomain: string,
-  opts?: { alwaysOn?: boolean },
+  opts?: { alwaysOn?: boolean; commitSha?: string },
 ): Promise<Record<string, string>> {
   const env = await buildProjectEnv(projectId, { logPrefix: 'buildPublishedProjectEnv', forMetal: true })
   const publishDomain = process.env.PUBLISH_DOMAIN || 'shogo.one'
 
   env.SHOGO_PUBLISHED_MODE = 'true'
   env.PUBLISHED_SUBDOMAIN = subdomain
+  // Which published environment this pod serves (SHO-737 §A). The source it
+  // boots, the stamp it verifies and the archive it falls back to are all keyed
+  // by this, so a staging publish can never overwrite production's source. Metal
+  // holds ONE published runtime per project and refuses to publish `staging`
+  // (MetalSubstrate.publish), so that runtime is production — stated here rather
+  // than inferred from a missing variable.
+  env.PUBLISHED_ENVIRONMENT = 'production'
+  // The sha of the source this publish wrote (SHO-736 §C). The pod compares it
+  // with what it actually hydrated (the restored repo's HEAD, or the archive's
+  // stamp) and refuses to report ready when they differ — an unverifiable pod
+  // must not be a silently stale one.
+  if (opts?.commitSha) env.SHOGO_PUBLISHED_COMMIT_SHA = opts.commitSha
+  else delete env.SHOGO_PUBLISHED_COMMIT_SHA
   // The pages of a published app are built once, on the editing runtime, at
   // publish: the bundle this same publish uploaded is what the `*.shogo.one`
   // Worker serves. This pod answers `/api/*` only, so it must not re-run
