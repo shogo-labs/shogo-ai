@@ -4,7 +4,7 @@
 #   ./export.sh <source-clips dir> [assets/buddy dir]
 #
 # <source-clips dir> is the `source-clips/` folder of `shogo-buddy-complete.zip`
-# (12 presets x 8 clips). It is not in this repo: the package is 213 MB and only
+# (13 presets x 8 clips). It is not in this repo: the package is 213 MB and only
 # the derived WebPs are committed. Ask Shogo for the zip if you need to re-export.
 #
 # Output per preset, in the app's asset folder:
@@ -13,7 +13,7 @@
 #   <preset>/avatar.webp   256 px head crop, for list avatars
 #
 # By default only the main buddy (`classic`) is exported (SHO-646): it is the one the
-# app and shogo.ai show large. The other 11 presets ship a 512 px export (SIZE=512), so the
+# app and shogo.ai show large. The other 12 presets ship a 512 px export (SIZE=512), so the
 # 150 px picker stage on shogo.ai is still sharp at 3x; PRESETS="classic fox ..." picks which
 # presets to (re-)export.
 #
@@ -33,7 +33,7 @@ set -euo pipefail
 SRC=${1:?usage: export.sh <source-clips dir> [assets/buddy dir]}
 OUT=${2:-"$(cd "$(dirname "$0")/../.." && pwd)/assets/buddy"}
 JOBS=${JOBS:-4}
-SR=${SR:?set SR=<path to realesrgan-ncnn-vulkan> (see the notes above)}
+SR=${SR:-}
 SIZE=${SIZE:-1080}
 # presets to export; the others in OUT are left as they are
 PRESETS=${PRESETS-classic}
@@ -48,7 +48,7 @@ python3 -c 'import numpy, scipy, PIL' 2>/dev/null || {
   exit 1
 }
 
-CROP="--crop 180 560 520"
+CROP=${CROP:-"--crop 180 560 520"}
 mkdir -p "$OUT"
 
 export_anim() {

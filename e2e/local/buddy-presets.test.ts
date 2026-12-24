@@ -10,8 +10,8 @@
  *    authors must put zero loop files (`idle.webp`, `busy.webp`, …) on the page.
  *    This is the AC-4 gate: the buddy used to be a canvas per row, and the
  *    replacement must not become a dozen animated WebPs per row.
- *  - **The customiser is a 12-preset picker that persists.** An agent's
- *    profile ("Customize look") offers the 12 presets, picking one saves
+ *  - **The customiser is a 13-preset picker that persists.** An agent's
+ *    profile ("Customize look") offers the 13 presets, picking one saves
  *    `{ preset }` on the agent, a reload comes back on the same buddy, and the
  *    channel's rows then wear that preset's head crop (AC-7, AC-2).
  *
@@ -129,7 +129,7 @@ test.describe("the buddy is the rendered 3D set", () => {
     expect(loops, `loops painted in a channel: ${loops.join(", ")}`).toEqual([])
   })
 
-  test("the customiser picks one of the 12 presets, saves it, and every render site follows", async () => {
+  test("the customiser picks one of the 13 presets, saves it, and every render site follows", async () => {
     const agentKey = `p:${projectIds[0]}`
     await page.goto(`/agents/${encodeURIComponent(agentKey)}`)
     await page.getByRole("button", { name: "Customize look" }).click({ timeout: 30_000 })

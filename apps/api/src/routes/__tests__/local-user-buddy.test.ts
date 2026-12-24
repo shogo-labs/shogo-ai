@@ -97,7 +97,7 @@ describe('PUT /api/me/buddy', () => {
     expect(JSON.parse(s.userUpdates[0].data.buddyLook)).toEqual({ preset: 'wizard' })
   })
 
-  test('accepts all 12 presets', async () => {
+  test('accepts all 13 presets', async () => {
     for (const preset of BUDDY_PRESET_IDS) {
       s.userUpdates = []
       const res = await putLook({ preset })

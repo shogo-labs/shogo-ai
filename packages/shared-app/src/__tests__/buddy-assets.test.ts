@@ -46,9 +46,9 @@ const EMOTES: Record<BuddyEmoteId, { anim: string; overlay: string | null }> = {
   wink: { anim: 'idle', overlay: null },
 }
 
-describe('the 12 presets and 8 loops', () => {
+describe('the 13 presets and 8 loops', () => {
   test('names every preset and every loop', () => {
-    expect(BUDDY_PRESET_IDS).toHaveLength(12)
+    expect(BUDDY_PRESET_IDS).toHaveLength(13)
     expect(BUDDY_ANIMS).toHaveLength(8)
     for (const preset of BUDDY_PRESET_IDS) expect(BUDDY_PRESET_LABELS[preset]).toBeTruthy()
     expect(isBuddyPresetId('snow-day')).toBe(true)

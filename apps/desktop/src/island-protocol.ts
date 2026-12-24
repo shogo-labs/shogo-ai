@@ -94,6 +94,7 @@ export const ISLAND_BUDDY_PRESETS = [
   'snow-day',
   'dj',
   'visor-bot',
+  'tilak',
 ] as const
 
 export type IslandBuddyPreset = (typeof ISLAND_BUDDY_PRESETS)[number]

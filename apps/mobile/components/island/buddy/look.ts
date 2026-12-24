@@ -27,5 +27,5 @@ export interface BuddyPreset {
   label: string
 }
 
-/** The 12 rendered buddies, in the order the picker shows them. */
+/** The 13 rendered buddies, in the order the picker shows them. */
 export const BUDDY_PRESETS: BuddyPreset[] = BUDDY_PRESET_IDS.map((id) => ({ id, label: BUDDY_PRESET_LABELS[id] }))

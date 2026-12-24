@@ -129,6 +129,16 @@ export const BUDDY_LOOPS: Record<BuddyPresetId, Record<BuddyAnim, number>> = {
     "love": require("../assets/buddy/visor-bot/love.webp"),
     "sleeping": require("../assets/buddy/visor-bot/sleeping.webp"),
   },
+  "tilak": {
+    "idle": require("../assets/buddy/tilak/idle.webp"),
+    "busy": require("../assets/buddy/tilak/busy.webp"),
+    "needs-you": require("../assets/buddy/tilak/needs-you.webp"),
+    "celebrate": require("../assets/buddy/tilak/celebrate.webp"),
+    "uh-oh": require("../assets/buddy/tilak/uh-oh.webp"),
+    "surprised": require("../assets/buddy/tilak/surprised.webp"),
+    "love": require("../assets/buddy/tilak/love.webp"),
+    "sleeping": require("../assets/buddy/tilak/sleeping.webp"),
+  },
 }
 
 /** The resting pose, for reduced motion and list avatars. */
@@ -145,6 +155,7 @@ export const BUDDY_STILLS: Record<BuddyPresetId, number> = {
   "snow-day": require("../assets/buddy/snow-day/still.webp"),
   "dj": require("../assets/buddy/dj/still.webp"),
   "visor-bot": require("../assets/buddy/visor-bot/still.webp"),
+  "tilak": require("../assets/buddy/tilak/still.webp"),
 }
 
 /** Head-and-shoulders crop, for list avatars that must never animate. */
@@ -161,4 +172,5 @@ export const BUDDY_AVATARS: Record<BuddyPresetId, number> = {
   "snow-day": require("../assets/buddy/snow-day/avatar.webp"),
   "dj": require("../assets/buddy/dj/avatar.webp"),
   "visor-bot": require("../assets/buddy/visor-bot/avatar.webp"),
+  "tilak": require("../assets/buddy/tilak/avatar.webp"),
 }
