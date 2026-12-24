@@ -259,7 +259,11 @@ export default function SignInScreen() {
       if (!credential.identityToken) {
         throw new Error('Apple did not return an identity token')
       }
-      await signInWithApple({ idToken: credential.identityToken, nonce: hashedNonce })
+      await signInWithApple({
+        idToken: credential.identityToken,
+        nonce: hashedNonce,
+        fullName: credential.fullName,
+      })
       trackLogin('apple')
       try { navigateAfterAuth() } catch {}
     } catch (e: any) {

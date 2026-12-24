@@ -134,7 +134,6 @@ export function useAgentActivity({ polling = false, light = false, watchRunning 
       if (inFlight.current) return inFlight.current
       const request = (async () => {
         try {
-          setError(null)
           const projectFilter = !everyWorkspace && workspace?.id ? { workspaceId: workspace.id } : undefined
           const projectScope = everyWorkspace ? 'remote' : workspace?.id || 'local'
           const shouldLoadProjects =
@@ -174,6 +173,7 @@ export function useAgentActivity({ polling = false, light = false, watchRunning 
           })
           setTasks((prev) => (sameTasks(prev, scoped) ? prev : scoped))
           if (chats) setActiveChats((prev) => (sameActiveChats(prev, chats) ? prev : chats))
+          setError(null)
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : 'Could not load activity')
         } finally {
