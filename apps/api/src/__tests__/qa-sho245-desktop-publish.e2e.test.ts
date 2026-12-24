@@ -211,6 +211,9 @@ mock.module('../lib/publish-storage', () => ({
   deletePublishedDataArchive: async () => {},
 }))
 mock.module('../lib/substrate/router', () => ({
+  // The publish asks this for the substrate hosting the EDITING runtime — the
+  // only one that can write the source a published pod boots (SHO-736 §A).
+  getProjectSubstrate: async () => ({ kind: 'knative' }),
   unpublishProjectEverywhere: async () => {},
   getPublishSubstrate: async () => ({
     publish: async (projectId: string, opts: any) => {

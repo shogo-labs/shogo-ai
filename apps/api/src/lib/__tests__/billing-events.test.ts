@@ -8,7 +8,7 @@
 import { describe, test, expect } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { billingAttributionProperties, billingEventUuid, trialConvertedProperties } from '../product-events'
+import { BILLING_EVENTS, billingAttributionProperties, billingEventUuid, trialConvertedProperties } from '../product-events'
 
 describe('billingEventUuid', () => {
   test('the same Stripe session always maps to the same uuid', () => {
@@ -105,8 +105,15 @@ describe('trialConvertedProperties', () => {
   })
 })
 
-describe('trial_converted wiring in the Stripe webhook', () => {
+describe('Stripe webhook billing-event wiring', () => {
   const src = readFileSync(join(import.meta.dir, '../../server.ts'), 'utf8')
+
+  test('an expired checkout is visible as its own lifecycle event', () => {
+    expect(BILLING_EVENTS.CHECKOUT_EXPIRED).toBe('checkout_expired')
+    expect(src).toContain("case 'checkout.session.expired':")
+    expect(src).toContain('BILLING_EVENTS.CHECKOUT_EXPIRED')
+    expect(src).toContain('checkout_session_id: session.id')
+  })
 
   test('the first paid invoice after a trial sends trial_converted', () => {
     expect(src).toContain('BILLING_EVENTS.TRIAL_CONVERTED, trialConvertedProperties(')

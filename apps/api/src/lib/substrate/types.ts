@@ -136,6 +136,13 @@ export interface PublishOpts {
   scale?: { minReplicas: number; maxReplicas: number; size: 's' | 'm' | 'l' }
   /** Prebuilt per-commit image to run. Falls back to the shared runtime image. */
   image?: string
+  /**
+   * The sha of the source this publish already wrote and verified (SHO-736 §A).
+   * The substrate stamps it on the published runtime as
+   * `SHOGO_PUBLISHED_COMMIT_SHA`, which is how that runtime proves it hydrated
+   * this publish's source and not an older copy.
+   */
+  sourceSha?: string
 }
 
 /** Outcome of provisioning a published site. */

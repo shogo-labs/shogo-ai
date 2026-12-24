@@ -1210,5 +1210,10 @@ describe('buildPublishedProjectEnv — publish artifact signal', () => {
     expect(env.SHOGO_PUBLISHED_MODE).toBe('true')
     expect(env.SHOGO_PUBLISHED_WEB).toBe('artifact')
     expect(env.PUBLISHED_SUBDOMAIN).toBe('samsara')
+    // The published source is keyed by environment (SHO-737 §A): a metal
+    // published runtime holds one environment per project and refuses `staging`,
+    // so it must say `production` rather than leave the key off — a pod that
+    // cannot name its environment cannot find its own source.
+    expect(env.PUBLISHED_ENVIRONMENT).toBe('production')
   })
 })

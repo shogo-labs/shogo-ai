@@ -15,11 +15,26 @@
  * `hasApiServer === false || apiServerPhase === 'healthy'`, so a published app
  * with no sidecar (detected static-only) still reports ready and is never
  * falsely blocked.
+ *
+ * A pod whose source is NOT the commit the publish shipped is never ready
+ * (SHO-736 §C): the publish waits on readiness, so a stale pod fails the publish
+ * and the previous revision keeps serving instead of an older commit going live.
  */
 
 export interface PublishedReadinessInput {
   apiReady: boolean
   apiServerPhase: string
+  /**
+   * Whether the hydrated source is the commit this pod was rolled for. Absent on
+   * an image-booted pod (its source is the image) and on a runtime that never
+   * decided (a pod rolled by an API that predates the stamp sets nothing).
+   */
+  source?: {
+    expected: string | null
+    actual: string | null
+    ok: boolean
+    reason: string | null
+  } | null
 }
 
 export interface PublishedReadinessDecision {
@@ -32,6 +47,18 @@ export interface PublishedReadinessDecision {
 export function computePublishedReadiness(
   input: PublishedReadinessInput,
 ): PublishedReadinessDecision {
+  if (input.source && !input.source.ok) {
+    return {
+      status: 503,
+      body: {
+        ready: false,
+        reason: `published source is not the commit this pod was rolled for: ${
+          input.source.reason ?? `expected ${input.source.expected ?? '?'}, hydrated ${input.source.actual ?? 'none'}`
+        }`,
+        apiServerPhase: input.apiServerPhase,
+      },
+    }
+  }
   if (!input.apiReady) {
     return {
       status: 503,
