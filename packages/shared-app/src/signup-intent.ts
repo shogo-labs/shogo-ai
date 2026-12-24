@@ -92,7 +92,12 @@ function cleanPlan(raw: string | null | undefined): SignupPlan | undefined {
   return plan === 'basic' || plan === 'business' ? plan : undefined
 }
 
-function cleanOffer(raw: string | null | undefined): SignupOffer | undefined {
+/**
+ * Validate an offer key from a link (`india-intro` → `india_intro`). Every
+ * caller that hands an offer to a checkout goes through this, so a crafted
+ * link can never invent a discount.
+ */
+export function cleanOffer(raw: string | null | undefined): SignupOffer | undefined {
   if (typeof raw !== 'string') return undefined
   const offer = raw.trim().toLowerCase().replace(/-/g, '_')
   return (SIGNUP_OFFERS as readonly string[]).includes(offer) ? (offer as SignupOffer) : undefined

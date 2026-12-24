@@ -48,6 +48,7 @@ mock.module("../../lib/auth-client", () => ({ autoSignInLocally: async () => {} 
 
 const { render, cleanup, waitFor } = await import("@testing-library/react")
 const { default: RootIndex } = await import("../index")
+const { setFreshOffer, takeFreshOffer } = await import("../../lib/signup-intent")
 
 // The screen asks `/api/me` whether onboarding is done before it redirects;
 // stubbing fetch keeps that off the network.
@@ -100,6 +101,50 @@ test("a workspace param is left behind at the front door", async () => {
 
 test("a plain arrival still redirects to the app group", async () => {
   params = {}
+  render(<RootIndex />)
+
+  await waitFor(() => expect(hrefs.length).toBeGreaterThan(0))
+  expect(hrefs.at(-1)).toBe("/(app)")
+})
+
+// SHO-734: an offer link reaches the offer checkout for a signed-in, onboarded
+// user, instead of being dropped at the front door.
+test("an offer link on `/` goes to the billing offer checkout", async () => {
+  params = { offer: "india_intro" }
+  render(<RootIndex />)
+
+  await waitFor(() => expect(hrefs.length).toBeGreaterThan(0))
+  expect(hrefs.at(-1)).toEqual({
+    pathname: "/(app)/billing",
+    params: { offer: "india_intro", entry: "offer_link" },
+  })
+})
+
+test("a chat link that also carries an offer stays a chat link", async () => {
+  params = { offer: "india_intro", chatSessionId: "sess_123" }
+  render(<RootIndex />)
+
+  await waitFor(() => expect(hrefs.length).toBeGreaterThan(0))
+  expect(hrefs.at(-1)).toEqual({
+    pathname: "/(app)",
+    params: { chatSessionId: "sess_123", offer: "india_intro" },
+  })
+})
+
+test("a fresh offer captured from the link is taken once — a later visit goes home", async () => {
+  takeFreshOffer()
+  setFreshOffer("india_intro")
+  params = {}
+  render(<RootIndex />)
+
+  await waitFor(() => expect(hrefs.length).toBeGreaterThan(0))
+  expect(hrefs.at(-1)).toEqual({
+    pathname: "/(app)/billing",
+    params: { offer: "india_intro", entry: "offer_link" },
+  })
+
+  cleanup()
+  hrefs.length = 0
   render(<RootIndex />)
 
   await waitFor(() => expect(hrefs.length).toBeGreaterThan(0))

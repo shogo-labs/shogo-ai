@@ -21,8 +21,23 @@
  * environments are silently no-ops even when the key is present.
  */
 
+import { isPlaceholderEmail } from '../lib/apple-placeholder-email'
+
 const API_KEY = process.env.LOOPS_API_KEY
 const BASE = 'https://app.loops.so/api/v1'
+
+const placeholderSkipsLogged = new Set<string>()
+
+/** Sign in with Apple can leave an account on a placeholder address (SHO-735) — never sync it to Loops. */
+function skipPlaceholderAddress(method: string, email: unknown): boolean {
+  if (typeof email !== 'string' || !isPlaceholderEmail(email)) return false
+  const key = `${method}:${email.toLowerCase()}`
+  if (!placeholderSkipsLogged.has(key)) {
+    placeholderSkipsLogged.add(key)
+    console.log(`[Loops] skipped placeholder address (${method})`)
+  }
+  return true
+}
 
 function isConfigured(): boolean {
   return !!API_KEY && process.env.NODE_ENV === 'production'
@@ -89,6 +104,7 @@ export async function identifyUser(
     [key: string]: unknown
   },
 ): Promise<void> {
+  if (skipPlaceholderAddress('contacts/create', traits.email)) return
   await post('/contacts/create', { userId, ...traits })
 }
 
@@ -104,6 +120,12 @@ export async function trackEvent(
   eventProperties?: Record<string, unknown>,
   contactProperties?: Record<string, unknown>,
 ): Promise<void> {
+  if (
+    skipPlaceholderAddress('events/send', eventProperties?.email) ||
+    skipPlaceholderAddress('events/send', contactProperties?.email)
+  ) {
+    return
+  }
   await post('/events/send', {
     userId,
     eventName,

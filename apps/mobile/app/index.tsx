@@ -7,7 +7,8 @@ import { useAuth } from '../contexts/auth'
 import { usePlatformConfig } from '../lib/platform-config'
 import { API_URL } from '../lib/api'
 import { autoSignInLocally } from '../lib/auth-client'
-import { appRedirectHref, onboardingRedirectHref } from '../lib/root-redirect'
+import { appRedirectHref, offerRedirectHref, onboardingRedirectHref } from '../lib/root-redirect'
+import { takeFreshOffer } from '../lib/signup-intent'
 import { peekLearnReturn, resumeLearnReturn } from '../lib/learn-return'
 import { readCachedOnboardingCompleted, rememberOnboardingCompleted } from '../lib/auth-session-cache'
 import { loadMe } from '../lib/me-cache'
@@ -31,6 +32,10 @@ export default function RootIndex() {
   const onboardingUserId = useRef<string | null>(user?.id ?? null)
   const [autoSigningIn, setAutoSigningIn] = useState(false)
   const autoSignInAttempted = useRef(false)
+  // Where an offer link sends this user, decided once per mount (SHO-734).
+  // The fresh offer is taken on that first decision, so a re-render before the
+  // redirect resolves cannot lose it.
+  const offerRedirect = useRef<ReturnType<typeof offerRedirectHref> | undefined>(undefined)
   // A sign-in that started on learn.shogo.ai goes back there (lib/learn-return).
   // Onboarding is skipped for this hop; it still runs the next time Studio opens.
   const pendingLearnReturn = useMemo(() => peekLearnReturn() !== null, [])
@@ -112,6 +117,20 @@ export default function RootIndex() {
     }
     if (!isIdeEmbed && platformConfig.localMode && platformConfig.needsSetup) {
       return <Redirect href="/(admin)" />
+    }
+    // An offer link (`?offer=india_intro`, SHO-734) goes to the offer checkout
+    // instead of home — an already-onboarded user is exactly who the link is
+    // for. Only an offer from this load counts (`offerRedirectHref`).
+    if (offerRedirect.current === undefined) {
+      offerRedirect.current = offerRedirectHref({
+        params: rootParams,
+        freshOffer: takeFreshOffer(),
+        platform: Platform.OS,
+        localMode: platformConfig.localMode,
+      })
+    }
+    if (offerRedirect.current) {
+      return <Redirect href={offerRedirect.current} />
     }
     return <Redirect href={appRedirectHref(rootParams)} />
   }

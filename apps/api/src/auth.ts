@@ -31,6 +31,7 @@ import { DEVICE_ID_COOKIE, readDeviceId } from "./services/signup-risk.service"
 import { checkSignupRateLimit, checkVerificationEmailRateLimit } from "./lib/signup-rate-limit"
 import { invalidateSignupTrustHold, getSignupTrustHold, SIGNUP_TRUST_MESSAGES } from "./lib/signup-trust"
 import { getSharedRedis } from "./lib/tunnel-redis"
+import { appleNoEmailPlaceholder, isPlaceholderEmail } from "./lib/apple-placeholder-email"
 
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
 const LOAD_TEST_SECRET = process.env.LOAD_TEST_SECRET
@@ -727,6 +728,14 @@ export const auth = betterAuth({
               clientId,
               ...(clientSecret ? { clientSecret } : {}),
               appBundleIdentifier: bundleId,
+              // Apple can omit `email` from its ID token (an Apple Account with
+              // no email, a re-authorization, an earlier grant without the
+              // scope), and better-auth rejects the sign-in before it looks
+              // the account up (SHO-735). The placeholder is derived from the
+              // Apple `sub`, so a returning user still matches their existing
+              // account by (apple, sub) and keeps their real email.
+              mapProfileToUser: (profile) =>
+                profile.email ? {} : { email: appleNoEmailPlaceholder(profile.sub) },
             },
           }
         })()
@@ -1125,7 +1134,9 @@ export const auth = betterAuth({
                 risk = await assessNewSignup(signupRiskParams)
               }
               await applyInitialSignupCredit({ userId: user.id, result: risk })
-              heldSignup = risk.band === 'high' && !user.emailVerified
+              // A placeholder Apple address can never verify an email, and
+              // Apple has already verified the person — never hold it.
+              heldSignup = risk.band === 'high' && !user.emailVerified && !isPlaceholderEmail(user.email)
               if (!heldSignup) {
                 trackEvent(user.id, 'signup_risk_scored', {
                   band: risk.band,

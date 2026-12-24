@@ -6,7 +6,7 @@ import { useAuth } from '../../contexts/auth'
 import { usePlatformConfig } from '../../lib/platform-config'
 import { loadCometlyPixel } from '../../lib/cometly'
 import { captureLearnReturn } from '../../lib/learn-return'
-import { captureSignupIntent } from '../../lib/signup-intent'
+import { captureSignupIntent, setFreshOffer } from '../../lib/signup-intent'
 
 export default function AuthLayout() {
   const { isAuthenticated, isLoading } = useAuth()
@@ -21,7 +21,14 @@ export default function AuthLayout() {
   // taken from the URL of the page the visitor actually landed on, and the
   // OAuth/verify round trip then lands back on a URL without it (SHO-613).
   const authParams = useGlobalSearchParams()
-  useMemo(() => captureSignupIntent(authParams), [])
+  useMemo(() => {
+    captureSignupIntent(authParams)
+    // Native has no capture (`captureSignupIntent` is web-only), so an offer on
+    // this route (`shogo://sign-up?offer=…`, SHO-734) is taken here before the
+    // signed-in redirect to `/` drops the query string.
+    const offer = authParams.offer
+    if (typeof offer === 'string' && offer) setFreshOffer(offer)
+  }, [])
 
   // Cometly (SHO-441): the auth pages are the only place the app loads the
   // pixel — it reads the email/password form itself, and its token is what a

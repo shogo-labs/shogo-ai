@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 /**
- * A message link pasted into a message is a reference, not a URL: it leaves
- * the body and becomes a quote. These check the rules that decide which links
- * count and what is left behind when they are taken out.
+ * An in-app message link stays in the body and also renders as a quote. These
+ * check which links get quote cards and that their visible source is retained.
  */
 
 import { describe, expect, test } from 'bun:test'
@@ -15,24 +14,34 @@ const link = (messageId: string, conversationId = 'conv-1', extra = '') =>
   `https://studio.shogo.ai/c/${conversationId}?msg=${messageId}${extra}`
 
 describe('extracting message quotes', () => {
-  test('a line that holds only the link leaves no body behind', () => {
-    const { body, quotes } = extractMessageQuotes(link('m-1'), HOSTS)
-    expect(body).toBe('')
+  test('a link on its own line stays in the body and also creates a quote', () => {
+    const text = link('m-1')
+    const { body, quotes } = extractMessageQuotes(text, HOSTS)
+    expect(body).toBe(text)
     expect(quotes).toHaveLength(1)
     expect(quotes[0]!.target.messageId).toBe('m-1')
     expect(quotes[0]!.target.conversationId).toBe('conv-1')
   })
 
-  test('a link inside a sentence is cut out and the sentence survives', () => {
-    const { body, quotes } = extractMessageQuotes(`see this ${link('m-2')} before you ship`, HOSTS)
+  test('a link inside a sentence stays visible and gets a quote card', () => {
+    const text = `see this ${link('m-2')} before you ship`
+    const { body, quotes } = extractMessageQuotes(text, HOSTS)
     expect(quotes).toHaveLength(1)
-    expect(body).toBe('see this before you ship')
+    expect(body).toBe(text)
   })
 
-  test('a markdown link goes with its label', () => {
-    const { body, quotes } = extractMessageQuotes(`[the plan](${link('m-3')}) is approved`, HOSTS)
+  test('a markdown link keeps its label and target in the body', () => {
+    const text = `[the plan](${link('m-3')}) is approved`
+    const { body, quotes } = extractMessageQuotes(text, HOSTS)
     expect(quotes).toHaveLength(1)
-    expect(body).toBe('is approved')
+    expect(body).toBe(text)
+  })
+
+  test('bulleted markdown links stay visible while quote cards keep their order', () => {
+    const text = `- [first](${link('m-3')})\n- [second](${link('m-4')})`
+    const { body, quotes } = extractMessageQuotes(text, HOSTS)
+    expect(body).toBe(text)
+    expect(quotes.map((quote) => quote.target.messageId)).toEqual(['m-3', 'm-4'])
   })
 
   test('the thread a reply belongs to travels with the quote', () => {
@@ -61,18 +70,18 @@ describe('extracting message quotes', () => {
     expect(body).toBe(text)
   })
 
-  test('the same message linked twice is one quote, and both copies go', () => {
+  test('the same message linked twice is one quote and both links stay visible', () => {
     const text = `${link('m-7')}\n\nand again ${link('m-7')}`
     const { body, quotes } = extractMessageQuotes(text, HOSTS)
     expect(quotes).toHaveLength(1)
-    expect(body).toBe('and again')
+    expect(body).toBe(text)
   })
 
   test('a sentence-final period is not part of the URL', () => {
     const { quotes, body } = extractMessageQuotes(`read ${link('m-8')}.`, HOSTS)
     expect(quotes).toHaveLength(1)
     expect(quotes[0]!.href.endsWith('m-8')).toBe(true)
-    expect(body).toBe('read.')
+    expect(body).toBe(`read ${link('m-8')}.`)
   })
 
   test('two different messages are two quotes, in order', () => {
