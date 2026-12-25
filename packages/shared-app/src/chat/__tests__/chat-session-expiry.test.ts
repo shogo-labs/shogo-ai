@@ -105,20 +105,23 @@ describe('isChatUnauthorizedError', () => {
 
 /**
  * SHO-742 §C. A provider 401 is the deployment's key being rejected, not the
- * caller's session. The API answers it as a 502 `provider_credential_rejected`;
- * nothing on this side may turn that into "your session has expired".
+ * caller's session. The API answers it as a 502 carrying
+ * `code: provider_credential_rejected`; nothing on this side may turn that into
+ * "your session has expired". `type` stays `authentication_error` — the value a
+ * rejected key has always had, and what real Anthropic SDK clients expect — so
+ * the `code` is the only thing distinguishing it from the caller's own refusal.
  */
 describe('provider credential rejection', () => {
   const providerEnvelope = JSON.stringify({
     type: 'error',
     error: {
-      type: 'provider_credential_rejected',
+      type: 'authentication_error',
       code: 'provider_credential_rejected',
       provider: 'anthropic',
       providerName: 'Anthropic',
       message:
         'Anthropic rejected the API key this deployment uses (upstream 401). ' +
-        'Your session is fine — a Shogo admin has to replace that provider key.',
+        "Your session is fine — a Shogo admin has to replace that provider's credentials.",
     },
   })
 
