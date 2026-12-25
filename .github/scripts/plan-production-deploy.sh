@@ -98,7 +98,11 @@ else
   RUNTIME_IMAGE="${REGION_REGISTRY}/shogo/shogo-runtime:${CUR_RUNTIME_TAG}"
 fi
 RENDERED=$(mktemp)
-if ! RUNTIME_IMAGE="$RUNTIME_IMAGE" .github/scripts/render-overlay.sh "$ENVIRONMENT" > "$RENDERED"; then
+# Same choice as `Apply Kubernetes manifests`: the image the api runs now, or the
+# release image on a first deploy.
+API_IMAGE=$(ksvc_image api)
+API_IMAGE="${API_IMAGE:-${REGION_REGISTRY}/shogo/shogo-api:${DST_TAG}}"
+if ! API_IMAGE="$API_IMAGE" RUNTIME_IMAGE="$RUNTIME_IMAGE" .github/scripts/render-overlay.sh "$ENVIRONMENT" > "$RENDERED"; then
   block "k8s/overlays/${ENVIRONMENT} does not render"
 elif out=$(kubectl apply --dry-run=server -f "$RENDERED" 2>&1); then
   echo "" >> "$SUMMARY"
