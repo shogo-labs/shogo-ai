@@ -16,6 +16,7 @@
 
 import type { ProjectSubstrate, ResizeOutcome, Resources } from './types'
 import { SubstrateUnsupportedError } from './types'
+import { projectRuntimeKey, publishedRuntimeKey, workspaceRuntimeKey } from '../runtime-key'
 import {
   isMetalEnabled as metalEnabled,
   isMetalEligibleProject as metalEligible,
@@ -93,9 +94,13 @@ export async function getPublishSubstrate(projectId: string, opts: SubstrateRout
  * DomainMapping, or NVMe/S3 snapshot bytes). A no-op off Kubernetes (desktop/VM
  * teardown is handled by the runtime manager + VM pool in the delete hook).
  */
-export async function destroyProjectRuntime(projectId: string, opts: SubstrateRouterOpts = {}): Promise<void> {
+export async function destroyProjectRuntime(
+  projectId: string,
+  opts: SubstrateRouterOpts = {},
+): Promise<{ failures: SubstrateTeardownFailure[] }> {
+  const failures: SubstrateTeardownFailure[] = []
   const isK8s = opts._isKubernetes ?? defaultIsKubernetes
-  if (!isK8s()) return
+  if (!isK8s()) return { failures }
 
   const isMetalEnabled = opts._isMetalEnabled ?? (() => metalEnabled())
   const jobs: Promise<void>[] = []
@@ -106,7 +111,7 @@ export async function destroyProjectRuntime(projectId: string, opts: SubstrateRo
     const metal = opts._metalSubstrate ?? (await makeMetalSubstrate())
     jobs.push(
       metal.destroy(projectId).catch((e) => {
-        console.warn(`[substrate] metal destroy ${projectId} failed: ${(e as any)?.message ?? e}`)
+        failures.push({ substrate: 'metal', error: (e as any)?.message ?? String(e) })
       }),
     )
   }
@@ -114,11 +119,141 @@ export async function destroyProjectRuntime(projectId: string, opts: SubstrateRo
   const knative = opts._knativeSubstrate ?? (await makeKnativeSubstrate())
   jobs.push(
     knative.destroy(projectId).catch((e) => {
-      console.warn(`[substrate] knative destroy ${projectId} failed: ${(e as any)?.message ?? e}`)
+      failures.push({ substrate: 'knative', error: (e as any)?.message ?? String(e) })
     }),
   )
 
   await Promise.all(jobs)
+  // Reported, not thrown: one substrate refusing must not stop the other, and a
+  // delete the owner asked for still proceeds. Error, not warn, so a teardown
+  // that keeps failing is visible in the log the platform alerts read (SHO-743).
+  if (failures.length > 0) {
+    console.error(
+      `[substrate] destroy ${projectId} left ${failures.length} substrate(s) holding it: ` +
+        failures.map((f) => `${f.substrate} (${f.error})`).join(', '),
+    )
+  }
+  return { failures }
+}
+
+/** One substrate that could not tear a project down, and why. */
+export interface SubstrateTeardownFailure {
+  substrate: 'metal' | 'knative'
+  error: string
+}
+
+/**
+ * What a workspace's teardown targeted, and the runtimes a host left behind.
+ */
+export interface WorkspaceRuntimeTeardown {
+  /** Every runtime key the teardown addressed. */
+  keys: string[]
+  /** Keys a host refused to destroy, with the host and the reason. */
+  failures: Array<{ key: string; hostId: string; error: string }>
+}
+
+/** The metal teardown slice a workspace delete needs (DI seam for tests). */
+export interface MetalWorkspaceTeardownBackend {
+  destroyWorkspace(
+    workspaceId: string,
+    projectIds: string[],
+  ): Promise<WorkspaceRuntimeTeardown & { hosts: string[] }>
+}
+
+/**
+ * Wall-clock budget for one workspace's teardown. A host that stopped answering
+ * costs the full 30 s /destroy timeout per key, and a delete the owner is
+ * watching must not hang on it — whatever is left when the budget runs out is
+ * logged as unconfirmed and left to the orphan reaper (SHO-743).
+ */
+export const WORKSPACE_TEARDOWN_BUDGET_MS = Math.max(
+  1000,
+  parseInt(process.env.WORKSPACE_TEARDOWN_BUDGET_MS || '30000', 10) || 30_000,
+)
+
+/**
+ * Tear down every runtime a WORKSPACE holds (SHO-743).
+ *
+ * A workspace delete cascades its project rows, so no project DELETE hook runs
+ * and nothing destroys the runtimes those projects had assigned: the dev/preview
+ * runtime of each project (`ws:proj:<id>` + the bare legacy key), each project's
+ * published microVM (`published:<id>`) and the workspace session runtime
+ * (`ws:<workspaceId>`, keyed by workspace, so no project teardown covers it).
+ * Staging's single host was carrying 14 such runtimes with no row behind them.
+ *
+ * Best-effort and reported, not thrown: a delete the owner asked for must still
+ * happen, and the orphan reaper now reaps anything a host keeps (SHO-554).
+ */
+export async function destroyWorkspaceRuntimes(
+  workspaceId: string,
+  projectIds: string[],
+  opts: SubstrateRouterOpts & { _metalController?: MetalWorkspaceTeardownBackend; budgetMs?: number } = {},
+): Promise<WorkspaceRuntimeTeardown> {
+  const isK8s = opts._isKubernetes ?? defaultIsKubernetes
+  // Off Kubernetes (desktop) the runtime manager + VM pool own teardown.
+  if (!isK8s()) return { keys: [], failures: [] }
+
+  const isMetalEnabled = opts._isMetalEnabled ?? (() => metalEnabled())
+  const withMetal = Boolean(opts._metalController) || isMetalEnabled()
+  const expected = [
+    ...projectIds.flatMap((projectId) => [projectRuntimeKey(projectId), projectId]),
+    ...(withMetal
+      ? [...projectIds.map((projectId) => publishedRuntimeKey(projectId)), workspaceRuntimeKey(workspaceId)]
+      : []),
+  ]
+
+  const work = async (): Promise<WorkspaceRuntimeTeardown> => {
+    const keys: string[] = []
+    const failures: WorkspaceRuntimeTeardown['failures'] = []
+
+    // Dev/preview runtime per project, on BOTH substrates — the same call the
+    // project DELETE hook makes, so the two paths cannot drift apart.
+    for (const projectId of projectIds) {
+      keys.push(projectRuntimeKey(projectId), projectId)
+      const { failures: substrateFailures } = await destroyProjectRuntime(projectId, opts)
+      for (const f of substrateFailures) {
+        failures.push({ key: projectRuntimeKey(projectId), hostId: '', error: `${f.substrate}: ${f.error}` })
+      }
+    }
+
+    // The metal keys nothing else knows about.
+    if (withMetal) {
+      const metal =
+        opts._metalController ?? (await import('../metal-warm-pool-controller')).getMetalWarmPoolController()
+      const report = await metal.destroyWorkspace(workspaceId, projectIds)
+      keys.push(...report.keys)
+      failures.push(...report.failures)
+    }
+
+    return { keys, failures }
+  }
+
+  const budgetMs = opts.budgetMs ?? WORKSPACE_TEARDOWN_BUDGET_MS
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const budgetHit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs)
+  })
+  try {
+    const done = await Promise.race([work(), budgetHit])
+    if (done) return done
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+
+  // The destroys keep running in the background (they are idempotent); the
+  // delete answers now and the reaper finishes anything they leave behind.
+  console.error(
+    `[substrate] workspace ${workspaceId} teardown still running after ${budgetMs}ms — ` +
+      `${expected.length} runtime key(s) left to the orphan reaper`,
+  )
+  return {
+    keys: expected,
+    failures: expected.map((key) => ({
+      key,
+      hostId: '',
+      error: `teardown exceeded ${budgetMs}ms — left to the orphan reaper`,
+    })),
+  }
 }
 
 /**

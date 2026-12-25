@@ -350,10 +350,12 @@ export class MetalFleetReconciler {
       // project's VM otherwise runs forever: its backups 401 (a verified runtime
       // token for a missing row fell through to session auth), so it is refused
       // idle suspend, and nothing ever tears it down. Two sightings 15 minutes
-      // apart, at most 20 per tick; the backlog drains over a few ticks.
+      // apart, at most 20 per tick; the backlog drains over a few ticks. The
+      // destroy's own report decides whether it was a reap: a host that refused
+      // or never answered keeps the key and retries a gap later (SHO-743).
       try {
         await repairOrphanedRuntimes(audit, {
-          destroyProject: (key) => this.controller.destroyProject(key),
+          destroyProject: (key, opts) => this.controller.destroyProject(key, opts),
           now: () => this.now(),
         })
       } catch (err: any) {
