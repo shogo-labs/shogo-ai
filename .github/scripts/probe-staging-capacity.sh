@@ -23,13 +23,21 @@
 # Env:
 #   API_NS / WP_NS    namespaces to probe (default: shogo-staging-system /
 #                     shogo-staging-workspaces)
+#   API_SA            service account the api runs as (default api-service-account)
 #   DISK_PCT          fail level for live nodefs/imagefs usage (default 70)
 #   DOMAIN            api domain for the health check (default
 #                     studio.staging.shogo.ai)
+#   SHOGO_E2E_BOOTSTRAP_SECRET
+#                     shared secret for the api's internal provider-liveness
+#                     endpoint; unset records no provider probe (unknown)
 #
 # Output: a JSON object on disk (and stdout) with
 #   { diskOk, diskReason, warmPoolOk, warmPoolReason,
-#     studioRevisionOk, studioRevisionReason, healthOk, healthReason }
+#     studioRevisionOk, studioRevisionReason, healthOk, healthReason,
+#     providers, pvcDeleteOk, pvcDeleteReason }
+# `providers` is `[{provider, configured, checked, ok, status}]` and is empty
+# when the api could not be asked; `pvcDeleteOk` is the cluster's own answer to
+# "may the api service account delete persistentvolumeclaims here".
 # If the cluster is not reachable at all, no file is written: a missing probe
 # reads as "unknown" in the classifier, never as "healthy".
 
@@ -173,15 +181,58 @@ if [[ "$HEALTH_OKS" -ne 3 ]]; then
   HEALTH_REASON="api /api/health returned 200 on ${HEALTH_OKS}/3 attempts (last: ${HEALTH_LAST})"
 fi
 
+# --------------------------------------------------- provider credentials ----
+# SHO-742 §A. A dead provider key is a PLATFORM fault that no retry, spec or
+# diff can fix — and it is invisible to every check above. Only the api knows
+# which key the proxy actually resolves (DB override first, env fallback), so
+# ask it rather than reading the k8s Secret and guessing. The endpoint answers
+# `{providers: [{provider, configured, checked, ok, status}]}` and never a key.
+PROVIDERS_JSON='[]'
+if [[ -n "${SHOGO_E2E_BOOTSTRAP_SECRET:-}" ]]; then
+  PROVIDER_OUT=$(curl -s --connect-timeout 5 --max-time 25 \
+    -H "x-e2e-bootstrap-secret: ${SHOGO_E2E_BOOTSTRAP_SECRET}" \
+    "https://${DOMAIN}/api/internal/e2e/provider-credentials" 2>/dev/null || true)
+  PARSED=$(printf '%s' "$PROVIDER_OUT" | jq -c '.providers | select(type == "array")' 2>/dev/null || true)
+  if [[ -n "${PARSED:-}" ]]; then
+    PROVIDERS_JSON="$PARSED"
+  else
+    echo "  provider liveness probe unavailable (endpoint disabled or unreachable) — recording no provider probe (unknown, not healthy)"
+  fi
+else
+  echo "  SHOGO_E2E_BOOTSTRAP_SECRET unset — recording no provider probe (unknown, not healthy)"
+fi
+DEAD_PROVIDERS=$(printf '%s' "$PROVIDERS_JSON" | jq -r '
+  [.[] | select(.configured == true and .checked == true and .ok == false and (.status == 401 or .status == 403))
+   | "\(.provider) (\(.status))"] | join(", ")' 2>/dev/null || true)
+
+# ------------------------------------------------------ substrate permission --
+# SHO-742 §B. Every project teardown deletes the PVCs an older deployment left
+# behind. If the api service account may not, the teardown leaks them and the
+# only trace is a 403 in api.log that reads like a product error. Ask the
+# cluster the same question the substrate asks at runtime.
+PVC_OK=true
+PVC_REASON=""
+API_SA="${API_SA:-api-service-account}"
+PVC_SUBJECT="system:serviceaccount:${API_NS}:${API_SA}"
+PVC_ANSWER=$(kubectl auth can-i delete persistentvolumeclaims -n "$WP_NS" --as="$PVC_SUBJECT" 2>&1 || true)
+if [[ "$PVC_ANSWER" != "yes" ]]; then
+  PVC_OK=false
+  PVC_REASON="${API_SA} may not delete persistentvolumeclaims in ${WP_NS} (kubectl auth can-i: ${PVC_ANSWER:-no answer}) — every teardown leaves its legacy PVC behind"
+fi
+
 PROBE=$(jq -n \
   --argjson diskOk "$DISK_OK" --arg diskReason "$DISK_REASON" \
   --argjson warmPoolOk "$WARM_OK" --arg warmPoolReason "$WARM_REASON" \
   --argjson studioRevisionOk "$STUDIO_OK" --arg studioRevisionReason "$STUDIO_REASON" \
   --argjson healthOk "$HEALTH_OK" --arg healthReason "$HEALTH_REASON" \
+  --argjson providers "$PROVIDERS_JSON" \
+  --argjson pvcDeleteOk "$PVC_OK" --arg pvcDeleteReason "$PVC_REASON" \
   '{diskOk: $diskOk, diskReason: $diskReason,
     warmPoolOk: $warmPoolOk, warmPoolReason: $warmPoolReason,
     studioRevisionOk: $studioRevisionOk, studioRevisionReason: $studioRevisionReason,
-    healthOk: $healthOk, healthReason: $healthReason}')
+    healthOk: $healthOk, healthReason: $healthReason,
+    providers: $providers,
+    pvcDeleteOk: $pvcDeleteOk, pvcDeleteReason: $pvcDeleteReason}')
 
 echo "$PROBE" | jq .
 if [[ -n "$OUT" ]]; then
@@ -199,13 +250,15 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo
     echo "| check | result |"
     echo "|---|---|"
-    echo "| node disk < ${DISK_PCT}% and no DiskPressure | $([[ $DISK_OK == true ]] && echo ✅ || echo "❌ ${DISK_REASON}") |"
-    echo "| warm pool has a Ready ksvc | $([[ $WARM_OK == true ]] && echo ✅ || echo "❌ ${WARM_REASON}") |"
-    echo "| exactly one Ready studio revision | $([[ $STUDIO_OK == true ]] && echo ✅ || echo "❌ ${STUDIO_REASON}") |"
-    echo "| api /api/health 3 of 3 | $([[ $HEALTH_OK == true ]] && echo ✅ || echo "❌ ${HEALTH_REASON}") |"
+    echo "| node disk < ${DISK_PCT}% and no DiskPressure | $([[ $DISK_OK == true ]] && echo ✅ || echo \"❌ ${DISK_REASON}\") |"
+    echo "| warm pool has a Ready ksvc | $([[ $WARM_OK == true ]] && echo ✅ || echo \"❌ ${WARM_REASON}\") |"
+    echo "| exactly one Ready studio revision | $([[ $STUDIO_OK == true ]] && echo ✅ || echo \"❌ ${STUDIO_REASON}\") |"
+    echo "| api /api/health 3 of 3 | $([[ $HEALTH_OK == true ]] && echo ✅ || echo \"❌ ${HEALTH_REASON}\") |"
+    echo "| provider keys accepted | $(if [[ -n "$DEAD_PROVIDERS" ]]; then echo \"❌ ${DEAD_PROVIDERS}\"; elif [[ "$PROVIDERS_JSON" == "[]" ]]; then echo '— not probed (unknown)'; else echo ✅; fi) |"
+    echo "| api service account may delete PVCs | $([[ $PVC_OK == true ]] && echo ✅ || echo \"❌ ${PVC_REASON}\") |"
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
-[[ "$DISK_OK" == true && "$WARM_OK" == true && "$STUDIO_OK" == true && "$HEALTH_OK" == true ]] \
+[[ "$DISK_OK" == true && "$WARM_OK" == true && "$STUDIO_OK" == true && "$HEALTH_OK" == true && -z "$DEAD_PROVIDERS" && "$PVC_OK" == true ]] \
   || echo "::warning::capacity probe (${LABEL}) found a degraded cluster — see the probe summary"
 exit 0

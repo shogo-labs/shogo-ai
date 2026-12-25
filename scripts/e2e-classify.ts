@@ -69,6 +69,12 @@ export function readProbe(path: string | undefined): CapacityProbe | undefined {
       studioRevisionReason: parsed.studioRevisionReason,
       healthOk: parsed.healthOk !== false,
       healthReason: parsed.healthReason,
+      // Absent stays absent: a probe that could not ask is "unknown", and
+      // defaulting either of these to healthy would hide the fault this
+      // classifier exists to name (SHO-742 §A).
+      ...(Array.isArray(parsed.providers) ? { providers: parsed.providers } : {}),
+      ...(typeof parsed.pvcDeleteOk === 'boolean' ? { pvcDeleteOk: parsed.pvcDeleteOk } : {}),
+      ...(parsed.pvcDeleteReason ? { pvcDeleteReason: parsed.pvcDeleteReason } : {}),
     }
   } catch {
     return undefined

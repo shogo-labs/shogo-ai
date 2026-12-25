@@ -861,13 +861,74 @@ export async function fetchAnthropicWithRetry(
 }
 
 /**
+ * True when the status means the provider refused OUR credential or OUR access
+ * to the model — a 401 (key rejected) or a 403 (account may not use this model
+ * or endpoint). Neither is the caller's session, and neither can be fixed by
+ * retrying, signing in again, or changing the request.
+ */
+export function isProviderCredentialRejection(status: number): boolean {
+  return status === 401 || status === 403
+}
+
+/** The client-visible `error.code` for a rejected provider credential. */
+export const PROVIDER_CREDENTIAL_ERROR_CODE = 'provider_credential_rejected'
+
+/** `anthropic` → `Anthropic`, for copy that has to name the provider. */
+export function providerDisplayName(provider: string | undefined): string | null {
+  if (!provider) return null
+  return provider.charAt(0).toUpperCase() + provider.slice(1)
+}
+
+/**
+ * One line that names the provider and says plainly whose credential failed.
+ *
+ * A provider's own text ("invalid x-api-key") names a credential the caller
+ * never sent: on the chat path it reaches a signed-in person as "your session
+ * has expired", which is the one thing that is NOT wrong (SHO-742 §C). The
+ * status already says the request failed; this says whose fault it is.
+ */
+export function providerCredentialRejectionMessage(provider: string | undefined, upstreamStatus: number): string {
+  const name = providerDisplayName(provider) ?? 'The model provider'
+  return (
+    `${name} rejected the API key this deployment uses (upstream ${upstreamStatus}). ` +
+    'Your session is fine — a Shogo admin has to replace that provider key.'
+  )
+}
+
+/** The envelope to answer a provider credential rejection with. */
+export function providerCredentialRejectionBody(
+  provider: string | undefined,
+  upstreamStatus: number,
+): {
+  type: 'error'
+  error: { type: string; code: string; message: string; provider?: string; providerName?: string }
+} {
+  const name = providerDisplayName(provider)
+  return {
+    type: 'error',
+    error: {
+      type: 'provider_credential_rejected',
+      code: PROVIDER_CREDENTIAL_ERROR_CODE,
+      message: providerCredentialRejectionMessage(provider, upstreamStatus),
+      ...(provider ? { provider } : {}),
+      // The client's copy template fills `{providerName}`; sending it avoids
+      // rendering a lowercase id mid-sentence.
+      ...(name ? { providerName: name } : {}),
+    },
+  }
+}
+
+/**
  * Status to relay for a failed provider call. A provider 401 means the
  * platform's own provider key was rejected; passed through as-is, clients
  * that authenticate with a Shogo key can't tell it from their key being
- * revoked.
+ * revoked. A 403 is the provider refusing this deployment's access to the
+ * model/account — equally unfixable by the caller. Both become a gateway
+ * failure (502), which is what they are: our upstream call failed. The
+ * caller's own 401 keeps meaning "your session".
  */
 export function relayStatusForProviderError(status: number): number {
-  return status === 401 ? 502 : status
+  return isProviderCredentialRejection(status) ? 502 : status
 }
 
 /**
@@ -953,11 +1014,9 @@ function extractUpstreamMessage(raw: string): string | null {
  * `invalid_request`.
  */
 function classifyUpstreamErrorType(status: number, message: string): string {
-  // A 401 is the platform's own provider key being rejected (relayed as a 502);
-  // a 403 is the provider refusing this model or account, e.g. an OpenRouter
-  // moderation block or a workspace guardrail flagging the input.
-  if (status === 401) return 'authentication_error'
-  if (status === 403) return 'permission_denied'
+  // 401/403 never reach here: both are answered as
+  // `provider_credential_rejected` (see isProviderCredentialRejection), because
+  // the credential that failed is the deployment's, not the caller's.
   if (status === 408) return 'request_timeout'
   if (status === 429) return 'rate_limit_exceeded'
   if (status === 413) return 'payload_too_large'
@@ -982,8 +1041,10 @@ export interface ProxyErrorResponse {
 /**
  * Turn any error caught by a proxy route into the status and body to answer with.
  *
- * Relays a provider 4xx as that 4xx with a normalised, size-capped body; keeps
- * 500 for real upstream 5xx, network failures and anything unclassified.
+ * Relays a provider 4xx as that 4xx with a normalised, size-capped body, except
+ * a 401/403: those are the deployment's own credential or access being refused,
+ * so they are answered as a 502 naming the provider (SHO-742 §C). Keeps 500 for
+ * real upstream 5xx, network failures and anything unclassified.
  */
 export function buildProxyErrorResponse(error: any): ProxyErrorResponse {
   const upstreamStatus = getUpstreamStatusFromError(error)
@@ -1021,23 +1082,24 @@ export function buildProxyErrorResponse(error: any): ProxyErrorResponse {
   }
 
   const detail = extractUpstreamMessage(upstreamBody) ?? ''
-  const type = classifyUpstreamErrorType(upstreamStatus, detail)
+  // A 401/403 is the deployment's provider key or access being refused, not the
+  // caller's (see relayStatusForProviderError), so the provider's own "invalid
+  // api key" text names a credential the caller never sent — and on the chat
+  // path it renders as "your session has expired" for someone whose session is
+  // fine (SHO-742 §C). Say whose credential failed, and name the provider.
+  const credentialRejected = isProviderCredentialRejection(upstreamStatus)
+  const type = credentialRejected ? 'provider_credential_rejected' : classifyUpstreamErrorType(upstreamStatus, detail)
   const body: ProxyErrorResponse['body'] = {
     error: {
       // Never the echoed body: a provider's `metadata.raw` is its own request,
       // and production answered one rejected call with 2 MB of it.
-      //
-      // A 401 is the deployment's provider key being rejected, not the caller's
-      // (it is relayed as a 502, see relayStatusForProviderError), so the
-      // provider's "invalid api key" text names a credential the caller never
-      // sent and would read as its own key having been revoked.
       message: truncateMessage(
-        upstreamStatus === 401
-          ? 'Upstream provider rejected the credentials used for this request.'
+        credentialRejected
+          ? providerCredentialRejectionMessage(provider, upstreamStatus)
           : detail || `Upstream provider rejected the request (${upstreamStatus}).`,
       ),
       type,
-      code: 'proxy_error',
+      code: credentialRejected ? PROVIDER_CREDENTIAL_ERROR_CODE : 'proxy_error',
       ...(provider ? { provider } : {}),
     },
   }
@@ -8086,6 +8148,9 @@ export function aiProxyRoutes() {
           const errorText = await response.text()
           logUpstreamError('OpenAI', response.status, resolvedModel, errorText)
           capture?.recordResponse({ status: response.status, body: { error: errorText }, format: 'json', errorType: 'upstream_error' })
+          if (isProviderCredentialRejection(response.status)) {
+            return c.json(providerCredentialRejectionBody('openai', response.status), relayStatusForProviderError(response.status) as any)
+          }
           return c.json(
             { type: 'error', error: { type: 'api_error', message: `OpenAI error (${response.status}): ${errorText}` } },
             relayStatusForProviderError(response.status) as any
@@ -8228,6 +8293,16 @@ export function aiProxyRoutes() {
           const errorBody = await response.text()
           logUpstreamError('Anthropic', response.status, parsed.model, errorBody)
           capture?.recordResponse({ status: response.status, body: { error: errorBody }, format: 'json', errorType: 'upstream_error' })
+          // A rejected credential is answered in OUR words, never the
+          // provider's: `invalid x-api-key` names a key the caller never sent
+          // and reaches a signed-in person as "your session has expired"
+          // (SHO-742 §C).
+          if (isProviderCredentialRejection(response.status)) {
+            return new Response(JSON.stringify(providerCredentialRejectionBody('anthropic', response.status)), {
+              status: relayStatusForProviderError(response.status),
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
           return new Response(errorBody, {
             status: relayStatusForProviderError(response.status),
             headers: { 'Content-Type': response.headers.get('Content-Type') || 'application/json' },
@@ -8347,6 +8422,14 @@ export function aiProxyRoutes() {
             const errorBody = await response.text()
             logUpstreamError('Anthropic', response.status, parsed.model, errorBody)
             capture?.recordResponse({ status: response.status, body: { error: errorBody }, format: 'json', errorType: 'upstream_error' })
+            // Same rule as the non-streaming branch: a refused credential is
+            // ours to explain, not the provider's to mislabel (SHO-742 §C).
+            if (isProviderCredentialRejection(response.status)) {
+              return new Response(JSON.stringify(providerCredentialRejectionBody('anthropic', response.status)), {
+                status: relayStatusForProviderError(response.status),
+                headers: { 'Content-Type': 'application/json' },
+              })
+            }
             return new Response(errorBody, {
               status: relayStatusForProviderError(response.status),
               headers: { 'Content-Type': response.headers.get('Content-Type') || 'application/json' },

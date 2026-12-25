@@ -103,6 +103,60 @@ describe('isChatUnauthorizedError', () => {
   })
 })
 
+/**
+ * SHO-742 §C. A provider 401 is the deployment's key being rejected, not the
+ * caller's session. The API answers it as a 502 `provider_credential_rejected`;
+ * nothing on this side may turn that into "your session has expired".
+ */
+describe('provider credential rejection', () => {
+  const providerEnvelope = JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'provider_credential_rejected',
+      code: 'provider_credential_rejected',
+      provider: 'anthropic',
+      providerName: 'Anthropic',
+      message:
+        'Anthropic rejected the API key this deployment uses (upstream 401). ' +
+        'Your session is fine — a Shogo admin has to replace that provider key.',
+    },
+  })
+
+  it('is not read as an expired session, even if a hop kept the 401 status', () => {
+    expect(isChatUnauthorizedError(new Error(providerEnvelope))).toBe(false)
+    expect(isChatUnauthorizedError(providerEnvelope)).toBe(false)
+    expect(isChatUnauthorizedError({ status: 502, message: providerEnvelope })).toBe(false)
+    // The code outranks the status: signing in again cannot replace our key.
+    expect(isChatUnauthorizedError({ status: 401, message: providerEnvelope })).toBe(false)
+    expect(isChatUnauthorizedError({ code: 'provider_credential_rejected' })).toBe(false)
+  })
+
+  it('renders a message that names the provider and says the session is fine', () => {
+    const rendered = formatErrorMessage(providerEnvelope)
+    expect(rendered).toBe(
+      'Anthropic rejected the API key Shogo uses for this model. ' +
+        'Your session is fine — a Shogo admin has to replace that provider key.',
+    )
+    expect(rendered).not.toBe(CHAT_SESSION_EXPIRED_MESSAGE)
+    expect(rendered).not.toContain('session has expired')
+  })
+
+  it('falls back to the server message when the envelope names no provider', () => {
+    const unnamed = JSON.stringify({
+      type: 'error',
+      error: { code: 'provider_credential_rejected', message: 'The model provider rejected the API key this deployment uses (upstream 401).' },
+    })
+    expect(formatErrorMessage(unnamed)).toBe(
+      'The model provider rejected the API key this deployment uses (upstream 401).',
+    )
+  })
+
+  it('still reads the API own refusal as a refused session', () => {
+    expect(isChatUnauthorizedError(new Error(API_401_BODY))).toBe(true)
+    expect(formatErrorMessage(API_401_BODY)).toBe(CHAT_SESSION_EXPIRED_MESSAGE)
+  })
+})
+
 describe('session-refused copy', () => {
   it('maps the API code to the message the panel shows', () => {
     expect(ERROR_CODE_MESSAGES.unauthorized).toBe(CHAT_SESSION_EXPIRED_MESSAGE)

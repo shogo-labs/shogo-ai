@@ -7,8 +7,11 @@
 //
 //   * `environment:` — the cluster could not carry the load. A node is out of
 //     disk, the warm pool has no Ready ksvc, the api 5xxs, or a request times
-//     out. This is a PLATFORM defect: the run has to say so out loud instead of
-//     turning "green after a retry" into the accepted steady state.
+//     out. Since SHO-742 it also covers the two faults no capacity check could
+//     see: a native provider refusing the key this deployment configured, and
+//     the api service account no longer being allowed to delete PVCs. This is a
+//     PLATFORM defect: the run has to say so out loud instead of turning "green
+//     after a retry" into the accepted steady state.
 //   * `product:` — the specs failed with an assertion, i.e. the deployed code
 //     is wrong and a human needs to look at the diff.
 //
@@ -25,6 +28,26 @@ export interface FailedSpec {
 }
 
 /**
+ * One native provider's credential liveness, as the api reported it to the
+ * probe. A configured key the provider refuses is a PLATFORM fault: no spec,
+ * retry or diff can fix it, and nothing in the capacity checks above can see
+ * it (SHO-742 §A).
+ */
+export interface ProviderProbe {
+  provider: string
+  /** False when this deployment has no key for the provider — not a fault. */
+  configured: boolean
+  /** False when the provider has no cheap liveness endpoint we can call. */
+  checked: boolean
+  /** True when the provider accepted the configured key. */
+  ok: boolean
+  /** Upstream HTTP status, when the provider answered at all. */
+  status?: number
+  /** Why the check could not decide (unreachable, timeout). */
+  reason?: string
+}
+
+/**
  * The capacity assertions the preflight / post-run probes make on the target
  * cluster. `false` means the cluster was already unhealthy at that moment.
  */
@@ -37,6 +60,14 @@ export interface CapacityProbe {
   studioRevisionReason?: string
   healthOk: boolean
   healthReason?: string
+  /**
+   * Credential liveness per native provider (SHO-742 §A). Absent when the probe
+   * could not ask — absent is "unknown", never "healthy".
+   */
+  providers?: ProviderProbe[]
+  /** `false` when the api service account may not delete PVCs on teardown. */
+  pvcDeleteOk?: boolean
+  pvcDeleteReason?: string
 }
 
 /**
@@ -100,6 +131,20 @@ export function isEnvironmentFailure(message: string): boolean {
   return ENVIRONMENT_PATTERNS.some((re) => re.test(message))
 }
 
+/**
+ * The two statuses that mean the provider refused OUR credential or OUR access
+ * rather than the caller's request: the deployment's key is dead (401) or the
+ * account may not use that model/endpoint (403). Both are unfixable from a
+ * diff, so they attribute the run to the platform.
+ *
+ * Deliberately narrow: a 429 (throttled) or a 5xx from a one-shot liveness call
+ * is transient provider weather the retry layers already absorb, and widening
+ * this to "any provider hiccup" is how a real product red gets excused.
+ */
+export function isProviderCredentialRejection(probe: ProviderProbe): boolean {
+  return probe.configured && probe.checked && !probe.ok && (probe.status === 401 || probe.status === 403)
+}
+
 function breaches(probe: CapacityProbe | undefined): string[] {
   if (!probe) return []
   const out: string[] = []
@@ -107,6 +152,14 @@ function breaches(probe: CapacityProbe | undefined): string[] {
   if (!probe.warmPoolOk) out.push(probe.warmPoolReason || 'warm pool not ready')
   if (!probe.studioRevisionOk) out.push(probe.studioRevisionReason || 'studio spans more than one Ready revision')
   if (!probe.healthOk) out.push(probe.healthReason || 'api health check not 200')
+  for (const provider of probe.providers ?? []) {
+    if (isProviderCredentialRejection(provider)) {
+      out.push(`${provider.provider} rejected the configured API key (upstream ${provider.status})`)
+    }
+  }
+  if (probe.pvcDeleteOk === false) {
+    out.push(probe.pvcDeleteReason || 'the api service account cannot delete persistentvolumeclaims')
+  }
   return out
 }
 
@@ -132,8 +185,11 @@ export function classifyE2eRun(input: ClassifyInput): ClassifyResult {
 
   if (beforeBreaches.length > 0 || afterBreaches.length > 0) {
     const reasons: string[] = []
-    if (beforeBreaches.length > 0) reasons.push(`started on a degraded cluster: ${beforeBreaches.join('; ')}`)
-    if (afterBreaches.length > 0) reasons.push(`cluster degraded during the run: ${afterBreaches.join('; ')}`)
+    // "platform", not "cluster": since SHO-742 the breaches include a dead
+    // provider credential and a missing substrate permission, and an annotation
+    // that blames the cluster for those sends readers to the wrong system.
+    if (beforeBreaches.length > 0) reasons.push(`started on a degraded platform: ${beforeBreaches.join('; ')}`)
+    if (afterBreaches.length > 0) reasons.push(`the platform degraded during the run: ${afterBreaches.join('; ')}`)
     return {
       kind: 'environment',
       annotation: `environment: ${reasons[0]}`,
