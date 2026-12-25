@@ -1,6 +1,6 @@
 # Buddy assets
 
-The 12 rendered Shogo buddies live in `apps/mobile/assets/buddy/<preset>/`:
+The 13 rendered Shogo buddies live in `apps/mobile/assets/buddy/<preset>/`:
 
 | File | What it is |
 |---|---|
@@ -11,8 +11,8 @@ The 12 rendered Shogo buddies live in `apps/mobile/assets/buddy/<preset>/`:
 `lib/buddy-assets.ts` maps them to `require()`s, because Metro needs a literal
 path per file. `lib/__tests__/buddy-assets.test.ts` fails if a preset × anim is
 missing, if the map and the folder disagree, if the main buddy (`classic`, 1080 px)
-passes **14 MB** (it is about 11 MB) or the other 11 presets pass **65 MB** together
-(about 25 MB).
+passes **14 MB** (it is about 11 MB) or the other presets pass **65 MB** together
+(they measure 65 MiB against the 65 MiB ceiling — tilak was exported at 9 fps to fit).
 
 Only `classic` is exported at 1080 px (SHO-646): it is the buddy the app and shogo.ai
 show large, so it is upscaled 4× with Real-ESRGAN and keyed at the 2080 px crop. The
@@ -40,6 +40,12 @@ python3 apps/mobile/scripts/buddy-assets/stills.py apps/mobile/assets/buddy   # 
 
 One clip takes 1–2 minutes (GPU upscale, then keying at 768 px) and four run at
 once, so a cold export is about an hour on an M5 Max. Re-running skips presets that already exist.
+
+`SR` and `CROP` can both be overridden. `SR` is only there to invent detail the 360p
+source clips do not have; a clip rendered at 720p needs neither the upscale nor the
+360p crop box, so export it with `SR= CROP="--crop 360 1120 1040"` (the same framing
+doubled, since the crop is in source pixels and scales with `SR`). `tilak` was made that
+way: Wan 2.7 at 720×1280, 5 s, start and end frame both the padded still.
 
 ### Clean edges
 

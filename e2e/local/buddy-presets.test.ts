@@ -10,8 +10,8 @@
  *    authors must put zero loop files (`idle.webp`, `busy.webp`, …) on the page.
  *    This is the AC-4 gate: the buddy used to be a canvas per row, and the
  *    replacement must not become a dozen animated WebPs per row.
- *  - **The customiser is a 12-preset picker that persists.** An agent's
- *    profile ("Customize look") offers the 12 presets, picking one saves
+ *  - **The customiser is a 13-preset picker that persists.** An agent's
+ *    profile ("Customize look") offers the 13 presets, picking one saves
  *    `{ preset }` on the agent, a reload comes back on the same buddy, and the
  *    channel's rows then wear that preset's head crop (AC-7, AC-2).
  *
@@ -129,7 +129,7 @@ test.describe("the buddy is the rendered 3D set", () => {
     expect(loops, `loops painted in a channel: ${loops.join(", ")}`).toEqual([])
   })
 
-  test("the customiser picks one of the 12 presets, saves it, and every render site follows", async () => {
+  test("the customiser picks one of the 13 presets, saves it, and every render site follows", async () => {
     const agentKey = `p:${projectIds[0]}`
     await page.goto(`/agents/${encodeURIComponent(agentKey)}`)
     await page.getByRole("button", { name: "Customize look" }).click({ timeout: 30_000 })
@@ -190,6 +190,77 @@ test.describe("the buddy is the rendered 3D set", () => {
     const all = await imageSources(page, "body")
     const loops = all.filter((src) => LOOP_FILES.some((file) => src.includes(`/${file}`)))
     expect(loops, `loops painted in a channel: ${loops.join(", ")}`).toEqual([])
+  })
+
+  /**
+   * SHO-739: the newest preset is the one whose assets and picker row are new, and
+   * the generic case above deliberately picks "whichever preset is not current" —
+   * so nothing pinned `tilak` end to end. This does: its tile saves the id
+   * server-side, a reload comes back on it, and the channel row wears its head crop
+   * while still painting no loop.
+   */
+  test("the newest preset, tilak, saves for an agent and follows through to the channel", async () => {
+    const preset = "tilak"
+    const label = BUDDY_PRESET_LABELS[preset]
+    const agentKey = `p:${projectIds[projectIds.length - 1]}`
+    await page.goto(`/agents/${encodeURIComponent(agentKey)}`)
+    await page.getByRole("button", { name: "Customize look" }).click({ timeout: 30_000 })
+
+    // Picking the preset it is already on saves nothing, so move it off first.
+    const current = await page.getByLabel("Buddies").locator("[aria-selected='true']").getAttribute("aria-label")
+    if (current === label) {
+      await page.getByRole("button", { name: BUDDY_PRESET_LABELS.classic, exact: true }).click()
+      await expect
+        .poll(
+          async () => {
+            const res = await api(page, "GET", `/api/workspaces/${workspaceId}/mentionables`)
+            const agent = (res.json?.agents ?? []).find((row: any) => row.key === agentKey)
+            return agent?.buddyLook?.preset ?? null
+          },
+          { timeout: 15_000 },
+        )
+        .toBe("classic")
+    }
+
+    await page.getByRole("button", { name: label, exact: true }).click()
+
+    // Stored as the preset id server-side, not only in the app cache.
+    await expect
+      .poll(
+        async () => {
+          const res = await api(page, "GET", `/api/workspaces/${workspaceId}/mentionables`)
+          const agent = (res.json?.agents ?? []).find((row: any) => row.key === agentKey)
+          return agent?.buddyLook?.preset ?? null
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(preset)
+
+    // A reload reads it back from the agent's card, and the selected tile plays
+    // tilak's own idle loop rather than a neighbour's.
+    await page.reload()
+    await page.getByRole("button", { name: "Customize look" }).click({ timeout: 30_000 })
+    await expect
+      .poll(async () => (await imageSources(page, "[aria-label='Buddies'] [aria-selected='true']")).join(","), {
+        timeout: 30_000,
+      })
+      .toContain(`${preset}/idle.webp`)
+
+    // And the channel's row wears tilak's head crop, still without animating.
+    await page.goto(`/c/${channelId}`)
+    await expect
+      .poll(
+        async () =>
+          (await imageSources(page, '[data-testid="buddy-avatar"]')).filter((src) => src.includes(`${preset}/avatar.webp`))
+            .length,
+        { timeout: 30_000 },
+      )
+      .toBeGreaterThan(0)
+    const all = await imageSources(page, "body")
+    expect(
+      all.filter((src) => LOOP_FILES.some((file) => src.includes(`/${file}`))),
+      `loops painted in a channel: ${all.join(", ")}`,
+    ).toEqual([])
   })
 
   test("the header buddy is decorative, never a control inside the profile button", async () => {

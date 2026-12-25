@@ -16,7 +16,7 @@ os.chdir(ROOT)
 CLIPS = "source-clips" if os.path.isdir("source-clips") else "clips"
 
 PRESETS = ["classic", "kitty", "fox", "cool", "bunny", "dragon",
-           "wizard", "dapper", "party", "snow-day", "dj", "visor-bot"]
+           "wizard", "dapper", "party", "snow-day", "dj", "visor-bot", "tilak"]
 ANIMS = ["idle", "busy", "needs-you", "celebrate", "uh-oh", "surprised", "love", "sleeping"]
 COVERS = {
     "idle": "idle, wink", "busy": "working, thinking", "needs-you": "approval, question",
@@ -101,7 +101,7 @@ def build_preview():
         "".join(f'<figure><img src="animations/{p}/{a}.gif" width=128 height=128 loading=lazy>'
                 f'<figcaption>{a}</figcaption></figure>' for a in ANIMS) + "</div></section>"
         for p in PRESETS)
-    html = f"""<!doctype html><meta charset=utf-8><title>Shogo buddy — 12 presets x 8 animations</title>
+    html = f"""<!doctype html><meta charset=utf-8><title>Shogo buddy — 13 presets x 8 animations</title>
 <style>
  body{{margin:0;font:13px/1.4 system-ui,sans-serif;background:#e9e8e6;color:#1c1c1e}}
  header{{position:sticky;top:0;background:#fff;border-bottom:1px solid #d6d3d1;padding:12px 20px;z-index:2}}
@@ -114,7 +114,7 @@ def build_preview():
  body.dark{{background:#18181b;color:#eee}} body.dark figure{{background:#232326;border-color:#3f3f46}}
  body.dark header{{background:#111;border-color:#3f3f46;color:#eee}} body.dark h2{{color:#ccc}}
 </style>
-<header><h1>Shogo buddy — 12 presets × 8 consolidated animations</h1>
+<header><h1>Shogo buddy — 13 presets × 8 consolidated animations</h1>
 <p>256×256 GIFs at 12 fps on the default studio backdrop. <button onclick="document.body.classList.toggle('dark')">toggle page theme</button></p></header>
 {rows}"""
     open("preview.html", "w").write(html)

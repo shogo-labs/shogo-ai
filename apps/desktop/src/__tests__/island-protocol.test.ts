@@ -7,6 +7,7 @@ import {
   BUDDY_FACE_IDS,
   BUDDY_PRESET_LOOKS,
   BUDDY_TOPPER_IDS,
+  normalizeBuddyLook,
   presetIdForLook,
 } from '../../../../packages/shared-app/src/buddy-look'
 import { BUDDY_PRESET_IDS } from '../../../../packages/shared-app/src/buddy-assets'
@@ -180,6 +181,18 @@ describe('parseIslandSnapshot', () => {
     expect(parseIslandSnapshot({ sessions: [], buddyPreset: 'terminal' }).buddyPreset).toBeUndefined()
     expect(parseIslandSnapshot({ sessions: [], buddyPreset: { preset: 'terminal' } }).buddyPreset).toBeUndefined()
     expect(parseIslandSnapshot({ sessions: [], buddyPreset: 7 }).buddyPreset).toBeUndefined()
+  })
+
+  test('a preset from a newer build is dropped here, and the island then draws classic', () => {
+    // The other direction of the version skew: a window that knows a preset this
+    // build does not. The snapshot parse drops the id, and the renderer's
+    // `normalizeBuddyLook` turns that gap into classic instead of nothing.
+    const parsed = parseIslandSnapshot({ sessions: [], buddyPreset: { preset: 'namam' } })
+    expect(parsed.buddyPreset).toBeUndefined()
+    expect(normalizeBuddyLook(parsed.buddyPreset)).toBe('classic')
+    // `tilak` is the newest id, and both spellings of it survive.
+    expect(parseIslandSnapshot({ sessions: [], buddyPreset: { preset: 'tilak' } }).buddyPreset).toBe('tilak')
+    expect(parseIslandSnapshot({ sessions: [], buddyPreset: 'tilak' }).buddyPreset).toBe('tilak')
   })
 
   test('maps the old accessory payload from a window that has not updated', () => {

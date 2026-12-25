@@ -4,7 +4,7 @@
 #   ./export.sh <source-clips dir> [assets/buddy dir]
 #
 # <source-clips dir> is the `source-clips/` folder of `shogo-buddy-complete.zip`
-# (12 presets x 8 clips). It is not in this repo: the package is 213 MB and only
+# (13 presets x 8 clips). It is not in this repo: the package is 213 MB and only
 # the derived WebPs are committed. Ask Shogo for the zip if you need to re-export.
 #
 # Output per preset, in the app's asset folder:
@@ -13,7 +13,7 @@
 #   <preset>/avatar.webp   256 px head crop, for list avatars
 #
 # By default only the main buddy (`classic`) is exported (SHO-646): it is the one the
-# app and shogo.ai show large. The other 11 presets ship a 512 px export (SIZE=512), so the
+# app and shogo.ai show large. The other 12 presets ship a 512 px export (SIZE=512), so the
 # 150 px picker stage on shogo.ai is still sharp at 3x; PRESETS="classic fox ..." picks which
 # presets to (re-)export.
 #
@@ -25,7 +25,9 @@
 #     (default 4) run at once: the 8 classic clips take about 10 min on an M5 Max.
 #   * The clips are 360p, so every frame is upscaled 4x with Real-ESRGAN first (SR=path to
 #     realesrgan-ncnn-vulkan, from the v0.2.5.0 release of xinntao/Real-ESRGAN, models/ next to
-#     it). Without it the set is a 360p blur at 2x screens. The GPU pass is ~40 s a clip.
+#     it). Without it the set is a 360p blur at 2x screens. The GPU pass is ~40 s a clip. SR may
+#     stay empty only when the source clip is already at least SIZE wide (a 720p render); anything
+#     narrower without it is refused below rather than shipped blurry.
 #   * A clip whose .webp already exists is skipped: export into an empty folder, or
 #     delete the preset's folder first.
 set -euo pipefail
@@ -33,11 +35,13 @@ set -euo pipefail
 SRC=${1:?usage: export.sh <source-clips dir> [assets/buddy dir]}
 OUT=${2:-"$(cd "$(dirname "$0")/../.." && pwd)/assets/buddy"}
 JOBS=${JOBS:-4}
-SR=${SR:?set SR=<path to realesrgan-ncnn-vulkan> (see the notes above)}
+SR=${SR:-}
 SIZE=${SIZE:-1080}
 # presets to export; the others in OUT are left as they are
 PRESETS=${PRESETS-classic}
 QUALITY=${QUALITY:-82}
+# frames per second kept from the source clip; the package's clips are cut for 12
+FPS=${FPS:-12}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 for bin in python3 ffmpeg; do
@@ -48,7 +52,18 @@ python3 -c 'import numpy, scipy, PIL' 2>/dev/null || {
   exit 1
 }
 
-CROP="--crop 180 560 520"
+CROP=${CROP:-"--crop 180 560 520"}
+
+# An empty SR means "no upscale", which is only honest when the source already meets SIZE.
+if [ -z "$SR" ]; then
+  probe=$(find "$SRC" -name '*.mp4' -print -quit)
+  width=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of default=nw=1:nk=1 "$probe" 2>/dev/null || echo 0)
+  if [ "${width:-0}" -lt "$SIZE" ]; then
+    echo "SR is empty but $probe is ${width:-unknown} px wide (SIZE=$SIZE): pass SR=<realesrgan-ncnn-vulkan> or a SIZE the clip already meets" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$OUT"
 
 export_anim() {
@@ -58,7 +73,7 @@ export_anim() {
   [ -s "$OUT/$preset/$anim.webp" ] && return 0
   mkdir -p "$OUT/$preset"
   if ! python3 "$HERE/clip2gif.py" "$clip" "$OUT/$preset" "$anim" $CROP --lossy 0 \
-      --sr "$SR" --size "$SIZE" --quality "$QUALITY" --webp-only >/dev/null; then
+      --sr "$SR" --size "$SIZE" --quality "$QUALITY" --fps "$FPS" --webp-only >/dev/null; then
     echo "FAIL $preset/$anim" >&2
     return 1
   fi

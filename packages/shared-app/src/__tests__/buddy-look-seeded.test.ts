@@ -9,6 +9,7 @@ import {
   DEFAULT_BUDDY_LOOK,
   DEFAULT_BUDDY_PRESET,
   legacyLookForPreset,
+  normalizeBuddyLook,
   parseBuddyLook,
   presetIdForLook,
   resolveAgentLook,
@@ -23,8 +24,19 @@ describe('presetIdForLook', () => {
     for (const entry of BUDDY_PRESET_LOOKS) expect(presetIdForLook(entry.look)).toBe(entry.preset)
   })
 
-  test('keeps the 12 kept presets exactly as they were', () => {
+  test('keeps the 13 kept presets exactly as they were', () => {
     for (const id of BUDDY_PRESET_IDS) expect(presetIdForLook({ preset: id })).toBe(id)
+  })
+
+  test('a preset id this build has never heard of falls back to classic', () => {
+    // What an app built before `tilak` existed does with a saved `{ preset: 'tilak' }`:
+    // it has no render for the id, so it must draw classic rather than nothing.
+    expect(presetIdForLook({ preset: 'not-a-preset' })).toBe('classic')
+    expect(normalizeBuddyLook('not-a-preset')).toBe('classic')
+    expect(normalizeBuddyLook(undefined)).toBe('classic')
+    // And the tilak itself is expressible only as a preset: the legacy accessory
+    // vocabulary has no row for it, so an old customiser gets the default look.
+    expect(legacyLookForPreset('tilak')).toEqual(DEFAULT_BUDDY_LOOK)
   })
 
   test('maps the three dropped screen-face presets', () => {

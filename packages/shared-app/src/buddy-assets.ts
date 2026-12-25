@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Shogo Technologies, Inc.
 //
-// The rendered 3D buddy set: 12 presets, 8 loops each. This module is the one
+// The rendered 3D buddy set: 13 presets, 8 loops each. This module is the one
 // place that knows which loop a state or emote plays, and which small mark the
 // app draws on top of it, so the API, the app and the desktop island agree
 // without shipping the images themselves.
 
-/** The 12 rendered presets, in the order the package ships them. */
+/** The 13 rendered presets, in the order the package ships them. */
 export const BUDDY_PRESET_IDS = [
   'classic',
   'kitty',
@@ -20,6 +20,7 @@ export const BUDDY_PRESET_IDS = [
   'snow-day',
   'dj',
   'visor-bot',
+  'tilak',
 ] as const
 
 export type BuddyPresetId = (typeof BUDDY_PRESET_IDS)[number]
@@ -146,6 +147,7 @@ export const BUDDY_PRESET_LABELS: Record<BuddyPresetId, string> = {
   'snow-day': 'Snow day',
   dj: 'DJ',
   'visor-bot': 'Visor bot',
+  tilak: 'Tilak',
 }
 
 /** Human label for the loop preview row. */

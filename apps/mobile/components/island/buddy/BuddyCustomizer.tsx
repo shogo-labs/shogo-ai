@@ -89,7 +89,7 @@ function LoopPreview({ preset, size }: { preset: BuddyPresetId; size: number }) 
 }
 
 /**
- * Pick a Shogo: the 12 rendered presets, with a live preview and a row showing
+ * Pick a Shogo: the 13 rendered presets, with a live preview and a row showing
  * every loop. Holds no state; the caller owns and saves the choice.
  */
 export function BuddyCustomizer({ look, onChange, state = "idle", previewSize = 120, layout = "full" }: BuddyCustomizerProps) {
