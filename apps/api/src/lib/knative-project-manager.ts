@@ -178,6 +178,43 @@ export function isK8sNotFound(err: any): boolean {
 }
 
 /**
+ * Delete a legacy PVC a teardown no longer needs.
+ *
+ * These PVCs predate the emptyDir + S3 layout, so "not found" is the normal
+ * case. A 403 is different: the api service account does not hold
+ * `delete persistentvolumeclaims` in the workspaces namespace, which is the
+ * state SHO-742 §B found staging in. It used to throw, so a teardown that had
+ * already deleted the ksvc and cleared the DB mapping still surfaced as
+ * `[substrate] knative destroy … failed: HTTP-Code: 403 …` — a line that reads
+ * like a product error and buries the real fact, that the object was left
+ * behind. Record that once, naming the object, and let the teardown finish.
+ *
+ * The permission is deliberately NOT granted: the api only ever deletes PVCs it
+ * stopped creating, and handing the app tier `delete` on every project's volume
+ * would be a data-loss footgun for a cleanup of legacy leftovers.
+ */
+export async function deleteLegacyPvcBestEffort(
+  coreApi: { deleteNamespacedPersistentVolumeClaim(args: { name: string; namespace: string }): Promise<unknown> },
+  namespace: string,
+  name: string,
+): Promise<void> {
+  try {
+    await coreApi.deleteNamespacedPersistentVolumeClaim({ name, namespace })
+  } catch (err: any) {
+    if (isK8sNotFound(err)) return
+    if (k8sErrorStatusCode(err) === 403) {
+      console.warn(
+        `[KnativeProjectManager] Left legacy PVC ${name} in ${namespace} behind: ` +
+          'the api service account may not delete persistentvolumeclaims (403). ' +
+          'The rest of the teardown completed.',
+      )
+      return
+    }
+    throw err
+  }
+}
+
+/**
  * Perform a JSON Merge Patch (RFC 7386) on a Knative Service.
  * The @kubernetes/client-node library defaults to JSON Patch (RFC 6902, array
  * of operations) for PATCH calls, but we need Merge Patch (plain object).
@@ -997,28 +1034,10 @@ export class KnativeProjectManager {
 
     // Note: Both project code and postgres now use emptyDir + S3 sync/backup
     // Cleanup legacy PVCs if they exist from older deployments
-    try {
-      await coreApi.deleteNamespacedPersistentVolumeClaim({
-        name: `pvc-project-${projectId}`,
-        namespace: this.namespace,
-      })
-      console.log(`[KnativeProjectManager] Deleted legacy PVC: pvc-project-${projectId}`)
-    } catch (error: any) {
-      // Ignore not found - expected for new projects using emptyDir
-      if (!isK8sNotFound(error)) throw error
-    }
+    await deleteLegacyPvcBestEffort(coreApi, this.namespace, `pvc-project-${projectId}`)
 
     // Cleanup legacy PostgreSQL PVC if exists from older deployments
-    try {
-      await coreApi.deleteNamespacedPersistentVolumeClaim({
-        name: `pvc-postgres-${projectId}`,
-        namespace: this.namespace,
-      })
-      console.log(`[KnativeProjectManager] Deleted legacy PVC: pvc-postgres-${projectId}`)
-    } catch (error: any) {
-      // Ignore not found - expected for new projects using emptyDir + S3 backup
-      if (!isK8sNotFound(error)) throw error
-    }
+    await deleteLegacyPvcBestEffort(coreApi, this.namespace, `pvc-postgres-${projectId}`)
   }
 
   /**
@@ -2761,16 +2780,7 @@ export class KnativeProjectManager {
     }
 
     // Clean up legacy PVC from older deployments that used postgres sidecar
-    try {
-      const coreApi = getCoreApi()
-      await coreApi.deleteNamespacedPersistentVolumeClaim({
-        name: `pvc-postgres-${projectId}`,
-        namespace: this.namespace,
-      })
-      console.log(`[KnativeProjectManager] Deleted legacy PVC pvc-postgres-${projectId}`)
-    } catch (err: any) {
-      if (!isK8sNotFound(err)) throw err
-    }
+    await deleteLegacyPvcBestEffort(getCoreApi(), this.namespace, `pvc-postgres-${projectId}`)
   }
 }
 

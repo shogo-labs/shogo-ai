@@ -105,6 +105,81 @@ describe('tripo key precedence', () => {
   })
 })
 
+describe('probeNativeProviderCredentials (SHO-742 §A)', () => {
+  const origFetch = globalThis.fetch
+  let calls: Array<{ url: string; headers: Record<string, string> }> = []
+  let answers: Array<{ status: number } | Error> = []
+
+  beforeEach(() => {
+    calls = []
+    answers = []
+    ;(globalThis as any).fetch = (async (url: any, init?: any) => {
+      calls.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> })
+      const next = answers.shift()
+      if (next instanceof Error) throw next
+      const status = next?.status ?? 200
+      return { ok: status >= 200 && status < 300, status, text: async () => '' } as any
+    }) as any
+  })
+
+  afterEach(() => {
+    ;(globalThis as any).fetch = origFetch
+  })
+
+  test('reports a rejected key with the upstream status and never the key itself', async () => {
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-dead'
+    await svc.invalidateProviderCredentials()
+    answers = [{ status: 401 }]
+
+    const [result] = await svc.probeNativeProviderCredentials({ providers: ['anthropic'] })
+
+    expect(result).toMatchObject({ provider: 'anthropic', configured: true, checked: true, ok: false, status: 401 })
+    expect(JSON.stringify(result)).not.toContain('sk-ant-dead')
+    // Resolved through the same accessor the proxy uses, so the probe can never
+    // test a different key from the one real traffic sends.
+    expect(calls[0]!.headers['x-api-key']).toBe('sk-ant-dead')
+    expect(calls[0]!.url).toBe('https://api.anthropic.com/v1/models')
+    delete process.env.ANTHROPIC_API_KEY
+  })
+
+  test('reports an accepted key as ok', async () => {
+    process.env.OPENAI_API_KEY = 'sk-openai-good'
+    await svc.invalidateProviderCredentials()
+    answers = [{ status: 200 }]
+
+    const [result] = await svc.probeNativeProviderCredentials({ providers: ['openai'] })
+
+    expect(result).toMatchObject({ provider: 'openai', configured: true, checked: true, ok: true, status: 200 })
+    delete process.env.OPENAI_API_KEY
+  })
+
+  test('an unconfigured provider is not a fault, and one with no cheap check is not checked', async () => {
+    delete process.env.GOOGLE_API_KEY
+    process.env.TRIPO_API_KEY = 'tsk_live'
+    await svc.invalidateProviderCredentials()
+
+    const results = await svc.probeNativeProviderCredentials({ providers: ['google', 'tripo'] })
+
+    expect(results[0]).toMatchObject({ provider: 'google', configured: false, checked: false, ok: false })
+    // Tripo has no read-only auth endpoint: "cannot tell" must not read as "dead".
+    expect(results[1]).toMatchObject({ provider: 'tripo', configured: true, checked: false, ok: true })
+    expect(calls).toHaveLength(0)
+    delete process.env.TRIPO_API_KEY
+  })
+
+  test('a network failure is recorded as unchecked-liveness, not as a rejected key', async () => {
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-good'
+    await svc.invalidateProviderCredentials()
+    answers = [new Error('fetch failed')]
+
+    const [result] = await svc.probeNativeProviderCredentials({ providers: ['anthropic'] })
+
+    expect(result).toMatchObject({ provider: 'anthropic', checked: true, ok: false, reason: 'unreachable' })
+    expect(result.status).toBeUndefined()
+    delete process.env.ANTHROPIC_API_KEY
+  })
+})
+
 describe('tripo key info', () => {
   test('reports source db with a mask that does not leak the plaintext', async () => {
     await svc.setNativeProviderKey('tripo', TRIPO_PLAINTEXT, 'admin-1')

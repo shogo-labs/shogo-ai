@@ -7,10 +7,12 @@ import { join } from 'path'
 import {
   type CapacityProbe,
   type FailedSpec,
+  type ProviderProbe,
   classifyE2eRun,
   collectFailedSpecs,
   degradedRetryNote,
   isEnvironmentFailure,
+  isPlatformClassification,
 } from '../lib/e2e-classification'
 import { readProbe, readReport } from '../e2e-classify'
 
@@ -34,6 +36,18 @@ describe('isEnvironmentFailure', () => {
     expect(isEnvironmentFailure('net::ERR_CONNECTION_RESET at https://studio.staging.shogo.ai')).toBe(true)
     expect(isEnvironmentFailure('api responded 502 Bad Gateway')).toBe(true)
     expect(isEnvironmentFailure('Test timeout of 120000ms exceeded.')).toBe(true)
+  })
+
+  // The dominant staging shape (6 of 8 failures on run 51739289748) is an action
+  // timeout, not a test-level one. It has to read as the environment or AC1's
+  // "sign-up timeouts plus a dead provider ⇒ environment" cannot hold.
+  it('treats Playwright action and poll timeouts as the environment', () => {
+    expect(
+      isEnvironmentFailure(
+        "locator.click: Timeout 15000ms exceeded.\nwaiting for getByRole('tab', { name: 'Sign Up' })",
+      ),
+    ).toBe(true)
+    expect(isEnvironmentFailure('Timeout 300000ms exceeded while waiting on the predicate')).toBe(true)
   })
 
   it('treats a broken browser image on the runner as the environment', () => {
@@ -69,7 +83,7 @@ describe('classifyE2eRun', () => {
       after: healthy,
     })
     expect(result.kind).toBe('environment')
-    expect(result.annotation).toBe('environment: started on a degraded cluster: node 10.0.24.140 at 74% nodefs')
+    expect(result.annotation).toBe('environment: started on a degraded platform: node 10.0.24.140 at 74% nodefs')
   })
 
   // The guard has teeth: the same failure set flips to `product:` the moment the
@@ -93,7 +107,7 @@ describe('classifyE2eRun', () => {
       after: { ...healthy, warmPoolOk: false, warmPoolReason: '3 warm-pool ksvcs but 0 Ready' },
     })
     expect(result.kind).toBe('environment')
-    expect(result.annotation).toBe('environment: cluster degraded during the run: 3 warm-pool ksvcs but 0 Ready')
+    expect(result.annotation).toBe('environment: the platform degraded during the run: 3 warm-pool ksvcs but 0 Ready')
   })
 
   it('records both probe breaches when the cluster was bad throughout', () => {
@@ -104,8 +118,8 @@ describe('classifyE2eRun', () => {
     })
     expect(result.kind).toBe('environment')
     expect(result.reasons).toHaveLength(2)
-    expect(result.reasons[0]).toContain('started on a degraded cluster')
-    expect(result.reasons[1]).toContain('cluster degraded during the run')
+    expect(result.reasons[0]).toContain('started on a degraded platform')
+    expect(result.reasons[1]).toContain('the platform degraded during the run')
   })
 
   it('blames the environment for all-timeout failures on a verified-healthy cluster', () => {
@@ -156,6 +170,134 @@ describe('classifyE2eRun', () => {
     })
     expect(result.kind).toBe('environment')
     expect(result.annotation).toContain('node b at 88% nodefs')
+  })
+})
+
+// SHO-742 §A. Three days of release gate were lost to a dead staging provider
+// key and an RBAC gap that this classifier could not see: it only knew about
+// cluster capacity, so both read as `product:` — "main is broken" — and no
+// platform issue was ever filed.
+describe('classifyE2eRun — faults no capacity check can see', () => {
+  /** The failure shapes run 51739289748 actually produced. */
+  const signUpTimeout: FailedSpec = {
+    file: 'staging/agent-localhost-publish.test.ts',
+    title: 'publishes and serves the app',
+    message:
+      "locator.click: Timeout 15000ms exceeded.\nwaiting for getByRole('tab', { name: 'Sign Up' })\n" +
+      'Call log:\n  - waiting for getByRole(\'tab\', { name: \'Sign Up\' })',
+  }
+  const agentTurnTimeout: FailedSpec = {
+    file: 'staging/chat-long-turn.test.ts',
+    title: 'streams a long turn',
+    message: 'TimeoutError: waitForAgentResponse: timed out after 240000ms',
+  }
+  const deadAnthropic: ProviderProbe = { provider: 'anthropic', configured: true, checked: true, ok: false, status: 401 }
+  const deadOpenAI: ProviderProbe = { provider: 'openai', configured: true, checked: true, ok: false, status: 401 }
+  const liveAnthropic: ProviderProbe = { provider: 'anthropic', configured: true, checked: true, ok: true, status: 200 }
+  const liveOpenAI: ProviderProbe = { provider: 'openai', configured: true, checked: true, ok: true, status: 200 }
+  const unconfigured: ProviderProbe = { provider: 'google', configured: false, checked: false, ok: false }
+  const unchecked: ProviderProbe = { provider: 'tripo', configured: true, checked: false, ok: true }
+
+  it('calls a run environment when the provider key this deployment uses is dead', () => {
+    const result = classifyE2eRun({
+      failures: [signUpTimeout, agentTurnTimeout],
+      before: { ...healthy, providers: [deadAnthropic, liveOpenAI, unconfigured] },
+      after: { ...healthy, providers: [deadAnthropic, liveOpenAI, unconfigured] },
+    })
+    expect(result.kind).toBe('environment')
+    // The annotation has to name the provider: "environment:" alone sent three
+    // days of readers looking at the cluster.
+    expect(result.annotation).toContain('anthropic')
+    expect(result.annotation).toContain('401')
+    expect(isPlatformClassification(result.kind)).toBe(true)
+  })
+
+  it('calls a run environment when the api may not delete PVCs', () => {
+    const result = classifyE2eRun({
+      failures: [signUpTimeout],
+      before: { ...healthy, pvcDeleteOk: false, pvcDeleteReason: 'api-service-account may not delete persistentvolumeclaims in shogo-staging-workspaces' },
+      after: healthy,
+    })
+    expect(result.kind).toBe('environment')
+    expect(result.annotation).toContain('persistentvolumeclaims')
+    expect(isPlatformClassification(result.kind)).toBe(true)
+  })
+
+  // The blind spot must not swallow a real product red: with every provider
+  // accepted and the PVC rule allowed, an assertion is still `product:`.
+  it('keeps an assertion red as product when both new signals are healthy', () => {
+    const result = classifyE2eRun({
+      failures: [assertion],
+      before: { ...healthy, providers: [liveAnthropic, liveOpenAI, unconfigured], pvcDeleteOk: true },
+      after: { ...healthy, providers: [liveAnthropic, liveOpenAI, unconfigured], pvcDeleteOk: true },
+    })
+    expect(result.kind).toBe('product')
+    expect(result.annotation).toBe('product: 1 spec')
+    expect(isPlatformClassification(result.kind)).toBe(false)
+  })
+
+  // QA round 1 on SHO-742. These two signals are AMBIENT: `pvcDeleteOk` is false
+  // on staging forever (§B deliberately never grants the permission) and the dead
+  // provider key is not this PR's to rotate. If either decided `kind` alone, every
+  // red critical run on staging would be filed as a platform issue and the failing
+  // spec would not even be listed — the mirror image of the bug this card fixes.
+  it('keeps an assertion red as product while the PVC rule is still forbidden', () => {
+    const pvc = {
+      ...healthy,
+      providers: [liveAnthropic],
+      pvcDeleteOk: false,
+      pvcDeleteReason: 'api-service-account may not delete persistentvolumeclaims in shogo-staging-workspaces',
+    }
+    const result = classifyE2eRun({ failures: [assertion], before: pvc, after: pvc })
+    expect(result.kind).toBe('product')
+    expect(result.annotation).toBe('product: 1 spec')
+    expect(result.productSpecs).toEqual(['staging/chat.test.ts › creates a project'])
+    expect(isPlatformClassification(result.kind)).toBe(false)
+  })
+
+  it('keeps an assertion red as product while a provider key is dead', () => {
+    const probe = { ...healthy, providers: [deadAnthropic], pvcDeleteOk: false }
+    const result = classifyE2eRun({ failures: [assertion], before: probe, after: probe })
+    expect(result.kind).toBe('product')
+    expect(result.productSpecs).toHaveLength(1)
+    // Recorded, not used as the verdict: the summary still says the platform is
+    // degraded, so nobody reads this as "the cluster is fine".
+    expect(result.reasons.join('\n')).toContain('anthropic')
+  })
+
+  // The overlap the plan asked for: an ambient fault explains a red whose
+  // failures have the shape that fault produces.
+  it('calls a mixed report environment when a timeout overlaps the PVC signal', () => {
+    const pvc = { ...healthy, pvcDeleteOk: false, pvcDeleteReason: 'api-service-account may not delete persistentvolumeclaims' }
+    const result = classifyE2eRun({ failures: [timeout, assertion], before: pvc, after: pvc })
+    expect(result.kind).toBe('environment')
+    expect(result.annotation).toContain('persistentvolumeclaims')
+    expect(isPlatformClassification(result.kind)).toBe(true)
+    // An environment run lists no product specs, so the assertion that came
+    // along for the ride has to be named in the reasons or it disappears.
+    expect(result.reasons.join('\n')).toContain('staging/chat.test.ts › creates a project')
+  })
+
+  it('reports the same dead key once when both probes saw it', () => {
+    const probe = { ...healthy, providers: [deadAnthropic] }
+    const result = classifyE2eRun({ failures: [timeout], before: probe, after: probe })
+    expect(result.kind).toBe('environment')
+    expect(result.annotation.match(/anthropic/g) ?? []).toHaveLength(1)
+    expect(result.reasons.join('\n').match(/rejected the configured API key/g) ?? []).toHaveLength(1)
+  })
+
+  it('does not blame an unconfigured, unchecked or transiently throttled provider', () => {
+    const throttled: ProviderProbe = { provider: 'anthropic', configured: true, checked: true, ok: false, status: 429 }
+    const unreachable: ProviderProbe = { provider: 'openai', configured: true, checked: true, ok: false, reason: 'unreachable' }
+    const probe = { ...healthy, providers: [unconfigured, unchecked, throttled, unreachable], pvcDeleteOk: true }
+    expect(classifyE2eRun({ failures: [assertion], before: probe, after: probe }).kind).toBe('product')
+  })
+
+  it('treats a probe that could not ask as unknown, never as healthy', () => {
+    // No `providers` / `pvcDeleteOk` keys at all: the run is still attributed on
+    // what was measured, and nothing is invented.
+    const result = classifyE2eRun({ failures: [assertion], before: healthy, after: healthy })
+    expect(result.kind).toBe('product')
   })
 })
 
@@ -241,6 +383,32 @@ describe('probe + report IO', () => {
     const broken = join(dir, 'broken.json')
     writeFileSync(broken, '{not json')
     expect(readProbe(broken)).toBeUndefined()
+  })
+
+  it('carries the provider and PVC signals through from the probe file', () => {
+    const path = join(dir, 'probe-with-signals.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        diskOk: true,
+        providers: [{ provider: 'anthropic', configured: true, checked: true, ok: false, status: 401 }],
+        pvcDeleteOk: false,
+        pvcDeleteReason: 'api-service-account may not delete persistentvolumeclaims',
+      }),
+    )
+    const probe = readProbe(path)
+    expect(probe?.providers?.[0]).toMatchObject({ provider: 'anthropic', ok: false, status: 401 })
+    expect(probe?.pvcDeleteOk).toBe(false)
+    // And they are what explains the run, not decoration on the file: a timeout
+    // (the shape a dead key and a leaked PVC produce) is attributed to them…
+    expect(
+      classifyE2eRun({ failures: [{ file: 'f', title: 't', message: 'TimeoutError: waitForAgentResponse: timed out' }], before: probe })
+        .kind,
+    ).toBe('environment')
+    // …while an assertion alone stays the product's (QA round 1 on SHO-742).
+    expect(
+      classifyE2eRun({ failures: [{ file: 'f', title: 't', message: 'expect(1).toBe(2)' }], before: probe }).kind,
+    ).toBe('product')
   })
 
   it('reads a report file and tolerates a missing one', () => {

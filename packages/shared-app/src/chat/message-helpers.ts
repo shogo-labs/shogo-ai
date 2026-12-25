@@ -89,6 +89,12 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
   // restore actually ran.
   unauthorized:
     'Your session has expired. Sign in again to continue — we kept your message.',
+  // The deployment's own provider key was rejected (SHO-742 §C). The person is
+  // signed in and their message is fine — signing in again fixes nothing, so the
+  // copy must not read like an expiry. `{providerName}` is filled from the error
+  // envelope; when the server did not name one, its own message is shown.
+  provider_credential_rejected:
+    '{providerName} rejected the API key Shogo uses for this model. Your session is fine — a Shogo admin has to replace that provider key.',
   internal_error: 'Something went wrong on our end. Please try again.',
   shutting_down: 'A server update is in progress. Please retry in a few seconds.',
   // The API could not reach this chat's own runtime and refused to answer from a
@@ -291,6 +297,22 @@ function errorEnvelope(text: string): { code?: string; message?: string } | null
 const RUNTIME_REFUSAL_CODES = new Set(['runtime_misrouted', 'auth_mismatch'])
 
 /**
+ * Codes that are about a credential — just not the caller's. The deployment's
+ * own provider key was rejected (SHO-742 §C), which the API answers as a 502
+ * `provider_credential_rejected`. Should any hop keep the provider's 401 status
+ * alongside that code, the code has to win: "your session has expired" sends a
+ * signed-in person to a sign-in that fixes nothing.
+ */
+const NOT_A_SESSION_CODES = new Set(['provider_credential_rejected'])
+
+function isNotASessionCode(code: unknown): boolean {
+  return (
+    typeof code === 'string' &&
+    (RUNTIME_REFUSAL_CODES.has(code) || NOT_A_SESSION_CODES.has(code))
+  )
+}
+
+/**
  * True when a chat request was refused because the caller has no valid
  * session — the API's `401 {"error":{"code":"unauthorized",…}}`.
  *
@@ -303,12 +325,13 @@ const RUNTIME_REFUSAL_CODES = new Set(['runtime_misrouted', 'auth_mismatch'])
  */
 export function isChatUnauthorizedError(err: unknown): boolean {
   if (!err) return false
-  // A relayed runtime refusal outranks the status: the 401 an older runtime
-  // answers a foreign workspace token with is a routing fault, not a session.
+  // A relayed runtime refusal, or a provider credential rejection, outranks the
+  // status: a 401 an older runtime answers a foreign workspace token with is a
+  // routing fault, and a provider 401 is our key, not the caller's session.
   const relayed = errorEnvelope(thrownText(err).trim())?.code
-  if (relayed && RUNTIME_REFUSAL_CODES.has(relayed)) return false
+  if (isNotASessionCode(relayed)) return false
   const thrownCode = (err as { code?: unknown })?.code
-  if (typeof thrownCode === 'string' && RUNTIME_REFUSAL_CODES.has(thrownCode)) return false
+  if (isNotASessionCode(thrownCode)) return false
   if (thrownStatus(err) === 401) return true
   const code = (err as { code?: unknown })?.code
   if (code === UNAUTHORIZED_ERROR_CODE) return true
