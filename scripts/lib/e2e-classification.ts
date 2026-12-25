@@ -12,6 +12,14 @@
 //     the api service account no longer being allowed to delete PVCs. This is a
 //     PLATFORM defect: the run has to say so out loud instead of turning "green
 //     after a retry" into the accepted steady state.
+//
+// Those last two are AMBIENT: they are true of every run on that deployment
+// until someone changes the platform, so they never decide a classification on
+// their own. They explain a red only when at least one failure has the shape
+// that fault actually produces (a timeout, a dropped socket, a 5xx). Otherwise a
+// staging that is permanently missing PVC delete would make `product:`
+// unreachable and file every real assertion as a platform issue — the mirror
+// image of the bug this card fixes (QA round 1).
 //   * `product:` — the specs failed with an assertion, i.e. the deployed code
 //     is wrong and a human needs to look at the diff.
 //
@@ -105,8 +113,16 @@ export interface ClassifyResult {
 const ENVIRONMENT_PATTERNS: RegExp[] = [
   // Playwright's own timeouts, including the `waitForAgentResponse` helper that
   // wraps an agent turn: a saturated api simply never answers in time.
+  //
+  // The generic form matters as much as the specific ones: the dominant staging
+  // shape (6 of the 8 failures on run 51739289748) is an ACTION timeout —
+  // `locator.click: Timeout 15000ms exceeded` on the sign-up tab that renders in
+  // 2–3 s from a clean browser — and matching only "Test timeout of …" left that
+  // shape reading as an assertion, which is part of why those runs said
+  // `product:` (SHO-742). Anything that says a wait EXCEEDED its budget is a
+  // timeout; a bare duration ("stayed hidden for 500ms") is not.
+  /(?:Test )?timeout(?: of)? \d+\s*ms exceeded/i,
   /TimeoutError/i,
-  /Test timeout of \d+\s*ms exceeded/i,
   /waitForAgentResponse/i,
   /waiting for (?:locator|selector|function)/i,
   // Connection-level aborts — the browser or the runner never reached the api.
@@ -145,6 +161,10 @@ export function isProviderCredentialRejection(probe: ProviderProbe): boolean {
   return probe.configured && probe.checked && !probe.ok && (probe.status === 401 || probe.status === 403)
 }
 
+/**
+ * A measurement of the cluster AT THAT MOMENT. Enough on its own: a node out of
+ * disk or an api answering 503 explains any failure shape, assertion included.
+ */
 function breaches(probe: CapacityProbe | undefined): string[] {
   if (!probe) return []
   const out: string[] = []
@@ -152,6 +172,20 @@ function breaches(probe: CapacityProbe | undefined): string[] {
   if (!probe.warmPoolOk) out.push(probe.warmPoolReason || 'warm pool not ready')
   if (!probe.studioRevisionOk) out.push(probe.studioRevisionReason || 'studio spans more than one Ready revision')
   if (!probe.healthOk) out.push(probe.healthReason || 'api health check not 200')
+  return out
+}
+
+/**
+ * Ambient faults: true of every run on this deployment until someone changes
+ * the platform, which is why they must never decide a classification on their
+ * own. `product:` has to stay reachable while staging is missing PVC delete —
+ * §B deliberately never grants that permission, so `pvcDeleteOk` is `false` on
+ * staging forever — and while a provider key is dead, which no diff can fix.
+ * See `classifyE2eRun` for the overlap rule that lets them explain a red.
+ */
+function platformSignals(probe: CapacityProbe | undefined): string[] {
+  if (!probe) return []
+  const out: string[] = []
   for (const provider of probe.providers ?? []) {
     if (isProviderCredentialRejection(provider)) {
       out.push(`${provider.provider} rejected the configured API key (upstream ${provider.status})`)
@@ -167,9 +201,11 @@ function breaches(probe: CapacityProbe | undefined): string[] {
  * Decide whether a run's red is the platform or the product.
  *
  * Cluster evidence wins over the shape of the error messages: if a probe
- * caught a breach, the run is `environment:` no matter what the specs said.
- * Only when the cluster was verifiably fine do we trust the messages to
- * separate "everything timed out" from "three specs asserted the wrong value".
+ * caught a capacity breach, the run is `environment:` no matter what the specs
+ * said. An ambient platform signal (a dead provider key, a missing PVC-delete
+ * rule) is weaker than that: it only explains a red whose failures have the
+ * shape that fault produces, so a real assertion is never excused by a
+ * deployment that is permanently degraded in some unrelated way.
  */
 export function classifyE2eRun(input: ClassifyInput): ClassifyResult {
   const { failures, before, after, outcome } = input
@@ -198,18 +234,48 @@ export function classifyE2eRun(input: ClassifyInput): ClassifyResult {
     }
   }
 
+  // Deduplicated across the two probes: the same dead key is reported by both,
+  // and saying it twice reads like two faults.
+  const signals = [...new Set([...platformSignals(before), ...platformSignals(after)])]
+
   // A measured breach is worth more than "we could not read the report", so this
   // sits after the probe check: red, nothing parseable, cluster verifiably fine.
   if (failures.length === 0) {
     return {
       kind: 'unknown',
       annotation: `unknown: ${outcome ?? 'failure'} with no parseable report`,
-      reasons: ['the Playwright report was missing, unreadable, or listed no specs'],
+      reasons: [
+        'the Playwright report was missing, unreadable, or listed no specs',
+        ...(signals.length > 0 ? [`the platform also reports: ${signals.join('; ')}`] : []),
+      ],
       productSpecs: [],
     }
   }
 
   const environmentShaped = failures.filter((f) => isEnvironmentFailure(f.message))
+  const asserted = failures.filter((f) => !isEnvironmentFailure(f.message))
+
+  // The overlap rule: an ambient fault explains this red only if at least one
+  // failure is the shape that fault produces. Without this, `product:` becomes
+  // unreachable on any deployment with a permanent platform fault (QA round 1).
+  if (environmentShaped.length > 0 && signals.length > 0) {
+    return {
+      kind: 'environment',
+      annotation: `environment: ${signals[0]} — ${environmentShaped.length}/${failures.length} failures environment-shaped`,
+      reasons: [
+        `the platform is degraded: ${signals.join('; ')}`,
+        `${environmentShaped.length}/${failures.length} failures were the shape that fault produces`,
+        // Named, not hidden: an environment run lists no product specs, so
+        // without this line an assertion that came along for the ride vanishes
+        // from the summary.
+        ...(asserted.length > 0
+          ? [`also asserted (listed, not attributed): ${asserted.map((f) => `${f.file} › ${f.title}`).join(', ')}`]
+          : []),
+      ],
+      productSpecs: [],
+    }
+  }
+
   if (environmentShaped.length === failures.length) {
     const timeouts = environmentShaped.filter((f) => /timeout/i.test(f.message)).length
     // "timeout" only when every failure was one; anything else (5xx, a broken
@@ -228,7 +294,14 @@ export function classifyE2eRun(input: ClassifyInput): ClassifyResult {
   return {
     kind: 'product',
     annotation: `product: ${failures.length} spec${failures.length === 1 ? '' : 's'}`,
-    reasons: [`${failures.length - environmentShaped.length}/${failures.length} failures were assertions`],
+    reasons: [
+      `${asserted.length}/${failures.length} failures were assertions`,
+      // Recorded so the platform fault is not invisible, but it does not
+      // explain an assertion: a spec that read the wrong value is the diff.
+      ...(signals.length > 0
+        ? [`note: the platform also reports ${signals.join('; ')} — recorded, but it does not explain an assertion`]
+        : []),
+    ],
     productSpecs,
   }
 }

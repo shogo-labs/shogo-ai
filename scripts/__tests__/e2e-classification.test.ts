@@ -38,6 +38,18 @@ describe('isEnvironmentFailure', () => {
     expect(isEnvironmentFailure('Test timeout of 120000ms exceeded.')).toBe(true)
   })
 
+  // The dominant staging shape (6 of 8 failures on run 51739289748) is an action
+  // timeout, not a test-level one. It has to read as the environment or AC1's
+  // "sign-up timeouts plus a dead provider ⇒ environment" cannot hold.
+  it('treats Playwright action and poll timeouts as the environment', () => {
+    expect(
+      isEnvironmentFailure(
+        "locator.click: Timeout 15000ms exceeded.\nwaiting for getByRole('tab', { name: 'Sign Up' })",
+      ),
+    ).toBe(true)
+    expect(isEnvironmentFailure('Timeout 300000ms exceeded while waiting on the predicate')).toBe(true)
+  })
+
   it('treats a broken browser image on the runner as the environment', () => {
     expect(isEnvironmentFailure("browserType.launch: Executable doesn't exist at /ms-playwright/chromium-1140/chrome-linux/chrome")).toBe(true)
     expect(isEnvironmentFailure('Host system is missing dependencies to run browsers.')).toBe(true)
@@ -224,9 +236,54 @@ describe('classifyE2eRun — faults no capacity check can see', () => {
     expect(isPlatformClassification(result.kind)).toBe(false)
   })
 
-  it('flips that same report to environment once a provider key dies', () => {
-    const probe = { ...healthy, providers: [liveAnthropic, deadOpenAI], pvcDeleteOk: true }
-    expect(classifyE2eRun({ failures: [assertion], before: probe, after: probe }).kind).toBe('environment')
+  // QA round 1 on SHO-742. These two signals are AMBIENT: `pvcDeleteOk` is false
+  // on staging forever (§B deliberately never grants the permission) and the dead
+  // provider key is not this PR's to rotate. If either decided `kind` alone, every
+  // red critical run on staging would be filed as a platform issue and the failing
+  // spec would not even be listed — the mirror image of the bug this card fixes.
+  it('keeps an assertion red as product while the PVC rule is still forbidden', () => {
+    const pvc = {
+      ...healthy,
+      providers: [liveAnthropic],
+      pvcDeleteOk: false,
+      pvcDeleteReason: 'api-service-account may not delete persistentvolumeclaims in shogo-staging-workspaces',
+    }
+    const result = classifyE2eRun({ failures: [assertion], before: pvc, after: pvc })
+    expect(result.kind).toBe('product')
+    expect(result.annotation).toBe('product: 1 spec')
+    expect(result.productSpecs).toEqual(['staging/chat.test.ts › creates a project'])
+    expect(isPlatformClassification(result.kind)).toBe(false)
+  })
+
+  it('keeps an assertion red as product while a provider key is dead', () => {
+    const probe = { ...healthy, providers: [deadAnthropic], pvcDeleteOk: false }
+    const result = classifyE2eRun({ failures: [assertion], before: probe, after: probe })
+    expect(result.kind).toBe('product')
+    expect(result.productSpecs).toHaveLength(1)
+    // Recorded, not used as the verdict: the summary still says the platform is
+    // degraded, so nobody reads this as "the cluster is fine".
+    expect(result.reasons.join('\n')).toContain('anthropic')
+  })
+
+  // The overlap the plan asked for: an ambient fault explains a red whose
+  // failures have the shape that fault produces.
+  it('calls a mixed report environment when a timeout overlaps the PVC signal', () => {
+    const pvc = { ...healthy, pvcDeleteOk: false, pvcDeleteReason: 'api-service-account may not delete persistentvolumeclaims' }
+    const result = classifyE2eRun({ failures: [timeout, assertion], before: pvc, after: pvc })
+    expect(result.kind).toBe('environment')
+    expect(result.annotation).toContain('persistentvolumeclaims')
+    expect(isPlatformClassification(result.kind)).toBe(true)
+    // An environment run lists no product specs, so the assertion that came
+    // along for the ride has to be named in the reasons or it disappears.
+    expect(result.reasons.join('\n')).toContain('staging/chat.test.ts › creates a project')
+  })
+
+  it('reports the same dead key once when both probes saw it', () => {
+    const probe = { ...healthy, providers: [deadAnthropic] }
+    const result = classifyE2eRun({ failures: [timeout], before: probe, after: probe })
+    expect(result.kind).toBe('environment')
+    expect(result.annotation.match(/anthropic/g) ?? []).toHaveLength(1)
+    expect(result.reasons.join('\n').match(/rejected the configured API key/g) ?? []).toHaveLength(1)
   })
 
   it('does not blame an unconfigured, unchecked or transiently throttled provider', () => {
@@ -342,10 +399,16 @@ describe('probe + report IO', () => {
     const probe = readProbe(path)
     expect(probe?.providers?.[0]).toMatchObject({ provider: 'anthropic', ok: false, status: 401 })
     expect(probe?.pvcDeleteOk).toBe(false)
-    // And they are what classifies the run, not decoration on the file.
+    // And they are what explains the run, not decoration on the file: a timeout
+    // (the shape a dead key and a leaked PVC produce) is attributed to them…
+    expect(
+      classifyE2eRun({ failures: [{ file: 'f', title: 't', message: 'TimeoutError: waitForAgentResponse: timed out' }], before: probe })
+        .kind,
+    ).toBe('environment')
+    // …while an assertion alone stays the product's (QA round 1 on SHO-742).
     expect(
       classifyE2eRun({ failures: [{ file: 'f', title: 't', message: 'expect(1).toBe(2)' }], before: probe }).kind,
-    ).toBe('environment')
+    ).toBe('product')
   })
 
   it('reads a report file and tolerates a missing one', () => {
