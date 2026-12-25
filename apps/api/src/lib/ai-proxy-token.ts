@@ -23,6 +23,7 @@
  */
 
 import { SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID } from './system-proxy-ids'
+import { verificationSecrets } from './signing-secret-rotation'
 
 // =============================================================================
 // Configuration
@@ -84,11 +85,13 @@ export function claimsSystemScope(payload: { projectId?: unknown; workspaceId?: 
  * server tokens without touching any pod's token.
  */
 async function getSystemSigningKey(): Promise<string> {
-  const explicit = process.env.AI_PROXY_SYSTEM_SECRET
-  if (explicit) return explicit
+  return process.env.AI_PROXY_SYSTEM_SECRET || systemSigningKeyFrom(getProxySecret())
+}
+
+async function systemSigningKeyFrom(proxySecret: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(getProxySecret()),
+    new TextEncoder().encode(proxySecret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
@@ -103,6 +106,13 @@ async function getSystemSigningKey(): Promise<string> {
 
 async function signingSecretFor(payload: { projectId?: unknown; workspaceId?: unknown }): Promise<string> {
   return claimsSystemScope(payload) ? getSystemSigningKey() : getProxySecret()
+}
+
+/** Keys a token with these claims may carry: the signing key, then any from before a rotation. */
+async function verificationSecretsFor(payload: { projectId?: unknown; workspaceId?: unknown }): Promise<string[]> {
+  if (!claimsSystemScope(payload)) return verificationSecrets(getProxySecret())
+  if (process.env.AI_PROXY_SYSTEM_SECRET) return [process.env.AI_PROXY_SYSTEM_SECRET]
+  return Promise.all(verificationSecrets(getProxySecret()).map(systemSigningKeyFrom))
 }
 
 // =============================================================================
@@ -249,29 +259,26 @@ export async function verifyProxyToken(token: string): Promise<ProxyTokenPayload
     // checked; nothing else trusts them until it passes.
     const claimed = JSON.parse(base64urlDecode(encodedPayload)) as Record<string, unknown>
     if (!claimed || typeof claimed !== 'object') return null
-    const secret = await signingSecretFor(claimed)
-
-    // Verify signature
-    const key = await crypto.subtle.importKey(
-      'raw',
-      new TextEncoder().encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify']
-    )
-
     const signatureStr = base64urlDecode(encodedSignature)
     const signatureBytes = new Uint8Array(signatureStr.length)
     for (let i = 0; i < signatureStr.length; i++) {
       signatureBytes[i] = signatureStr.charCodeAt(i)
     }
 
-    const valid = await crypto.subtle.verify(
-      'HMAC',
-      key,
-      signatureBytes,
-      new TextEncoder().encode(signingInput)
-    )
+    let valid = false
+    for (const secret of await verificationSecretsFor(claimed)) {
+      const key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(secret),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['verify']
+      )
+      if (await crypto.subtle.verify('HMAC', key, signatureBytes, new TextEncoder().encode(signingInput))) {
+        valid = true
+        break
+      }
+    }
 
     if (!valid) {
       console.log('[AI Proxy Token] Invalid signature')

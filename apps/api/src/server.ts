@@ -301,6 +301,7 @@ import {
 } from './middleware/api-auth-gate'
 import { homeRegionWriteProxy } from './middleware/home-region-router'
 import { tracingMiddleware } from './middleware/tracing'
+import { authCookieRotation } from './middleware/auth-cookie-rotation'
 import { rateLimiter } from './middleware/rate-limit'
 
 const LOCAL_MODE = process.env.SHOGO_LOCAL_MODE === 'true'
@@ -728,6 +729,10 @@ app.post('/api/agent/chat', handleShogoIdeAgentChat)
 
 // OpenTelemetry tracing — must be first middleware so all requests get spans
 app.use('*', tracingMiddleware)
+
+// Before anything reads the session, so a cookie signed with a previous
+// BETTER_AUTH_SECRET still signs its owner in mid-rotation.
+app.use('*', authCookieRotation('shogo'))
 
 // Canvas HTML is loaded in an iframe from a different port — strip framing
 // restrictions. Registered before secureHeaders so it wraps it and can remove

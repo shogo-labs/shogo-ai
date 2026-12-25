@@ -129,7 +129,7 @@ jobs:
         run: bun test ./.github/scripts/check-terraform-plan-protected.test.ts
 
       - name: Install OCI CLI
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       # Cross-region node-pool boot-volume parity guard (2026-06-02 EU
       # incident): EU bootstrapped at 100 GB while US ran 200 GB, and the oke

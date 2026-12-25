@@ -288,9 +288,11 @@ export async function buildProjectEnv(
   // radius — are documented in apps/api/src/lib/runtime-token.md. Any
   // change to how this env is derived or injected should be reviewed
   // against that doc first.
-  const { deriveRuntimeToken, deriveWebhookToken } = await import('../runtime-token')
+  const { deriveRuntimeToken, deriveWebhookToken, previousWebhookTokens } = await import('../runtime-token')
   env.RUNTIME_AUTH_SECRET = deriveRuntimeToken(projectId)
   env.WEBHOOK_TOKEN = deriveWebhookToken(projectId)
+  const webhookTokenPrevious = previousWebhookTokens(projectId)
+  if (webhookTokenPrevious) env.WEBHOOK_TOKEN_PREVIOUS = webhookTokenPrevious
 
   // INVERSION, not a replacement: the API authenticates *to* this pod with the
   // workspace token (`deriveProjectRuntimeToken` → `wrt_v1_<workspaceId>_…`, see

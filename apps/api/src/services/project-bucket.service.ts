@@ -64,6 +64,7 @@ import { prisma } from '../lib/prisma'
 import { getS3Client, getS3PublicClient } from '../lib/s3'
 import { getFrontendUrl } from '../lib/cloud-urls'
 import { mimeTypeForFile } from '../lib/local-file-mime'
+import { verificationSecrets } from '../lib/signing-secret-rotation'
 import { INSTANCE_SIZES, type InstanceSizeName } from '../config/instance-sizes'
 import { STORAGE_USD_PER_GB_MONTH, storageBillingMode, storageDailyUsd } from '../config/storage-pricing'
 import { checkUsageBalance, type UsageBlockReason } from './billing.service'
@@ -778,13 +779,15 @@ export function verifyBucketObjectToken(
   if (!expPart || !mac) return false
   const exp = Number(expPart)
   if (!Number.isFinite(exp) || exp <= nowMs) return false
-  const expected = Buffer.from(
-    createHmac('sha256', bucketSigningSecret())
-      .update(`bucket:${projectId}:${visibility}:${key}:${exp}`)
-      .digest('hex'),
-  )
   const actual = Buffer.from(mac)
-  return actual.length === expected.length && timingSafeEqual(actual, expected)
+  return verificationSecrets(bucketSigningSecret()).some((secret) => {
+    const expected = Buffer.from(
+      createHmac('sha256', secret)
+        .update(`bucket:${projectId}:${visibility}:${key}:${exp}`)
+        .digest('hex'),
+    )
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  })
 }
 
 // ---------------------------------------------------------------------------

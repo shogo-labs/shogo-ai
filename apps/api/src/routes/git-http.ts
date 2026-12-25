@@ -38,6 +38,7 @@ import { authorizeProject } from '../middleware/auth'
 import type { Permission } from '@shogo/authz'
 import * as gitService from '../services/git.service'
 import { hydrateRepo } from '../services/git-repo-store'
+import { safeGitEnv } from '../lib/git-safety'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -154,7 +155,7 @@ function spawnSync(cmd: string, args: string[], cwd: string): void {
   // CGI handlers can use the async `spawn` cleanly.
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { execFileSync } = require('@shogo/shared-runtime/child-process') as typeof import('@shogo/shared-runtime/child-process')
-  execFileSync(cmd, args, { cwd, stdio: 'pipe' })
+  execFileSync(cmd, args, { cwd, env: safeGitEnv(), stdio: 'pipe' })
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +193,7 @@ async function runGitHttpBackend(c: Context, opts: {
   // so we feed it the workspaces root + a path-info that carries the
   // project id and the `.git/` suffix.
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...safeGitEnv(),
     GIT_PROJECT_ROOT: workspacesDir,
     GIT_HTTP_EXPORT_ALL: '1',
     PATH_INFO: pathInfo,

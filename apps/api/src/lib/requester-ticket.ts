@@ -13,6 +13,7 @@
  */
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { verificationSecrets } from './signing-secret-rotation'
 
 const KIND = 'requester-ticket'
 const TICKET_TTL_MS = 6 * 60 * 60 * 1000
@@ -67,8 +68,8 @@ function secret(): string {
   return value
 }
 
-function mac(encoded: string): string {
-  return createHmac('sha256', secret()).update(`${KIND}.${encoded}`).digest('base64url')
+function mac(encoded: string, key = secret()): string {
+  return createHmac('sha256', key).update(`${KIND}.${encoded}`).digest('base64url')
 }
 
 function encode(payload: RequesterTicket): string {
@@ -91,14 +92,18 @@ export function readRequesterTicket(
 ): RequesterTicket | null {
   const [encoded, given] = (ticket ?? '').trim().split('.')
   if (!encoded || !given) return null
-  let expected: Buffer
+  let keys: string[]
   try {
-    expected = Buffer.from(mac(encoded))
+    keys = verificationSecrets(secret())
   } catch {
     return null
   }
   const actual = Buffer.from(given)
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null
+  const signed = keys.some((key) => {
+    const expected = Buffer.from(mac(encoded, key))
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  })
+  if (!signed) return null
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<RequesterTicket>
     if (typeof payload?.userId !== 'string' || !payload.userId) return null

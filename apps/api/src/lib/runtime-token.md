@@ -80,9 +80,11 @@ then, keep it — the compatibility cost is ~10 lines and one branch.
 - Pods recover only after they restart (they pick up the new derived token
   via env at boot).
 
-Rotating the signing secret in production should therefore be done with the
-same playbook as agent-proxy / heartbeat-sync rotation: drain + restart
-pods, or run both secrets in parallel during the rollout window.
+To rotate without that outage, put the old value in `SIGNING_SECRET_PREVIOUS`
+(comma-separated) when you set the new one. Every verifier then accepts tokens
+signed with either (`signing-secret-rotation.ts`), and new pods also get
+`WEBHOOK_TOKEN_PREVIOUS` because they compare webhook tokens themselves. Drop
+`SIGNING_SECRET_PREVIOUS` once every pod has restarted on the new secret.
 
 ### 2. Local ↔ cloud signing-secret mismatch
 

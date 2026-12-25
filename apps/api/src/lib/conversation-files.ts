@@ -20,6 +20,7 @@ import { pipeline } from 'stream/promises'
 import { homedir } from 'os'
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getArtifactBucket, getArtifactPresignedReadUrl, getArtifactS3Client } from './s3'
+import { verificationSecrets } from './signing-secret-rotation'
 
 /**
  * One ceiling for every file a person attaches to a message — team chat and
@@ -48,15 +49,17 @@ function signingSecret(): string {
   return 'shogo-dev-only-conversation-file-secret'
 }
 
-export function signConversationFileToken(attachmentId: string): string {
-  return createHmac('sha256', signingSecret()).update(`conversation-file:${attachmentId}`).digest('hex')
+export function signConversationFileToken(attachmentId: string, secret = signingSecret()): string {
+  return createHmac('sha256', secret).update(`conversation-file:${attachmentId}`).digest('hex')
 }
 
 export function verifyConversationFileToken(attachmentId: string, token: string | undefined | null): boolean {
   if (!token) return false
-  const expected = Buffer.from(signConversationFileToken(attachmentId))
   const actual = Buffer.from(token)
-  return actual.length === expected.length && timingSafeEqual(actual, expected)
+  return verificationSecrets(signingSecret()).some((secret) => {
+    const expected = Buffer.from(signConversationFileToken(attachmentId, secret))
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  })
 }
 
 const FILE_LINK_BUCKET_MS = 24 * 60 * 60 * 1000
@@ -73,9 +76,11 @@ export function verifyAttachmentToken(attachmentId: string, token: string | unde
   if (!expPart || !mac) return false
   const exp = parseInt(expPart, 36)
   if (!Number.isFinite(exp) || exp <= nowMs) return false
-  const expected = Buffer.from(createHmac('sha256', signingSecret()).update(`conversation-file:${attachmentId}:${exp}`).digest('hex'))
   const actual = Buffer.from(mac)
-  return actual.length === expected.length && timingSafeEqual(actual, expected)
+  return verificationSecrets(signingSecret()).some((secret) => {
+    const expected = Buffer.from(createHmac('sha256', secret).update(`conversation-file:${attachmentId}:${exp}`).digest('hex'))
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  })
 }
 
 export function conversationFileUrl(attachment: { id: string }): string {

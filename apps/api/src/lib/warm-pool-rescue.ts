@@ -163,16 +163,8 @@ export async function rescueStuckPromotedPods(
           }
           const { buildProjectEnv } = await import('./runtime/build-project-env')
           const env = await buildProjectEnv(ksvc.projectId, { logPrefix: 'WarmPoolRescue' })
-          const { derivePoolBootstrapSecret, POOL_BOOTSTRAP_HEADER } = await import('./runtime-token')
-          const res = await fetch(`${ksvc.url}/pool/assign`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              [POOL_BOOTSTRAP_HEADER]: derivePoolBootstrapSecret(ksvc.serviceName),
-            },
-            body: JSON.stringify({ projectId: ksvc.projectId, env }),
-            signal: AbortSignal.timeout(assignTimeoutMs),
-          })
+          const { postPoolAssign } = await import('./pool-assign')
+          const res = await postPoolAssign(ksvc.url, ksvc.serviceName, { projectId: ksvc.projectId, env }, assignTimeoutMs)
           if (!res.ok) {
             const body = await res.text().catch(() => '<no body>')
             throw new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`)

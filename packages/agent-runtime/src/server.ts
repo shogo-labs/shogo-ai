@@ -4763,7 +4763,17 @@ function verifyWebhookAuth(c: any): boolean {
   }
   const auth = c.req.header('authorization') || ''
   const token = c.req.header('x-webhook-token') || ''
-  return auth === `Bearer ${WEBHOOK_TOKEN}` || token === WEBHOOK_TOKEN
+  return acceptedWebhookTokens().some((accepted) => auth === `Bearer ${accepted}` || token === accepted)
+}
+
+/**
+ * WEBHOOK_TOKEN plus, during a signing-secret rotation, the tokens the API
+ * minted before it (WEBHOOK_TOKEN_PREVIOUS): integrations keep the token in
+ * the webhook URL they were given.
+ */
+function acceptedWebhookTokens(): string[] {
+  const previous = (process.env.WEBHOOK_TOKEN_PREVIOUS || '').split(',').filter(Boolean)
+  return WEBHOOK_TOKEN ? [WEBHOOK_TOKEN, ...previous] : []
 }
 
 /**
@@ -4792,7 +4802,7 @@ function verifyWorkspaceMemberAuth(c: any): boolean {
   const webhook = c.req.header('x-webhook-token')
   return (
     (typeof token === 'string' && token.length > 0 && token === process.env.RUNTIME_AUTH_SECRET) ||
-    (typeof webhook === 'string' && webhook === WEBHOOK_TOKEN)
+    (typeof webhook === 'string' && acceptedWebhookTokens().includes(webhook))
   )
 }
 
