@@ -275,6 +275,67 @@ describe('MetalWarmPoolController lifecycle', () => {
     expect(destroyCalls.length).toBe(1) // reached the stale owner, not zero hosts
   })
 
+  it('reports a host that refused the destroy instead of swallowing it (SHO-743)', async () => {
+    const calls: Array<{ path: string; body: any }> = []
+    const impl = (async (url: string, init: any) => {
+      const path = new URL(url).pathname
+      calls.push({ path, body: init?.body ? JSON.parse(init.body) : undefined })
+      if (path === '/assign') return new Response(JSON.stringify({ url: 'http://10.8.0.2:8080', mode: 'assigned' }), { status: 200 })
+      if (path === '/destroy') {
+        return new Response(JSON.stringify({ ok: false, error: 'fc process stuck' }), { status: 500 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as any
+    const c = new MetalWarmPoolController(fakeEnv(), impl)
+    c.registerHost(REG)
+
+    const report = await c.destroyProject('p1')
+    expect(report.key).toBe('p1')
+    expect(report.hosts).toEqual(['dal-1'])
+    expect(report.failures).toEqual([{ hostId: 'dal-1', error: 'fc process stuck' }])
+    // It still clears routing: the key is not placed any more, and the reaper
+    // retries with the hosts it saw.
+    expect(await c.getProjectStatus('p1')).toMatchObject({ exists: false })
+  })
+
+  it('a destroy that every host confirms reports no failures', async () => {
+    const { impl } = recordingFetch()
+    const c = new MetalWarmPoolController(fakeEnv(), impl)
+    c.registerHost(REG)
+    expect(await c.destroyProject('p1')).toMatchObject({ key: 'p1', failures: [] })
+  })
+
+  it('reaches a host the caller names even when the key is not placed (SHO-743)', async () => {
+    // A workspace delete clears placement with the row, so a reap has no
+    // placement to resolve — the audit's own sighting is the way to the host.
+    const { impl, calls } = recordingFetch()
+    let clock = 1_000_000
+    const c = new MetalWarmPoolController(fakeEnv(), impl, () => clock)
+    c.registerHost(REG)
+    clock += 120_000 // dal-1 is outside the live TTL window now
+
+    const report = await c.destroyProject('ws:11111111-1111-4111-8111-111111111111', { hosts: ['dal-1'] })
+    expect(report.hosts).toEqual(['dal-1'])
+    expect(
+      calls.filter((x) => x.path === '/destroy' && x.body.projectId === 'ws:11111111-1111-4111-8111-111111111111'),
+    ).toHaveLength(1)
+  })
+
+  it('destroyWorkspace tears down the published VM of every project and the session runtime', async () => {
+    const { impl, calls } = recordingFetch()
+    const c = new MetalWarmPoolController(fakeEnv(), impl)
+    c.registerHost(REG)
+    const ws = '11111111-1111-4111-8111-111111111111'
+    const p1 = '22222222-2222-4222-8222-222222222222'
+    const p2 = '33333333-3333-4333-8333-333333333333'
+
+    const report = await c.destroyWorkspace(ws, [p1, p2])
+    expect(report.keys).toEqual([`published:${p1}`, `published:${p2}`, `ws:${ws}`])
+    expect(report.failures).toEqual([])
+    const destroyed = calls.filter((x) => x.path === '/destroy').map((x) => x.body.projectId)
+    expect(destroyed.sort()).toEqual([`published:${p1}`, `published:${p2}`, `ws:${ws}`].sort())
+  })
+
   it('listProjects aggregates assigned + suspended across hosts', async () => {
     const { impl } = recordingFetch()
     const c = new MetalWarmPoolController(fakeEnv(), impl)

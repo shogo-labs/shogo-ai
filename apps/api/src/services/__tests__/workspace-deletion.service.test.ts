@@ -59,6 +59,9 @@ function makePrisma() {
     instanceSubscription: { findFirst: async () => null, updateMany: async () => ({ count: 0 }) },
     courseEnrollment: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
     marketplaceInstall: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
+    // SHO-743: the runtime teardown walks the workspace's projects before the
+    // cascade takes them. No projects here, so nothing to destroy.
+    project: { findMany: async () => [] },
   }
 }
 

@@ -22,7 +22,10 @@ export {
   getProjectSubstrate,
   getPublishSubstrate,
   destroyProjectRuntime,
+  destroyWorkspaceRuntimes,
   resizeProjectRuntime,
   unpublishProjectEverywhere,
   type SubstrateRouterOpts,
+  type WorkspaceRuntimeTeardown,
+  type MetalWorkspaceTeardownBackend,
 } from './router'

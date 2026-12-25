@@ -102,6 +102,12 @@ const agentRetryCounter = meter.createCounter('metal.agent_restart_retry', {
 const noHostCounter = meter.createCounter('metal.no_host', {
   description: 'getMetalProjectUrl calls with no live host available (falls back to Knative)',
 })
+const destroyFailureCounter = meter.createCounter('metal.runtime.destroy_failures', {
+  description:
+    'Teardowns a host did not confirm, labelled by phase (project|published|workspace). The delete still ' +
+    'answers success, so this climbing while nothing else does is the leak SHO-743 traced: a microVM left ' +
+    'assigned to a workspace or project that no longer exists.',
+})
 const hostIdCollisionCounter = meter.createCounter('metal.host.id_collisions', {
   description:
     'Host heartbeats rejected because the hostId is already held by a DIFFERENT meshIp — two ' +
@@ -825,6 +831,25 @@ export interface StopResult {
   refused?: boolean
   /** Why the stop was refused, when `refused`. */
   reason?: string
+}
+
+/**
+ * What a teardown actually did: the hosts it reached, and the ones that still
+ * hold the runtime. `destroyProject` never throws — one delete must try every
+ * host — so this is how a caller learns the VM survived (SHO-743). Empty
+ * `failures` means every host confirmed.
+ */
+export interface DestroyReport {
+  key: string
+  hosts: string[]
+  failures: Array<{ hostId: string; error: string }>
+}
+
+/** What a whole workspace's metal teardown targeted, and what survived it. */
+export interface WorkspaceDestroyReport {
+  keys: string[]
+  hosts: string[]
+  failures: Array<{ key: string; hostId: string; error: string }>
 }
 
 /** A runtime's state on the host that holds it (the node-agent `/status` body). */
@@ -2254,20 +2279,6 @@ export class MetalWarmPoolController {
   }
 
   /**
-   * Permanently destroy a project's runtime everywhere on the fleet — the metal
-   * analog of KnativeProjectManager.deleteProject. Fans out to EVERY live host
-   * (not just the current placement): after a failover a stale local/durable
-   * snapshot can linger on another host, and a project delete must leak nothing.
-   *
-   * Crucially it ALSO targets the project's own placement host even when that
-   * host has briefly dropped out of the live TTL window (via hostForProject's
-   * stale fallback). A delete very often races exactly such a lapse — a busy box
-   * missing a heartbeat right as its project is deleted — and destroying only the
-   * *live* set there silently leaves the snapshot behind forever (observed on
-   * staging: the delete ran, but only Knative teardown fired and the metal
-   * snapshot leaked until GC). Also clears routing/placement/lease. Best-effort.
-   */
-  /**
    * Staging durability e2e only: ask the host holding `runtimeKey` to crash its
    * VM or drop its snapshot (`POST /e2e/fault`, a 404 unless the host runs
    * with METAL_E2E_FAULTS=1).
@@ -2285,26 +2296,108 @@ export class MetalWarmPoolController {
     return { status: res.status, body: await res.json().catch(() => ({})) }
   }
 
-  async destroyProject(projectId: string): Promise<void> {
+  /**
+   * Permanently destroy a project's runtime everywhere on the fleet — the metal
+   * analog of KnativeProjectManager.deleteProject. Fans out to EVERY live host
+   * (not just the current placement): after a failover a stale local/durable
+   * snapshot can linger on another host, and a project delete must leak nothing.
+   *
+   * Crucially it ALSO targets the project's own placement host even when that
+   * host has briefly dropped out of the live TTL window (via hostForProject's
+   * stale fallback). A delete very often races exactly such a lapse — a busy box
+   * missing a heartbeat right as its project is deleted — and destroying only the
+   * *live* set there silently leaves the snapshot behind forever (observed on
+   * staging: the delete ran, but only Knative teardown fired and the metal
+   * snapshot leaked until GC). Also clears routing/placement/lease.
+   *
+   * It reports what each host did (SHO-743): a host that refused or never
+   * answered still holds the VM, and swallowing that made a failed teardown
+   * indistinguishable from a successful one — the orphan reaper counted a reap
+   * that never happened and staging kept 14 runtimes no row owned. Every failure
+   * is logged and counted here; `failures` is empty only when every host
+   * confirmed.
+   */
+  async destroyProject(
+    projectId: string,
+    opts: { hosts?: string[]; phase?: 'project' | 'published' | 'workspace' } = {},
+  ): Promise<DestroyReport> {
     const targets = new Map<string, HostEntry>()
     for (const h of await this.liveHostsShared()) targets.set(h.hostId, h)
     const owner = await this.hostForProject(projectId)
     if (owner) targets.set(owner.hostId, owner)
+    // Hosts a caller already knows hold this key (the audit's own sighting), for
+    // the case where placement was cleared with the owning row — the key is then
+    // unplaced, and the live set is the only other way to reach it.
+    for (const hostId of opts.hosts ?? []) {
+      const known = this.hosts.get(hostId)
+      if (known) targets.set(hostId, known)
+    }
 
+    const failures: DestroyReport['failures'] = []
     await Promise.all(
-      [...targets.values()].map((h) =>
-        this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/destroy`, {
-          method: 'POST',
-          headers: this.agentHeaders(),
-          body: JSON.stringify({ projectId }),
-          signal: AbortSignal.timeout(ASSIGN_TIMEOUT_MS),
-        }).catch((err) => console.warn(`[MetalPool] destroy ${projectId} on ${h.hostId} failed: ${(err as any)?.message ?? err}`)),
-      ),
+      [...targets.values()].map(async (h) => {
+        try {
+          const res = await this.fetchImpl(`http://${h.meshIp}:${h.agentPort}/destroy`, {
+            method: 'POST',
+            headers: this.agentHeaders(),
+            body: JSON.stringify({ projectId }),
+            signal: AbortSignal.timeout(ASSIGN_TIMEOUT_MS),
+          })
+          if (!res.ok) {
+            const body: any = await res.json().catch(() => ({}))
+            failures.push({ hostId: h.hostId, error: body?.error ?? `host answered ${res.status}` })
+          }
+        } catch (err: any) {
+          failures.push({ hostId: h.hostId, error: err?.message ?? String(err) })
+        }
+      }),
     )
+
+    if (failures.length > 0) {
+      destroyFailureCounter.add(1, { phase: opts.phase ?? 'project' })
+      console.error(
+        `[MetalPool] destroy ${projectId} left ${failures.length}/${targets.size} host(s) holding it: ` +
+          failures.map((f) => `${f.hostId} (${f.error})`).join(', '),
+      )
+    }
+
     this.projectHost.delete(projectId)
     this.urlCache.delete(projectId)
     await this.registry.clearPlacement(projectId).catch(() => {})
     await this.registry.releaseLease(projectId, this.holderId).catch(() => {})
+    return { key: projectId, hosts: [...targets.keys()], failures }
+  }
+
+  /**
+   * Tear down every runtime a WORKSPACE holds (SHO-743): each project's
+   * published microVM and the workspace session runtime `ws:<workspaceId>`.
+   *
+   * A workspace delete cascades its project rows through Prisma, so the project
+   * delete hook — the only thing that destroys a project's metal runtime — never
+   * runs, and every VM the workspace had assigned survived its own deletion.
+   * Staging's host was carrying 14 such runtimes. The per-project dev/preview
+   * keys (`ws:proj:<id>`, bare id) are torn down by `destroyWorkspaceRuntimes`,
+   * which owns the cross-substrate fan-out.
+   */
+  async destroyWorkspace(workspaceId: string, projectIds: string[]): Promise<WorkspaceDestroyReport> {
+    const keys = [
+      ...projectIds.map((projectId) => publishedRuntimeKey(projectId)),
+      workspaceRuntimeKey(workspaceId),
+    ]
+    const failures: WorkspaceDestroyReport['failures'] = []
+    const hosts = new Set<string>()
+    // Four at a time: a 43-project workspace is 44 teardowns, each fanning out to
+    // every live host, and the host agent serialises its own work anyway.
+    for (let i = 0; i < keys.length; i += 4) {
+      const reports = await Promise.all(
+        keys.slice(i, i + 4).map((key) => this.destroyProject(key, { phase: 'workspace' })),
+      )
+      for (const r of reports) {
+        for (const h of r.hosts) hosts.add(h)
+        for (const f of r.failures) failures.push({ key: r.key, hostId: f.hostId, error: f.error })
+      }
+    }
+    return { keys, hosts: [...hosts], failures }
   }
 
   /**
@@ -2656,9 +2749,10 @@ export class MetalWarmPoolController {
    * Permanently tear down a project's published microVM fleet-wide and clear its
    * subdomain placement. Best-effort + idempotent (used on unpublish/delete).
    */
-  async destroyPublished(projectId: string, subdomain?: string): Promise<void> {
-    await this.destroyProject(publishedRuntimeKey(projectId))
+  async destroyPublished(projectId: string, subdomain?: string): Promise<DestroyReport> {
+    const report = await this.destroyProject(publishedRuntimeKey(projectId), { phase: 'published' })
     if (subdomain) await this.registry.clearPublishedPlacement(subdomain).catch(() => {})
+    return report
   }
 
   /**
@@ -2970,7 +3064,7 @@ export async function stopMetalProject(projectId: string): Promise<StopResult> {
 }
 
 /** Permanently destroy a project's metal runtime fleet-wide (substrate.destroy). */
-export async function destroyMetalProject(projectId: string): Promise<void> {
+export async function destroyMetalProject(projectId: string): Promise<DestroyReport> {
   return getMetalWarmPoolController().destroyProject(projectId)
 }
 
@@ -3002,7 +3096,7 @@ export async function getMetalPublishedStatus(projectId: string) {
 }
 
 /** Tear down a project's published microVM + subdomain placement (unpublish). */
-export async function destroyMetalPublished(projectId: string, subdomain?: string): Promise<void> {
+export async function destroyMetalPublished(projectId: string, subdomain?: string): Promise<DestroyReport> {
   return getMetalWarmPoolController().destroyPublished(projectId, subdomain)
 }
 
