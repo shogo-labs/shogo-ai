@@ -2731,6 +2731,125 @@ describe('the gate and the debit agree: an admitted call is debited (SHO-599)', 
 })
 
 // ============================================================================
+// The same agreement on the overage-blocked path (SHO-747)
+//
+// `checkUsageBalance` returns on `windowRoom >= $0.001` *before* it looks at
+// overage. The debit used to reach the overage branch first and refuse there,
+// leaving the counters untouched — so a workspace with a fraction of a cent of
+// window room and a consumed overage cap was admitted and refused on every
+// call forever (~5,500 times, ~$37 of unbilled provider spend).
+// ============================================================================
+describe('the gate and the debit agree when overage is blocked (SHO-747)', () => {
+  const call = (billedUsd = 0.02) => ({
+    workspaceId: 'w1',
+    projectId: null,
+    memberId: 'u1',
+    actionType: 'ai_proxy_completion' as const,
+    rawUsd: billedUsd,
+    billedUsd,
+  })
+
+  // Pro limits are $1.96 / 5h and $4.90 / week. Leave `room` in both windows.
+  const withRoom = (room: number) => ({
+    overageEnabled: true,
+    overageHardLimitUsd: 25,
+    overageAccumulatedUsd: 25, // the cap is consumed
+    overageBilledUsd: 25,      // and fully invoiced, so nothing is pending
+    overagePaidBlocks: 1,      // the first block was prepaid (§E)
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 1.96 - room,
+    weeklyWindowStart: now0(), weeklyUsedUsd: 4.9 - room,
+  })
+
+  it('a call admitted on $0.0015 of room is charged to the window, and the loop ends', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet(withRoom(0.0015)))
+    expect((await billing.checkUsageBalance('w1')).ok).toBe(true)
+
+    const first = await billing.consumeUsage(call())
+    expect(first.success).toBe(true)
+    expect(first.source).toBe('window')
+    // Charged in full, past the plan limit, and no `refused` row.
+    expect(usageEvents).toHaveLength(1)
+    expect(usageEvents[0]!.source).toBe('window')
+    expect(usageEvents[0]!.billedUsd).toBe(0.02)
+    const w = wallets.get('w1')!
+    expect(w.fiveHourUsedUsd).toBeCloseTo(1.9785, 10)
+    expect(w.weeklyUsedUsd).toBeCloseTo(4.9185, 10)
+    expect(w.overageAccumulatedUsd).toBe(25)
+
+    // The loop is closed: no room is left, so the gate refuses instead of
+    // admitting a call the debit would refuse again.
+    expect((await billing.checkUsageBalance('w1')).ok).toBe(false)
+  })
+
+  it('overage_payment_pending is absorbed by the window the same way', async () => {
+    setPlan('pro')
+    // Eligible account whose first block is still prepaid (§E): the debit's
+    // overage branch blocks with `overage_payment_pending` rather than accruing.
+    wallets.set('w1', freshWallet({
+      overageEnabled: true,
+      overageHardLimitUsd: 25,
+      overageAccumulatedUsd: 0,
+      overagePaidBlocks: 0,
+      fiveHourWindowStart: now0(), fiveHourUsedUsd: 1.9585, // $0.0015 of room
+      weeklyWindowStart: now0(), weeklyUsedUsd: 4.8985,
+    }))
+    expect((await billing.checkUsageBalance('w1')).ok).toBe(true)
+
+    const r = await billing.consumeUsage(call())
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('window')
+    expect(usageEvents).toHaveLength(1)
+    expect(usageEvents[0]!.source).toBe('window')
+    expect(wallets.get('w1')!.fiveHourUsedUsd).toBeCloseTo(1.9785, 10)
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+  })
+
+  it('below the gate minimum both refuse, and the provider spend is still recorded', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet(withRoom(0.0004)))
+    // The gate refuses too — this is the state where a refusal is honest.
+    expect(await billing.checkUsageBalance('w1')).toEqual({
+      ok: false,
+      reason: 'overage_cap_reached',
+    })
+
+    const r = await billing.consumeUsage(call())
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('overage_cap_reached')
+    // SHO-599's ledger rule still holds on this path.
+    expect(usageEvents).toHaveLength(1)
+    expect(usageEvents[0]!.source).toBe('refused')
+    expect(usageEvents[0]!.billedUsd).toBe(0)
+    expect(usageEvents[0]!.rawUsd).toBe(0.02)
+    expect(usageEvents[0]!.actionMetadata.refusalReason).toBe('overage_cap_reached')
+    // Nothing moved.
+    expect(wallets.get('w1')!.fiveHourUsedUsd).toBeCloseTo(1.9596, 10)
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(25)
+  })
+
+  it('overage that can carry the call still accrues to overage, not the window', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({
+      overageEnabled: true,
+      overageHardLimitUsd: 25,
+      overageAccumulatedUsd: 0,
+      overagePaidBlocks: 1,
+      fiveHourWindowStart: now0(), fiveHourUsedUsd: 1.96, // fully exhausted
+      weeklyWindowStart: now0(), weeklyUsedUsd: 4.9,
+    }))
+
+    const r = await billing.consumeUsage(call())
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('overage')
+    const w = wallets.get('w1')!
+    expect(w.overageAccumulatedUsd).toBeCloseTo(0.02, 10)
+    expect(w.fiveHourUsedUsd).toBe(1.96)
+    expect(w.weeklyUsedUsd).toBe(4.9)
+  })
+})
+
+// ============================================================================
 // Overage eligibility (SHO-694)
 //
 // One predicate decides whether a workspace may spend overage: an `active`
