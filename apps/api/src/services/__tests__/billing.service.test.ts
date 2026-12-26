@@ -2668,6 +2668,33 @@ describe('a refused debit still records the provider spend (SHO-599)', () => {
       prismaApi.usageWallet.create = origCreate
     }
   })
+
+  // SHO-750: the published-hosting job retries a refused charge every hour
+  // inside one unpaid stretch. That stretch wrote its one row when it began, so
+  // the retry must not add another — 893 rows on one workspace came from exactly
+  // this, and it is why a stretch must be the only thing that writes.
+  it('a retry inside an already-refused stretch writes no second row', async () => {
+    wallets.set('w1', freshWallet(exhaustedFree))
+    const r = await billing.consumeUsage(debit({ refusalAlreadyRecorded: true }))
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('usage_limit_reached')
+    expect(usageEvents).toHaveLength(0)
+  })
+
+  it('…the same for a declined card, which is the reason that used to loop forever', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet({
+      ...exhaustedPro,
+      overageEnabled: true,
+      overageOutstandingInvoiceId: 'in_open',
+    }))
+    const r = await billing.consumeUsage(debit({ refusalAlreadyRecorded: true }))
+    expect(r.success).toBe(false)
+    expect(r.reason).toBe('overage_payment_pending')
+    expect(usageEvents).toHaveLength(0)
+    // Still a refusal: nothing accrued, nothing moved.
+    expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+  })
 })
 
 describe('the gate and the debit agree: an admitted call is debited (SHO-599)', () => {
