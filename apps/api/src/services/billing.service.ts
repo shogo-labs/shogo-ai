@@ -1924,8 +1924,23 @@ export async function consumeUsageLocal(
 
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await _consumeUsageTransaction({ ...params, billingWorkspaceId })
+      const { absorbedOverageBlock, ...result } = await _consumeUsageTransaction({ ...params, billingWorkspaceId })
       if (result.success) {
+        if (absorbedOverageBlock === 'overage_payment_pending') {
+          // The window absorbed a call the overage branch would have refused,
+          // so the refusal that arms the first prepaid block never happened —
+          // and the block must exist before any overage accrues (§E). This is
+          // the only trigger on a path with no preflight (the AI proxy meters
+          // after the response). Outside the transaction: a debit never
+          // invoices from inside it.
+          armOveragePrepay(billingWorkspaceId)
+        } else if (absorbedOverageBlock === 'overage_cap_reached') {
+          // Same for the cap: the refusal that invoices whatever is unbilled
+          // (up to one block) is gone, so kick it here.
+          chargeOverageBlocks(billingWorkspaceId, { reason: 'cap' }).catch((err) =>
+            console.error('[billing] failed to charge overage at the cap:', err),
+          )
+        }
         if ((result.overageChargedUsd ?? 0) > 0) {
           // Fire-and-forget block charging once a full block is unbilled.
           chargeOverageBlocks(billingWorkspaceId).catch((err) =>
@@ -2054,9 +2069,23 @@ export async function recordUnbilledUsageEvent(
   }
 }
 
+/**
+ * The debit transaction's result, plus what its caller has to do *outside* the
+ * transaction. Invoicing never happens inside it, so a path that decided to
+ * charge rather than refuse still has to hand the block reason out — see
+ * `consumeUsageLocal`. Never returned to the API caller.
+ */
+type DebitTransactionResult = ConsumeUsageResult & {
+  /**
+   * Set when overage blocked and the window absorbed the call instead, so the
+   * refusal that would have armed/charged the overage block never happened.
+   */
+  absorbedOverageBlock?: 'overage_payment_pending' | 'overage_cap_reached'
+}
+
 async function _consumeUsageTransaction(
   params: ConsumeUsageParams,
-): Promise<ConsumeUsageResult> {
+): Promise<DebitTransactionResult> {
   const { workspaceId, projectId, memberId, actionType, billedUsd, actionMetadata } = params
   const rawUsd = params.rawUsd ?? null
   // Who pays and who is recorded can differ: a desktop-forwarded call is
@@ -2162,6 +2191,7 @@ async function _consumeUsageTransaction(
     let overageCharged = 0;
     let promoCharged = 0;
     let chargedToWindows = false;
+    let absorbedOverageBlock: 'overage_payment_pending' | 'overage_cap_reached' | undefined;
 
     if (limits == null) {
       // Uncapped plan: always allowed, but still accrue window usage so the
@@ -2278,6 +2308,12 @@ async function _consumeUsageTransaction(
             balanceBefore = absorbed.balanceBefore
             balanceAfter = absorbed.balanceAfter
             chargedToWindows = true
+            // The refusal that used to follow this branch is what armed the
+            // first prepay block (`armOveragePrepay`) and kicked the cap
+            // charge. Carry the reason out so the success path can do both
+            // outside this transaction — a block must still be raised before
+            // any overage accrues (§E).
+            absorbedOverageBlock = overageBlock
           } else if (overageBlock === 'overage_payment_pending') {
             logUsageRefused({
               workspaceId,
@@ -2483,6 +2519,7 @@ async function _consumeUsageTransaction(
       remainingIncludedUsd,
       overageChargedUsd: overageCharged,
       source,
+      ...(absorbedOverageBlock ? { absorbedOverageBlock } : {}),
     };
   });
 }

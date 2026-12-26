@@ -2760,6 +2760,25 @@ describe('the gate and the debit agree when overage is blocked (SHO-747)', () =>
     weeklyWindowStart: now0(), weeklyUsedUsd: 4.9 - room,
   })
 
+  // Eligible account whose first block is still prepaid (§E), with `room` left
+  // in both windows: the debit's overage branch blocks with
+  // `overage_payment_pending` rather than accruing.
+  const withPrepayPending = (room: number) => ({
+    overageEnabled: true,
+    overageHardLimitUsd: 25,
+    overageAccumulatedUsd: 0,
+    overagePaidBlocks: 0,
+    fiveHourWindowStart: now0(), fiveHourUsedUsd: 1.96 - room,
+    weeklyWindowStart: now0(), weeklyUsedUsd: 4.9 - room,
+  })
+
+  /** `chargeOverageBlocks`/`armOveragePrepay` are fire-and-forget: let them run. */
+  async function settleBillingSideEffects(method = 'invoices.create') {
+    for (let i = 0; i < 20 && !stripeCalls.some((c) => c.method === method); i++) {
+      await new Promise((r) => setTimeout(r, 0))
+    }
+  }
+
   it('a call admitted on $0.0015 of room is charged to the window, and the loop ends', async () => {
     setPlan('pro')
     wallets.set('w1', freshWallet(withRoom(0.0015)))
@@ -2784,16 +2803,7 @@ describe('the gate and the debit agree when overage is blocked (SHO-747)', () =>
 
   it('overage_payment_pending is absorbed by the window the same way', async () => {
     setPlan('pro')
-    // Eligible account whose first block is still prepaid (§E): the debit's
-    // overage branch blocks with `overage_payment_pending` rather than accruing.
-    wallets.set('w1', freshWallet({
-      overageEnabled: true,
-      overageHardLimitUsd: 25,
-      overageAccumulatedUsd: 0,
-      overagePaidBlocks: 0,
-      fiveHourWindowStart: now0(), fiveHourUsedUsd: 1.9585, // $0.0015 of room
-      weeklyWindowStart: now0(), weeklyUsedUsd: 4.8985,
-    }))
+    wallets.set('w1', freshWallet(withPrepayPending(0.0015)))
     expect((await billing.checkUsageBalance('w1')).ok).toBe(true)
 
     const r = await billing.consumeUsage(call())
@@ -2803,6 +2813,28 @@ describe('the gate and the debit agree when overage is blocked (SHO-747)', () =>
     expect(usageEvents[0]!.source).toBe('window')
     expect(wallets.get('w1')!.fiveHourUsedUsd).toBeCloseTo(1.9785, 10)
     expect(wallets.get('w1')!.overageAccumulatedUsd).toBe(0)
+    await settleBillingSideEffects()
+  })
+
+  it('the absorbed prepay-pending call still arms the first block, and nothing accrues until it is paid', async () => {
+    setPlan('pro')
+    wallets.set('w1', freshWallet(withPrepayPending(0.0015)))
+
+    const r = await billing.consumeUsage(call())
+    expect(r.success).toBe(true)
+    expect(r.source).toBe('window')
+    // The refusal that used to arm the first prepaid block never happened, so
+    // the success path must raise it — the block has to exist before any
+    // overage accrues (§E).
+    await settleBillingSideEffects()
+    expect(stripeCalls.find((c) => c.method === 'invoiceItems.create')?.args[0].amount).toBe(2500)
+    expect(stripeCalls.find((c) => c.method === 'invoices.create')?.args[0].metadata)
+      .toMatchObject({ kind: 'overage_block', reason: 'prepay' })
+
+    const w = wallets.get('w1')!
+    expect(w.overageBilledUsd).toBe(25)              // billed ahead of use
+    expect(w.overageOutstandingInvoiceId).toBe('in_1') // unpaid, so held
+    expect(w.overageAccumulatedUsd).toBe(0)          // and nothing accrued
   })
 
   it('below the gate minimum both refuse, and the provider spend is still recorded', async () => {
