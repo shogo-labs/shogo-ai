@@ -89,7 +89,7 @@ interface Seeded {
  * on the wallet (a declined card), both windows spent, and a live published
  * environment with minutes waiting to be billed.
  */
-async function seedRefusedStretch(opts: { refusedSince?: Date | null } = {}): Promise<Seeded> {
+async function seedRefusedStretch(): Promise<Seeded> {
   const suffix = `${crypto.randomUUID().slice(0, 8)}-${++seq}`
   const now = new Date()
 
@@ -168,17 +168,6 @@ async function seedRefusedStretch(opts: { refusedSince?: Date | null } = {}): Pr
       maxReplicas: 2,
       size: 's',
       publishStatus: 'live',
-      ...(opts.refusedSince
-        ? {
-            // Already inside a stretch: clamped, with the pre-refusal scale
-            // remembered and the stretch start recorded.
-            walletRefusedAt: opts.refusedSince,
-            preRefusalMinReplicas: 1,
-            preRefusalMaxReplicas: 2,
-            minReplicas: 0,
-            maxReplicas: 1,
-          }
-        : {}),
     },
   })
 
