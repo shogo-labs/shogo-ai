@@ -36,14 +36,29 @@ import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { rmSync } from 'fs'
 import { setupChannelsTestDb } from './helpers/channels-test-db'
 
-// The card-on-file lookup is the one vendor call on this path; everything else
-// (the gate, the debit, the counters, the ledger) is the real service.
+// The card-on-file lookup and the cap invoice are the only vendor calls on this
+// path; everything else (the gate, the debit, the counters, the ledger) is the
+// real service.
+const invoiced: Array<{ amountCents: number; reason?: string }> = []
+let invoiceSeq = 0
+
 class FakeStripe {
   subscriptions = {
     retrieve: async () => ({ default_payment_method: 'pm_qa_sho747' }),
   }
   customers = {
     retrieve: async () => ({ invoice_settings: { default_payment_method: 'pm_qa_sho747' } }),
+  }
+  invoices = {
+    create: async (params: any) => ({ id: `in_qa_sho747_${++invoiceSeq}`, ...params }),
+    finalizeInvoice: async (id: string) => ({ id, status: 'open' }),
+    pay: async (id: string) => ({ id, status: 'paid' }),
+  }
+  invoiceItems = {
+    create: async (params: any) => {
+      invoiced.push({ amountCents: params.amount, reason: params.metadata?.reason })
+      return { id: `ii_qa_sho747_${invoiceSeq}`, ...params }
+    },
   }
 }
 mock.module('stripe', () => ({ default: FakeStripe }))
@@ -281,5 +296,37 @@ describe('AC5: overage with room still accrues to overage', () => {
     expect(wallet.overageAccumulatedUsd).toBeCloseTo(0.02, 10)
     expect(member.fiveHourUsedUsd).toBeCloseTo(PRO_FIVE_HOUR_USD, 10)
     expect(member.weeklyUsedUsd).toBeCloseTo(PRO_WEEKLY_USD, 10)
+  })
+})
+
+describe('§E: the absorbed cap still invoices what is unbilled', () => {
+  test('a call absorbed while the cap is reached raises the cap invoice', async () => {
+    invoiced.length = 0
+    const world = await seedWorld({
+      room: 0.0015,
+      cardBacked: true,
+      wallet: {
+        // The cap is reached with $0.50 of it still unbilled. Refusing the call
+        // used to invoice that remainder, and the absorb deleted that refusal —
+        // so without the carry-out nothing ever bills it.
+        overageAccumulatedUsd: OVERAGE_CAP_USD,
+        overageBilledUsd: OVERAGE_CAP_USD - 0.5,
+        overagePaidBlocks: 1,
+      },
+    })
+    expect((await billing.resolveOverageEligibility(world.workspaceId)).eligible).toBe(true)
+
+    const result = await billing.consumeUsage(call(world))
+    expect(result.success).toBe(true)
+    expect(result.source).toBe('window')
+
+    for (let i = 0; i < 40 && invoiced.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    expect(invoiced).toHaveLength(1)
+    expect(invoiced[0].amountCents).toBe(50)
+    expect(invoiced[0].reason).toBe('cap')
+    // The remainder is billed rather than carried forward at the cap.
+    expect((await windows(world)).wallet.overageBilledUsd).toBeCloseTo(OVERAGE_CAP_USD, 10)
   })
 })
