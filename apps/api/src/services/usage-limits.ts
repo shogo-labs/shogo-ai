@@ -10,6 +10,20 @@
 import { SIGNUP_TRUST_MESSAGES } from '../lib/signup-trust'
 
 /**
+ * The spend the usage gate admits on: any window room at or above this much.
+ * `checkUsageBalance` and the debit's "a window is exhausted" branch must agree
+ * on it, or a call the gate admits is refused — and a refused debit never moves
+ * the window counters, so the next call is admitted and refused again forever
+ * (SHO-599).
+ *
+ * It is also the floor for any "can this wallet pay?" question that has no
+ * amount of its own (the published-hosting restore sweep, SHO-751): a drained
+ * window's room is exactly `0`, so asking for `0` is answered `ok` by a wallet
+ * that cannot pay a single cent.
+ */
+export const USAGE_GATE_MINIMUM_USD = 0.001
+
+/**
  * Why a balance check failed, in enough detail for the HTTP layer to return
  * an accurate error code/message instead of the one-size-fits-all
  * `usage_limit_reached`:

@@ -40,7 +40,10 @@
  * `refusalAlreadyRecorded` so a stretch can never accrue a second row. Once the
  * stretch outlives `PUBLISHED_REFUSED_GRACE_MS` the edge serves the "paused,
  * billing" page; a successful charge restores the pre-refusal scale and clears
- * that page.
+ * that page. A refused environment with nothing left to charge is probed for a
+ * real amount — its priced backlog, or the gate's own minimum — so a drained
+ * wallet stays paused instead of flapping restored → refused every hour
+ * (SHO-751).
  */
 
 import { prisma } from '../lib/prisma'
@@ -49,7 +52,7 @@ import { claimRegionPeriod } from '../lib/region-period-claim'
 import { homeRegionWorkspaceWhere } from '../lib/region'
 import { PUBLISHED_PRICING, computePublishedCost, roundUsd } from '../config/published-pricing'
 import { scaleSettingsOf } from '../services/published-environments.service'
-import { isWalletExhaustedReason } from '../services/usage-limits'
+import { isWalletExhaustedReason, USAGE_GATE_MINIMUM_USD } from '../services/usage-limits'
 import type { PublishedEnvironmentName, PublishedSize } from '../lib/published-scale'
 
 function isKubernetes(): boolean {
@@ -97,6 +100,60 @@ interface CollectBody {
   environments: number
   rowsWritten: number
   claimed: boolean
+}
+
+interface PricedMinutes {
+  /** What the hourly charge debits: per-second compute + egress. */
+  billedUsd: number
+  podSecondsBySize: Partial<Record<PublishedSize, number>>
+  egressBytes: number
+  dbStorageBytes: number
+}
+
+/**
+ * Price a set of collected minutes exactly the way the hourly charge does, so a
+ * probe that asks "can this wallet pay for these?" asks for what the debit will
+ * really take. Only per-second compute + egress are charged from a minute
+ * window; DB storage is charged by the daily rollup, so a 60s slice isn't billed
+ * as a month of storage.
+ */
+function priceMinuteRows(
+  rows: ReadonlyArray<{ podSeconds: number; egressBytes?: unknown; dbStorageBytes?: unknown }>,
+  size: PublishedSize,
+): PricedMinutes {
+  const podSecondsBySize: Partial<Record<PublishedSize, number>> = {}
+  let egressBytes = 0
+  let dbStorageBytes = 0
+  for (const row of rows) {
+    podSecondsBySize[size] = (podSecondsBySize[size] ?? 0) + row.podSeconds
+    egressBytes += Number(row.egressBytes ?? 0)
+    dbStorageBytes = Math.max(dbStorageBytes, Number(row.dbStorageBytes ?? 0))
+  }
+  const cost = computePublishedCost({ podSeconds: podSecondsBySize, egressBytes, dbStorageBytes, monthFraction: 0 })
+  return { billedUsd: roundUsd(cost.podUsd + cost.egressUsd), podSecondsBySize, egressBytes, dbStorageBytes }
+}
+
+/**
+ * The amount the restore sweep must ask the gate for before it puts a refused
+ * environment back (SHO-751).
+ *
+ * Never `0`: the gate admits any window room at or above the amount asked for,
+ * and a drained window's room is exactly `0`, so a `0` probe answers `ok` for a
+ * wallet that cannot pay a single cent — the sweep then restores the site, the
+ * next tick refuses its minutes, and the site flaps restored → refused every
+ * hour while serving for free.
+ *
+ * Ask for the backlog the wallet would have to pay: this environment's own
+ * unbilled minutes at the same price the charge uses, or the gate's own minimum
+ * when it has none (its backlog was already stamped by a charge whose restore
+ * failed, or it served nothing while paused).
+ */
+export function restoreProbeUsd(
+  rows: ReadonlyArray<{ podSeconds: number; egressBytes?: unknown; dbStorageBytes?: unknown }>,
+  size: PublishedSize,
+): number {
+  const { billedUsd } = priceMinuteRows(rows, size)
+  return billedUsd > 0 ? billedUsd : USAGE_GATE_MINIMUM_USD
 }
 
 export async function runPublishedUsageCollect(now: Date = new Date()): Promise<CollectSummary> {
@@ -244,19 +301,7 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         if (!project?.workspaceId) continue
 
         const size = scaleSettingsOf(env as any).size
-        const podSecondsBySize: Partial<Record<PublishedSize, number>> = {}
-        let egressBytes = 0
-        let dbStorageBytes = 0
-        for (const row of rows) {
-          podSecondsBySize[size] = (podSecondsBySize[size] ?? 0) + row.podSeconds
-          egressBytes += Number(row.egressBytes ?? 0)
-          dbStorageBytes = Math.max(dbStorageBytes, Number(row.dbStorageBytes ?? 0))
-        }
-        const cost = computePublishedCost({ podSeconds: podSecondsBySize, egressBytes, dbStorageBytes, monthFraction: 0 })
-        // Only per-second compute + egress are charged from a minute window; DB
-        // storage is charged by the daily rollup so a 60s slice isn't billed as a
-        // month of storage.
-        const billedUsd = roundUsd(cost.podUsd + cost.egressUsd)
+        const { billedUsd, podSecondsBySize, egressBytes, dbStorageBytes } = priceMinuteRows(rows, size)
         if (billedUsd <= 0) {
           await prisma.publishedUsageMinute.updateMany({
             where: { id: { in: rows.map((r) => r.id) } },
@@ -345,7 +390,7 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
       // A refused environment with nothing left to charge (its backlog was
       // stamped by a charge whose restore failed, or it served no minutes while
       // paused) would otherwise stay cut off for good. Probe it; if the wallet
-      // has room, put it back.
+      // can pay for what it would owe, put it back.
       const refusedEnvs = await prisma.publishedEnvironment.findMany({
         where: {
           walletRefusedAt: { not: null },
@@ -360,7 +405,26 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         })
         if (!project?.workspaceId) continue
         const memberId = await getProjectOwnerUserId(env.projectId).catch(() => 'system')
-        const probe = await checkUsageBalance(project.workspaceId, 0, memberId)
+        // Ask for a real amount, never `0` (SHO-751): the gate admits any window
+        // room at or above the amount asked for, and a drained window's room is
+        // exactly 0 — so a `0` probe says `ok` to a wallet that cannot pay a
+        // cent, the restore clears the latch, and the site flaps
+        // restored → refused every hour while serving for free. Ask for this
+        // environment's own unbilled backlog (empty in the usual case, since a
+        // refused environment with unbilled minutes was charged above), or the
+        // gate's minimum when it has none.
+        const backlog = await prisma.publishedUsageMinute.findMany({
+          where: {
+            environmentId: env.id,
+            billedAt: null,
+            minute: { lt: truncateToMinute(now) },
+          },
+        })
+        const probe = await checkUsageBalance(
+          project.workspaceId,
+          restoreProbeUsd(backlog, scaleSettingsOf(env as any).size),
+          memberId,
+        )
         if (!probe.ok) {
           // Still refused and nothing left to charge: this tick is the only
           // thing that can re-assert a paused marker whose KV write failed.

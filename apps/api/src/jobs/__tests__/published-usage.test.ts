@@ -150,10 +150,16 @@ mock.module('../../lib/prisma', () => ({
       },
       findMany: async (args: any) => {
         lastUsageFindManyArgs = args
+        // `environmentId: <id>` (the restore sweep prices one environment's own
+        // backlog) and `environmentId: { in: [...] }` (the region's bill) both
+        // narrow the rows.
+        const only: string | undefined =
+          typeof args.where.environmentId === 'string' ? args.where.environmentId : undefined
         const allowed: string[] | undefined = args.where.environmentId?.in
         return pendingRows.filter(
           (r) =>
             r.billedAt === null &&
+            (!only || r.environmentId === only) &&
             (!allowed || allowed.includes(r.environmentId)) &&
             r.minute < args.where.minute.lt,
         )
@@ -233,8 +239,9 @@ mock.module('../../lib/project-user-context', () => ({
   getProjectOwnerUserId: async () => 'member-1',
 }))
 
-const { runPublishedUsageCollect, runPublishedUsageBill } = await import('../published-usage')
+const { runPublishedUsageCollect, runPublishedUsageBill, restoreProbeUsd } = await import('../published-usage')
 const { publishedServiceName } = await import('../../lib/published-scale')
+const { USAGE_GATE_MINIMUM_USD } = await import('../../services/usage-limits')
 
 const MINUTE = new Date('2026-11-05T15:54:00.000Z')
 
@@ -547,6 +554,10 @@ describe('runPublishedUsageBill', () => {
     expect(consumeCalls).toHaveLength(0)
     expect(restoreCalls).toEqual(['p-a'])
     expect(s.restored).toBe(1)
+    // The sweep still asks for a real amount even with no backlog to price
+    // (SHO-751): a `0` probe is `ok` for a drained window.
+    expect(checkBalanceCalls).toHaveLength(1)
+    expect(checkBalanceCalls[0].amountUsd).toBe(USAGE_GATE_MINIMUM_USD)
   })
 
   it('a 24-hour unpaid stretch writes no second refused row and pays the whole backlog once', async () => {
@@ -688,5 +699,98 @@ describe('runPublishedUsageBill', () => {
 
     expect(consumeCalls).toHaveLength(1)
     expect(consumeCalls[0].refusalAlreadyRecorded).toBe(false)
+  })
+
+  // SHO-751: the restore sweep probed the wallet with `checkUsageBalance(ws, 0)`
+  // — and 0 is always admitted for a drained window (its room is exactly 0), so
+  // it restored a site that could not pay a cent. The next tick refused its
+  // minutes, the stretch latched again, and the site flapped restored → refused
+  // every hour, serving for free between flaps (541 refusals / 27 days on one
+  // workspace in prod).
+  it('a drained wallet leaves a refused environment paused: the sweep asks for a real amount, not 0', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    e.walletRefusedAt = new Date(MINUTE.getTime() - 8 * 24 * 3600_000)
+    envs = [e]
+    pendingRows = []
+    checkBalanceResult = { ok: false, reason: 'usage_limit_reached' }
+
+    const s = await runPublishedUsageBill(HOUR_LATER)
+
+    expect(checkBalanceCalls).toHaveLength(1)
+    // Never 0: the gate admits any window room >= the amount asked for.
+    expect(checkBalanceCalls[0].amountUsd).toBe(USAGE_GATE_MINIMUM_USD)
+    expect(restoreCalls).toHaveLength(0)
+    expect(s.restored).toBe(0)
+    // The state machine still runs, so a marker whose KV write failed is retried.
+    expect(clampCalls).toHaveLength(1)
+    // Nothing to debit, so no charge attempt and no new `refused` row.
+    expect(consumeCalls).toHaveLength(0)
+  })
+
+  it('does not flap: three ticks on a drained wallet with intermittent traffic write one refused row and end paused', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    envs = [e]
+    const tick = (n: number) => new Date(HOUR_LATER.getTime() + n * 3600_000)
+    const minuteRow = (id: string, at: Date) => ({
+      id,
+      environmentId: 'a',
+      minute: at,
+      podSeconds: 60,
+      egressBytes: 0n,
+      dbStorageBytes: 0n,
+      billedAt: null,
+    })
+
+    // Tick 1: traffic while paused-latched → the charge is refused, the stretch
+    // starts and writes its one `refused` row.
+    pendingRows = [minuteRow('r1', MINUTE)]
+    consumeResult = { success: false, reason: 'usage_limit_reached', error: 'wallet empty' }
+    const first = await runPublishedUsageBill(tick(0))
+    expect(first.refused).toBe(1)
+    expect(consumeCalls).toHaveLength(1)
+    e.walletRefusedAt = MINUTE
+
+    // Tick 2: no traffic, so nothing left to charge. This is the tick that used
+    // to probe with 0, get `ok`, and restore the site — the flap.
+    pendingRows = []
+    checkBalanceResult = { ok: false, reason: 'usage_limit_reached' }
+    const second = await runPublishedUsageBill(tick(1))
+    expect(second.restored).toBe(0)
+    expect(restoreCalls).toHaveLength(0)
+    expect(checkBalanceCalls).toHaveLength(1)
+    expect(checkBalanceCalls[0].amountUsd).toBe(USAGE_GATE_MINIMUM_USD)
+
+    // Tick 3: traffic again → probed read-only, so the stretch cannot accrue a
+    // second row.
+    pendingRows = [minuteRow('r2', HOUR_LATER)]
+    const third = await runPublishedUsageBill(tick(2))
+    expect(third.refused).toBe(1)
+    expect(third.restored).toBe(0)
+    expect(consumeCalls).toHaveLength(1) // still only tick 1's attempt: one row
+    expect(checkBalanceCalls).toHaveLength(2)
+    expect(restoreCalls).toHaveLength(0)
+    expect(pendingRows[0].billedAt).toBeNull()
+    // Every tick re-asserts the pause, so the environment ends paused.
+    expect(clampCalls).toHaveLength(3)
+  })
+})
+
+describe('restoreProbeUsd', () => {
+  it('asks for the priced backlog, and for the gate minimum when there is none — never 0', async () => {
+    const { computePublishedCost, roundUsd } = await import('../../config/published-pricing')
+    const expected = roundUsd(
+      computePublishedCost({ podSeconds: { s: 180 }, egressBytes: 0, dbStorageBytes: 0, monthFraction: 0 }).podUsd,
+    )
+    expect(expected).toBeGreaterThan(0)
+
+    // The backlog the debit would take, priced the same way.
+    expect(restoreProbeUsd([{ podSeconds: 60 }, { podSeconds: 120 }], 's')).toBe(expected)
+    // Nothing to charge: the gate's own minimum.
+    expect(restoreProbeUsd([], 's')).toBe(USAGE_GATE_MINIMUM_USD)
+    // A backlog that prices to nothing must not fall back to a zero probe.
+    expect(restoreProbeUsd([{ podSeconds: 0 }], 's')).toBe(USAGE_GATE_MINIMUM_USD)
+    expect(restoreProbeUsd([], 's')).toBeGreaterThan(0)
   })
 })
