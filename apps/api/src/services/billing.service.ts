@@ -51,6 +51,7 @@ import type { BilledUsageActionType } from '../config/usage-action-types';
 import { RAW_REGION_ID, PRIMARY_REGION, getPeer } from '../lib/region';
 import { callPeerInternal } from '../lib/region-peer-proxy';
 import {
+  isWalletExhaustedReason,
   overageBlockedReasonMessage,
   usageLimitErrorPayload,
   type BalanceCheck,
@@ -69,7 +70,7 @@ import {
   spendShogoCredit,
   type ShogoCreditSource,
 } from './shogo-credit.service';
-export { usageLimitErrorPayload, overageBlockedReasonMessage, type BalanceCheck, type UsageBlockReason, type OverageBlockedReason };
+export { usageLimitErrorPayload, overageBlockedReasonMessage, isWalletExhaustedReason, type BalanceCheck, type UsageBlockReason, type OverageBlockedReason };
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
 
 /**
@@ -1677,6 +1678,13 @@ export interface ConsumeUsageParams {
    * and the media part falls through to overage (or the plan's window).
    */
   shogoCreditMaxUsd?: number
+  /**
+   * The caller already recorded this refusal. Set by a retry inside a stretch
+   * that wrote its one `refused` row when it began (SHO-750): the debit still
+   * refuses, but it must not write a second row, or an hourly retry accrues one
+   * row per hour for as long as the wallet is unpaid.
+   */
+  refusalAlreadyRecorded?: boolean
 }
 
 export interface ConsumeUsageResult {
@@ -2065,6 +2073,17 @@ async function _consumeUsageTransaction(
   // depends on `paidTier`, which only the meter inside the transaction knows.
   const trustHold = await getBillingWorkspaceTrustHold(billingWorkspaceId, seatMemberId)
 
+  // The SHO-599 row exists so real provider spend is never invisible. A retry
+  // inside an already-refused stretch already has that row — the stretch wrote
+  // it when it began (SHO-750) — so the retry must not add another one.
+  const recordRefusal = (
+    reason: UsageBlockReason | 'discarded_partial',
+    extra?: Record<string, unknown>,
+  ) =>
+    params.refusalAlreadyRecorded
+      ? Promise.resolve()
+      : recordUnbilledUsageEvent(params, reason, extra)
+
   return prisma.$transaction(async (tx) => {
     let wallet = await tx.usageWallet.findUnique({
       where: { workspaceId: billingWorkspaceId },
@@ -2081,7 +2100,7 @@ async function _consumeUsageTransaction(
         // allocation failed, fall through
       }
       if (!wallet) {
-        await recordUnbilledUsageEvent(params, 'usage_limit_reached', {
+        await recordRefusal('usage_limit_reached', {
           refusalDetail: 'no_usage_wallet',
         })
         return { success: false, error: 'No usage wallet found for workspace' }
@@ -2113,7 +2132,7 @@ async function _consumeUsageTransaction(
         seatId: seat?.id ?? null,
         reason: trustHold,
       })
-      await recordUnbilledUsageEvent(params, trustHold)
+      await recordRefusal(trustHold)
       return {
         success: false,
         error: SIGNUP_TRUST_MESSAGES[trustHold],
@@ -2256,7 +2275,7 @@ async function _consumeUsageTransaction(
               usedUsd: window === 'five_hour' ? five.used : week.used,
               limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
             })
-            await recordUnbilledUsageEvent(params, 'overage_payment_pending')
+            await recordRefusal('overage_payment_pending')
             return {
               success: false,
               error: 'Overage payment pending',
@@ -2279,7 +2298,7 @@ async function _consumeUsageTransaction(
               usedUsd: window === 'five_hour' ? five.used : week.used,
               limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
             })
-            await recordUnbilledUsageEvent(params, 'overage_cap_reached')
+            await recordRefusal('overage_cap_reached')
             return {
               success: false,
               error: 'Usage hard limit reached',
@@ -2358,7 +2377,7 @@ async function _consumeUsageTransaction(
               usedUsd: window === 'five_hour' ? five.used : week.used,
               limitUsd: window === 'five_hour' ? limits.fiveHourUsd : limits.weeklyUsd,
             })
-            await recordUnbilledUsageEvent(params, reason)
+            await recordRefusal(reason)
             return {
               success: false,
               error: 'Usage limit reached',
