@@ -1340,9 +1340,17 @@ export interface ShogoCreditOpts {
  * when the call is bigger than the room left. `_consumeUsageTransaction`'s
  * last-window-absorbs rule charges the whole call to the binding window and
  * lets it go past the limit, so the next gate call sees no room and refuses.
- * Without that agreement the gate admitted on a fraction of the call, the
- * debit refused it, and — because a refused debit never moves the counters —
- * every following call was admitted and refused again forever (SHO-599).
+ * That covers every path this gate can admit on: this function returns on
+ * `windowRoom >= minimumRequiredUsd` *before* it looks at overage at all, so
+ * an admitted call whose overage cap is consumed or whose overage payment is
+ * pending is absorbed by the window too, not refused (SHO-747). Without that
+ * agreement the gate admitted on a fraction of the call, the debit refused it,
+ * and — because a refused debit never moves the counters — every following
+ * call was admitted and refused again forever (SHO-599).
+ *
+ * Overage that has room for the call still accrues to overage (billable, and
+ * preferred); only window room below `minimumRequiredUsd`, where this gate
+ * refuses as well, refuses on the debit side.
  *
  * `memberId` (a userId) selects the caller's own seat: on a paid plan the
  * allowance is per member, so the preflight must gate against that member's
@@ -1916,8 +1924,23 @@ export async function consumeUsageLocal(
 
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await _consumeUsageTransaction({ ...params, billingWorkspaceId })
+      const { absorbedOverageBlock, ...result } = await _consumeUsageTransaction({ ...params, billingWorkspaceId })
       if (result.success) {
+        if (absorbedOverageBlock === 'overage_payment_pending') {
+          // The window absorbed a call the overage branch would have refused,
+          // so the refusal that arms the first prepaid block never happened —
+          // and the block must exist before any overage accrues (§E). This is
+          // the only trigger on a path with no preflight (the AI proxy meters
+          // after the response). Outside the transaction: a debit never
+          // invoices from inside it.
+          armOveragePrepay(billingWorkspaceId)
+        } else if (absorbedOverageBlock === 'overage_cap_reached') {
+          // Same for the cap: the refusal that invoices whatever is unbilled
+          // (up to one block) is gone, so kick it here.
+          chargeOverageBlocks(billingWorkspaceId, { reason: 'cap' }).catch((err) =>
+            console.error('[billing] failed to charge overage at the cap:', err),
+          )
+        }
         if ((result.overageChargedUsd ?? 0) > 0) {
           // Fire-and-forget block charging once a full block is unbilled.
           chargeOverageBlocks(billingWorkspaceId).catch((err) =>
@@ -2046,9 +2069,23 @@ export async function recordUnbilledUsageEvent(
   }
 }
 
+/**
+ * The debit transaction's result, plus what its caller has to do *outside* the
+ * transaction. Invoicing never happens inside it, so a path that decided to
+ * charge rather than refuse still has to hand the block reason out — see
+ * `consumeUsageLocal`. Never returned to the API caller.
+ */
+type DebitTransactionResult = ConsumeUsageResult & {
+  /**
+   * Set when overage blocked and the window absorbed the call instead, so the
+   * refusal that would have armed/charged the overage block never happened.
+   */
+  absorbedOverageBlock?: 'overage_payment_pending' | 'overage_cap_reached'
+}
+
 async function _consumeUsageTransaction(
   params: ConsumeUsageParams,
-): Promise<ConsumeUsageResult> {
+): Promise<DebitTransactionResult> {
   const { workspaceId, projectId, memberId, actionType, billedUsd, actionMetadata } = params
   const rawUsd = params.rawUsd ?? null
   // Who pays and who is recorded can differ: a desktop-forwarded call is
@@ -2154,6 +2191,7 @@ async function _consumeUsageTransaction(
     let overageCharged = 0;
     let promoCharged = 0;
     let chargedToWindows = false;
+    let absorbedOverageBlock: 'overage_payment_pending' | 'overage_cap_reached' | undefined;
 
     if (limits == null) {
       // Uncapped plan: always allowed, but still accrue window usage so the
@@ -2167,6 +2205,19 @@ async function _consumeUsageTransaction(
       const weekRoom = limits.weeklyUsd - week.used;
       const fitsFive = fiveRoom >= billedUsd;
       const fitsWeek = weekRoom >= billedUsd;
+
+      // The gate admits on any window room at or above its minimum, even when
+      // the call is bigger than that room, so the last of the room has to
+      // absorb the whole call — past the limit — rather than refuse a call the
+      // provider has already charged for. Every branch that would otherwise
+      // refuse for a window reason charges the call through this one helper,
+      // so the rule cannot drift from `checkUsageBalance` a third time
+      // (SHO-599, SHO-747).
+      const windowRoom = Math.min(fiveRoom, weekRoom)
+      const windowAbsorb = () => ({
+        balanceBefore: windowRoom,
+        balanceAfter: windowRoom - billedUsd,
+      })
 
       if (fitsFive && fitsWeek) {
         source = 'window';
@@ -2244,7 +2295,26 @@ async function _consumeUsageTransaction(
           balanceBefore = promoAvailableUsd;
           balanceAfter = promoAvailableUsd - promoCharged;
         } else if (overageApplies) {
-          if (overageBlock === 'overage_payment_pending') {
+          if (overageBlock && windowRoom >= USAGE_GATE_MINIMUM_USD) {
+            // The gate admits on window room alone and returns before it looks
+            // at overage, so a call it admitted is debited even when overage is
+            // the branch that would refuse it. Refusing here moved no counter,
+            // so the next call was admitted on the same room and refused again
+            // — ~5,500 times, ~$37 of provider spend unbilled (SHO-747). Only
+            // window room below the gate's minimum, where the gate refuses
+            // too, is refused below.
+            const absorbed = windowAbsorb()
+            source = 'window'
+            balanceBefore = absorbed.balanceBefore
+            balanceAfter = absorbed.balanceAfter
+            chargedToWindows = true
+            // The refusal that used to follow this branch is what armed the
+            // first prepay block (`armOveragePrepay`) and kicked the cap
+            // charge. Carry the reason out so the success path can do both
+            // outside this transaction — a block must still be raised before
+            // any overage accrues (§E).
+            absorbedOverageBlock = overageBlock
+          } else if (overageBlock === 'overage_payment_pending') {
             logUsageRefused({
               workspaceId,
               billingWorkspaceId,
@@ -2266,8 +2336,7 @@ async function _consumeUsageTransaction(
               window,
               resetsAt,
             };
-          }
-          if (overageBlock === 'overage_cap_reached') {
+          } else if (overageBlock === 'overage_cap_reached') {
             logUsageRefused({
               workspaceId,
               billingWorkspaceId,
@@ -2289,16 +2358,17 @@ async function _consumeUsageTransaction(
               window,
               resetsAt,
             };
+          } else {
+            // Beyond-window usage is metered to overage and does NOT accrue to
+            // the windows (the window is already full). Any remaining Shogo
+            // credit pays for the first part of the call.
+            source = 'overage';
+            promoCharged = promoAvailableUsd;
+            balanceBefore = overageAccumulatedUsd;
+            overageAccumulatedUsd += overageDue;
+            balanceAfter = overageAccumulatedUsd;
+            overageCharged = overageDue;
           }
-          // Beyond-window usage is metered to overage and does NOT accrue to
-          // the windows (the window is already full). Any remaining Shogo
-          // credit pays for the first part of the call.
-          source = 'overage';
-          promoCharged = promoAvailableUsd;
-          balanceBefore = overageAccumulatedUsd;
-          overageAccumulatedUsd += overageDue;
-          balanceAfter = overageAccumulatedUsd;
-          overageCharged = overageDue;
         } else {
           // The gate admitted this call on any positive window room, so the
           // last of that room absorbs the whole call — even past the limit —
@@ -2306,12 +2376,12 @@ async function _consumeUsageTransaction(
           // See `checkUsageBalance`'s doc: the two must agree, or a refused
           // call leaves the counters untouched and every following call is
           // admitted and refused again (SHO-599).
-          const windowRoom = Math.min(fiveRoom, weekRoom)
           if (windowRoom >= USAGE_GATE_MINIMUM_USD) {
-            source = 'window';
-            balanceBefore = windowRoom;
-            balanceAfter = windowRoom - billedUsd;
-            chargedToWindows = true;
+            const absorbed = windowAbsorb()
+            source = 'window'
+            balanceBefore = absorbed.balanceBefore
+            balanceAfter = absorbed.balanceAfter
+            chargedToWindows = true
           } else {
             // `wallet.overageEnabled` alone doesn't mean overage actually
             // applies — see `resolveEffectivePlan`'s `paidTier` doc comment.
@@ -2449,6 +2519,7 @@ async function _consumeUsageTransaction(
       remainingIncludedUsd,
       overageChargedUsd: overageCharged,
       source,
+      ...(absorbedOverageBlock ? { absorbedOverageBlock } : {}),
     };
   });
 }
