@@ -320,13 +320,18 @@ describe('§E: the absorbed cap still invoices what is unbilled', () => {
     expect(result.success).toBe(true)
     expect(result.source).toBe('window')
 
-    for (let i = 0; i < 40 && invoiced.length === 0; i++) {
+    // The charge is fire-and-forget off the debit, so wait for the wallet to
+    // record it — the last thing the invoice path writes.
+    let billed = 0
+    for (let i = 0; i < 40; i++) {
+      billed = (await windows(world)).wallet.overageBilledUsd
+      if (billed >= OVERAGE_CAP_USD - 1e-9) break
       await new Promise((r) => setTimeout(r, 25))
     }
     expect(invoiced).toHaveLength(1)
     expect(invoiced[0].amountCents).toBe(50)
     expect(invoiced[0].reason).toBe('cap')
     // The remainder is billed rather than carried forward at the cap.
-    expect((await windows(world)).wallet.overageBilledUsd).toBeCloseTo(OVERAGE_CAP_USD, 10)
+    expect(billed).toBeCloseTo(OVERAGE_CAP_USD, 10)
   })
 })
