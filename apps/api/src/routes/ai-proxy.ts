@@ -4869,15 +4869,24 @@ export function resolveInternalUsage(c: any, tokenPayload: ProxyTokenPayload): {
  *
  * Resolves the billing project id the same way `recordUsage` does (the
  * `'api-key'` / `'system'` / `'workspace'` sentinels are not real projects
- * and never carry a chat billing session), and keys the lookup on the forwarded
- * `x-chat-session-id` header when present.
+ * and never carry a chat billing session), keys the lookup on the forwarded
+ * `x-chat-session-id` header when present, and falls back to the attributed
+ * workspace — a sentinel-token call inside a turn must not be cut by the
+ * mid-turn 402 just because its token cannot name the turn's anchor project
+ * (SHO-746).
+ *
+ * Exported so the mid-turn gate can be tested on its own (SHO-746 AC3) rather
+ * than only through a full proxied request.
  */
-async function isTurnInFlight(c: any, tokenPayload: ProxyTokenPayload): Promise<boolean> {
+export async function isTurnInFlight(c: any, tokenPayload: ProxyTokenPayload): Promise<boolean> {
   const billingProjectId = isNonProjectSentinel(tokenPayload.projectId)
     ? null
     : (tokenPayload.projectId || null)
-  if (!billingProjectId) return false
-  return hasActiveSession(billingProjectId, c.req.header('x-chat-session-id') || null)
+  return hasActiveSession(
+    billingProjectId,
+    c.req.header('x-chat-session-id') || null,
+    resolveUsageAttribution(tokenPayload).workspaceId,
+  )
 }
 
 // =============================================================================
@@ -5141,18 +5150,22 @@ export async function recordUsage(
   }
 
   // If a billing session is open, accumulate — the session closer will charge.
-  // Keyed on the credential's own project: a desktop-forwarded call has no
-  // cloud billing session of its own, and per-call debiting must not start
+  // Resolved by the credential's own project first: a desktop-forwarded call has
+  // no cloud billing session of its own, and per-call debiting must not start
   // folding into one just because its attribution names a real project
-  // (SHO-590).
-  if (billingProjectId && await accumulateUsage(billingProjectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, chatSessionId, reasoningTokens, requestedModel)) {
+  // (SHO-590). When that project cannot name the turn's session — a
+  // `'workspace'` / `ws_<id>` sentinel token, or another attached project's
+  // token — the session the attributed workspace opened for this chat session
+  // is the turn this call belongs to, and folding into it is what keeps the
+  // close from billing the same tokens a second time (SHO-746).
+  if (await accumulateUsage(billingProjectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, chatSessionId, reasoningTokens, requestedModel, attribution.workspaceId)) {
     const totalTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens
     // Per-request cache breakdown — same gate as the agent-runtime cache-debug
     // logs so a single env flag turns the whole picture on. This is the
     // authoritative signal for cache health; the agent-runtime fingerprint
     // tells us WHAT the prefix looked like, this tells us whether Anthropic
     // actually read the cache for that prefix.
-    console.log(`[AI Proxy] 📊 Accumulated ${totalTokens} tokens for session (project: ${billingProjectId}${chatSessionId ? `, chat: ${chatSessionId}` : ''})`)
+    console.log(`[AI Proxy] 📊 Accumulated ${totalTokens} tokens for session (project: ${billingProjectId ?? `ws:${attribution.workspaceId}`}${chatSessionId ? `, chat: ${chatSessionId}` : ''})`)
     return
   }
 
@@ -5625,19 +5638,19 @@ async function recordMediaUsage(tokenPayload: ProxyTokenPayload, charge: MediaCh
     // If a billing session is open for this project, fold the USD into the
     // session so the chat turn produces a single `chat_message` wallet debit
     // instead of an extra per-media row. The credential's own project decides
-    // that, never the attribution (SHO-590).
-    if (billingProjectId) {
-      const accumulated = kind === 'video'
-        ? await accumulateVideoUsage(billingProjectId, model, charge.seconds ?? 0, rawUsd, billedUsd, chatSessionId)
-        : kind === '3d'
-          ? await accumulate3dUsage(billingProjectId, model, rawUsd, billedUsd, chatSessionId)
-          : kind === 'music'
-            ? await accumulateMusicUsage(billingProjectId, model, rawUsd, billedUsd, chatSessionId)
-            : await accumulateImageUsage(billingProjectId, model, rawUsd, billedUsd, chatSessionId)
-      if (accumulated) {
-        console.log(`[AI Proxy] 🎨 Accumulated ${charge.actionType} for session ($${billedUsd.toFixed(4)}, model: ${model}, project: ${billingProjectId}${chatSessionId ? `, chat: ${chatSessionId}` : ''})`)
-        return
-      }
+    // that first, never the attribution (SHO-590) — then the session the
+    // attributed workspace opened for this chat session, for a token that
+    // cannot name the turn's anchor project (SHO-746).
+    const accumulated = kind === 'video'
+      ? await accumulateVideoUsage(billingProjectId, model, charge.seconds ?? 0, rawUsd, billedUsd, chatSessionId, attribution.workspaceId)
+      : kind === '3d'
+        ? await accumulate3dUsage(billingProjectId, model, rawUsd, billedUsd, chatSessionId, attribution.workspaceId)
+        : kind === 'music'
+          ? await accumulateMusicUsage(billingProjectId, model, rawUsd, billedUsd, chatSessionId, attribution.workspaceId)
+          : await accumulateImageUsage(billingProjectId, model, rawUsd, billedUsd, chatSessionId, attribution.workspaceId)
+    if (accumulated) {
+      console.log(`[AI Proxy] 🎨 Accumulated ${charge.actionType} for session ($${billedUsd.toFixed(4)}, model: ${model}, project: ${billingProjectId ?? `ws:${attribution.workspaceId}`}${chatSessionId ? `, chat: ${chatSessionId}` : ''})`)
+      return
     }
 
     const result = await billingService.consumeUsage({
@@ -6379,9 +6392,15 @@ async function authorizeMediaSpend(
     ? null
     : (tokenPayload.projectId || null)
   const chatSessionId = c.req.header('x-chat-session-id') || null
-  const pendingTurnUsd = billingProjectId
-    ? await getPendingBilledUsd(billingProjectId, chatSessionId).catch(() => 0)
-    : 0
+  // The turn's pending spend, resolved the same way `recordUsage` accumulates
+  // it: the credential's project, then the session the attributed workspace
+  // opened for this chat session. Missing the second hop let a media call
+  // inside a sentinel-token turn refuse itself mid-build (SHO-746).
+  const pendingTurnUsd = await getPendingBilledUsd(
+    billingProjectId,
+    chatSessionId,
+    resolveUsageAttribution(tokenPayload).workspaceId,
+  ).catch(() => 0)
 
   const decision = await withMediaSpendLock(billingWorkspaceId, async () => {
     const heldUsd = await sumMediaHolds(billingWorkspaceId)

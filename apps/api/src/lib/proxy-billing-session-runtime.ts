@@ -53,18 +53,39 @@ const EMPTY_RESULT = { billedUsd: 0, rawUsd: 0, totalTokens: 0 }
 interface LocalTurn {
   workspaceId: string
   userId: string
+  chatSessionId: string | null
   openedAt: number
   quality: BillingSessionQualitySignals
   usage: Required<BillingSessionFallbackUsage>
   requestCount: number
 }
 const localTurns = new Map<string, LocalTurn>()
-const turnKey = (projectId: string, chatSessionId?: string | null) => `${projectId}:${chatSessionId ?? ''}`
+const turnKey = (projectId: string | null, chatSessionId?: string | null) => `${projectId ?? ''}:${chatSessionId ?? ''}`
 
-/** Composite key first, then the projectId-only key, like the cloud session lookup. */
-function lookupLocalTurn(projectId: string, chatSessionId?: string | null): LocalTurn | undefined {
-  return (chatSessionId ? localTurns.get(turnKey(projectId, chatSessionId)) : undefined)
-    ?? localTurns.get(turnKey(projectId))
+/**
+ * Composite key first, then the projectId-only key, then — when the call's
+ * token names no project the turn was opened on (a sentinel, or another
+ * attached project's token) — the turn this workspace opened for the same chat
+ * session. Mirrors the cloud module's lookup (SHO-746).
+ */
+function lookupLocalTurn(
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): LocalTurn | undefined {
+  const projectKeys = projectId
+    ? (chatSessionId ? [turnKey(projectId, chatSessionId), turnKey(projectId)] : [turnKey(projectId)])
+    : []
+  for (const key of projectKeys) {
+    const turn = localTurns.get(key)
+    if (turn) return turn
+  }
+  if (!workspaceId) return undefined
+  for (const turn of localTurns.values()) {
+    if (turn.workspaceId !== workspaceId) continue
+    if (turn.chatSessionId === (chatSessionId ?? null)) return turn
+  }
+  return undefined
 }
 
 export const localBillingSession: BillingSessionSeam = {
@@ -72,6 +93,7 @@ export const localBillingSession: BillingSessionSeam = {
     localTurns.set(turnKey(projectId, chatSessionId), {
       workspaceId,
       userId,
+      chatSessionId: chatSessionId ?? null,
       openedAt: Date.now(),
       quality: {},
       usage: { model: 'sonnet', inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0 },
@@ -96,9 +118,9 @@ export const localBillingSession: BillingSessionSeam = {
   },
   hasSession: async () => false,
   hasActiveSession: async () => false,
-  accumulateUsage: async (projectId, model, inputTokens, outputTokens, cachedInputTokens = 0, cacheWriteTokens = 0, chatSessionId) => {
+  accumulateUsage: async (projectId, model, inputTokens, outputTokens, cachedInputTokens = 0, cacheWriteTokens = 0, chatSessionId, _reasoningTokens, _requestedModel, workspaceId) => {
     if (isShogoCloudForwarding()) return false
-    const turn = lookupLocalTurn(projectId, chatSessionId)
+    const turn = lookupLocalTurn(projectId, chatSessionId, workspaceId)
     if (!turn) return false
     turn.usage.model = model
     turn.usage.inputTokens += inputTokens
