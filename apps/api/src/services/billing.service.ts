@@ -54,6 +54,7 @@ import {
   isWalletExhaustedReason,
   overageBlockedReasonMessage,
   usageLimitErrorPayload,
+  USAGE_GATE_MINIMUM_USD,
   type BalanceCheck,
   type OverageBlockedReason,
   type UsageBlockReason,
@@ -94,15 +95,6 @@ function localModeNow(): boolean {
  * the row carries the real cost with `billedUsd: 0` (SHO-599).
  */
 export type UsageSource = 'daily' | 'monthly' | 'overage' | 'window' | 'promo' | 'refused'
-
-/**
- * The spend the usage gate admits on: any window room at or above this much.
- * `checkUsageBalance` and the debit's "a window is exhausted" branch must agree
- * on it, or a call the gate admits is refused — and a refused debit never moves
- * the window counters, so the next call is admitted and refused again forever
- * (SHO-599).
- */
-const USAGE_GATE_MINIMUM_USD = 0.001
 
 /** Identifies which rolling window gated a request. */
 export type UsageWindowKind = 'five_hour' | 'weekly'
