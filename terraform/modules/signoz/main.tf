@@ -79,9 +79,9 @@ variable "enable_metrics" {
 }
 
 variable "chart_version" {
-  description = "Version of SigNoz K8s Infra chart (leave empty/null to use latest)"
+  description = "Version of SigNoz K8s Infra chart (null = latest)"
   type        = string
-  default     = null # null = use latest available version
+  default     = "0.15.0"
   nullable    = true
 }
 
@@ -113,6 +113,44 @@ variable "tags" {
   description = "Tags to apply to resources"
   type        = map(string)
   default     = {}
+}
+
+variable "metrics_collection_interval" {
+  description = "How often host, kubelet and cluster metrics are collected. Keep at or below the smallest alert stepInterval (60s)."
+  type        = string
+  default     = "60s"
+}
+
+locals {
+  # Runs in the DaemonSet, before logs leave the node. A `filter` operator DROPS
+  # the entries its expression matches. Helm replaces lists, so the chart's own
+  # container-parser has to be repeated here, and must stay first: it is what
+  # sets the resource attributes the filters match on.
+  log_operators = [
+    {
+      id   = "container-parser"
+      type = "container"
+    },
+    {
+      # The activator keeps a concurrency entry for every deleted revision and
+      # logs this error with a stack trace for each one, every second, until it
+      # restarts. Its other errors are kept.
+      id   = "drop-activator-deleted-revisions"
+      type = "filter"
+      expr = "resource[\"k8s.container.name\"] == \"activator\" and body contains \"Error while getting revision\" and body contains \"not found\""
+    },
+    {
+      # Reconcile chatter. Warnings and errors are kept.
+      id   = "drop-knative-info"
+      type = "filter"
+      expr = "resource[\"k8s.namespace.name\"] == \"knative-serving\" and body startsWith \"{\\\"severity\\\":\\\"INFO\\\"\""
+    },
+    {
+      id   = "drop-kourier-kube-probes"
+      type = "filter"
+      expr = "resource[\"k8s.namespace.name\"] == \"kourier-system\" and body contains \"\\\"kube-probe/\" and body contains \"\\\" 200 \""
+    },
+  ]
 }
 
 # -----------------------------------------------------------------------------
@@ -150,6 +188,16 @@ resource "helm_release" "signoz_k8s_infra" {
   # DaemonSet agents may stay Pending on nodes without capacity — don't block
   wait    = false
   timeout = 600
+
+  # Ingest cost controls. SigNoz bills per log GB and per metric sample.
+  values = [yamlencode({
+    presets = {
+      hostMetrics    = { collectionInterval = var.metrics_collection_interval }
+      kubeletMetrics = { collectionInterval = var.metrics_collection_interval }
+      clusterMetrics = { collectionInterval = var.metrics_collection_interval }
+      logsCollection = { operators = local.log_operators }
+    }
+  })]
 
   # Automatically create namespace if it doesn't exist (fallback)
   create_namespace = !var.create_namespace
@@ -261,18 +309,6 @@ resource "helm_release" "signoz_k8s_infra" {
     value = "info"
   }
 
-  # Kubelet metrics (cAdvisor)
-  set {
-    name  = "otelAgent.kubeletMetrics.enabled"
-    value = "true"
-  }
-
-  # Node metrics
-  set {
-    name  = "otelAgent.hostMetrics.enabled"
-    value = "true"
-  }
-
   # =============================================================================
   # Labels and Annotations
   # =============================================================================
@@ -304,22 +340,6 @@ resource "helm_release" "signoz_k8s_infra" {
   # =============================================================================
   # Additional Configuration (optional)
   # =============================================================================
-
-  # Container logs - exclude noisy namespaces
-  set {
-    name  = "otelAgent.containerLogs.excludeNamespaces[0]"
-    value = "kube-system"
-  }
-
-  set {
-    name  = "otelAgent.containerLogs.excludeNamespaces[1]"
-    value = "kube-public"
-  }
-
-  set {
-    name  = "otelAgent.containerLogs.excludeNamespaces[2]"
-    value = "kube-node-lease"
-  }
 
   # Performance tuning
   set {

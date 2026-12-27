@@ -33,6 +33,25 @@ The `[Publish]` string-based alerts/dashboards continue to work: the substring
 still lives in the log body (inside `msg`, and after the pipeline runs, as the
 body itself).
 
+### Ingest cost
+
+SigNoz Cloud bills per GB of logs and traces and per metric sample, so three
+things are trimmed at the source:
+
+- **Logs**: `local.log_operators` in `main.tf` drops, on the node, the
+  activator's repeating `Error while getting revision ... not found`, INFO lines
+  from `knative-serving`, and successful `kube-probe` requests at Kourier.
+  `kubectl logs` still shows them.
+- **Metrics**: collected every 60s (`metrics_collection_interval`; the API uses
+  `OTEL_METRIC_EXPORT_INTERVAL`, default 60000). Do not write an alert with a
+  `stepInterval` below 60s.
+- **Traces**: the API does not export Prisma's wrapper spans
+  (`apps/api/src/lib/telemetry-config.ts`). Query `prisma:client:db_query`.
+
+To see what is being billed, query `signoz.meter.log.size`,
+`signoz.meter.span.size` and `signoz.meter.metric.datapoint.count` with
+`source: "meter"`.
+
 ### Bare-metal fleet (outside k8s)
 
 The metal Firecracker hosts run outside Kubernetes, so the k8s-infra DaemonSet
@@ -331,7 +350,8 @@ module "signoz" {
 | enable_logs | Enable log collection | bool | true | no |
 | enable_events | Enable event collection | bool | true | no |
 | enable_metrics | Enable metrics collection | bool | true | no |
-| chart_version | SigNoz K8s Infra chart version | string | "0.98.5" | no |
+| chart_version | SigNoz K8s Infra chart version (null = latest) | string | "0.15.0" | no |
+| metrics_collection_interval | Host, kubelet and cluster metric interval | string | "60s" | no |
 | resource_limits | Resource limits | object | See below | no |
 | resource_requests | Resource requests | object | See below | no |
 

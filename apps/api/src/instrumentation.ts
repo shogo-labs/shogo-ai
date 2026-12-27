@@ -9,6 +9,7 @@ import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trac
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions'
 import { PrismaInstrumentation } from '@prisma/instrumentation'
+import { IGNORED_PRISMA_SPANS, metricExportIntervalMs } from './lib/telemetry-config'
 
 const isEnabled = !!process.env.OTEL_EXPORTER_OTLP_ENDPOINT
 
@@ -65,7 +66,7 @@ if (isEnabled) {
 
   let instrumentations: any[] = []
   try {
-    instrumentations = [new PrismaInstrumentation()]
+    instrumentations = [new PrismaInstrumentation({ ignoreSpanTypes: IGNORED_PRISMA_SPANS })]
   } catch (err: any) {
     console.warn(`[OTEL] PrismaInstrumentation failed to initialize (likely import-in-the-middle incompatibility with Bun): ${err.message}`)
     console.warn(`[OTEL] Continuing without Prisma auto-instrumentation — manual spans still work`)
@@ -78,11 +79,12 @@ if (isEnabled) {
       headers,
       timeoutMillis: exportTimeoutMs,
     })
+    const exportIntervalMillis = metricExportIntervalMs()
     metricReader = new PeriodicExportingMetricReader({
       exporter: metricExporter,
-      exportIntervalMillis: 15_000,
+      exportIntervalMillis,
     })
-    console.log(`[OTEL] Metrics exporter configured → ${endpoint}/v1/metrics (15s interval)`)
+    console.log(`[OTEL] Metrics exporter configured → ${endpoint}/v1/metrics (${exportIntervalMillis}ms interval)`)
   } catch (err: any) {
     console.warn(`[OTEL] Failed to create metric exporter: ${err.message}`)
   }
