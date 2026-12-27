@@ -122,6 +122,29 @@ variable "metrics_collection_interval" {
 }
 
 locals {
+  # Not used by any alert, dashboard or API query, and billed per pod per sample.
+  disabled_kubelet_metrics = [
+    "k8s.pod.cpu_limit_utilization",
+    "k8s.pod.cpu_request_utilization",
+    "k8s.pod.memory_limit_utilization",
+    "k8s.pod.memory_request_utilization",
+    "k8s.pod.memory.available",
+    "k8s.pod.memory.major_page_faults",
+    "k8s.pod.memory.page_faults",
+    "k8s.pod.uptime",
+  ]
+  disabled_cluster_metrics = [
+    "k8s.container.cpu_limit",
+    "k8s.container.cpu_request",
+    "k8s.container.ephemeralstorage_limit",
+    "k8s.container.ephemeralstorage_request",
+    "k8s.container.memory_limit",
+    "k8s.container.memory_request",
+    "k8s.pod.status_reason",
+    "k8s.replicaset.available",
+    "k8s.replicaset.desired",
+  ]
+
   # Runs in the DaemonSet, before logs leave the node. A `filter` operator DROPS
   # the entries its expression matches. Helm replaces lists, so the chart's own
   # container-parser has to be repeated here, and must stay first: it is what
@@ -149,6 +172,13 @@ locals {
       id   = "drop-kourier-kube-probes"
       type = "filter"
       expr = "resource[\"k8s.namespace.name\"] == \"kourier-system\" and body contains \"\\\"kube-probe/\" and body contains \"\\\" 200 \""
+    },
+    {
+      # nginx access lines for requests that worked. Kourier logs the same
+      # requests one hop earlier; nginx errors and non-200s are kept.
+      id   = "drop-studio-nginx-success"
+      type = "filter"
+      expr = "resource[\"k8s.container.name\"] == \"web\" and resource[\"k8s.namespace.name\"] endsWith \"-system\" and body matches \"HTTP/[0-9.]+\\\" (200|304) \""
     },
   ]
 }
@@ -192,9 +222,17 @@ resource "helm_release" "signoz_k8s_infra" {
   # Ingest cost controls. SigNoz bills per log GB and per metric sample.
   values = [yamlencode({
     presets = {
-      hostMetrics    = { collectionInterval = var.metrics_collection_interval }
-      kubeletMetrics = { collectionInterval = var.metrics_collection_interval }
-      clusterMetrics = { collectionInterval = var.metrics_collection_interval }
+      hostMetrics = { collectionInterval = var.metrics_collection_interval }
+      kubeletMetrics = {
+        collectionInterval = var.metrics_collection_interval
+        # No `container` or `volume`: nothing reads them, pod metrics cover CPU and memory.
+        metricGroups = ["pod", "node"]
+        metrics      = { for name in local.disabled_kubelet_metrics : name => { enabled = false } }
+      }
+      clusterMetrics = {
+        collectionInterval = var.metrics_collection_interval
+        metrics            = { for name in local.disabled_cluster_metrics : name => { enabled = false } }
+      }
       logsCollection = { operators = local.log_operators }
     }
   })]

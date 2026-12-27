@@ -9,7 +9,14 @@ import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trac
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions'
 import { PrismaInstrumentation } from '@prisma/instrumentation'
-import { IGNORED_PRISMA_SPANS, metricExportIntervalMs } from './lib/telemetry-config'
+import {
+  DB_SPAN_SAMPLE_RATIO_ATTR,
+  DbSpanSampler,
+  IGNORED_PRISMA_SPANS,
+  dbSpanSampleRatio,
+  metricExportIntervalMs,
+  metricTemporality,
+} from './lib/telemetry-config'
 
 const isEnabled = !!process.env.OTEL_EXPORTER_OTLP_ENDPOINT
 
@@ -79,6 +86,7 @@ if (isEnabled) {
       headers,
       timeoutMillis: exportTimeoutMs,
     })
+    metricExporter.selectAggregationTemporality = metricTemporality
     const exportIntervalMillis = metricExportIntervalMs()
     metricReader = new PeriodicExportingMetricReader({
       exporter: metricExporter,
@@ -97,13 +105,16 @@ if (isEnabled) {
   // stdout line with trace_id/span_id so a SigNoz log pipeline can correlate
   // them with traces without depending on this process's OTLP export ("Option B").
 
+  const sampleRatio = dbSpanSampleRatio()
+
   sdk = new NodeSDK({
     resource: resourceFromAttributes({
       [ATTR_SERVICE_NAME]: process.env.OTEL_SERVICE_NAME || 'shogo-api',
       [ATTR_SERVICE_VERSION]: process.env.npm_package_version || '0.1.0',
       'deployment.environment.name': process.env.NODE_ENV || 'development',
+      [DB_SPAN_SAMPLE_RATIO_ATTR]: String(sampleRatio),
     }),
-    spanProcessors: [spanProcessor],
+    spanProcessors: [new DbSpanSampler(spanProcessor, sampleRatio)],
     metricReader,
     instrumentations,
   })
