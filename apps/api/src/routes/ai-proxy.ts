@@ -48,7 +48,7 @@ import {
 } from '../lib/learn-coach-model'
 import { MAX_DIGEST_INPUT_CHARS } from '../lib/analytics-digest-collector'
 import { getSummarizerModelId } from '../lib/summarizer-model'
-import { ABUSE_JUDGE_MAX_INPUT_CHARS, ABUSE_JUDGE_MAX_OUTPUT_TOKENS } from '../config/abuse-config'
+import { ABUSE_JUDGE_MODEL_ID, ABUSE_JUDGE_MAX_INPUT_CHARS, ABUSE_JUDGE_MAX_OUTPUT_TOKENS } from '../config/abuse-config'
 import {
   CONTEXT_SUMMARY_MAX_INPUT_CHARS,
   CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
@@ -4668,7 +4668,7 @@ export const INTERNAL_USAGE_POLICIES: Record<string, InternalUsagePolicy> = {
   },
   /** The daily abuse check's judge (see `services/abuse/judge.ts`). */
   abuse_check: {
-    model: () => resolveAgentModeDefault('basic'),
+    model: () => ABUSE_JUDGE_MODEL_ID,
     maxOutputTokens: () => ABUSE_JUDGE_MAX_OUTPUT_TOKENS,
     maxInputChars: ABUSE_JUDGE_MAX_INPUT_CHARS,
   },

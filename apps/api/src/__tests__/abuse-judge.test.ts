@@ -31,6 +31,12 @@ let _resolveLanguageModelImpl: (...args: any[]) => any = () => ({
 
 mock.module('../lib/resolve-language-model', () => ({
   resolveLanguageModel: (...args: any[]) => _resolveLanguageModelImpl(...args),
+  // abuse-config derives ABUSE_JUDGE_MODEL_ID from this.
+  DEFAULT_ASSISTANT_MODEL: 'hoshi-2-0',
+}))
+
+mock.module('../lib/internal-proxy-config', () => ({
+  ensureInternalProxyConfig: async () => {},
 }))
 
 mock.module('@shogo/model-catalog', () => ({
@@ -143,5 +149,39 @@ describe('judgeCandidate — no model transport', () => {
     const { judgeCandidate } = await import('../services/abuse/judge')
     const result = await judgeCandidate([makeTurn('t1')])
     expect(result).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 4. Which model scores a candidate, and how much room it gets
+// ---------------------------------------------------------------------------
+
+describe('judgeCandidate — model and completion budget', () => {
+  test('runs on the in-app assistant default (Hoshi), not an agent-mode model', async () => {
+    const seen: Array<{ modelId: string; headers?: Record<string, string> }> = []
+    _resolveLanguageModelImpl = (modelId: string, opts?: any) => {
+      seen.push({ modelId, headers: opts?.headers })
+      return { model: {}, billingModelId: 'hoshi-2-0', provider: 'custom' }
+    }
+
+    let maxOutputTokens: number | undefined
+    _generateTextImpl = async (args: any) => {
+      maxOutputTokens = args.maxOutputTokens
+      return { text: goodJson(['t1']) }
+    }
+
+    const { judgeCandidate } = await import('../services/abuse/judge')
+    await judgeCandidate([makeTurn('t1')])
+
+    // `basic` resolved to a Claude model, whose transport is a direct
+    // ANTHROPIC_API_KEY the API server cannot refresh; when that key lapsed
+    // every judge call 401'd and no candidate was ever flagged.
+    expect(seen[0]?.modelId).toBe('hoshi-2-0')
+    expect(seen[0]?.headers?.['x-shogo-usage-tag']).toBe('abuse_check')
+
+    // A reasoning model spends part of the budget before emitting any JSON.
+    // At the old 1,024 cap every transcript past ~2 turns came back empty and
+    // was discarded as malformed.
+    expect(maxOutputTokens).toBeGreaterThanOrEqual(4_096)
   })
 })
