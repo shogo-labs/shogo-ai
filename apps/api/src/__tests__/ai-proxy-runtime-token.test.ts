@@ -21,6 +21,7 @@ process.env.AI_PROXY_SECRET =
 
 const VALID_PROJECT_ID = 'proj_with_owner'
 const ORPHAN_PROJECT_ID = 'proj_orphan'
+let ownerBanned = false
 
 mock.module(
   '../lib/prisma',
@@ -49,6 +50,9 @@ mock.module(
           },
           findFirst: async () => ({ id: VALID_PROJECT_ID, name: 'Test' }),
         },
+        member: { findFirst: async () => ({ userId: 'ws_owner' }) },
+        signupRiskAssessment: { findUnique: async () => null },
+        user: { findUnique: async () => ({ emailVerified: true, bannedAt: ownerBanned ? new Date() : null }) },
         usageEvent: {
           create: async () => ({}),
         },
@@ -73,6 +77,7 @@ mock.module(
 
 const { deriveRuntimeToken } = await import('../lib/runtime-token')
 const { aiProxyRoutes } = await import('../routes/ai-proxy')
+const { _clearSignupTrustCacheForTests } = await import('../lib/signup-trust')
 
 describe('AI Proxy — runtime-token (rt_v1_*) auth', () => {
   let app: Hono
@@ -166,5 +171,32 @@ describe('AI Proxy — runtime-token (rt_v1_*) auth', () => {
       }),
     )
     expect(res.status).toBe(401)
+  })
+
+  test('a banned workspace owner gets 403 account_banned on both proxy surfaces', async () => {
+    const saved = process.env.SHOGO_LOCAL_MODE
+    delete process.env.SHOGO_LOCAL_MODE
+    ownerBanned = true
+    _clearSignupTrustCacheForTests()
+    try {
+      const openai = await app.fetch(
+        new Request('http://localhost/api/ai/v1/models', { headers: { Authorization: `Bearer ${validToken}` } }),
+      )
+      const anthropic = await app.fetch(
+        new Request('http://localhost/api/ai/anthropic/v1/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': validToken },
+          body: JSON.stringify({ model: 'claude-3-haiku-20240307', messages: [], max_tokens: 1 }),
+        }),
+      )
+      for (const res of [openai, anthropic]) {
+        expect(res.status).toBe(403)
+        expect(((await res.json()) as any).error.code).toBe('account_banned')
+      }
+    } finally {
+      ownerBanned = false
+      _clearSignupTrustCacheForTests()
+      if (saved !== undefined) process.env.SHOGO_LOCAL_MODE = saved
+    }
   })
 })

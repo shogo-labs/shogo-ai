@@ -259,9 +259,13 @@ describe('GET /api/voice/signed-url?projectId=X with x-runtime-token', () => {
     expect(body.signedUrl).toBe('wss://mock.elevenlabs/signed?x=1')
     expect(typeof body.agentId).toBe('string')
     expect(getSignedUrlMock).toHaveBeenCalled()
-    // Runtime-token path must not hit user/member lookups.
-    expect(mockPrisma.user.findUnique).not.toHaveBeenCalled()
-    expect(mockPrisma.member.findFirst).not.toHaveBeenCalled()
+    // The one lookup allowed on top is the ban check, never a profile read.
+    for (const [args] of mockPrisma.user.findUnique.mock.calls as any[]) {
+      expect(args.select).toEqual({ emailVerified: true, bannedAt: true })
+    }
+    for (const [args] of mockPrisma.member.findFirst.mock.calls as any[]) {
+      expect(args.where).toEqual({ workspaceId: expect.any(String), role: 'owner', projectId: null })
+    }
   })
 
   test('token for project A presented with projectId=B → 404 (scope mismatch)', async () => {

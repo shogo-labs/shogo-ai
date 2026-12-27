@@ -105,6 +105,19 @@ export type InternalIdentity =
   | { kind: 'project'; projectId: string }
   | { kind: 'workspace'; workspaceId: string }
 
+/** True (and logged) when the token's workspace is owned by a banned account. */
+async function refusedForBan(
+  c: Context,
+  scope: { projectId: string } | { workspaceId: string },
+): Promise<boolean> {
+  if (process.env.SHOGO_LOCAL_MODE === 'true') return false
+  const { isRuntimeOwnerBanned } = await import('../lib/runtime-owner-ban')
+  if (!(await isRuntimeOwnerBanned(scope))) return false
+  const ref = 'projectId' in scope ? scope.projectId : `ws:${scope.workspaceId}`
+  logAuthReject('owner_banned', ref, requestRoute(c))
+  return true
+}
+
 /**
  * Verify the HMAC-signed `x-runtime-token`.
  *
@@ -135,6 +148,7 @@ export async function authenticateRuntimeToken(
   const verified = verifyRuntimeToken(runtimeToken, projectId)
   if (verified.ok) {
     if (!projectId || verified.projectId === projectId) {
+      if (await refusedForBan(c, { projectId: verified.projectId })) return null
       return { kind: 'project', projectId: verified.projectId }
     }
     logAuthReject(`runtime_token_project_mismatch tokenProject=${verified.projectId}`, projectId, route)
@@ -144,6 +158,7 @@ export async function authenticateRuntimeToken(
   const { verifyWorkspaceRuntimeToken } = await import('../lib/workspace-runtime-token')
   const wsVerified = verifyWorkspaceRuntimeToken(runtimeToken)
   if (wsVerified.ok) {
+    if (await refusedForBan(c, { workspaceId: wsVerified.workspaceId })) return null
     if (!projectId) return { kind: 'workspace', workspaceId: wsVerified.workspaceId }
     const { resolveProjectWorkspaceId } = await import('../lib/project-runtime-token')
     const workspaceId = await resolveProjectWorkspaceId(projectId)

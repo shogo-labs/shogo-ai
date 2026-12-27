@@ -3,6 +3,7 @@
 
 import { prisma } from './prisma'
 import { verifyProxyToken, type ProxyTokenPayload } from './ai-proxy-token'
+import { isRuntimeOwnerBanned } from './runtime-owner-ban'
 import { verifyRuntimeToken } from './runtime-token'
 import { resolveApiKey } from '../routes/api-keys'
 
@@ -50,6 +51,7 @@ async function resolveRuntimeTokenPayload(token: string): Promise<ProxyTokenPayl
   })
   const userId = project?.members[0]?.userId ?? project?.workspace.members[0]?.userId
   if (!project || !userId) return null
+  if (await isRuntimeOwnerBanned({ workspaceId: project.workspaceId })) return null
 
   const now = Math.floor(Date.now() / 1000)
   return {

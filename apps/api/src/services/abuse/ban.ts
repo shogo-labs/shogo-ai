@@ -18,18 +18,35 @@ function isLocalMode(): boolean {
   return process.env.SHOGO_LOCAL_MODE === 'true'
 }
 
-/** Stop the runtimes of every project whose creator is a given user. */
-async function stopUserRuntimes(userId: string): Promise<void> {
+/**
+ * Suspend every runtime a banned user could still be running: the projects they
+ * created, plus every project and the session runtime of each workspace they
+ * own. Goes through the substrate, because cloud runtimes live on metal hosts
+ * and this process's RuntimeManager has never heard of them.
+ *
+ * Returns the runtime keys that could not be confirmed stopped, or null when the
+ * check itself failed and nothing is known.
+ */
+async function stopUserRuntimes(userId: string): Promise<string[] | null> {
   try {
-    const { getRuntimeManager } = await import('../../lib/runtime/manager')
-    const mgr = getRuntimeManager()
+    const owned = await prisma.member.findMany({
+      where: { userId, role: 'owner', projectId: null },
+      select: { workspaceId: true },
+    })
+    const workspaceIds = owned.flatMap((m) => (m.workspaceId ? [m.workspaceId] : []))
     const projects = await prisma.project.findMany({
-      where: { createdBy: userId },
+      where: { OR: [{ createdBy: userId }, { workspaceId: { in: workspaceIds } }] },
       select: { id: true },
     })
-    await Promise.allSettled(projects.map((p) => mgr.stop(p.id, 'banned')))
+    const { suspendRuntimes } = await import('../../lib/substrate/router')
+    const stillRunning = await suspendRuntimes({ workspaceIds, projectIds: projects.map((p) => p.id) })
+    if (stillRunning.length > 0) {
+      console.error(`[banUser] ${userId}: runtimes not confirmed stopped: ${stillRunning.join(', ')}`)
+    }
+    return stillRunning
   } catch (err) {
-    console.warn('[banUser] stopUserRuntimes failed', err instanceof Error ? err.message : err)
+    console.error('[banUser] stopUserRuntimes failed', err instanceof Error ? err.message : err)
+    return null
   }
 }
 
@@ -90,6 +107,8 @@ export interface BanResult {
   alreadyBanned: boolean
   sessionsDeleted: number
   keysRevoked: number
+  /** Runtime keys the ban could not confirm stopped; null when that check itself failed. */
+  runtimesStillRunning: string[] | null
 }
 
 /**
@@ -104,7 +123,7 @@ export async function banUser(params: {
   /** Flag ids to mark as 'banned'. */
   flagIds?: string[]
 }): Promise<BanResult> {
-  if (isLocalMode()) return { alreadyBanned: false, sessionsDeleted: 0, keysRevoked: 0 }
+  if (isLocalMode()) return { alreadyBanned: false, sessionsDeleted: 0, keysRevoked: 0, runtimesStillRunning: [] }
 
   const db = prisma
   const { userId, reason, bannedByUserId, flagIds } = params
@@ -145,7 +164,7 @@ export async function banUser(params: {
   await cancelUserTrials(userId)
 
   // 6. Stop runtimes (best-effort).
-  await stopUserRuntimes(userId)
+  const runtimesStillRunning = await stopUserRuntimes(userId)
 
   // 7. Mark flags as banned.
   if (flagIds && flagIds.length > 0) {
@@ -158,7 +177,7 @@ export async function banUser(params: {
   // 8. Invalidate signup-trust cache so the ban takes effect immediately.
   invalidateSignupTrustHold(userId)
 
-  return { alreadyBanned, sessionsDeleted, keysRevoked }
+  return { alreadyBanned, sessionsDeleted, keysRevoked, runtimesStillRunning }
 }
 
 export async function unbanUser(params: {

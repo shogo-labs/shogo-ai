@@ -53,6 +53,7 @@ import {
   CONTEXT_SUMMARY_MAX_INPUT_CHARS,
   CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
 } from '../services/chat-history-seed.service'
+import { isRuntimeOwnerBanned } from '../lib/runtime-owner-ban'
 import { verifyRuntimeToken } from '../lib/runtime-token'
 import { resolveApiKey } from './api-keys'
 import { resolveApiKeyForRequest } from '../lib/api-key-request'
@@ -6541,6 +6542,9 @@ export function aiProxyRoutes() {
     const ownerUserId =
       project?.members[0]?.userId ?? project?.workspace.members[0]?.userId
     if (!project || !ownerUserId) return null
+    if (await isRuntimeOwnerBanned({ workspaceId: project.workspaceId })) {
+      throw new SignupTrustHoldError('account_banned')
+    }
     const now = Math.floor(Date.now() / 1000)
     return {
       projectId: verified.projectId,

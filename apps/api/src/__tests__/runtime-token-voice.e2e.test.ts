@@ -263,9 +263,13 @@ describe('E2E: pod → Shogo API runtime-token flow', () => {
     // was asked for a signed URL, and a per-project agent row exists.
     expect(getSignedUrlMock).toHaveBeenCalledTimes(1)
     expect(createAgentMock).toHaveBeenCalledTimes(1)
-    // Runtime-token path must not touch user/member tables.
-    expect(mockPrisma.user.findUnique).not.toHaveBeenCalled()
-    expect(mockPrisma.member.findFirst).not.toHaveBeenCalled()
+    // The one lookup allowed on top is the ban check, never a profile read.
+    for (const [args] of mockPrisma.user.findUnique.mock.calls as any[]) {
+      expect(args.select).toEqual({ emailVerified: true, bannedAt: true })
+    }
+    for (const [args] of mockPrisma.member.findFirst.mock.calls as any[]) {
+      expect(args.where).toEqual({ workspaceId: expect.any(String), role: 'owner', projectId: null })
+    }
   })
 
   test('second browser request is idempotent (reuses existing EL agent)', async () => {

@@ -23,6 +23,7 @@ export {
   getPublishSubstrate,
   destroyProjectRuntime,
   resizeProjectRuntime,
+  suspendRuntimes,
   unpublishProjectEverywhere,
   type SubstrateRouterOpts,
 } from './router'

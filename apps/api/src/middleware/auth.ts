@@ -38,6 +38,7 @@ import type { Permission } from "@shogo/authz"
 import { authorize, decide, denialResponse, getAccess } from "../lib/authz"
 import { projectRoutePermission } from "../lib/authz/project-routes"
 import { getSignupTrustHold, signupTrustHoldPayload } from "../lib/signup-trust"
+import { isRuntimeOwnerBanned } from "../lib/runtime-owner-ban"
 import { trackReturnVisit } from "../lib/product-events"
 import { isPublicChannelIngressPath } from "./api-auth-gate"
 import {
@@ -424,6 +425,9 @@ export async function authMiddleware(c: Context, next: Next) {
         return runtimeGoneResponse(c)
       }
       if (runtimeAuth) {
+        if (runtimeAuth.workspaceId && (await isRuntimeOwnerBanned({ workspaceId: runtimeAuth.workspaceId }))) {
+          return c.json(signupTrustHoldPayload('account_banned'), 403)
+        }
         c.set("auth", runtimeAuth)
         await next()
         return
