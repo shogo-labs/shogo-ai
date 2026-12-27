@@ -20,6 +20,7 @@ import {
   isMetalEnabled as metalEnabled,
   isMetalEligibleProject as metalEligible,
 } from '../metal-eligibility'
+import { projectRuntimeKey, workspaceSessionRuntimeKey } from '../runtime-key'
 import { isPublishMetalAuthoritative as publishMetalAuthoritative } from '../publish-substrate-config'
 
 export interface SubstrateRouterOpts {
@@ -30,6 +31,11 @@ export interface SubstrateRouterOpts {
   _isPublishMetalAuthoritative?: () => boolean
   _metalSubstrate?: ProjectSubstrate
   _knativeSubstrate?: ProjectSubstrate
+}
+
+export interface SuspendRuntimesOpts extends SubstrateRouterOpts {
+  /** Stop one metal runtime by key; resolves true once it is not running. */
+  _stopMetalRuntime?: (runtimeKey: string) => Promise<boolean>
 }
 
 function defaultIsKubernetes(): boolean {
@@ -188,4 +194,51 @@ export async function unpublishProjectEverywhere(
   )
 
   await Promise.all(jobs)
+}
+
+/**
+ * Suspend every dev/preview and workspace-session runtime in the lists, on the
+ * substrate that owns it, and return the runtime keys that are NOT confirmed
+ * stopped. A host refuses to suspend a runtime in the middle of an agent turn,
+ * so a refusal is an answer the caller must see, not a success.
+ *
+ * Suspend, not destroy: the project's files and snapshot are kept.
+ */
+export async function suspendRuntimes(
+  target: { workspaceIds: string[]; projectIds: string[] },
+  opts: SuspendRuntimesOpts = {},
+): Promise<string[]> {
+  const isK8s = opts._isKubernetes ?? defaultIsKubernetes
+  if (!isK8s()) return []
+
+  const isMetalEnabled = opts._isMetalEnabled ?? (() => metalEnabled())
+  const jobs: { key: string; run: () => Promise<boolean> }[] = []
+
+  if (opts._stopMetalRuntime || isMetalEnabled()) {
+    const stop =
+      opts._stopMetalRuntime ??
+      (await import('../metal-warm-pool-controller')).stopMetalRuntimeConfirmed
+    const keys = [
+      ...target.projectIds.map((id) => projectRuntimeKey(id)),
+      ...target.workspaceIds.map((id) => workspaceSessionRuntimeKey(id)),
+    ]
+    for (const key of keys) jobs.push({ key, run: () => stop(key) })
+  } else {
+    const knative = opts._knativeSubstrate ?? (await makeKnativeSubstrate())
+    for (const id of target.projectIds) {
+      jobs.push({ key: projectRuntimeKey(id), run: async () => (await knative.stop(id), true) })
+    }
+  }
+
+  const results = await Promise.all(
+    jobs.map(async ({ key, run }) => {
+      try {
+        return (await run()) ? null : key
+      } catch (err: any) {
+        console.warn(`[substrate] suspend ${key} failed: ${err?.message ?? err}`)
+        return key
+      }
+    }),
+  )
+  return results.filter((key): key is string => key !== null)
 }

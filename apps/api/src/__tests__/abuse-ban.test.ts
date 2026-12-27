@@ -172,7 +172,7 @@ describe('banUser contract (via policy + hold logic)', () => {
       // Import fresh each time since local mode is read at call time.
       const { banUser } = await import('../services/abuse/ban')
       const result = await banUser({ userId: 'any', reason: 'test', bannedByUserId: null })
-      expect(result).toEqual({ alreadyBanned: false, sessionsDeleted: 0, keysRevoked: 0 })
+      expect(result).toEqual({ alreadyBanned: false, sessionsDeleted: 0, keysRevoked: 0, runtimesStillRunning: [] })
     } finally {
       process.env.SHOGO_LOCAL_MODE = original
     }

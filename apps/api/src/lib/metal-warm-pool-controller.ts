@@ -2100,6 +2100,15 @@ export class MetalWarmPoolController {
     })
   }
 
+  /** `stopProject`, telling "placed nowhere" apart from "the host refused". */
+  async stopRuntimeConfirmed(runtimeKey: string): Promise<boolean> {
+    // No placement means "nothing to stop" only if this process can see the
+    // fleet. With no live host in view (registry down, not connected yet) an
+    // empty answer proves nothing.
+    if (!(await this.hostForProject(runtimeKey))) return (await this.liveHostsShared()).length > 0
+    return (await this.stopProject(runtimeKey)).suspended
+  }
+
   private async requestStop(host: HostEntry, projectId: string): Promise<StopResult> {
     try {
       const res = await this.agentFetch(host, `http://${host.meshIp}:${host.agentPort}/stop`, () => ({
@@ -2967,6 +2976,15 @@ export async function getMetalProjectStatus(projectId: string) {
 /** Suspend a project on metal, freeing host RAM (substrate.stop). */
 export async function stopMetalProject(projectId: string): Promise<StopResult> {
   return getMetalWarmPoolController().stopProject(projectId)
+}
+
+/**
+ * Suspend the runtime at an exact key and say whether it is now not running.
+ * A key placed on no host has nothing to stop, which counts as stopped as long
+ * as the fleet is visible from here.
+ */
+export async function stopMetalRuntimeConfirmed(runtimeKey: string): Promise<boolean> {
+  return getMetalWarmPoolController().stopRuntimeConfirmed(runtimeKey)
 }
 
 /** Permanently destroy a project's metal runtime fleet-wide (substrate.destroy). */

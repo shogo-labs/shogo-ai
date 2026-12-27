@@ -72,6 +72,9 @@ const mockPrisma = {
   member: {
     findFirst: mock(async () => null),
   },
+  signupRiskAssessment: {
+    findUnique: mock(async () => null),
+  },
 }
 
 mock.module('../lib/prisma', () => ({ prisma: mockPrisma }))
@@ -85,6 +88,7 @@ mock.module('../routes/api-keys', () => ({
 // ─── Import real code under test (AFTER mocks) ────────────────────────────
 const { deriveRuntimeToken } = await import('../lib/runtime-token')
 const { authMiddleware } = await import('../middleware/auth')
+const { _clearSignupTrustCacheForTests } = await import('../lib/signup-trust')
 import type { AuthContext } from '../middleware/auth'
 
 /**
@@ -147,8 +151,13 @@ describe('authMiddleware × x-runtime-token → AuthContext.userId', () => {
     // The middleware must NOT do a separate prisma.user.findUnique on
     // the resolved id — the owner is resolved inline with the project
     // existence check.
-    expect(mockPrisma.user.findUnique).not.toHaveBeenCalled()
-    expect(mockPrisma.member.findFirst).not.toHaveBeenCalled()
+    // The one lookup allowed on top is the ban check, never a profile read.
+    for (const [args] of mockPrisma.user.findUnique.mock.calls as any[]) {
+      expect(args.select).toEqual({ emailVerified: true, bannedAt: true })
+    }
+    for (const [args] of mockPrisma.member.findFirst.mock.calls as any[]) {
+      expect(args.where).toEqual({ workspaceId: expect.any(String), role: 'owner', projectId: null })
+    }
   })
 
   test('workspace-owner fallback: no project-scoped owner → userId = workspace owner', async () => {
@@ -248,5 +257,29 @@ describe('authMiddleware × x-runtime-token → AuthContext.userId', () => {
     expect(res.status).toBe(410)
     const body: any = await res.json()
     expect(body.error.code).toBe('project_gone')
+  })
+
+  test('banned workspace owner → 403 account_banned, whoever the project owner is', async () => {
+    const saved = process.env.SHOGO_LOCAL_MODE
+    delete process.env.SHOGO_LOCAL_MODE
+    _clearSignupTrustCacheForTests()
+    mockPrisma.member.findFirst.mockImplementationOnce(async () => ({ userId: WORKSPACE_OWNER_USER_ID }) as any)
+    mockPrisma.user.findUnique.mockImplementationOnce(async () => ({ emailVerified: true, bannedAt: new Date() }) as any)
+    try {
+      projectsById.set(PROJECT_ID, {
+        id: PROJECT_ID,
+        workspaceId: WORKSPACE_ID,
+        projectOwners: [PROJECT_OWNER_USER_ID],
+        workspaceOwners: [WORKSPACE_OWNER_USER_ID],
+      })
+      const res = await createProbeApp().request(`/probe/${PROJECT_ID}`, {
+        headers: { 'x-runtime-token': deriveRuntimeToken(PROJECT_ID) },
+      })
+      expect(res.status).toBe(403)
+      expect(((await res.json()) as any).error.code).toBe('account_banned')
+    } finally {
+      _clearSignupTrustCacheForTests()
+      if (saved !== undefined) process.env.SHOGO_LOCAL_MODE = saved
+    }
   })
 })
