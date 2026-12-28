@@ -79,9 +79,9 @@ variable "enable_metrics" {
 }
 
 variable "chart_version" {
-  description = "Version of SigNoz K8s Infra chart (leave empty/null to use latest)"
+  description = "Version of SigNoz K8s Infra chart (null = latest)"
   type        = string
-  default     = null # null = use latest available version
+  default     = "0.15.0"
   nullable    = true
 }
 
@@ -113,6 +113,74 @@ variable "tags" {
   description = "Tags to apply to resources"
   type        = map(string)
   default     = {}
+}
+
+variable "metrics_collection_interval" {
+  description = "How often host, kubelet and cluster metrics are collected. Keep at or below the smallest alert stepInterval (60s)."
+  type        = string
+  default     = "60s"
+}
+
+locals {
+  # Not used by any alert, dashboard or API query, and billed per pod per sample.
+  disabled_kubelet_metrics = [
+    "k8s.pod.cpu_limit_utilization",
+    "k8s.pod.cpu_request_utilization",
+    "k8s.pod.memory_limit_utilization",
+    "k8s.pod.memory_request_utilization",
+    "k8s.pod.memory.available",
+    "k8s.pod.memory.major_page_faults",
+    "k8s.pod.memory.page_faults",
+    "k8s.pod.uptime",
+  ]
+  disabled_cluster_metrics = [
+    "k8s.container.cpu_limit",
+    "k8s.container.cpu_request",
+    "k8s.container.ephemeralstorage_limit",
+    "k8s.container.ephemeralstorage_request",
+    "k8s.container.memory_limit",
+    "k8s.container.memory_request",
+    "k8s.pod.status_reason",
+    "k8s.replicaset.available",
+    "k8s.replicaset.desired",
+  ]
+
+  # Runs in the DaemonSet, before logs leave the node. A `filter` operator DROPS
+  # the entries its expression matches. Helm replaces lists, so the chart's own
+  # container-parser has to be repeated here, and must stay first: it is what
+  # sets the resource attributes the filters match on.
+  log_operators = [
+    {
+      id   = "container-parser"
+      type = "container"
+    },
+    {
+      # The activator keeps a concurrency entry for every deleted revision and
+      # logs this error with a stack trace for each one, every second, until it
+      # restarts. Its other errors are kept.
+      id   = "drop-activator-deleted-revisions"
+      type = "filter"
+      expr = "resource[\"k8s.container.name\"] == \"activator\" and body contains \"Error while getting revision\" and body contains \"not found\""
+    },
+    {
+      # Reconcile chatter. Warnings and errors are kept.
+      id   = "drop-knative-info"
+      type = "filter"
+      expr = "resource[\"k8s.namespace.name\"] == \"knative-serving\" and body startsWith \"{\\\"severity\\\":\\\"INFO\\\"\""
+    },
+    {
+      id   = "drop-kourier-kube-probes"
+      type = "filter"
+      expr = "resource[\"k8s.namespace.name\"] == \"kourier-system\" and body contains \"\\\"kube-probe/\" and body contains \"\\\" 200 \""
+    },
+    {
+      # nginx access lines for requests that worked. Kourier logs the same
+      # requests one hop earlier; nginx errors and non-200s are kept.
+      id   = "drop-studio-nginx-success"
+      type = "filter"
+      expr = "resource[\"k8s.container.name\"] == \"web\" and resource[\"k8s.namespace.name\"] endsWith \"-system\" and body matches \"HTTP/[0-9.]+\\\" (200|304) \""
+    },
+  ]
 }
 
 # -----------------------------------------------------------------------------
@@ -150,6 +218,24 @@ resource "helm_release" "signoz_k8s_infra" {
   # DaemonSet agents may stay Pending on nodes without capacity — don't block
   wait    = false
   timeout = 600
+
+  # Ingest cost controls. SigNoz bills per log GB and per metric sample.
+  values = [yamlencode({
+    presets = {
+      hostMetrics = { collectionInterval = var.metrics_collection_interval }
+      kubeletMetrics = {
+        collectionInterval = var.metrics_collection_interval
+        # No `container` or `volume`: nothing reads them, pod metrics cover CPU and memory.
+        metricGroups = ["pod", "node"]
+        metrics      = { for name in local.disabled_kubelet_metrics : name => { enabled = false } }
+      }
+      clusterMetrics = {
+        collectionInterval = var.metrics_collection_interval
+        metrics            = { for name in local.disabled_cluster_metrics : name => { enabled = false } }
+      }
+      logsCollection = { operators = local.log_operators }
+    }
+  })]
 
   # Automatically create namespace if it doesn't exist (fallback)
   create_namespace = !var.create_namespace
@@ -261,18 +347,6 @@ resource "helm_release" "signoz_k8s_infra" {
     value = "info"
   }
 
-  # Kubelet metrics (cAdvisor)
-  set {
-    name  = "otelAgent.kubeletMetrics.enabled"
-    value = "true"
-  }
-
-  # Node metrics
-  set {
-    name  = "otelAgent.hostMetrics.enabled"
-    value = "true"
-  }
-
   # =============================================================================
   # Labels and Annotations
   # =============================================================================
@@ -304,22 +378,6 @@ resource "helm_release" "signoz_k8s_infra" {
   # =============================================================================
   # Additional Configuration (optional)
   # =============================================================================
-
-  # Container logs - exclude noisy namespaces
-  set {
-    name  = "otelAgent.containerLogs.excludeNamespaces[0]"
-    value = "kube-system"
-  }
-
-  set {
-    name  = "otelAgent.containerLogs.excludeNamespaces[1]"
-    value = "kube-public"
-  }
-
-  set {
-    name  = "otelAgent.containerLogs.excludeNamespaces[2]"
-    value = "kube-node-lease"
-  }
 
   # Performance tuning
   set {

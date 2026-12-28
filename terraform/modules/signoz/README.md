@@ -33,6 +33,32 @@ The `[Publish]` string-based alerts/dashboards continue to work: the substring
 still lives in the log body (inside `msg`, and after the pipeline runs, as the
 body itself).
 
+### Ingest cost
+
+SigNoz Cloud bills per GB of logs and traces and per metric sample, so three
+things are trimmed at the source:
+
+- **Logs**: `local.log_operators` in `main.tf` drops, on the node, the
+  activator's repeating `Error while getting revision ... not found`, INFO lines
+  from `knative-serving`, successful `kube-probe` requests at Kourier, and 200/304
+  access lines from studio nginx (Kourier logs the same requests).
+  `kubectl logs` still shows them.
+- **Metrics**: collected every 60s (`metrics_collection_interval`; the API uses
+  `OTEL_METRIC_EXPORT_INTERVAL`, default 60000). Do not write an alert with a
+  `stepInterval` below 60s. Container and volume metrics, and the ones in
+  `disabled_*_metrics`, are off: enable what you need before alerting on it.
+  API histograms are sent as deltas, counters as cumulative totals.
+- **Traces**: the API does not export Prisma's wrapper spans
+  (`apps/api/src/lib/telemetry-config.ts`). Query `prisma:client:db_query`. SQL and
+  session-lookup spans are exported for 5% of traces plus every one that failed
+  or took >= 100 ms, so divide fast-span counts by the
+  `shogo.db_span_sample_ratio` resource attribute. To see all SQL while
+  debugging, set `SHOGO_DB_SPAN_SAMPLE_RATIO=1` on the API.
+
+To see what is being billed, query `signoz.meter.log.size`,
+`signoz.meter.span.size` and `signoz.meter.metric.datapoint.count` with
+`source: "meter"`.
+
 ### Bare-metal fleet (outside k8s)
 
 The metal Firecracker hosts run outside Kubernetes, so the k8s-infra DaemonSet
@@ -331,7 +357,8 @@ module "signoz" {
 | enable_logs | Enable log collection | bool | true | no |
 | enable_events | Enable event collection | bool | true | no |
 | enable_metrics | Enable metrics collection | bool | true | no |
-| chart_version | SigNoz K8s Infra chart version | string | "0.98.5" | no |
+| chart_version | SigNoz K8s Infra chart version (null = latest) | string | "0.15.0" | no |
+| metrics_collection_interval | Host, kubelet and cluster metric interval | string | "60s" | no |
 | resource_limits | Resource limits | object | See below | no |
 | resource_requests | Resource requests | object | See below | no |
 
