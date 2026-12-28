@@ -42,9 +42,6 @@ import {
 } from '../services/provider-credentials.service'
 import {
   resolveEnablePricing,
-  refreshModelPricingFromLiteLLM,
-  getPricingRefreshedAt,
-  isPricingStale,
 } from '../services/model-pricing-catalog.service'
 import { MODEL_FAMILIES as MODEL_FAMILIES_VALUES } from '@shogo/model-catalog'
 
@@ -514,7 +511,7 @@ export function adminModelCatalogRoutes() {
         } else if (enabled) {
           // Auto-fill per-token pricing + context window from the LiteLLM
           // catalog (falling back to the per-family bucket) so the model is
-          // never billed at $0. The daily refresh keeps these current.
+          // never billed at $0. Only an admin edit changes them afterwards.
           const pricing = await resolveEnablePricing(apiModel)
           const effectiveContextWindow = contextWindow ?? pricing.contextWindow ?? null
           await (prisma as any).modelDefinition.create({
@@ -544,38 +541,6 @@ export function adminModelCatalogRoutes() {
       }
       await invalidateModelRegistry()
       return c.json({ ok: true })
-    } catch (err: any) {
-      return c.json({ error: err.message }, 500)
-    }
-  })
-
-  // GET /pricing/status — when token prices were last refreshed from LiteLLM.
-  router.get('/pricing/status', async (c) => {
-    try {
-      const [refreshedAt, stale] = await Promise.all([getPricingRefreshedAt(), isPricingStale()])
-      return c.json({ refreshedAt, stale })
-    } catch (err: any) {
-      return c.json({ error: err.message }, 500)
-    }
-  })
-
-  // POST /pricing/refresh — pull the latest LiteLLM rate card and update pricing
-  // + context window on matching model_definitions. `force` refreshes even when
-  // fresh; otherwise it only refreshes when the daily TTL has elapsed (so the
-  // AI page can fire this on load without hammering GitHub).
-  router.post('/pricing/refresh', async (c) => {
-    try {
-      const body = await c.req.json().catch(() => ({}))
-      const force = body?.force === true
-      const auth = c.get('auth') as any
-      const userId = auth?.user?.id || 'unknown'
-
-      if (!force && !(await isPricingStale())) {
-        return c.json({ ok: true, skipped: true, refreshedAt: await getPricingRefreshedAt(), updated: 0, total: 0 })
-      }
-      const result = await refreshModelPricingFromLiteLLM(userId)
-      if (result.ok) await invalidateModelRegistry()
-      return c.json(result)
     } catch (err: any) {
       return c.json({ error: err.message }, 500)
     }

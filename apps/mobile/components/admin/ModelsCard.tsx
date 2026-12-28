@@ -34,7 +34,6 @@ import {
   ChevronRight,
   Check,
   Search,
-  RefreshCw,
   Sparkles,
   AlertTriangle,
 } from 'lucide-react-native'
@@ -135,20 +134,6 @@ const EMPTY_MODEL_FORM: ModelFormState = {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/** Compact relative-time label for the pricing "last updated" line. */
-function timeAgo(iso: string | null): string {
-  if (!iso) return 'never'
-  const t = Date.parse(iso)
-  if (!Number.isFinite(t)) return 'never'
-  const s = Math.max(0, Math.floor((Date.now() - t) / 1000))
-  if (s < 60) return 'just now'
-  const m = Math.floor(s / 60)
-  if (m < 60) return `${m}m ago`
-  const h = Math.floor(m / 60)
-  if (h < 24) return `${h}h ago`
-  return `${Math.floor(h / 24)}d ago`
-}
 
 function num(s: string): number {
   const n = Number(s)
@@ -621,8 +606,6 @@ export function ModelsCard({ platform, localMode }: { platform: PlatformApi; loc
   const [keyState, setKeyState] = useState<Record<string, { configured: boolean; mask: string }>>({})
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
 
-  const [pricingRefreshedAt, setPricingRefreshedAt] = useState<string | null>(null)
-  const [pricingRefreshing, setPricingRefreshing] = useState(false)
 
   // Add/edit form
   const [showForm, setShowForm] = useState(false)
@@ -670,44 +653,6 @@ export function ModelsCard({ platform, localMode }: { platform: PlatformApi; loc
   useEffect(() => {
     Promise.all([loadKeys(), reload()]).finally(() => setIsLoading(false))
   }, [loadKeys, reload])
-
-  // Pricing freshness: surface last LiteLLM refresh + auto-refresh once stale.
-  useEffect(() => {
-    let cancelled = false
-    ;(async () => {
-      try {
-        const status = await platform.getPricingStatus()
-        if (cancelled) return
-        setPricingRefreshedAt(status.refreshedAt)
-        if (status.stale) {
-          setPricingRefreshing(true)
-          const res = await platform.refreshModelPricing(false)
-          if (cancelled) return
-          if (res.refreshedAt) setPricingRefreshedAt(res.refreshedAt)
-        }
-      } catch {
-        /* non-fatal */
-      } finally {
-        if (!cancelled) setPricingRefreshing(false)
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [platform])
-
-  const refreshPrices = useCallback(async () => {
-    setPricingRefreshing(true)
-    try {
-      const res = await platform.refreshModelPricing(true)
-      if (res.refreshedAt) setPricingRefreshedAt(res.refreshedAt)
-      await reload()
-    } catch {
-      /* non-fatal */
-    } finally {
-      setPricingRefreshing(false)
-    }
-  }, [platform, reload])
 
   // -------------------------------------------------------------------------
   // Provider keys
@@ -1010,23 +955,6 @@ export function ModelsCard({ platform, localMode }: { platform: PlatformApi; loc
         <Text className="text-xs text-muted-foreground mt-1">
           Add provider keys, then add models — pick a live model for a known provider or customize every field.
         </Text>
-        <View className="flex-row items-center justify-between mt-2">
-          <Text className="text-[11px] text-muted-foreground flex-1">
-            Token prices auto-update daily from LiteLLM · updated {timeAgo(pricingRefreshedAt)}
-          </Text>
-          <Pressable
-            onPress={refreshPrices}
-            disabled={pricingRefreshing}
-            className="flex-row items-center gap-1 px-2 py-1 rounded bg-muted active:bg-muted/70"
-          >
-            {pricingRefreshing ? (
-              <Spinner size="small" />
-            ) : (
-              <RefreshCw size={11} className="text-muted-foreground" />
-            )}
-            <Text className="text-[11px] text-muted-foreground">Refresh prices</Text>
-          </Pressable>
-        </View>
       </View>
 
       {/* Provider API keys */}

@@ -483,6 +483,41 @@ describe('admin models CRUD', () => {
   })
 })
 
+describe('existing model prices', () => {
+  const originalFetch = globalThis.fetch
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+  })
+
+  // The admin pages of already-installed apps still call this endpoint.
+  test.each([false, true])('are not changed by a price refresh (force=%p)', async (force) => {
+    globalThis.fetch = (async () =>
+      Response.json({
+        'gpt-5-mini': { input_cost_per_token: 9e-6, cache_read_input_token_cost: 9e-6, output_cost_per_token: 9e-6 },
+      })) as any
+    models.set('m1', {
+      id: 'm1',
+      provider: 'openai',
+      apiModel: 'gpt-5-mini',
+      inputPerMillion: 0.33,
+      cachedInputPerMillion: 0.005,
+      cacheWritePerMillion: 0,
+      outputPerMillion: 1.3,
+      updatedBy: 'admin',
+    })
+
+    const res = await post('/pricing/refresh', { force })
+
+    expect(models.get('m1')).toMatchObject({
+      inputPerMillion: 0.33,
+      cachedInputPerMillion: 0.005,
+      outputPerMillion: 1.3,
+      updatedBy: 'admin',
+    })
+    expect(res.status).toBe(404)
+  })
+})
+
 describe('admin public-models', () => {
   test('GET returns an empty list when unset', async () => {
     const res = await get('/public-models')
