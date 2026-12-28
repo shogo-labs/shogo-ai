@@ -1479,123 +1479,20 @@ jobs:
           kubectl create namespace ${{ env.NS_SYSTEM }} --dry-run=client -o yaml | kubectl apply -f -
           kubectl create namespace ${{ env.NS_WORKSPACES }} --dry-run=client -o yaml | kubectl apply -f -
 
-      - name: Create or update secrets
+      - name: Verify server-managed runtime secrets
         run: |
-          SECRET_ARGS=(
-            --from-literal=ANTHROPIC_API_KEY="${{ secrets.ANTHROPIC_API_KEY }}"
-          )
-          if [ -n "${{ secrets.BETTER_AUTH_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=BETTER_AUTH_SECRET="${{ secrets.BETTER_AUTH_SECRET }}"); fi
-          if [ -n "${{ secrets.STRIPE_SECRET_KEY }}" ]; then SECRET_ARGS+=(--from-literal=STRIPE_SECRET_KEY="${{ secrets.STRIPE_SECRET_KEY }}"); fi
-          if [ -n "${{ secrets.STRIPE_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=STRIPE_WEBHOOK_SECRET="${{ secrets.STRIPE_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.STRIPE_CONNECT_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=STRIPE_CONNECT_WEBHOOK_SECRET="${{ secrets.STRIPE_CONNECT_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.GH_APP_ID }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_ID="${{ secrets.GH_APP_ID }}"); fi
-          if [ -n "${{ secrets.GH_APP_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_CLIENT_ID="${{ secrets.GH_APP_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.GH_APP_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_CLIENT_SECRET="${{ secrets.GH_APP_CLIENT_SECRET }}"); fi
-          if [ -n "${{ secrets.GH_APP_PRIVATE_KEY }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_PRIVATE_KEY="${{ secrets.GH_APP_PRIVATE_KEY }}"); fi
-          if [ -n "${{ secrets.GH_APP_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_WEBHOOK_SECRET="${{ secrets.GH_APP_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.GH_APP_SLUG }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_SLUG="${{ secrets.GH_APP_SLUG }}"); fi
-          if [ -n "${{ secrets.GOOGLE_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=GOOGLE_CLIENT_ID="${{ secrets.GOOGLE_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.GOOGLE_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=GOOGLE_CLIENT_SECRET="${{ secrets.GOOGLE_CLIENT_SECRET }}"); fi
-          if [ -n "${{ secrets.SERPER_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=SERPER_API_KEY="${{ secrets.SERPER_API_KEY }}"); fi
-          if [ -n "${{ secrets.COMPOSIO_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=COMPOSIO_API_KEY="${{ secrets.COMPOSIO_API_KEY }}"); fi
-          if [ -n "${{ secrets.COMPOSIO_PROJECT_ID }}" ]; then SECRET_ARGS+=(--from-literal=COMPOSIO_PROJECT_ID="${{ secrets.COMPOSIO_PROJECT_ID }}"); fi
-          if [ -n "${{ secrets.OPENAI_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}"); fi
-          if [ -n "${{ secrets.GOOGLE_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=GOOGLE_API_KEY="${{ secrets.GOOGLE_API_KEY }}"); fi
-          if [ -n "${{ secrets.HIGGSFIELD_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=HIGGSFIELD_API_KEY="${{ secrets.HIGGSFIELD_API_KEY }}"); fi
-          if [ -n "${{ secrets.ZERNIO_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=ZERNIO_API_KEY="${{ secrets.ZERNIO_API_KEY }}"); fi
-          if [ -n "${{ secrets.ZERNIO_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=ZERNIO_WEBHOOK_SECRET="${{ secrets.ZERNIO_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.EXPO_ACCOUNT_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=EXPO_ACCOUNT_TOKEN="${{ secrets.EXPO_ACCOUNT_TOKEN }}"); fi
-          if [ -n "${{ secrets.EXPO_ACCOUNT_ID }}" ]; then SECRET_ARGS+=(--from-literal=EXPO_ACCOUNT_ID="${{ secrets.EXPO_ACCOUNT_ID }}"); fi
-          # Shogo's Google Play publisher service account (one account, invited
-          # into each customer's Play Console). The API falls back to it when a
-          # workspace has no key of its own; unset, Play refuses with the
-          # connect-a-key message rather than an uninvitable instruction.
-          if [ -n "${{ secrets.SHOGO_PLAY_PUBLISHER_SA }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_PLAY_PUBLISHER_SA="${{ secrets.SHOGO_PLAY_PUBLISHER_SA }}"); fi
-          if [ -n "${{ secrets.EAS_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=EAS_WEBHOOK_SECRET="${{ secrets.EAS_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.OPENROUTER_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=OPENROUTER_API_KEY="${{ secrets.OPENROUTER_API_KEY }}"); fi
-          if [ -n "${{ secrets.LOAD_TEST_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LOAD_TEST_SECRET="${{ secrets.LOAD_TEST_SECRET }}"); fi
-          if [ -n "${{ secrets.SMTP_PASSWORD }}" ]; then SECRET_ARGS+=(--from-literal=SMTP_PASSWORD="${{ secrets.SMTP_PASSWORD }}"); fi
-          if [ -n "${{ secrets.LOOPS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=LOOPS_API_KEY="${{ secrets.LOOPS_API_KEY }}"); fi
-          # Server-side product events (invites) — apps/api/src/lib/product-events.ts.
-          if [ -n "${{ secrets.POSTHOG_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=POSTHOG_API_KEY="${{ secrets.POSTHOG_API_KEY }}"); fi
-          if [ -n "${{ secrets.ELEVENLABS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_API_KEY="${{ secrets.ELEVENLABS_API_KEY }}"); fi
-          if [ -n "${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_VOICE_MODE_AGENT_ID="${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}"); fi
-          if [ -n "${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_WEBHOOK_SECRET="${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.LIVEKIT_URL }}" ]; then SECRET_ARGS+=(--from-literal=LIVEKIT_URL="${{ secrets.LIVEKIT_URL }}"); fi
-          if [ -n "${{ secrets.LIVEKIT_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=LIVEKIT_API_KEY="${{ secrets.LIVEKIT_API_KEY }}"); fi
-          if [ -n "${{ secrets.LIVEKIT_API_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LIVEKIT_API_SECRET="${{ secrets.LIVEKIT_API_SECRET }}"); fi
-          if [ -n "${{ secrets.TWILIO_ACCOUNT_SID }}" ]; then SECRET_ARGS+=(--from-literal=TWILIO_ACCOUNT_SID="${{ secrets.TWILIO_ACCOUNT_SID }}"); fi
-          if [ -n "${{ secrets.TWILIO_AUTH_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=TWILIO_AUTH_TOKEN="${{ secrets.TWILIO_AUTH_TOKEN }}"); fi
-          # Shared secret with shogo-website/functions/r/[code].ts for
-          # the affiliate click-tracking internal call. See
-          # docs/affiliate-mlm-rollout.md.
-          if [ -n "${{ secrets.SHOGO_INTERNAL_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_INTERNAL_SECRET="${{ secrets.SHOGO_INTERNAL_SECRET }}"); fi
-          # AES-256-GCM master key for encrypting model-provider API keys at
-          # rest (apps/api/src/lib/secret-crypto.ts). Must be identical across
-          # all regions that share the primary DB so encrypted ModelProvider
-          # rows decrypt everywhere. See docs/github-environments-setup.md.
-          if [ -n "${{ secrets.SECRETS_ENCRYPTION_KEY }}" ]; then SECRET_ARGS+=(--from-literal=SECRETS_ENCRYPTION_KEY="${{ secrets.SECRETS_ENCRYPTION_KEY }}"); fi
-          # Shared secret with the edge Workers (preview-router, subdomain
-          # router) for the user-app proxies: they stamp `x-shogo-edge-auth`
-          # and the API refuses those routes without it. Must equal the
-          # terraform `edge_proxy_secret` the Workers are bound with.
-          if [ -n "${{ secrets.EDGE_PROXY_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_EDGE_PROXY_SECRET="${{ secrets.EDGE_PROXY_SECRET }}"); fi
-          # Slack OAuth (install, callback, events/interactions). Values come
-          # from the Slack app built from docs/slack/manifest.yml; unset keeps
-          # /api/integrations/slack/install answering 503.
-          if [ -n "${{ secrets.SLACK_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_CLIENT_ID="${{ secrets.SLACK_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.SLACK_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_CLIENT_SECRET="${{ secrets.SLACK_CLIENT_SECRET }}"); fi
-          if [ -n "${{ secrets.SLACK_SIGNING_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_SIGNING_SECRET="${{ secrets.SLACK_SIGNING_SECRET }}"); fi
-          # Not read by the API today; plumbed for the future api_app_id check.
-          if [ -n "${{ secrets.SLACK_APP_ID }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_APP_ID="${{ secrets.SLACK_APP_ID }}"); fi
-          # WhatsApp Tech Provider (Embedded Signup flow — SHO-463). Unset keeps
-          # /api/channels/whatsapp/connect answering 412 instead of 503.
-          if [ -n "${{ secrets.WHATSAPP_META_APP_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_ID="${{ secrets.WHATSAPP_META_APP_ID }}"); fi
-          if [ -n "${{ secrets.WHATSAPP_META_APP_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_SECRET="${{ secrets.WHATSAPP_META_APP_SECRET }}"); fi
-          if [ -n "${{ secrets.WHATSAPP_ES_CONFIG_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_ES_CONFIG_ID="${{ secrets.WHATSAPP_ES_CONFIG_ID }}"); fi
-          if [ -n "${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_WEBHOOK_VERIFY_TOKEN="${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}"); fi
-          # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Unset keeps
-          # the reward offer off; LINKEDIN_REDIRECT_URI is a plain overlay value.
-          if [ -n "${{ secrets.LINKEDIN_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_ID="${{ secrets.LINKEDIN_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.LINKEDIN_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_SECRET="${{ secrets.LINKEDIN_CLIENT_SECRET }}"); fi
+          require_server_key() {
+            local namespace="$1" secret="$2" key="$3"
+            local encoded
+            encoded="$(kubectl get secret "$secret" --namespace="$namespace" -o go-template="{{index .data \"$key\"}}")"
+            if [ -z "$encoded" ]; then
+              echo "::error::Server-managed secret $namespace/$secret is missing key $key. Provision it on the cluster before deploying."
+              exit 1
+            fi
+          }
 
-          kubectl create secret generic api-secrets \
-            --namespace=${{ env.NS_SYSTEM }} \
-            "${SECRET_ARGS[@]}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          kubectl create secret generic anthropic-credentials \
-            --namespace=${{ env.NS_WORKSPACES }} \
-            --from-literal=api-key="${{ secrets.ANTHROPIC_API_KEY }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          if [ -n "${{ secrets.BETTER_AUTH_SECRET }}" ]; then
-            kubectl create secret generic preview-secrets \
-              --namespace=${{ env.NS_WORKSPACES }} \
-              --from-literal=BETTER_AUTH_SECRET="${{ secrets.BETTER_AUTH_SECRET }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
-
-          if [ -n "${{ secrets.SIGNOZ_INGESTION_KEY }}" ]; then
-            kubectl create secret generic signoz-credentials \
-              --namespace=${{ env.NS_SYSTEM }} \
-              --from-literal=SIGNOZ_INGESTION_KEY="${{ secrets.SIGNOZ_INGESTION_KEY }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-            kubectl create secret generic signoz-credentials \
-              --namespace=${{ env.NS_WORKSPACES }} \
-              --from-literal=SIGNOZ_INGESTION_KEY="${{ secrets.SIGNOZ_INGESTION_KEY }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
-
-          # Kourier TLS secret for Knative HTTPS termination (Cloudflare origin cert)
-          if [ -n "${{ secrets.KOURIER_TLS_CERT }}" ] && [ -n "${{ secrets.KOURIER_TLS_KEY }}" ]; then
-            kubectl create namespace kourier-system 2>/dev/null || true
-            kubectl create secret tls kourier-tls \
-              --namespace=kourier-system \
-              --cert=<(echo "${{ secrets.KOURIER_TLS_CERT }}") \
-              --key=<(echo "${{ secrets.KOURIER_TLS_KEY }}") \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
+          require_server_key "$NS_SYSTEM" api-secrets ANTHROPIC_API_KEY
+          require_server_key "$NS_WORKSPACES" anthropic-credentials api-key
 
       - name: Save current images
         id: save-images
@@ -2252,123 +2149,20 @@ jobs:
           kubectl create namespace ${{ env.NS_SYSTEM }} --dry-run=client -o yaml | kubectl apply -f -
           kubectl create namespace ${{ env.NS_WORKSPACES }} --dry-run=client -o yaml | kubectl apply -f -
 
-      - name: Create or update secrets
+      - name: Verify server-managed runtime secrets
         run: |
-          SECRET_ARGS=(
-            --from-literal=ANTHROPIC_API_KEY="${{ secrets.ANTHROPIC_API_KEY }}"
-          )
-          if [ -n "${{ secrets.BETTER_AUTH_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=BETTER_AUTH_SECRET="${{ secrets.BETTER_AUTH_SECRET }}"); fi
-          if [ -n "${{ secrets.STRIPE_SECRET_KEY }}" ]; then SECRET_ARGS+=(--from-literal=STRIPE_SECRET_KEY="${{ secrets.STRIPE_SECRET_KEY }}"); fi
-          if [ -n "${{ secrets.STRIPE_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=STRIPE_WEBHOOK_SECRET="${{ secrets.STRIPE_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.STRIPE_CONNECT_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=STRIPE_CONNECT_WEBHOOK_SECRET="${{ secrets.STRIPE_CONNECT_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.GH_APP_ID }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_ID="${{ secrets.GH_APP_ID }}"); fi
-          if [ -n "${{ secrets.GH_APP_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_CLIENT_ID="${{ secrets.GH_APP_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.GH_APP_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_CLIENT_SECRET="${{ secrets.GH_APP_CLIENT_SECRET }}"); fi
-          if [ -n "${{ secrets.GH_APP_PRIVATE_KEY }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_PRIVATE_KEY="${{ secrets.GH_APP_PRIVATE_KEY }}"); fi
-          if [ -n "${{ secrets.GH_APP_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_WEBHOOK_SECRET="${{ secrets.GH_APP_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.GH_APP_SLUG }}" ]; then SECRET_ARGS+=(--from-literal=GH_APP_SLUG="${{ secrets.GH_APP_SLUG }}"); fi
-          if [ -n "${{ secrets.GOOGLE_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=GOOGLE_CLIENT_ID="${{ secrets.GOOGLE_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.GOOGLE_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=GOOGLE_CLIENT_SECRET="${{ secrets.GOOGLE_CLIENT_SECRET }}"); fi
-          if [ -n "${{ secrets.SERPER_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=SERPER_API_KEY="${{ secrets.SERPER_API_KEY }}"); fi
-          if [ -n "${{ secrets.COMPOSIO_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=COMPOSIO_API_KEY="${{ secrets.COMPOSIO_API_KEY }}"); fi
-          if [ -n "${{ secrets.COMPOSIO_PROJECT_ID }}" ]; then SECRET_ARGS+=(--from-literal=COMPOSIO_PROJECT_ID="${{ secrets.COMPOSIO_PROJECT_ID }}"); fi
-          if [ -n "${{ secrets.OPENAI_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}"); fi
-          if [ -n "${{ secrets.GOOGLE_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=GOOGLE_API_KEY="${{ secrets.GOOGLE_API_KEY }}"); fi
-          if [ -n "${{ secrets.HIGGSFIELD_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=HIGGSFIELD_API_KEY="${{ secrets.HIGGSFIELD_API_KEY }}"); fi
-          if [ -n "${{ secrets.ZERNIO_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=ZERNIO_API_KEY="${{ secrets.ZERNIO_API_KEY }}"); fi
-          if [ -n "${{ secrets.ZERNIO_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=ZERNIO_WEBHOOK_SECRET="${{ secrets.ZERNIO_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.EXPO_ACCOUNT_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=EXPO_ACCOUNT_TOKEN="${{ secrets.EXPO_ACCOUNT_TOKEN }}"); fi
-          if [ -n "${{ secrets.EXPO_ACCOUNT_ID }}" ]; then SECRET_ARGS+=(--from-literal=EXPO_ACCOUNT_ID="${{ secrets.EXPO_ACCOUNT_ID }}"); fi
-          # Shogo's Google Play publisher service account (one account, invited
-          # into each customer's Play Console). The API falls back to it when a
-          # workspace has no key of its own; unset, Play refuses with the
-          # connect-a-key message rather than an uninvitable instruction.
-          if [ -n "${{ secrets.SHOGO_PLAY_PUBLISHER_SA }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_PLAY_PUBLISHER_SA="${{ secrets.SHOGO_PLAY_PUBLISHER_SA }}"); fi
-          if [ -n "${{ secrets.EAS_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=EAS_WEBHOOK_SECRET="${{ secrets.EAS_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.OPENROUTER_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=OPENROUTER_API_KEY="${{ secrets.OPENROUTER_API_KEY }}"); fi
-          if [ -n "${{ secrets.LOAD_TEST_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LOAD_TEST_SECRET="${{ secrets.LOAD_TEST_SECRET }}"); fi
-          if [ -n "${{ secrets.SMTP_PASSWORD }}" ]; then SECRET_ARGS+=(--from-literal=SMTP_PASSWORD="${{ secrets.SMTP_PASSWORD }}"); fi
-          if [ -n "${{ secrets.LOOPS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=LOOPS_API_KEY="${{ secrets.LOOPS_API_KEY }}"); fi
-          # Server-side product events (invites) — apps/api/src/lib/product-events.ts.
-          if [ -n "${{ secrets.POSTHOG_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=POSTHOG_API_KEY="${{ secrets.POSTHOG_API_KEY }}"); fi
-          if [ -n "${{ secrets.ELEVENLABS_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_API_KEY="${{ secrets.ELEVENLABS_API_KEY }}"); fi
-          if [ -n "${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_VOICE_MODE_AGENT_ID="${{ secrets.ELEVENLABS_VOICE_MODE_AGENT_ID }}"); fi
-          if [ -n "${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=ELEVENLABS_WEBHOOK_SECRET="${{ secrets.ELEVENLABS_WEBHOOK_SECRET }}"); fi
-          if [ -n "${{ secrets.LIVEKIT_URL }}" ]; then SECRET_ARGS+=(--from-literal=LIVEKIT_URL="${{ secrets.LIVEKIT_URL }}"); fi
-          if [ -n "${{ secrets.LIVEKIT_API_KEY }}" ]; then SECRET_ARGS+=(--from-literal=LIVEKIT_API_KEY="${{ secrets.LIVEKIT_API_KEY }}"); fi
-          if [ -n "${{ secrets.LIVEKIT_API_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LIVEKIT_API_SECRET="${{ secrets.LIVEKIT_API_SECRET }}"); fi
-          if [ -n "${{ secrets.TWILIO_ACCOUNT_SID }}" ]; then SECRET_ARGS+=(--from-literal=TWILIO_ACCOUNT_SID="${{ secrets.TWILIO_ACCOUNT_SID }}"); fi
-          if [ -n "${{ secrets.TWILIO_AUTH_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=TWILIO_AUTH_TOKEN="${{ secrets.TWILIO_AUTH_TOKEN }}"); fi
-          # Shared secret with shogo-website/functions/r/[code].ts for
-          # the affiliate click-tracking internal call. See
-          # docs/affiliate-mlm-rollout.md.
-          if [ -n "${{ secrets.SHOGO_INTERNAL_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_INTERNAL_SECRET="${{ secrets.SHOGO_INTERNAL_SECRET }}"); fi
-          # AES-256-GCM master key for encrypting model-provider API keys at
-          # rest (apps/api/src/lib/secret-crypto.ts). Must be identical across
-          # all regions that share the primary DB so encrypted ModelProvider
-          # rows decrypt everywhere. See docs/github-environments-setup.md.
-          if [ -n "${{ secrets.SECRETS_ENCRYPTION_KEY }}" ]; then SECRET_ARGS+=(--from-literal=SECRETS_ENCRYPTION_KEY="${{ secrets.SECRETS_ENCRYPTION_KEY }}"); fi
-          # Shared secret with the edge Workers (preview-router, subdomain
-          # router) for the user-app proxies: they stamp `x-shogo-edge-auth`
-          # and the API refuses those routes without it. Must equal the
-          # terraform `edge_proxy_secret` the Workers are bound with.
-          if [ -n "${{ secrets.EDGE_PROXY_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_EDGE_PROXY_SECRET="${{ secrets.EDGE_PROXY_SECRET }}"); fi
-          # Slack OAuth (install, callback, events/interactions). Values come
-          # from the Slack app built from docs/slack/manifest.yml; unset keeps
-          # /api/integrations/slack/install answering 503.
-          if [ -n "${{ secrets.SLACK_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_CLIENT_ID="${{ secrets.SLACK_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.SLACK_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_CLIENT_SECRET="${{ secrets.SLACK_CLIENT_SECRET }}"); fi
-          if [ -n "${{ secrets.SLACK_SIGNING_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_SIGNING_SECRET="${{ secrets.SLACK_SIGNING_SECRET }}"); fi
-          # Not read by the API today; plumbed for the future api_app_id check.
-          if [ -n "${{ secrets.SLACK_APP_ID }}" ]; then SECRET_ARGS+=(--from-literal=SLACK_APP_ID="${{ secrets.SLACK_APP_ID }}"); fi
-          # WhatsApp Tech Provider (Embedded Signup flow — SHO-463). Unset keeps
-          # /api/channels/whatsapp/connect answering 412 instead of 503.
-          if [ -n "${{ secrets.WHATSAPP_META_APP_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_ID="${{ secrets.WHATSAPP_META_APP_ID }}"); fi
-          if [ -n "${{ secrets.WHATSAPP_META_APP_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_META_APP_SECRET="${{ secrets.WHATSAPP_META_APP_SECRET }}"); fi
-          if [ -n "${{ secrets.WHATSAPP_ES_CONFIG_ID }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_ES_CONFIG_ID="${{ secrets.WHATSAPP_ES_CONFIG_ID }}"); fi
-          if [ -n "${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}" ]; then SECRET_ARGS+=(--from-literal=WHATSAPP_WEBHOOK_VERIFY_TOKEN="${{ secrets.WHATSAPP_WEBHOOK_VERIFY_TOKEN }}"); fi
-          # LinkedIn app for the learn.shogo.ai share reward (SHO-573). Unset keeps
-          # the reward offer off; LINKEDIN_REDIRECT_URI is a plain overlay value.
-          if [ -n "${{ secrets.LINKEDIN_CLIENT_ID }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_ID="${{ secrets.LINKEDIN_CLIENT_ID }}"); fi
-          if [ -n "${{ secrets.LINKEDIN_CLIENT_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=LINKEDIN_CLIENT_SECRET="${{ secrets.LINKEDIN_CLIENT_SECRET }}"); fi
+          require_server_key() {
+            local namespace="$1" secret="$2" key="$3"
+            local encoded
+            encoded="$(kubectl get secret "$secret" --namespace="$namespace" -o go-template="{{index .data \"$key\"}}")"
+            if [ -z "$encoded" ]; then
+              echo "::error::Server-managed secret $namespace/$secret is missing key $key. Provision it on the cluster before deploying."
+              exit 1
+            fi
+          }
 
-          kubectl create secret generic api-secrets \
-            --namespace=${{ env.NS_SYSTEM }} \
-            "${SECRET_ARGS[@]}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          kubectl create secret generic anthropic-credentials \
-            --namespace=${{ env.NS_WORKSPACES }} \
-            --from-literal=api-key="${{ secrets.ANTHROPIC_API_KEY }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          if [ -n "${{ secrets.BETTER_AUTH_SECRET }}" ]; then
-            kubectl create secret generic preview-secrets \
-              --namespace=${{ env.NS_WORKSPACES }} \
-              --from-literal=BETTER_AUTH_SECRET="${{ secrets.BETTER_AUTH_SECRET }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
-
-          if [ -n "${{ secrets.SIGNOZ_INGESTION_KEY }}" ]; then
-            kubectl create secret generic signoz-credentials \
-              --namespace=${{ env.NS_SYSTEM }} \
-              --from-literal=SIGNOZ_INGESTION_KEY="${{ secrets.SIGNOZ_INGESTION_KEY }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-            kubectl create secret generic signoz-credentials \
-              --namespace=${{ env.NS_WORKSPACES }} \
-              --from-literal=SIGNOZ_INGESTION_KEY="${{ secrets.SIGNOZ_INGESTION_KEY }}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
-
-          # Kourier TLS secret for Knative HTTPS termination (Cloudflare origin cert)
-          if [ -n "${{ secrets.KOURIER_TLS_CERT }}" ] && [ -n "${{ secrets.KOURIER_TLS_KEY }}" ]; then
-            kubectl create namespace kourier-system 2>/dev/null || true
-            kubectl create secret tls kourier-tls \
-              --namespace=kourier-system \
-              --cert=<(echo "${{ secrets.KOURIER_TLS_CERT }}") \
-              --key=<(echo "${{ secrets.KOURIER_TLS_KEY }}") \
-              --dry-run=client -o yaml | kubectl apply -f -
-          fi
+          require_server_key "$NS_SYSTEM" api-secrets ANTHROPIC_API_KEY
+          require_server_key "$NS_WORKSPACES" anthropic-credentials api-key
 
       - name: Save current images
         id: save-images
