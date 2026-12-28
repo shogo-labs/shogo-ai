@@ -132,6 +132,7 @@ export const BLOCKED_EMAIL_DOMAINS: ReadonlySet<string> = new Set([
   'rexhot.com',
   'kasturi.cloud',
   'satukataku.com',
+  'yessir.com',
 ])
 
 /**
