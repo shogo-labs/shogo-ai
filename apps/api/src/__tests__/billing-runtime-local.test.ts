@@ -91,12 +91,11 @@ describe('proxy-billing-session-runtime (local mode)', () => {
 })
 
 describe('auth-integrations (local mode)', () => {
-  test('email is disabled with the real result shape; tracking is a no-op', async () => {
+  test('email is disabled with the real result shape', async () => {
     expect(await auth.sendWelcomeEmail({ to: 'a@b.c', name: 'A' })).toEqual({
       success: false,
       error: 'email integration disabled',
     })
-    expect(await auth.trackEvent('u', 'e')).toBeUndefined()
     expect(await auth.resolveAttributionForUser('u', null)).toBeNull()
   })
 })

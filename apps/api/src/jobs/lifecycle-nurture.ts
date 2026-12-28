@@ -208,10 +208,15 @@ export async function nurtureSweepBody(now: Date, batchSize: number): Promise<Li
 /** Hourly scheduler; mirrors `startCreditsResetNotifyCron`. */
 export function startLifecycleNurtureCron(intervalMs: number = 60 * 60 * 1000): void {
   setTimeout(() => {
-    runLifecycleNurture().catch((err) => console.error('[LifecycleNurture] initial run failed:', err))
-    setInterval(() => {
-      runLifecycleNurture().catch((err) => console.error('[LifecycleNurture] periodic run failed:', err))
-    }, intervalMs)
+    const cycle = async () => {
+      await runLifecycleNurture().catch((err) => console.error('[LifecycleNurture] run failed:', err))
+      // One after the other: both take the same job lock.
+      await import('./lifecycle-sequence')
+        .then((m) => m.runLifecycleSequence())
+        .catch((err) => console.error('[LifecycleSequence] run failed:', err))
+    }
+    void cycle()
+    setInterval(() => void cycle(), intervalMs)
   }, 60_000)
   console.log(`[LifecycleNurture] cron scheduled (every ${Math.round(intervalMs / 60_000)}m)`)
 }

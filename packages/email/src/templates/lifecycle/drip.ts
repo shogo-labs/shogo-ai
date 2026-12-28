@@ -80,6 +80,7 @@ export const dripQuickWinTemplate: EmailTemplate<{
 export const dripStuckNudgeTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
 }> = {
   name: 'drip-stuck-nudge',
@@ -110,6 +111,10 @@ export const dripStuckNudgeTemplate: EmailTemplate<{
       Or just reply here — tell me what you're trying to automate and I'll help
       you set it up.
     </p>
+    <hr class="email-divider">
+    <p class="email-muted">
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
+    </p>
   `),
   defaults: {
     appName: EMAIL_CONSTANTS.APP_NAME,
@@ -122,6 +127,7 @@ export const dripStuckNudgeTemplate: EmailTemplate<{
 export const dripFirstActionTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
   agentName: string
 }> = {
@@ -147,6 +153,10 @@ export const dripFirstActionTemplate: EmailTemplate<{
     <a href="{{appUrl}}" class="email-btn" style="color:#ffffff;text-decoration:none;">
       Open {{agentName}} →
     </a>
+    <hr class="email-divider">
+    <p class="email-muted">
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
+    </p>
   `),
   defaults: {
     appName: EMAIL_CONSTANTS.APP_NAME,
@@ -204,6 +214,7 @@ export const dripSocialProofTemplate: EmailTemplate<{
 export const dripReEngagementTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
   agentName: string
 }> = {
@@ -229,6 +240,10 @@ export const dripReEngagementTemplate: EmailTemplate<{
       If {{appName}} isn't the right fit right now, no hard feelings — just reply
       and let me know what you were hoping it would do.
     </p>
+    <hr class="email-divider">
+    <p class="email-muted">
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
+    </p>
   `),
   defaults: {
     appName: EMAIL_CONSTANTS.APP_NAME,
@@ -242,6 +257,7 @@ export const dripReEngagementTemplate: EmailTemplate<{
 export const dripPowerUpTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
 }> = {
   name: 'drip-power-up',
@@ -265,6 +281,10 @@ export const dripPowerUpTemplate: EmailTemplate<{
     <a href="{{appUrl}}/integrations" class="email-btn" style="color:#ffffff;text-decoration:none;">
       Connect your first tool →
     </a>
+    <hr class="email-divider">
+    <p class="email-muted">
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
+    </p>
   `),
   defaults: {
     appName: EMAIL_CONSTANTS.APP_NAME,

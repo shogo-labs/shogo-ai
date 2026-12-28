@@ -3,7 +3,7 @@
 /**
  * The one place a 402 usage gate records that it happened.
  *
- * Before this, only `project-chat.ts` told Loops (`usage_limit_hit`), the
+ * Before this, only `project-chat.ts` reported it (`usage_limit_hit`), the
  * workspace chat — where nearly all traffic is — told nobody, and nothing was
  * persisted. So "how many people hit the free cap, and did they come back"
  * was unanswerable (SHO-258 §2), and the credits-reset job (§4) had no
@@ -13,7 +13,6 @@
  * later can't silently skip the instrumentation.
  */
 import { prisma } from './prisma'
-import { trackEvent } from '../services/loops.service'
 import { ANALYTICS_EVENTS, createDailyOnce, trackAnalyticsEvent, utcDay } from './product-events'
 
 export interface UsageLimitHit {
@@ -76,14 +75,16 @@ export async function reportUsageLimitHit(hit: UsageLimitHit): Promise<void> {
   }
 
   if (userId) {
-    // Fire-and-forget: an HTTP call to Loops must not slow down a 402 that the
-    // user is waiting on.
-    trackEvent(userId, 'hit_cap', {
+    // Fire-and-forget: neither call may slow down a 402 the user is waiting on.
+    void trackAnalyticsEvent(userId, ANALYTICS_EVENTS.HIT_CAP, {
       workspace_id: hit.workspaceId,
       window: hit.window ?? null,
       source: hit.source ?? 'chat',
       first_session: firstSession,
-    }).catch((error: any) => console.warn('[usage-cap] hit_cap event failed:', error?.message ?? error))
+    })
+    void import('./usage-limit-email')
+      .then((m) => m.sendUsageLimitUpgradeEmail(userId, hit.workspaceId))
+      .catch((error: any) => console.warn('[usage-cap] upgrade email failed:', error?.message ?? error))
   }
 }
 

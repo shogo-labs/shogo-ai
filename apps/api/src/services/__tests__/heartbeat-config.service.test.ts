@@ -17,7 +17,6 @@ mock.module('../billing-runtime', () => ({
     return paidAnswer
   },
 }))
-mock.module('../loops.service', () => ({ trackEvent: async () => {} }))
 
 const rows = new Map<string, Record<string, any>>()
 let projectWorkspace: string | null = 'ws_1'

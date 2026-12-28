@@ -4,7 +4,7 @@
  * SHO-416 acceptance — AC #6.
  *
  * A high-band signup must send nothing: no welcome email, no automatic
- * verification email, no Loops identify/`signup` event. A resend through
+ * verification email, no `signup` event. A resend through
  * `/send-verification-email` still goes out (a real person needs it), and the
  * deferred onboarding is sent exactly once when the hold actually lifts.
  *
@@ -56,7 +56,6 @@ const state = {
   assessmentThrows: false,
   welcome: 0,
   verify: 0,
-  identify: 0,
   track: [] as string[],
   releaseReason: 'rescored_below_high' as string,
   releaseCalls: 0,
@@ -79,17 +78,19 @@ mock.module('../services/auth-integrations', () => ({
     state.verify++
     return { success: true }
   },
-  identifyUser: async () => {
-    state.identify++
-  },
-  trackEvent: async (_userId: string, event: string) => {
-    state.track.push(event)
-  },
   resolveAttributionForUser: async () => {},
   // `auth.ts` builds its plugin list, which imports this at module scope
   // (SHO-613). A stub that omits it makes Bun throw `Export named ... not
   // found` before a single test runs.
   sendVerificationCodeEmail: async () => ({ success: true }),
+}))
+
+const productEvents = { ...(await import('../lib/product-events')) }
+mock.module('../lib/product-events', () => ({
+  ...productEvents,
+  trackAnalyticsEvent: async (_userId: string, event: string) => {
+    state.track.push(event)
+  },
 }))
 
 mock.module('../services/project-auth-config.service', () => ({
@@ -160,7 +161,6 @@ beforeEach(() => {
   state.assessmentThrows = false
   state.welcome = 0
   state.verify = 0
-  state.identify = 0
   state.track = []
   state.releaseReason = 'rescored_below_high'
   state.releaseCalls = 0
@@ -185,11 +185,11 @@ async function signUp(user: any = { id: 'u-1', email: 'bot@farm.dev', name: 'Bot
 }
 
 describe('SHO-416 AC#6 — a held signup sends nothing', () => {
-  test('high band + unverified: no welcome email, no Loops identify/signup', async () => {
+  test('high band + unverified: no welcome email, no signup event', async () => {
     state.band = 'high'
     await signUp()
     expect(state.welcome).toBe(0)
-    expect(state.identify).toBe(0)
+    expect(state.track).not.toContain('signup')
     expect(state.track).not.toContain('signup')
     expect(state.track).not.toContain('signup_risk_scored')
   })
@@ -198,7 +198,7 @@ describe('SHO-416 AC#6 — a held signup sends nothing', () => {
     state.band = 'low'
     await signUp()
     expect(state.welcome).toBe(1)
-    expect(state.identify).toBe(1)
+    expect(state.track).toContain('signup')
     expect(state.track).toContain('signup')
     expect(state.track).toContain('signup_risk_scored')
   })
@@ -207,7 +207,7 @@ describe('SHO-416 AC#6 — a held signup sends nothing', () => {
     state.assessmentThrows = true
     await signUp()
     expect(state.welcome).toBe(1)
-    expect(state.identify).toBe(1)
+    expect(state.track).toContain('signup')
   })
 
   test('the automatic sign-up verification email is skipped for a held account', async () => {
@@ -251,7 +251,7 @@ describe('SHO-416 AC#6 — deferred onboarding is sent once, when the hold lifts
 
     expect(state.releaseCalls).toBe(1)
     expect(state.welcome).toBe(1)
-    expect(state.identify).toBe(1)
+    expect(state.track).toContain('signup')
     expect(state.track).toContain('signup')
   })
 
@@ -263,7 +263,7 @@ describe('SHO-416 AC#6 — deferred onboarding is sent once, when the hold lifts
     await new Promise((r) => setTimeout(r, 10))
 
     expect(state.welcome).toBe(0)
-    expect(state.identify).toBe(0)
+    expect(state.track).not.toContain('signup')
   })
 
   test('a second verification of an already-released account sends nothing', async () => {
@@ -275,6 +275,6 @@ describe('SHO-416 AC#6 — deferred onboarding is sent once, when the hold lifts
     await new Promise((r) => setTimeout(r, 10))
 
     expect(state.welcome).toBe(0)
-    expect(state.identify).toBe(0)
+    expect(state.track).not.toContain('signup')
   })
 })

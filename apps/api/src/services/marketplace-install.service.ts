@@ -14,7 +14,7 @@ import {
   extractSnapshotToProject,
 } from './marketplace-snapshot-storage.service'
 import { createS3SyncForProject } from '@shogo/shared-runtime'
-import { trackEvent } from './loops.service'
+import { ANALYTICS_EVENTS, trackAnalyticsEvent } from '../lib/product-events'
 import { buildAgentConfigCreateData } from './heartbeat-config.service'
 import type { AppConsentInput } from './app-install-grants.service'
 
@@ -443,11 +443,11 @@ export async function installAgent(params: {
 // FIRE-AND-FORGET helper — defined outside installAgent so it is hoisted
 // away from the happy-path return.
 function _trackProjectCreated(userId: string, projectId: string, templateName: string): void {
-  trackEvent(userId, 'project_created', {
+  void trackAnalyticsEvent(userId, ANALYTICS_EVENTS.PROJECT_CREATED, {
     project_id: projectId,
     source: 'template',
     template_name: templateName,
-  }).catch((err) => console.warn('[Loops] project_created event failed:', err?.message ?? err))
+  })
 }
 
 export interface CheckForUpdatesResult {
