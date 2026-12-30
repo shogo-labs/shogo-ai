@@ -116,13 +116,19 @@ async function poll<T>(call: { deadline: number }, read: () => Promise<T>, done:
 }
 
 /** What v1 did inside the request, v2 answers with a 202 and a job. */
-async function finishJob(call: Call, job: Json): Promise<Json> {
+async function settleJob(call: Call, job: Json): Promise<Json> {
   const settled = (value: Json) => value?.status === 'succeeded' || value?.status === 'failed'
   const last = await poll(call, () => get(call, `/jobs/${enc(job.id)}`), settled, job)
   if (last?.status === 'failed') {
     const error = last.errors?.[0] ?? {}
     throw new SocialError(422, error.code ?? 'zernio_job_failed', error.message ?? 'Zernio could not finish the operation.')
   }
+  return last
+}
+
+/** For a job whose result the caller needs: still running when the time is up is an error. */
+async function finishJob(call: Call, job: Json): Promise<Json> {
+  const last = await settleJob(call, job)
   if (last?.status !== 'succeeded') throw new SocialError(504, 'zernio_timeout', 'Zernio is still working on it.')
   return last
 }
@@ -158,6 +164,11 @@ export function onePerAdsLogin(accounts: Json[]): Json[] {
     const login = loginOf(account)
     return login === null || oldest.get(keyOf(account, login)) === account
   })
+}
+
+/** Zernio takes the account out before it answers; the job only clears up after it, so a slow one is no failure. */
+async function disconnectAccount(call: Call): Promise<Json> {
+  return settleJob(call, await write(call, 'DELETE', `/accounts/${enc(call.ids[0]!)}`))
 }
 
 async function listAccounts(call: Call): Promise<Json> {
@@ -214,10 +225,27 @@ async function connect(call: Call): Promise<Json> {
 
 /** Options v2 calls something else, besides the ones it only writes in camelCase. */
 const RENAMED_OPTIONS: Record<string, Record<string, string>> = {
+  twitter: { inReplyToTweetId: 'replyToTweetId' },
+  facebook: { targetPageId: 'pageId' },
   instagram: { instagramThumbnail: 'thumbnailUrl', reelCover: 'thumbnailUrl' },
-  pinterest: { coverImageUrl: 'thumbnailUrl' },
-  tiktok: { videoCoverImageUrl: 'thumbnailUrl' },
-  reddit: { sendreplies: 'sendReplies', videogif: 'videoGif', videoPosterUrl: 'thumbnailUrl' },
+  linkedin: { targetOrganizationUrn: 'organizationUrn' },
+  pinterest: { board: 'boardId', coverImageUrl: 'thumbnailUrl', url: 'link' },
+  youtube: { thumbnail: 'thumbnailUrl' },
+  googlebusiness: { targetLocationId: 'locationId' },
+  tiktok: {
+    videoCoverImageUrl: 'thumbnailUrl',
+    allowComments: 'allowComment',
+    contentPreview: 'contentPreviewConfirmed',
+    expressConsent: 'expressConsentGiven',
+  },
+  reddit: {
+    subredditName: 'subreddit',
+    sr: 'subreddit',
+    redditFlairId: 'flairId',
+    sendreplies: 'sendReplies',
+    videogif: 'videoGif',
+    videoPosterUrl: 'thumbnailUrl',
+  },
 }
 
 /** `topic_tag`, `poll.duration_minutes`, `embeds[].footer.icon_url`: v1 kept the platform's spelling, v2 has one. */
@@ -238,7 +266,9 @@ function platformOptions(platform: unknown, data: unknown, tiktok: unknown): Jso
   // `mediaType` was TikTok's; v2 reads it from the media.
   const { tiktokSettings, facebookSettings, mediaType: _mediaType, ...rest } = isRecord(data) ? data : ({} as Json)
   const named = camelKeys({ ...(isRecord(tiktok) ? tiktok : {}), ...rest, ...tiktokSettings, ...facebookSettings }) as Json
-  const renamed = RENAMED_OPTIONS[String(platform)] ?? {}
+  // An X Article is X's own document, which v2 passes on as X spells it.
+  if (rest.article) named.article = rest.article
+  const renamed = RENAMED_OPTIONS[platformName(platform) as string] ?? {}
   const options = Object.fromEntries(Object.entries(named).map(([key, value]) => [renamed[key] ?? key, value]))
   return Object.keys(options).length ? options : undefined
 }
@@ -275,11 +305,15 @@ function legToV1(leg: Json, post: Json, sentNow: boolean): Json {
     (post.status === 'scheduled' && Date.parse(leg.scheduledFor ?? post.scheduledFor) <= Date.now())
   const waiting = leg.status === 'pending' && (!due || leg.hold || leg.deferral)
   const inFlight = ['pending', 'processing', 'uploading'].includes(leg.status) && !waiting
+  // v2 also explains a leg that is still going out ("this video is sent in parts").
+  // The callers read any error text as a failure, and would let the post go out again.
+  const failed = leg.status === 'failed'
   return {
     ...leg,
     status: inFlight ? 'publishing' : leg.status,
-    error: leg.error?.message ?? null,
-    errorCategory: leg.error?.category ?? null,
+    error: (failed && leg.error?.message) || null,
+    errorCategory: (failed && leg.error?.category) || null,
+    platformError: failed ? leg.platformError : null,
   }
 }
 
@@ -328,14 +362,21 @@ async function listPosts(call: Call): Promise<Json> {
   return { posts: rows.slice(skip, skip + limit).map((post) => postToV1(post)) }
 }
 
+/** What v2 answers when an earlier removal finished after its caller had stopped waiting. */
+const isAlreadyRemoved = (err: unknown) => err instanceof SocialError && /Current status: cancelled/.test(err.message)
+
 async function unpublishPost(call: Call): Promise<Json> {
-  const job = await write(
-    call,
-    'POST',
-    `/posts/${enc(call.ids[0]!)}/platform-deletions`,
-    compact({ platform: platformName(call.body.platform), accountId: call.body.accountId }),
-  )
-  await finishJob(call, job)
+  try {
+    const job = await write(
+      call,
+      'POST',
+      `/posts/${enc(call.ids[0]!)}/platform-deletions`,
+      compact({ platform: platformName(call.body.platform), accountId: call.body.accountId }),
+    )
+    await finishJob(call, job)
+  } catch (err) {
+    if (!isAlreadyRemoved(err)) throw err
+  }
   return { success: true }
 }
 
@@ -549,7 +590,7 @@ const ROUTES: Array<[method: string, path: string, handle: (call: Call) => Promi
   ['GET', '/accounts', listAccounts],
   ['GET', '/accounts/:id', async (call) => envelope('account', accountToV1(await get(call, `/accounts/${enc(call.ids[0]!)}`)))],
   ['PATCH', '/accounts/:id', moveAccount],
-  ['DELETE', '/accounts/:id', async (call) => finishJob(call, await write(call, 'DELETE', `/accounts/${enc(call.ids[0]!)}`))],
+  ['DELETE', '/accounts/:id', disconnectAccount],
   [
     'GET',
     '/accounts/:id/instagram/audio',

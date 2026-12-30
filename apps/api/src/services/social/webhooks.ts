@@ -119,12 +119,15 @@ async function applyPostResultEvent(
   if (!row) return { handled: false }
   let remote = record
   if (record?.type === 'post' && !record.platforms) {
-    const read = await getSocialClient().request<any>({
-      workspaceId,
-      method: 'GET',
-      path: `/posts/${encodeURIComponent(zernioPostId)}`,
-    })
-    remote = read?.post ?? read
+    const read = await getSocialClient()
+      .request<any>({ workspaceId, method: 'GET', path: `/posts/${encodeURIComponent(zernioPostId)}` })
+      .catch((err) => {
+        if (err instanceof SocialError && err.status === 404) return null
+        throw err
+      })
+    // Deleted since: there is nothing left to read, however often it is redelivered.
+    if (!read) return { handled: false }
+    remote = read.post ?? read
   }
   await applyProviderPostState(row, remote)
   return { handled: true, postId: row.id, status: row.status }

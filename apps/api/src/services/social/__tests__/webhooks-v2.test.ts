@@ -35,7 +35,7 @@ mock.module('../../../lib/home-region-route', () => ({
   },
 }))
 
-const { handleZernioWebhook } = await import('../webhooks')
+const { applySocialEvent, handleZernioWebhook } = await import('../webhooks')
 const { verifyStandardWebhook } = await import('../zernio-webhook-v2')
 
 const KEY = Buffer.from('a signing key of 32 bytes, more or less')
@@ -188,5 +188,22 @@ describe('the event the services get', () => {
     const post = await deliver('post.published', { object: { id: 'zpost_1', type: 'post' } })
     expect(post.event).toMatchObject({ externalId: EXTERNAL_ID, detail: { id: 'zpost_1', type: 'post' } })
     expect(post.event.detail.platforms).toBeUndefined()
+  })
+
+  test('a cut post that was deleted since is dropped, not redelivered', async () => {
+    const original = { fetch: globalThis.fetch, key: process.env.ZERNIO_API_KEY }
+    const apply = (status: number) => {
+      globalThis.fetch = (async () => Response.json({ error: { code: 'x', message: 'x' } }, { status })) as unknown as typeof fetch
+      return applySocialEvent({ workspaceId: WORKSPACE_ID, externalId: EXTERNAL_ID, eventId: 'e', type: 'post.published', detail: { id: 'zpost_1', type: 'post' } } as any)
+    }
+    process.env.ZERNIO_API_KEY = 'test'
+    try {
+      expect(await apply(404)).toEqual({ status: 200, body: { ok: true, ignored: 'unknown_post' } })
+      expect(await apply(403).catch((err) => err.status)).toBe(403)
+    } finally {
+      globalThis.fetch = original.fetch
+      if (original.key === undefined) delete process.env.ZERNIO_API_KEY
+      else process.env.ZERNIO_API_KEY = original.key
+    }
   })
 })

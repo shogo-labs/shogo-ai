@@ -114,13 +114,21 @@ describe('profiles and accounts', () => {
     })
   })
 
-  test('a disconnect still running when the time is up is not reported as done', async () => {
+  test('a disconnect counts from the moment Zernio accepts it, however long its job takes', async () => {
     const { calls, run } = zernio({
       [`DELETE /accounts/${ACCOUNT}`]: { id: 'j1', status: 'queued' },
       'GET /jobs/j1': { id: 'j1', status: 'running' },
     })
-    expect((await failure(run({ method: 'DELETE', path: `/accounts/${ACCOUNT}`, timeoutMs: 3_600 }))).status).toBe(504)
+    expect((await run({ method: 'DELETE', path: `/accounts/${ACCOUNT}`, timeoutMs: 3_600 })).status).toBe('running')
     expect(calls.at(-1)!.timeoutMs).toBeLessThan(3_600)
+  })
+
+  test('a profile delete still running when the time is up is not reported as done', async () => {
+    const { run } = zernio({
+      'DELETE /profiles/p1': { id: 'j1', status: 'queued' },
+      'GET /jobs/j1': { id: 'j1', status: 'running' },
+    })
+    expect((await failure(run({ method: 'DELETE', path: '/profiles/p1', timeoutMs: 3_600 }))).status).toBe(504)
   })
 
   test('moving an account to the profile it is on changes nothing; to another one is refused', async () => {
@@ -222,6 +230,8 @@ describe('posts', () => {
           target('facebook', { firstComment: 'one', facebookSettings: { draft: true } }),
           target('instagram', { reelCover: 'https://m.test/1.jpg' }),
           target('tiktok', { tiktokSettings: { videoCoverImageUrl: 'https://m.test/1.jpg', privacy_level: 'SELF_ONLY' } }),
+          target('x', { article: { title: 't', content_state: { blocks: [{ entity_ranges: [] }] } } }),
+          target('x', { inReplyToTweetId: '1' }),
           target('discord', { embeds: [{ footer: { text: 'f', icon_url: 'https://m.test/1.png' } }] }),
         ],
       },
@@ -232,6 +242,8 @@ describe('posts', () => {
       { firstComment: 'one', draft: true },
       { thumbnailUrl: 'https://m.test/1.jpg' },
       { thumbnailUrl: 'https://m.test/1.jpg', privacyLevel: 'SELF_ONLY' },
+      { article: { title: 't', content_state: { blocks: [{ entity_ranges: [] }] } } },
+      { replyToTweetId: '1' },
       { embeds: [{ footer: { text: 'f', iconUrl: 'https://m.test/1.png' } }] },
     ])
   })
@@ -287,6 +299,18 @@ describe('posts', () => {
     })
   })
 
+  test('a note on a leg that is still going out is not a failure', async () => {
+    const error = { message: 'This video is large, so we are sending it in parts.', category: null }
+    const read = async (status: string) => {
+      const { run } = zernio({ [`GET /posts/${POST}`]: { id: POST, status: 'publishing', platforms: [{ ...leg, status, error }] } })
+      return (await run({ method: 'GET', path: `/posts/${POST}` })).post.platforms[0]
+    }
+    for (const status of ['pending', 'processing', 'uploading']) {
+      expect(await read(status)).toMatchObject({ status: 'publishing', error: null, errorCategory: null, platformError: null })
+    }
+    expect(await read('failed')).toMatchObject({ status: 'failed', error: error.message })
+  })
+
   test('an edit never sends the profile the relay adds', async () => {
     const { calls, run } = zernio({ [`PATCH /posts/${POST}`]: { id: POST, status: 'draft', platforms: [] } })
     await run({ method: 'PATCH', path: `/posts/${POST}`, body: { content: 'new', profileId: 'p1' } })
@@ -318,6 +342,19 @@ describe('posts', () => {
     expect(await run({ status: 'succeeded' })).toEqual({ success: true })
     expect((await failure(run({ status: 'failed', errors: [{ code: 'platform_error', message: 'Gone' }] }))).message).toBe('Gone')
     expect((await failure(run({ status: 'running' }))).status).toBe(504)
+  })
+
+  test('unpublishing again after a slow removal finished succeeds', async () => {
+    const answer = (status: string) =>
+      new SocialError(400, 'invalid_field_value', `Can only unpublish posts with "published" status. Current status: ${status}`)
+    const run = (status: string) =>
+      zernio({ [`POST /posts/${POST}/platform-deletions`]: answer(status) }).run({
+        method: 'POST',
+        path: `/posts/${POST}/unpublish`,
+        body: { platform: 'facebook' },
+      })
+    expect(await run('cancelled')).toEqual({ success: true })
+    expect((await failure(run('pending'))).status).toBe(400)
   })
 })
 
