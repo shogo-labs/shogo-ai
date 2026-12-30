@@ -360,6 +360,33 @@ describe('the webhook', () => {
     expect(second.status).toBe('published')
   })
 
+  test('a v2 post.published cut down to its id is read back before the row is updated', async () => {
+    const post = await duePost()
+    responder = () => providerPost()
+    const body = JSON.stringify({
+      id: 'evt_496_v2',
+      type: 'post.published',
+      apiVersion: 2,
+      createdAt: '2026-11-20T20:30:01.000Z',
+      data: { object: { id: 'zp_496', type: 'post' } },
+      dataTruncated: true,
+    })
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const mac = createHmac('sha256', 'a plain secret').update(`evt_496_v2.${timestamp}.${body}`).digest('base64')
+
+    const res = await handleZernioWebhook({
+      rawBody: body,
+      standard: { id: 'evt_496_v2', timestamp, signature: `v1,${mac}` },
+      secret: 'a plain secret',
+    })
+
+    expect(res.status).toBe(200)
+    expect(calls.map((call: any) => `${call.method} ${call.path}`)).toEqual(['GET /posts/zp_496'])
+    const row = await db.socialPost.findUnique({ where: { id: post.id }, include: { targets: true } })
+    expect(row.status).toBe('published')
+    expect(row.targets.every((target: any) => target.status === 'published')).toBe(true)
+  })
+
   test('a post we do not have is accepted and dropped, not retried', async () => {
     const body = JSON.stringify({
       type: 'post.published',

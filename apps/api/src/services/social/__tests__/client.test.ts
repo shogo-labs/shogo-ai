@@ -59,7 +59,7 @@ describe('social client mode', () => {
   test('the cloud uses the master key directly', () => {
     const config = resolveSocialClientConfig({ ZERNIO_API_KEY: 'zernio_master' } as any)
     expect(config.mode).toBe('cloud')
-    expect(config.baseUrl).toBe('https://zernio.com/api/v1')
+    expect(config.baseUrl).toBe('https://api.zernio.com/v2')
   })
 
   test('a desktop forwards to the cloud relay with SHOGO_API_KEY', () => {
@@ -79,7 +79,7 @@ describe('social client mode', () => {
       SHOGO_API_KEY: 'shogo_sk_desktop',
     } as any)
     expect(config.mode).toBe('byok')
-    expect(config.baseUrl).toBe('https://zernio.com/api/v1')
+    expect(config.baseUrl).toBe('https://api.zernio.com/v2')
     expect(config.apiKey).toBe('zernio_user')
   })
 
@@ -162,7 +162,7 @@ describe('social client requests', () => {
     globalThis.fetch = mock(async () => bodies[calls++]!) as any
 
     const result = await getSocialClient().request({ method: 'GET', path: '/accounts' })
-    expect(result).toEqual({ data: [] })
+    expect(result).toEqual({ accounts: [] })
     expect(calls).toBe(2)
   })
 
@@ -180,10 +180,10 @@ describe('social client requests', () => {
       idempotencyKey: 'abc123',
     })
 
-    expect(seen!.url).toBe('https://zernio.com/api/v1/posts')
+    expect(seen!.url).toBe('https://api.zernio.com/v2/posts')
     expect(seen!.init.headers.Authorization).toBe('Bearer zernio_master')
     expect(seen!.init.headers['Idempotency-Key']).toBe('abc123')
-    expect(JSON.parse(seen!.init.body)).toEqual({ content: 'hello' })
+    expect(JSON.parse(seen!.init.body)).toEqual({ content: 'hello', isDraft: true })
   })
 
   test('relays the local workspace scope so the cloud can keep one profile per scope', async () => {
