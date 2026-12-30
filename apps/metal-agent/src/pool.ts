@@ -2073,13 +2073,21 @@ export class MetalWarmPool {
    */
   private adoptedAtStartup = false
   /**
-   * Bytes the last successful export of one source/data archive produced, keyed
-   * `source|data:<vmId>:<dir>`. Only ever a HINT for the export deadline
+   * Bytes the last successful export of one source archive produced, keyed
+   * `source:<vmId>:<dir>`. Only ever a HINT for the export deadline
    * (`exportDeadlineMs`): a big archive the guest legitimately needs longer for
    * must not be killed at the flat 60 s on every attempt (SHO-720). Nothing
    * reads it for correctness, so it can be lost on restart.
    */
   private lastExportBytes = new Map<string, number>()
+
+  /**
+   * Deadline for the next writable-state export of a slot whose last one timed
+   * out, by `DataSlot.flightKey`. A size hint only exists once an export has
+   * landed, so an archive that outgrew its deadline would otherwise fail at the
+   * same deadline forever. Cleared by the first export that completes.
+   */
+  private dataExportRetryMs = new Map<string, number>()
   private suspended = new Map<string, SuspendedVm>()
   /**
    * Projects a concurrent assign/resume has already picked to evict (SHO-444).
@@ -4109,7 +4117,9 @@ export class MetalWarmPool {
     opts: { knownBytes?: number } = {},
   ): Promise<ArchiveBody | null> {
     const cacheKey = `source:${handle.id}:${dir ?? '.'}`
-    const knownBytes = opts.knownBytes ?? this.lastExportBytes.get(cacheKey)
+    // The caller's hint is the member's DATA archive, which can be far smaller
+    // than its source, or 0 when there is none.
+    const knownBytes = Math.max(opts.knownBytes ?? 0, this.lastExportBytes.get(cacheKey) ?? 0)
     const budget = exportDeadlineMs(this.cfg.hydrateTimeoutMs, knownBytes)
     const dl = exportDeadline(budget)
     const mem = memProbe.begin('spool:source', handle.id)
@@ -4647,11 +4657,9 @@ export class MetalWarmPool {
     token?: string,
     knownTag?: string,
     dir?: string,
-    opts: { knownBytes?: number } = {},
+    opts: { timeoutMs?: number } = {},
   ): Promise<DataExportResult> {
-    const cacheKey = `data:${handle.id}:${dir ?? '.'}`
-    const knownBytes = opts.knownBytes ?? this.lastExportBytes.get(cacheKey)
-    const dl = exportDeadline(exportDeadlineMs(this.cfg.hydrateTimeoutMs, knownBytes))
+    const dl = exportDeadline(opts.timeoutMs ?? this.cfg.hydrateTimeoutMs)
     const mem = memProbe.begin('spool:data', handle.id)
     let bytes = 0
     try {
@@ -4680,7 +4688,6 @@ export class MetalWarmPool {
       )
       bytes = body ? archiveBodySize(body) : 0
       if (!body) return null
-      if (bytes > 0) this.rememberExportBytes(cacheKey, bytes)
       return { body, tag: res.headers.get('etag') }
     } catch (err) {
       dl.abort(err)
@@ -6891,12 +6898,15 @@ export class MetalWarmPool {
     // The guest short-circuits on an unchanged tag, so an idle project costs
     // one round-trip with no snapshot, no packing and no transfer.
     const known = this.dataTags.get(slot.flightKey)
+    const timeoutMs = await this.dataExportTimeoutMs(slot)
     let exported: DataExportResult
     try {
-      exported = await this.fetchDataExport(a.handle, a.runtimeToken, known, slot.dir, {
-        knownBytes: a.dataLastBytes,
-      })
+      exported = await this.fetchDataExport(a.handle, a.runtimeToken, known, slot.dir, { timeoutMs })
+      this.dataExportRetryMs.delete(slot.flightKey)
     } catch (err: any) {
+      if (classifyDataBackupFailure(err).reason === 'timeout') {
+        this.dataExportRetryMs.set(slot.flightKey, Math.min(timeoutMs * 2, EXPORT_DEADLINE_CEILING_MS))
+      }
       this.noteDataExportError(a, slot, err)
       throw err
     }
@@ -7028,6 +7038,27 @@ export class MetalWarmPool {
       case 'skipped':
         return false
     }
+  }
+
+  /**
+   * How long this slot's export may take, from the size of ITS OWN last archive.
+   *
+   * That size is only in memory, so a resume or a cold boot starts without it.
+   * The durable archive still knows, so ask it once; a failed lookup is not
+   * remembered and never blocks the backup.
+   */
+  private async dataExportTimeoutMs(slot: DataSlot): Promise<number> {
+    const { state } = slot
+    if (state.lastBytes == null) {
+      try {
+        state.lastBytes = (await this.projectDataRef(slot.storageId))?.bytes ?? 0
+        slot.commit()
+      } catch (err: any) {
+        console.warn(`[pool] could not size the durable archive of ${slot.label}:`, err?.message ?? err)
+      }
+    }
+    const bySize = exportDeadlineMs(this.cfg.hydrateTimeoutMs, state.lastBytes)
+    return Math.max(bySize, this.dataExportRetryMs.get(slot.flightKey) ?? 0)
   }
 
   /**
