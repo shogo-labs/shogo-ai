@@ -653,6 +653,36 @@ describe('the pusher', () => {
     expect(posted[posted.length - 1].snapshot?.complete).toBe(true)
   })
 
+  test('a snapshot page refused for workspace ownership parks the whole queue, it does not skip the row', async () => {
+    // Why the ingest skips a legacy Personal instead of refusing it (SHO-756):
+    // a 409 on a snapshot page parks the pusher for ten minutes and retries the
+    // same page under the same epoch, so one refused row holds up every
+    // workspace on the machine until somebody repairs the data.
+    const { db } = fakeDesktopDb({
+      rows: { workspace: [{ id: 'w1', name: 'Samsara', slug: 'samsara' }] },
+      orphanedState: true,
+    })
+    responses = [
+      { status: 409, body: { error: { code: 'workspace_ownership', message: 'belongs to another account' } } },
+      ...Array.from({ length: 10 }, () => ({ status: 200, body: { ok: true } })),
+    ]
+
+    const pusher = new MachineSyncPusher({
+      prisma: db,
+      getCloudUrl: () => 'https://studio.example',
+      getApiKey: () => 'key-1',
+      getInstanceId: () => 'inst-1',
+      fetchImpl: fakeFetch(),
+    })
+    await pusher.tick()
+
+    expect(pusher.status.stalledUntil).toBeGreaterThan(Date.now() + 9 * 60_000)
+    expect(pusher.status.copyReady).toBe(false)
+    const sent = posted.length
+    await pusher.syncNow()
+    expect(posted).toHaveLength(sent)
+  })
+
   test('a refusal a retry cannot fix stalls with an error instead of hammering', async () => {
     const { db, changes } = fakeDesktopDb({
       rows: { chatMessage: [{ id: 'm1', sessionId: 's1', content: 'hi' }] },
@@ -1758,6 +1788,9 @@ describe('the ingest', () => {
         ],
       ]),
     )
+    // A real account's Personal is refused outright, not skipped: only a device
+    // account row (`@machines.shogo.invalid`) takes the legacy path.
+    tables.set('user', new Map([['someone-else', { id: 'someone-else', email: 'someone@example.com' }]]))
 
     const result = await applyBatch(ingestCtx(db), {
       epoch: 'epoch-1',
@@ -1789,6 +1822,87 @@ describe('the ingest', () => {
       personalOwnerId: 'someone-else',
       slug: 'their-personal',
     })
+  })
+
+  test('a Personal held by a device account row is skipped, not refused (SHO-756)', async () => {
+    const { db, members, tables } = fakeCloudDb()
+    const legacyRow = {
+      id: 'personal-machine',
+      kind: 'personal',
+      personalOwnerId: 'u-machine',
+      slug: 'local-personal',
+    }
+    tables.set('workspace', new Map([['personal-machine', { ...legacyRow }]]))
+    tables.set('user', new Map([['u-machine', { id: 'u-machine', email: 'u-machine@machines.shogo.invalid' }]]))
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Workspace',
+          rows: [
+            {
+              id: 'personal-machine',
+              name: 'Mine now',
+              slug: 'mine',
+              kind: 'personal',
+              personalOwnerId: 'u-machine',
+            },
+          ],
+        },
+        { model: 'Project', rows: [{ id: 'p1', name: 'P', workspaceId: 'personal-machine' }] },
+        {
+          model: 'Member',
+          rows: [{ id: 'm1', userId: 'cloud-user-1', workspaceId: 'personal-machine', projectId: null, role: 'owner' }],
+        },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true, applied: 0, skipped: 3 })
+    expect(tables.get('workspace')?.get('personal-machine')).toEqual(legacyRow)
+    expect(tables.get('project')?.get('p1')).toBeUndefined()
+    expect(members).toEqual([])
+  })
+
+  test('a legacy Personal this machine hosts keeps its identity and gains no owner row (SHO-756)', async () => {
+    const { db, members, tables } = fakeCloudDb()
+    const legacyRow = {
+      id: 'personal-machine',
+      kind: 'personal',
+      personalOwnerId: 'u-machine',
+      slug: 'local-personal',
+      hostInstanceId: 'inst-1',
+    }
+    tables.set('workspace', new Map([['personal-machine', { ...legacyRow }]]))
+    tables.set('user', new Map([['u-machine', { id: 'u-machine', email: 'u-machine@machines.shogo.invalid' }]]))
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Workspace',
+          rows: [
+            {
+              id: 'personal-machine',
+              name: 'Mine now',
+              slug: 'mine',
+              kind: 'personal',
+              personalOwnerId: 'cloud-user-1',
+            },
+          ],
+        },
+        { model: 'Project', rows: [{ id: 'p1', name: 'P', workspaceId: 'personal-machine' }] },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true, applied: 1, skipped: 1 })
+    expect(tables.get('workspace')?.get('personal-machine')).toEqual(legacyRow)
+    expect(tables.get('project')?.get('p1')).toMatchObject({ name: 'P' })
+    expect(members).toEqual([])
   })
 
   test('a new workspace cannot claim another account as owner or a parent it does not host (SHO-756)', async () => {

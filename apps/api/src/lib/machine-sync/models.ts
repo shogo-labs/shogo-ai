@@ -466,6 +466,13 @@ export const CLOUD_OWNED_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ],
 }
 
+/**
+ * The domain the cloud gives a `User` row it creates from a device's local
+ * user: the account can never sign in, and this suffix is how the cloud tells
+ * a device account row from a real person (SHO-756).
+ */
+export const MACHINE_USER_EMAIL_SUFFIX = '@machines.shogo.invalid'
+
 /** Values the cloud must rewrite on the way in: the globally unique ones, and
  * the ones a device may never choose. */
 export interface RewriteContext {
@@ -509,7 +516,7 @@ export const REWRITES: Readonly<
   /** The copy lives in the region that received it, not the desktop's idea of one. */
   'Workspace.homeRegion': (_row, ctx) => ctx.homeRegion,
   /** A local user must never be able to sign in with a cloud session. */
-  'User.email': (row) => `${String(row.id)}@machines.shogo.invalid`,
+  'User.email': (row) => `${String(row.id)}${MACHINE_USER_EMAIL_SUFFIX}`,
   /**
    * A synced account is an ordinary account (SHO-756). `DEVICE_FIELDS` already
    * drops these columns on the create path; these constant rewrites are the

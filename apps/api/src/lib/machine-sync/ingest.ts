@@ -29,6 +29,7 @@ import {
   delegateName,
   deviceRow,
   isMirroredModel,
+  MACHINE_USER_EMAIL_SUFFIX,
   MIRROR_MODELS,
 } from './models'
 import { incomingWins } from './ingest-lww'
@@ -716,6 +717,37 @@ export async function applyBatch(
         }
       }
       const isHosted = (id: unknown) => typeof id === 'string' && (hosted.has(id) || batchWorkspaces.has(id))
+      /**
+       * A Personal whose `personalOwnerId` is a device account row
+       * (`<id>@machines.shogo.invalid`) is a legacy shape (SHO-756). The rule
+       * is unchanged — the row is never written — but it is skipped rather than
+       * refused: the pusher answers a refused snapshot page by parking for ten
+       * minutes and retrying the same page, which would stall this machine's
+       * sync for every workspace until the row is repaired in the data.
+       */
+      const machineAccount = new Map<string, boolean>()
+      const isMachineAccount = async (userId: unknown): Promise<boolean> => {
+        if (typeof userId !== 'string' || !userId) return false
+        if (machineAccount.has(userId)) return machineAccount.get(userId)!
+        const user = await (tx as any).user
+          .findUnique({ where: { id: userId }, select: { email: true } })
+          .catch(() => null)
+        const machine = typeof user?.email === 'string' && user.email.endsWith(MACHINE_USER_EMAIL_SUFFIX)
+        machineAccount.set(userId, machine)
+        return machine
+      }
+      const legacyPersonal = new Map<string, boolean>()
+      const isLegacyPersonal = async (workspaceId: string, row?: Record<string, unknown>): Promise<boolean> => {
+        if (legacyPersonal.has(workspaceId)) return legacyPersonal.get(workspaceId)!
+        const workspace =
+          row ??
+          (await (tx as any).workspace
+            .findUnique({ where: { id: workspaceId }, select: { kind: true, personalOwnerId: true } })
+            .catch(() => null))
+        const legacy = workspace?.kind === 'personal' && (await isMachineAccount(workspace.personalOwnerId))
+        legacyPersonal.set(workspaceId, legacy)
+        return legacy
+      }
 
       for (const entry of ordered) {
         const modelMeta = meta.get(entry.model)
@@ -786,6 +818,11 @@ export async function applyBatch(
 
           if (entry.model === 'Workspace') {
             if (existing?.personalOwnerId && existing.personalOwnerId !== ownerUserId) {
+              if (await isLegacyPersonal(recordId, existing)) {
+                console.warn(`[MachineSync] ${instanceId}: skipped Workspace/${recordId} (legacy Personal)`)
+                skipped++
+                continue
+              }
               throw new WorkspaceOwnershipError(`Workspace/${recordId} belongs to another account`)
             }
             // The account's Personal (SHO-285 Update 2) is the cloud's row: a
@@ -809,6 +846,19 @@ export async function applyBatch(
               continue
             }
             if (!scopedToHosted(target, hosted) || !scopedToHosted(current, hosted)) {
+              const unhosted = [...new Set([...target, ...current])].filter((id) => !hosted.has(id))
+              let legacy = false
+              for (const id of unhosted) {
+                if (await isLegacyPersonal(id)) {
+                  legacy = true
+                  break
+                }
+              }
+              if (legacy) {
+                console.warn(`[MachineSync] ${instanceId}: skipped ${entry.model}/${recordId} (legacy Personal)`)
+                skipped++
+                continue
+              }
               throw new WorkspaceOwnershipError(
                 `${entry.model}/${recordId} belongs to a workspace this machine does not host`,
               )
@@ -849,9 +899,10 @@ export async function applyBatch(
       }
 
       for (const workspaceId of hosted) {
-        if (ordered.some((entry) => entry.model === 'Workspace' && entry.rows.some((row) => row.id === workspaceId))) {
-          await ensureOwnerMember(tx, workspaceId, ownerUserId)
-        }
+        if (!ordered.some((entry) => entry.model === 'Workspace' && entry.rows.some((row) => row.id === workspaceId))) continue
+        // A legacy Personal is refused above: it gets no owner row from a push.
+        if (await isLegacyPersonal(workspaceId)) continue
+        await ensureOwnerMember(tx, workspaceId, ownerUserId)
       }
 
       for (const entry of body.deletes ?? []) {
