@@ -1707,15 +1707,15 @@ describe('the ingest', () => {
               role: 'super_admin',
               adminScopes: ['analytics:read', 'creators:read'],
               emailVerified: true,
-              bannedAt: new Date('2026-01-01T00:00:00Z'),
+              bannedAt: new Date(),
               banReason: 'spam',
               bannedByUserId: 'someone',
               homeRegion: 'eu-frankfurt-1',
               emailCanonical: 'me@example.com',
               nameCanonical: 'mac user',
-              lifecycleEmailOptOutAt: new Date('2026-02-01T00:00:00Z'),
-              firstCapHitAt: new Date('2026-03-01T00:00:00Z'),
-              firstPreviewSeenAt: new Date('2026-04-01T00:00:00Z'),
+              lifecycleEmailOptOutAt: new Date(),
+              firstCapHitAt: new Date(),
+              firstPreviewSeenAt: new Date(),
               onboardingCompleted: true,
               onboardingIntent: 'build',
               signupIntent: '{}',
@@ -1996,7 +1996,7 @@ describe('the ingest', () => {
 
   test('cloud-owned columns do not move and a trigger belongs to the device account (SHO-756)', async () => {
     const { db, tables } = fakeCloudDb()
-    const billedThrough = new Date('2026-12-31T00:00:00Z')
+    const billedThrough = new Date(Date.now() + 30 * 86_400_000)
     tables.set(
       'workspace',
       new Map([
@@ -2036,7 +2036,7 @@ describe('the ingest', () => {
               slug: 'w',
               instanceSize: 'micro',
               runtimeDiskGiB: 1,
-              diskAddonBilledThrough: new Date('2099-01-01T00:00:00Z'),
+              diskAddonBilledThrough: new Date(Date.now() + 50 * 365 * 86_400_000),
             },
           ],
         },

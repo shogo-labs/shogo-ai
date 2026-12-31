@@ -367,7 +367,7 @@ describe('SHO-285 — a hosted workspace syncs both ways', () => {
       role: 'super_admin',
       adminScopes: ['analytics:read'],
       emailVerified: true,
-      bannedAt: new Date('2026-01-01T00:00:00Z'),
+      bannedAt: new Date(),
       banReason: 'spam',
       bannedByUserId: 'someone',
     })
