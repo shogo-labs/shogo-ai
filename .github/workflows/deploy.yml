@@ -1757,6 +1757,7 @@ jobs:
           export APP_VERSION="${{ needs.resolve-config.outputs.app_version }}"
           export GA4_MEASUREMENT_ID="${{ secrets.GA4_MEASUREMENT_ID }}"
           export FB_PIXEL_ID="${{ secrets.FB_PIXEL_ID }}"
+          export SHOGO_EDGE_ORIGIN_MODE="${{ vars.EDGE_ORIGIN_MODE }}"
           echo "Rendering manifests with API_IMAGE=${API_IMAGE} RUNTIME_IMAGE=${RUNTIME_IMAGE}"
           .github/scripts/render-overlay.sh "${{ env.ENVIRONMENT }}" > /tmp/manifests.yaml
           kubectl apply -f /tmp/manifests.yaml
@@ -2533,6 +2534,7 @@ jobs:
           export APP_VERSION="${{ needs.resolve-config.outputs.app_version }}"
           export GA4_MEASUREMENT_ID="${{ secrets.GA4_MEASUREMENT_ID }}"
           export FB_PIXEL_ID="${{ secrets.FB_PIXEL_ID }}"
+          export SHOGO_EDGE_ORIGIN_MODE="${{ vars.EDGE_ORIGIN_MODE }}"
           echo "Rendering manifests with API_IMAGE=${API_IMAGE} RUNTIME_IMAGE=${RUNTIME_IMAGE}"
           .github/scripts/render-overlay.sh "${{ env.ENVIRONMENT }}" > /tmp/manifests.yaml
           kubectl apply -f /tmp/manifests.yaml

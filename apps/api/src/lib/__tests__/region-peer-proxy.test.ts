@@ -113,6 +113,25 @@ describe('proxyToPeer', () => {
     expect(calls[1].init.headers.get('x-original-host')).toBe('app.shogo.ai')
   })
 
+  test('stamps the origin edge-auth header on the direct-IP hop, overwriting a client value', async () => {
+    const { fn, calls } = abortAwareFetch(5, () => new Response('ok'))
+    global.fetch = fn as any
+    const previous = process.env.SHOGO_EDGE_PROXY_SECRET
+    process.env.SHOGO_EDGE_PROXY_SECRET = 'peer-edge-secret'
+    try {
+      await proxyToPeer(
+        makeCtx({ path: '/api/admin/warm-pool', headers: { 'x-shogo-edge-auth': 'client-supplied' } }),
+        'eu-frankfurt-1',
+      )
+      // Peer URLs are direct origin IPs — no Cloudflare hop stamps the header,
+      // so the proxy does (SHO-757).
+      expect(calls[0].init.headers.get('x-shogo-edge-auth')).toBe('peer-edge-secret')
+    } finally {
+      if (previous === undefined) delete process.env.SHOGO_EDGE_PROXY_SECRET
+      else process.env.SHOGO_EDGE_PROXY_SECRET = previous
+    }
+  })
+
   test('strips content-encoding when the runtime has already decompressed the peer response', async () => {
     const { fn } = abortAwareFetch(
       5,

@@ -15,6 +15,7 @@
 
 import type { Context } from 'hono'
 import { getPeer, HOST_HEADER_FOR_PEERS } from './region'
+import { EDGE_PROXY_HEADER } from './preview-proxy-headers'
 
 /**
  * Loop-guard header. The proxy stamps this on every outbound request; the
@@ -153,6 +154,11 @@ export async function proxyToPeer(
   headers.set('Host', HOST_HEADER_FOR_PEERS)
   headers.set('Origin', `https://${HOST_HEADER_FOR_PEERS}`)
   headers.set(HOME_REGION_PROXY_HEADER, '1')
+  // Peer URLs are direct origin IPs (no Cloudflare hop), so the receiving
+  // region's origin edge-auth gate needs the header stamped here. Overwrites
+  // whatever the client sent — the caller is this region, not the visitor.
+  const edgeSecret = process.env.SHOGO_EDGE_PROXY_SECRET
+  if (edgeSecret) headers.set(EDGE_PROXY_HEADER, edgeSecret)
 
   const method = c.req.method
   const hasBody = method !== 'GET' && method !== 'HEAD'
@@ -280,6 +286,10 @@ export async function callPeerInternal<T = unknown>(
   }
   const secret = process.env.SHOGO_INTERNAL_SECRET
   if (secret) headers['x-shogo-internal-secret'] = secret
+  // Direct-IP peer call: the receiving region's origin edge-auth gate expects
+  // the header our Cloudflare zone would have stamped.
+  const edgeSecret = process.env.SHOGO_EDGE_PROXY_SECRET
+  if (edgeSecret) headers[EDGE_PROXY_HEADER] = edgeSecret
 
   // Bound connect + time-to-first-byte the same way proxyToPeer does (see
   // CONNECT_TIMEOUT_MS) — this call always sends a small, fully-buffered JSON

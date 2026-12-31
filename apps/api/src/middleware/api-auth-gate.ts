@@ -14,6 +14,7 @@
  */
 import { timingSafeEqual } from 'node:crypto'
 import type { Context, Next } from 'hono'
+import { metrics } from '@opentelemetry/api'
 import { getFrontendUrl } from '../lib/cloud-urls'
 import { EDGE_PROXY_HEADER } from '../lib/preview-proxy-headers'
 import { isPublicPath, requireAuth } from './auth'
@@ -181,25 +182,40 @@ export function isEdgeProxyAuthenticated(headers: Headers): boolean {
 }
 
 /**
- * True when a `Host` header names this deployment's Studio frontend or its API
- * — the origins a visitor's session cookie lives on — rather than a user-app
- * host (`{id}.preview.<base>`, `{sub}.shogo.one`, a custom domain). The browser
- * never reaches a user-app proxy on these hosts directly; only the edge Workers
- * call the API there.
+ * Hosts the platform serves Studio and the API on. A request on one of these
+ * that did not come through our own Cloudflare zone skipped the WAF, bot rules
+ * and rate limits, so the origin requires the zone's `x-shogo-edge-auth` header
+ * there (SHO-757). Enumerated rather than matched by a loose regex: the regex
+ * this replaces missed `api-staging.shogo.ai` and would have taken any
+ * `studio.*` host as ours.
  */
-export function isStudioOrApiHost(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return false
-  const hostname = hostHeader.trim().toLowerCase().replace(/:\d+$/, '')
-  if (!hostname) return false
-  // Loopback / local: natively local, single user, no shared origin.
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1') {
-    return false
-  }
-  const platformHosts = new Set<string>()
+const PLATFORM_HOSTS: ReadonlySet<string> = new Set([
+  'studio.shogo.ai',
+  'api.shogo.ai',
+  'eu.studio.shogo.ai',
+  'tunnel.shogo.ai',
+  'eu.tunnel.shogo.ai',
+  'studio.staging.shogo.ai',
+  'api-staging.shogo.ai',
+  'tunnel.staging.shogo.ai',
+])
+
+function normalizeHostname(hostHeader: string | undefined): string {
+  if (!hostHeader) return ''
+  return hostHeader.trim().toLowerCase().replace(/:\d+$/, '')
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1'
+}
+
+/** Per-deployment platform hosts, from the env the API is configured with. */
+function configuredPlatformHosts(): Set<string> {
+  const hosts = new Set<string>()
   const add = (origin: string | undefined | null) => {
     if (!origin) return
     try {
-      platformHosts.add(new URL(origin).hostname.toLowerCase())
+      hosts.add(new URL(origin).hostname.toLowerCase())
     } catch {
       /* not a URL — ignore */
     }
@@ -208,11 +224,147 @@ export function isStudioOrApiHost(hostHeader: string | undefined): boolean {
   add(process.env.SHOGO_CLOUD_URL)
   add(process.env.NEXT_PUBLIC_APP_URL)
   for (const origin of (process.env.ALLOWED_ORIGINS || '').split(',')) add(origin.trim())
-  if (platformHosts.has(hostname)) return true
+  return hosts
+}
+
+/**
+ * True when a `Host` header names this deployment's Studio frontend or its API
+ * — the origins a visitor's session cookie lives on — rather than a user-app
+ * host (`{id}.preview.<base>`, `{sub}.shogo.one`, a custom domain). The browser
+ * never reaches a user-app proxy on these hosts directly; only the edge Workers
+ * call the API there.
+ */
+export function isStudioOrApiHost(hostHeader: string | undefined): boolean {
+  const hostname = normalizeHostname(hostHeader)
+  if (!hostname) return false
+  // Loopback / local: natively local, single user, no shared origin.
+  if (isLoopbackHostname(hostname)) return false
+  if (PLATFORM_HOSTS.has(hostname)) return true
   if (isInstanceTunnelHost(hostHeader)) return true
-  // Sibling hostnames the platform serves from the same origins
-  // (`api.shogo.ai`, `eu.studio.shogo.ai`, `studio.staging.shogo.ai`).
-  return /^(?:api|studio|eu\.studio)\.[a-z0-9.-]+$/.test(hostname)
+  return configuredPlatformHosts().has(hostname)
+}
+
+/**
+ * True when the request addresses a Studio/API host. The Studio nginx proxies
+ * `/api/` to the API with the internal service name as `Host` and the visitor's
+ * host as `X-Original-Host`, so both are considered — and either one matching
+ * is enough, so a client cannot dodge the check by sending a spoofed
+ * `X-Original-Host` next to a platform `Host` (or the reverse).
+ */
+export function isStudioOrApiRequestHost(headers: Headers): boolean {
+  if (isStudioOrApiHost(headers.get('host') ?? undefined)) return true
+  return isStudioOrApiHost(headers.get('x-original-host') ?? undefined)
+}
+
+/**
+ * The origin edge-auth mode (SHO-757): `off` (default), `report` (serve, log
+ * and count a missing header) or `enforce` (403 `edge_required`). `off` also
+ * when the secret is unset, so nothing is enforced before both the zone's
+ * transform rule and the API's copy of the secret are wired.
+ */
+export type EdgeOriginMode = 'off' | 'report' | 'enforce'
+
+export function getEdgeOriginMode(): EdgeOriginMode {
+  if (!process.env.SHOGO_EDGE_PROXY_SECRET) return 'off'
+  const raw = (process.env.SHOGO_EDGE_ORIGIN_MODE || '').trim().toLowerCase()
+  if (raw === 'enforce') return 'enforce'
+  if (raw === 'report') return 'report'
+  return 'off'
+}
+
+const meter = metrics.getMeter('shogo-api')
+
+/** A Studio/API-host request that arrived without a valid edge header. */
+const edgeOriginMissingCounter = meter.createCounter('edge_origin.missing', {
+  description:
+    'Requests to a Studio/API host without a valid x-shogo-edge-auth header (SHO-757). ' +
+    'Non-zero in report mode is a request enforce mode would refuse.',
+})
+
+const EDGE_ORIGIN_REPORT_LOG_INTERVAL_MS = 5_000
+let lastEdgeOriginReportLogAt = 0
+
+/**
+ * Refuse (enforce) or report a Studio/API-host request that did not come
+ * through our Cloudflare zone. Our zone's `http_request_late_transform` rule
+ * stamps `x-shogo-edge-auth` on every request it forwards; Cloudflare's IP
+ * ranges are shared, so without this check anyone can put their own zone in
+ * front of the origin and reach it with our WAF, bot rules and rate limits out
+ * of the picture (SHO-757).
+ *
+ * Non-Studio hosts — previews, published apps, customer domains, localhost,
+ * in-cluster names and kubelet probes — are not touched.
+ */
+export async function edgeOriginGate(c: Context, next: Next) {
+  const mode = getEdgeOriginMode()
+  if (mode === 'off') return next()
+  const headers = c.req.raw.headers
+  if (!isStudioOrApiRequestHost(headers)) return next()
+  if (isEdgeProxyAuthenticated(headers)) return next()
+  if (mode === 'enforce') {
+    return c.json({ error: 'edge_required' }, 403)
+  }
+  edgeOriginMissingCounter.add(1)
+  const now = Date.now()
+  if (now - lastEdgeOriginReportLogAt >= EDGE_ORIGIN_REPORT_LOG_INTERVAL_MS) {
+    lastEdgeOriginReportLogAt = now
+    console.warn(
+      `[edge-origin] missing edge header host=${normalizeHostname(headers.get('host') ?? undefined) || '-'} ` +
+        `original_host=${normalizeHostname(headers.get('x-original-host') ?? undefined) || '-'} ` +
+        `method=${c.req.method} path=${new URL(c.req.url).pathname}`,
+    )
+  }
+  return next()
+}
+
+/**
+ * The admin surface is `/api/admin*`, and the WAF blocks it from
+ * non-allow-listed IPs on the normalized path. Hono's router percent-decodes
+ * before matching, so `/api/%61dmin/pods` would reach an admin handler even
+ * though the raw path is not `/api/admin/pods`. Refuse any path that only
+ * decodes, de-duplicates or lower-cases into the admin surface — the canonical
+ * form is the only one that may reach an admin route (where the session and
+ * super-admin guards still apply).
+ */
+export function isObfuscatedAdminPath(rawPathname: string): boolean {
+  if (!rawPathname) return false
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawPathname)
+  } catch {
+    return false
+  }
+  const normalized = normalizePathname(decoded)
+  if (!isAdminPath(normalized)) return false
+  const canonical = rawPathname === normalized && (rawPathname === '/api/admin' || rawPathname.startsWith('/api/admin/'))
+  return !canonical
+}
+
+function isAdminPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase()
+  return lower === '/api/admin' || lower.startsWith('/api/admin/')
+}
+
+function normalizePathname(pathname: string): string {
+  const slashed = pathname.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const segments: string[] = []
+  for (const segment of slashed.split('/')) {
+    if (segment === '' || segment === '.') continue
+    if (segment === '..') {
+      segments.pop()
+      continue
+    }
+    segments.push(segment)
+  }
+  const trailingSlash = slashed.length > 1 && slashed.endsWith('/')
+  return '/' + segments.join('/') + (trailingSlash && segments.length ? '/' : '')
+}
+
+export async function rejectObfuscatedAdminPath(c: Context, next: Next) {
+  if (isObfuscatedAdminPath(new URL(c.req.url).pathname)) {
+    return c.json({ error: 'invalid_path' }, 403)
+  }
+  return next()
 }
 
 /** The only path the desktop instance-tunnel host exists to serve. */

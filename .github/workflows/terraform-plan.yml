@@ -153,6 +153,10 @@ jobs:
           TF_VAR_oke_api_allowed_cidrs: '["0.0.0.0/0"]'
           TF_VAR_signoz_ingestion_key: ${{ secrets.SIGNOZ_INGESTION_KEY }}
           TF_VAR_edge_proxy_secret: ${{ secrets.EDGE_PROXY_SECRET }}
+          # SHO-757: /api/admin* IP allow-list for edge-global. A JSON list in
+          # the ADMIN_ALLOWED_IPS secret; unset/empty disables the rule.
+          TF_VAR_admin_allowed_ips: ${{ secrets.ADMIN_ALLOWED_IPS || '[]' }}
+          TF_VAR_admin_block_action: ${{ vars.ADMIN_BLOCK_ACTION || 'log' }}
           KUBE_CONFIG_PATH: /home/runner/.kube/config
         run: |
           set +e
@@ -262,6 +266,10 @@ jobs:
           TF_VAR_oke_api_allowed_cidrs: '["0.0.0.0/0"]'
           TF_VAR_signoz_ingestion_key: ${{ secrets.SIGNOZ_INGESTION_KEY }}
           TF_VAR_edge_proxy_secret: ${{ secrets.EDGE_PROXY_SECRET }}
+          # SHO-757: /api/admin* IP allow-list for edge-global. A JSON list in
+          # the ADMIN_ALLOWED_IPS secret; unset/empty disables the rule.
+          TF_VAR_admin_allowed_ips: ${{ secrets.ADMIN_ALLOWED_IPS || '[]' }}
+          TF_VAR_admin_block_action: ${{ vars.ADMIN_BLOCK_ACTION || 'log' }}
           KUBE_CONFIG_PATH: /home/runner/.kube/config
         run: terraform apply -no-color -auto-approve tfplan
 

@@ -144,6 +144,38 @@ module "preview_router" {
 # and matches on path (all CLI versions), while newer workers also send a
 # `User-Agent: shogo-cli/<version>` for observability (packages/shogo-worker).
 #
+locals {
+  # Studio/API hosts in production and staging — the origins a visitor's session
+  # lives on. Reserved hostnames such as learn.shogo.ai serve a customer
+  # project's own `/api/*` and must NOT be here (SHO-757 §B).
+  admin_block_hosts = [
+    "studio.shogo.ai",
+    "api.shogo.ai",
+    "eu.studio.shogo.ai",
+    "tunnel.shogo.ai",
+    "eu.tunnel.shogo.ai",
+    "studio.staging.shogo.ai",
+    "api-staging.shogo.ai",
+    "tunnel.staging.shogo.ai",
+  ]
+
+  # Normalized path first (percent-decoded, dot segments removed, duplicate
+  # slashes merged), then the raw path, both case-folded. `^/+api/+admin(/|$)`
+  # takes `/api/admin`, `/api/admin/` and `/api/admin/...`, and does not match
+  # `/api/administrator` or the Studio SPA's `/admin` route.
+  admin_block_path = "(lower(http.request.uri.path) matches \"^/+api/+admin(/|$)\") or (lower(raw.http.request.uri.path) matches \"^/+api/+admin(/|$)\")"
+
+  # Empty allow-list -> constant `false` (the rule is also disabled). Never an
+  # empty `ip.src in {}`, and the expression stays sensitive so no allow-listed
+  # address is printed in a plan.
+  admin_block_expression = length(var.admin_allowed_ips) > 0 ? format(
+    "http.host in {%s} and (%s) and not ip.src in {%s}",
+    join(" ", formatlist("\"%s\"", local.admin_block_hosts)),
+    local.admin_block_path,
+    join(" ", formatlist("\"%s\"", var.admin_allowed_ips)),
+  ) : "false"
+}
+
 # NOTE (SHO-173): Cloudflare allows exactly ONE zone ruleset per phase, so this
 # resource is the zone's whole `http_request_firewall_custom` container — every
 # WAF custom rule goes in this `rules` block, in evaluation order. A second
@@ -158,6 +190,37 @@ resource "cloudflare_ruleset" "worker_m2m_bot_skip" {
   description = "Skip bot/IP challenges for authenticated shogo M2M / API-key endpoints (issue #783)"
   kind        = "zone"
   phase       = "http_request_firewall_custom"
+
+  # /api/admin* IP allow-list (SHO-757) — FIRST, so it is evaluated before the
+  # skip rule below. Disabled while `admin_allowed_ips` is empty: the rule never
+  # blocks everyone by accident, and the expression is the constant `false`
+  # until there is an allow-list to compare against.
+  #
+  # The admin API is the super-admin surface (`/api/admin/*`) and must not be
+  # reachable from the internet at large. Host scope is the Studio/API hosts in
+  # production AND staging — not the whole zone, because reserved hostnames such
+  # as learn.shogo.ai serve a customer project's own `/api/*`.
+  #
+  # Path matching runs on the normalized path (`http.request.uri.path`:
+  # percent-decoded, dot segments removed, duplicate slashes merged, backslashes
+  # folded) with `lower()` for case, and repeats the same test on the raw path
+  # (`raw.http.request.uri.path`) so an un-normalized form cannot slip past.
+  # `^/+api/+admin(/|$)` allows duplicate slashes, covers `/api/admin` without a
+  # trailing slash and `/api/admin/...`, and does not match `/api/administrator`
+  # or the Studio SPA's own `/admin` route. Encoded variants that neither test
+  # catches are refused by the API's own obfuscated-path guard
+  # (rejectObfuscatedAdminPath), which 403s any path that only decodes into
+  # `/api/admin*`.
+  #
+  # Rollout: apply with `admin_block_action = "log"` (the default) and read
+  # Security Events, then apply with `"block"` (vars.ADMIN_BLOCK_ACTION).
+  rules {
+    ref         = "admin_api_ip_allowlist"
+    description = "Block /api/admin* from IPs outside the allow-list on the Studio/API hosts (SHO-757)"
+    expression  = local.admin_block_expression
+    action      = var.admin_block_action
+    enabled     = length(var.admin_allowed_ips) > 0
+  }
 
   # Retired preview host scheme, dropped at the edge (SHO-173).
   #
@@ -187,9 +250,13 @@ resource "cloudflare_ruleset" "worker_m2m_bot_skip" {
   rules {
     ref         = "skip_bot_mitigation_m2m_api"
     description = "Skip SBFM + managed WAF + BIC/UA/security-level challenges for shogo_sk_-authenticated API paths"
-    expression  = "(http.host in {\"studio.shogo.ai\" \"api.shogo.ai\" \"tunnel.shogo.ai\" \"eu.tunnel.shogo.ai\"}) and (starts_with(http.request.uri.path, \"/api/instances/\") or http.request.uri.path eq \"/api/api-keys/validate\" or http.request.uri.path eq \"/api/api-keys/heartbeat\" or starts_with(http.request.uri.path, \"/api/cli/login/\") or starts_with(http.request.uri.path, \"/api/ai/\") or starts_with(http.request.uri.path, \"/api/v1/\") or starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/tools/\"))"
-    action      = "skip"
-    enabled     = true
+    # `eu.studio.shogo.ai` is the EU control plane for metal hosts and the
+    # production-eu GitHub environment's release steps (SHO-757): a GitHub
+    # runner calling `/api/internal/metal/*` there is a machine client from a
+    # datacenter ASN, so it belongs to the M2M exception like the rest.
+    expression = "(http.host in {\"studio.shogo.ai\" \"api.shogo.ai\" \"eu.studio.shogo.ai\" \"tunnel.shogo.ai\" \"eu.tunnel.shogo.ai\"}) and (starts_with(http.request.uri.path, \"/api/instances/\") or http.request.uri.path eq \"/api/api-keys/validate\" or http.request.uri.path eq \"/api/api-keys/heartbeat\" or starts_with(http.request.uri.path, \"/api/cli/login/\") or starts_with(http.request.uri.path, \"/api/ai/\") or starts_with(http.request.uri.path, \"/api/v1/\") or starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/tools/\") or starts_with(http.request.uri.path, \"/api/internal/metal/\"))"
+    action     = "skip"
+    enabled    = true
 
     action_parameters {
       phases   = ["http_request_sbfm", "http_request_firewall_managed"]
@@ -205,6 +272,55 @@ resource "cloudflare_ruleset" "worker_m2m_bot_skip" {
 output "worker_m2m_bot_skip_ruleset_id" {
   description = "Zone ruleset id for the worker M2M bot-mitigation exception (issue #783)."
   value       = cloudflare_ruleset.worker_m2m_bot_skip.id
+}
+
+# =============================================================================
+# Origin edge authentication — stamp `x-shogo-edge-auth` (SHO-757)
+# =============================================================================
+# Our zone sets the shared edge secret on EVERY request it forwards to the
+# origin, with operation = "set" so a client-supplied value is overwritten.
+# Cloudflare's IP ranges are shared, so without this anyone can put their own
+# Cloudflare zone in front of our origin IP with our Host header and reach the
+# origin with our WAF, bot rules and rate limits out of the picture. The API
+# (SHOGO_EDGE_ORIGIN_MODE) and the Studio nginx refuse a Studio/API-host
+# request that lacks the header, in report mode first and then enforce.
+#
+# Same secret the preview-router / publish-hosting-oci Workers already send
+# (EDGE_PROXY_SECRET = SHOGO_EDGE_PROXY_SECRET in api-secrets), so there is
+# nothing new to set or rotate. Guarded on the secret like the Workers: until
+# it is set, no rule exists and the origin enforces nothing.
+#
+# Phase http_request_late_transform (dynamic Request Header Transform Rules);
+# one zone ruleset per phase, so this must not be merged into another resource.
+resource "cloudflare_ruleset" "origin_edge_auth_header" {
+  count = var.edge_proxy_secret != null && var.edge_proxy_secret != "" ? 1 : 0
+
+  zone_id     = var.cloudflare_zone_id
+  name        = "Origin edge authentication header"
+  description = "Stamp x-shogo-edge-auth on every request forwarded to the origin (SHO-757)"
+  kind        = "zone"
+  phase       = "http_request_late_transform"
+
+  rules {
+    ref         = "set_origin_edge_auth_header"
+    description = "Set x-shogo-edge-auth to the shared edge secret, overwriting any client value"
+    expression  = "true"
+    action      = "rewrite"
+    enabled     = true
+
+    action_parameters {
+      headers {
+        name      = "x-shogo-edge-auth"
+        operation = "set"
+        value     = var.edge_proxy_secret
+      }
+    }
+  }
+}
+
+output "origin_edge_auth_ruleset_id" {
+  description = "Zone ruleset id for the origin edge-auth header transform rule (SHO-757); empty until EDGE_PROXY_SECRET is set."
+  value       = one(cloudflare_ruleset.origin_edge_auth_header[*].id)
 }
 
 output "install_url" { value = module.install_shogo_ai.install_url }

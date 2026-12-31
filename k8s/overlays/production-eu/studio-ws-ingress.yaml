@@ -59,6 +59,11 @@ spec:
   rules:
     - hosts:
         - studio.shogo.ai
+        # EU-pinned Cloudflare route to the EU Kourier LB (SHO-757 §C): the
+        # metal-host control plane and the production-eu release steps
+        # (/api/internal/metal/*) need a host that can only land in Frankfurt.
+        # `api.shogo.ai` is a dynamic_latency LB across US+EU, so it cannot pin.
+        - eu.studio.shogo.ai
       visibility: ExternalIP
       http:
         paths:

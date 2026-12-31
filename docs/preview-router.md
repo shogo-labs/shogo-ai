@@ -216,6 +216,59 @@ domain keeps working.
   it runs on an opaque origin. A self-hosted API on its own domain is trusted
   and unchanged.
 
+## Origin edge authentication (SHO-757)
+
+Cloudflare's IP ranges are shared, so after the LBs were narrowed to Cloudflare
+ranges a request that skipped our zone was still possible: point your own
+Cloudflare account at the origin IP with our `Host` header and reach the origin
+with our WAF, bot rules and rate limits out of the picture. The origin now
+requires proof that a request came through **our** zone.
+
+- **Zone (Terraform, `edge-global`):** a `cloudflare_ruleset` on phase
+  `http_request_late_transform` sets `x-shogo-edge-auth` to
+  `var.edge_proxy_secret` on every request, with `operation = "set"` so a
+  client-supplied value is overwritten. Same secret the Workers send
+  (`EDGE_PROXY_SECRET` = `SHOGO_EDGE_PROXY_SECRET` in `api-secrets`). The rule
+  only exists while the secret is set.
+- **API (`apps/api/src/middleware/api-auth-gate.ts`, `edgeOriginGate`):** on a
+  Studio/API host (`isStudioOrApiHost` — the enumerated platform host set, plus
+  `SHOGO_TUNNEL_WS_URL`, `getFrontendUrl()`, `SHOGO_CLOUD_URL`,
+  `ALLOWED_ORIGINS`) a request without the header is refused with
+  `403 {"error":"edge_required"}` in `enforce` mode, logged + counted
+  (`edge_origin.missing`) in `report` mode, and untouched in `off` mode. `off`
+  also when the secret is unset. `X-Original-Host` (set by the Studio nginx on
+  its `/api/` proxy) counts as the logical host, and either `Host` or
+  `X-Original-Host` matching is enough — a client cannot dodge the check with a
+  spoofed `X-Original-Host`.
+- **Studio nginx (`apps/mobile/nginx.conf`):** the same check on the SPA host
+  (server-level map on `$http_x_shogo_edge_auth`); `report` writes an
+  `edge_origin_missing` marker line to stdout, `enforce` returns the same 403.
+  Kubelet probes and in-cluster calls arrive with a non-platform `Host` and are
+  not touched.
+- **Not checked:** previews (`{id}.preview.shogo.ai`), published apps
+  (`{sub}.shogo.one`), customer domains, `localhost`, `*.svc.cluster.local`,
+  reserved hosts such as `learn.shogo.ai`.
+- **Callers that skip Cloudflare** carry the header themselves: the peer-region
+  proxy (`region-peer-proxy.ts`) stamps it on `proxyToPeer` and
+  `callPeerInternal` (peer URLs are direct origin IPs); metal hosts and GitHub
+  runners call a Cloudflare-fronted host (`studio.shogo.ai`,
+  `studio.staging.shogo.ai`, `eu.studio.shogo.ai`); workspace runtimes on metal
+  use `SHOGO_PUBLIC_API_URL` (the public host), Knative runtimes an in-cluster
+  name.
+- **Rollout:** deploy with `SHOGO_EDGE_ORIGIN_MODE=off` (the default) → apply
+  the Terraform transform rule → set `vars.EDGE_ORIGIN_MODE=report` and deploy
+  → read `[edge-origin] missing edge header` / `edge_origin.missing` for a full
+  day (heartbeats, wakes, publish, desktop tunnel, probes, runners, peer writes,
+  custom domains) → set `enforce` per region. The mode is a deploy-time
+  placeholder (`SHOGO_EDGE_ORIGIN_MODE_PLACEHOLDER`), so the flip is a GitHub
+  environment variable, never a code change.
+- **`/api/admin*`:** blocked from non-allow-listed IPs in the zone's
+  `http_request_firewall_custom` ruleset (rule `admin_api_ip_allowlist`, first
+  in evaluation order, `enabled` only while `admin_allowed_ips` is non-empty,
+  `log` first then `block`). Hono's router percent-decodes before matching, so
+  `rejectObfuscatedAdminPath` in the API 403s any path that only decodes,
+  de-duplicates or lower-cases into `/api/admin*`.
+
 ## WebSocket upgrades through the per-port proxy
 
 A per-port preview forwards Vite's HMR socket. That branch is built from a

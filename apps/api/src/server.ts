@@ -288,6 +288,8 @@ import {
 } from './services/project-machine.service'
 import {
   apiAuthGate,
+  edgeOriginGate,
+  rejectObfuscatedAdminPath,
   allowOnInstanceTunnelHost,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
@@ -966,6 +968,17 @@ app.use('/api/*', rateLimiter('global', {
   windowMs: Number(process.env.RATE_LIMIT_GLOBAL_WINDOW_MS) || 60_000,
   skipPrefixes: ['/api/ai/', '/api/v1/', '/api/internal/', '/api/health', '/api/warm-pool/status'],
 }))
+
+// Origin edge authentication (SHO-757): a Studio/API-host request must carry
+// the `x-shogo-edge-auth` header our Cloudflare zone stamps, so a request that
+// bypassed our zone (someone else's Cloudflare account pointed at the origin
+// IP) is refused before it reaches a route. Inert until
+// SHOGO_EDGE_ORIGIN_MODE is `report`/`enforce` and the secret is set.
+app.use('/api/*', edgeOriginGate)
+// The admin surface is only reachable on its canonical path — a percent-encoded
+// or de-duplicated variant must not slip past the WAF's `/api/admin*` IP rule
+// into a route Hono decodes into `/api/admin/...`.
+app.use('/api/*', rejectObfuscatedAdminPath)
 
 // Auth middleware — extract session for ALL /api/* routes so c.get('auth') is
 // always populated, then require authentication except for known public paths.

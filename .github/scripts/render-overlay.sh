@@ -18,7 +18,7 @@
 # literal image (staging) need no API_IMAGE and ignore it.
 #
 # Env: RUNTIME_IMAGE (required), API_IMAGE, APP_VERSION, GA4_MEASUREMENT_ID,
-#      FB_PIXEL_ID
+#      FB_PIXEL_ID, SHOGO_EDGE_ORIGIN_MODE
 
 set -euo pipefail
 
@@ -26,7 +26,7 @@ ENVIRONMENT="${1:?usage: $0 <environment>}"
 : "${RUNTIME_IMAGE:?RUNTIME_IMAGE required}"
 API_IMAGE="${API_IMAGE:-}"
 
-for name in RUNTIME_IMAGE API_IMAGE APP_VERSION GA4_MEASUREMENT_ID FB_PIXEL_ID; do
+for name in RUNTIME_IMAGE API_IMAGE APP_VERSION GA4_MEASUREMENT_ID FB_PIXEL_ID SHOGO_EDGE_ORIGIN_MODE; do
   value="${!name:-}"
   if [[ ! "$value" =~ ^[A-Za-z0-9_.:/@+-]*$ ]]; then
     echo "::error::$name contains characters that can't be rendered into a manifest" >&2
@@ -46,7 +46,8 @@ RENDERED=$(kubectl kustomize "k8s/overlays/${ENVIRONMENT}/" | sed -E \
   -e "$(placeholder SHOGO_APP_VERSION_PLACEHOLDER "${APP_VERSION:-}")" \
   -e "$(placeholder APP_VERSION_PLACEHOLDER "${APP_VERSION:-}")" \
   -e "$(placeholder GA4_MEASUREMENT_ID_PLACEHOLDER "${GA4_MEASUREMENT_ID:-}")" \
-  -e "$(placeholder FB_PIXEL_ID_PLACEHOLDER "${FB_PIXEL_ID:-}")")
+  -e "$(placeholder FB_PIXEL_ID_PLACEHOLDER "${FB_PIXEL_ID:-}")" \
+  -e "$(placeholder SHOGO_EDGE_ORIGIN_MODE_PLACEHOLDER "${SHOGO_EDGE_ORIGIN_MODE:-}")")
 
 if left=$(grep -n '_PLACEHOLDER' <<<"$RENDERED"); then
   echo "::error::Unrendered placeholder(s) in k8s/overlays/${ENVIRONMENT}:" >&2

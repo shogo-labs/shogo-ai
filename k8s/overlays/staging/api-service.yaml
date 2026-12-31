@@ -744,6 +744,14 @@ spec:
                   name: api-secrets
                   key: SHOGO_EDGE_PROXY_SECRET
                   optional: true
+            # Origin edge authentication (SHO-757): our Cloudflare zone stamps
+            # `x-shogo-edge-auth` on every request it forwards (the same secret
+            # the Workers send), and the API refuses a Studio/API-host request
+            # without it once this is `report` or `enforce`. `off` (or empty)
+            # enforces nothing. Rendered from vars.EDGE_ORIGIN_MODE at deploy
+            # time so flipping it never needs a code change.
+            - name: SHOGO_EDGE_ORIGIN_MODE
+              value: "SHOGO_EDGE_ORIGIN_MODE_PLACEHOLDER"
             # Slack OAuth (install, callback, events/interactions). Values come
             # from the Slack app built from docs/slack/manifest.yml. Optional so
             # the pod boots before the secrets exist; until then

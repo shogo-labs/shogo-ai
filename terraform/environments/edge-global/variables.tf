@@ -49,3 +49,21 @@ variable "edge_proxy_secret" {
   default     = null
   sensitive   = true
 }
+
+variable "admin_allowed_ips" {
+  description = "IPs / CIDRs allowed to reach /api/admin* on the Studio/API hosts (SHO-757). Supplied as a JSON list through TF_VAR_admin_allowed_ips from the ADMIN_ALLOWED_IPS GitHub secret. Empty (the default) DISABLES the WAF rule rather than blocking every admin request."
+  type        = list(string)
+  default     = []
+  sensitive   = true
+}
+
+variable "admin_block_action" {
+  description = "Action for the /api/admin* IP rule (SHO-757): `log` to report first, then `block`. Read from vars.ADMIN_BLOCK_ACTION in terraform-plan.yml so the flip needs no code change."
+  type        = string
+  default     = "log"
+
+  validation {
+    condition     = contains(["log", "block"], var.admin_block_action)
+    error_message = "admin_block_action must be \"log\" or \"block\"."
+  }
+}

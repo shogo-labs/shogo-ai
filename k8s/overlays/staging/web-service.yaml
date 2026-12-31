@@ -29,6 +29,19 @@ spec:
               value: "api.shogo-staging-system.svc.cluster.local"
             - name: DNS_RESOLVER
               value: "kube-dns.kube-system.svc.cluster.local"
+            # Origin edge authentication (SHO-757): the zone's transform rule
+            # stamps `x-shogo-edge-auth` with this secret, and the nginx server
+            # block refuses a platform-host request without it once the mode is
+            # `enforce` (report logs a marker; off/empty enforces nothing).
+            # Rendered from vars.EDGE_ORIGIN_MODE at deploy time.
+            - name: SHOGO_EDGE_PROXY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: SHOGO_EDGE_PROXY_SECRET
+                  optional: true
+            - name: SHOGO_EDGE_ORIGIN_MODE
+              value: "SHOGO_EDGE_ORIGIN_MODE_PLACEHOLDER"
             # Rendered into index.html at container start by
             # apps/mobile/docker/shogo-runtime-env.sh. Staging ships no
             # GA4 / Facebook Pixel IDs.
