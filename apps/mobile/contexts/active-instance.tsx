@@ -93,7 +93,14 @@ function MirrorSharedInstance({ children }: { children: ReactNode }) {
   )
 }
 
-export function ActiveInstanceProvider({ children }: { children: ReactNode }) {
+export function ActiveInstanceProvider({
+  children,
+  remoteAccessEnabled = true,
+}: {
+  children: ReactNode
+  /** Platform flag; false clears any stored remote selection (SHO-755). */
+  remoteAccessEnabled?: boolean
+}) {
   const storage = useMemo(() => getStorage(), [])
   const fetchOptions = useFetchOptions()
 
@@ -102,6 +109,7 @@ export function ActiveInstanceProvider({ children }: { children: ReactNode }) {
       apiUrl={API_URL ?? ''}
       storage={storage}
       fetchOptions={fetchOptions}
+      remoteAccessEnabled={remoteAccessEnabled}
     >
       <MirrorSharedInstance>{children}</MirrorSharedInstance>
     </SharedProvider>

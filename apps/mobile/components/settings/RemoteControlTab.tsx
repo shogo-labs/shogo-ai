@@ -48,6 +48,7 @@ import { MachineSyncSettings } from './MachineSyncSettings'
 import { API_URL } from '../../lib/api'
 import { nativeSessionCookie } from '../../lib/auth-client'
 import { useActiveWorkspace } from '../../hooks/useActiveWorkspace'
+import { usePlatformConfig } from '../../lib/platform-config'
 import {
   Card,
   CardContent,
@@ -120,6 +121,11 @@ export const RemoteControlTab = observer(function RemoteControlTab() {
   })
   const router = useRouter()
   const workspace = useActiveWorkspace()
+  const platformConfig = usePlatformConfig()
+  // Until `/api/config` has answered, assume remote access is on so the tab
+  // does not flash the notice on every open (SHO-755).
+  const remoteAccessEnabled =
+    !platformConfig.configLoaded || platformConfig.features.remoteAccess
   const { instance: activeInstance, setInstance, clearInstance } = useActiveInstance()
   const [addOpen, setAddOpen] = useState(false)
   const [renameTarget, setRenameTarget] = useState<Instance | null>(null)
@@ -145,6 +151,7 @@ export const RemoteControlTab = observer(function RemoteControlTab() {
     setInstance,
     clearInstance,
     fetchOptions,
+    remoteAccessEnabled,
   })
 
   const {
@@ -157,8 +164,8 @@ export const RemoteControlTab = observer(function RemoteControlTab() {
   } = picker
 
   useEffect(() => {
-    refresh()
-  }, [workspace?.id, refresh])
+    if (remoteAccessEnabled) refresh()
+  }, [workspace?.id, refresh, remoteAccessEnabled])
 
   const connectedCount = instances.filter(i => i.status === 'online').length
   const standbyCount = instances.filter(i => i.status === 'heartbeat').length
@@ -243,6 +250,27 @@ export const RemoteControlTab = observer(function RemoteControlTab() {
       await Clipboard?.setStringAsync?.(INSTALL_SNIPPET)
     } catch {}
   }, [])
+
+  if (!remoteAccessEnabled) {
+    return (
+      <View className="gap-6">
+        <View className="flex-1">
+          <Text className="text-xl font-semibold text-foreground">Remote Control</Text>
+          <Text className="text-sm text-muted-foreground mt-1">
+            Manage your local Shogo instances
+          </Text>
+        </View>
+        <Card className="border-dashed border-2">
+          <CardContent className="p-8 items-center">
+            <Text className="text-base font-semibold text-foreground">Remote access is unavailable</Text>
+            <Text className="text-sm text-muted-foreground text-center mt-2 max-w-sm">
+              Remote access is turned off on this server, so this device can't control remote machines right now.
+            </Text>
+          </CardContent>
+        </Card>
+      </View>
+    )
+  }
 
   return (
     <View className="gap-8">

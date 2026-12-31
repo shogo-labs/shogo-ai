@@ -286,9 +286,10 @@ import {
   planMachineChange,
   restartProjectMachine,
 } from './services/project-machine.service'
+import { instanceWsUpgradeRefusal, isRemoteAccessEnabled } from './lib/remote-access'
 import {
   apiAuthGate,
-  allowOnInstanceTunnelHost,
+  instanceTunnelHostRefusal,
   allowUserAppProxyRequest,
   isAllowedUnauthWebchatProxyPath,
   isHeartbeatSyncPath,
@@ -846,9 +847,8 @@ const allowedOrigins = getAllowedOrigins()
 // the tunnel WebSocket only (SEC-36).
 app.use('*', async (c, next) => {
   const path = new URL(c.req.url).pathname
-  if (!allowOnInstanceTunnelHost(path, c.req.header('host'))) {
-    return c.text('404 Not Found', 404)
-  }
+  const refusal = instanceTunnelHostRefusal(path, c.req.header('host'))
+  if (refusal) return refusal
   return next()
 })
 app.use('/api/*', async (c, next) => {
@@ -1327,6 +1327,8 @@ app.get('/api/config', async (c) => {
     // True when WHATSAPP_META_APP_ID/SECRET/ES_CONFIG_ID are set (cloud) or the
     // user is signed in to Shogo Cloud (desktop — the real check is on cloud).
     whatsappEmbeddedSignup: whatsappEmbeddedSignupFeatureFlag(localMode),
+    // Remote access is off unless the server-side switch says on (SHO-755).
+    remoteAccess: isRemoteAccessEnabled(),
   }
 
   // Super-admin overrides from PlatformSetting (absence = use default).
@@ -12924,6 +12926,10 @@ export default {
       if (liveUpgrade !== NOT_LIVE_RELAY) return liveUpgrade
     }
     if (url.pathname === '/api/instances/ws' && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      // Off unless the switch says on, on every host and before the device key
+      // is even looked at: a valid key must not upgrade (SHO-755).
+      const wsRefusal = instanceWsUpgradeRefusal()
+      if (wsRefusal) return wsRefusal
       const authResult = await authenticateInstanceWs(req)
       if (!authResult) {
         return new Response('Unauthorized', { status: 401 })

@@ -62,6 +62,12 @@ export interface UseInstancePickerOptions {
   fetchFn?: typeof fetch
   /** Extra options merged into every fetch (e.g. credentials). */
   fetchOptions?: RequestInit
+  /**
+   * Whether remote access is available (the platform flag). When false the
+   * picker refuses to select a machine and surfaces the message instead of
+   * starting a connect poll that cannot succeed (SHO-755).
+   */
+  remoteAccessEnabled?: boolean
   /** Max number of polls when waiting for a connect. Default 35 (70s — survives a full desktop idle poll cycle). */
   connectPollCount?: number
   /** Milliseconds between connect polls. Default 2000. */
@@ -93,6 +99,7 @@ export function useInstancePicker({
   clearInstance,
   fetchFn = fetch,
   fetchOptions,
+  remoteAccessEnabled = true,
   connectPollCount = 35,
   connectPollIntervalMs = 2000,
 }: UseInstancePickerOptions): UseInstancePickerResult {
@@ -148,6 +155,11 @@ export function useInstancePicker({
   const select = useCallback(
     async (inst: Instance) => {
       setConnectError(null)
+
+      if (!remoteAccessEnabled) {
+        setConnectError('Remote access is unavailable')
+        return
+      }
 
       if (inst.status !== 'online') {
         setConnecting(inst.id)
@@ -213,7 +225,7 @@ export function useInstancePicker({
       })
       setIsOpen(false)
     },
-    [apiUrl, fetchFn, fetchOptions, setInstance, connectPollCount, connectPollIntervalMs, workspaceId],
+    [apiUrl, fetchFn, fetchOptions, setInstance, connectPollCount, connectPollIntervalMs, workspaceId, remoteAccessEnabled],
   )
 
   const disconnect = useCallback(() => {
