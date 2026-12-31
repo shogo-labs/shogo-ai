@@ -12,6 +12,10 @@ import { describe, test, expect, mock, beforeEach } from 'bun:test'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 import { Hono } from 'hono'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // ─── Mocks ──────────────────────────────────────────────────────────────────
 
 const mockInstance = {
@@ -152,26 +156,9 @@ describe('ALL /api/instances/:id/echo', () => {
     expect(res.status).toBe(503)
   })
 
-  test('proxies echo request through tunnel and returns rtt', async () => {
-    const mockWs = {
-      send: mock((data: string) => {
-        const msg = JSON.parse(data)
-        const conn = _testing.tunnels.get('inst-1')
-        if (conn && msg.type === 'request') {
-          const pending = conn.pendingRequests.get(msg.requestId)
-          if (pending) {
-            clearTimeout(pending.timeout)
-            conn.pendingRequests.delete(msg.requestId)
-            pending.resolve({
-              type: 'response',
-              requestId: msg.requestId,
-              status: 200,
-              body: msg.body || '{}',
-            })
-          }
-        }
-      }),
-    }
+  test('refuses the diagnostic probe path — it is not on the remote allow-list', async () => {
+    const sent: string[] = []
+    const mockWs = { send: mock((data: string) => { sent.push(data) }) }
 
     _testing.tunnels.set('inst-1', {
       ws: mockWs as any,
@@ -187,10 +174,9 @@ describe('ALL /api/instances/:id/echo', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ hello: 'world' }),
     })
-    expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(typeof data.tunnelRttMs).toBe('number')
-    expect(data.echoStatus).toBe(200)
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('remote_access_path_refused')
+    expect(sent).toHaveLength(0)
 
     _testing.tunnels.clear()
   })

@@ -33,7 +33,7 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { seedWorkspace, setupChannelsTestDb, type SeededWorkspace } from '../../__tests__/helpers/channels-test-db'
-import { tunnelHeaders } from '../../__tests__/helpers/tunnel-auth'
+import { createLocalWindowKey } from '../../__tests__/helpers/local-window-auth'
 
 const { dir } = setupChannelsTestDb()
 const workspacesDir = mkdtempSync(join(tmpdir(), 'sho603-ws-'))
@@ -47,12 +47,18 @@ const app = createLocalApp().app
 
 let seed: SeededWorkspace
 let boardId: string
+// The desktop's own window credential (SHO-755: a tunnel-stamped request is
+// refused for a path off the remote allow-list, and `/api/workspaces` is one).
+let windowHeaders: Record<string, string> = {}
 
 beforeAll(async () => {
   seed = await seedWorkspace(db)
+  windowHeaders = (
+    await createLocalWindowKey(db, { workspaceId: seed.workspaceId, userId: seed.owner })
+  ).headers
   const created = await app.request(`/api/workspaces/${seed.workspaceId}/boards`, {
     method: 'POST',
-    headers: { ...tunnelHeaders(seed.owner), 'content-type': 'application/json' },
+    headers: { ...windowHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'QA Board' }),
   })
   expect(created.status).toBe(201)
@@ -65,11 +71,11 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-/** Exactly what the desktop sends: the person's tunnel identity, no IP headers. */
+/** What the desktop's own window sends: its local credential, no IP headers. */
 const asUser = (init: RequestInit = {}) => ({
   ...init,
   headers: {
-    ...tunnelHeaders(seed.owner),
+    ...windowHeaders,
     ...(init.body ? { 'content-type': 'application/json' } : {}),
     ...(init.headers ?? {}),
   },

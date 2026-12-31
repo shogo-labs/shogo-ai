@@ -14,6 +14,10 @@
 
 import { describe, test, expect, beforeEach, mock } from 'bun:test'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // ─── tunable mock state ────────────────────────────────────────────────────
 let getTunnelOwnerResult: string | null = null
 let getTunnelOwnerThrows: Error | null = null
@@ -129,7 +133,7 @@ beforeEach(() => {
 describe('sendTunnelRequest', () => {
   test('local conn exists → resolves via sendLocalTunnelRequest', async () => {
     const conn = addLocalTunnel('inst-local')
-    const p = sendTunnelRequest('inst-local', { requestId: 'r1', method: 'GET', path: '/' } as any)
+    const p = sendTunnelRequest('inst-local', { requestId: 'r1', method: 'GET', path: '/health' } as any)
     // mimic agent reply via pendingRequests
     setTimeout(() => {
       const pr = conn.pendingRequests.get('r1')!
@@ -143,14 +147,14 @@ describe('sendTunnelRequest', () => {
 
   test('no owner pod → throws Instance is offline', async () => {
     getTunnelOwnerResult = null
-    await expect(sendTunnelRequest('inst-x', { requestId: 'r1' } as any))
+    await expect(sendTunnelRequest('inst-x', { requestId: 'r1', path: '/agent/chat' } as any))
       .rejects.toThrow(/offline/)
   })
 
   test('owner is self pod → evicts + throws', async () => {
     getTunnelOwnerResult = 'pod-test'
     podId = 'pod-test'
-    await expect(sendTunnelRequest('inst-self', { requestId: 'r1' } as any))
+    await expect(sendTunnelRequest('inst-self', { requestId: 'r1', path: '/agent/chat' } as any))
       .rejects.toThrow(/offline/)
     expect(evictCalls).toContain('inst-self')
   })
@@ -158,7 +162,7 @@ describe('sendTunnelRequest', () => {
   test('owner pod is dead (verifyPodAlive=false) → evicts + throws', async () => {
     getTunnelOwnerResult = 'pod-other'
     verifyPodAliveResult = false
-    await expect(sendTunnelRequest('inst-dead', { requestId: 'r1' } as any))
+    await expect(sendTunnelRequest('inst-dead', { requestId: 'r1', path: '/agent/chat' } as any))
       .rejects.toThrow(/offline/)
     expect(evictCalls).toContain('inst-dead')
   })
@@ -166,7 +170,7 @@ describe('sendTunnelRequest', () => {
   test('relay returns null → throws Empty relay response', async () => {
     getTunnelOwnerResult = 'pod-other'
     relayResponseResult = null
-    await expect(sendTunnelRequest('inst-null', { requestId: 'r1' } as any))
+    await expect(sendTunnelRequest('inst-null', { requestId: 'r1', path: '/agent/chat' } as any))
       .rejects.toThrow(/Empty relay response/)
   })
 
@@ -177,7 +181,7 @@ describe('sendTunnelRequest', () => {
     // slow, not the pod dead. Evicting here deleted a live tunnel's owner key and
     // EXPIRE could not restore it, so every later call 503'd "Machine is offline"
     // for the life of the socket (SHO-185).
-    const err = await sendTunnelRequest('inst-timeout', { requestId: 'r1' } as any).catch((e) => e)
+    const err = await sendTunnelRequest('inst-timeout', { requestId: 'r1', path: '/agent/chat' } as any).catch((e) => e)
     expect(err.code).toBe('machine_timeout')
     expect(err.message).toMatch(/did not answer/)
     expect(evictCalls).not.toContain('inst-timeout')
@@ -186,7 +190,7 @@ describe('sendTunnelRequest', () => {
   test('relay throws unrelated error → does NOT evict, rethrows', async () => {
     getTunnelOwnerResult = 'pod-other'
     relayThrows = new Error('network blip')
-    await expect(sendTunnelRequest('inst-blip', { requestId: 'r1' } as any))
+    await expect(sendTunnelRequest('inst-blip', { requestId: 'r1', path: '/agent/chat' } as any))
       .rejects.toThrow(/network blip/)
     expect(evictCalls).not.toContain('inst-blip')
   })
@@ -194,7 +198,7 @@ describe('sendTunnelRequest', () => {
   test('relay returns happy response → resolves', async () => {
     getTunnelOwnerResult = 'pod-other'
     relayResponseResult = { status: 200, body: 'relayed' }
-    const res = await sendTunnelRequest('inst-ok', { requestId: 'r1' } as any)
+    const res = await sendTunnelRequest('inst-ok', { requestId: 'r1', path: '/agent/chat' } as any)
     expect(res.status).toBe(200)
   })
 })
@@ -207,7 +211,7 @@ describe('sendTunnelStreamRequest', () => {
     const chunks: any[] = []
     const handle = sendTunnelStreamRequest(
       'inst-stream-local',
-      { requestId: 'r1' } as any,
+      { requestId: 'r1', path: '/agent/chat' } as any,
       (c) => chunks.push(c),
     )
     expect(conn.streamHandlers.has('r1')).toBe(true)
@@ -219,7 +223,7 @@ describe('sendTunnelStreamRequest', () => {
   test('no owner pod → onChunk receives stream-error "Instance is offline"', async () => {
     getTunnelOwnerResult = null
     const chunks: any[] = []
-    sendTunnelStreamRequest('inst-no-owner', { requestId: 'r1' } as any, (c) => chunks.push(c))
+    sendTunnelStreamRequest('inst-no-owner', { requestId: 'r1', path: '/agent/chat' } as any, (c) => chunks.push(c))
     await new Promise(r => setTimeout(r, 10))
     expect(chunks[0].type).toBe('stream-error')
     expect(chunks[0].error).toMatch(/offline/)
@@ -229,7 +233,7 @@ describe('sendTunnelStreamRequest', () => {
     getTunnelOwnerResult = 'pod-test'
     podId = 'pod-test'
     const chunks: any[] = []
-    sendTunnelStreamRequest('inst-self-stream', { requestId: 'r1' } as any, (c) => chunks.push(c))
+    sendTunnelStreamRequest('inst-self-stream', { requestId: 'r1', path: '/agent/chat' } as any, (c) => chunks.push(c))
     await new Promise(r => setTimeout(r, 10))
     expect(chunks[0].type).toBe('stream-error')
     expect(evictCalls).toContain('inst-self-stream')
@@ -239,7 +243,7 @@ describe('sendTunnelStreamRequest', () => {
     getTunnelOwnerResult = 'pod-other'
     verifyPodAliveResult = false
     const chunks: any[] = []
-    sendTunnelStreamRequest('inst-dead-stream', { requestId: 'r1' } as any, (c) => chunks.push(c))
+    sendTunnelStreamRequest('inst-dead-stream', { requestId: 'r1', path: '/agent/chat' } as any, (c) => chunks.push(c))
     await new Promise(r => setTimeout(r, 10))
     expect(chunks[0].type).toBe('stream-error')
     expect(evictCalls).toContain('inst-dead-stream')
@@ -247,7 +251,7 @@ describe('sendTunnelStreamRequest', () => {
 
   test('happy cross-pod relay → cancel handle is wired to relay.cancel', async () => {
     getTunnelOwnerResult = 'pod-other'
-    const handle = sendTunnelStreamRequest('inst-relay', { requestId: 'r1' } as any, () => {})
+    const handle = sendTunnelStreamRequest('inst-relay', { requestId: 'r1', path: '/agent/chat' } as any, () => {})
     await new Promise(r => setTimeout(r, 10))
     handle.cancel()
     expect(relayStreamCancelCalls).toBe(1)
@@ -256,7 +260,7 @@ describe('sendTunnelStreamRequest', () => {
   test('cancel before relay resolves → cancelled path runs, no chunk emitted', async () => {
     getTunnelOwnerResult = 'pod-other'
     const chunks: any[] = []
-    const handle = sendTunnelStreamRequest('inst-cancel-early', { requestId: 'r1' } as any, (c) => chunks.push(c))
+    const handle = sendTunnelStreamRequest('inst-cancel-early', { requestId: 'r1', path: '/agent/chat' } as any, (c) => chunks.push(c))
     handle.cancel() // synchronously, before getTunnelOwner promise resolves
     await new Promise(r => setTimeout(r, 10))
     expect(chunks.length).toBe(0)
@@ -265,7 +269,7 @@ describe('sendTunnelStreamRequest', () => {
   test('getTunnelOwner throws → onChunk receives stream-error with error message', async () => {
     getTunnelOwnerThrows = new Error('redis is down')
     const chunks: any[] = []
-    sendTunnelStreamRequest('inst-throw', { requestId: 'r1' } as any, (c) => chunks.push(c))
+    sendTunnelStreamRequest('inst-throw', { requestId: 'r1', path: '/agent/chat' } as any, (c) => chunks.push(c))
     await new Promise(r => setTimeout(r, 10))
     expect(chunks[0].type).toBe('stream-error')
     expect(chunks[0].error).toMatch(/redis is down/)
@@ -328,5 +332,59 @@ describe('tunnel heartbeat', () => {
     }
     stopTunnelHeartbeat()
     expect((_testing.tunnels as Map<string, any>).has('inst-broken')).toBe(false)
+  })
+})
+
+// ─── The remote-access switch at the chokepoint (SHO-755) ───────────────────
+
+describe('the remote-access switch refuses at the chokepoint', () => {
+  test('sendTunnelRequest refuses while the switch is off, and sends no frame', async () => {
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'false'
+    const conn = addLocalTunnel('inst-switch')
+    await expect(
+      sendTunnelRequest('inst-switch', { requestId: 'r1', path: '/agent/chat' } as any),
+    ).rejects.toThrow(/Remote access is turned off/)
+    expect(conn.ws.sent).toHaveLength(0)
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+  })
+
+  test('sendTunnelRequest refuses a path off the allow-list even with the switch on', async () => {
+    const conn = addLocalTunnel('inst-path')
+    await expect(
+      sendTunnelRequest('inst-path', { requestId: 'r1', path: '/api/local-files' } as any),
+    ).rejects.toThrow(/not allowed over remote access/)
+    await expect(
+      sendTunnelRequest('inst-path', { requestId: 'r2', path: '/api/local/api-keys' } as any),
+    ).rejects.toThrow(/not allowed over remote access/)
+    expect(conn.ws.sent).toHaveLength(0)
+  })
+
+  test('sendTunnelStreamRequest reports a refusal and sends no frame', async () => {
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'false'
+    const conn = addLocalTunnel('inst-stream-switch')
+    const chunks: any[] = []
+    sendTunnelStreamRequest(
+      'inst-stream-switch',
+      { requestId: 'r1', path: '/agent/chat' } as any,
+      (c) => chunks.push(c),
+    )
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0].type).toBe('stream-error')
+    expect(chunks[0].error).toMatch(/Remote access is turned off/)
+    expect(conn.ws.sent).toHaveLength(0)
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+  })
+
+  test('sendTunnelStreamRequest refuses an off-list path with the switch on', () => {
+    const conn = addLocalTunnel('inst-stream-path')
+    const chunks: any[] = []
+    sendTunnelStreamRequest(
+      'inst-stream-path',
+      { requestId: 'r1', path: '/api/local-files?path=/etc/passwd' } as any,
+      (c) => chunks.push(c),
+    )
+    expect(chunks[0].type).toBe('stream-error')
+    expect(chunks[0].error).toMatch(/not allowed over remote access/)
+    expect(conn.ws.sent).toHaveLength(0)
   })
 })

@@ -13,6 +13,10 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 const instanceUpdates: any[] = []
 let registerError: Error | null = null
 let unregisterError: Error | null = null

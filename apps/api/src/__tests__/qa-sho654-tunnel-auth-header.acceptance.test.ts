@@ -166,8 +166,16 @@ describe('desktop app', () => {
   })
 
   test('the right secret authenticates as that user, as before', async () => {
-    const res = await get(localApp, '/api/workspaces', tunnelHeaders(seed.owner))
+    // An allow-listed path (SHO-755): the tunnel identity still authenticates,
+    // it just cannot reach a path off the remote allow-list any more.
+    const res = await get(localApp, `/api/projects/${seed.projectId}`, tunnelHeaders(seed.owner))
     expect(res.status).toBe(200)
+  })
+
+  test('a tunnel-authenticated request off the remote allow-list is refused (SHO-755)', async () => {
+    const res = await get(localApp, '/api/workspaces', tunnelHeaders(seed.owner))
+    expect(res.status).toBe(403)
+    expect(((await res.json()) as any).error.code).toBe('remote_access_path_refused')
   })
 
   test('the right secret still skips local membership checks (cloud already did)', async () => {

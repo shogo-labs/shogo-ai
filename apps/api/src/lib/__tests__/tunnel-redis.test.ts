@@ -3,6 +3,10 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // Ensure non-local mode and a deterministic POD_ID *before* the module loads.
 delete (process.env as any).SHOGO_LOCAL_MODE
 process.env.HOSTNAME = 'pod-A'
@@ -491,7 +495,7 @@ describe('cross-pod relay', () => {
       }
     })
     const r = await tr.relayTunnelRequest('peer', 'i1', {
-      type: 'request', requestId: 'r1', method: 'GET', path: '/p',
+      type: 'request', requestId: 'r1', method: 'GET', path: '/agent/status',
     })
     expect(r?.status).toBe(200)
     expect(r?.body).toBe('ok')
@@ -529,7 +533,7 @@ describe('cross-pod relay', () => {
 
     const before = pub().publishLog.length
     const r = await tr.relayTunnelRequest('peer', 'i1', {
-      type: 'request', requestId: 'r-big', method: 'POST', path: '/p', body: bigBody,
+      type: 'request', requestId: 'r-big', method: 'POST', path: '/agent/status', body: bigBody,
     })
     tr.__setRelayChunkBytesForTests(256 * 1024)
 
@@ -552,7 +556,7 @@ describe('cross-pod relay', () => {
       }
     })
     await expect(tr.relayTunnelRequest('peer', 'i1', {
-      type: 'request', requestId: 'r2', method: 'GET', path: '/p',
+      type: 'request', requestId: 'r2', method: 'GET', path: '/agent/status',
     })).rejects.toThrow(/remote failed/)
   })
 
@@ -561,7 +565,7 @@ describe('cross-pod relay', () => {
     pub().publish = async () => { throw new Error('publish fail') }
     try {
       await expect(tr.relayTunnelRequest('peer', 'i1', {
-        type: 'request', requestId: 'r3', method: 'GET', path: '/p',
+        type: 'request', requestId: 'r3', method: 'GET', path: '/agent/status',
       })).rejects.toThrow(/publish fail/)
     } finally {
       pub().publish = orig
@@ -581,7 +585,7 @@ describe('cross-pod relay', () => {
       relayId: 'probe_x',
       instanceId: '__probe__',
       replyPod: 'peer',
-      request: { type: 'request', requestId: 'probe_x', method: 'GET', path: '/__probe__' },
+      request: { type: 'request', requestId: 'probe_x', method: 'GET', path: '/health' },
     }))
     await new Promise((r) => setTimeout(r, 30))
     expect(replied).toBe(true)
@@ -601,7 +605,7 @@ describe('cross-pod relay', () => {
       relayId: 'rid',
       instanceId: 'inst-X',
       replyPod: 'peer',
-      request: { type: 'request', requestId: 'rid', method: 'GET', path: '/x' },
+      request: { type: 'request', requestId: 'rid', method: 'GET', path: '/agent/status' },
     }))
     await new Promise((r) => setTimeout(r, 30))
     expect(captured?.response?.status).toBe(201)
@@ -619,7 +623,7 @@ describe('cross-pod relay', () => {
     })
     await pub().publish(`tunnel:pod:${tr.getPodId()}:request`, JSON.stringify({
       relayId: 'rid', instanceId: 'inst-X', replyPod: 'peer',
-      request: { type: 'request', requestId: 'rid', method: 'GET', path: '/x' },
+      request: { type: 'request', requestId: 'rid', method: 'GET', path: '/agent/status' },
     }))
     await new Promise((r) => setTimeout(r, 30))
     expect(captured?.error).toContain('handler exploded')
@@ -684,7 +688,7 @@ describe('cross-pod stream relay', () => {
     pub().publish = async () => { throw new Error('publish broken') }
     const chunks: any[] = []
     tr.relayTunnelStreamRequest('peer', 'i-1', {
-      type: 'request', requestId: 'sr-x', method: 'GET', path: '/p',
+      type: 'request', requestId: 'sr-x', method: 'GET', path: '/agent/status',
     }, (c) => chunks.push(c))
     await new Promise((r) => setTimeout(r, 30))
     pub().publish = orig
@@ -694,7 +698,7 @@ describe('cross-pod stream relay', () => {
   it('cancel() before whenReady resolves prevents publish', async () => {
     const chunks: any[] = []
     const handle = tr.relayTunnelStreamRequest('peer', 'i-1', {
-      type: 'request', requestId: 'cx', method: 'GET', path: '/p',
+      type: 'request', requestId: 'cx', method: 'GET', path: '/agent/status',
     }, (c) => chunks.push(c))
     handle.cancel()
     await new Promise((r) => setTimeout(r, 20))
@@ -716,7 +720,7 @@ describe('cross-pod stream relay', () => {
     await pub().publish(`tunnel:pod:${tr.getPodId()}:stream-request`,
       JSON.stringify({
         relayId: 'r', instanceId: 'i', replyPod: 'peer',
-        request: { type: 'request', requestId: 'r', method: 'GET', path: '/x' },
+        request: { type: 'request', requestId: 'r', method: 'GET', path: '/agent/status' },
       }))
     await new Promise((r) => setTimeout(r, 10))
   })
@@ -786,7 +790,7 @@ describe('coverage closer: relay timeout paths', () => {
     let promise: Promise<unknown> | undefined
     try {
       promise = tr.relayTunnelRequest('peer-X', 'i-tx', {
-        type: 'request', requestId: 'rqx', method: 'GET', path: '/timeout-test',
+        type: 'request', requestId: 'rqx', method: 'GET', path: '/agent/status',
       })
       // Yield twice so whenReady() resolves and the Promise executor runs,
       // registering the setTimeout we intend to fire.
@@ -812,7 +816,7 @@ describe('coverage closer: relay timeout paths', () => {
     try {
       tr.relayTunnelStreamRequest(
         'peer-X', 'i-sx',
-        { type: 'request', requestId: 'sxq', method: 'GET', path: '/s' },
+        { type: 'request', requestId: 'sxq', method: 'GET', path: '/agent/status' },
         (c) => chunks.push(c as { type: string; error?: string }),
       )
       // Two microticks for whenReady().then to land and call setTimeout.
@@ -874,7 +878,7 @@ describe('relay payload cap (SHO-410)', () => {
       relayId: 'r-big',
       instanceId: '__probe__',
       replyPod: tr.getPodId(),
-      request: { type: 'request', requestId: 'q-big', method: 'POST', path: '/p', body: 'A'.repeat(bodyChars) },
+      request: { type: 'request', requestId: 'q-big', method: 'POST', path: '/agent/status', body: 'A'.repeat(bodyChars) },
     })
   }
 

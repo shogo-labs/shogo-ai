@@ -210,3 +210,71 @@ describe('GET /api/local-files with a Range', () => {
     expect(res.headers.get('content-range')).toBe('bytes */100')
   })
 })
+
+/**
+ * A read that arrived over the paired-device tunnel is never served (SHO-755):
+ * the route takes an arbitrary absolute path, so it is local-window only. A
+ * read from this machine's own window — a session or a local api-key — is
+ * unchanged and still serves any absolute path.
+ */
+describe('GET /api/local-files — tunnel-authenticated requests are refused', () => {
+  function appWithAuth(auth: Record<string, unknown>) {
+    const app = new Hono()
+    app.use('*', async (c, next) => {
+      c.set('auth', auth)
+      await next()
+    })
+    app.route('/', localFileReadRoutes())
+    return app
+  }
+
+  function getWith(auth: Record<string, unknown>, path: string) {
+    return appWithAuth(auth).request(
+      `http://localhost/api/local-files?path=${encodeURIComponent(path)}`,
+    )
+  }
+
+  const existing = () => join(workspacesDir, 'proj-a', 'out', 'report.pdf')
+
+  it('refuses a tunnel-authenticated read of an existing path with 403 remote_access_disabled', async () => {
+    const res = await getWith(
+      { isAuthenticated: true, userId: 'user-1', tunnelAuthenticated: true, via: 'tunnel' },
+      existing(),
+    )
+
+    expect(res.status).toBe(403)
+    const body = await res.text()
+    expect(body).toContain('remote_access_disabled')
+    expect(body).not.toContain('pdf bytes')
+  })
+
+  it('refuses a tunnel-stamped read that only carries via: tunnel', async () => {
+    const res = await getWith(
+      { isAuthenticated: true, userId: 'user-1', via: 'tunnel' },
+      existing(),
+    )
+
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('remote_access_disabled')
+  })
+
+  it('still serves the same path to a local-window session', async () => {
+    const res = await getWith(
+      { isAuthenticated: true, userId: 'user-1', via: 'session' },
+      existing(),
+    )
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('pdf bytes')
+  })
+
+  it('still serves the same path to a local api-key', async () => {
+    const res = await getWith(
+      { isAuthenticated: true, userId: 'user-1', via: 'apiKey' },
+      existing(),
+    )
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('pdf bytes')
+  })
+})

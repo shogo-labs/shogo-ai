@@ -41,6 +41,7 @@ const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'sho651-outside-')))
 process.env.WORKSPACES_DIR = workspacesDir
 
 const { prisma } = await import('../lib/prisma')
+const { hashApiKey } = await import('../lib/api-keys-mint')
 const { createLocalApp } = await import('../app/create-local-app')
 
 const db = prisma as any
@@ -48,11 +49,28 @@ const app = createLocalApp().app
 
 let seed: SeededWorkspace
 
+/**
+ * The local window's own credential: a local API key, which is how a read made
+ * on this machine authenticates (`via: 'apiKey'`). A request stamped by the
+ * cloud tunnel is refused by the route itself (SHO-755).
+ */
+const LOCAL_WINDOW_KEY = 'shogo_sk_localwindowtestkey0000000000000000000000000000'
+
 const OUTSIDE_NOTE = '# a file the Shogo folders do not contain\n'
 const RANGE_BODY = Array.from({ length: 100 }, (_, index) => String(index % 10)).join('')
 
 beforeAll(async () => {
   seed = await seedWorkspace(db)
+  await db.apiKey.create({
+    data: {
+      name: 'local window',
+      keyHash: await hashApiKey(LOCAL_WINDOW_KEY),
+      keyPrefix: LOCAL_WINDOW_KEY.slice(0, 16),
+      workspaceId: seed.workspaceId,
+      userId: seed.owner,
+      kind: 'user',
+    },
+  })
   mkdirSync(join(workspacesDir, 'proj-a'), { recursive: true })
   writeFileSync(join(workspacesDir, 'proj-a', 'inside.txt'), 'inside the workspaces dir')
   writeFileSync(join(outsideDir, 'note.md'), OUTSIDE_NOTE)
@@ -65,12 +83,12 @@ afterAll(async () => {
   for (const path of [workspacesDir, outsideDir, dir]) rmSync(path, { recursive: true, force: true })
 })
 
-/** Exactly what the desktop sends: the person's tunnel identity. */
+/** A read from the desktop's own window, authenticated as this machine. */
 function read(filePath: string, init: RequestInit = {}, authenticated = true) {
   return app.request(`/api/local-files?path=${encodeURIComponent(filePath)}`, {
     ...init,
     headers: {
-      ...(authenticated ? tunnelHeaders(seed.owner) : {}),
+      ...(authenticated ? { authorization: `Bearer ${LOCAL_WINDOW_KEY}` } : {}),
       ...(init.headers ?? {}),
     },
   })
@@ -145,6 +163,28 @@ describe('what the desktop still refuses', () => {
 
     expect(res.status).toBe(401)
     expect(((await res.json()) as any).error.code).toBe('unauthorized')
+  })
+})
+
+describe('a request that arrived over the paired-device tunnel is refused (SHO-755)', () => {
+  test('a tunnel-stamped read of an existing path is 403 — the desktop gate answers first', async () => {
+    const res = await app.request(
+      `/api/local-files?path=${encodeURIComponent(join(outsideDir, 'note.md'))}`,
+      { headers: tunnelHeaders(seed.owner) },
+    )
+
+    expect(res.status).toBe(403)
+    // The tunnel gate in `createApp` refuses the path (it is not on the remote
+    // allow-list); the route's own check is the second line — see
+    // `routes/__tests__/local-file-read.test.ts`.
+    expect(((await res.json()) as any).error.code).toBe('remote_access_path_refused')
+  })
+
+  test('a local-window read of the same path still answers 200', async () => {
+    const res = await read(join(outsideDir, 'note.md'))
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe(OUTSIDE_NOTE)
   })
 })
 

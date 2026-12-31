@@ -16,6 +16,10 @@ import { Hono } from 'hono'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 import { matchesWhere } from './helpers/prisma-where'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // ─── Mocks ──────────────────────────────────────────────────────────────────
 
 let instancesById: Map<string, any> = new Map()
