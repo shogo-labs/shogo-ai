@@ -59,6 +59,11 @@ spec:
   rules:
     - hosts:
         - studio.shogo.ai
+        # Region-pinned Studio host (SHO-757). The `eu.studio.shogo.ai` A record
+        # is a proxied Cloudflare record to the EU Kourier LB, so it can only
+        # land in Frankfurt — the EU metal release steps and hosts use it as a
+        # Cloudflare-fronted control plane instead of a direct origin IP.
+        - eu.studio.shogo.ai
       visibility: ExternalIP
       http:
         paths:

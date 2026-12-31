@@ -14,9 +14,19 @@
  */
 import { timingSafeEqual } from 'node:crypto'
 import type { Context, Next } from 'hono'
+import { metrics } from '@opentelemetry/api'
 import { getFrontendUrl } from '../lib/cloud-urls'
+import {
+  ORIGIN_AUTH_HEADER,
+  isOriginAuthAuthenticated,
+  originAuthMode,
+  type OriginAuthMode,
+} from '../lib/origin-auth'
 import { EDGE_PROXY_HEADER } from '../lib/preview-proxy-headers'
 import { isPublicPath, requireAuth } from './auth'
+
+export { ORIGIN_AUTH_HEADER, isOriginAuthAuthenticated, originAuthMode }
+export type { OriginAuthMode }
 
 export const GATE_PUBLIC_PREFIXES = [
   '/api/billing/ios/notifications',
@@ -181,6 +191,51 @@ export function isEdgeProxyAuthenticated(headers: Headers): boolean {
 }
 
 /**
+ * The Studio frontend and API hosts of every deployment we run. Enumerated
+ * rather than matched by a loose regex — the old `/^(?:api|studio|eu\.studio)\./`
+ * missed `api-staging.shogo.ai` and would have matched any `studio.<anything>`.
+ */
+const PLATFORM_HOSTS = new Set([
+  'studio.shogo.ai',
+  'api.shogo.ai',
+  'eu.studio.shogo.ai',
+  'tunnel.shogo.ai',
+  'eu.tunnel.shogo.ai',
+  'studio.staging.shogo.ai',
+  'api-staging.shogo.ai',
+  'tunnel.staging.shogo.ai',
+])
+
+let platformEnvHostsKey = ''
+let platformEnvHosts = new Set<string>()
+
+function platformHostsFromEnv(): Set<string> {
+  const key = [
+    getFrontendUrl(),
+    process.env.SHOGO_CLOUD_URL || '',
+    process.env.NEXT_PUBLIC_APP_URL || '',
+    process.env.ALLOWED_ORIGINS || '',
+  ].join('|')
+  if (key === platformEnvHostsKey) return platformEnvHosts
+  const hosts = new Set<string>()
+  const add = (origin: string | undefined | null) => {
+    if (!origin) return
+    try {
+      hosts.add(new URL(origin).hostname.toLowerCase())
+    } catch {
+      /* not a URL — ignore */
+    }
+  }
+  add(getFrontendUrl())
+  add(process.env.SHOGO_CLOUD_URL)
+  add(process.env.NEXT_PUBLIC_APP_URL)
+  for (const origin of (process.env.ALLOWED_ORIGINS || '').split(',')) add(origin.trim())
+  platformEnvHostsKey = key
+  platformEnvHosts = hosts
+  return hosts
+}
+
+/**
  * True when a `Host` header names this deployment's Studio frontend or its API
  * — the origins a visitor's session cookie lives on — rather than a user-app
  * host (`{id}.preview.<base>`, `{sub}.shogo.one`, a custom domain). The browser
@@ -195,24 +250,23 @@ export function isStudioOrApiHost(hostHeader: string | undefined): boolean {
   if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1') {
     return false
   }
-  const platformHosts = new Set<string>()
-  const add = (origin: string | undefined | null) => {
-    if (!origin) return
-    try {
-      platformHosts.add(new URL(origin).hostname.toLowerCase())
-    } catch {
-      /* not a URL — ignore */
-    }
-  }
-  add(getFrontendUrl())
-  add(process.env.SHOGO_CLOUD_URL)
-  add(process.env.NEXT_PUBLIC_APP_URL)
-  for (const origin of (process.env.ALLOWED_ORIGINS || '').split(',')) add(origin.trim())
-  if (platformHosts.has(hostname)) return true
+  if (PLATFORM_HOSTS.has(hostname)) return true
   if (isInstanceTunnelHost(hostHeader)) return true
-  // Sibling hostnames the platform serves from the same origins
-  // (`api.shogo.ai`, `eu.studio.shogo.ai`, `studio.staging.shogo.ai`).
-  return /^(?:api|studio|eu\.studio)\.[a-z0-9.-]+$/.test(hostname)
+  return platformHostsFromEnv().has(hostname)
+}
+
+/**
+ * True when the request names a Studio/API host in `Host` or in
+ * `X-Original-Host` (which the Studio nginx sets when it proxies `/api/` to the
+ * in-cluster API service, so the API sees the host the browser asked for).
+ *
+ * `X-Original-Host` is client-supplied, so it can only ever add a protected
+ * host — never excuse one. A platform `Host` stays protected whatever else the
+ * request carries.
+ */
+export function isPlatformRequestHost(headers: Headers): boolean {
+  if (isStudioOrApiHost(headers.get('host') ?? undefined)) return true
+  return isStudioOrApiHost(headers.get('x-original-host') ?? undefined)
 }
 
 /** The only path the desktop instance-tunnel host exists to serve. */
@@ -358,4 +412,75 @@ export function isGatePublicPath(path: string): boolean {
 export async function apiAuthGate(c: Context, next: Next) {
   if (isGatePublicPath(new URL(c.req.url).pathname)) return next()
   return requireAuth(c, next)
+}
+
+const originAuthMissCounter = metrics
+  .getMeter('shogo-api-origin-auth')
+  .createCounter('origin_auth.miss', {
+    description:
+      'Requests on a Studio/API host without the zone origin-auth header (SHO-757 report window)',
+  })
+
+const REPORT_LOG_SEEN_LIMIT = 500
+const reportMissSeen = new Set<string>()
+let reportMissCount = 0
+
+/**
+ * Report-mode evidence: every miss bumps the counter, and the log line is
+ * sampled (1 in `SHOGO_ORIGIN_AUTH_REPORT_SAMPLE`, default 50) except that the
+ * first miss for each host+path is always logged so a rare caller still shows.
+ */
+function recordOriginAuthMiss(method: string, host: string, path: string, mode: OriginAuthMode): void {
+  originAuthMissCounter.add(1, { mode })
+  reportMissCount += 1
+  const key = `${host} ${path}`
+  const first = !reportMissSeen.has(key) && reportMissSeen.size < REPORT_LOG_SEEN_LIMIT
+  if (first) reportMissSeen.add(key)
+  const sample = Math.max(1, Number(process.env.SHOGO_ORIGIN_AUTH_REPORT_SAMPLE) || 50)
+  if (!first && reportMissCount % sample !== 0) return
+  console.warn(
+    '[OriginAuth] request on a Studio/API host without the zone origin-auth header',
+    JSON.stringify({ mode, method, host, path, first }),
+  )
+}
+
+/**
+ * Refuse an admin request whose path only matched after percent-decoding
+ * (SHO-757). Hono routes on the decoded path — `/api/%61dmin/users` reaches the
+ * admin router — while the WAF block matches the encoded path it was given.
+ * No browser or client sends `%61` for `a`, so an encoded admin path is never
+ * legitimate. (Dot-segment and backslash forms are normalized by the runtime
+ * before the app sees them, and `/api//admin`, `%2f` and different case do not
+ * match a Hono route at all; the WAF rule's normalized-path match is the guard
+ * for those.)
+ */
+export async function rejectEncodedAdminPath(c: Context, next: Next) {
+  const rawPath = new URL(c.req.url).pathname
+  if (c.req.path !== rawPath && c.req.path.startsWith('/api/admin')) {
+    return c.json({ error: 'not_found' }, 404)
+  }
+  return next()
+}
+
+/**
+ * Cloudflare-only origin gate for the Studio/API hosts (SHO-757).
+ *
+ * The LBs only accept Cloudflare ranges, but those ranges are shared: anyone
+ * can put their own zone in front of our origin IP with our `Host` and reach
+ * the API with our WAF out of the picture. Our zone stamps
+ * `x-shogo-origin-auth` on every request it forwards; a Studio/API request
+ * without the right value is refused in `enforce` mode and logged in `report`
+ * mode. Non-Studio hosts (preview, published, custom domains, localhost,
+ * in-cluster names) are never touched.
+ */
+export async function originAuthGate(c: Context, next: Next) {
+  const mode = originAuthMode()
+  if (mode === 'off') return next()
+  const headers = c.req.raw.headers
+  if (!isPlatformRequestHost(headers)) return next()
+  if (isOriginAuthAuthenticated(headers)) return next()
+  const host = (headers.get('x-original-host') || headers.get('host') || '').trim().toLowerCase()
+  recordOriginAuthMiss(c.req.method, host, new URL(c.req.url).pathname, mode)
+  if (mode === 'enforce') return c.json({ error: 'edge_required' }, 403)
+  return next()
 }

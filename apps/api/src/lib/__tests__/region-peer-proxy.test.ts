@@ -98,6 +98,40 @@ describe('proxyToPeer', () => {
     expect(calls[0].init.headers.get('x-shogo-home-region-proxy')).toBe('1')
   })
 
+  test('stamps the origin-auth header on the direct-IP peer hop (SHO-757)', async () => {
+    const { fn, calls } = abortAwareFetch(5, () => new Response('ok'))
+    global.fetch = fn as any
+
+    const previous = process.env.SHOGO_ORIGIN_AUTH_SECRET
+    process.env.SHOGO_ORIGIN_AUTH_SECRET = 'origin-auth-test-secret'
+    try {
+      await proxyToPeer(makeCtx({ path: '/api/admin/warm-pool' }), 'eu-frankfurt-1')
+      expect(calls[0].init.headers.get('x-shogo-origin-auth')).toBe('origin-auth-test-secret')
+      // A client cannot dictate the value: the proxy overwrites it from env.
+      await proxyToPeer(
+        makeCtx({ path: '/api/admin/warm-pool', headers: { 'x-shogo-origin-auth': 'client-supplied' } }),
+        'eu-frankfurt-1',
+      )
+      expect(calls[1].init.headers.get('x-shogo-origin-auth')).toBe('origin-auth-test-secret')
+    } finally {
+      if (previous === undefined) delete process.env.SHOGO_ORIGIN_AUTH_SECRET
+      else process.env.SHOGO_ORIGIN_AUTH_SECRET = previous
+    }
+  })
+
+  test('sends no origin-auth header while the secret is unset', async () => {
+    const { fn, calls } = abortAwareFetch(5, () => new Response('ok'))
+    global.fetch = fn as any
+    const previous = process.env.SHOGO_ORIGIN_AUTH_SECRET
+    delete process.env.SHOGO_ORIGIN_AUTH_SECRET
+    try {
+      await proxyToPeer(makeCtx({ path: '/api/admin/warm-pool' }), 'eu-frankfurt-1')
+      expect(calls[0].init.headers.get('x-shogo-origin-auth')).toBeNull()
+    } finally {
+      if (previous !== undefined) process.env.SHOGO_ORIGIN_AUTH_SECRET = previous
+    }
+  })
+
   test("forwards the client's own host as x-original-host (URLs the peer builds stay on it)", async () => {
     const { fn, calls } = abortAwareFetch(5, () => new Response('ok'))
     global.fetch = fn as any

@@ -50,6 +50,10 @@ const HOP_BY_HOP_HEADERS = [
 export const REQUEST_FORWARD_SKIP_HEADERS: ReadonlySet<string> = new Set([
   ...HOP_BY_HOP_HEADERS,
   'cookie',
+  // Our Cloudflare zone's proof that a request came through it (SHO-757). An
+  // upstream we call gets its own stamp from the zone, and must never be handed
+  // ours.
+  'x-shogo-origin-auth',
 ])
 
 /**

@@ -23,6 +23,17 @@ describe('forwardClientHeaders', () => {
     expect(out.get('host')).toBeNull()
     expect(out.get('x-runtime-token')).toBeNull()
   })
+
+  test('never hands a user app either platform secret (SHO-757)', () => {
+    const incoming = new Headers()
+    incoming.set('x-shogo-edge-auth', 'edge-secret')
+    incoming.set('x-shogo-origin-auth', 'origin-secret')
+    incoming.set('accept', 'text/html')
+    const out = forwardClientHeaders(incoming)
+    expect(out.get('x-shogo-edge-auth')).toBeNull()
+    expect(out.get('x-shogo-origin-auth')).toBeNull()
+    expect(out.get('accept')).toBe('text/html')
+  })
 })
 
 describe('filterUpstreamResponseHeaders', () => {

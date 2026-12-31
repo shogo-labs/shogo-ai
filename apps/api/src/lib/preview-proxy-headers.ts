@@ -9,6 +9,7 @@
  * own cookies. Those must pass through. The runtime's internal
  * `x-runtime-token` must not, in either direction.
  */
+import { ORIGIN_AUTH_HEADER } from './origin-auth'
 
 /**
  * Header the edge Workers (preview-router, subdomain-router) add to every
@@ -18,6 +19,14 @@
  * anything is forwarded to a user's app.
  */
 export const EDGE_PROXY_HEADER = 'x-shogo-edge-auth'
+
+/**
+ * Headers that must never reach a user's app: the runtime token and the two
+ * platform secrets the edge/zone stamp on our own traffic. The zone stamps
+ * `x-shogo-origin-auth` on every request through it (including user-app hosts),
+ * so a proxied app would otherwise receive the origin secret (SHO-757).
+ */
+const PLATFORM_SECRET_HEADERS = new Set([EDGE_PROXY_HEADER, ORIGIN_AUTH_HEADER])
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -36,7 +45,7 @@ export function forwardClientHeaders(incoming: Headers): Headers {
   const headers = new Headers()
   incoming.forEach((value, key) => {
     const k = key.toLowerCase()
-    if (HOP_BY_HOP.has(k) || k === 'x-runtime-token' || k === EDGE_PROXY_HEADER) return
+    if (HOP_BY_HOP.has(k) || k === 'x-runtime-token' || PLATFORM_SECRET_HEADERS.has(k)) return
     headers.append(key, value)
   })
   return headers

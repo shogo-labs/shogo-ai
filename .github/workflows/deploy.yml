@@ -1540,6 +1540,11 @@ jobs:
           # and the API refuses those routes without it. Must equal the
           # terraform `edge_proxy_secret` the Workers are bound with.
           if [ -n "${{ secrets.EDGE_PROXY_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_EDGE_PROXY_SECRET="${{ secrets.EDGE_PROXY_SECRET }}"); fi
+          # Cloudflare-only origin auth (SHO-757): the zone stamps
+          # `x-shogo-origin-auth` and the API/Studio require it on Studio/API
+          # hosts. Must equal the terraform `origin_auth_secret` the transform
+          # rule is configured with. Unset leaves the check off.
+          if [ -n "${{ secrets.ORIGIN_AUTH_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_ORIGIN_AUTH_SECRET="${{ secrets.ORIGIN_AUTH_SECRET }}"); fi
           # Slack OAuth (install, callback, events/interactions). Values come
           # from the Slack app built from docs/slack/manifest.yml; unset keeps
           # /api/integrations/slack/install answering 503.
@@ -2313,6 +2318,11 @@ jobs:
           # and the API refuses those routes without it. Must equal the
           # terraform `edge_proxy_secret` the Workers are bound with.
           if [ -n "${{ secrets.EDGE_PROXY_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_EDGE_PROXY_SECRET="${{ secrets.EDGE_PROXY_SECRET }}"); fi
+          # Cloudflare-only origin auth (SHO-757): the zone stamps
+          # `x-shogo-origin-auth` and the API/Studio require it on Studio/API
+          # hosts. Must equal the terraform `origin_auth_secret` the transform
+          # rule is configured with. Unset leaves the check off.
+          if [ -n "${{ secrets.ORIGIN_AUTH_SECRET }}" ]; then SECRET_ARGS+=(--from-literal=SHOGO_ORIGIN_AUTH_SECRET="${{ secrets.ORIGIN_AUTH_SECRET }}"); fi
           # Slack OAuth (install, callback, events/interactions). Values come
           # from the Slack app built from docs/slack/manifest.yml; unset keeps
           # /api/integrations/slack/install answering 503.

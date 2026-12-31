@@ -153,6 +153,11 @@ jobs:
           TF_VAR_oke_api_allowed_cidrs: '["0.0.0.0/0"]'
           TF_VAR_signoz_ingestion_key: ${{ secrets.SIGNOZ_INGESTION_KEY }}
           TF_VAR_edge_proxy_secret: ${{ secrets.EDGE_PROXY_SECRET }}
+          # SHO-757 — zone-stamped origin header + /api/admin* allow-list.
+          # Both are declared `sensitive` so the plan prints (sensitive value).
+          TF_VAR_origin_auth_secret: ${{ secrets.ORIGIN_AUTH_SECRET }}
+          TF_VAR_admin_allowed_ips: ${{ secrets.ADMIN_ALLOWED_IPS }}
+          TF_VAR_admin_block_mode: ${{ vars.ADMIN_BLOCK_MODE || 'off' }}
           KUBE_CONFIG_PATH: /home/runner/.kube/config
         run: |
           set +e
@@ -162,6 +167,32 @@ jobs:
           echo "exitcode=$ec" >> "$GITHUB_OUTPUT"
           # 0 = no changes, 2 = changes, 1 = error
           if [ "$ec" = "1" ]; then exit 1; fi
+
+      # SHO-757: the repo is public, so the plan text that reaches the step
+      # summary and the PR comment must never carry the origin secret or an
+      # allow-listed admin IP. Both variables are `sensitive`, which makes
+      # Terraform redact them; this fails the run if that ever stops holding.
+      - name: Assert no secret or allow-list value in the plan text
+        if: steps.plan.outputs.exitcode != ''
+        env:
+          ORIGIN_AUTH_SECRET: ${{ secrets.ORIGIN_AUTH_SECRET }}
+          ADMIN_ALLOWED_IPS: ${{ secrets.ADMIN_ALLOWED_IPS }}
+        run: |
+          set -uo pipefail
+          leak=0
+          check() {
+            local label="$1" value="$2"
+            [ -z "$value" ] && return 0
+            if grep -qF -- "$value" plan.txt; then
+              echo "::error::plan.txt contains the value of $label — it must be redacted as (sensitive value)"
+              leak=1
+            fi
+          }
+          check ORIGIN_AUTH_SECRET "${ORIGIN_AUTH_SECRET:-}"
+          for ip in $(printf '%s' "${ADMIN_ALLOWED_IPS:-}" | grep -oE '[0-9a-fA-F:.]+(/[0-9]{1,3})?' || true); do
+            check ADMIN_ALLOWED_IPS "$ip"
+          done
+          exit "$leak"
 
       # A saved plan is the only reliable way to inspect what would change:
       # grepping plan.txt misses replaces that span several lines.
@@ -262,6 +293,11 @@ jobs:
           TF_VAR_oke_api_allowed_cidrs: '["0.0.0.0/0"]'
           TF_VAR_signoz_ingestion_key: ${{ secrets.SIGNOZ_INGESTION_KEY }}
           TF_VAR_edge_proxy_secret: ${{ secrets.EDGE_PROXY_SECRET }}
+          # SHO-757 — zone-stamped origin header + /api/admin* allow-list.
+          # Both are declared `sensitive` so the plan prints (sensitive value).
+          TF_VAR_origin_auth_secret: ${{ secrets.ORIGIN_AUTH_SECRET }}
+          TF_VAR_admin_allowed_ips: ${{ secrets.ADMIN_ALLOWED_IPS }}
+          TF_VAR_admin_block_mode: ${{ vars.ADMIN_BLOCK_MODE || 'off' }}
           KUBE_CONFIG_PATH: /home/runner/.kube/config
         run: terraform apply -no-color -auto-approve tfplan
 

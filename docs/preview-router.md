@@ -216,6 +216,45 @@ domain keeps working.
   it runs on an opaque origin. A self-hosted API on its own domain is trusted
   and unchanged.
 
+## Cloudflare-only origin auth (SHO-757)
+
+The LBs accept web traffic only from Cloudflare ranges, but those ranges are
+shared: anyone can point **their own** Cloudflare zone at our origin IP with our
+`Host` header and reach the Studio/API origin with our WAF, bot rules and rate
+limits out of the picture. Our zone therefore stamps a secret header on every
+request it forwards, and the origin requires it on a Studio/API host.
+
+- **Header and secret:** `x-shogo-origin-auth` / `SHOGO_ORIGIN_AUTH_SECRET`.
+  Deliberately *not* `x-shogo-edge-auth` / `SHOGO_EDGE_PROXY_SECRET`: that one
+  proves a request came through the preview/published-app Worker and unlocks the
+  user-app proxy paths on a Studio host (see the section above), so stamping it
+  on all Studio/API traffic would let a user's app run first-party on Studio.
+- **Terraform** (`terraform/environments/edge-global`): `origin_auth_secret` →
+  a `http_request_late_transform` rule with `operation = "set"` (it overwrites
+  any client-supplied value). Created only when the variable is non-empty.
+- **Origin:** `SHOGO_ORIGIN_AUTH_MODE=off|report|enforce` (default `off`, and
+  `off` whenever the secret is unset) plus `SHOGO_ORIGIN_AUTH_SECRET` from
+  `api-secrets`, read by the API (`apps/api/src/lib/origin-auth.ts`, mounted as
+  `originAuthGate`) and by the Studio nginx (`apps/mobile/nginx.conf`). A
+  Studio/API host without the header gets `403 {"error":"edge_required"}` in
+  `enforce` mode, is served and logged in `report` mode. Non-Studio hosts
+  (preview, published, custom domains, localhost, in-cluster names) are never
+  checked. `X-Original-Host` can only add a protected host, never excuse one.
+- **Callers that skip Cloudflare:** the peer-region proxy and `callPeerInternal`
+  stamp the header themselves (they call the peer's direct origin IP); metal
+  microVMs and GitHub runners reach `https://studio.shogo.ai` /
+  `https://eu.studio.shogo.ai` / `https://studio.staging.shogo.ai` through the
+  zone. In-cluster `/api/` calls (`studio` nginx → API service) arrive with a
+  cluster-internal `Host` and the browser's `X-Original-Host`, and nginx
+  forwards the header.
+- **Runbook.** (1) set `ORIGIN_AUTH_SECRET` (one value, hex/base64 — no quotes,
+  `$` or whitespace) in the `staging`, `edge-global`, `production-us` and
+  `production-eu` GitHub environments; (2) apply terraform so the zone stamps
+  it; (3) re-run the deploy so `api-secrets` carries it into the API and Studio
+  pods; (4) set `SHOGO_ORIGIN_AUTH_MODE=report` in the region's overlay (or
+  `.github/scripts/sync-api-env.sh`) and read the `[OriginAuth]` lines /
+  `origin_auth.miss` counter for a full day; (5) flip to `enforce`.
+
 ## WebSocket upgrades through the per-port proxy
 
 A per-port preview forwards Vite's HMR socket. That branch is built from a

@@ -29,6 +29,18 @@ spec:
               value: "api.shogo-production-system.svc.cluster.local"
             - name: DNS_RESOLVER
               value: "kube-dns.kube-system.svc.cluster.local"
+            # Cloudflare-only origin auth (SHO-757): nginx refuses a Studio
+            # request without the zone's `x-shogo-origin-auth` header in
+            # enforce mode, and logs it in report mode. An unset secret means
+            # off. Leave "off" until the Terraform transform rule is applied.
+            - name: SHOGO_ORIGIN_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: SHOGO_ORIGIN_AUTH_SECRET
+                  optional: true
+            - name: SHOGO_ORIGIN_AUTH_MODE
+              value: "off"
             # Rendered into index.html at container start by
             # apps/mobile/docker/shogo-runtime-env.sh. The image itself is
             # environment-agnostic (promoted unchanged from staging).
