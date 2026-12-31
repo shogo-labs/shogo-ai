@@ -33,6 +33,7 @@ import { useInstancePicker, type Instance } from "@shogo/shared-app/hooks"
 import { useActiveWorkspace } from "../../hooks/useActiveWorkspace"
 import { API_URL } from "../../lib/api"
 import { nativeSessionCookie } from "../../lib/auth-client"
+import { usePlatformConfig } from "../../lib/platform-config"
 import { useComposerPlusClose } from "./ComposerPlusMenu"
 import { WebTooltip } from "./WebTooltip"
 import { useIsNativePhoneLayout } from "../../lib/native-phone-layout"
@@ -71,6 +72,11 @@ export function EnvironmentPicker({ disabled, prominentMobile = false, compactMo
   const [open, setOpen] = useState(false)
   const closePlusSheet = useComposerPlusClose()
   const workspace = useActiveWorkspace()
+  const platformConfig = usePlatformConfig()
+  // Until `/api/config` has answered, assume remote access is on so the picker
+  // does not flash the notice on every open (SHO-755).
+  const remoteAccessEnabled =
+    !platformConfig.configLoaded || platformConfig.features.remoteAccess
   const { instance: activeInstance, setInstance, clearInstance } = useActiveInstance()
 
   const fetchOptions: RequestInit = useMemo(
@@ -88,6 +94,7 @@ export function EnvironmentPicker({ disabled, prominentMobile = false, compactMo
     setInstance,
     clearInstance,
     fetchOptions,
+    remoteAccessEnabled,
   })
 
   const displayLabel = activeInstance ? activeInstance.name : "Cloud"
@@ -97,8 +104,8 @@ export function EnvironmentPicker({ disabled, prominentMobile = false, compactMo
   )
 
   useEffect(() => {
-    if (presentation === "list" && listActive) refresh()
-  }, [listActive])
+    if (presentation === "list" && listActive && remoteAccessEnabled) refresh()
+  }, [listActive, remoteAccessEnabled])
 
   const menuBody = (
         <View>
@@ -106,18 +113,20 @@ export function EnvironmentPicker({ disabled, prominentMobile = false, compactMo
             <Text className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
               Run Agent On
             </Text>
-            <Pressable
-              onPress={() => refresh()}
-              accessibilityLabel="Refresh instances"
-              className="h-5 w-5 items-center justify-center rounded hover:bg-muted/40"
-            >
-              <Spin active={loading}>
-                <RefreshCw
-                  className={cn("h-3 w-3 text-muted-foreground", loading && "animate-spin")}
-                  size={10}
-                />
-              </Spin>
-            </Pressable>
+            {remoteAccessEnabled && (
+              <Pressable
+                onPress={() => refresh()}
+                accessibilityLabel="Refresh instances"
+                className="h-5 w-5 items-center justify-center rounded hover:bg-muted/40"
+              >
+                <Spin active={loading}>
+                  <RefreshCw
+                    className={cn("h-3 w-3 text-muted-foreground", loading && "animate-spin")}
+                    size={10}
+                  />
+                </Spin>
+              </Pressable>
+            )}
           </View>
 
           {/* Shogo Cloud — default */}
@@ -140,66 +149,79 @@ export function EnvironmentPicker({ disabled, prominentMobile = false, compactMo
 
           <View className="h-px bg-border/50 mx-2" />
 
-          {/* Paired machines */}
-          <View className="px-3 pt-2.5 pb-1">
-            <Text className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
-              My Machines
-            </Text>
-          </View>
-
-          {loading && instances.length === 0 && (
-            <View className="px-3 py-4">
-              <Text className="text-xs text-muted-foreground">Loading…</Text>
-            </View>
-          )}
-
-          {!loading && instances.length === 0 && (
+          {!remoteAccessEnabled ? (
             <View className="px-3 py-3">
-              <Text className="text-xs text-muted-foreground leading-relaxed">
-                No paired machines. Run{" "}
-                <Text className="font-mono text-foreground">shogo worker start</Text>{" "}
-                on a machine to add one.
+              <Text className="text-sm font-medium text-foreground">
+                Remote access is unavailable
+              </Text>
+              <Text className="text-[11px] text-muted-foreground leading-relaxed mt-1">
+                Remote access is turned off on this server, so this device can't control remote machines right now.
               </Text>
             </View>
-          )}
+          ) : (
+            <>
+              {/* Paired machines */}
+              <View className="px-3 pt-2.5 pb-1">
+                <Text className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+                  My Machines
+                </Text>
+              </View>
 
-          {instances.map((inst) => {
-            const isActive = activeInstance?.instanceId === inst.id
-            const isConnecting = connecting === inst.id
-            return (
-              <Pressable
-                key={inst.id}
-                disabled={isConnecting || disabled}
-                onPress={async () => {
-                  await select(inst)
-                  setOpen(false)
-                  closePlusSheet?.()
-                }}
-                className={cn(
-                  "flex-row items-center gap-2.5 px-3 py-2.5 active:bg-muted/60",
-                  isConnecting && "opacity-60",
-                )}
-              >
-                <StatusDot status={inst.status} />
-                <View className="flex-1">
-                  <Text className="text-sm font-medium text-foreground">
-                    {inst.name}
-                  </Text>
-                  <Text className="text-[10px] text-muted-foreground">
-                    {inst.hostname}
-                    {inst.os && ` · ${inst.os}`}
-                                    {inst.status !== "online" && (
-                      <Text className="text-amber-600">  · {inst.status}</Text>
-                    )}
+              {loading && instances.length === 0 && (
+                <View className="px-3 py-4">
+                  <Text className="text-xs text-muted-foreground">Loading…</Text>
+                </View>
+              )}
+
+              {!loading && instances.length === 0 && (
+                <View className="px-3 py-3">
+                  <Text className="text-xs text-muted-foreground leading-relaxed">
+                    No paired machines. Run{" "}
+                    <Text className="font-mono text-foreground">shogo worker start</Text>{" "}
+                    on a machine to add one.
                   </Text>
                 </View>
-                {isConnecting && (
-                  <Text className="text-[10px] text-muted-foreground">connecting…</Text>
-                )}
-                {isActive && <Check className="h-4 w-4 text-primary" size={16} />}
-              </Pressable>
-            )
-          })}
+              )}
+
+              {instances.map((inst) => {
+                const isActive = activeInstance?.instanceId === inst.id
+                const isConnecting = connecting === inst.id
+                return (
+                  <Pressable
+                    key={inst.id}
+                    disabled={isConnecting || disabled}
+                    onPress={async () => {
+                      await select(inst)
+                      setOpen(false)
+                      closePlusSheet?.()
+                    }}
+                    className={cn(
+                      "flex-row items-center gap-2.5 px-3 py-2.5 active:bg-muted/60",
+                      isConnecting && "opacity-60",
+                    )}
+                  >
+                    <StatusDot status={inst.status} />
+                    <View className="flex-1">
+                      <Text className="text-sm font-medium text-foreground">
+                        {inst.name}
+                      </Text>
+                      <Text className="text-[10px] text-muted-foreground">
+                        {inst.hostname}
+                        {inst.os && ` · ${inst.os}`}
+                        {inst.status !== "online" && (
+                          <Text className="text-amber-600">  · {inst.status}</Text>
+                        )}
+                      </Text>
+                    </View>
+                    {isConnecting && (
+                      <Text className="text-[10px] text-muted-foreground">connecting…</Text>
+                    )}
+                    {isActive && <Check className="h-4 w-4 text-primary" size={16} />}
+                  </Pressable>
+                )
+              })}
+            </>
+          )}
 
           {activeInstance && (
             <>
@@ -231,7 +253,7 @@ export function EnvironmentPicker({ disabled, prominentMobile = false, compactMo
       placement="top"
       size="xs"
       isOpen={open}
-      onOpen={() => { setOpen(true); refresh() }}
+      onOpen={() => { setOpen(true); if (remoteAccessEnabled) refresh() }}
       onClose={() => setOpen(false)}
       trigger={(triggerProps) => (
         <WebTooltip label={`Environment: ${displayLabel}`}>

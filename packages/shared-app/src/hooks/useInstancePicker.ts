@@ -126,6 +126,10 @@ export function useInstancePicker({
 
   const loadInstances = useCallback(async () => {
     if (scope === 'workspace' && !workspaceId) return
+    if (!remoteAccessEnabled) {
+      setInstances([])
+      return
+    }
     setLoading(true)
     setConnectError(null)
     try {
@@ -145,7 +149,7 @@ export function useInstancePicker({
     } finally {
       setLoading(false)
     }
-  }, [workspaceId, scope, apiUrl, fetchFn, fetchOptions])
+  }, [workspaceId, scope, apiUrl, fetchFn, fetchOptions, remoteAccessEnabled])
 
   // Refresh when popover opens
   useEffect(() => {

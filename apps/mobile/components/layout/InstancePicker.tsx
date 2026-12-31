@@ -35,6 +35,7 @@ import { useActiveInstance } from '../../contexts/active-instance'
 import { useInstancePicker, type Instance } from '@shogo/shared-app/hooks'
 import { API_URL } from '../../lib/api'
 import { nativeSessionCookie } from '../../lib/auth-client'
+import { usePlatformConfig } from '../../lib/platform-config'
 import { Spinner } from '@/components/ui/spinner'
 
 function getAuthHeaders(): Record<string, string> {
@@ -60,6 +61,11 @@ interface InstancePickerProps {
 
 export function InstancePicker({ workspaceId, collapsed }: InstancePickerProps) {
   const { instance: activeInstance, setInstance, clearInstance } = useActiveInstance()
+  const platformConfig = usePlatformConfig()
+  // Until `/api/config` has answered, assume remote access is on so the picker
+  // does not flash the notice on every open (SHO-755).
+  const remoteAccessEnabled =
+    !platformConfig.configLoaded || platformConfig.features.remoteAccess
 
   const fetchOptions: RequestInit = useMemo(
     () => ({
@@ -76,6 +82,7 @@ export function InstancePicker({ workspaceId, collapsed }: InstancePickerProps) 
     setInstance,
     clearInstance,
     fetchOptions,
+    remoteAccessEnabled,
   })
 
   const {
@@ -110,84 +117,95 @@ export function InstancePicker({ workspaceId, collapsed }: InstancePickerProps) 
 
       <View className="h-px bg-border mx-3 my-1" />
 
-      <Text className="px-4 pt-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-        Remote instances
-      </Text>
-
-      {loading && (
-        <View className="px-4 py-3 items-center">
-          <Spinner size="small" />
+      {!remoteAccessEnabled ? (
+        <View className="px-4 py-3 gap-1">
+          <Text className="text-sm font-medium text-foreground">Remote access is unavailable</Text>
+          <Text className="text-xs text-muted-foreground leading-relaxed">
+            Remote access is turned off on this server, so this device can't control remote machines right now.
+          </Text>
         </View>
-      )}
+      ) : (
+        <>
+          <Text className="px-4 pt-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            Remote instances
+          </Text>
 
-      {!loading && instances.length === 0 && (
-        <View className="px-4 py-3 gap-2">
-          <View className="gap-2">
-            <View className="flex-row items-start gap-2">
-              <Text className="text-xs font-bold text-primary w-4">1</Text>
-              <Text className="text-xs text-muted-foreground flex-1">Install Shogo Desktop on your computer</Text>
+          {loading && (
+            <View className="px-4 py-3 items-center">
+              <Spinner size="small" />
             </View>
-            <View className="flex-row items-start gap-2">
-              <Text className="text-xs font-bold text-primary w-4">2</Text>
-              <Text className="text-xs text-muted-foreground flex-1">Connect to Shogo Cloud using an API key</Text>
-            </View>
-            <View className="flex-row items-start gap-2">
-              <Text className="text-xs font-bold text-primary w-4">3</Text>
-              <Text className="text-xs text-muted-foreground flex-1">Your instance will appear here once connected</Text>
-            </View>
-          </View>
-        </View>
-      )}
+          )}
 
-      {!loading && instances.map((inst) => {
-        const isActive = activeInstance?.instanceId === inst.id
-        const isConnecting = connecting === inst.id
-        // `origin` is set by the federated proxy on the local API: 'local'
-        // for rows owned by this local DB, hostname (e.g.
-        // 'studio.staging.shogo.ai') for rows pulled from the cloud the
-        // local API is signed in to. Surface a small badge so users can
-        // tell paired-locally vs federated-from-cloud at a glance.
-        const isFederated = !!inst.origin && inst.origin !== 'local'
+          {!loading && instances.length === 0 && (
+            <View className="px-4 py-3 gap-2">
+              <View className="gap-2">
+                <View className="flex-row items-start gap-2">
+                  <Text className="text-xs font-bold text-primary w-4">1</Text>
+                  <Text className="text-xs text-muted-foreground flex-1">Install Shogo Desktop on your computer</Text>
+                </View>
+                <View className="flex-row items-start gap-2">
+                  <Text className="text-xs font-bold text-primary w-4">2</Text>
+                  <Text className="text-xs text-muted-foreground flex-1">Connect to Shogo Cloud using an API key</Text>
+                </View>
+                <View className="flex-row items-start gap-2">
+                  <Text className="text-xs font-bold text-primary w-4">3</Text>
+                  <Text className="text-xs text-muted-foreground flex-1">Your instance will appear here once connected</Text>
+                </View>
+              </View>
+            </View>
+          )}
 
-        return (
-          <Pressable
-            key={inst.id}
-            onPress={() => select(inst)}
-            disabled={isConnecting}
-            className={cn(
-              'flex-row items-center gap-3 px-4 py-2.5 active:bg-muted',
-              isConnecting && 'opacity-50',
-            )}
-          >
-            <Laptop size={16} className="text-muted-foreground" />
-            <View className="flex-1 min-w-0">
-              <View className="flex-row items-center gap-1.5">
-                <Text className="text-sm text-foreground flex-shrink" numberOfLines={1}>
-                  {inst.name}
-                </Text>
-                {isFederated && (
-                  <View className="px-1.5 py-0.5 rounded bg-muted">
-                    <Text
-                      className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground"
-                      numberOfLines={1}
-                    >
-                      {inst.origin}
+          {!loading && instances.map((inst) => {
+            const isActive = activeInstance?.instanceId === inst.id
+            const isConnecting = connecting === inst.id
+            // `origin` is set by the federated proxy on the local API: 'local'
+            // for rows owned by this local DB, hostname (e.g.
+            // 'studio.staging.shogo.ai') for rows pulled from the cloud the
+            // local API is signed in to. Surface a small badge so users can
+            // tell paired-locally vs federated-from-cloud at a glance.
+            const isFederated = !!inst.origin && inst.origin !== 'local'
+
+            return (
+              <Pressable
+                key={inst.id}
+                onPress={() => select(inst)}
+                disabled={isConnecting}
+                className={cn(
+                  'flex-row items-center gap-3 px-4 py-2.5 active:bg-muted',
+                  isConnecting && 'opacity-50',
+                )}
+              >
+                <Laptop size={16} className="text-muted-foreground" />
+                <View className="flex-1 min-w-0">
+                  <View className="flex-row items-center gap-1.5">
+                    <Text className="text-sm text-foreground flex-shrink" numberOfLines={1}>
+                      {inst.name}
+                    </Text>
+                    {isFederated && (
+                      <View className="px-1.5 py-0.5 rounded bg-muted">
+                        <Text
+                          className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground"
+                          numberOfLines={1}
+                        >
+                          {inst.origin}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  <View className="flex-row items-center gap-1.5 mt-0.5">
+                    <StatusDot status={inst.status} />
+                    <Text className="text-[11px] text-muted-foreground">
+                      {inst.status === 'online' ? 'Online' : inst.status === 'heartbeat' ? 'Standby' : 'Offline'}
                     </Text>
                   </View>
-                )}
-              </View>
-              <View className="flex-row items-center gap-1.5 mt-0.5">
-                <StatusDot status={inst.status} />
-                <Text className="text-[11px] text-muted-foreground">
-                  {inst.status === 'online' ? 'Online' : inst.status === 'heartbeat' ? 'Standby' : 'Offline'}
-                </Text>
-              </View>
-            </View>
-            {isConnecting && <Spinner size="small" />}
-            {isActive && !isConnecting && <Check size={16} className="text-primary" />}
-          </Pressable>
-        )
-      })}
+                </View>
+                {isConnecting && <Spinner size="small" />}
+                {isActive && !isConnecting && <Check size={16} className="text-primary" />}
+              </Pressable>
+            )
+          })}
+        </>
+      )}
 
       {connectError && (
         <View className="px-4 py-2">
