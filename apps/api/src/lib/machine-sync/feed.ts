@@ -111,7 +111,18 @@ export async function readHostFeed(
     const users = (await db.user.findMany({ where: { id: { in: [...userIds] } }, select: USER_FIELDS })) as Array<
       Record<string, unknown>
     >
-    if (users.length) models.unshift({ model: 'User', rows: users })
+    if (users.length) {
+      // A rewritten field never goes back down (SHO-285), the `User` block
+      // included: the cloud's rewrite of a `User` covers the privileged columns
+      // too, so they are stripped here by construction. `email` is the one
+      // rewritten column the feed still carries — a desktop row needs a
+      // non-null unique email, and `USER_FIELDS` selects it.
+      const strip = rewrittenFields('User').filter((field) => field !== 'email')
+      for (const row of users) {
+        for (const field of strip) delete row[field]
+      }
+      models.unshift({ model: 'User', rows: users })
+    }
   }
 
   return { cursor: page[page.length - 1].id, more, userId: opts.ownerUserId, models, deletes }

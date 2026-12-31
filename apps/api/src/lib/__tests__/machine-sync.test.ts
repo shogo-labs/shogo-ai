@@ -16,7 +16,7 @@ import { Database } from 'bun:sqlite'
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { installSyncTriggers, triggerStatements } from '../machine-sync/triggers.ts'
 import { MachineSyncPusher, type SyncBatchRequest } from '../machine-sync/pusher.ts'
-import { HostSyncPuller } from '../machine-sync/puller.ts'
+import { HostSyncPuller, applyHostFeedPage } from '../machine-sync/puller.ts'
 import { applyBatch, dataException, normaliseRow, releaseHostedWorkspaces, stripNul, upsertHostRow } from '../machine-sync/ingest.ts'
 import { applyRewrites } from '../machine-sync/models.ts'
 
@@ -902,23 +902,23 @@ function fakeCloudDb(
                   row.userId === where.userId &&
                   (row.projectId ?? null) === (where.projectId ?? null),
               ) ?? null,
-            findMany: async ({ where }: any) =>
-              members.filter(
-                (row) =>
-                  (where?.workspaceId?.in ?? []).includes(row.workspaceId) &&
-                  (where?.userId === undefined || row.userId === where.userId),
-              ),
+            findMany: async ({ where }: any) => members.filter((row) => matchesWhere(row, where)),
             create: async ({ data }: any) => {
               members.push(data)
               return data
             },
+            upsert: async ({ where, create, update }: any) => {
+              const at = members.findIndex((row) => row.id === where.id)
+              const next = at >= 0 ? { ...members[at], ...update } : { ...create }
+              if (at >= 0) members[at] = next
+              else members.push(next)
+              return next
+            },
             deleteMany: async ({ where }: any) => {
-              const ids: string[] = where?.id?.in ?? []
               let count = 0
-              for (const id of ids) {
-                const at = members.findIndex((row) => row.id === id)
-                if (at >= 0) {
-                  members.splice(at, 1)
+              for (let i = members.length - 1; i >= 0; i--) {
+                if (matchesWhere(members[i], where)) {
+                  members.splice(i, 1)
                   count++
                 }
               }
@@ -938,6 +938,10 @@ function fakeCloudDb(
             }
             if (typeof take === 'number') out = out.slice(0, take)
             return out
+          },
+          create: async ({ data }: any) => {
+            rows.set(data.id, { ...data })
+            return data
           },
           upsert: async ({ where, create, update }: any) => {
             const existing = rows.get(where.id)
@@ -1037,6 +1041,45 @@ describe('the puller', () => {
     expect(puller.status.authRefusals).toBe(0)
     expect(puller.status.lastError).toBeNull()
     expect(puller.status.blockedUntil).toBe(0)
+  })
+
+  test("a cloud User row never overwrites this desktop's own user (SHO-756)", async () => {
+    const rows = new Map<string, FakeRow>([
+      ['u1', { id: 'u1', name: 'Local', role: 'user', adminScopes: [] }],
+    ])
+    const prisma: any = {
+      machineSyncChange: { findFirst: async () => null },
+      $executeRawUnsafe: async () => 0,
+      user: {
+        findMany: async ({ where }: any) => [...rows.values()].filter((row) => where.id.in.includes(row.id)),
+        upsert: async ({ where, create, update }: any) => {
+          const next = rows.has(where.id) ? { ...rows.get(where.id), ...update } : { ...create }
+          rows.set(where.id, next)
+          return next
+        },
+      },
+    }
+
+    const result = await applyHostFeedPage(prisma, {
+      models: [
+        {
+          model: 'User',
+          rows: [
+            {
+              id: 'u1',
+              name: 'Cloud',
+              role: 'super_admin',
+              adminScopes: ['analytics:read'],
+              emailVerified: true,
+            },
+          ],
+        },
+      ],
+      deletes: [],
+    })
+
+    expect(result.applied).toBe(0)
+    expect(rows.get('u1')).toEqual({ id: 'u1', name: 'Local', role: 'user', adminScopes: [] })
   })
 })
 
@@ -1614,6 +1657,330 @@ describe('the ingest', () => {
     const released = await releaseHostedWorkspaces(db, 'inst-1')
     expect(released).toEqual({ workspaces: 2 })
     expect(updates).toEqual([{ where: { hostInstanceId: 'inst-1' }, data: { hostInstanceId: null } }])
+  })
+
+  test('a synced user becomes an ordinary account whatever the device sent (SHO-756)', async () => {
+    const { db, tables } = fakeCloudDb()
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'User',
+          rows: [
+            {
+              id: 'u1',
+              name: 'Mac User',
+              image: 'https://example.test/a.png',
+              email: 'me@example.com',
+              role: 'super_admin',
+              adminScopes: ['analytics:read', 'creators:read'],
+              emailVerified: true,
+              bannedAt: new Date('2026-01-01T00:00:00Z'),
+              banReason: 'spam',
+              bannedByUserId: 'someone',
+              homeRegion: 'eu-frankfurt-1',
+              emailCanonical: 'me@example.com',
+              nameCanonical: 'mac user',
+              lifecycleEmailOptOutAt: new Date('2026-02-01T00:00:00Z'),
+              firstCapHitAt: new Date('2026-03-01T00:00:00Z'),
+              firstPreviewSeenAt: new Date('2026-04-01T00:00:00Z'),
+              onboardingCompleted: true,
+              onboardingIntent: 'build',
+              signupIntent: '{}',
+              buddyLook: '{}',
+              lastSeenAnnouncementVersion: 'v9',
+              isAdmin: true,
+            },
+          ],
+        },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true, applied: 1 })
+    const created = tables.get('user')?.get('u1')!
+    expect(created).toMatchObject({
+      id: 'u1',
+      name: 'Mac User',
+      image: 'https://example.test/a.png',
+      email: 'u1@machines.shogo.invalid',
+      role: 'user',
+      adminScopes: [],
+      emailVerified: false,
+      bannedAt: null,
+      banReason: null,
+      bannedByUserId: null,
+    })
+    for (const field of [
+      'homeRegion',
+      'emailCanonical',
+      'nameCanonical',
+      'lifecycleEmailOptOutAt',
+      'firstCapHitAt',
+      'firstPreviewSeenAt',
+      'onboardingCompleted',
+      'onboardingIntent',
+      'signupIntent',
+      'buddyLook',
+      'lastSeenAnnouncementVersion',
+      'isAdmin',
+    ]) {
+      expect(created[field] ?? null).toBeNull()
+    }
+  })
+
+  test('an existing cloud user is never overwritten from a device (SHO-756)', async () => {
+    const { db, tables } = fakeCloudDb()
+    tables.set('user', new Map([['u1', { id: 'u1', name: 'Cloud Name', role: 'user', adminScopes: [] }]]))
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        { model: 'User', rows: [{ id: 'u1', name: 'Device Name', role: 'super_admin', adminScopes: ['x'] }] },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true, applied: 0 })
+    expect(tables.get('user')?.get('u1')).toMatchObject({ name: 'Cloud Name', role: 'user', adminScopes: [] })
+  })
+
+  test("another account's Personal workspace is refused (SHO-756)", async () => {
+    const { db, members, tables } = fakeCloudDb()
+    tables.set(
+      'workspace',
+      new Map([
+        [
+          'personal-other',
+          { id: 'personal-other', kind: 'personal', personalOwnerId: 'someone-else', slug: 'their-personal' },
+        ],
+      ]),
+    )
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Workspace',
+          rows: [
+            {
+              id: 'personal-other',
+              name: 'Mine now',
+              slug: 'mine',
+              kind: 'personal',
+              personalOwnerId: 'someone-else',
+            },
+          ],
+        },
+        { model: 'Project', rows: [{ id: 'p1', name: 'P', workspaceId: 'personal-other' }] },
+      ],
+    })
+
+    expect('code' in result && result.code).toBe('workspace_ownership')
+    expect(members).toEqual([])
+    expect(tables.get('project')?.get('p1')).toBeUndefined()
+    expect(tables.get('workspace')?.get('personal-other')).toEqual({
+      id: 'personal-other',
+      kind: 'personal',
+      personalOwnerId: 'someone-else',
+      slug: 'their-personal',
+    })
+  })
+
+  test('a new workspace cannot claim another account as owner or a parent it does not host (SHO-756)', async () => {
+    const { db, tables } = fakeCloudDb()
+    tables.set('workspace', new Map([['w-hosted', { id: 'w-hosted', hostInstanceId: 'inst-1' }]]))
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Workspace',
+          rows: [
+            { id: 'w-child', name: 'Child', slug: 'child', personalOwnerId: 'someone-else', parentWorkspaceId: 'w-hosted' },
+            { id: 'w-stray', name: 'Stray', slug: 'stray', parentWorkspaceId: 'w-foreign' },
+            { id: 'w-batch-child', name: 'Batch child', slug: 'batch-child', parentWorkspaceId: 'w-batch-parent' },
+            { id: 'w-batch-parent', name: 'Batch parent', slug: 'batch-parent' },
+          ],
+        },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true, applied: 4 })
+    expect(tables.get('workspace')?.get('w-child')).toMatchObject({
+      personalOwnerId: null,
+      parentWorkspaceId: 'w-hosted',
+      hostInstanceId: 'inst-1',
+    })
+    expect(tables.get('workspace')?.get('w-stray')).toMatchObject({ parentWorkspaceId: null })
+    expect(tables.get('workspace')?.get('w-batch-child')).toMatchObject({ parentWorkspaceId: 'w-batch-parent' })
+  })
+
+  test('a row that names two workspaces is refused (SHO-756)', async () => {
+    const { db, members, tables } = fakeCloudDb()
+    tables.set(
+      'workspace',
+      new Map([
+        ['w1', { id: 'w1', hostInstanceId: 'inst-1' }],
+        ['w2', { id: 'w2', hostInstanceId: 'inst-OTHER' }],
+      ]),
+    )
+    tables.set(
+      'project',
+      new Map([
+        ['p1', { id: 'p1', workspaceId: 'w1' }],
+        ['p2', { id: 'p2', workspaceId: 'w2' }],
+      ]),
+    )
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Member',
+          rows: [{ id: 'm-cross', userId: 'u1', workspaceId: 'w1', projectId: 'p2', role: 'admin' }],
+        },
+      ],
+    })
+
+    expect('code' in result && result.code).toBe('workspace_ownership')
+    expect(members).toEqual([])
+  })
+
+  test('a Member row inside a hosted workspace still applies its role, project-scoped included (SHO-756)', async () => {
+    const { db, members, tables } = fakeCloudDb()
+    tables.set('workspace', new Map([['w1', { id: 'w1', hostInstanceId: 'inst-1' }]]))
+    tables.set('project', new Map([['p1', { id: 'p1', workspaceId: 'w1' }]]))
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Member',
+          rows: [
+            { id: 'm-ws', userId: 'u1', workspaceId: 'w1', projectId: null, role: 'admin', isBillingAdmin: true },
+            { id: 'm-proj', userId: 'u2', workspaceId: null, projectId: 'p1', role: 'member' },
+          ],
+        },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true, applied: 2 })
+    expect(members.find((row) => row.id === 'm-ws')).toMatchObject({ role: 'admin', isBillingAdmin: true })
+    expect(members.find((row) => row.id === 'm-proj')).toMatchObject({ projectId: 'p1', role: 'member' })
+  })
+
+  test('cloud-owned columns do not move and a trigger belongs to the device account (SHO-756)', async () => {
+    const { db, tables } = fakeCloudDb()
+    const billedThrough = new Date('2026-12-31T00:00:00Z')
+    tables.set(
+      'workspace',
+      new Map([
+        [
+          'w1',
+          {
+            id: 'w1',
+            hostInstanceId: 'inst-1',
+            instanceSize: 'large',
+            runtimeDiskGiB: 200,
+            diskAddonBilledThrough: billedThrough,
+          },
+        ],
+      ]),
+    )
+    tables.set(
+      'project',
+      new Map([
+        [
+          'p1',
+          { id: 'p1', workspaceId: 'w1', publishedAlwaysOn: true, workspaceDiskGiB: 50, publishStatus: 'live' },
+        ],
+      ]),
+    )
+
+    const result = await applyBatch(ingestCtx(db), {
+      epoch: 'epoch-1',
+      mode: 'changes',
+      cursor: 1,
+      models: [
+        {
+          model: 'Workspace',
+          rows: [
+            {
+              id: 'w1',
+              name: 'W',
+              slug: 'w',
+              instanceSize: 'micro',
+              runtimeDiskGiB: 1,
+              diskAddonBilledThrough: new Date('2099-01-01T00:00:00Z'),
+            },
+          ],
+        },
+        {
+          model: 'Project',
+          rows: [
+            {
+              id: 'p1',
+              name: 'P',
+              workspaceId: 'w1',
+              publishedAlwaysOn: false,
+              workspaceDiskGiB: 1,
+              publishStatus: 'failed',
+            },
+            {
+              id: 'p-new',
+              name: 'New',
+              workspaceId: 'w1',
+              publishedAlwaysOn: true,
+              workspaceDiskGiB: 80,
+              publishStatus: 'live',
+              knativeServiceName: 'ksvc-x',
+            },
+          ],
+        },
+        {
+          model: 'EventSubscription',
+          rows: [
+            {
+              id: 'es1',
+              workspaceId: 'w1',
+              name: 'Trigger',
+              eventType: 'member.joined',
+              ownerUserId: 'someone-else',
+              ownerKind: 'app',
+            },
+          ],
+        },
+      ],
+    })
+
+    expect(result).toMatchObject({ ok: true })
+    expect(tables.get('workspace')?.get('w1')).toMatchObject({ instanceSize: 'large', runtimeDiskGiB: 200 })
+    expect(tables.get('workspace')?.get('w1')?.diskAddonBilledThrough).toEqual(billedThrough)
+    expect(tables.get('project')?.get('p1')).toMatchObject({
+      publishedAlwaysOn: true,
+      workspaceDiskGiB: 50,
+      publishStatus: 'live',
+    })
+    const created = tables.get('project')?.get('p-new')!
+    expect(created.publishedAlwaysOn).toBeUndefined()
+    expect(created.workspaceDiskGiB).toBeUndefined()
+    expect(created.publishStatus).toBeUndefined()
+    expect(created.knativeServiceName).toBeUndefined()
+    expect(tables.get('eventSubscription')?.get('es1')).toMatchObject({
+      ownerUserId: 'cloud-user-1',
+      ownerKind: 'user',
+    })
   })
 
 })
