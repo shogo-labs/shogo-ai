@@ -185,6 +185,14 @@ const IN_PROCESS_E2E_SUITES: readonly InProcessE2ESuite[] = [
     files: ['e2e/invitations/join-notifications.integration.test.ts'],
     env: {},
   },
+  // Forking a long chat must keep its delta small. Replays the desktop
+  // migrations into its own temp SQLite file, so it must not share a bun
+  // process with the suites above.
+  {
+    name: 'chat fork delta e2e',
+    files: ['e2e/chat-fork-delta.test.ts'],
+    env: {},
+  },
   // SHO-39: spawns its own writer processes against its own throwaway SQLite
   // file, so it needs no prepared database and must not share a bun process
   // with the suites above.

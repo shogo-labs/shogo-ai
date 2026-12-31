@@ -134,14 +134,22 @@ export function createChatMessageEditRoutes(): Hono {
       })
     }
 
-    const rows = await prisma.chatMessage.findMany({
+    // Count before loading rows: over the cap the client reloads the first
+    // page and throws `items` away, so serializing 200 full rows only wastes
+    // bandwidth.
+    const changed = await prisma.chatMessage.count({
       where: { ...where, updatedAt: { gte: sinceDate } } as any,
-      orderBy: { createdAt: 'asc' },
-      take: CHAT_CHANGES_CAP + 1,
     })
-
-    const capped = rows.length > CHAT_CHANGES_CAP
-    const items = capped ? rows.slice(-CHAT_CHANGES_CAP) : rows
+    const rows = changed > CHAT_CHANGES_CAP
+      ? []
+      : await prisma.chatMessage.findMany({
+          where: { ...where, updatedAt: { gte: sinceDate } } as any,
+          orderBy: { createdAt: 'asc' },
+          take: CHAT_CHANGES_CAP + 1,
+        })
+    // A row changed between the count and the read can still push it over.
+    const capped = changed > CHAT_CHANGES_CAP || rows.length > CHAT_CHANGES_CAP
+    const items = capped ? [] : rows
 
     if (items.length === 0) {
       // Nothing changed: hand back the scope's newest row, not `since`. The
@@ -161,7 +169,7 @@ export function createChatMessageEditRoutes(): Hono {
         items: [],
         total,
         cursor: Number.isNaN(newestMs) ? null : new Date(newestMs).toISOString(),
-        reset: false,
+        reset: capped,
       })
     }
 

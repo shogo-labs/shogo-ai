@@ -533,6 +533,9 @@ export async function runImport(
               parts: importedParts,
               imageData: externalized.imageData ?? null,
               createdAt: new Date(m.createdAt),
+              // Unset, the whole chat gets the import time and every delta
+              // re-sends it.
+              updatedAt: new Date(m.createdAt),
               agent: 'technical',
             }
           }))

@@ -168,6 +168,9 @@ export function createChatSessionForkRoutes(): Hono {
             agent: m.agent,
             model: m.model,
             createdAt: m.createdAt,
+            // Without this every clone gets the fork time and each delta re-sends the
+            // whole chat. The source's `updatedAt` can be shared too, so don't copy it.
+            updatedAt: m.createdAt,
           })),
         })
       }
