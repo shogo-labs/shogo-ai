@@ -148,9 +148,12 @@ export function createChatSessionForkRoutes(): Hono {
           contextType: session.contextType,
           contextId: session.contextId,
           workspaceId: session.workspaceId,
-          // A fork of a personal chat stays with the caller. Project-anchored
-          // sessions stay shared.
-          createdByUserId: session.contextId ? null : auth.userId,
+          // A fork of a personal chat stays with the caller, also when that
+          // chat was later pinned to a project: without an owner it would be
+          // missing from their chat list for good. A project's own chats have
+          // no owner and stay shared.
+          createdByUserId:
+            session.contextId && !session.createdByUserId ? null : auth.userId,
           phase: session.phase,
         },
       })

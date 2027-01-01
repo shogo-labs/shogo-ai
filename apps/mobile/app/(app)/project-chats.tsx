@@ -39,6 +39,7 @@ import {
 } from '../../lib/project-chat-sessions'
 import { projectSurfaceRoute, type ProjectSurface } from '../../lib/project-surface-route'
 import { ProjectSurfaceQuickButtons } from '../../components/project/ProjectSurfaceQuickButtons'
+import { chatSessionEvents } from '../../lib/chat-session-events'
 import { Spinner } from '@/components/ui/spinner'
 
 export default observer(function ProjectChatsPage() {
@@ -99,6 +100,15 @@ export default observer(function ProjectChatsPage() {
     if (!isSupportedPlatform) return
     void load()
   }, [isSupportedPlatform, load])
+
+  // This list stays mounted under the chat it opened, so a chat made there
+  // (a fork, a new chat) has to reach it.
+  useEffect(() => {
+    if (!isSupportedPlatform || !projectId) return
+    return chatSessionEvents.subscribe((event) => {
+      if (event.refresh && event.projectId === projectId) void load()
+    })
+  }, [isSupportedPlatform, load, projectId])
 
   const goBack = useCallback(() => {
     if (router.canGoBack()) router.back()

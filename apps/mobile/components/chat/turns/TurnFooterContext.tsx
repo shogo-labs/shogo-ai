@@ -47,9 +47,9 @@ export interface TurnFooterContextValue {
 
   /**
    * Fork the session at `messageId`: clones the history up to and
-   * including that message into a brand-new session and switches the
-   * active chat to it. Resolves once the switch has been requested —
-   * callers don't need to do anything further with the result.
+   * including that message into a brand-new session, and switches to it
+   * if this chat is still on screen. Resolves when the fork is made or has
+   * failed; `ChatForkNotices` tells the person which.
    */
   forkFromMessage: (messageId: string) => Promise<void>
 

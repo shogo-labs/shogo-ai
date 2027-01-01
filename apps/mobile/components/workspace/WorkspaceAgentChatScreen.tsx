@@ -910,6 +910,11 @@ export const WorkspaceAgentChatScreen = observer(
       }
       openWorkingSetProject(projectId)
     }
+    // Opened the way the sidebar opens a chat, so the URL, the highlighted row
+    // and Back all agree on which one is on screen.
+    const openForkedChat = (forkId: string) => {
+      router.push({ pathname: "/(app)/agent", params: { chatSessionId: forkId } } as any)
+    }
     const openProjectFromSheet = (projectId: string) => {
       if (!openWorkingSetProject(projectId)) {
         router.push({
@@ -1260,7 +1265,7 @@ export const WorkspaceAgentChatScreen = observer(
             focusedProjectId={focusedProjectId}
             chatScope="workspace"
             chatSessionId={sessionId}
-            onChatSessionChange={setSessionId}
+            onChatSessionChange={openForkedChat}
             onChatError={handleChatError}
             onStreamingChange={handleStreamingChange}
             composer={experience.composer}

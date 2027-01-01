@@ -278,6 +278,7 @@ import {
 } from "../../lib/use-native-composer-keyboard"
 import { authClient, nativeSessionCookie } from "../../lib/auth-client"
 import { chatSessionEvents } from "../../lib/chat-session-events"
+import { startChatFork } from "../../lib/chat-forks"
 import { useActiveInstance } from "../../contexts/active-instance"
 import { ChatHeader } from "./ChatHeader"
 import { MessageList } from "./MessageList"
@@ -10569,31 +10570,51 @@ const ChatPanelContent = observer(function ChatPanelContent({
     [sessionMessages, feedbackMap, currentSessionId],
   )
 
-  // Fork the current session at `messageId` into a brand-new session, then
-  // hand control to the parent (`onChatSessionChange`, e.g. the project
-  // layout's tab state) and broadcast on `chatSessionEvents` so the
-  // sidebar's chat list refreshes to include the new chat and any other
-  // mounted listener (cross-tab, IDE embed) highlights it as active. See
-  // `handleCreateNewSession` in the project layout for the same
-  // emit-after-create pattern this mirrors.
+  // Fork the current session at `messageId` into a brand-new session. The
+  // request lives in `lib/chat-forks`, not here, so leaving the chat cannot
+  // lose it: that module refreshes the chat lists and says how it went. This
+  // panel only hands over to the fork (`onChatSessionChange`) when the person
+  // is still looking at the chat they forked — never from another one.
+  const forkHostRef = useRef({ isActive, onChatSessionChange })
+  forkHostRef.current = { isActive, onChatSessionChange }
+  const forkPanelMountedRef = useRef(false)
+  useEffect(() => {
+    forkPanelMountedRef.current = true
+    return () => {
+      forkPanelMountedRef.current = false
+    }
+  }, [])
   const handleForkFromMessage = useCallback(
     async (messageId: string) => {
       if (!currentSessionId) return
-      const result = await forkChatSession(
-        studioChat.chatSessionCollection,
-        currentSessionId,
+      await startChatFork({
+        sourceSessionId: currentSessionId,
         messageId,
-      )
-      if (projectId) {
-        chatSessionEvents.emit({
-          projectId,
-          activeSessionId: result.sessionId,
-          refresh: true,
-        })
-      }
-      onChatSessionChange?.(result.sessionId)
+        projectId,
+        workspaceId,
+        chatScope,
+        request: () =>
+          forkChatSession(
+            studioChat.chatSessionCollection,
+            currentSessionId,
+            messageId,
+          ),
+        open: (forkId) => {
+          const host = forkHostRef.current
+          if (
+            !forkPanelMountedRef.current ||
+            !host.isActive ||
+            !host.onChatSessionChange ||
+            activeSessionIdRef.current !== currentSessionId
+          ) {
+            return false
+          }
+          host.onChatSessionChange(forkId)
+          return true
+        },
+      })
     },
-    [currentSessionId, studioChat, projectId, onChatSessionChange],
+    [currentSessionId, studioChat, projectId, workspaceId, chatScope],
   )
 
   const turnFooterValue = useMemo(

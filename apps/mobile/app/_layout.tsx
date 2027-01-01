@@ -26,6 +26,7 @@ import { useColorScheme } from "react-native";
 import { GluestackUIProvider } from "@/components/ui/gluestack-ui-provider";
 import { AuthProvider } from "../contexts/auth";
 import { ActiveInstanceProvider } from "../contexts/active-instance";
+import { ChatForkNotices } from "../components/chat/ChatForkNotices";
 import { InstanceOfflineWatcher } from "../components/instance/InstanceOfflineWatcher";
 import { PostHogProvider } from "../contexts/posthog";
 import { ThemeProvider, useTheme, resolveThemeMode } from "../contexts/theme";
@@ -146,6 +147,7 @@ function AuthenticatedAppShell({
       {bare ? null : (
         <>
           <InstanceOfflineWatcher />
+          <ChatForkNotices />
           <GlobalDictationListener />
           <UpdateBanner />
           <LocalApiStatusBanner />
