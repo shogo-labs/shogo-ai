@@ -62,6 +62,7 @@ const oaiState = {
   calls: 0 as number,
   shouldFail: false as boolean,
   vectorAt: 0.1 as number,
+  apiKey: undefined as undefined | string | (() => Promise<string>),
 }
 
 mock.module('openai', () => ({
@@ -77,7 +78,9 @@ mock.module('openai', () => ({
         }
       },
     }
-    constructor(_opts: unknown) {}
+    constructor(opts: { apiKey: string | (() => Promise<string>) }) {
+      oaiState.apiKey = opts.apiKey
+    }
   },
 }))
 
@@ -258,6 +261,17 @@ describe('IndexEngine with embeddings (OpenAI mocked)', () => {
       enableEmbeddings: true,
     })
     expect((engine as unknown as { embeddingsEnabled: boolean }).embeddingsEnabled).toBe(true)
+  })
+
+  vecTest('embeddings follow a rotated AI_PROXY_TOKEN', async () => {
+    new IndexEngine({
+      dbPath: join(b.dbDir, 'index.db'),
+      sources: [createCodeSource(b.rootDir)],
+      enableEmbeddings: true,
+    })
+    process.env.AI_PROXY_TOKEN = 'rotated-token'
+    const key = oaiState.apiKey
+    expect(typeof key === 'function' ? await key() : key).toBe('rotated-token')
   })
 
   vecTest('reindex calls embedAndStore on indexed chunks', async () => {

@@ -292,7 +292,10 @@ export class IndexEngine {
 
     if (config.enableEmbeddings && effectiveKey && this.vecExtensionLoaded && embeddingsAllowed) {
       this.openai = new OpenAI({
-        apiKey: effectiveKey,
+        // Read per request: AI_PROXY_TOKEN is rotated in `process.env` and the
+        // engine outlives it, so a captured token turns semantic search off
+        // after 7 days.
+        apiKey: directKey || (async () => process.env.AI_PROXY_TOKEN || effectiveKey),
         baseURL: process.env.OPENAI_BASE_URL || (
           !directKey && proxyUrl ? `${proxyUrl}/openai` : undefined
         ),
