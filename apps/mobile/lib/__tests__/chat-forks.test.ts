@@ -124,7 +124,7 @@ describe('startChatFork', () => {
     expect(request).toHaveBeenCalledTimes(2)
   })
 
-  test('a failure is announced, refreshes nothing, and can be retried', async () => {
+  test('a failure is announced, refreshes the lists in case it was made, and can be retried', async () => {
     let calls = 0
     await startChatFork(
       input({
@@ -135,7 +135,7 @@ describe('startChatFork', () => {
         },
       }),
     )
-    expect(emitted).toEqual([])
+    expect(emitted).toEqual([{ workspaceId: 'w1', refresh: true }])
     expect(seen.at(-1)).toMatchObject({ status: 'failed', canRetry: true })
 
     await retryChatFork(seen.at(-1)!.id)

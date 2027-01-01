@@ -286,6 +286,26 @@ test.describe("forking a chat", () => {
     await expect(lastMessage(page, source)).toBeVisible()
   })
 
+  test("in a project, a fork of a chat collapsed meanwhile waits to be opened", async ({ page }) => {
+    await boot(page, teamId, "team")
+    const source = await createChat(
+      page,
+      `/api/local/projects/${projectId}/workspace-sessions`,
+      `Collapsed source ${run}`,
+    )
+    await page.goto(`/projects/${projectId}?chatSessionId=${source.id}`)
+    await expect(lastMessage(page, source)).toBeVisible({ timeout: 60_000 })
+
+    const release = await holdFork(page)
+    await clickFork(page)
+    await expect(notice(page, "preparing")).toBeVisible()
+    await page.getByLabel("Collapse chat", { exact: true }).click()
+    await expect(page.getByLabel("Expand chat", { exact: true })).toBeVisible()
+    release()
+    await expect(notice(page, "ready")).toBeVisible()
+    expect(openChatId(page)).toBe(source.id)
+  })
+
   test("a fork that fails says so, and Try again makes it", async ({ page }) => {
     await boot(page, personalId, "personal")
     const source = await workspaceChat(page, `Failing source ${run}`)

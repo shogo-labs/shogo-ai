@@ -606,6 +606,7 @@ export interface ChatPanelProps {
   onNavigateToPhase?: (phase: string) => void
   onOpenPanel?: (panel: WorkspacePanelData) => void
   chatSessionId?: string | null
+  /** Switch to a fork of this chat. Left out while the chat is not on screen. */
   onChatSessionChange?: (sessionId: string) => void
   isCollapsed?: boolean
   onCollapsedChange?: (collapsed: boolean) => void

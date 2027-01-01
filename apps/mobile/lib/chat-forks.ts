@@ -66,8 +66,8 @@ export function describeForkFailure(error: unknown): { problem: string; canRetry
   return {
     problem:
       typeof status === 'number'
-        ? 'Something went wrong on our side. Try again.'
-        : 'Check your connection and try again.',
+        ? 'Something went wrong on our side. Check your chat list before trying again: it may still appear.'
+        : 'The connection was lost. Check your chat list before trying again: it may still appear.',
     canRetry: true,
   }
 }
@@ -106,12 +106,22 @@ async function run(id: string): Promise<void> {
     listeners.forEach((listener) => listener(fork))
   }
 
+  // Both ids: the screen and the fork's own list can differ. A workspace chat
+  // can be open on a project screen, and a project's chat on the workspace one.
+  const lists = {
+    ...(first.projectId ? { projectId: first.projectId } : {}),
+    ...(first.workspaceId ? { workspaceId: first.workspaceId } : {}),
+  }
+
   publish({ status: 'preparing' })
   let made: Awaited<ReturnType<StartChatForkInput['request']>>
   try {
     made = await first.request()
   } catch (error) {
     console.error('[chat-forks] Failed to fork conversation:', error)
+    // No answer is not proof of no fork: a slow remote computer can finish it
+    // after the request gave up.
+    chatSessionEvents.emit({ ...lists, refresh: true })
     publish({ status: 'failed', ...describeForkFailure(error) })
     return
   }
@@ -121,11 +131,8 @@ async function run(id: string): Promise<void> {
   const { sessionId } = made
   const home = made.contextId === undefined ? (first.projectId ?? null) : made.contextId
   const opened = latest.open(sessionId)
-  // The screen and the fork's own list can differ: a workspace chat can be
-  // open on a project screen, and a project's chat on the workspace screen.
   chatSessionEvents.emit({
-    ...(first.projectId ? { projectId: first.projectId } : {}),
-    ...(first.workspaceId ? { workspaceId: first.workspaceId } : {}),
+    ...lists,
     ...(opened ? { activeSessionId: sessionId } : {}),
     refresh: true,
   })
