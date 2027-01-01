@@ -312,6 +312,9 @@ mock.module('@shogo/shared-runtime', () => ({
       startsWith(0x52, 0x49, 0x46, 0x46)
     )
   },
+  // `packages/agent-runtime/src/composio.ts` names it. No refresh loop runs in
+  // API tests, so like the real one it reports that nothing was rotated.
+  refreshExpiredProxyToken: async () => false,
   // Instagram/TikTok connect through Zernio, not Composio (SHO-379).
   // `apps/api/src/routes/integrations.ts` names ZERNIO_SOCIAL_TOOLKITS and
   // isZernioSocialToolkit; the `@shogo/agent-runtime` graph names
