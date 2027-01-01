@@ -313,6 +313,7 @@ let activeHandle: TokenRefreshHandle | null = null
  */
 const AUTH_FAILURE_MIN_INTERVAL_MS = 30_000
 let lastAuthFailureRefreshAt = 0
+let pendingAuthFailureRefresh: Promise<unknown> | null = null
 
 /**
  * A model call was rejected as unauthorized. When the local `AI_PROXY_TOKEN`
@@ -334,14 +335,38 @@ export function notifyProxyAuthFailure(): boolean {
   const now = Date.now()
   if (now - lastAuthFailureRefreshAt < AUTH_FAILURE_MIN_INTERVAL_MS) return false
   lastAuthFailureRefreshAt = now
-  void handle.refreshNow()
+  pendingAuthFailureRefresh = handle.refreshNow().finally(() => {
+    pendingAuthFailureRefresh = null
+  })
   return true
+}
+
+/**
+ * Awaitable form of {@link notifyProxyAuthFailure} for callers that can retry
+ * the failed request. Joins a rotation already in flight. Resolves true only
+ * when the process now holds a different token than it did at the call.
+ */
+export async function refreshExpiredProxyToken(): Promise<boolean> {
+  const handle = activeHandle
+  const before = process.env.AI_PROXY_TOKEN
+  const exp = before ? readJwtExpMs(before) : null
+  if (!handle || (exp && exp > Date.now())) return false
+  const now = Date.now()
+  if (now - lastAuthFailureRefreshAt >= AUTH_FAILURE_MIN_INTERVAL_MS) {
+    lastAuthFailureRefreshAt = now
+    pendingAuthFailureRefresh = handle.refreshNow().finally(() => {
+      pendingAuthFailureRefresh = null
+    })
+  }
+  await pendingAuthFailureRefresh
+  return process.env.AI_PROXY_TOKEN !== before
 }
 
 /** Test seam: forget the running loop and the debounce. */
 export function __resetTokenRefreshGlobals(): void {
   activeHandle = null
   lastAuthFailureRefreshAt = 0
+  pendingAuthFailureRefresh = null
 }
 
 /**
