@@ -10,7 +10,6 @@ import { chatSessionEvents, type ChatSessionChange } from '../chat-session-event
 import {
   describeForkFailure,
   retryChatFork,
-  setChatForkRoute,
   startChatFork,
   subscribeChatForks,
   type ChatFork,
@@ -20,7 +19,6 @@ import {
 let seen: ChatFork[] = []
 let emitted: ChatSessionChange[] = []
 let stop: Array<() => void> = []
-let route = '/agent'
 let errorLog: ReturnType<typeof spyOn>
 
 function input(overrides: Partial<StartChatForkInput> = {}): StartChatForkInput {
@@ -45,8 +43,6 @@ function deferred<T>() {
 beforeEach(() => {
   seen = []
   emitted = []
-  route = '/agent'
-  setChatForkRoute(() => route)
   errorLog = spyOn(console, 'error').mockImplementation(() => {})
   stop = [
     subscribeChatForks((fork) => seen.push(fork)),
@@ -85,15 +81,27 @@ describe('startChatFork', () => {
     expect(seen.at(-1)).toMatchObject({ status: 'ready', sessionId: 'fork' })
   })
 
-  test('moved to another screen: the hidden chat is not switched', async () => {
-    const answer = deferred<{ sessionId: string }>()
-    const open = mock(() => true)
-    const done = startChatFork(input({ request: () => answer.promise, open }))
-    route = '/settings'
-    answer.resolve({ sessionId: 'fork' })
-    await done
-    expect(open).not.toHaveBeenCalled()
-    expect(seen.at(-1)?.status).toBe('ready')
+  test('a project chat forked from the workspace screen also refreshes its project', async () => {
+    await startChatFork(input({ request: async () => ({ sessionId: 'fork', contextId: 'p1' }) }))
+    expect(emitted).toContainEqual({ projectId: 'p1', refresh: true })
+    // It was forked on the workspace screen, so that is where it opens.
+    expect(seen.at(-1)?.projectId).toBeNull()
+  })
+
+  test('a workspace chat forked on a project screen opens as a workspace chat', async () => {
+    await startChatFork(
+      input({
+        projectId: 'p1',
+        request: async () => ({ sessionId: 'fork', contextId: null }),
+        open: () => false,
+      }),
+    )
+    expect(seen.at(-1)).toMatchObject({ status: 'ready', projectId: null })
+  })
+
+  test('a server that does not say where the fork belongs: it opens where it was made', async () => {
+    await startChatFork(input({ projectId: 'p1', open: () => false }))
+    expect(seen.at(-1)?.projectId).toBe('p1')
   })
 
   test('a second click while it runs joins it, and uses the newest screen to open it', async () => {

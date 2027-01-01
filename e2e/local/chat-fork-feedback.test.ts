@@ -200,7 +200,6 @@ test.describe("forking a chat", () => {
     await expect(lastMessage(page, source)).toBeVisible({ timeout: 60_000 })
 
     const release = await holdFork(page)
-    const answered = page.waitForResponse((r) => r.url().endsWith("/fork"))
     await clickFork(page)
     await expect(notice(page, "preparing")).toBeVisible()
 
@@ -208,6 +207,7 @@ test.describe("forking a chat", () => {
     await expect(lastMessage(page, other)).toBeVisible()
     await expect(notice(page, "preparing")).toBeVisible()
 
+    const answered = page.waitForResponse((r) => r.url().endsWith("/fork"))
     release()
     const { sessionId: forkId } = await (await answered).json()
     created.push(forkId)
@@ -221,6 +221,40 @@ test.describe("forking a chat", () => {
     await expect(lastMessage(page, source)).toBeVisible()
   })
 
+  test("on a phone, a late fork does not cover the chat you moved to", async ({ page }) => {
+    // Here the forked chat stays mounted under the next one, at the same path.
+    await page.setViewportSize({ width: 390, height: 844 })
+    await ignoreDevErrorToast(page)
+    await stubRuntime(page)
+    await page.goto("/")
+    const openChats = page.getByRole("button", { name: /^(Open chat sessions|Chats)$/ }).filter({ visible: true })
+    await openChats.first().waitFor({ timeout: 120_000 })
+    await page.evaluate(writeActiveWorkspaceSelection, [personalId, "personal"] as const)
+    const source = await workspaceChat(page, `Phone source ${run}`)
+    const other = await workspaceChat(page, `Phone other ${run}`)
+    await page.goto(`/agent?chatSessionId=${source.id}`)
+    await expect(lastMessage(page, source)).toBeVisible({ timeout: 60_000 })
+
+    const release = await holdFork(page)
+    await clickFork(page)
+    await expect(notice(page, "preparing")).toBeVisible()
+    // It sits over the header, so a long wait must not keep it there.
+    await page.getByRole("button", { name: "Hide", exact: true }).click()
+    await expect(notice(page, "preparing")).toHaveCount(0)
+
+    await openChats.first().click()
+    await row(page, other.name).click()
+    await expect(lastMessage(page, other)).toBeVisible()
+
+    const answered = page.waitForResponse((r) => r.url().endsWith("/fork"))
+    release()
+    const { sessionId: forkId } = await (await answered).json()
+    created.push(forkId)
+    await expect(notice(page, "ready")).toBeVisible()
+    await expect(lastMessage(page, other)).toBeVisible()
+    expect(openChatId(page)).toBe(other.id)
+  })
+
   test("in a project, a late fork does not pull you out of the chat you moved to", async ({ page }) => {
     await boot(page, teamId, "team")
     const path = `/api/local/projects/${projectId}/workspace-sessions`
@@ -230,12 +264,12 @@ test.describe("forking a chat", () => {
     await expect(lastMessage(page, source)).toBeVisible({ timeout: 60_000 })
 
     const release = await holdFork(page)
-    const answered = page.waitForResponse((r) => r.url().endsWith("/fork"))
     await clickFork(page)
     await expect(notice(page, "preparing")).toBeVisible()
     await row(page, other.name).click()
     await expect(lastMessage(page, other)).toBeVisible()
 
+    const answered = page.waitForResponse((r) => r.url().endsWith("/fork"))
     release()
     const { sessionId: forkId } = await (await answered).json()
     await expect(notice(page, "ready")).toBeVisible()
@@ -243,7 +277,11 @@ test.describe("forking a chat", () => {
     await expect(lastMessage(page, other)).toBeVisible()
     expect(openChatId(page)).toBe(other.id)
 
+    // Opening it brings the chat column back when it is collapsed.
+    await page.getByLabel("Collapse chat", { exact: true }).click()
+    await expect(page.getByLabel("Expand chat", { exact: true })).toBeVisible()
     await page.getByRole("button", { name: "Open fork" }).click()
+    await expect(page.getByLabel("Collapse chat", { exact: true })).toBeVisible()
     await expect.poll(() => openChatId(page)).toBe(forkId)
     await expect(lastMessage(page, source)).toBeVisible()
   })

@@ -18,9 +18,8 @@ export interface ChatFork {
   status: ChatForkStatus
   /** The new chat, once the server has made it. */
   sessionId: string | null
-  /** The project whose screen the fork was made on; null for a workspace chat. */
+  /** The project to open the fork in; null opens it in the workspace agent chat. */
   projectId: string | null
-  chatScope: 'project' | 'workspace'
   /** What to tell the person when it failed. */
   problem: string | null
   /** False when asking again for the same message cannot work. */
@@ -32,8 +31,8 @@ export interface StartChatForkInput {
   messageId: string
   projectId?: string | null
   workspaceId?: string | null
-  chatScope?: 'project' | 'workspace'
-  request: () => Promise<{ sessionId: string }>
+  /** `contextId` is the project the fork belongs to. Older servers do not send it. */
+  request: () => Promise<{ sessionId: string; contextId?: string | null }>
   /** Switch to the fork if its source is still on screen. Returns whether it did. */
   open: (sessionId: string) => boolean
 }
@@ -43,12 +42,6 @@ type Listener = (fork: ChatFork) => void
 const listeners = new Set<Listener>()
 const inputs = new Map<string, StartChatForkInput>()
 const running = new Map<string, Promise<void>>()
-let currentRoute: () => string = () => ''
-
-/** Where the app is, so a fork never switches a screen hidden under another one. */
-export function setChatForkRoute(read: () => string): void {
-  currentRoute = read
-}
 
 export function subscribeChatForks(listener: Listener): () => void {
   listeners.add(listener)
@@ -101,13 +94,11 @@ export function retryChatFork(id: string): Promise<void> {
 
 async function run(id: string): Promise<void> {
   const first = inputs.get(id)!
-  const route = currentRoute()
   const publish = (change: Partial<ChatFork> & { status: ChatForkStatus }) => {
     const fork: ChatFork = {
       id,
       sessionId: null,
       projectId: first.projectId ?? null,
-      chatScope: first.chatScope ?? 'project',
       problem: null,
       canRetry: false,
       ...change,
@@ -116,9 +107,9 @@ async function run(id: string): Promise<void> {
   }
 
   publish({ status: 'preparing' })
-  let sessionId: string
+  let made: Awaited<ReturnType<StartChatForkInput['request']>>
   try {
-    sessionId = (await first.request()).sessionId
+    made = await first.request()
   } catch (error) {
     console.error('[chat-forks] Failed to fork conversation:', error)
     publish({ status: 'failed', ...describeForkFailure(error) })
@@ -127,14 +118,24 @@ async function run(id: string): Promise<void> {
 
   const latest = inputs.get(id) ?? first
   inputs.delete(id)
-  const opened = currentRoute() === route && latest.open(sessionId)
-  // Both ids: a workspace chat can be open on a project screen, and then its
-  // fork belongs to the workspace's list, not the project's.
+  const { sessionId } = made
+  const home = made.contextId === undefined ? (first.projectId ?? null) : made.contextId
+  const opened = latest.open(sessionId)
+  // The screen and the fork's own list can differ: a workspace chat can be
+  // open on a project screen, and a project's chat on the workspace screen.
   chatSessionEvents.emit({
     ...(first.projectId ? { projectId: first.projectId } : {}),
     ...(first.workspaceId ? { workspaceId: first.workspaceId } : {}),
     ...(opened ? { activeSessionId: sessionId } : {}),
     refresh: true,
   })
-  publish({ status: opened ? 'opened' : 'ready', sessionId })
+  if (home && home !== first.projectId) {
+    chatSessionEvents.emit({ projectId: home, refresh: true })
+  }
+  publish({
+    status: opened ? 'opened' : 'ready',
+    sessionId,
+    // Forked from the workspace screen, it opens there too.
+    projectId: first.projectId ? home : null,
+  })
 }

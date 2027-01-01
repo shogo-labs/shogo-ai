@@ -55,7 +55,7 @@ import {
 } from "react-native"
 import { observer } from "mobx-react-lite"
 import { useChat, type UIMessage } from "@ai-sdk/react"
-import { useRouter } from "expo-router"
+import { useNavigation, useRouter } from "expo-router"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { LinearGradient } from "expo-linear-gradient"
 import { DefaultChatTransport } from "ai"
@@ -10575,8 +10575,11 @@ const ChatPanelContent = observer(function ChatPanelContent({
   // lose it: that module refreshes the chat lists and says how it went. This
   // panel only hands over to the fork (`onChatSessionChange`) when the person
   // is still looking at the chat they forked — never from another one.
-  const forkHostRef = useRef({ isActive, onChatSessionChange })
-  forkHostRef.current = { isActive, onChatSessionChange }
+  // On a phone the chat stays mounted under the screen that covers it, so the
+  // navigator, not the URL, says whether it is the one on screen.
+  const navigation = useNavigation()
+  const forkHostRef = useRef({ isActive, onChatSessionChange, navigation })
+  forkHostRef.current = { isActive, onChatSessionChange, navigation }
   const forkPanelMountedRef = useRef(false)
   useEffect(() => {
     forkPanelMountedRef.current = true
@@ -10592,7 +10595,6 @@ const ChatPanelContent = observer(function ChatPanelContent({
         messageId,
         projectId,
         workspaceId,
-        chatScope,
         request: () =>
           forkChatSession(
             studioChat.chatSessionCollection,
@@ -10604,6 +10606,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
           if (
             !forkPanelMountedRef.current ||
             !host.isActive ||
+            !host.navigation.isFocused() ||
             !host.onChatSessionChange ||
             activeSessionIdRef.current !== currentSessionId
           ) {
@@ -10614,7 +10617,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
         },
       })
     },
-    [currentSessionId, studioChat, projectId, workspaceId, chatScope],
+    [currentSessionId, studioChat, projectId, workspaceId],
   )
 
   const turnFooterValue = useMemo(

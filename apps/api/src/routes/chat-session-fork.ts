@@ -32,7 +32,7 @@
  *       cached context/token counters — those are runtime state
  *       scoped to the ORIGINAL session's live agent process / worktree,
  *       not something a fresh forked session should inherit.
- *     - Returns `{ ok: true, sessionId, messageCount }` — the client
+ *     - Returns `{ ok: true, sessionId, messageCount, contextId }` — the client
  *       switches to the new session via `chatSessionEvents` (see
  *       `fork-api.ts` in `packages/shared-app`).
  *
@@ -192,7 +192,13 @@ export function createChatSessionForkRoutes(): Hono {
     })
 
     return c.json(
-      { ok: true, sessionId: result.id, messageCount: messagesToClone.length },
+      {
+        ok: true,
+        sessionId: result.id,
+        messageCount: messagesToClone.length,
+        // Which project's chat list the fork is in, if any.
+        contextId: session.contextId,
+      },
       201,
     )
   })

@@ -397,6 +397,7 @@ describe('POST /api/chat-sessions/:id/fork — happy path', () => {
     })
     expect(res.status).toBe(201)
     expect(createdSessions[0]!.data).toMatchObject({ contextId: 'proj-a', createdByUserId: 'u1' })
+    expect(await res.json()).toMatchObject({ contextId: 'proj-a' })
   })
 
   test("a project's shared chat forks into a shared chat", async () => {

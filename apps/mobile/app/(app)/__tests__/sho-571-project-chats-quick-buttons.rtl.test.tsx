@@ -96,22 +96,27 @@ mock.module('expo-router', () => ({
 /** What the list fetch returns; `null` keeps it pending (the loading state). */
 let sessionItems: any[] | null = []
 const requests: string[] = []
+let failRequests = false
+const http = {
+  get: async (url: string) => {
+    requests.push(url)
+    if (sessionItems === null) return new Promise(() => {})
+    if (failRequests) throw new Error('offline')
+    return { data: { ok: true, items: sessionItems, total: sessionItems.length } }
+  },
+}
 
 mock.module(resolve(import.meta.dir, '../../../contexts/domain'), () => ({
   useProjectCollection: () => ({
     all: [{ id: 'p1', name: 'Atlas' }],
     loadAll: async () => {},
   }),
-  useDomainHttp: () => ({
-    get: async (url: string) => {
-      requests.push(url)
-      if (sessionItems === null) return new Promise(() => {})
-      return { data: { ok: true, items: sessionItems, total: sessionItems.length } }
-    },
-  }),
+  // One client, as in the app: a new one per render would reload the list.
+  useDomainHttp: () => http,
 }))
 
 const { default: ProjectChatsPage } = await import('../project-chats')
+const { chatSessionEvents } = await import('../../../lib/chat-session-events')
 
 const button = (label: string) => screen.getByRole('button', { name: label })
 
@@ -126,6 +131,7 @@ beforeEach(() => {
   replaces.length = 0
   layouts.length = 0
   requests.length = 0
+  failRequests = false
   sessionItems = [
     {
       id: 's1',
@@ -219,5 +225,28 @@ describe('SHO-571 — an agent chat list opens the project', () => {
     await renderScreen()
     await waitFor(() => expect(requests.length).toBe(1))
     expect(requests[0]).toBe('/api/chat-sessions?contextId=p1&limit=50&offset=0')
+  })
+})
+
+describe('a chat made while this list is covered', () => {
+  const fork = { id: 's2', name: 'Release checklist (fork)', createdAt: '2026-11-22T10:00:00Z' }
+
+  test('a fork made in the chat it opened is in the list on the way back', async () => {
+    renderScreen()
+    await screen.findByText('Release checklist')
+    sessionItems = [fork, ...sessionItems!]
+    act(() => chatSessionEvents.emit({ projectId: 'p1', refresh: true }))
+    await screen.findByText('Release checklist (fork)')
+  })
+
+  test('a refresh that fails keeps the chats already shown', async () => {
+    renderScreen()
+    await screen.findByText('Release checklist')
+    const before = requests.length
+    failRequests = true
+    act(() => chatSessionEvents.emit({ projectId: 'p1', refresh: true }))
+    await waitFor(() => expect(requests.length).toBe(before + 1))
+    await act(async () => {})
+    expect(screen.queryByText('Release checklist')).not.toBeNull()
   })
 })

@@ -3071,15 +3071,20 @@ export default observer(function ProjectLayout() {
   useEffect(() => {
     if (!projectId) return;
     return chatSessionEvents.subscribeSelect(
-      ({ projectId: pid, sessionId }) => {
+      ({ projectId: pid, sessionId, reveal }) => {
         if (pid !== projectId) return;
         setOpenChatTabIds((prev) =>
           prev.includes(sessionId) ? prev : [...prev, sessionId]
         );
         setChatSessionId(sessionId);
+        if (reveal) {
+          setChatCollapsed(false);
+          setActiveTab("chat");
+          if (!isWide || !canvasEnabled) setPreviewTab("chat-fullscreen");
+        }
       }
     );
-  }, [projectId]);
+  }, [canvasEnabled, isWide, projectId]);
 
   // Let the sidebar create a fresh chat for this project IN PLACE while it's
   // already open. Reuses `handleCreateNewSession` so workspace-runtime vs

@@ -12,7 +12,6 @@ import { usePathname, useRouter } from 'expo-router'
 import { chatSessionEvents } from '../../lib/chat-session-events'
 import {
   retryChatFork,
-  setChatForkRoute,
   subscribeChatForks,
   type ChatFork,
 } from '../../lib/chat-forks'
@@ -79,7 +78,6 @@ export function ChatForkNotices() {
   latest.current = { toast, router, pathname }
 
   useEffect(() => {
-    setChatForkRoute(() => latest.current.pathname)
     const timers = new Map<string, ReturnType<typeof setTimeout>>()
 
     const openFork = (fork: ChatFork) => {
@@ -92,17 +90,16 @@ export function ChatForkNotices() {
         return
       }
       if (latest.current.pathname === `/projects/${fork.projectId}`) {
-        chatSessionEvents.requestSelect({ projectId: fork.projectId, sessionId: fork.sessionId })
+        chatSessionEvents.requestSelect({
+          projectId: fork.projectId,
+          sessionId: fork.sessionId,
+          reveal: true,
+        })
         return
       }
       latest.current.router.push({
         pathname: '/(app)/projects/[id]',
-        params: {
-          id: fork.projectId,
-          chatSessionId: fork.sessionId,
-          // Without it the project screen turns away a workspace chat.
-          ...(fork.chatScope === 'workspace' ? { chatScope: 'workspace' } : {}),
-        },
+        params: { id: fork.projectId, chatSessionId: fork.sessionId },
       } as any)
     }
 
@@ -116,7 +113,9 @@ export function ChatForkNotices() {
       // off because the provider's timer would outlive the replaced notice.
       latest.current.toast.show({
         id: toastId,
-        placement: 'top',
+        // Not `top`: that container spans the window and takes every click
+        // level with the notice, and this one can stay for minutes.
+        placement: 'top right',
         duration: null,
         render: ({ id }: { id: string }) => (
           <Toast
@@ -130,7 +129,7 @@ export function ChatForkNotices() {
               <ToastTitle>{title}</ToastTitle>
             </View>
             <ToastDescription>{fork.problem ?? description}</ToastDescription>
-            {fork.status === 'ready' || fork.status === 'failed' ? (
+            {fork.status !== 'opened' ? (
               <View className="mt-2 flex-row gap-2">
                 {fork.status === 'ready' ? (
                   <NoticeButton
@@ -149,7 +148,11 @@ export function ChatForkNotices() {
                     onPress={() => void retryChatFork(fork.id)}
                   />
                 ) : null}
-                <NoticeButton label="Dismiss" onPress={close} />
+                {/* Hiding it loses nothing: the outcome shows it again. */}
+                <NoticeButton
+                  label={fork.status === 'preparing' ? 'Hide' : 'Dismiss'}
+                  onPress={close}
+                />
               </View>
             ) : null}
           </Toast>
@@ -162,7 +165,6 @@ export function ChatForkNotices() {
 
     return () => {
       unsubscribe()
-      setChatForkRoute(() => '')
       timers.forEach((timer) => clearTimeout(timer))
     }
   }, [])
