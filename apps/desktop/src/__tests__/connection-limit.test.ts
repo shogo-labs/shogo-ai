@@ -8,18 +8,19 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { LOCAL_API_HOST, liftLocalConnectionLimit } from '../connection-limit'
+import { IDE_CHAT_HOST, LOCAL_API_HOST, liftLocalConnectionLimit } from '../connection-limit'
 
 const source = (file: string) => readFileSync(path.join(import.meta.dir, '..', file), 'utf8')
 
 describe('liftLocalConnectionLimit', () => {
-  test('lifts the limit for the local API host only', () => {
+  test('lifts the limit for this machine only', () => {
     const switches: Array<[string, string]> = []
     liftLocalConnectionLimit({ appendSwitch: (name, value) => switches.push([name, value]) })
-    expect(switches).toEqual([['ignore-connections-limit', 'localhost']])
+    expect(switches).toEqual([['ignore-connections-limit', 'localhost,127.0.0.1']])
   })
 
-  test('names the host the app calls its local API by', () => {
+  test('names the hosts the app calls its local API by', () => {
+    expect(source('main.ts')).toContain(`http://${IDE_CHAT_HOST}:`)
     expect(source('preload.ts')).toContain(`apiUrl: \`http://${LOCAL_API_HOST}:\${apiPort}\``)
     expect(source('local-server.ts')).toContain(`return \`http://${LOCAL_API_HOST}:\${apiPort}\``)
   })

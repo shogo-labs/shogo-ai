@@ -8,8 +8,11 @@
  * until a chat finished.
  *
  * Like `csp-blob-media.spec.ts`, this compiles the real source file and runs
- * it in a real Electron window, so it needs no packaged build. The second test
- * proves the first one can fail.
+ * it in a real Electron window, so it needs no packaged build. The last test
+ * proves the others can fail.
+ *
+ * Requests have the shape the app's have: another origin, with credentials and
+ * a JSON body, so Chromium also sends a preflight first.
  *
  * GUARDED: set PLAYWRIGHT_E2E=1 to run.
  *
@@ -48,8 +51,9 @@ app.on('window-all-closed', () => app.quit())
 
 let harnessDir = ''
 let server: http.Server
-let apiUrl = ''
+let apiPort = 0
 let openStreams = 0
+let preflights = 0
 
 test.beforeAll(async () => {
   harnessDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shogo-connections-e2e-'))
@@ -70,7 +74,13 @@ test.beforeAll(async () => {
   fs.writeFileSync(path.join(harnessDir, 'package.json'), JSON.stringify({ name: 'connections-e2e', main: 'main.js' }))
 
   server = http.createServer((req, res) => {
-    res.setHeader('access-control-allow-origin', '*')
+    res.setHeader('access-control-allow-origin', 'shogo://app')
+    res.setHeader('access-control-allow-credentials', 'true')
+    res.setHeader('access-control-allow-headers', 'content-type')
+    if (req.method === 'OPTIONS') {
+      preflights += 1
+      return void res.writeHead(204).end()
+    }
     if (!req.url?.startsWith('/stream')) return void res.end('{"ok":true}')
     openStreams += 1
     req.on('close', () => {
@@ -80,7 +90,7 @@ test.beforeAll(async () => {
     res.write('data: running\n\n')
   })
   await new Promise<void>((resolve) => server.listen(0, resolve))
-  apiUrl = `http://localhost:${(server.address() as AddressInfo).port}`
+  apiPort = (server.address() as AddressInfo).port
 })
 
 test.afterAll(async () => {
@@ -90,7 +100,9 @@ test.afterAll(async () => {
 })
 
 /** Open the running chats' streams, then ask for something else. */
-async function forkWhileChatsRun(lift: boolean) {
+async function forkWhileChatsRun({ lift, host = 'localhost' }: { lift: boolean; host?: string }) {
+  const apiUrl = `http://${host}:${apiPort}`
+  preflights = 0
   const app = await electron.launch({
     executablePath: process.env.SHOGO_E2E_ELECTRON || (require('electron') as unknown as string),
     args: [harnessDir, '--no-sandbox'],
@@ -106,7 +118,9 @@ async function forkWhileChatsRun(lift: boolean) {
     await page.waitForURL('shogo://app/')
     await page.evaluate(
       ([api, count]) => {
-        for (let i = 0; i < Number(count); i += 1) void fetch(`${api}/stream?chat=${i}`)
+        for (let i = 0; i < Number(count); i += 1) {
+          void fetch(`${api}/stream?chat=${i}`, { credentials: 'include' })
+        }
       },
       [apiUrl, RUNNING_CHATS] as const,
     )
@@ -116,7 +130,13 @@ async function forkWhileChatsRun(lift: boolean) {
     const streams = openStreams
     const answered = await page.evaluate(
       (api) =>
-        fetch(`${api}/fork`, { method: 'POST', signal: AbortSignal.timeout(3_000) }).then(
+        fetch(`${api}/fork`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(3_000),
+        }).then(
           (res) => res.ok,
           () => false,
         ),
@@ -129,10 +149,13 @@ async function forkWhileChatsRun(lift: boolean) {
   }
 }
 
-test('a request is answered while many chats are running', async () => {
-  expect(await forkWhileChatsRun(true)).toEqual({ streams: RUNNING_CHATS, answered: true })
-})
+for (const host of ['localhost', '127.0.0.1']) {
+  test(`a request to ${host} is answered while many chats are running`, async () => {
+    expect(await forkWhileChatsRun({ lift: true, host })).toEqual({ streams: RUNNING_CHATS, answered: true })
+    expect(preflights).toBe(1)
+  })
+}
 
 test('without the switch the same request never leaves the app', async () => {
-  expect(await forkWhileChatsRun(false)).toEqual({ streams: 6, answered: false })
+  expect(await forkWhileChatsRun({ lift: false })).toEqual({ streams: 6, answered: false })
 })
