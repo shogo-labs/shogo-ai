@@ -58,6 +58,9 @@ const mockPrisma = {
 // blocking the test on a live Redis connection. Must be set before importing
 // instances.ts (which transitively imports tunnel-redis).
 process.env.SHOGO_LOCAL_MODE = 'true'
+// Remote access is on for this suite (SHO-755); the switch-off block at the
+// bottom turns it off explicitly and restores it after.
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
 
 const mockResolveApiKey = mock(async (key: string) => {
   if (key === 'shogo_valid_key' || key === 'shogo_bearer_key' || key === 'shogo_x_api_key' || key === 'shogo_legacy_key') {
@@ -578,5 +581,73 @@ describe('GET /api/instances (list with status)', () => {
     const res = await app.request('/api/instances?workspaceId=ws-1')
     const data = await res.json()
     expect(data.instances[0].status).toBe('offline')
+  })
+})
+
+// ─── Remote access switch off (SHO-755) ─────────────────────────────────────
+
+describe('remote access switch off', () => {
+  beforeEach(() => {
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'false'
+    currentUser = adminUser
+    mockPrisma.instance.create.mockReset()
+    mockPrisma.instance.create.mockImplementation(() =>
+      Promise.resolve({ ...mockInstance, wsRequestedAt: new Date() }),
+    )
+    mockPrisma.instance.findUnique.mockReset()
+    mockPrisma.instance.findUnique.mockImplementation(() => Promise.resolve({ ...mockInstance }))
+    mockPrisma.instance.update.mockReset()
+    mockPrisma.member.findFirst.mockReset()
+    mockPrisma.member.findFirst.mockImplementation(() =>
+      Promise.resolve({ id: 'member-1', userId: 'user-1', workspaceId: 'ws-1' }),
+    )
+    _testing.tunnels.clear()
+  })
+
+  afterEach(() => {
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+  })
+
+  test('heartbeat advertises no wsUrl, no wake, and remoteAccessEnabled: false', async () => {
+    const previous = process.env.SHOGO_TUNNEL_WS_URL
+    process.env.SHOGO_TUNNEL_WS_URL = 'wss://tunnel.example.test'
+    try {
+      const app = createTestApp()
+      const res = await app.request('/api/instances/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': 'shogo_valid_key' },
+        body: JSON.stringify({ hostname: 'my-laptop' }),
+      })
+      expect(res.status).toBe(200)
+      const data = await res.json()
+      expect(data.wsRequested).toBe(false)
+      expect(data.wsUrl).toBeUndefined()
+      expect(data.remoteAccessEnabled).toBe(false)
+    } finally {
+      if (previous === undefined) delete process.env.SHOGO_TUNNEL_WS_URL
+      else process.env.SHOGO_TUNNEL_WS_URL = previous
+    }
+  })
+
+  test('request-connect refuses with 403 remote_access_disabled', async () => {
+    const app = createTestApp()
+    const res = await app.request('/api/instances/inst-1/request-connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    })
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('remote_access_disabled')
+    expect(mockPrisma.instance.update).not.toHaveBeenCalled()
+  })
+
+  test('viewer-active refuses with 403 remote_access_disabled', async () => {
+    const app = createTestApp()
+    const res = await app.request('/api/instances/viewer-active', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId: 'ws-1' }),
+    })
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('remote_access_disabled')
   })
 })

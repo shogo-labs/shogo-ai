@@ -25,6 +25,8 @@ import { withPrismaExports } from './helpers/prisma-mock-exports'
 
 // Local mode keeps tunnel-redis off a real Redis: these streams run in-process.
 process.env.SHOGO_LOCAL_MODE = 'true'
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
 
 const INSTANCE_ID = 'inst-sho546'
 

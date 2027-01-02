@@ -31,6 +31,7 @@ import { hostedWorkspacesResolveHere } from './cloud-topology'
 import { isAgentStreamPath } from './agent-stream-paths'
 import { isWorkspaceDownloadPath, relayWorkspaceDownload, tunnelResponseBody } from './tunnel-body'
 import { wakeRefusal, type WakeRefusal } from './host-wake'
+import { isRemoteAccessRefusal } from './remote-access'
 import { EDGE_RESPONSE_BUDGET_MS, HOST_RETRY_AFTER_S, HOST_WAKE_INTERACTIVE_MS } from './tunnel-timeouts'
 import type { HostWakeResult } from '../routes/instances'
 
@@ -516,6 +517,7 @@ export async function handleHostTunnel(c: Context, opts: HostTunnelOptions = {})
     return await withinEdgeBudget(answer, remaining)
   } catch (err: any) {
     if (err instanceof EdgeBudgetExceeded) return runtimeStarting(c, instance)
+    if (isRemoteAccessRefusal(err)) return c.json(err.body, 403)
     const offline = /offline/i.test(err?.message ?? '')
     const status = offline ? 503 : 502
     const code = offline ? 'host_offline' : 'host_tunnel_error'

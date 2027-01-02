@@ -121,6 +121,12 @@ export interface ActiveInstanceProviderProps {
   fetchFn?: typeof fetch
   /** Extra options merged into every validation fetch. */
   fetchOptions?: RequestInit
+  /**
+   * Whether remote access is available (the platform flag). When false no
+   * remote instance is selected or restored — the provider answers as if none
+   * were stored (SHO-755).
+   */
+  remoteAccessEnabled?: boolean
 }
 
 // ─── Context ────────────────────────────────────────────────────────────────
@@ -143,9 +149,10 @@ export function ActiveInstanceProvider({
   storage,
   fetchFn = fetch,
   fetchOptions,
+  remoteAccessEnabled = true,
 }: ActiveInstanceProviderProps) {
   const [instance, setInstanceState] = useState<ActiveInstance | null>(() =>
-    readStoredInstance(storage),
+    remoteAccessEnabled ? readStoredInstance(storage) : null,
   )
   const [instanceStatus, setInstanceStatus] = useState<InstanceStatus>('unknown')
   const validatedRef = useRef(false)
@@ -154,6 +161,15 @@ export function ActiveInstanceProvider({
   validationRef.current = { apiUrl, fetchFn, fetchOptions }
 
   useEffect(() => {
+    if (!remoteAccessEnabled) {
+      // Remote access is off: drop any stored selection so nothing keeps
+      // routing to a machine that will refuse every request (SHO-755).
+      setInstanceState(null)
+      setInstanceStatus('unknown')
+      storage.removeItem(STORAGE_KEY).catch(() => {})
+      validatedRef.current = true
+      return
+    }
     storage
       .getItem(STORAGE_KEY)
       .then(async (raw) => {
@@ -210,7 +226,7 @@ export function ActiveInstanceProvider({
       .catch(() => {
         validatedRef.current = true
       })
-  }, [apiUrl, storage])
+  }, [apiUrl, storage, remoteAccessEnabled])
 
   // Live status polling — detects mid-conversation disconnects so the UI can
   // toast "machine offline, continue in cloud?". Only runs when an instance
@@ -282,11 +298,12 @@ export function ActiveInstanceProvider({
 
   const setInstance = useCallback(
     (inst: ActiveInstance) => {
+      if (!remoteAccessEnabled) return
       setInstanceState(inst)
       setInstanceStatus('unknown')
       storage.setItem(STORAGE_KEY, JSON.stringify(inst)).catch(() => {})
     },
-    [storage],
+    [storage, remoteAccessEnabled],
   )
 
   const clearInstance = useCallback(() => {
@@ -296,13 +313,19 @@ export function ActiveInstanceProvider({
   }, [storage])
 
   const remoteAgentBaseUrl = useMemo(() => {
-    if (!instance || !apiUrl) return null
+    if (!remoteAccessEnabled || !instance || !apiUrl) return null
     return `${apiUrl}/api/instances/${instance.instanceId}/p`
-  }, [instance, apiUrl])
+  }, [remoteAccessEnabled, instance, apiUrl])
 
   const value = useMemo<ActiveInstanceContextValue>(
-    () => ({ instance, remoteAgentBaseUrl, instanceStatus, setInstance, clearInstance }),
-    [instance, remoteAgentBaseUrl, instanceStatus, setInstance, clearInstance],
+    () => ({
+      instance: remoteAccessEnabled ? instance : null,
+      remoteAgentBaseUrl,
+      instanceStatus,
+      setInstance,
+      clearInstance,
+    }),
+    [remoteAccessEnabled, instance, remoteAgentBaseUrl, instanceStatus, setInstance, clearInstance],
   )
 
   return (

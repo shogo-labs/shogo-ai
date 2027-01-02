@@ -19,6 +19,11 @@
  *     → the real cloud frame path (`handleInstanceWsMessage`)
  *     → a real `WorkerTunnel` over a real WebSocket
  *     → a real runtime that, like `agent-runtime`, only has the workspace routes.
+ *
+ * Since SHO-755 the tunnel refuses a path with a doubled separator, which is how
+ * an absolute path is spelled here. Absolute-path reads over remote access stay
+ * refused until they get a reviewed shape of their own; in-workspace relative
+ * downloads keep working.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
@@ -27,6 +32,8 @@ import { Hono } from 'hono'
 import { WorkerTunnel, type RuntimeResolver } from '@shogo-ai/worker/tunnel'
 
 process.env.SHOGO_LOCAL_MODE = 'true'
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
 
 const INSTANCE_ID = 'inst-sho625-e2e'
 const WORKSPACE_ID = 'ws-1'
@@ -224,40 +231,29 @@ afterAll(() => {
   runtime?.stop(true)
 })
 
-describe('a desktop file:// share through a workspace-scoped proxy (SHO-625)', () => {
-  test('the absolute path the viewer builds reaches the runtime and comes back whole', async () => {
-    const res = await createApp().request(downloadUrl)
-    const bytes = new Uint8Array(await res.arrayBuffer())
+describe('a desktop file:// share through a workspace-scoped proxy (SHO-625, SHO-755)', () => {
+  const refused = async (url: string, init?: RequestInit) => {
+    const before = requests.length
+    const res = await createApp().request(url, init)
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('remote_access_path_refused')
+    expect(requests.length).toBe(before)
+  }
 
-    expect(res.status).toBe(200)
-    expect(res.headers.get('content-type')).toBe('image/png')
-    expect(Array.from(bytes)).toEqual(Array.from(PNG))
-    // The path arrived decoded (spaces included) and the workspace's own token
-    // rode along, which is what makes this a route the desktop can answer.
+  test('an absolute path is refused before it reaches the desktop', async () => {
+    await refused(downloadUrl)
+    await refused(downloadUrl, { headers: { range: 'bytes=0-0' } })
+  })
+
+  test('/api/local-files is refused before it reaches the desktop', async () => {
+    await refused(`${proxyBase}/api/local-files?path=${encodeURIComponent(ABSOLUTE_PATH)}`)
+  })
+
+  test('a file inside the workspace still reaches the runtime with the workspace token', async () => {
+    await createApp().request(`${proxyBase}/agent/workspace/download/files/reports/q3%20deck.png`)
     expect(requests.at(-1)).toEqual({
       token: WORKSPACE_TOKEN,
-      path: `/agent/workspace/download/${ABSOLUTE_PATH}`,
+      path: '/agent/workspace/download/files/reports/q3 deck.png',
     })
-  })
-
-  test('the viewer probe (one byte) gets a 206 through the same route', async () => {
-    const res = await createApp().request(downloadUrl, { headers: { range: 'bytes=0-0' } })
-
-    expect(res.status).toBe(206)
-    expect(res.headers.get('content-range')).toBe(`bytes 0-0/${PNG.length}`)
-  })
-
-  test('the retired shape is never served — /api/local-files is not a runtime route', async () => {
-    const res = await createApp().request(
-      `${proxyBase}/api/local-files?path=${encodeURIComponent(ABSOLUTE_PATH)}`,
-    )
-
-    expect(res.ok).toBe(false)
-    // It reached the runtime all the same — but with no runtime token and with
-    // the `?path=` query dropped, so it can never be the desktop's local API.
-    // That is the 401/404 Russell saw, and why the viewer builds the download
-    // route instead of re-pointing this one at the workspace proxy.
-    expect(res.status).toBe(401)
-    expect(requests.at(-1)).toEqual({ token: null, path: '/api/local-files' })
   })
 })

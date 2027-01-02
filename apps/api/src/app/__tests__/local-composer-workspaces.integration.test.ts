@@ -20,7 +20,7 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { setupChannelsTestDb } from '../../__tests__/helpers/channels-test-db'
-import { tunnelHeaders } from '../../__tests__/helpers/tunnel-auth'
+import { createLocalWindowKey } from '../../__tests__/helpers/local-window-auth'
 
 const { dir } = setupChannelsTestDb()
 const workspacesDir = mkdtempSync(join(tmpdir(), 'shogo-composer-ws-'))
@@ -34,11 +34,14 @@ const app = createLocalApp().app
 const suffix = crypto.randomUUID().slice(0, 8)
 
 let userId: string
+// The desktop's own window credential (SHO-755: the composer refuses a
+// tunnel-stamped request for a path off the remote allow-list).
+let windowHeaders: Record<string, string> = {}
 
 const as = (init: RequestInit = {}) => ({
   ...init,
   headers: {
-    ...tunnelHeaders(userId),
+    ...windowHeaders,
     ...(init.body ? { 'content-type': 'application/json' } : {}),
     ...(init.headers ?? {}),
   },
@@ -55,6 +58,9 @@ beforeAll(async () => {
   await db.member.create({
     data: { userId, workspaceId: personal.id, role: 'owner', isBillingAdmin: true },
   })
+  windowHeaders = (
+    await createLocalWindowKey(db, { workspaceId: personal.id, userId })
+  ).headers
 })
 
 afterAll(async () => {

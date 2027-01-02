@@ -16,6 +16,7 @@ import type Redis from 'ioredis'
 import { TRANSFER_MAX_ARCHIVE_BASE64_CHARS } from '@shogo/shared-runtime/project-transfer-limits'
 import { RELAY_TIMEOUT_MS } from './tunnel-timeouts'
 import { isAgentStreamTunnelPath } from './agent-stream-paths'
+import { tunnelRequestRefusal } from './remote-access'
 
 const isLocalMode = process.env.SHOGO_LOCAL_MODE === 'true'
 const REDIS_URL = process.env.REDIS_URL || 'redis://redis-master:6379'
@@ -807,6 +808,12 @@ export async function relayTunnelRequest(
   instanceId: string,
   request: RelayRequest['request'],
 ): Promise<RelayResponse['response']> {
+  // The cross-pod hop is a chokepoint of its own: a relay that was already
+  // handed a request must refuse it too if the switch is off or the path is
+  // not on the allow-list (SHO-755).
+  const refused = tunnelRequestRefusal(request)
+  if (refused) throw refused
+
   await whenReady()
   const r = getPublisher()
   if (!r) throw new Error('Redis not initialized')
@@ -836,6 +843,12 @@ export function relayTunnelStreamRequest(
   request: StreamRelayRequest['request'],
   onChunk: (chunk: StreamRelayChunk['chunk']) => void,
 ): { cancel: () => void } {
+  const refused = tunnelRequestRefusal(request)
+  if (refused) {
+    onChunk({ type: 'stream-error', requestId: request.requestId, error: refused.message })
+    return { cancel: () => {} }
+  }
+
   // Signature is sync for back-compat with callers — but we need init to
   // be done before publishing. Fire the whenReady gate and let the publish
   // happen inside its .then to keep the race closed without changing the

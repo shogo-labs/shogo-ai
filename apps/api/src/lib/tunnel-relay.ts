@@ -37,6 +37,11 @@ import {
   sendTunnelStreamRequest,
   type TunnelRequest,
 } from '../routes/instances'
+import {
+  isRemoteAccessEnabled,
+  isRemoteAccessRefusal,
+  remoteAccessDisabledBody,
+} from './remote-access'
 
 /**
  * Status codes / methods the runtime emits as SSE today. Mirrors the
@@ -138,6 +143,15 @@ export async function relayAgentProxyViaTunnel(opts: TunnelRelayOptions): Promis
     onBillingHandoff,
     trackChatStream,
   } = opts
+
+  // Remote access is off unless the switch says on (SHO-755): the agent-proxy
+  // relay is the widest tunnel surface, so it refuses before anything else.
+  if (!isRemoteAccessEnabled()) {
+    return new Response(JSON.stringify(remoteAccessDisabledBody()), {
+      status: 403,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
 
   // Bookkeeping (best-effort; failures must not break the request flow).
   if (userId) {
@@ -280,6 +294,12 @@ export async function relayAgentProxyViaTunnel(opts: TunnelRelayOptions): Promis
       headers: responseHeaders,
     })
   } catch (err: any) {
+    if (isRemoteAccessRefusal(err)) {
+      return new Response(JSON.stringify(err.body), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
     console.error(`[TunnelRelay] ${method} ${agentPath} via instance ${instanceId} failed:`, err?.message ?? err)
     return new Response(
       JSON.stringify({ error: { code: 'proxy_error', message: err?.message || 'Tunnel relay failed' } }),

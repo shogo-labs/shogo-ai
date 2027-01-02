@@ -20,6 +20,10 @@ import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 import { Hono } from 'hono'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // Force tunnel-redis into local-mode short-circuit so the relay tests
 // don't spend 5s trying to connect to a real Redis (the streaming test
 // uses an in-process fake tunnel — Redis isn't actually needed).

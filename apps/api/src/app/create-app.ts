@@ -10,6 +10,7 @@ import { authMiddleware, requireAuth, requireProjectAccess, isProjectReservedTop
 import { rateLimiter } from '../middleware/rate-limit'
 import { deployedAppVersionOrUnknown } from '../lib/app-version'
 import { toNativeAuthHandback } from '../lib/auth-handback'
+import { isTunnelPathAllowed, remoteAccessPathRefusedBody } from '../lib/remote-access'
 import type { ApiProfile } from './profile'
 
 export interface CreateAppOptions {
@@ -105,6 +106,17 @@ export function createApp(options: CreateAppOptions): Hono {
     }))
   }
   app.use('/api/*', authMiddleware)
+  // A request that authenticated over the paired-device tunnel may only reach
+  // the paths the cloud relays to a machine (SHO-755). Default-deny, so the
+  // desktop-local surface (`/api/local/*`, `/api/local-files`, `/api/f/*`, …)
+  // is out of reach even from a cloud that predates this gate.
+  app.use('/api/*', async (c, next) => {
+    const auth = c.get('auth') as { via?: string } | undefined
+    if (auth?.via === 'tunnel' && !isTunnelPathAllowed(c.req.path)) {
+      return c.json(remoteAccessPathRefusedBody(), 403)
+    }
+    return next()
+  })
   app.on(['GET', 'POST'], '/api/auth/*', async (c) => toNativeAuthHandback(await auth.handler(c.req.raw)))
   app.use('/api/*', async (c, next) => {
     const path = new URL(c.req.url).pathname

@@ -14,7 +14,6 @@ resources:
   # docs/runbooks/published-images.md.
   - ../../published-builds
   - api-service.yaml
-  - api-tunnel-ingress.yaml
   - api-public-ingress.yaml
   - web-service.yaml
   - studio-ws-ingress.yaml

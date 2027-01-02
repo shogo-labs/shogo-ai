@@ -32,6 +32,8 @@ export interface PlatformConfig {
     /** True when the WhatsApp Embedded Signup (Meta Tech Provider) flow is available.
      *  Cloud: based on API env vars. Desktop: based on cloud auth status. */
     whatsappEmbeddedSignup: boolean
+    /** Remote access (paired-device tunnel). Off unless the server switch says on. */
+    remoteAccess: boolean
   }
 }
 
@@ -53,6 +55,7 @@ const CLOUD_CONFIG: PlatformConfig = {
     mobileAgentShell: false,
     workBoards: true,
     whatsappEmbeddedSignup: false,
+    remoteAccess: false,
   },
 }
 
@@ -74,6 +77,7 @@ const LOCAL_CONFIG: PlatformConfig = {
     mobileAgentShell: true,
     workBoards: true,
     whatsappEmbeddedSignup: false,
+    remoteAccess: false,
   },
 }
 

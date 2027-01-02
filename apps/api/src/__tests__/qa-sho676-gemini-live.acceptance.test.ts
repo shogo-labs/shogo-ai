@@ -235,7 +235,9 @@ describe('EZ Mode Gemini ticket', () => {
   test('a tampered signature or payload verifies as null', () => {
     const ticket = createLiveSessionTicket(identity)
     const [payload, signature] = ticket.split('.')
-    expect(verifyLiveSessionTicket(`${payload}.${signature.slice(0, -1)}0`)).toBeNull()
+    // Always a different last digit: a fixed one matches the real signature 1 time in 16.
+    const tampered = signature.slice(0, -1) + (signature.endsWith('0') ? '1' : '0')
+    expect(verifyLiveSessionTicket(`${payload}.${tampered}`)).toBeNull()
     const forged = Buffer.from(JSON.stringify({ ...identity, exp: Date.now() + 60_000 })).toString(
       'base64url',
     )

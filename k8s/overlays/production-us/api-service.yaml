@@ -455,6 +455,11 @@ spec:
             # SHOGO_PUBLIC_API_URL above.
             - name: SHOGO_TUNNEL_WS_URL
               value: "wss://tunnel.shogo.ai"
+            # Remote access (paired-device tunnel + its relays) is off unless this
+            # is "true" (SHO-755). Leave it "false": the switch gates the tunnel
+            # WS, the relays and the desktop allow-list.
+            - name: SHOGO_REMOTE_ACCESS_ENABLED
+              value: "false"
             - name: REDIS_URL
               value: "redis://redis-master.shogo-production-system:6379"
             # Conventional pooler split (durable fix for advisory-lock pool
