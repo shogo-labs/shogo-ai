@@ -600,4 +600,93 @@ describe('runPublishedUsageBill', () => {
     expect(restoreCalls).toEqual(['p-a'])
     expect(paid.restored).toBe(1)
   })
+
+  // SHO-750: a declined card is the most common way a paying customer runs dry,
+  // and it was the one refusal reason that neither clamped nor started the grace
+  // clock — so the site served for free and every hourly tick re-charged and
+  // re-refused (893 rows / $1,646 of hosting on one workspace in 30 days).
+  for (const reason of ['overage_payment_pending', 'overage_requires_payment', 'overage_requires_paid_plan'] as const) {
+    it(`${reason} starts a refused stretch: one clamp from the oldest minute, one refused row, no debit on the next tick`, async () => {
+      homeFilterImpl = null
+      const e = env('a')
+      envs = [e]
+      const oldest = new Date(MINUTE.getTime() - 3 * 3600_000)
+      pendingRows = [
+        { id: 'r1', environmentId: 'a', minute: oldest, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+        { id: 'r2', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+      ]
+      consumeResult = { success: false, reason, error: 'card declined' }
+
+      const first = await runPublishedUsageBill(HOUR_LATER)
+
+      expect(first.refused).toBe(1)
+      // The stretch latches: this is what `walletRefusedAt` is written from, and
+      // what makes the pause due a week later (it was always null before).
+      expect(clampCalls).toHaveLength(1)
+      expect(clampCalls[0].projectId).toBe('p-a')
+      expect(clampCalls[0].opts.refusedSince).toEqual(oldest)
+      expect(pendingRows.every((r) => r.billedAt === null)).toBe(true)
+
+      // Next hour the row is latched (the clamp above wrote it): probe read-only,
+      // call no `consumeUsage`, write no second row.
+      e.walletRefusedAt = oldest
+      checkBalanceResult = { ok: false, reason }
+      const second = await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + 3600_000))
+
+      expect(second.refused).toBe(1)
+      expect(consumeCalls).toHaveLength(1) // still only the first tick's attempt
+      expect(checkBalanceCalls).toHaveLength(1)
+      expect(pendingRows.every((r) => r.billedAt === null)).toBe(true)
+      // The state machine still runs, so the grace clock keeps being evaluated.
+      expect(clampCalls).toHaveLength(2)
+      expect(clampCalls[1].opts.refusedSince).toBeUndefined()
+    })
+  }
+
+  it('a latched stretch cannot write a second row even when the probe admits the charge and the debit then refuses', async () => {
+    homeFilterImpl = null
+    const e = env('a')
+    const stretchStart = new Date(HOUR_LATER.getTime() - 5 * 3600_000)
+    e.walletRefusedAt = stretchStart
+    envs = [e]
+    pendingRows = [
+      { id: 'r1', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+    ]
+    // The read-only probe and the debit disagree at the boundary (SHO-747): the
+    // probe says the wallet has room, the debit still refuses. The stretch
+    // already wrote its one row, so the retry debit must be told not to.
+    checkBalanceResult = { ok: true }
+    consumeResult = { success: false, reason: 'usage_limit_reached', error: 'raced' }
+
+    for (let hour = 0; hour < 3; hour++) {
+      const s = await runPublishedUsageBill(new Date(HOUR_LATER.getTime() + hour * 3600_000))
+      expect(s.refused).toBe(1)
+      expect(s.restored).toBe(0)
+    }
+
+    // Three attempts, every one flagged as a retry of a stretch that already
+    // recorded its refusal — that flag is what keeps the row count at one.
+    expect(consumeCalls).toHaveLength(3)
+    expect(consumeCalls.every((c) => c.refusalAlreadyRecorded === true)).toBe(true)
+    expect(restoreCalls).toHaveLength(0)
+    // The clamp ran on every tick, so a stretch that reaches the grace period
+    // pauses and a failed marker write is retried.
+    expect(clampCalls).toHaveLength(3)
+    // The site never paid, so its backlog stays unbilled.
+    expect(pendingRows[0].billedAt).toBeNull()
+  })
+
+  it('the first refusal is not flagged as already recorded, so the stretch still writes its one row', async () => {
+    homeFilterImpl = null
+    envs = [env('a')]
+    pendingRows = [
+      { id: 'r1', environmentId: 'a', minute: MINUTE, podSeconds: 60, egressBytes: 0n, dbStorageBytes: 0n, billedAt: null },
+    ]
+    consumeResult = { success: false, reason: 'overage_payment_pending', error: 'card declined' }
+
+    await runPublishedUsageBill(HOUR_LATER)
+
+    expect(consumeCalls).toHaveLength(1)
+    expect(consumeCalls[0].refusalAlreadyRecorded).toBe(false)
+  })
 })

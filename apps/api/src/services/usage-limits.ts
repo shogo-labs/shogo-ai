@@ -59,6 +59,56 @@ export type UsageBlockReason =
   | 'usage_limit_reached'
 
 /**
+ * Is this refusal a *payment* problem — the wallet cannot pay right now, and it
+ * will not be able to until money lands (SHO-750)?
+ *
+ * Callers that change state on a refusal must use this rather than testing a
+ * hand-picked pair of reasons. The published-hosting job did test two by hand
+ * (`usage_limit_reached`, `overage_cap_reached`) and so never latched a declined
+ * card (`overage_payment_pending`): the site kept serving for free and every
+ * hourly tick re-attempted the charge and re-refused, for months.
+ *
+ * The switch is exhaustive over `UsageBlockReason` on purpose: a new block
+ * reason fails typecheck until it is classified here, so none can silently skip
+ * that state change again.
+ */
+export function isWalletExhaustedReason(reason: UsageBlockReason | null | undefined): boolean {
+  switch (reason) {
+    // The wallet is empty, or the money behind it is not available yet: no
+    // window room, overage off / at its cap / invoiced and unpaid / not
+    // billable on this account, and the legacy string for that last one.
+    case 'usage_limit_reached':
+    case 'overage_cap_reached':
+    case 'overage_payment_pending':
+    case 'overage_requires_paid_plan':
+    case 'overage_requires_payment':
+      return true
+    // Not a payment problem. The plan lapsed, the account is held or banned, a
+    // teammate's trial seat has not been paid for, or credit exists that this
+    // call cannot spend — cutting a published site off for one of these is not
+    // fixed by paying, so it is not a refused stretch.
+    case 'entitlement_expired':
+    case 'email_verification_required':
+    case 'account_review_required':
+    case 'account_banned':
+    case 'trial_seat_pending':
+    case 'shogo_credit_hoshi_only':
+      return false
+    // A debit can fail without naming a reason (a peer RPC hiccup, an unknown
+    // failure): that is transient, not an exhausted wallet.
+    case null:
+    case undefined:
+      return false
+    default: {
+      // Unreachable while the union is fully classified above; the assignment
+      // is what makes a new `UsageBlockReason` a typecheck error here.
+      const unclassified: never = reason
+      return unclassified
+    }
+  }
+}
+
+/**
  * Why an otherwise-paid workspace cannot spend overage right now (SHO-694).
  * Ordered by where `resolveOverageEligibility` gives up.
  */

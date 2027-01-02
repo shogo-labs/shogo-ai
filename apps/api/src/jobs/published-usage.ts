@@ -29,12 +29,18 @@
  * region-local serialiser against the several pods in one region.
  *
  * Out of funds: `consumeUsage` reports the wallet is exhausted → the environment
- * enters a refused stretch (SHO-670). It keeps no warm pod (`min 0`, so it
- * cold-starts on traffic), the transition writes exactly one `refused`
- * `UsageEvent`, and later hourly ticks probe the wallet read-only until it can
- * pay the backlog in one debit. Once the stretch outlives
- * `PUBLISHED_REFUSED_GRACE_MS` the edge serves the "paused, billing" page; a
- * successful charge restores the pre-refusal scale and clears that page.
+ * enters a refused stretch (SHO-670). "Exhausted" is every reason that means
+ * this wallet cannot pay now (`isWalletExhaustedReason`) — an empty window, a
+ * spent overage cap, a declined card whose overage block is unpaid or not
+ * billable — not just the two the job used to test by hand, which is how a
+ * `overage_payment_pending` site served for free for months (SHO-750). It keeps
+ * no warm pod (`min 0`, so it cold-starts on traffic), the transition writes
+ * exactly one `refused` `UsageEvent`, and later hourly ticks probe the wallet
+ * read-only until it can pay the backlog in one debit; a retry debit carries
+ * `refusalAlreadyRecorded` so a stretch can never accrue a second row. Once the
+ * stretch outlives `PUBLISHED_REFUSED_GRACE_MS` the edge serves the "paused,
+ * billing" page; a successful charge restores the pre-refusal scale and clears
+ * that page.
  */
 
 import { prisma } from '../lib/prisma'
@@ -43,6 +49,7 @@ import { claimRegionPeriod } from '../lib/region-period-claim'
 import { homeRegionWorkspaceWhere } from '../lib/region'
 import { PUBLISHED_PRICING, computePublishedCost, roundUsd } from '../config/published-pricing'
 import { scaleSettingsOf } from '../services/published-environments.service'
+import { isWalletExhaustedReason } from '../services/usage-limits'
 import type { PublishedEnvironmentName, PublishedSize } from '../lib/published-scale'
 
 function isKubernetes(): boolean {
@@ -264,7 +271,9 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         if (midStretch) {
           // The stretch already wrote its one `refused` row when the charge was
           // first turned down. Probing is read-only — no UsageEvent — so an
-          // hourly retry cannot bill the backlog again on paper (SHO-670).
+          // hourly retry cannot bill the backlog again on paper (SHO-670). The
+          // probe asks for the same amount the debit would charge (the whole
+          // backlog), so "the wallet has room" means "it can pay what it owes".
           const probe = await checkUsageBalance(project.workspaceId, billedUsd, memberId)
           if (!probe.ok) {
             refused++
@@ -282,6 +291,11 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
           memberId,
           actionType: 'published_hosting',
           billedUsd,
+          // This tick is a retry inside a stretch that already wrote its one
+          // `refused` row. If the debit refuses again (the read-only probe and
+          // the debit can disagree at the boundary) it must not write a second
+          // one, or the stretch accrues a row per hour (SHO-750).
+          refusalAlreadyRecorded: midStretch,
           actionMetadata: {
             environment: env.name,
             podSeconds: podSecondsBySize,
@@ -292,12 +306,14 @@ export async function runPublishedUsageBill(now: Date = new Date()): Promise<Bil
         })
 
         if (!result.success) {
-          // Only a genuinely empty wallet refuses. A transient failure (peer call,
-          // DB hiccup, unknown reason) must leave the site at full scale and the
-          // rows unbilled so the next tick retries the charge.
-          const exhausted =
-            result.reason === 'usage_limit_reached' || result.reason === 'overage_cap_reached'
-          if (exhausted) {
+          // Only a wallet that cannot pay refuses a stretch. A transient failure
+          // (peer call, DB hiccup, unknown reason) must leave the site at full
+          // scale and the rows unbilled so the next tick retries the charge.
+          // `isWalletExhaustedReason` is the single classification of "cannot
+          // pay now", so a declined card latches the stretch exactly like an
+          // empty window does (SHO-750) — a hand-written pair here is how
+          // `overage_payment_pending` hosted a site for free for months.
+          if (isWalletExhaustedReason(result.reason)) {
             refused++
             // The stretch started at the OLDEST unbilled minute, not now: that is
             // when charging really began to fail, so the grace period is honest
