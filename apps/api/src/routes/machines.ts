@@ -32,6 +32,7 @@ import {
   wakeHostTunnel,
 } from './instances'
 import { isMachineTimeoutError } from '../lib/tunnel-errors'
+import { isRemoteAccessEnabled, remoteAccessDisabledBody } from '../lib/remote-access'
 import { isTunnelConnectedAnywhere } from '../lib/tunnel-redis'
 import { classifyAction, logRemoteAction } from './remote-audit'
 import { groupMachinesByHostname, workspaceNamesById } from '../lib/machine-list'
@@ -439,6 +440,7 @@ export function machineRoutes() {
   // deadline; after that we serve its cached heartbeat snapshot flagged
   // `stale`, and only 503 when we have never heard from it at all.
   router.get('/machines/:id/workspaces', async (c) => {
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
     const resolved = await loadOwnedMachine(c)
     if ('response' in resolved) return resolved.response
     const { instance } = resolved

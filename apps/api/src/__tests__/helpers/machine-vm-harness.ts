@@ -80,6 +80,8 @@ export async function startCloud(opts: { pgServerUrl: string; redisUrl: string }
       WORKSPACES_DIR: join(dataDir, 'workspaces'),
       SHOGO_DATA_DIR: dataDir,
       HOSTNAME: `vm-cloud-${port}`,
+      // Off by default (SHO-755); these suites test the paired-machine tunnel.
+      SHOGO_REMOTE_ACCESS_ENABLED: 'true',
       // The cloud is not a desktop and must never reap another Shogo's runtimes.
       SHOGO_SKIP_STALE_RUNTIME_CLEANUP: '1',
       SHOGO_CLOUD_URL: undefined,

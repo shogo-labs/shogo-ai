@@ -13,6 +13,10 @@ import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 import { Hono } from 'hono'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 process.env.SHOGO_LOCAL_MODE = 'true'
 
 const INSTANCE_ID = 'inst-sho526'

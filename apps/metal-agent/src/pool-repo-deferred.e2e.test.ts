@@ -457,3 +457,92 @@ describe('an UNTRUSTED VM heals back to a normal writer', () => {
     expect(a.repoHealFailures).toBe(1)
   }, 30_000)
 })
+
+/**
+ * A workspace root has no source archive: its files are only in the repo. An
+ * early open served an empty tree, and the heal then committed it over the real
+ * history (Play Samsara, 2027-01-01).
+ */
+describe('a workspace whose files exist only in the durable repo', () => {
+  const WS = 'ws:w1'
+  const FILES = { 'MEMORY.md': 'what the agent knows\n', 'src/App.tsx': 'the app\n' }
+
+  test('is never opened before its history has landed', async () => {
+    const { s3, host, pool, stall } = rig()
+    const r = await putRepoBundles(s3, WS, FILES, Date.now() - HOUR)
+    const release = stall((k) => k === r.bundleKey)
+    const seen: unknown[] = []
+    const realFetch = globalThis.fetch
+    globalThis.fetch = ((url: any, init: any) => {
+      if (String(url).endsWith('/pool/repo-bundles-hydrate')) seen.push(init?.timeout)
+      return realFetch(url, init)
+    }) as typeof fetch
+    try {
+      let opened = false
+      const open = pool.open(WS, ENV).then((o) => ((opened = true), o))
+      await Bun.sleep(FOREGROUND_MS * 3)
+      expect(opened).toBe(false)
+
+      release()
+      expect((await open).repo?.mode).toBe('foreground')
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // Bun's own 300 s idle limit is off; only the size-based deadline applies.
+    expect(seen).toEqual([false])
+    const guest = guestOf(host, pool, WS)
+    expect(guest.read('MEMORY.md')).toBe(FILES['MEMORY.md'])
+    expect(guest.head()).toBe(r.sha)
+    expect(pool.getAssigned(WS)!.repoUntrustedReason).toBeUndefined()
+  }, 30_000)
+
+  test('fails the open when its history cannot be restored, and the durable repo is untouched', async () => {
+    const { s3, pool, stall } = rig()
+    const r = await putRepoBundles(s3, WS, FILES, Date.now() - HOUR)
+    const manifest = s3.body(`${WS}/repo/manifest.json`)
+    stall((k) => k === r.bundleKey, { kind: 'fail', afterMs: 0 })
+
+    await expect(pool.open(WS, ENV)).rejects.toThrow()
+    expect(pool.getAssigned(WS)).toBeUndefined()
+    expect(s3.body(`${WS}/repo/manifest.json`)).toEqual(manifest!)
+  }, 30_000)
+})
+
+describe('the sweep of UNTRUSTED VMs', () => {
+  test('a quarantine copy that times out gets longer next time', async () => {
+    const { s3, pool } = rig()
+    await seedProject(s3, 'p1', 'bundles')
+    await pool.open('p1', ENV)
+    const a = pool.getAssigned('p1')!
+    a.repoUntrustedReason = 'test'
+    const asked: number[] = []
+    ;(pool as any).healUntrustedRepo = async () => false
+    ;(pool as any).fetchRepoExport = async (_h: unknown, _t: unknown, o: { timeoutMs: number }) => {
+      asked.push(o.timeoutMs)
+      throw new Error(`export timed out after ${o.timeoutMs}ms`)
+    }
+    a.repoHeadSha = 'moved'
+    for (let i = 0; i < 9; i++) await pool.exportAllRepos()
+    expect(asked.slice(0, 3)).toEqual([asked[0], asked[0] * 2, asked[0] * 4])
+    expect(Math.max(...asked)).toBe(600_000)
+  }, 30_000)
+
+  test('one that is still re-downloading its history does not hold up the other saves', async () => {
+    const { s3, pool } = rig()
+    await seedProject(s3, 'p1', 'bundles')
+    await seedProject(s3, 'p2', 'bundles')
+    await pool.open('p1', ENV)
+    await pool.open('p2', ENV)
+    pool.getAssigned('p1')!.repoUntrustedReason = 'test'
+    let healed!: () => void
+    ;(pool as any).healUntrustedRepo = () => new Promise<void>((r) => (healed = r))
+    const saved: string[] = []
+    ;(pool as any).saveRepoToStore = async (a: { projectId: string }) => (saved.push(a.projectId), true)
+
+    const sweep = pool.exportAllRepos()
+    await Bun.sleep(100)
+    expect(saved).toEqual(['p2'])
+    healed()
+    await sweep
+  }, 30_000)
+})

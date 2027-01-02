@@ -3,6 +3,10 @@
 
 import { beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // CRITICAL: set local mode BEFORE importing tunnel-redis.
 process.env.SHOGO_LOCAL_MODE = 'true'
 process.env.HOSTNAME = 'pod-local-A'
@@ -79,7 +83,7 @@ describe('tunnel-redis (LOCAL MODE)', () => {
   it('relayTunnelRequest throws when Redis is not initialized', async () => {
     await expect(
       tr.relayTunnelRequest('pod-other', 'i-1', {
-        type: 'request', requestId: 'r1', method: 'GET', path: '/p',
+        type: 'request', requestId: 'r1', method: 'GET', path: '/agent/status',
       }),
     ).rejects.toThrow(/Redis not initialized/)
   })
@@ -88,7 +92,7 @@ describe('tunnel-redis (LOCAL MODE)', () => {
     const chunks: any[] = []
     const handle = tr.relayTunnelStreamRequest(
       'pod-other', 'i-1',
-      { type: 'request', requestId: 'r1', method: 'GET', path: '/p' },
+      { type: 'request', requestId: 'r1', method: 'GET', path: '/agent/status' },
       (c) => chunks.push(c),
     )
     await new Promise((r) => setTimeout(r, 10))
@@ -100,7 +104,7 @@ describe('tunnel-redis (LOCAL MODE)', () => {
     const chunks: any[] = []
     const handle = tr.relayTunnelStreamRequest(
       'pod-other', 'i-2',
-      { type: 'request', requestId: 'r2', method: 'GET', path: '/p' },
+      { type: 'request', requestId: 'r2', method: 'GET', path: '/agent/status' },
       (c) => chunks.push(c),
     )
     handle.cancel()

@@ -19,7 +19,7 @@ import { useAuth } from './auth'
 import { useActiveInstance } from './active-instance'
 import { API_URL, MOBILE_REQUEST_TIMEOUT_MS } from '../lib/api'
 import { nativeSessionCookie } from '../lib/auth-client'
-import { isLocalMode } from '../lib/platform-config'
+import { isLocalMode, usePlatformConfig } from '../lib/platform-config'
 import { installWorkspaceFetchRouter } from '../lib/workspace-route'
 
 // Before any store fetches: cloud team workspaces on desktop are served
@@ -59,6 +59,10 @@ const isNative = Platform.OS !== 'web'
 export function DomainProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth()
   const { instance, remoteAgentBaseUrl } = useActiveInstance()
+  const platformConfig = usePlatformConfig()
+  // Remote access off: no stateful call is rewritten to a machine (SHO-755).
+  const remoteAccessEnabled =
+    !platformConfig.configLoaded || platformConfig.features.remoteAccess
 
   const getAuthCookie = useCallback(() => {
     return nativeSessionCookie()
@@ -84,7 +88,9 @@ export function DomainProvider({ children }: { children: ReactNode }) {
   // `${remoteAgentBaseUrl}/api/projects/<id>/agent-proxy/agent/*`);
   // Patch C scope is narrow on purpose, gating only the
   // SDKDomainProvider's stateful-data routing.
-  const remoteProxyBaseUrl = computeRemoteProxyBaseUrl(instance, remoteAgentBaseUrl)
+  const remoteProxyBaseUrl = remoteAccessEnabled
+    ? computeRemoteProxyBaseUrl(instance, remoteAgentBaseUrl)
+    : null
 
   return (
     <SDKDomainProvider

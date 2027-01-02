@@ -23,6 +23,10 @@ import { Hono } from 'hono'
 import { withPrismaExports } from './helpers/prisma-mock-exports'
 import { matchesWhere } from './helpers/prisma-where'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 // Enable local-mode + a stored cloud credential before instances.ts loads.
 process.env.SHOGO_LOCAL_MODE = 'true'
 process.env.SHOGO_API_KEY = 'shogo_sk_test'

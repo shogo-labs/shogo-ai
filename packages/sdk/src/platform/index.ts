@@ -64,6 +64,8 @@ export interface PlatformConfig {
     mobileAgentShell: boolean
     /** Channel boards, cards and My work. */
     workBoards: boolean
+    /** Remote access (paired-device tunnel). Off unless the server switch says on. */
+    remoteAccess: boolean
   }
 }
 

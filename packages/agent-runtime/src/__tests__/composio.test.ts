@@ -22,12 +22,14 @@ const handlers: Handlers = {
   connectedAccountsList: async () => ({ items: [] }),
 }
 
+const constructedWith: any[] = []
+
 class FakeComposio {
   toolkits = { get: (...a: any[]) => handlers.toolkitsGet(...a) }
   tools = { execute: (...a: any[]) => handlers.toolsExecute(...a) }
   connectedAccounts = { list: (...a: any[]) => handlers.connectedAccountsList(...a) }
   create = (...a: any[]) => handlers.create(...a)
-  constructor(_opts: any) {}
+  constructor(opts: any) { constructedWith.push(opts) }
 }
 
 mock.module('@composio/core', () => ({ Composio: FakeComposio }))
@@ -45,6 +47,7 @@ mock.module('../response-transforms', () => ({
   },
 }))
 
+import { __resetTokenRefreshGlobals, startTokenRefreshLoop } from '../../../shared-runtime/src/token-refresh'
 import { runInCredentialScope } from '../credential-scope'
 import {
   getComposioTimings,
@@ -74,7 +77,7 @@ const ENV_KEYS = [
   'COMPOSIO_GOOGLE_AUTH_CONFIG', 'COMPOSIO_SLACK_AUTH_CONFIG',
   'COMPOSIO_GITHUB_AUTH_CONFIG', 'COMPOSIO_LINEAR_AUTH_CONFIG',
   'COMPOSIO_NOTION_AUTH_CONFIG',
-  'SHOGO_API_KEY', 'SHOGO_CLOUD_URL', 'BETTER_AUTH_URL', 'API_URL',
+  'SHOGO_API_KEY', 'SHOGO_API_URL', 'SHOGO_CLOUD_URL', 'BETTER_AUTH_URL', 'API_URL',
   'COMPOSIO_CLOUD_USER_ID', 'COMPOSIO_CLOUD_WORKSPACE_ID',
 ]
 const savedEnv: Record<string, string | undefined> = {}
@@ -1019,7 +1022,91 @@ describe('checkComposioAuth', () => {
   })
 })
 
+describe('proxy token rotation', () => {
+  const jwt = (expSeconds: number, id: string) =>
+    `h.${Buffer.from(JSON.stringify({ exp: expSeconds, id })).toString('base64url')}.s`
+  const nowS = () => Math.floor(Date.now() / 1000)
+
+  it('uses the rotated AI_PROXY_TOKEN instead of the one it started with', () => {
+    setEnv('TOOLS_PROXY_URL', 'https://proxy.example')
+    setEnv('AI_PROXY_TOKEN', 'token-day-0')
+    const first = getComposio()
+    expect(getComposio()).toBe(first)
+    process.env.AI_PROXY_TOKEN = 'token-day-6'
+    const second = getComposio()
+    expect(second).not.toBe(first)
+    expect(constructedWith.at(-1).apiKey).toBe('token-day-6')
+  })
+
+  it('rotates an expired token and retries the call once', async () => {
+    const fresh = jwt(nowS() + 7 * 86400, 'fresh')
+    setEnv('TOOLS_PROXY_URL', 'https://proxy.example')
+    setEnv('SHOGO_API_URL', 'http://api.test')
+    setEnv('AI_PROXY_TOKEN', jwt(nowS() - 60, 'old'))
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ projectId: 'p', env: { AI_PROXY_TOKEN: fresh } }), { status: 200 })) as any
+    __resetTokenRefreshGlobals()
+    const loop = startTokenRefreshLoop({ getProjectId: () => 'p', intervalMs: 3_600_000, jitterMs: 0 })
+    try {
+      mockedSchemas = [{ slug: 'METAADS_GET_INSIGHTS', description: 'd', inputParameters: { properties: {} } }]
+      await initComposioSession('u', 'w', 'p')
+      const tools: any[] = []
+      await registerToolkitProxyTools({
+        addProxyTools: (_s: string, t: any[]) => { tools.push(...t); return t.length },
+      } as any, 'metaads')
+      let calls = 0
+      handlers.toolsExecute = async () => {
+        calls++
+        if (constructedWith.at(-1).apiKey !== fresh) {
+          throw new Error('401 {"error":"Invalid or expired proxy token"}')
+        }
+        return { successful: true, data: { spend: 42 } }
+      }
+      const out = await tools[0].execute('t', {})
+      expect(JSON.stringify(out)).toContain('42')
+      expect(calls).toBe(2)
+    } finally {
+      loop.stop()
+      __resetTokenRefreshGlobals()
+      globalThis.fetch = origFetch
+    }
+  })
+})
+
 describe('classifyComposioError', () => {
+  it('never asks for a reconnect when our own proxy token was refused', () => {
+    const c = classifyComposioError(
+      'Tool "METAADS_GET_INSIGHTS" failed: Unable to retrieve tool with slug METAADS_GET_INSIGHTS | 401 {"error":"Invalid or expired proxy token"}',
+    )
+    expect(c.kind).toBe('proxy_auth')
+    expect(c.needsReconnect).toBeUndefined()
+    expect(c.authExpired).toBeUndefined()
+  })
+
+  const graph = (message: string, code: number) =>
+    JSON.stringify({ error: { message, type: 'OAuthException', code, error_subcode: 460 } })
+
+  it.each([
+    ['(#100) Tried accessing nonexisting field (spend)', 100, 'validation'],
+    ['(#100) Missing Permission', 100, 'permission'],
+    ['API access blocked.', 200, 'permission'],
+    ['(#200) Ad account owner has NOT grant ads_management or ads_read permission', 200, 'permission'],
+    ['(#10) Business or ad account does not have the permission to use promotable object v2', 10, 'permission'],
+    ['(#17) User request limit reached', 17, 'rate_limit'],
+    ['An unknown error occurred', 1, 'unknown'],
+  ])('Meta OAuthException "%s" is not an expired login', (message, code, kind) => {
+    const c = classifyComposioError(graph(message, code))
+    expect(c.kind as string).toBe(kind)
+    expect(c.needsReconnect).toBeUndefined()
+  })
+
+  it('Meta code 190 is an expired login', () => {
+    const c = classifyComposioError(graph('Error validating access token: The session has been invalidated', 190))
+    expect(c.kind).toBe('auth')
+    expect(c.needsReconnect).toBe(true)
+  })
+
   it('classifies expired/invalid OAuth as auth (authExpired)', () => {
     const c = classifyComposioError('401 unauthorized: token expired')
     expect(c.kind).toBe('auth')

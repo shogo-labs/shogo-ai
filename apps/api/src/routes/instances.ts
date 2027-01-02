@@ -57,6 +57,12 @@ import { HOST_RETRY_AFTER_S, PROXY_TIMEOUT_MS, RELAY_TIMEOUT_MS } from '../lib/t
 import { hostOfWorkspace } from '../lib/host-tunnel'
 import { isAgentStreamPath, isAgentStreamTunnelPath, stripAgentProxyWrapper } from '../lib/agent-stream-paths'
 import { RelayTimeoutError } from '../lib/tunnel-errors'
+import {
+  isRemoteAccessEnabled,
+  isRemoteAccessRefusal,
+  remoteAccessDisabledBody,
+  tunnelRequestRefusal,
+} from '../lib/remote-access'
 import { openSession, closeSession, hasSession } from '../lib/proxy-billing-session'
 import { trackChatStreamForBilling } from '../lib/chat-usage-tracker'
 import { trackUsageFromStream } from './project-chat'
@@ -650,6 +656,12 @@ function sendLocalTunnelRequest(instanceId: string, req: TunnelRequest): Promise
 }
 
 export async function sendTunnelRequest(instanceId: string, req: TunnelRequest): Promise<TunnelResponse> {
+  // The chokepoint every relay passes: off unless the switch says on, and only
+  // for paths on the allow-list (SHO-755). A route that forgets to check still
+  // cannot send a frame out.
+  const refused = tunnelRequestRefusal(req)
+  if (refused) throw refused
+
   const conn = tunnels.get(instanceId)
   if (conn) return sendLocalTunnelRequest(instanceId, req)
 
@@ -756,6 +768,12 @@ export function sendTunnelStreamRequest(
   req: TunnelRequest,
   onChunk: (chunk: TunnelStreamChunk) => void,
 ): { cancel: () => void } {
+  const refused = tunnelRequestRefusal(req)
+  if (refused) {
+    onChunk({ type: 'stream-error', requestId: req.requestId, error: refused.message })
+    return { cancel: () => {} }
+  }
+
   const conn = tunnels.get(instanceId)
   if (conn) return sendLocalTunnelStreamRequest(instanceId, req, onChunk)
 
@@ -931,18 +949,23 @@ export function instanceRoutes() {
     // Upgrade handshake. When unset, the desktop falls back to deriving
     // the URL from its existing cloud URL (the dev / self-hosted path).
     const tunnelWsUrl = (process.env.SHOGO_TUNNEL_WS_URL || '').trim() || undefined
+    const remoteAccessEnabled = isRemoteAccessEnabled()
 
     return c.json({
       instanceId: instance.id,
       nextPollIn,
-      wsRequested,
+      // With remote access off the desktop is told not to try: no wake, no
+      // socket URL, and the flag the settings surface reads.
+      wsRequested: remoteAccessEnabled && wsRequested,
       tunnelStatus: hasTunnel ? 'connected' : 'polling',
-      wsUrl: tunnelWsUrl,
+      ...(remoteAccessEnabled && tunnelWsUrl ? { wsUrl: tunnelWsUrl } : {}),
+      remoteAccessEnabled,
     })
   })
 
   // POST /instances/viewer-active — Signal that a user is viewing Remote Control
   router.post('/instances/viewer-active', async (c) => {
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
     const auth = c.get('auth') as any
     if (!auth?.userId) {
       return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
@@ -991,6 +1014,10 @@ export function instanceRoutes() {
       }
       return c.json({ error: { code: 'not_found', message: 'Instance not found' } }, 404)
     }
+    // Remote access is off unless the switch says on (SHO-755). A desktop
+    // API that federates to a cloud upstream forwards this to the cloud,
+    // whose own switch decides, so the check sits after that branch.
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
 
     // Legacy rows with no recorded owner (userId null) fall back to the
     // membership check below, as they always have.
@@ -1342,6 +1369,10 @@ export function instanceRoutes() {
       }
       return c.json({ error: { code: 'not_found', message: 'Instance not found' } }, 404)
     }
+    // Remote access is off unless the switch says on (SHO-755). A desktop
+    // API that federates to a cloud upstream forwards this to the cloud,
+    // whose own switch decides, so the check sits after that branch.
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
 
     if (!(await can(c, 'workspace:read', { workspaceId: instance.workspaceId }))) {
       return c.json({ error: { code: 'forbidden', message: 'Not a member of this workspace' } }, 403)
@@ -1403,12 +1434,14 @@ export function instanceRoutes() {
         method: body.method || 'GET',
         result: `error: ${err.message}`,
       })
+      if (isRemoteAccessRefusal(err)) return c.json(err.body, 403)
       return c.json({ error: { code: 'proxy_error', message: err.message } }, 502)
     }
   })
 
   // POST /instances/:id/ping — Lightweight latency check through the tunnel
   router.post('/instances/:id/ping', async (c) => {
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
     const auth = c.get('auth') as any
     if (!auth?.userId) {
       return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
@@ -1434,6 +1467,7 @@ export function instanceRoutes() {
       })
       return c.json({ ok: true, rttMs: Date.now() - start })
     } catch (err: any) {
+      if (isRemoteAccessRefusal(err)) return c.json(err.body, 403)
       return c.json({ error: { code: 'proxy_error', message: err.message } }, 502)
     }
   })
@@ -1457,6 +1491,10 @@ export function instanceRoutes() {
       }
       return c.json({ error: { code: 'not_found', message: 'Instance not found' } }, 404)
     }
+    // Remote access is off unless the switch says on (SHO-755). A desktop
+    // API that federates to a cloud upstream forwards this to the cloud,
+    // whose own switch decides, so the check sits after that branch.
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
 
     if (!(await can(c, 'workspace:read', { workspaceId: instance.workspaceId }))) {
       return c.json({ error: { code: 'forbidden', message: 'Not a member of this workspace' } }, 403)
@@ -1613,6 +1651,10 @@ export function instanceRoutes() {
       }
       return c.json({ error: { code: 'not_found', message: 'Instance not found' } }, 404)
     }
+    // Remote access is off unless the switch says on (SHO-755). A desktop
+    // API that federates to a cloud upstream forwards this to the cloud,
+    // whose own switch decides, so the check sits after that branch.
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
 
     if (!(await can(c, 'workspace:read', { workspaceId: instance.workspaceId }))) {
       return c.json({ error: { code: 'forbidden', message: 'Not a member of this workspace' } }, 403)
@@ -1953,12 +1995,14 @@ export function instanceRoutes() {
         method,
         result: `error: ${err.message}`,
       })
+      if (isRemoteAccessRefusal(err)) return c.json(err.body, 403)
       return c.json({ error: { code: 'proxy_error', message: err.message } }, 502)
     }
   })
 
   // GET /instances/:id/echo — End-to-end tunnel integration test endpoint
   router.all('/instances/:id/echo', async (c) => {
+    if (!isRemoteAccessEnabled()) return c.json(remoteAccessDisabledBody(), 403)
     const auth = c.get('auth') as any
     if (!auth?.userId) {
       return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
@@ -1991,6 +2035,7 @@ export function instanceRoutes() {
         echoBody: resp.body,
       })
     } catch (err: any) {
+      if (isRemoteAccessRefusal(err)) return c.json(err.body, 403)
       return c.json({ error: { code: 'proxy_error', message: err.message } }, 502)
     }
   })

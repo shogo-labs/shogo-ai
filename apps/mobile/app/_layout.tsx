@@ -27,6 +27,7 @@ import { GluestackUIProvider } from "@/components/ui/gluestack-ui-provider";
 import { AuthProvider } from "../contexts/auth";
 import { ActiveInstanceProvider } from "../contexts/active-instance";
 import { ChatForkNotices } from "../components/chat/ChatForkNotices";
+import { usePlatformConfig } from "../lib/platform-config";
 import { InstanceOfflineWatcher } from "../components/instance/InstanceOfflineWatcher";
 import { PostHogProvider } from "../contexts/posthog";
 import { ThemeProvider, useTheme, resolveThemeMode } from "../contexts/theme";
@@ -113,6 +114,12 @@ function AuthenticatedAppShell({
 }) {
   const whatsNew = useWhatsNew();
   const { user: adUser } = useAuth();
+  const platformConfig = usePlatformConfig();
+  // Until `/api/config` has answered, assume remote access is on: the pre-load
+  // default is `false`, and treating that as off would drop a stored selection
+  // on every boot (SHO-755).
+  const remoteAccessEnabled =
+    !platformConfig.configLoaded || platformConfig.features.remoteAccess;
   // Meta pixel: consent first, then load + init (SHO-635). The injected
   // index.html snippet only defines the `fbq` stub — nothing is fetched or
   // sent until this has a country and a choice.
@@ -143,7 +150,7 @@ function AuthenticatedAppShell({
   }, [statusBarScheme, canvas]);
 
   const tree = (
-    <ActiveInstanceProvider>
+    <ActiveInstanceProvider remoteAccessEnabled={remoteAccessEnabled}>
       {bare ? null : (
         <>
           <InstanceOfflineWatcher />

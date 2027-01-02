@@ -7,6 +7,10 @@ process.env.HOSTNAME = 'pod-a'
 
 import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
+
 type Handler = (...args: any[]) => void
 
 const redisInstances: FakeRedis[] = []
@@ -185,7 +189,7 @@ describe('tunnel redis cross-pod helpers', () => {
       type: 'request',
       requestId: 'req-1',
       method: 'POST',
-      path: '/api/test',
+      path: '/api/chat-sessions',
       body: 'body',
     })
     expect(remote).toMatchObject({ status: 202, body: 'remote-ok' })
@@ -271,7 +275,7 @@ describe('tunnel redis cross-pod helpers', () => {
       type: 'request',
       requestId: 'stream-1',
       method: 'GET',
-      path: '/stream',
+      path: '/agent/chat',
     }, (chunk) => chunks.push(chunk))
     await new Promise((resolve) => setTimeout(resolve, 0))
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -285,7 +289,7 @@ describe('tunnel redis cross-pod helpers', () => {
       type: 'request',
       requestId: 'stream-cancel',
       method: 'GET',
-      path: '/stream',
+      path: '/agent/chat',
     }, (chunk) => chunks.push(chunk))
     cancelled.cancel()
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -398,5 +402,54 @@ describe('tunnel redis cross-pod helpers', () => {
     })
 
     await tunnelRedis.initTunnelRedis()
+  })
+})
+
+// ─── The remote-access switch at the cross-pod hop (SHO-755) ────────────────
+
+describe('the relay refuses off-switch and off-list requests before publishing', () => {
+  test('relayTunnelRequest throws and publishes nothing while the switch is off', async () => {
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'false'
+    const before = publishCalls.length
+    await expect(
+      tunnelRedis.relayTunnelRequest('other-pod', 'inst-1', {
+        type: 'request',
+        requestId: 'relay-switch',
+        method: 'GET',
+        path: '/agent/chat',
+      }),
+    ).rejects.toThrow(/Remote access is turned off/)
+    expect(publishCalls.length).toBe(before)
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+  })
+
+  test('relayTunnelRequest refuses a path off the allow-list with the switch on', async () => {
+    const before = publishCalls.length
+    await expect(
+      tunnelRedis.relayTunnelRequest('other-pod', 'inst-1', {
+        type: 'request',
+        requestId: 'relay-path',
+        method: 'GET',
+        path: '/api/local-files?path=/etc/passwd',
+      }),
+    ).rejects.toThrow(/not allowed over remote access/)
+    expect(publishCalls.length).toBe(before)
+  })
+
+  test('relayTunnelStreamRequest reports a refusal and publishes nothing', () => {
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'false'
+    const before = publishCalls.length
+    const chunks: any[] = []
+    tunnelRedis.relayTunnelStreamRequest(
+      'other-pod',
+      'inst-1',
+      { type: 'request', requestId: 'relay-stream', method: 'POST', path: '/agent/chat' },
+      (chunk) => chunks.push(chunk),
+    )
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0].type).toBe('stream-error')
+    expect(chunks[0].error).toMatch(/Remote access is turned off/)
+    expect(publishCalls.length).toBe(before)
+    process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
   })
 })

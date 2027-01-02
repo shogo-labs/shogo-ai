@@ -210,6 +210,8 @@ interface HeartbeatResponse {
   nextPollIn: number;
   wsRequested: boolean;
   wsUrl?: string;
+  /** False when the cloud's remote-access switch is off (SHO-755). */
+  remoteAccessEnabled?: boolean;
 }
 
 export class TunnelWebSocketHeaderSupportError extends Error {
@@ -667,7 +669,7 @@ export class WorkerTunnel {
       this.consecutiveAuthFailures = 0;
       this.consecutiveAuthSuccesses = 0;
 
-      if (result.wsRequested && !this.ws) {
+      if (result.wsRequested && !this.ws && result.remoteAccessEnabled !== false) {
         this.log.log('[WorkerTunnel] Cloud requested WebSocket — connecting...');
         this.connectWs();
         return;

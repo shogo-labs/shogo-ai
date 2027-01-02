@@ -1,4 +1,15 @@
 # =============================================================================
+# NOT DEPLOYED — do not add this file back to kustomization.yaml on its own.
+# =============================================================================
+# Remote access is off unless the API's SHOGO_REMOTE_ACCESS_ENABLED switch is
+# "true" (SHO-755). The ingress below is kept for reference only: it is not in
+# any overlay's `resources:` list, so a deploy cannot turn the tunnel host back
+# on. Re-adding it is only correct together with turning the switch on, and
+# with the allow-list in apps/api/src/lib/remote-access.ts covering the paths
+# the tunnel is meant to serve.
+# =============================================================================
+
+# =============================================================================
 # Desktop Tunnel WebSocket Ingress — Production US (Ashburn)
 # =============================================================================
 # See k8s/overlays/staging/api-tunnel-ingress.yaml for the full rationale.

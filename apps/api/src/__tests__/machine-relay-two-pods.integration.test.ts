@@ -46,6 +46,7 @@ function podEnv(podId: string, extra: Record<string, string> = {}): Record<strin
   // them at import time and would otherwise run in single-process "local mode".
   delete env.SHOGO_LOCAL_MODE
   env.HOSTNAME = podId
+  env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
   env.REDIS_URL = REDIS_URL!
   env.TEST_REDIS_URL = REDIS_URL!
   delete env.TUNNEL_REDIS_REINIT_MS
@@ -164,7 +165,7 @@ describeIfRedis('two API pods, one real Redis', () => {
 
     // The requester gives up long before the owner would: proxy 1s + 0.5s grace.
     const slowEnv = podEnv(requesterPod, { SHOGO_PROXY_TIMEOUT_MS: '1000', SHOGO_RELAY_GRACE_MS: '500' })
-    const timedOut = await relayFrom(instanceId, requesterPod, slowEnv, '/api/chat/never')
+    const timedOut = await relayFrom(instanceId, requesterPod, slowEnv, '/api/chat-sessions/never')
 
     // A typed timeout, not "Machine is offline": the pod answered the probe.
     expect(timedOut.ok).toBe(false)

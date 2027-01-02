@@ -75,7 +75,11 @@ async function openMachineWorkspace(page: Page): Promise<void> {
     page.getByTestId(`workspace-row-host:cloud:${state.machineWorkspaceId}`),
     "the row names the desktop that hosts it",
   ).toContainText(/Host: /, { timeout: 60_000 })
+  // Switching workspace is a full page load, but the sidebar can name the new
+  // workspace just before it. Without this wait a caller's next step races it.
+  const switched = page.waitForEvent("domcontentloaded", { timeout: 60_000 })
   await row.click()
+  await switched
   await expect(page.getByRole("button", { name: `${state.machineWorkspaceName}, workspace menu` })).toBeVisible({
     timeout: 60_000,
   })

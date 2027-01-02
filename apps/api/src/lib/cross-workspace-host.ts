@@ -19,6 +19,7 @@ import type { ForwardToHostInput, ForwardToHostOptions } from './cross-workspace
 import type { TunnelTransport } from './host-tunnel'
 import { prisma } from './prisma'
 import { wakeRefusal } from './host-wake'
+import { isRemoteAccessRefusal } from './remote-access'
 
 /**
  * Forward one cross-workspace call to the desktop that hosts the workspace, and
@@ -104,6 +105,7 @@ export async function forwardToHostOnHost(
     if (!out.has('content-type')) out.set('content-type', 'application/json')
     return new Response(resp.body || '', { status: resp.status, headers: out })
   } catch (err: any) {
+    if (isRemoteAccessRefusal(err)) return c.json(err.body, 403)
     if (/offline/i.test(err?.message ?? '')) return offline()
     return c.json(
       {

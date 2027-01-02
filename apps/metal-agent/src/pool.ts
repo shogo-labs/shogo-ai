@@ -247,6 +247,14 @@ function sameManifestState(a: RepoManifest, b: RepoManifest): boolean {
  */
 const REPO_HYDRATED_SLACK_MS = 15_000
 
+/**
+ * Spread into any guest call that may be silent for minutes. Bun's `fetch`
+ * drops a request after 300 s without a byte, whatever its `signal` allows, so
+ * a 28-minute history download failed at five minutes on every attempt. The
+ * `signal` stays the only deadline.
+ */
+const NO_IDLE_TIMEOUT: RequestInit = { timeout: false } as RequestInit
+
 /** Header on `/pool/export-repo`: epoch ms of the repo's earliest root commit. */
 const REPO_ROOT_COMMIT_AT_HEADER = 'x-shogo-repo-root-commit-at'
 
@@ -541,6 +549,11 @@ async function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> 
   } finally {
     clearTimeout(timer)
   }
+}
+
+/** Whether the durable repo is the only copy of this runtime's root files. */
+function repoIsOnlySource(projectId: string): boolean {
+  return projectId.startsWith('ws:')
 }
 
 /**
@@ -1423,6 +1436,8 @@ export interface AssignedVm {
   repoExportFailures?: number
   /** HEAD whose `.git` was last copied to `conflict/` while untrusted (SHO-442). */
   repoQuarantinedHeadSha?: string
+  /** Deadline for the next quarantine export; doubles after each timeout. */
+  repoQuarantineTimeoutMs?: number
   /** Key of the last quarantine copy written for this VM (SHO-442). */
   repoQuarantineKey?: string
   /** Consecutive failed reconcile attempts, and when to try again (SHO-442). */
@@ -3860,6 +3875,17 @@ export class MetalWarmPool {
       }
       if (!repoDeferred) a.repoLinked = true
     } catch (err: any) {
+      if (repoIsOnlySource(projectId)) {
+        console.error(
+          `[pool] repo hydrate failed for ${projectId} — failing open (its files exist nowhere else):`,
+          err?.message ?? err,
+        )
+        this.closeMeter(a)
+        this.assigned.delete(projectId)
+        this.live.remove(projectId)
+        await this.mgr.stopVM(vm.handle).catch(() => {})
+        throw err
+      }
       const reason = `repo hydrate failed at assign (${err?.message ?? err})`
       this.distrustRepo(a, reason)
       if (err instanceof RepoAdoptUncertainError) this.distrustSource(a, reason)
@@ -3869,7 +3895,7 @@ export class MetalWarmPool {
         err?.message ?? err,
       )
     } finally {
-      if (!repoDeferred) {
+      if (!repoDeferred && this.assigned.get(projectId) === a) {
         a.repoHydratePending = false
         a.repoHeadSha = undefined
         a.repoExportedHeadSha = undefined
@@ -4030,6 +4056,7 @@ export class MetalWarmPool {
         body: JSON.stringify({ url, bytes: ref.bytes, timeoutMs: budgetMs, ...(destDir ? { destDir } : {}) }),
         // The guest holds the transfer open for the whole pull, so the host's
         // own deadline has to cover it with room to answer.
+        ...NO_IDLE_TIMEOUT,
         signal: AbortSignal.timeout(budgetMs + 30_000),
       })
       if (res.ok) return
@@ -4057,6 +4084,7 @@ export class MetalWarmPool {
         ...(destDir ? { 'x-shogo-dest-dir': destDir } : {}),
       },
       ...this.archiveBody(bytes),
+      ...NO_IDLE_TIMEOUT,
       signal: AbortSignal.timeout(this.hydrateBudgetMs(bytes.byteLength)),
     } as any)
     if (!res.ok) throw new Error(`/pool/hydrate (${what}) failed (${res.status}): ${await res.text()}`)
@@ -4132,6 +4160,7 @@ export class MetalWarmPool {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         ...(dir ? { body: JSON.stringify({ dir }) } : {}),
+        ...NO_IDLE_TIMEOUT,
         signal: dl.signal,
       })
       if (res.status === 204) return null
@@ -4671,6 +4700,7 @@ export class MetalWarmPool {
           ...(dir ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(dir ? { body: JSON.stringify({ dir }) } : {}),
+        ...NO_IDLE_TIMEOUT,
         signal: dl.signal,
       })
       if (res.status === 304) return 'unchanged'
@@ -4823,9 +4853,9 @@ export class MetalWarmPool {
   protected async fetchRepoExport(
     handle: FcVmHandle,
     token?: string,
-    opts: { skipLfsPush?: boolean } = {},
+    opts: { skipLfsPush?: boolean; timeoutMs?: number } = {},
   ): Promise<RepoExport | null> {
-    const dl = exportDeadline(this.cfg.hydrateTimeoutMs)
+    const dl = exportDeadline(opts.timeoutMs ?? this.cfg.hydrateTimeoutMs)
     try {
       return await this.readRepoExport(handle, token, dl, opts)
     } catch (err) {
@@ -4849,6 +4879,7 @@ export class MetalWarmPool {
         ...(opts.skipLfsPush ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(opts.skipLfsPush ? { body: JSON.stringify({ skipLfsPush: true }) } : {}),
+      ...NO_IDLE_TIMEOUT,
       signal: dl.signal,
     })
     if (res.status === 204) return null
@@ -4966,7 +4997,10 @@ export class MetalWarmPool {
    * recycle's final backup), so whichever one meets `bad object` records the
    * same persistent block instead of only the tarball path noticing (SHO-584).
    */
-  private async exportRepoOf(a: AssignedVm, opts: { skipLfsPush?: boolean } = {}): Promise<RepoExport | null> {
+  private async exportRepoOf(
+    a: AssignedVm,
+    opts: { skipLfsPush?: boolean; timeoutMs?: number } = {},
+  ): Promise<RepoExport | null> {
     try {
       return await this.fetchRepoExport(a.handle, a.runtimeToken, opts)
     } catch (err) {
@@ -5051,10 +5085,17 @@ export class MetalWarmPool {
    * work instead of freezing at the moment trust was lost.
    */
   protected async quarantineRepo(a: AssignedVm): Promise<boolean> {
+    const timeoutMs = a.repoQuarantineTimeoutMs ?? this.cfg.hydrateTimeoutMs
     let exported: RepoExport | null
     try {
-      exported = await this.exportRepoOf(a, { skipLfsPush: true })
+      exported = await this.exportRepoOf(a, { skipLfsPush: true, timeoutMs })
+      a.repoQuarantineTimeoutMs = undefined
     } catch (err: any) {
+      // A flat deadline never fits a multi-GB `.git`, so every sweep started
+      // another copy that could not finish. Give the next one longer.
+      if (classifyDataBackupFailure(err).reason === 'timeout') {
+        a.repoQuarantineTimeoutMs = Math.min(timeoutMs * 2, EXPORT_DEADLINE_CEILING_MS)
+      }
       console.error(`[pool] quarantine export for ${a.projectId} failed:`, err?.message ?? err)
       return false
     }
@@ -5116,9 +5157,11 @@ export class MetalWarmPool {
     if (!read && !ref) return fail('no durable repo to reconcile against')
 
     try {
+      let durableBytes = ref?.bytes ?? 0
       if (read) {
         const bundles = await this.presignRepoBundles(a.projectId, read.manifest)
         const totalBytes = bundles.reduce((n, b) => n + b.bytes, 0)
+        durableBytes = totalBytes
         const downloadMs = Math.max(this.cfg.hydrateTimeoutMs, this.hydrateBudgetMs(totalBytes))
         await this.callRepoBundlesHydrate(
           a.handle,
@@ -5139,7 +5182,9 @@ export class MetalWarmPool {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {}) },
         body: JSON.stringify({ stagingDir: REPO_RECONCILE_DIR, timeoutMs: this.cfg.hydrateTimeoutMs }),
-        signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs + this.repoHydratedSlackMs),
+        ...NO_IDLE_TIMEOUT,
+        // It indexes the whole working tree, so it grows with the repo too.
+        signal: AbortSignal.timeout(this.hydrateBudgetMs(durableBytes) + this.repoHydratedSlackMs),
       })
       if (res.status === 404) return fail('guest has no reconcile route')
       if (!res.ok) return fail(`guest refused (${res.status}): ${(await res.text().catch(() => '')).slice(0, 200)}`)
@@ -5618,6 +5663,7 @@ export class MetalWarmPool {
     try {
       const res = await fetch(`${a.handle.agentUrl}/pool/export-repo-bundle/${entry.sha256}`, {
         headers: a.runtimeToken ? { Authorization: `Bearer ${a.runtimeToken}` } : {},
+        ...NO_IDLE_TIMEOUT,
         signal: dl.signal,
       })
       if (!res.ok) throw new Error(`bundle ${entry.sha256} download failed (${res.status})`)
@@ -5910,7 +5956,10 @@ export class MetalWarmPool {
       metrics.inc(M.repoHydrateBytes, stage.bytes)
       metrics.inc(M.repoHydrateBundles, stage.bundles)
       const budget = this.cfg.repoForegroundMs
-      if (stage.canDefer && budget > 0) {
+      // A workspace's root files exist only in this repo: there is no source
+      // archive behind them, so opening early serves an empty tree, and the
+      // heal would then commit that emptiness on top of the real history.
+      if (stage.canDefer && budget > 0 && !repoIsOnlySource(a.projectId)) {
         const finished = await settlesWithin(stage.download, budget)
         if (!finished) {
           outcome = 'deferred'
@@ -6033,7 +6082,10 @@ export class MetalWarmPool {
           ...(keepPaths.length ? { keepPaths } : {}),
           ...(opts.ifIdle ? { ifIdle: true } : {}),
         },
-        timeoutMs + this.repoHydratedSlackMs,
+        // `timeoutMs` only bounds when the guest may START the swap. Once it has,
+        // it still resets the tree and pulls the LFS files, and giving up then
+        // distrusts a restore that is about to succeed.
+        Math.max(timeoutMs + this.repoHydratedSlackMs, this.cfg.repoAdoptWaitMs ?? 0),
       )
     } catch (err: any) {
       if (err instanceof RepoHydrateRefusedError) throw err
@@ -6090,6 +6142,7 @@ export class MetalWarmPool {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(body),
+      ...NO_IDLE_TIMEOUT,
       signal: AbortSignal.timeout(waitMs),
     })
     if (!res.ok) throw new Error(`/pool/repo-bundles-hydrate failed (${res.status}): ${await res.text()}`)
@@ -6111,6 +6164,7 @@ export class MetalWarmPool {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(body),
+      ...NO_IDLE_TIMEOUT,
       signal: AbortSignal.timeout(waitMs),
     })
     if (res.status === 404) return null
@@ -6134,6 +6188,9 @@ export class MetalWarmPool {
    */
   async exportAllRepos(now = Date.now()): Promise<number> {
     let n = 0
+    // Alongside the saves below, not in line with them: re-downloading one
+    // multi-GB history must not hold up every other VM's backup.
+    const untrusted: Array<Promise<unknown>> = []
     for (const a of this.assigned.values()) {
       // An untrusted VM cannot write the durable repo, but it must still save:
       // its `.git` goes to `conflict/` on every HEAD change, and the reconcile
@@ -6141,10 +6198,14 @@ export class MetalWarmPool {
       // still in flight is skipped: its `.git` is the source's, so there is
       // nothing new to copy yet.
       if (a.repoUntrustedReason && !this.repoRestoring(a)) {
-        if (a.repoHeadSha && a.repoHeadSha !== a.repoQuarantinedHeadSha) {
-          if (await this.quarantineRepo(a)) n++
-        }
-        await this.healUntrustedRepo(a)
+        untrusted.push(
+          (async () => {
+            if (a.repoHeadSha && a.repoHeadSha !== a.repoQuarantinedHeadSha) {
+              if (await this.quarantineRepo(a)) n++
+            }
+            await this.healUntrustedRepo(a)
+          })().catch((err: any) => console.error(`[pool] untrusted repo sweep failed for ${a.projectId}:`, err?.message ?? err)),
+        )
         continue
       }
       if (a.repoAbsent) continue
@@ -6167,6 +6228,7 @@ export class MetalWarmPool {
         )
       }
     }
+    await Promise.all(untrusted)
     return n
   }
 

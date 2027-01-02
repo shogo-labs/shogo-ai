@@ -20,6 +20,7 @@ import { stat } from 'fs/promises'
 import { fileRangeResponse } from '@shogo/shared-runtime'
 import { resolveLocalAbsoluteFileTarget } from '../lib/local-shared-file-target'
 import { contentDispositionForFile, mimeTypeForFile } from '../lib/local-file-mime'
+import { remoteAccessDisabledBody } from '../lib/remote-access'
 
 function filenameFor(path: string): string {
   const filename = path.split(/[\\/]/).pop() || 'file'
@@ -30,9 +31,17 @@ export function localFileReadRoutes(): Hono {
   const app = new Hono()
 
   app.get('/api/local-files', async (c: any) => {
-    const auth = c.get('auth') as { isAuthenticated?: boolean } | undefined
+    const auth = c.get('auth') as
+      | { isAuthenticated?: boolean; tunnelAuthenticated?: boolean; via?: string }
+      | undefined
     if (!auth?.isAuthenticated) {
       return c.json({ error: { code: 'unauthorized', message: 'Sign in to open local files' } }, 401)
+    }
+    // A read that arrived over the paired-device tunnel is never served: this
+    // route takes an arbitrary absolute path, so it is local-window only
+    // (SHO-755). A local session or local api-key read is unchanged.
+    if (auth.tunnelAuthenticated || auth.via === 'tunnel') {
+      return c.json(remoteAccessDisabledBody(), 403)
     }
 
     const path = c.req.query('path')

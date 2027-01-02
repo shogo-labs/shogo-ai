@@ -44,6 +44,9 @@ mock.module('../../lib/chat-usage-tracker', () => ({
   },
 }))
 
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
+
 const { isAgentTunnelStreamingPath, relayAgentProxyViaTunnel } = await import('../tunnel-relay')
 
 function makeCtx(opts: { signal?: AbortSignal; origin?: string } = {}) {

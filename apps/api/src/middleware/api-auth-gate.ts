@@ -17,6 +17,7 @@ import type { Context, Next } from 'hono'
 import { getFrontendUrl } from '../lib/cloud-urls'
 import { EDGE_PROXY_HEADER } from '../lib/preview-proxy-headers'
 import { isPublicPath, requireAuth } from './auth'
+import { isRemoteAccessEnabled, remoteAccessDisabledBody } from '../lib/remote-access'
 
 export const GATE_PUBLIC_PREFIXES = [
   '/api/billing/ios/notifications',
@@ -244,6 +245,26 @@ export function isInstanceTunnelHost(hostHeader: string | undefined): boolean {
 export function allowOnInstanceTunnelHost(path: string, hostHeader: string | undefined): boolean {
   if (!isInstanceTunnelHost(hostHeader)) return true
   return path === INSTANCE_TUNNEL_WS_PATH
+}
+
+/**
+ * The refusal a request earns on the instance-tunnel host, or `null` when it
+ * may be served (SEC-36, SHO-755).
+ *
+ * With remote access off the host answers the switch's own refusal before the
+ * path check — the ingress is still listed in some manifests, so the pod has
+ * to be the gate that says no.
+ */
+export function instanceTunnelHostRefusal(
+  path: string,
+  hostHeader: string | undefined,
+): Response | null {
+  if (!isInstanceTunnelHost(hostHeader)) return null
+  if (!isRemoteAccessEnabled()) {
+    return Response.json(remoteAccessDisabledBody(), { status: 403 })
+  }
+  if (path !== INSTANCE_TUNNEL_WS_PATH) return new Response('404 Not Found', { status: 404 })
+  return null
 }
 
 /**
