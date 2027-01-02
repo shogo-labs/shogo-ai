@@ -8,6 +8,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createReactNativeMock } from "../../../../test/react-native-mock";
 
 let pathname = "/projects/project-1";
+const routerPush = mock((_route: unknown) => {});
 
 const updateChatSession = mock(async () => {});
 const fetchProjectChatSessions = mock(async () => ({
@@ -29,7 +30,7 @@ mock.module("expo-router", () => ({
   useLocalSearchParams: () => ({}),
   usePathname: () => pathname,
   useRouter: () => ({
-    push: mock(() => {}),
+    push: routerPush,
     setParams: mock(() => {}),
   }),
 }));
@@ -94,10 +95,12 @@ mock.module(resolve(import.meta.dir, "../ChatTreeItem"), () => ({
     session,
     active,
     onRename,
+    onSelect,
   }: {
     session: { id: string; name?: string };
     active?: boolean;
     onRename: (id: string, name: string) => void;
+    onSelect: (id: string) => void;
   }) =>
     createElement(
       "button",
@@ -105,6 +108,7 @@ mock.module(resolve(import.meta.dir, "../ChatTreeItem"), () => ({
         type: "button",
         "data-active": String(!!active),
         onClick: () => onRename(session.id, "Renamed name"),
+        onDoubleClick: () => onSelect(session.id),
       },
       session.name,
     ),
@@ -149,6 +153,33 @@ describe("ProjectTreeItem chat synchronization", () => {
     await waitFor(() =>
       expect(fetchProjectChatSessions).toHaveBeenCalledTimes(3),
     );
+  });
+
+  test("the last active chat still opens after leaving the project", async () => {
+    pathname = "/projects/project-1";
+    routerPush.mockClear();
+    const item = (
+      <ProjectTreeItem
+        project={{ id: "project-1", name: "Project one" }}
+        mobileProjectDetail
+      />
+    );
+    const view = render(item);
+    await screen.findByRole("button", { name: "Original name" });
+    chatSessionEvents.emit({ projectId: "project-1", activeSessionId: "chat-1" });
+
+    pathname = "/meetings";
+    view.rerender(
+      <ProjectTreeItem
+        project={{ id: "project-1", name: "Project one" }}
+        mobileProjectDetail
+      />,
+    );
+    fireEvent.doubleClick(screen.getByRole("button", { name: "Original name" }));
+    expect(routerPush).toHaveBeenCalledWith({
+      pathname: "/(app)/projects/[id]",
+      params: { id: "project-1", chatSessionId: "chat-1" },
+    });
   });
 
   test("drops the active chat highlight when the project is no longer open", async () => {

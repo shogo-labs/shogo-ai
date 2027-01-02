@@ -29,6 +29,8 @@ export interface ForkSessionResult {
   ok: true
   sessionId: string
   messageCount: number
+  /** The project the fork belongs to. Missing from servers older than this field. */
+  contextId?: string | null
 }
 
 /**

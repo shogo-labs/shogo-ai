@@ -300,7 +300,9 @@ export const ProjectTreeItem = observer(function ProjectTreeItem({
   // with the chat deep-linked.
   const handleSelectChat = useCallback(
     (sessionId: string) => {
-      if (sessionId === activeChatId) {
+      // Only while the project is open: after leaving it, its last chat is
+      // still the active one here, and its row has to lead back to it.
+      if (isActive && sessionId === activeChatId) {
         onNavPress?.();
         return;
       }

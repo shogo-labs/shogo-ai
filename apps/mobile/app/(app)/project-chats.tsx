@@ -9,7 +9,7 @@
  * Static route (like search.tsx) so Expo does not confuse `/project-chats/:id`
  * with `/projects/:id`.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   FlatList,
   Pressable,
@@ -39,6 +39,7 @@ import {
 } from '../../lib/project-chat-sessions'
 import { projectSurfaceRoute, type ProjectSurface } from '../../lib/project-surface-route'
 import { ProjectSurfaceQuickButtons } from '../../components/project/ProjectSurfaceQuickButtons'
+import { chatSessionEvents } from '../../lib/chat-session-events'
 import { Spinner } from '@/components/ui/spinner'
 
 export default observer(function ProjectChatsPage() {
@@ -99,6 +100,33 @@ export default observer(function ProjectChatsPage() {
     if (!isSupportedPlatform) return
     void load()
   }, [isSupportedPlatform, load])
+
+  // This list stays mounted under the chat it opened, so a chat made there
+  // (a fork, a new chat) has to reach it. Quiet, unlike `load`: it keeps the
+  // rows already paged in, and a failure leaves the list as it was.
+  const shownCountRef = useRef(0)
+  shownCountRef.current = sessions.length
+  useEffect(() => {
+    if (!isSupportedPlatform || !http || !projectId) return
+    let current = true
+    const unsubscribe = chatSessionEvents.subscribe(async (event) => {
+      if (!event.refresh || event.projectId !== projectId) return
+      try {
+        const limit = Math.max(shownCountRef.current, PROJECT_CHAT_PAGE_SIZE)
+        const result = await fetchProjectChatSessions(http, projectId, limit)
+        if (!current) return
+        setSessions(result.sessions)
+        setHasMore(result.hasMore)
+        setLoadError(false)
+      } catch (e) {
+        console.warn('[ProjectChats] Failed to refresh chats:', e)
+      }
+    })
+    return () => {
+      current = false
+      unsubscribe()
+    }
+  }, [http, isSupportedPlatform, projectId])
 
   const goBack = useCallback(() => {
     if (router.canGoBack()) router.back()

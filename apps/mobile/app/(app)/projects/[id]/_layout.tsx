@@ -3071,15 +3071,22 @@ export default observer(function ProjectLayout() {
   useEffect(() => {
     if (!projectId) return;
     return chatSessionEvents.subscribeSelect(
-      ({ projectId: pid, sessionId }) => {
+      ({ projectId: pid, sessionId, reveal }) => {
         if (pid !== projectId) return;
         setOpenChatTabIds((prev) =>
           prev.includes(sessionId) ? prev : [...prev, sessionId]
         );
         setChatSessionId(sessionId);
+        if (reveal) {
+          setChatCollapsed(false);
+          setNarrowChatPickerOpen(false);
+          setActiveTab("chat");
+          // Wide screens show the chat beside whatever tab is open.
+          if (!isWide) setPreviewTab("chat-fullscreen");
+        }
       }
     );
-  }, [projectId]);
+  }, [isWide, projectId]);
 
   // Let the sidebar create a fresh chat for this project IN PLACE while it's
   // already open. Reuses `handleCreateNewSession` so workspace-runtime vs
@@ -3785,6 +3792,17 @@ export default observer(function ProjectLayout() {
     />
   );
 
+  // Read from effectiveTab so transient attention overrides drive the layout
+  // without mutating the persisted previewTab.
+  const isChatFullscreen = isWide && effectiveTab === "chat-fullscreen";
+
+  const chatHidden = isWide
+    ? isChatFullscreen || chatCollapsed
+    : activeTab !== "chat";
+  // In fullscreen the chat moves to the main area: hidden here, still on
+  // screen. The IDE embed shows nothing but the chat.
+  const chatOnScreen = isIdeChatEmbed || isChatFullscreen || !chatHidden;
+
   const chatPanels = (
     <>
       {openChatTabIds.map((tabId) => {
@@ -3817,7 +3835,7 @@ export default observer(function ProjectLayout() {
                 featureName={project?.name ?? "Project"}
                 phase={null}
                 chatSessionId={tabId}
-                onChatSessionChange={handleChatSessionChange}
+                onChatSessionChange={chatOnScreen ? handleChatSessionChange : undefined}
                 workspaceId={project?.workspaceId}
                 userId={user?.id}
                 projectId={projectId}
@@ -3899,13 +3917,6 @@ export default observer(function ProjectLayout() {
     // (see settingsGroups below).
   }
 
-  // Read from effectiveTab so transient attention overrides drive the layout
-  // without mutating the persisted previewTab.
-  const isChatFullscreen = isWide && effectiveTab === "chat-fullscreen";
-
-  const chatHidden = isWide
-    ? isChatFullscreen || chatCollapsed
-    : activeTab !== "chat";
   const canvasAreaHidden =
     (!isWide && activeTab === "chat") || isChatFullscreen;
   const nativePhoneCanvasFrame = nativePhone && activeTab === "canvas";

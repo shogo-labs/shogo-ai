@@ -24,6 +24,8 @@ export type ChatSessionChange = {
 export type ChatSessionSelectRequest = {
   projectId: string
   sessionId: string
+  /** Also bring the chat on screen when it is collapsed or behind another tab. */
+  reveal?: boolean
 }
 
 export type ChatSessionNewChatRequest = {

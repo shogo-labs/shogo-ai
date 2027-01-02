@@ -24,6 +24,7 @@ import { describe, test, expect, mock, beforeEach } from 'bun:test'
 import { Hono } from 'hono'
 
 type SessionFixture = {
+  createdByUserId?: string | null
   id: string
   name: string | null
   inferredName: string
@@ -68,6 +69,7 @@ function shapeSession(s: SessionFixture) {
     contextId: s.contextId,
     workspaceId: s.workspaceId,
     phase: s.phase,
+    createdByUserId: s.createdByUserId ?? null,
     project: s.projectWorkspaceMembers
       ? { workspace: { members: s.projectWorkspaceMembers.map((userId) => ({ userId })) } }
       : null,
@@ -382,6 +384,31 @@ describe('POST /api/chat-sessions/:id/fork — happy path', () => {
     for (const p of createdSessionProjects) {
       expect(p.sessionId).toBe(createdSessions[0]!.id)
     }
+  })
+
+  test("a personal chat pinned to a project keeps its owner, so the fork stays in that person's chat list", async () => {
+    seedWorkspaceSession({ id: 'ws-session', members: ['u1'], workspaceId: 'ws-1' })
+    Object.assign(sessionsById.get('ws-session')!, { contextId: 'proj-a', createdByUserId: 'u1' })
+    seedMessage({ id: 'msg-a', sessionId: 'ws-session', content: 'hi', createdAtMs: 1000 })
+    const app = createApp({ isAuthenticated: true, userId: 'u1' })
+    const res = await app.request('/api/chat-sessions/ws-session/fork', {
+      method: 'POST',
+      body: JSON.stringify({ messageId: 'msg-a' }),
+    })
+    expect(res.status).toBe(201)
+    expect(createdSessions[0]!.data).toMatchObject({ contextId: 'proj-a', createdByUserId: 'u1' })
+    expect(await res.json()).toMatchObject({ contextId: 'proj-a' })
+  })
+
+  test("a project's shared chat forks into a shared chat", async () => {
+    seedProjectSession({ id: 'shared', members: ['u1'] })
+    seedMessage({ id: 'msg-a', sessionId: 'shared', content: 'hi', createdAtMs: 1000 })
+    const app = createApp({ isAuthenticated: true, userId: 'u1' })
+    await app.request('/api/chat-sessions/shared/fork', {
+      method: 'POST',
+      body: JSON.stringify({ messageId: 'msg-a' }),
+    })
+    expect(createdSessions[0]!.data.createdByUserId).toBeNull()
   })
 
   test('attachments are copied under the fork so deleting the source cannot break it', async () => {
