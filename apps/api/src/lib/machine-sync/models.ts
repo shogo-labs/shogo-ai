@@ -413,7 +413,68 @@ export const UNIQUE_SAFE: ReadonlySet<string> = new Set([
   'AgentCostMetric.agentRunId',
 ])
 
-/** Values the cloud must rewrite on the way in, because they are globally unique. */
+/**
+ * The columns a device may supply for a model whose other columns belong to the
+ * cloud. `id` is always carried — it is the join key — and `email` comes from
+ * the `User.email` rewrite below. Everything else on a synced `User` row
+ * (`role`, `adminScopes`, `emailVerified`, the ban fields, `homeRegion`, the
+ * canonical and funnel columns) is the cloud's to set, so a device cannot mint
+ * a privileged account and a new privileged column is safe by default.
+ */
+export const DEVICE_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  User: ['name', 'image', 'createdAt', 'updatedAt'],
+}
+
+/** `row` cut down to the columns a device is allowed to supply for `model`. */
+export function deviceRow(model: string, row: Record<string, unknown>): Record<string, unknown> {
+  const allow = DEVICE_FIELDS[model]
+  if (!allow) return { ...row }
+  const out: Record<string, unknown> = {}
+  if (row.id !== undefined) out.id = row.id
+  for (const field of allow) {
+    if (row[field] !== undefined) out[field] = row[field]
+  }
+  return out
+}
+
+/**
+ * Columns the cloud owns on a model a device also writes (SHO-756): disk sizes
+ * and metering cursors, the publish pipeline's state and the paid always-on
+ * flag. Ingest keeps the cloud's value when the row already exists and drops
+ * the column on create, so the row's default applies. One line per new column.
+ */
+export const CLOUD_OWNED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  Workspace: [
+    'diskAddonBilledThrough',
+    'instanceSize',
+    'runtimeDiskGiB',
+    'diskAutoGrow',
+    'diskAutoGrowMaxGiB',
+    'runtimeDiskAutoGrewAt',
+  ],
+  Project: [
+    'workspaceDiskGiB',
+    'diskAutoGrewAt',
+    'publishedAlwaysOn',
+    'publishedAt',
+    'publishStatus',
+    'publishError',
+    'publishStatusAt',
+    'publishedCommitSha',
+    'publishedTag',
+    'knativeServiceName',
+  ],
+}
+
+/**
+ * The domain the cloud gives a `User` row it creates from a device's local
+ * user: the account can never sign in, and this suffix is how the cloud tells
+ * a device account row from a real person (SHO-756).
+ */
+export const MACHINE_USER_EMAIL_SUFFIX = '@machines.shogo.invalid'
+
+/** Values the cloud must rewrite on the way in: the globally unique ones, and
+ * the ones a device may never choose. */
 export interface RewriteContext {
   instanceId: string
   /** `Workspace.homeRegion` for the machine. */
@@ -455,7 +516,19 @@ export const REWRITES: Readonly<
   /** The copy lives in the region that received it, not the desktop's idea of one. */
   'Workspace.homeRegion': (_row, ctx) => ctx.homeRegion,
   /** A local user must never be able to sign in with a cloud session. */
-  'User.email': (row) => `${String(row.id)}@machines.shogo.invalid`,
+  'User.email': (row) => `${String(row.id)}${MACHINE_USER_EMAIL_SUFFIX}`,
+  /**
+   * A synced account is an ordinary account (SHO-756). `DEVICE_FIELDS` already
+   * drops these columns on the create path; these constant rewrites are the
+   * second guard, and they also keep the columns out of the change feed, which
+   * leaves every rewritten field behind.
+   */
+  'User.role': () => 'user',
+  'User.adminScopes': () => [],
+  'User.emailVerified': () => false,
+  'User.bannedAt': () => null,
+  'User.banReason': () => null,
+  'User.bannedByUserId': () => null,
   /** Machine projects are not published by the cloud; keep the unique column empty. */
   'Project.publishedSubdomain': () => null,
   /**

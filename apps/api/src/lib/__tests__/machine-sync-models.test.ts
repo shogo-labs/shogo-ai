@@ -14,6 +14,8 @@ import { fileURLToPath } from 'node:url'
 import {
   classifyModel,
   delegateName,
+  DEVICE_FIELDS,
+  deviceRow,
   isMirroredModel,
   MIRROR_MODELS,
   NEVER_MODELS,
@@ -156,6 +158,28 @@ describe('unique fields', () => {
       if (!exists) unknown.push(key)
     }
     expect(unknown).toEqual([])
+  })
+})
+
+describe('device-supplied fields (SHO-756)', () => {
+  test('every allow-listed User column is a real one, and the rest are dropped', () => {
+    const user = cloudByName.get('User')!
+    const allow = new Set(DEVICE_FIELDS.User ?? [])
+    const unknown = [...allow].filter((name) => !user.fields.some((field) => field.name === name))
+    expect(unknown).toEqual([])
+
+    const sent: Record<string, unknown> = { id: 'u1', email: 'local@shogo.local' }
+    for (const field of columnFields(user)) {
+      if (field.name !== 'id') sent[field.name] = `device-${field.name}`
+    }
+    const kept = deviceRow('User', sent)
+
+    expect(kept.id).toBe('u1')
+    for (const field of columnFields(user)) {
+      if (field.name === 'id') continue
+      if (allow.has(field.name)) expect(kept[field.name]).toBe(`device-${field.name}`)
+      else expect(kept[field.name]).toBeUndefined()
+    }
   })
 })
 

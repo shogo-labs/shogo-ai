@@ -24,6 +24,7 @@
 import { describe, expect, test } from 'bun:test'
 import { applyBatch } from '../lib/machine-sync/ingest'
 import { readHostFeed } from '../lib/machine-sync/feed'
+import { rewrittenFields } from '../lib/machine-sync/models'
 import { applyHostFeedPage } from '../lib/machine-sync/puller'
 import { CHANGE_TABLE } from '../lib/machine-sync/triggers'
 
@@ -355,5 +356,43 @@ describe('SHO-285 — a hosted workspace syncs both ways', () => {
     })
     expect(done).toMatchObject({ ok: true, deleted: 0 })
     expect(cloud.table('workItem').has('card-cloud')).toBe(true)
+  })
+
+  test('AC8 · the feed leaves out every User column the cloud rewrites (SHO-756)', async () => {
+    const { cloud, desktop } = pair()
+    cloud.table('user').set('teammate-1', {
+      id: 'teammate-1',
+      name: 'Sam',
+      email: 'sam@example.com',
+      role: 'super_admin',
+      adminScopes: ['analytics:read'],
+      emailVerified: true,
+      bannedAt: new Date(),
+      banReason: 'spam',
+      bannedByUserId: 'someone',
+    })
+    cloudWrite(
+      cloud,
+      'Member',
+      { id: 'mem-1', workspaceId: 'ws-samsara', userId: 'teammate-1', role: 'member' },
+      'ws-samsara',
+    )
+
+    const { page } = await pull(cloud, desktop)
+
+    const rewritten = rewrittenFields('User')
+    for (const field of ['role', 'adminScopes', 'emailVerified', 'bannedAt', 'banReason', 'bannedByUserId']) {
+      expect(rewritten).toContain(field)
+    }
+    const users = page.models.find((entry) => entry.model === 'User')
+    expect(users).toBeDefined()
+    const row = users!.rows.find((candidate) => candidate.id === 'teammate-1')!
+    expect(row).toMatchObject({ id: 'teammate-1', name: 'Sam', email: 'sam@example.com' })
+    for (const field of ['role', 'adminScopes', 'emailVerified', 'bannedAt', 'banReason', 'bannedByUserId']) {
+      expect(row[field]).toBeUndefined()
+    }
+    // The desktop keeps its own row as it was, and the teammate row it gains
+    // is an ordinary one.
+    expect(desktop.table('user').get('teammate-1')?.role).toBeUndefined()
   })
 })

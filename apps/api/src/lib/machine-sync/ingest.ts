@@ -23,7 +23,15 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { PrismaClient } from '../../generated/prisma-pg/client'
-import { applyRewrites, delegateName, isMirroredModel, MIRROR_MODELS } from './models'
+import {
+  applyRewrites,
+  CLOUD_OWNED_FIELDS,
+  delegateName,
+  deviceRow,
+  isMirroredModel,
+  MACHINE_USER_EMAIL_SUFFIX,
+  MIRROR_MODELS,
+} from './models'
 import { incomingWins } from './ingest-lww'
 import { announceLiveWrites, newLiveWrites, recordLiveWrite } from './live-events'
 
@@ -336,13 +344,54 @@ export class WorkspaceResolver {
     const meta = loadMetadata().get(model)
     const delegate = this.db[delegateName(model)]
     if (!meta || !delegate) return null
-    const select: Record<string, true> = { id: true }
-    if (meta.hasWorkspaceId) select.workspaceId = true
-    for (const { column } of meta.scope) select[column] = true
-    const row = await delegate.findUnique({ where: { id }, select }).catch(() => null)
+    const row = await this.findScopeRow(meta, delegate, id)
     const workspaceId = row ? await this.ofRow(model, row, depth) : null
     this.memo.set(key, workspaceId)
     return workspaceId
+  }
+
+  /**
+   * Every workspace id a row names: its `workspaceId` (when it has one) plus
+   * each scope parent's. `ofRow` answers with the first one that resolves,
+   * which let a row carry a hosted `workspaceId` beside a `projectId` of
+   * another workspace and pass the ownership check (SHO-756). A row is only
+   * writable when every id it names is the same hosted workspace.
+   */
+  async workspacesOfRow(model: string, row: Record<string, unknown>, depth = 0): Promise<string[]> {
+    if (model === 'Workspace') return typeof row.id === 'string' ? [row.id] : []
+    const meta = loadMetadata().get(model)
+    if (!meta || depth > 5) return []
+    const ids: string[] = []
+    if (meta.hasWorkspaceId && typeof row.workspaceId === 'string' && row.workspaceId) ids.push(row.workspaceId)
+    for (const { column, target } of meta.scope) {
+      const parentId = row[column]
+      if (typeof parentId !== 'string' || !parentId) continue
+      const found = await this.ofId(target, parentId, depth + 1)
+      if (found) ids.push(found)
+    }
+    return ids
+  }
+
+  /** `workspacesOfRow` for a row that is only known by its id (a delete). */
+  async workspacesOfId(model: string, id: string, depth = 0): Promise<string[]> {
+    if (model === 'Workspace') return [id]
+    const meta = loadMetadata().get(model)
+    const delegate = this.db[delegateName(model)]
+    if (!meta || !delegate) return []
+    const row = await this.findScopeRow(meta, delegate, id)
+    if (!row) return []
+    return this.workspacesOfRow(model, row, depth)
+  }
+
+  private async findScopeRow(
+    meta: ModelMeta,
+    delegate: any,
+    id: string,
+  ): Promise<Record<string, unknown> | null> {
+    const select: Record<string, true> = { id: true }
+    if (meta.hasWorkspaceId) select.workspaceId = true
+    for (const { column } of meta.scope) select[column] = true
+    return delegate.findUnique({ where: { id }, select }).catch(() => null)
   }
 
   /** Columns a row must carry for `ofRow` to answer without a lookup of itself. */
@@ -553,6 +602,36 @@ export function applyPersonalWorkspaceIdentity(
   }
 }
 
+/**
+ * Pointers a device may only set at a workspace it hosts (SHO-756):
+ * `parentWorkspaceId` pools a parent's plan, wallet and seats
+ * (`resolveBillingWorkspaceId`), and `movedToWorkspaceId` hands a row over to
+ * another workspace. A pointer at anything else is dropped to null.
+ */
+const POINTER_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  Workspace: ['parentWorkspaceId', 'movedToWorkspaceId'],
+  Project: ['movedToWorkspaceId'],
+}
+
+/** Every workspace a row names must be the one hosted workspace it belongs to. */
+function scopedToHosted(workspaceIds: string[], hosted: Set<string>): boolean {
+  if (!workspaceIds.length) return false
+  const [first] = workspaceIds
+  return workspaceIds.every((id) => id === first) && hosted.has(first)
+}
+
+/** Keep the cloud's value for a cloud-owned column, or drop it on create. */
+function applyCloudOwned(
+  model: string,
+  row: Record<string, unknown>,
+  existing: Record<string, unknown> | undefined,
+): void {
+  for (const field of CLOUD_OWNED_FIELDS[model] ?? []) {
+    if (existing && field in existing) row[field] = existing[field]
+    else delete row[field]
+  }
+}
+
 export async function applyBatch(
   ctx: IngestContext,
   body: IngestRequest,
@@ -628,6 +707,47 @@ export async function applyBatch(
       )
       const resolver = new WorkspaceResolver(tx)
       const mayWrite = (workspaceId: string | null) => Boolean(workspaceId && hosted.has(workspaceId))
+      // A pointer may name a workspace this batch brings, whichever row of the
+      // batch is written first (SHO-756).
+      const batchWorkspaces = new Set<string>()
+      for (const entry of models) {
+        if (entry.model !== 'Workspace') continue
+        for (const row of entry.rows) {
+          if (typeof row.id === 'string' && row.id) batchWorkspaces.add(row.id)
+        }
+      }
+      const isHosted = (id: unknown) => typeof id === 'string' && (hosted.has(id) || batchWorkspaces.has(id))
+      /**
+       * A Personal whose `personalOwnerId` is a device account row
+       * (`<id>@machines.shogo.invalid`) is a legacy shape (SHO-756). The rule
+       * is unchanged — the row is never written — but it is skipped rather than
+       * refused: the pusher answers a refused snapshot page by parking for ten
+       * minutes and retrying the same page, which would stall this machine's
+       * sync for every workspace until the row is repaired in the data.
+       */
+      const machineAccount = new Map<string, boolean>()
+      const isMachineAccount = async (userId: unknown): Promise<boolean> => {
+        if (typeof userId !== 'string' || !userId) return false
+        if (machineAccount.has(userId)) return machineAccount.get(userId)!
+        const user = await (tx as any).user
+          .findUnique({ where: { id: userId }, select: { email: true } })
+          .catch(() => null)
+        const machine = typeof user?.email === 'string' && user.email.endsWith(MACHINE_USER_EMAIL_SUFFIX)
+        machineAccount.set(userId, machine)
+        return machine
+      }
+      const legacyPersonal = new Map<string, boolean>()
+      const isLegacyPersonal = async (workspaceId: string, row?: Record<string, unknown>): Promise<boolean> => {
+        if (legacyPersonal.has(workspaceId)) return legacyPersonal.get(workspaceId)!
+        const workspace =
+          row ??
+          (await (tx as any).workspace
+            .findUnique({ where: { id: workspaceId }, select: { kind: true, personalOwnerId: true } })
+            .catch(() => null))
+        const legacy = workspace?.kind === 'personal' && (await isMachineAccount(workspace.personalOwnerId))
+        legacyPersonal.set(workspaceId, legacy)
+        return legacy
+      }
 
       for (const entry of ordered) {
         const modelMeta = meta.get(entry.model)
@@ -663,14 +783,48 @@ export async function applyBatch(
           // cloud `User` row is never overwritten from a device.
           if (entry.model === 'User') {
             if (existing) continue
-            await delegate.create({ data: applyRewrites(entry.model, row, { instanceId, homeRegion }) })
+            // A device supplies a name and a picture, not an account's rights
+            // (SHO-756): the allow-list drops every other column.
+            await delegate.create({
+              data: applyRewrites(entry.model, deviceRow(entry.model, row), { instanceId, homeRegion }),
+            })
             applied++
             continue
           }
 
+          // A new Workspace may only claim the device's own account as its
+          // owner: another account's Personal is not the device's to create.
+          if (entry.model === 'Workspace' && !existing) {
+            const claimed = row.personalOwnerId
+            if (typeof claimed === 'string' && claimed && claimed !== ownerUserId) row.personalOwnerId = null
+          }
+
           const rewritten = applyRewrites(entry.model, row, { instanceId, homeRegion })
 
+          if (entry.model === 'EventSubscription') {
+            // A trigger runs as its owner (SHO-756): the device has no business
+            // naming another cloud user, so the device's account owns it.
+            rewritten.ownerUserId = ownerUserId
+            rewritten.ownerKind = 'user'
+          }
+
+          if (entry.model === 'Workspace' || entry.model === 'Project') {
+            for (const field of POINTER_FIELDS[entry.model]) {
+              const pointer = rewritten[field]
+              if (typeof pointer === 'string' && pointer && !isHosted(pointer)) rewritten[field] = null
+            }
+            applyCloudOwned(entry.model, rewritten, existing)
+          }
+
           if (entry.model === 'Workspace') {
+            if (existing?.personalOwnerId && existing.personalOwnerId !== ownerUserId) {
+              if (await isLegacyPersonal(recordId, existing)) {
+                console.warn(`[MachineSync] ${instanceId}: skipped Workspace/${recordId} (legacy Personal)`)
+                skipped++
+                continue
+              }
+              throw new WorkspaceOwnershipError(`Workspace/${recordId} belongs to another account`)
+            }
             // The account's Personal (SHO-285 Update 2) is the cloud's row: a
             // device may write its contents, but not its identity.
             const identity = applyPersonalWorkspaceIdentity(existing, rewritten)
@@ -682,21 +836,34 @@ export async function applyBatch(
             if (!existing) newWorkspaces++
             hosted.add(recordId)
           } else {
-            const target = await resolver.ofRow(entry.model, rewritten)
-            const current = existing ? await resolver.ofRow(entry.model, existing) : target
-            if (!target || !current) {
+            const target = await resolver.workspacesOfRow(entry.model, rewritten)
+            const current = existing ? await resolver.workspacesOfRow(entry.model, existing) : target
+            if (!target.length || !current.length) {
               // The parent is not here (yet). A snapshot page may legally name a
               // parent the next page brings (PERF-14); the row comes across the
               // next time it changes.
               skipped++
               continue
             }
-            if (!mayWrite(target) || !mayWrite(current)) {
+            if (!scopedToHosted(target, hosted) || !scopedToHosted(current, hosted)) {
+              const unhosted = [...new Set([...target, ...current])].filter((id) => !hosted.has(id))
+              let legacy = false
+              for (const id of unhosted) {
+                if (await isLegacyPersonal(id)) {
+                  legacy = true
+                  break
+                }
+              }
+              if (legacy) {
+                console.warn(`[MachineSync] ${instanceId}: skipped ${entry.model}/${recordId} (legacy Personal)`)
+                skipped++
+                continue
+              }
               throw new WorkspaceOwnershipError(
                 `${entry.model}/${recordId} belongs to a workspace this machine does not host`,
               )
             }
-            resolver.remember(entry.model, recordId, target)
+            resolver.remember(entry.model, recordId, target[0])
           }
 
           if (!incomingWins(existing, rewritten)) {
@@ -718,8 +885,8 @@ export async function applyBatch(
           }
 
           const outcome = await upsertHostRow(tx, entry.model, modelMeta, recordId, rewritten, async (holder) => {
-            const holderWorkspace = entry.model === 'Workspace' ? String(holder.id) : await resolver.ofRow(entry.model, holder)
-            return mayWrite(holderWorkspace)
+            if (entry.model === 'Workspace') return mayWrite(String(holder.id))
+            return scopedToHosted(await resolver.workspacesOfRow(entry.model, holder), hosted)
           })
           if (outcome !== 'applied') {
             console.warn(`[MachineSync] ${instanceId}: skipped ${entry.model}/${recordId} (${outcome})`)
@@ -732,17 +899,20 @@ export async function applyBatch(
       }
 
       for (const workspaceId of hosted) {
-        if (ordered.some((entry) => entry.model === 'Workspace' && entry.rows.some((row) => row.id === workspaceId))) {
-          await ensureOwnerMember(tx, workspaceId, ownerUserId)
-        }
+        if (!ordered.some((entry) => entry.model === 'Workspace' && entry.rows.some((row) => row.id === workspaceId))) continue
+        // A legacy Personal is refused above: it gets no owner row from a push.
+        if (await isLegacyPersonal(workspaceId)) continue
+        await ensureOwnerMember(tx, workspaceId, ownerUserId)
       }
 
       for (const entry of body.deletes ?? []) {
         if (!isMirroredModel(entry.model) || entry.model === 'User') continue
-        const workspaceId = entry.model === 'Workspace' ? entry.recordId : await resolver.ofId(entry.model, entry.recordId)
+        const workspaceIds = entry.model === 'Workspace'
+          ? [entry.recordId]
+          : await resolver.workspacesOfId(entry.model, entry.recordId)
         // A delete for a row that is not here, or not in a hosted workspace, is
         // ignored: the row was never here, or is not this machine's to delete.
-        if (!mayWrite(workspaceId)) continue
+        if (!scopedToHosted(workspaceIds, hosted)) continue
         const delegate = (tx as any)[delegateName(entry.model)]
         const result = await delegate.deleteMany({ where: { id: entry.recordId } })
         deleted += result.count ?? 0
