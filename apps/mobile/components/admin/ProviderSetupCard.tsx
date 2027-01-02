@@ -21,7 +21,6 @@ import {
   Search,
   AlertTriangle,
   CheckCircle,
-  RefreshCw,
 } from 'lucide-react-native'
 import { cn } from '@shogo/shared-ui/primitives'
 import { PlatformApi } from '@shogo-ai/sdk'
@@ -50,20 +49,6 @@ interface DiscoveredProviderModel {
 }
 
 type SaveStatus = 'idle' | 'saving' | 'saved' | 'error'
-
-/** Compact relative-time label for the pricing "last updated" line. */
-function timeAgo(iso: string | null): string {
-  if (!iso) return 'never'
-  const t = Date.parse(iso)
-  if (!Number.isFinite(t)) return 'never'
-  const s = Math.max(0, Math.floor((Date.now() - t) / 1000))
-  if (s < 60) return 'just now'
-  const m = Math.floor(s / 60)
-  if (m < 60) return `${m}m ago`
-  const h = Math.floor(m / 60)
-  if (h < 24) return `${h}h ago`
-  return `${Math.floor(h / 24)}d ago`
-}
 
 function StatusIndicator({ status }: { status: SaveStatus }) {
   if (status === 'idle') return null
@@ -106,8 +91,6 @@ export function ProviderSetupCard({
   const [loadingModels, setLoadingModels] = useState<Record<string, boolean>>({})
   const [modelError, setModelError] = useState<Record<string, string | null>>({})
   const [search, setSearch] = useState<Record<string, string>>({})
-  const [pricingRefreshedAt, setPricingRefreshedAt] = useState<string | null>(null)
-  const [pricingRefreshing, setPricingRefreshing] = useState(false)
 
   const flash = useCallback((status: 'saved' | 'error') => {
     setSaveStatus(status)
@@ -243,45 +226,6 @@ export function ProviderSetupCard({
       flash('error')
     }
   }, [enabledIds, platform, flash])
-
-  // Pricing freshness: on the AI page (not onboarding), show when token prices
-  // were last pulled from LiteLLM and auto-refresh once the daily TTL elapses.
-  useEffect(() => {
-    if (embedded) return
-    let cancelled = false
-    ;(async () => {
-      try {
-        const status = await platform.getPricingStatus()
-        if (cancelled) return
-        setPricingRefreshedAt(status.refreshedAt)
-        if (status.stale) {
-          setPricingRefreshing(true)
-          const res = await platform.refreshModelPricing(false)
-          if (cancelled) return
-          if (res.refreshedAt) setPricingRefreshedAt(res.refreshedAt)
-        }
-      } catch {
-        /* non-fatal */
-      } finally {
-        if (!cancelled) setPricingRefreshing(false)
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [platform, embedded])
-
-  const refreshPrices = useCallback(async () => {
-    setPricingRefreshing(true)
-    try {
-      const res = await platform.refreshModelPricing(true)
-      if (res.refreshedAt) setPricingRefreshedAt(res.refreshedAt)
-    } catch {
-      /* non-fatal */
-    } finally {
-      setPricingRefreshing(false)
-    }
-  }, [platform])
 
   const rows = (
     <View className={embedded ? 'gap-6' : 'px-5 py-4 gap-6'}>
@@ -448,23 +392,6 @@ export function ProviderSetupCard({
         <Text className="text-xs text-muted-foreground">
           Add a provider API key, then choose which of its models show up in the user-facing picker.
         </Text>
-        <View className="flex-row items-center justify-between mt-2">
-          <Text className="text-[11px] text-muted-foreground flex-1">
-            Token prices auto-update daily from LiteLLM · updated {timeAgo(pricingRefreshedAt)}
-          </Text>
-          <Pressable
-            onPress={refreshPrices}
-            disabled={pricingRefreshing}
-            className="flex-row items-center gap-1 px-2 py-1 rounded bg-muted active:bg-muted/70"
-          >
-            {pricingRefreshing ? (
-              <Spinner size="small" />
-            ) : (
-              <RefreshCw size={11} className="text-muted-foreground" />
-            )}
-            <Text className="text-[11px] text-muted-foreground">Refresh prices</Text>
-          </Pressable>
-        </View>
       </View>
       {rows}
     </View>

@@ -48,8 +48,6 @@ function fakePlatform(over: Record<string, any> = {}) {
   return {
     listModels: mock(async () => [] as any[]),
     listModelProviders: mock(async () => [] as any[]),
-    getPricingStatus: mock(async () => ({ refreshedAt: new Date().toISOString(), stale: false })),
-    refreshModelPricing: mock(async () => ({ refreshedAt: new Date().toISOString() })),
     getPublicModels: mock(async () => [] as any[]),
     putPublicModels: mock(async (list: any[]) => list),
     getAdminProviderKeyMasks: mock(async () => ({}) as Record<string, any>),

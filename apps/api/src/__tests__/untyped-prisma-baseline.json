@@ -124,7 +124,6 @@
   "services/local-publish.service.ts": 2,
   "services/meeting.service.ts": 1,
   "services/member-messages.service.ts": 1,
-  "services/model-pricing-catalog.service.ts": 2,
   "services/model-registry.service.ts": 3,
   "services/native-release/apps.service.ts": 1,
   "services/native-release/credentials.service.ts": 1,

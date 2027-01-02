@@ -1217,35 +1217,6 @@ export class PlatformApi {
   }
 
   // ===========================================================================
-  // Admin: Model pricing (LiteLLM-sourced)
-  // ===========================================================================
-
-  /** When token prices were last refreshed from LiteLLM, and whether the
-   * daily TTL has elapsed. */
-  async getPricingStatus(): Promise<{ refreshedAt: string | null; stale: boolean }> {
-    const res = await this.http.get<{ refreshedAt: string | null; stale: boolean }>(
-      '/api/admin/settings/pricing/status',
-    )
-    return res.data ?? { refreshedAt: null, stale: true }
-  }
-
-  /** Refresh per-token pricing + context window on DB models from LiteLLM.
-   * `force` refreshes regardless of TTL; otherwise it no-ops when still fresh. */
-  async refreshModelPricing(
-    force = false,
-  ): Promise<{ ok: boolean; refreshedAt: string | null; updated: number; total: number; skipped?: boolean; error?: string }> {
-    const res = await this.http.request<{
-      ok: boolean
-      refreshedAt: string | null
-      updated: number
-      total: number
-      skipped?: boolean
-      error?: string
-    }>('/api/admin/settings/pricing/refresh', { method: 'POST', body: { force } })
-    return res.data ?? { ok: false, refreshedAt: null, updated: 0, total: 0 }
-  }
-
-  // ===========================================================================
   // Admin: Feature Flags
   // ===========================================================================
 
