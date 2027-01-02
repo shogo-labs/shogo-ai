@@ -11,7 +11,8 @@
  * signup-attribution dashboards.
  *
  * This script:
- *   1. Finds users whose email matches `e2e-%@mailnull.com` and were
+ *   1. Finds users whose email matches `e2e-*@mailnull.com` (the shape
+ *      `isE2eTestEmail` accepts) and were
  *      created more than `--older-than-days` days ago (default 7).
  *   2. For each user, collects the workspaces where they are the sole
  *      member (orphan-after-delete candidates).
@@ -21,6 +22,8 @@
  *      usage events, wallets).
  *
  * Safety:
+ *   - Refuses to start when DATABASE_URL is blank, or points at localhost
+ *     inside CI (a missing secret must not look like a DB error).
  *   - Defaults to `--dry-run` — no writes unless you pass `--execute`.
  *   - Refuses to run if the workload count exceeds `--max-batch`
  *     (default 1000) to avoid runaway deletes.
@@ -38,8 +41,9 @@
  *   - See .github/workflows/e2e-cleanup.yml.
  */
 
-import { prisma } from "../apps/api/src/lib/prisma"
-import { deleteE2eTestUsers, isE2eTestEmail } from "../apps/api/src/services/e2e-test-accounts"
+import { appDatabaseUrl, prisma } from "../apps/api/src/lib/prisma"
+import { deleteE2eTestUsers, e2eTestEmailWhere, isE2eTestEmail } from "../apps/api/src/services/e2e-test-accounts"
+import { e2eCleanupDatabaseRefusal, removedCleanupFlagRefusal } from "./lib/e2e-cleanup-guard"
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
 
@@ -53,11 +57,10 @@ const hasFlag = (flag: string) => args.includes(flag)
 const execute = hasFlag("--execute")
 const olderThanDays = parseInt(getArg("--older-than-days") || "7", 10)
 const maxBatch = parseInt(getArg("--max-batch") || "1000", 10)
-const emailPattern = getArg("--email-pattern") || "e2e-%@mailnull.com"
 
 const mode = execute ? "EXECUTE" : "DRY-RUN"
 // eslint-disable-next-line no-console
-console.log(`[cleanup-e2e] mode=${mode} pattern=${emailPattern} olderThanDays=${olderThanDays} maxBatch=${maxBatch}`)
+console.log(`[cleanup-e2e] mode=${mode} pattern=e2e-*@mailnull.com olderThanDays=${olderThanDays} maxBatch=${maxBatch}`)
 
 // ─── Main ────────────────────────────────────────────────────────────────────
 
@@ -68,19 +71,26 @@ interface UserRow {
 }
 
 async function main() {
+  const refusal = removedCleanupFlagRefusal(args) ?? e2eCleanupDatabaseRefusal(appDatabaseUrl(), process.env)
+  if (refusal) {
+    // eslint-disable-next-line no-console
+    console.error(`[cleanup-e2e] ABORT: ${refusal}`)
+    process.exit(1)
+  }
+
   const cutoff = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000)
 
   const users = await prisma.user.findMany({
     where: {
-      email: { contains: emailPattern.replace(/%/g, "") },
+      email: e2eTestEmailWhere(),
       createdAt: { lt: cutoff },
     },
     select: { id: true, email: true, createdAt: true },
     orderBy: { createdAt: "asc" },
   })
 
-  // `contains` above is already narrow; be defensive about accidental matches
-  // like `notice-e2e-foo@…`.
+  // The query uses the same prefix/domain as `isE2eTestEmail`; keep the predicate
+  // as the final word so the two can never drift apart silently.
   const matching = users.filter((u: UserRow) => isE2eTestEmail(u.email))
 
   // eslint-disable-next-line no-console

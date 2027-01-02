@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import { describe, expect, test } from 'bun:test'
-import { deleteE2eTestUsers, e2eOnlyWorkspaceIds, isE2eTestEmail } from '../e2e-test-accounts'
+import { deleteE2eTestUsers, e2eOnlyWorkspaceIds, e2eTestEmailWhere, isE2eTestEmail } from '../e2e-test-accounts'
 
 const NOOP = { log: () => {}, warn: () => {} }
 
@@ -57,6 +57,70 @@ describe('isE2eTestEmail', () => {
     expect(isE2eTestEmail('e2e-x@gmail.com')).toBe(false)
     expect(isE2eTestEmail('notice-e2e-x@mailnull.com')).toBe(false)
     expect(isE2eTestEmail(null)).toBe(false)
+  })
+})
+
+/**
+ * Evaluates a Prisma string filter the way the database would: Postgres LIKE is
+ * case-sensitive unless `mode: 'insensitive'`; SQLite LIKE ignores ASCII case.
+ */
+function filterMatches(
+  email: string,
+  f: { contains?: string; startsWith?: string; endsWith?: string; mode?: 'insensitive' },
+  db: 'postgres' | 'sqlite',
+): boolean {
+  const fold = db === 'sqlite' || f.mode === 'insensitive'
+  const norm = (v: string) => (fold ? v.toLowerCase() : v)
+  const e = norm(email)
+  if (f.contains !== undefined && !e.includes(norm(f.contains))) return false
+  if (f.startsWith !== undefined && !e.startsWith(norm(f.startsWith))) return false
+  if (f.endsWith !== undefined && !e.endsWith(norm(f.endsWith))) return false
+  return true
+}
+
+const SAMPLE_EMAILS = [
+  'e2e-analytics-1792@mailnull.com',
+  'e2e-durability-1792@mailnull.com',
+  'E2E-Gating-1@MailNull.com',
+  'someone@mailnull.com',
+  'e2e-x@gmail.com',
+  'notice-e2e-x@mailnull.com',
+  'e2e-x@mailnull.com.example.org',
+  'dev@shogo.ai',
+]
+
+describe('e2eTestEmailWhere', () => {
+  test('narrows on the e2e prefix and domain, case-insensitively on Postgres', () => {
+    expect(e2eTestEmailWhere({ localMode: false })).toEqual({
+      startsWith: 'e2e-',
+      endsWith: '@mailnull.com',
+      mode: 'insensitive',
+    })
+  })
+
+  test('leaves out `mode` for SQLite, which rejects it', () => {
+    expect(e2eTestEmailWhere({ localMode: true })).toEqual({ startsWith: 'e2e-', endsWith: '@mailnull.com' })
+  })
+
+  test('selects real e2e signups, which the old `contains` pre-filter never did (#2384)', () => {
+    const oldFilter = { contains: 'e2e-%@mailnull.com'.replace(/%/g, '') }
+    for (const email of ['e2e-analytics-1792@mailnull.com', 'e2e-durability-1792@mailnull.com']) {
+      expect(filterMatches(email, oldFilter, 'postgres')).toBe(false)
+      expect(filterMatches(email, e2eTestEmailWhere({ localMode: false }), 'postgres')).toBe(true)
+    }
+  })
+
+  test('selects exactly what isE2eTestEmail accepts, on both databases', () => {
+    for (const email of SAMPLE_EMAILS) {
+      expect({ email, hit: filterMatches(email, e2eTestEmailWhere({ localMode: false }), 'postgres') }).toEqual({
+        email,
+        hit: isE2eTestEmail(email),
+      })
+      expect({ email, hit: filterMatches(email, e2eTestEmailWhere({ localMode: true }), 'sqlite') }).toEqual({
+        email,
+        hit: isE2eTestEmail(email),
+      })
+    }
   })
 })
 

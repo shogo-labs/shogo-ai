@@ -14,11 +14,31 @@ import { prisma as defaultPrisma } from '../lib/prisma'
 type Db = typeof defaultPrisma
 type Logger = Pick<Console, 'log' | 'warn'>
 
+/** Every e2e signup address starts with this… */
+export const E2E_EMAIL_PREFIX = 'e2e-'
+/** …and ends with this. */
+export const E2E_EMAIL_DOMAIN = '@mailnull.com'
+
 /** True for the e2e signup shape. The prefix check keeps real mailnull users out. */
 export function isE2eTestEmail(email: string | null | undefined): boolean {
   if (!email) return false
   const e = email.toLowerCase()
-  return e.startsWith('e2e-') && e.endsWith('@mailnull.com')
+  return e.startsWith(E2E_EMAIL_PREFIX) && e.endsWith(E2E_EMAIL_DOMAIN)
+}
+
+/**
+ * A Prisma `email` filter that selects the same rows `isE2eTestEmail` accepts,
+ * so a query can narrow in the database without ever being narrower than the
+ * predicate. (A `contains: 'e2e-@mailnull.com'` pre-filter matched no real
+ * `e2e-<prefix>-<ts>@mailnull.com` address, so the nightly sweep found 0 users.)
+ * SQLite's LIKE is already case-insensitive and rejects `mode`, so it is omitted
+ * in local mode.
+ */
+export function e2eTestEmailWhere(opts: { localMode?: boolean } = {}) {
+  const localMode = opts.localMode ?? process.env.SHOGO_LOCAL_MODE === 'true'
+  return localMode
+    ? { startsWith: E2E_EMAIL_PREFIX, endsWith: E2E_EMAIL_DOMAIN }
+    : { startsWith: E2E_EMAIL_PREFIX, endsWith: E2E_EMAIL_DOMAIN, mode: 'insensitive' as const }
 }
 
 /**
