@@ -1944,12 +1944,7 @@ jobs:
           sleep 30
           HEALTHY=false
           for i in $(seq 1 20); do
-            KOURIER_IP=$(kubectl get svc kourier -n kourier-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
-            if [ -n "$KOURIER_IP" ]; then
-              STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 -H "Host: ${{ env.DOMAIN }}" "http://${KOURIER_IP}/api/health" 2>/dev/null) || STATUS="000"
-            else
-              STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 "https://${{ env.DOMAIN }}/api/health" 2>/dev/null) || STATUS="000"
-            fi
+            STATUS=$(.github/scripts/ingress-get.sh /api/health)
             if [ "$STATUS" = "200" ]; then
               echo "US API healthy (attempt $i)"
               HEALTHY=true
@@ -1967,11 +1962,9 @@ jobs:
           # reads 0.0.0, and admin analytics then cannot answer "N of M desktop
           # devices on <tag>" — the gap that made version adoption unreadable
           # (SHO-114). Rollout fails rather than deploying an unlabelled build.
-          if [ -n "${KOURIER_IP:-}" ]; then
-            REPORTED_VERSION=$(curl -sf --connect-timeout 5 --max-time 15 -H "Host: ${{ env.DOMAIN }}" "http://${KOURIER_IP}/api/version" 2>/dev/null | jq -r '.version // empty' || true)
-          else
-            REPORTED_VERSION=$(curl -sf --connect-timeout 5 --max-time 15 "https://${{ env.DOMAIN }}/api/version" 2>/dev/null | jq -r '.version // empty' || true)
-          fi
+          VERSION_FILE=$(mktemp)
+          .github/scripts/ingress-get.sh /api/version "$VERSION_FILE" >/dev/null
+          REPORTED_VERSION=$(jq -r '.version // empty' "$VERSION_FILE" 2>/dev/null || true)
           if [ -z "$REPORTED_VERSION" ] || [ "$REPORTED_VERSION" = "0.0.0" ]; then
             echo "::error::US api /api/version reports '${REPORTED_VERSION:-<none>}' — APP_VERSION never reached the api ksvc; nothing can say which release is latest"
             exit 1
@@ -1988,13 +1981,8 @@ jobs:
       # this gate makes an absence a red deploy instead of a quiet outage.
       - name: Verify publish buckets exist
         run: |
-          KOURIER_IP=$(kubectl get svc kourier -n kourier-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
           BODY_FILE=$(mktemp)
-          if [ -n "$KOURIER_IP" ]; then
-            curl -s --connect-timeout 5 --max-time 20 -H "Host: ${{ env.DOMAIN }}" "http://${KOURIER_IP}/api/health?storage=refresh" -o "$BODY_FILE" || true
-          else
-            curl -s --connect-timeout 5 --max-time 20 "https://${{ env.DOMAIN }}/api/health?storage=refresh" -o "$BODY_FILE" || true
-          fi
+          .github/scripts/ingress-get.sh "/api/health?storage=refresh" "$BODY_FILE" >/dev/null
           bash .github/scripts/verify-storage-health.sh US "$BODY_FILE"
 
       # (removed) Knative warm-pool health gate — vestigial under metal-only
@@ -3086,15 +3074,10 @@ jobs:
           done
 
           sleep 15
-          KOURIER_IP=$(kubectl get svc kourier -n kourier-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
-          if [ -z "$KOURIER_IP" ]; then
-            echo "::error::Kourier LoadBalancer IP not assigned; cannot reach EU ingress"
-            exit 1
-          fi
-          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 -H "Host: ${{ env.DOMAIN }}" "http://${KOURIER_IP}/api/health" 2>/dev/null) || STATUS="000"
+          STATUS=$(.github/scripts/ingress-get.sh /api/health)
           echo "EU health: HTTP $STATUS"
           if [ "$STATUS" != "200" ]; then
-            echo "::error::EU /api/health returned HTTP $STATUS (expected 200) via Kourier ${KOURIER_IP}"
+            echo "::error::EU /api/health returned HTTP $STATUS (expected 200) via Kourier"
             exit 1
           fi
 
@@ -3102,11 +3085,9 @@ jobs:
           # reads 0.0.0, and admin analytics then cannot answer "N of M desktop
           # devices on <tag>" — the gap that made version adoption unreadable
           # (SHO-114). Rollout fails rather than deploying an unlabelled build.
-          if [ -n "${KOURIER_IP:-}" ]; then
-            REPORTED_VERSION=$(curl -sf --connect-timeout 5 --max-time 15 -H "Host: ${{ env.DOMAIN }}" "http://${KOURIER_IP}/api/version" 2>/dev/null | jq -r '.version // empty' || true)
-          else
-            REPORTED_VERSION=$(curl -sf --connect-timeout 5 --max-time 15 "https://${{ env.DOMAIN }}/api/version" 2>/dev/null | jq -r '.version // empty' || true)
-          fi
+          VERSION_FILE=$(mktemp)
+          .github/scripts/ingress-get.sh /api/version "$VERSION_FILE" >/dev/null
+          REPORTED_VERSION=$(jq -r '.version // empty' "$VERSION_FILE" 2>/dev/null || true)
           if [ -z "$REPORTED_VERSION" ] || [ "$REPORTED_VERSION" = "0.0.0" ]; then
             echo "::error::EU api /api/version reports '${REPORTED_VERSION:-<none>}' — APP_VERSION never reached the api ksvc; nothing can say which release is latest"
             exit 1
@@ -3123,13 +3104,8 @@ jobs:
       # this gate makes an absence a red deploy instead of a quiet outage.
       - name: Verify publish buckets exist
         run: |
-          KOURIER_IP=$(kubectl get svc kourier -n kourier-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
-          if [ -z "$KOURIER_IP" ]; then
-            echo "::error::Kourier LoadBalancer IP not assigned; object storage cannot be verified"
-            exit 1
-          fi
           BODY_FILE=$(mktemp)
-          curl -s --connect-timeout 5 --max-time 20 -H "Host: ${{ env.DOMAIN }}" "http://${KOURIER_IP}/api/health?storage=refresh" -o "$BODY_FILE" || true
+          .github/scripts/ingress-get.sh "/api/health?storage=refresh" "$BODY_FILE" >/dev/null
           bash .github/scripts/verify-storage-health.sh EU "$BODY_FILE"
 
       # (removed) Knative warm-pool health gate — vestigial under metal-only
