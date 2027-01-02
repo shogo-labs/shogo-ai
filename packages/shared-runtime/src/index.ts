@@ -384,6 +384,7 @@ export {
 
 export {
   notifyProxyAuthFailure,
+  refreshExpiredProxyToken,
   startTokenRefreshLoop,
   type TokenRefreshHandle,
   type TokenRefreshOptions,

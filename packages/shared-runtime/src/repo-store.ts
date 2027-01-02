@@ -247,15 +247,25 @@ async function readRepoManifest(client: S3Client, cfg: RepoStoreConfig): Promise
   return parseRepoManifest(JSON.parse(Buffer.concat(chunks).toString('utf8')))
 }
 
-function run(cmd: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<void> {
+function run(
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) return reject(new Error(`${cmd} aborted: the caller went away`))
     const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] })
     let stderr = ''
     child.stderr?.on('data', (c) => { stderr += String(c) })
+    const onAbort = () => child.kill()
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
     child.on('error', reject)
-    child.on('close', (code) =>
-      code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`)),
-    )
+    child.on('close', (code) => {
+      opts.signal?.removeEventListener('abort', onAbort)
+      if (code === 0) resolve()
+      else if (opts.signal?.aborted) reject(new Error(`${cmd} aborted: the caller went away`))
+      else reject(new Error(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`))
+    })
   })
 }
 
@@ -809,7 +819,7 @@ export async function repoExistsInStore(cfg: RepoStoreConfig): Promise<boolean> 
 export async function packRepoArchive(
   workspaceDir: string,
   destPath: string,
-  opts: { excludeLfsObjects?: boolean } = {},
+  opts: { excludeLfsObjects?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ bytes: number } | null> {
   if (!existsSync(join(workspaceDir, '.git'))) return null
   // `--exclude` must precede the `.git` operand. Paths are matched as they
@@ -817,7 +827,7 @@ export async function packRepoArchive(
   const tarArgs = ['-czf', destPath, '-C', workspaceDir]
   if (opts.excludeLfsObjects) tarArgs.push('--exclude=.git/lfs/objects')
   tarArgs.push('.git')
-  await run('tar', tarArgs)
+  await run('tar', tarArgs, { signal: opts.signal })
   return { bytes: statSync(destPath).size }
 }
 

@@ -3851,7 +3851,9 @@ app.post('/pool/export-repo', async (c) => {
       excludeLfsObjects = push?.state === 'done'
     }
     const packed = await packIntoSpool('export-repo', () =>
-      packRepoArchive(destinationDir, tmp, { excludeLfsObjects }),
+      // The host stops waiting at its deadline; a copy nobody will read must
+      // stop too, or one piles up per sweep until the drive is full.
+      packRepoArchive(destinationDir, tmp, { excludeLfsObjects, signal: c.req.raw.signal }),
       // The partial tarball is the ENOSPC casualty: retrying into it re-fails.
       async () => {
         try {

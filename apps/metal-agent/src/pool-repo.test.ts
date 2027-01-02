@@ -869,25 +869,23 @@ describe('pool host-mediated repo persist', () => {
       expect(a.workspaceOrigin).toBe('backup')
     })
 
-    test('stays template-origin when the repo hydrate fails', async () => {
+    test('a failed repo hydrate fails the open instead of serving the template', async () => {
       const { pool, run } = assignWorkspace({ url: 'https://store/ws/repo.git.tar.gz', bytes: 10, etag: '"ws-r1"' })
       ;(pool as any).prepareRepoStage = async () => {
         throw new Error('The operation timed out.')
       }
-      const a = await run
-      expect(a.repoUntrustedReason).toBeDefined()
-      expect(a.workspaceOrigin).toBe('template')
+      await expect(run).rejects.toThrow('The operation timed out.')
+      expect(pool.getAssigned('ws:proj:p1')).toBeUndefined()
     })
 
-    test('members restored from backup make it backup-origin even when the repo hydrate fails', async () => {
+    test('restored members do not excuse a failed repo hydrate: the root files are only in the repo', async () => {
       const { pool, run } = assignWorkspace({ url: 'https://store/ws/repo.git.tar.gz', bytes: 10, etag: '"ws-r1"' })
       ;(pool as any).sourceRef = async () => ({ url: 'https://store/p1/project-src.tar.gz', bytes: 10, etag: '"p1-src"' })
       ;(pool as any).prepareRepoStage = async () => {
         throw new Error('/pool/repo-hydrated failed (500)')
       }
-      const a = await run
-      expect(a.repoUntrustedReason).toBeDefined()
-      expect(a.workspaceOrigin).toBe('backup')
+      await expect(run).rejects.toThrow('/pool/repo-hydrated failed (500)')
+      expect(pool.getAssigned('ws:proj:p1')).toBeUndefined()
     })
 
     test('stays create-only when no durable repo exists yet', async () => {

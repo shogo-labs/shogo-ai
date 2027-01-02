@@ -20,7 +20,7 @@ import { fetchComposioToolSchemas, type ComposioToolSchema } from './composio-au
 import { smartTruncateJson } from './response-transforms'
 import { currentCredentialScope } from './credential-scope'
 import { composioToolOp } from './integration-credentials'
-import { isZernioSocialToolkit } from '@shogo/shared-runtime'
+import { isZernioSocialToolkit, refreshExpiredProxyToken } from '@shogo/shared-runtime'
 
 /**
  * Whether Composio OAuth connections are scoped to the workspace
@@ -251,6 +251,8 @@ function getAuthConfigs(): ComposioAuthConfigs {
 // ---------------------------------------------------------------------------
 
 let composioClient: Composio | null = null
+/** Credentials `composioClient` was built with; a change means it must be rebuilt. */
+let composioClientCredentials: string | null = null
 
 /**
  * Directories the SDK is allowed to read local files from during *automatic*
@@ -389,11 +391,21 @@ export async function normalizeFileUploadableArgs(
 }
 
 function getComposioClient(): Composio | null {
-  if (composioClient) return composioClient
-
   const apiKey = process.env.COMPOSIO_API_KEY
   const proxyUrl = process.env.TOOLS_PROXY_URL
   const proxyToken = process.env.AI_PROXY_TOKEN
+
+  // The SDK captures its key at construction, but AI_PROXY_TOKEN lives 7 days
+  // and is rotated in `process.env`. Reusing a client across a rotation makes
+  // every integration call 401 once the original token expires.
+  const credentials = apiKey
+    ? JSON.stringify(['direct', apiKey])
+    : proxyUrl && proxyToken
+      ? JSON.stringify(['proxy', proxyUrl, proxyToken])
+      : null
+  if (composioClient && (credentials === null || credentials === composioClientCredentials)) {
+    return composioClient
+  }
 
   // Resolve tools/execution against the latest toolkit version. Under SDK 0.6.x
   // (API v3) the default was the base pinned version `00000000_00`, which only
@@ -414,6 +426,7 @@ function getComposioClient(): Composio | null {
       dangerouslyAllowAutoUploadDownloadFiles: true,
       fileUploadDirs: getComposioFileUploadDirs(),
     })
+    composioClientCredentials = credentials
     console.log('[Composio] Client initialized (direct)')
     return composioClient
   }
@@ -426,6 +439,7 @@ function getComposioClient(): Composio | null {
       dangerouslyAllowAutoUploadDownloadFiles: true,
       fileUploadDirs: getComposioFileUploadDirs(),
     })
+    composioClientCredentials = credentials
     console.log('[Composio] Client initialized (via proxy)')
     return composioClient
   }
@@ -572,6 +586,8 @@ export function buildLegacyComposioUserId(userId: string, projectId: string): st
 
 // Distinguish failure classes so the agent reacts correctly instead of
 // retrying blindly or surfacing an opaque error:
+//   proxy_auth -> Shogo's own tools-proxy token was refused; the user's connection is fine
+//   rate_limit -> provider throttling -> wait, then retry
 //   auth       -> OAuth session expired/invalid -> reconnect
 //   permission -> connected but missing scope (e.g. YouTube 403) -> reconnect w/ scope
 //   notfound   -> resource id wrong OR slug not in catalog -> verify id / discover slug
@@ -609,7 +625,7 @@ const COMPOSIO_NOTCONNECTED_PATTERNS = [
   'connect your', 'connect the', 'initiate_connection',
 ]
 
-type ComposioErrorKind = 'auth' | 'permission' | 'notfound' | 'validation' | 'notconnected' | 'unstaged_file' | 'unknown'
+type ComposioErrorKind = 'proxy_auth' | 'rate_limit' | 'auth' | 'permission' | 'notfound' | 'validation' | 'notconnected' | 'unstaged_file' | 'unknown'
 
 /**
  * The Composio SDK (>=0.6) throws ComposioToolExecutionError on failure with a
@@ -655,8 +671,61 @@ interface ComposioErrorClass {
   hint?: string
 }
 
+const META_PERMISSION_HINT =
+  'The Meta connection works, but Meta refused this action for the connected identity. Do not ask the user to reconnect. Tell them which permission or asset access the error names so they can grant it in Meta Business settings. Do not repeat the call unchanged.'
+
+/**
+ * Meta's Graph API types nearly every failure as `OAuthException`, including a
+ * misspelled field name, so the type says nothing about the login. Only the
+ * numeric code does: https://developers.facebook.com/docs/graph-api/guides/error-handling
+ */
+function classifyMetaGraphError(raw: string): ComposioErrorClass | null {
+  if (!/oauthexception/i.test(raw)) return null
+  const match = raw.match(/\\?"code\\?"\s*:\s*(\d+)/) ?? raw.match(/\(#(\d+)\)/)
+  if (!match) return null
+  const code = Number(match[1])
+  if (code === 190 || code === 102) {
+    return {
+      kind: 'auth',
+      authExpired: true,
+      needsReconnect: true,
+      hint: 'Meta no longer accepts this access token. Ask the user to reconnect the integration, then retry.',
+    }
+  }
+  if (code === 3 || code === 10 || (code >= 200 && code <= 299) || (code === 100 && /missing permission/i.test(raw))) {
+    return { kind: 'permission', needsScope: true, hint: META_PERMISSION_HINT }
+  }
+  if (code === 4 || code === 17 || code === 32 || code === 613 || (code >= 80000 && code <= 80014)) {
+    return {
+      kind: 'rate_limit',
+      hint: 'Meta is rate limiting this account. Wait before retrying. The connection is fine; do not ask the user to reconnect.',
+    }
+  }
+  if (code === 100) {
+    return {
+      kind: 'validation',
+      needsArgFix: true,
+      hint: 'Meta rejected an argument, field or object id. Fix the one named in the error and retry. The connection is fine; do not ask the user to reconnect.',
+    }
+  }
+  return {
+    kind: 'unknown',
+    hint: 'Meta returned an error that is not about the login. Do not ask the user to reconnect because of it.',
+  }
+}
+
 export function classifyComposioError(raw: string): ComposioErrorClass {
   const l = (raw || '').toLowerCase()
+  // Our tools proxy refusing the runtime's own token. Checked first because the
+  // text also reads as an expired login, and reconnecting cannot fix it.
+  if (l.includes('proxy token')) {
+    return {
+      kind: 'proxy_auth',
+      hint: "Shogo's internal integration token was refused. The user's connection is not the problem: do not ask them to reconnect. Retry shortly; if it keeps failing, report it as a Shogo problem.",
+    }
+  }
+  const meta = classifyMetaGraphError(raw || '')
+  if (meta) return meta
   // Bare numeric patterns (HTTP codes) must match on word boundaries — otherwise
   // '401' spuriously matches inside an error code like 2401. Verified: a live
   // Tool_ToolNotFound 404 payload carries "code":2401 and was misclassified auth.
@@ -866,7 +935,7 @@ function createProxyTool(schema: ComposioToolSchema, toolkitSlug: string): Agent
       op: composioToolOp(schema.slug, schema.tags),
     },
     execute: async (_toolCallId: string, params: unknown) => {
-      const client = getComposioClient()
+      let client = getComposioClient()
       const entityId = currentCredentialScope()?.composioEntityId ?? storedComposioUserId
       if (!client || !entityId) {
         return textResult({ error: 'Composio not initialized. Call connect first.' })
@@ -893,7 +962,7 @@ function createProxyTool(schema: ComposioToolSchema, toolkitSlug: string): Agent
       const attempt = async (): Promise<Attempt> => {
         try {
           const t0 = performance.now()
-          const result = await client.tools.execute(schema.slug, {
+          const result = await client!.tools.execute(schema.slug, {
             userId: entityId,
             arguments: args,
             dangerouslySkipVersionCheck: true,
@@ -920,6 +989,16 @@ function createProxyTool(schema: ComposioToolSchema, toolkitSlug: string): Agent
       // notfound (phantom catalog tools, agent-invented slugs) just fails the
       // second time too and falls through to the classified self-correct hint.
       let res = await attempt()
+      // A runtime that slept past the token's expiry still holds the dead one;
+      // rotate and retry instead of failing until the next scheduled refresh.
+      if (!res.ok && res.kind === 'proxy_auth') {
+        await refreshExpiredProxyToken()
+        const rebuilt = getComposioClient()
+        if (rebuilt && rebuilt !== client) {
+          client = rebuilt
+          res = await attempt()
+        }
+      }
       if (!res.ok && res.kind === 'notfound') {
         const rawDelay = process.env.COMPOSIO_NOTFOUND_RETRY_DELAY_MS
         const delayMs = rawDelay != null && rawDelay !== '' && Number.isFinite(Number(rawDelay))
