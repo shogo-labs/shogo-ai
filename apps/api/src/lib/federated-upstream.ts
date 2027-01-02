@@ -309,7 +309,7 @@ const HEADER_PREFIX_ALLOWLIST = ['x-shogo-']
  * (SHO-654); handing it to the cloud would let anything that can read one
  * desktop's traffic replay it against that machine.
  */
-const HEADER_DENYLIST = new Set([TUNNEL_SECRET_HEADER])
+const HEADER_DENYLIST = new Set([TUNNEL_SECRET_HEADER, 'x-shogo-origin-auth'])
 
 function isAllowedHeader(name: string): boolean {
   const lower = name.toLowerCase()

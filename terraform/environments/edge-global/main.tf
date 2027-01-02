@@ -49,6 +49,38 @@ provider "cloudflare" {
   api_token = var.cloudflare_api_token
 }
 
+locals {
+  # SHO-757 — the Studio/API hosts the /api/admin* WAF block applies to (prod and
+  # staging; `learn.shogo.ai`-style reserved hostnames serve a customer project's
+  # own /api/*, so they are deliberately not in this set).
+  admin_block_hosts = [
+    "studio.shogo.ai",
+    "api.shogo.ai",
+    "eu.studio.shogo.ai",
+    "tunnel.shogo.ai",
+    "eu.tunnel.shogo.ai",
+    "studio.staging.shogo.ai",
+    "api-staging.shogo.ai",
+    "tunnel.staging.shogo.ai",
+  ]
+
+  # The rule only exists once there is both a mode and an allow-list to allow.
+  admin_block_enabled = var.admin_block_mode != "off" && length(var.admin_allowed_ips) > 0
+  admin_block_action  = var.admin_block_mode == "log" ? "log" : "block"
+
+  # Cloudflare normalizes the incoming URL by default (percent-decodes
+  # unreserved bytes, removes dot segments, merges `//`, turns `\` into `/`), so
+  # `http.request.uri.path` already resolves every one of those forms — the
+  # lower() makes the match case-insensitive. The raw-path clauses are the
+  # belt-and-braces copy for a zone whose normalization setting is off, and
+  # cover `%2f` (a reserved byte normalization leaves encoded).
+  admin_block_expression = join(" and ", [
+    "(http.host in {${join(" ", [for h in local.admin_block_hosts : "\"${h}\""])}})",
+    "(starts_with(lower(http.request.uri.path), \"/api/admin\") or (starts_with(lower(raw.http.request.uri.path), \"/api/\") and contains(lower(raw.http.request.uri.path), \"admin\")) or contains(lower(raw.http.request.uri.path), \"%2fadmin\") or contains(lower(raw.http.request.uri.path), \"%61dmin\"))",
+    "not ip.src in {${join(" ", var.admin_allowed_ips)}}",
+  ])
+}
+
 module "install_shogo_ai" {
   source = "../../modules/install-shogo-ai"
 
@@ -159,6 +191,26 @@ resource "cloudflare_ruleset" "worker_m2m_bot_skip" {
   kind        = "zone"
   phase       = "http_request_firewall_custom"
 
+  # SHO-757 — /api/admin* is only reachable from the allow-listed IPs. First in
+  # evaluation order, and absent altogether until both a mode and an allow-list
+  # are configured (`admin_block_mode` / `admin_allowed_ips`): an empty list must
+  # never block every admin request, and a zone without the Enterprise `log`
+  # action can go straight to `block`. See docs/runbooks/terraform.md.
+  dynamic "rules" {
+    for_each = local.admin_block_enabled ? [1] : []
+    content {
+      ref         = "block_admin_from_unlisted_ips"
+      description = "Block /api/admin* on Studio/API hosts from IPs outside the admin allow-list (SHO-757)"
+      expression  = local.admin_block_expression
+      action      = local.admin_block_action
+      enabled     = true
+
+      logging {
+        enabled = true
+      }
+    }
+  }
+
   # Retired preview host scheme, dropped at the edge (SHO-173).
   #
   # Previews are served from `{projectId}.preview.shogo.ai` by the preview_router
@@ -187,7 +239,7 @@ resource "cloudflare_ruleset" "worker_m2m_bot_skip" {
   rules {
     ref         = "skip_bot_mitigation_m2m_api"
     description = "Skip SBFM + managed WAF + BIC/UA/security-level challenges for shogo_sk_-authenticated API paths"
-    expression  = "(http.host in {\"studio.shogo.ai\" \"api.shogo.ai\" \"tunnel.shogo.ai\" \"eu.tunnel.shogo.ai\"}) and (starts_with(http.request.uri.path, \"/api/instances/\") or http.request.uri.path eq \"/api/api-keys/validate\" or http.request.uri.path eq \"/api/api-keys/heartbeat\" or starts_with(http.request.uri.path, \"/api/cli/login/\") or starts_with(http.request.uri.path, \"/api/ai/\") or starts_with(http.request.uri.path, \"/api/v1/\") or starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/tools/\"))"
+    expression  = "(http.host in {\"studio.shogo.ai\" \"api.shogo.ai\" \"eu.studio.shogo.ai\" \"tunnel.shogo.ai\" \"eu.tunnel.shogo.ai\"}) and (starts_with(http.request.uri.path, \"/api/instances/\") or http.request.uri.path eq \"/api/api-keys/validate\" or http.request.uri.path eq \"/api/api-keys/heartbeat\" or starts_with(http.request.uri.path, \"/api/cli/login/\") or starts_with(http.request.uri.path, \"/api/ai/\") or starts_with(http.request.uri.path, \"/api/v1/\") or starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/tools/\") or starts_with(http.request.uri.path, \"/api/internal/metal/\"))"
     action      = "skip"
     enabled     = true
 
@@ -198,6 +250,49 @@ resource "cloudflare_ruleset" "worker_m2m_bot_skip" {
 
     logging {
       enabled = true
+    }
+  }
+}
+
+# =============================================================================
+# Cloudflare-only origin auth — stamp `x-shogo-origin-auth` (SHO-757)
+# =============================================================================
+# The load balancers accept web traffic only from Cloudflare ranges, but those
+# ranges are shared: anyone can put their own zone in front of our origin IP
+# with our `Host` header and reach the origin with our WAF, bot rules and rate
+# limits out of the picture. Every request through our zone therefore carries a
+# secret header the Studio/API origin requires (`SHOGO_ORIGIN_AUTH_SECRET`,
+# checked in apps/api/src/lib/origin-auth.ts and apps/mobile/nginx.conf).
+#
+# `operation = "set"` overwrites any client-supplied value, so a request cannot
+# forge the header or keep a value of its own. Deliberately a different header
+# and secret from `x-shogo-edge-auth` / `edge_proxy_secret`: that one proves a
+# request came through the preview/published-app Worker and unlocks the user-app
+# proxy paths on a Studio host.
+#
+# Only created once the secret exists — an empty value would stamp an empty
+# header and prove nothing.
+resource "cloudflare_ruleset" "origin_auth_header" {
+  count = var.origin_auth_secret != null && var.origin_auth_secret != "" ? 1 : 0
+
+  zone_id = var.cloudflare_zone_id
+  name    = "Studio/API origin auth header (SHO-757)"
+  kind    = "zone"
+  phase   = "http_request_late_transform"
+
+  rules {
+    ref         = "stamp_origin_auth_header"
+    description = "Stamp x-shogo-origin-auth on every request through the zone (overwrites any client value)"
+    expression  = "true"
+    action      = "rewrite"
+    enabled     = true
+
+    action_parameters {
+      headers {
+        name      = "x-shogo-origin-auth"
+        operation = "set"
+        value     = var.origin_auth_secret
+      }
     }
   }
 }

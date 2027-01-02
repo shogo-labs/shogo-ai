@@ -26,7 +26,7 @@ mock.module('../region', () => ({
   HOST_HEADER_FOR_PEERS: 'studio.shogo.ai',
 }))
 
-const { proxyToPeer } = await import('../region-peer-proxy')
+const { proxyToPeer, callPeerInternal } = await import('../region-peer-proxy')
 
 function makeCtx(opts: { method?: string; path?: string; body?: string; headers?: Record<string, string> }) {
   const url = `https://studio.shogo.ai${opts.path ?? '/api/admin/warm-pool'}`
@@ -96,6 +96,60 @@ describe('proxyToPeer', () => {
     // Host/Origin are spoofed to the shared public hostname for every hop.
     expect(calls[0].init.headers.get('Host')).toBe('studio.shogo.ai')
     expect(calls[0].init.headers.get('x-shogo-home-region-proxy')).toBe('1')
+  })
+
+  test('stamps the origin-auth header on the direct-IP peer hop (SHO-757)', async () => {
+    const { fn, calls } = abortAwareFetch(5, () => new Response('ok'))
+    global.fetch = fn as any
+
+    const previous = process.env.SHOGO_ORIGIN_AUTH_SECRET
+    process.env.SHOGO_ORIGIN_AUTH_SECRET = 'origin-auth-test-secret'
+    try {
+      await proxyToPeer(makeCtx({ path: '/api/admin/warm-pool' }), 'eu-frankfurt-1')
+      expect(calls[0].init.headers.get('x-shogo-origin-auth')).toBe('origin-auth-test-secret')
+      // A client cannot dictate the value: the proxy overwrites it from env.
+      await proxyToPeer(
+        makeCtx({ path: '/api/admin/warm-pool', headers: { 'x-shogo-origin-auth': 'client-supplied' } }),
+        'eu-frankfurt-1',
+      )
+      expect(calls[1].init.headers.get('x-shogo-origin-auth')).toBe('origin-auth-test-secret')
+    } finally {
+      if (previous === undefined) delete process.env.SHOGO_ORIGIN_AUTH_SECRET
+      else process.env.SHOGO_ORIGIN_AUTH_SECRET = previous
+    }
+  })
+
+  test('sends no origin-auth header while the secret is unset', async () => {
+    const { fn, calls } = abortAwareFetch(5, () => new Response('ok'))
+    global.fetch = fn as any
+    const previous = process.env.SHOGO_ORIGIN_AUTH_SECRET
+    delete process.env.SHOGO_ORIGIN_AUTH_SECRET
+    try {
+      await proxyToPeer(makeCtx({ path: '/api/admin/warm-pool' }), 'eu-frankfurt-1')
+      expect(calls[0].init.headers.get('x-shogo-origin-auth')).toBeNull()
+    } finally {
+      if (previous !== undefined) process.env.SHOGO_ORIGIN_AUTH_SECRET = previous
+    }
+  })
+
+  test('callPeerInternal stamps the origin-auth header on its JSON RPC hop (SHO-757)', async () => {
+    const { fn, calls } = abortAwareFetch(5, () =>
+      new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+    global.fetch = fn as any
+    const previous = process.env.SHOGO_ORIGIN_AUTH_SECRET
+    process.env.SHOGO_ORIGIN_AUTH_SECRET = 'origin-auth-test-secret'
+    try {
+      const res = await callPeerInternal('eu-frankfurt-1', '/api/internal/billing/provision', { a: 1 })
+      expect(res.ok).toBe(true)
+      // It spoofs the public Studio host (so the peer's ingress routes it), which
+      // is exactly why the peer's origin gate would refuse it without the header.
+      expect(calls[0].init.headers.Host).toBe('studio.shogo.ai')
+      expect(calls[0].init.headers['x-shogo-origin-auth']).toBe('origin-auth-test-secret')
+    } finally {
+      if (previous === undefined) delete process.env.SHOGO_ORIGIN_AUTH_SECRET
+      else process.env.SHOGO_ORIGIN_AUTH_SECRET = previous
+    }
   })
 
   test("forwards the client's own host as x-original-host (URLs the peer builds stay on it)", async () => {

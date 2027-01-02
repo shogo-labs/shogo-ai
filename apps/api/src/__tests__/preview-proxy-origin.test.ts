@@ -201,6 +201,27 @@ describe('user-app proxies only answer for the edge Worker', () => {
     })
   })
 
+  test('the zone origin-auth header is NOT the Worker proof — a Studio-host proxy path with only it is still refused (SHO-757)', async () => {
+    const previous = process.env.SHOGO_ORIGIN_AUTH_SECRET
+    process.env.SHOGO_ORIGIN_AUTH_SECRET = 'origin-auth-test-secret'
+    try {
+      await withEdgeSecret(EDGE_SECRET, async () => {
+        const app = buildGatedApp()
+        for (const path of PROXY_PATHS) {
+          const res = await get(app, path, {
+            host: 'studio.shogo.ai',
+            'x-shogo-origin-auth': 'origin-auth-test-secret',
+          })
+          expect(res.status).toBe(404)
+          expect(await res.text()).toBe('404 Not Found')
+        }
+      })
+    } finally {
+      if (previous === undefined) delete process.env.SHOGO_ORIGIN_AUTH_SECRET
+      else process.env.SHOGO_ORIGIN_AUTH_SECRET = previous
+    }
+  })
+
   test('a non-Studio host (local desktop mode) is served rather than refused', async () => {
     await withEdgeSecret(EDGE_SECRET, async () => {
       const app = buildGatedApp()

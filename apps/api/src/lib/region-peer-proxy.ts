@@ -14,6 +14,7 @@
  */
 
 import type { Context } from 'hono'
+import { ORIGIN_AUTH_HEADER } from './origin-auth'
 import { getPeer, HOST_HEADER_FOR_PEERS } from './region'
 
 /**
@@ -153,6 +154,10 @@ export async function proxyToPeer(
   headers.set('Host', HOST_HEADER_FOR_PEERS)
   headers.set('Origin', `https://${HOST_HEADER_FOR_PEERS}`)
   headers.set(HOME_REGION_PROXY_HEADER, '1')
+  // Peers are reached on their direct origin IP, not through our Cloudflare
+  // zone, so the origin-auth header has to be stamped here (SHO-757).
+  const originAuthSecret = process.env.SHOGO_ORIGIN_AUTH_SECRET
+  if (originAuthSecret) headers.set(ORIGIN_AUTH_HEADER, originAuthSecret)
 
   const method = c.req.method
   const hasBody = method !== 'GET' && method !== 'HEAD'
@@ -280,6 +285,9 @@ export async function callPeerInternal<T = unknown>(
   }
   const secret = process.env.SHOGO_INTERNAL_SECRET
   if (secret) headers['x-shogo-internal-secret'] = secret
+  // Direct origin IP, not through our Cloudflare zone (SHO-757).
+  const originAuthSecret = process.env.SHOGO_ORIGIN_AUTH_SECRET
+  if (originAuthSecret) headers[ORIGIN_AUTH_HEADER] = originAuthSecret
 
   // Bound connect + time-to-first-byte the same way proxyToPeer does (see
   // CONNECT_TIMEOUT_MS) — this call always sends a small, fully-buffered JSON

@@ -298,6 +298,8 @@ import {
   isPublishedApiProxyPath,
   isTokenGatedThumbnailPath,
   isUserAppProxyPath,
+  originAuthGate,
+  rejectEncodedAdminPath,
 } from './middleware/api-auth-gate'
 import { homeRegionWriteProxy } from './middleware/home-region-router'
 import { tracingMiddleware } from './middleware/tracing'
@@ -956,6 +958,15 @@ app.use('/api/*', async (c, next) => {
   }
   return csrfMiddleware(c, next)
 })
+
+// Cloudflare-only origin gate (SHO-757): a Studio/API request that did not come
+// through our zone carries no `x-shogo-origin-auth`. Ahead of the rate limiters
+// so a request from someone else's zone is refused without spending a bucket.
+app.use('/api/*', originAuthGate)
+// An admin path that only matched after percent-decoding (`%61dmin`) is refused
+// before the admin routers ever see it (SHO-757).
+app.use('/api/admin', rejectEncodedAdminPath)
+app.use('/api/admin/*', rejectEncodedAdminPath)
 
 // Rate limiting — applied per-route group for different thresholds.
 // Defaults can be overridden via RATE_LIMIT_*_MAX and RATE_LIMIT_*_WINDOW_MS env vars.

@@ -49,3 +49,33 @@ variable "edge_proxy_secret" {
   default     = null
   sensitive   = true
 }
+
+variable "origin_auth_secret" {
+  description = "Shared secret our Cloudflare zone stamps on every request as `x-shogo-origin-auth` (SHO-757); the API and Studio nginx require it on Studio/API hosts, reading the same value as SHOGO_ORIGIN_AUTH_SECRET. Empty/absent creates no transform rule and enforces nothing. Use hex/base64 without quotes, `$` or whitespace — it is rendered into the Studio nginx config."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "admin_allowed_ips" {
+  description = "IPs/CIDRs allowed to reach /api/admin* on the Studio/API hosts (SHO-757). Empty keeps the WAF block rule out of the ruleset entirely. Sensitive so the values never appear in plan output on this public repo."
+  type        = list(string)
+  default     = []
+  sensitive   = true
+
+  validation {
+    condition     = alltrue([for ip in var.admin_allowed_ips : can(regex("^[0-9a-fA-F:.]+(/[0-9]{1,3})?$", ip))])
+    error_message = "admin_allowed_ips entries must be plain IP addresses or CIDRs (e.g. 203.0.113.7 or 203.0.113.0/24)."
+  }
+}
+
+variable "admin_block_mode" {
+  description = "What the /api/admin* WAF rule does for a non-allow-listed IP: `off` (no rule), `log` (Enterprise zones only — Cloudflare's custom-rule log action), or `block`. Needs admin_allowed_ips to be non-empty."
+  type        = string
+  default     = "off"
+
+  validation {
+    condition     = contains(["off", "log", "block"], var.admin_block_mode)
+    error_message = "admin_block_mode must be one of: off, log, block."
+  }
+}

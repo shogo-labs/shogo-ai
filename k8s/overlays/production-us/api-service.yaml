@@ -751,6 +751,20 @@ spec:
                   name: api-secrets
                   key: SHOGO_EDGE_PROXY_SECRET
                   optional: true
+            # Cloudflare-only origin auth (SHO-757). Our zone stamps
+            # `x-shogo-origin-auth` on every request it forwards (Terraform
+            # edge-global http_request_late_transform) and the API requires it
+            # on a Studio/API host. SHOGO_ORIGIN_AUTH_MODE is off|report|enforce;
+            # an unset secret also means off, so nothing is enforced until both
+            # sides are wired. Leave "off" until the transform rule is applied.
+            - name: SHOGO_ORIGIN_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: SHOGO_ORIGIN_AUTH_SECRET
+                  optional: true
+            - name: SHOGO_ORIGIN_AUTH_MODE
+              value: "off"
             # Signs the API's own server ("system") proxy tokens, apart from
             # BETTER_AUTH_SECRET. Rotating it revokes every server token at once.
             # Lives in its own secret (not api-secrets, which the deploy rebuilds).

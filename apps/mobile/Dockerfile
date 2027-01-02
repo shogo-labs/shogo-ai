@@ -166,4 +166,4 @@ COPY --chmod=0755 apps/mobile/docker/shogo-runtime-env.sh /usr/local/bin/shogo-r
 
 EXPOSE 80
 
-CMD ["/bin/sh", "-c", "shogo-runtime-env && envsubst '${API_UPSTREAM} ${API_HOST} ${DNS_RESOLVER}' < /etc/nginx/nginx.conf.template > /etc/nginx/conf.d/default.conf && nginx -g 'daemon off;'"]
+CMD ["/bin/sh", "-c", "shogo-runtime-env && envsubst '${API_UPSTREAM} ${API_HOST} ${DNS_RESOLVER} ${SHOGO_ORIGIN_AUTH_MODE} ${SHOGO_ORIGIN_AUTH_SECRET}' < /etc/nginx/nginx.conf.template > /etc/nginx/conf.d/default.conf && nginx -g 'daemon off;'"]
