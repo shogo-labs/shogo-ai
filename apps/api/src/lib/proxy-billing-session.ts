@@ -70,6 +70,26 @@
  * continuous canary: any future regression that fragments a turn again will
  * show up as `usageSource: 'stream-fallback'` rows in `agent_cost_metrics`
  * instead of silently undercounting again.
+ *
+ * ── Resolving the session by workspace, not only by project ─────────────────
+ *
+ * A call does not always carry the project its turn's session was opened on.
+ * A workspace runtime minted before any project was attached keeps sending the
+ * `'workspace'` sentinel token, a multi-project runtime sends whichever
+ * attached project's token a tool happened to use, and `tools-proxy` sends
+ * `ws_<workspaceId>` — while the turn's session is opened and closed on the
+ * turn's anchor project. Keying the lookup on the credential's project alone
+ * made those calls miss the session: they debited per call, and the close then
+ * billed the same tokens a second time from the stream's own usage, because
+ * the accumulator it read was empty (SHO-746). So every lookup tries the
+ * project keys first (unchanged, and one round-trip on the hot path), then the
+ * session the same workspace opened for the same chat session.
+ *
+ * The workspace hop always requires the chat session to match, so a call that
+ * carries no chat session id only ever finds a session opened without one —
+ * a direct SDK call is never folded into an unrelated turn. With the session
+ * found, `fallbackUsage` is never consulted for it (it only runs on a
+ * zero-token session), so the close bills the accumulated tokens exactly once.
  */
 
 import { getSharedRedis } from './tunnel-redis'
@@ -208,6 +228,25 @@ function redisModelsKey(key: string, kind: 'image' | 'video' | '3d' | 'music' = 
  * cluster-wide SCAN on the hot per-call path (every AI proxy request). */
 function redisIndexKey(projectId: string): string {
   return `billing-session-index:${projectId}`
+}
+
+/**
+ * Per-workspace index of open composite keys — the same idea as
+ * `redisIndexKey`, for a call that cannot name the project its turn's session
+ * was opened on (see the module docstring).
+ */
+function redisWorkspaceIndexKey(workspaceId: string): string {
+  return `billing-ws:${workspaceId}`
+}
+
+/**
+ * The project-keyed candidates for a call, in the order the pre-SHO-746 code
+ * tried them: the composite `(projectId, chatSessionId)` key, then the legacy
+ * projectId-only key.
+ */
+function projectSessionKeys(projectId: string | null, chatSessionId?: string | null): string[] {
+  if (!projectId) return []
+  return chatSessionId ? [sessionKey(projectId, chatSessionId), projectId] : [projectId]
 }
 
 function emptySession(projectId: string, chatSessionId: string | null, workspaceId: string, userId: string): BillingSession {
@@ -401,24 +440,65 @@ function hasSessionLocal(projectId: string, chatSessionId?: string | null): bool
   return sessions.has(sessionKey(projectId, chatSessionId))
 }
 
-function hasActiveSessionLocal(projectId: string, chatSessionId?: string | null): boolean {
-  if (lookupSessionLocal(projectId, chatSessionId)) return true
+function hasActiveSessionLocal(
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): boolean {
+  if (findSessionKeyLocal(projectId, chatSessionId)) return true
   for (const s of sessions.values()) {
-    if (s.projectId === projectId) return true
+    if (projectId && s.projectId === projectId) return true
+    // A sentinel-token / other-project-token call names no project the session
+    // was opened on, so "this workspace has a turn open" is all we can know.
+    if (workspaceId && s.workspaceId === workspaceId) return true
   }
   return false
 }
 
-function lookupSessionLocal(projectId: string, chatSessionId?: string | null): BillingSession | undefined {
-  if (chatSessionId) {
-    const composite = sessions.get(sessionKey(projectId, chatSessionId))
-    if (composite) return composite
+/**
+ * The key of the open session a call belongs to, or null — project keys first,
+ * then the session this workspace opened for the same chat session. See the
+ * module docstring for why the second hop exists.
+ */
+function findSessionKeyLocal(
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): string | null {
+  for (const key of projectSessionKeys(projectId, chatSessionId)) {
+    if (sessions.has(key)) return key
   }
-  return sessions.get(projectId)
+  if (!workspaceId) return null
+  return findWorkspaceSessionKeyLocal(workspaceId, chatSessionId)
+}
+
+/**
+ * The key of the session `workspaceId` has open for `chatSessionId`.
+ *
+ * Requires the chat session to match: with an id, only that turn's session is
+ * a candidate; without one, only a session that was itself opened without one.
+ * Folding a header-less call into whichever turn happens to be running would
+ * bill one turn's tokens to another.
+ */
+function findWorkspaceSessionKeyLocal(workspaceId: string, chatSessionId?: string | null): string | null {
+  for (const [key, s] of sessions) {
+    if (s.workspaceId !== workspaceId) continue
+    if ((s.chatSessionId ?? null) === (chatSessionId ?? null)) return key
+  }
+  return null
+}
+
+function lookupSessionLocal(
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): BillingSession | undefined {
+  const key = findSessionKeyLocal(projectId, chatSessionId, workspaceId)
+  return key ? sessions.get(key) : undefined
 }
 
 function accumulateUsageLocal(
-  projectId: string,
+  projectId: string | null,
   model: string,
   inputTokens: number,
   outputTokens: number,
@@ -427,8 +507,9 @@ function accumulateUsageLocal(
   reasoningTokens: number,
   chatSessionId?: string | null,
   requestedModel?: string | null,
+  workspaceId?: string | null,
 ): boolean {
-  const session = lookupSessionLocal(projectId, chatSessionId)
+  const session = lookupSessionLocal(projectId, chatSessionId, workspaceId)
   if (!session) return false
   session.inputTokens += inputTokens
   session.cachedInputTokens += cachedInputTokens
@@ -443,13 +524,14 @@ function accumulateUsageLocal(
 }
 
 function accumulateImageUsageLocal(
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): boolean {
-  const session = lookupSessionLocal(projectId, chatSessionId)
+  const session = lookupSessionLocal(projectId, chatSessionId, workspaceId)
   if (!session) return false
   session.imageRawUsd += rawUsd
   session.imageBilledUsd += billedUsd
@@ -460,14 +542,15 @@ function accumulateImageUsageLocal(
 }
 
 function accumulateVideoUsageLocal(
-  projectId: string,
+  projectId: string | null,
   model: string,
   seconds: number,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): boolean {
-  const session = lookupSessionLocal(projectId, chatSessionId)
+  const session = lookupSessionLocal(projectId, chatSessionId, workspaceId)
   if (!session) return false
   session.videoRawUsd += rawUsd
   session.videoBilledUsd += billedUsd
@@ -479,13 +562,14 @@ function accumulateVideoUsageLocal(
 }
 
 function accumulateMusicUsageLocal(
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): boolean {
-  const session = lookupSessionLocal(projectId, chatSessionId)
+  const session = lookupSessionLocal(projectId, chatSessionId, workspaceId)
   if (!session) return false
   session.musicRawUsd += rawUsd
   session.musicBilledUsd += billedUsd
@@ -496,13 +580,14 @@ function accumulateMusicUsageLocal(
 }
 
 function accumulate3dUsageLocal(
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): boolean {
-  const session = lookupSessionLocal(projectId, chatSessionId)
+  const session = lookupSessionLocal(projectId, chatSessionId, workspaceId)
   if (!session) return false
   session.threeDRawUsd += rawUsd
   session.threeDBilledUsd += billedUsd
@@ -528,26 +613,29 @@ function sessionBilledUsd(session: BillingSession): number {
     + session.musicBilledUsd
 }
 
-function getPendingBilledUsdLocal(projectId: string, chatSessionId?: string | null): number {
-  const session = lookupSessionLocal(projectId, chatSessionId)
+function getPendingBilledUsdLocal(
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): number {
+  const session = lookupSessionLocal(projectId, chatSessionId, workspaceId)
   return session ? sessionBilledUsd(session) : 0
 }
 
 async function getPendingBilledUsdRedis(
   r: NonNullable<ReturnType<typeof redisOrNull>>,
-  projectId: string,
+  projectId: string | null,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<number> {
-  const keys = chatSessionId
-    ? [sessionKey(projectId, chatSessionId), projectId]
-    : [projectId]
-  for (const key of keys) {
+  let session: BillingSession | null = null
+  await atSessionKeyRedis(r, projectId, chatSessionId, workspaceId, async (key) => {
     const hash = await r.hgetall(redisHashKey(key))
-    if (!hash || Object.keys(hash).length === 0) continue
-    const session = parseSessionHash(hash, { image: [], video: [], threeD: [], music: [] })
-    if (session) return sessionBilledUsd(session)
-  }
-  return 0
+    if (!hash || Object.keys(hash).length === 0) return false
+    session = parseSessionHash(hash, { image: [], video: [], threeD: [], music: [] })
+    return session !== null
+  })
+  return session ? sessionBilledUsd(session) : 0
 }
 
 function setQualitySignalsLocal(
@@ -598,18 +686,71 @@ async function hasSessionRedis(r: NonNullable<ReturnType<typeof redisOrNull>>, p
   return (await r.exists(key)) === 1
 }
 
-async function hasActiveSessionRedis(r: NonNullable<ReturnType<typeof redisOrNull>>, projectId: string, chatSessionId?: string | null): Promise<boolean> {
-  if (await hasSessionRedis(r, projectId, chatSessionId)) return true
-  // Fall back to the legacy projectId-only key, matching lookupSession's order.
-  if (chatSessionId && (await r.exists(redisHashKey(projectId))) === 1) return true
+async function hasActiveSessionRedis(
+  r: NonNullable<ReturnType<typeof redisOrNull>>,
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): Promise<boolean> {
+  for (const key of projectSessionKeys(projectId, chatSessionId)) {
+    if ((await r.exists(redisHashKey(key))) === 1) return true
+  }
   // Sentinel/header-less callers: any open session for this project at all.
-  const count = await r.scard(redisIndexKey(projectId))
-  return count > 0
+  if (projectId && (await r.scard(redisIndexKey(projectId))) > 0) return true
+  // …or any open session in this workspace, when the call names no project the
+  // turn's session could have been opened on.
+  if (workspaceId && (await r.scard(redisWorkspaceIndexKey(workspaceId))) > 0) return true
+  return false
+}
+
+/**
+ * The key of the session `workspaceId` has open for `chatSessionId`, from the
+ * per-workspace index. Mirrors `findWorkspaceSessionKeyLocal`, including the
+ * chat-session requirement (see there).
+ */
+async function findWorkspaceSessionKeyRedis(
+  r: NonNullable<ReturnType<typeof redisOrNull>>,
+  workspaceId: string,
+  chatSessionId?: string | null,
+): Promise<string | null> {
+  const keys = await r.smembers(redisWorkspaceIndexKey(workspaceId))
+  for (const key of keys) {
+    const hash = await r.hgetall(redisHashKey(key))
+    // A member whose hash already expired (or was popped without the index
+    // update landing) is not a session.
+    if (!hash || Object.keys(hash).length === 0) continue
+    if ((hash.chatSessionId || null) === (chatSessionId || null)) return key
+  }
+  return null
+}
+
+/**
+ * Run `attempt` against the project keys first — one round-trip on the hot
+ * path, exactly as before — and, only if all of them miss, against the session
+ * this workspace opened for the same chat session. `attempt` must be a no-op
+ * when the key holds no session (every Lua script here is guarded by `EXISTS`,
+ * and the readers check the hash).
+ */
+async function atSessionKeyRedis(
+  r: NonNullable<ReturnType<typeof redisOrNull>>,
+  projectId: string | null,
+  chatSessionId: string | null | undefined,
+  workspaceId: string | null | undefined,
+  attempt: (key: string) => Promise<boolean>,
+): Promise<boolean> {
+  const projectKeys = projectSessionKeys(projectId, chatSessionId)
+  for (const key of projectKeys) {
+    if (await attempt(key)) return true
+  }
+  if (!workspaceId) return false
+  const workspaceKey = await findWorkspaceSessionKeyRedis(r, workspaceId, chatSessionId)
+  if (!workspaceKey || projectKeys.includes(workspaceKey)) return false
+  return attempt(workspaceKey)
 }
 
 async function accumulateUsageRedis(
   r: NonNullable<ReturnType<typeof redisOrNull>>,
-  projectId: string,
+  projectId: string | null,
   model: string,
   inputTokens: number,
   outputTokens: number,
@@ -618,104 +759,84 @@ async function accumulateUsageRedis(
   reasoningTokens: number,
   chatSessionId?: string | null,
   requestedModel?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
-  const composite = chatSessionId ? redisHashKey(sessionKey(projectId, chatSessionId)) : null
-  const legacy = redisHashKey(projectId)
   const now = Date.now()
-  for (const key of composite ? [composite, legacy] : [legacy]) {
-    const result = await r.eval(
-      ACCUMULATE_SCRIPT, 1, key,
+  return atSessionKeyRedis(r, projectId, chatSessionId, workspaceId, async (key) =>
+    (await r.eval(
+      ACCUMULATE_SCRIPT, 1, redisHashKey(key),
       model, String(inputTokens), String(outputTokens), String(cachedInputTokens), String(cacheWriteTokens),
       String(reasoningTokens), String(now), String(REDIS_TTL_MS), requestedModel ?? '',
-    )
-    if (result === 1) return true
-  }
-  return false
+    )) === 1)
 }
 
 async function accumulateImageUsageRedis(
   r: NonNullable<ReturnType<typeof redisOrNull>>,
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
-  const composite = chatSessionId ? sessionKey(projectId, chatSessionId) : null
-  const legacy = projectId
   const now = Date.now()
-  for (const key of composite ? [composite, legacy] : [legacy]) {
-    const result = await r.eval(
+  return atSessionKeyRedis(r, projectId, chatSessionId, workspaceId, async (key) =>
+    (await r.eval(
       ACCUMULATE_IMAGE_SCRIPT, 2, redisHashKey(key), redisModelsKey(key),
       String(rawUsd), String(billedUsd), model, String(now), String(REDIS_TTL_MS),
-    )
-    if (result === 1) return true
-  }
-  return false
+    )) === 1)
 }
 
 async function accumulateVideoUsageRedis(
   r: NonNullable<ReturnType<typeof redisOrNull>>,
-  projectId: string,
+  projectId: string | null,
   model: string,
   seconds: number,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
-  const composite = chatSessionId ? sessionKey(projectId, chatSessionId) : null
-  const legacy = projectId
   const now = Date.now()
-  for (const key of composite ? [composite, legacy] : [legacy]) {
-    const result = await r.eval(
+  return atSessionKeyRedis(r, projectId, chatSessionId, workspaceId, async (key) =>
+    (await r.eval(
       ACCUMULATE_VIDEO_SCRIPT, 2, redisHashKey(key), redisModelsKey(key, 'video'),
       String(rawUsd), String(billedUsd), String(seconds), model ?? '', String(now), String(REDIS_TTL_MS),
-    )
-    if (result === 1) return true
-  }
-  return false
+    )) === 1)
 }
 
 async function accumulate3dUsageRedis(
   r: NonNullable<ReturnType<typeof redisOrNull>>,
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
-  const composite = chatSessionId ? sessionKey(projectId, chatSessionId) : null
-  const legacy = projectId
   const now = Date.now()
-  for (const key of composite ? [composite, legacy] : [legacy]) {
-    const result = await r.eval(
+  return atSessionKeyRedis(r, projectId, chatSessionId, workspaceId, async (key) =>
+    (await r.eval(
       ACCUMULATE_3D_SCRIPT, 2, redisHashKey(key), redisModelsKey(key, '3d'),
       String(rawUsd), String(billedUsd), model ?? '', String(now), String(REDIS_TTL_MS),
-    )
-    if (result === 1) return true
-  }
-  return false
+    )) === 1)
 }
 
 async function accumulateMusicUsageRedis(
   r: NonNullable<ReturnType<typeof redisOrNull>>,
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
-  const composite = chatSessionId ? sessionKey(projectId, chatSessionId) : null
-  const legacy = projectId
   const now = Date.now()
-  for (const key of composite ? [composite, legacy] : [legacy]) {
-    const result = await r.eval(
+  return atSessionKeyRedis(r, projectId, chatSessionId, workspaceId, async (key) =>
+    (await r.eval(
       ACCUMULATE_MUSIC_SCRIPT, 2, redisHashKey(key), redisModelsKey(key, 'music'),
       String(rawUsd), String(billedUsd), model ?? '', String(now), String(REDIS_TTL_MS),
-    )
-    if (result === 1) return true
-  }
-  return false
+    )) === 1)
 }
 
 async function setQualitySignalsRedis(
@@ -784,6 +905,8 @@ async function openSessionRedis(
     .pexpire(redisHashKey(key), REDIS_TTL_MS)
     .sadd(redisIndexKey(projectId), key)
     .pexpire(redisIndexKey(projectId), REDIS_TTL_MS)
+    .sadd(redisWorkspaceIndexKey(workspaceId), key)
+    .pexpire(redisWorkspaceIndexKey(workspaceId), REDIS_TTL_MS)
     .exec()
 }
 
@@ -810,12 +933,20 @@ async function popSessionRedisAtKey(
   const [, videoRes] = results[2] as [Error | null, string[]]
   const [, threeDRes] = results[3] as [Error | null, string[]]
   const [, musicRes] = results[4] as [Error | null, string[]]
-  return parseSessionHash(hashRes, {
+  const session = parseSessionHash(hashRes, {
     image: imageRes || [],
     video: videoRes || [],
     threeD: threeDRes || [],
     music: musicRes || [],
   })
+  // The workspace index cannot be cleared inside the MULTI above (its member is
+  // the workspace the hash names, which is only known after reading it). The
+  // index is validated against the hash on every read and expires on its own,
+  // so a best-effort srem is enough.
+  if (session?.workspaceId) {
+    await r.srem(redisWorkspaceIndexKey(session.workspaceId), key).catch(() => {})
+  }
+  return session
 }
 
 async function popSessionRedis(
@@ -935,24 +1066,32 @@ export async function hasSession(projectId: string, chatSessionId?: string | nul
  * open, the turn already passed the start gate, so we let it finish.
  *
  * Resolution order:
- *   1. `lookupSession` (composite `(projectId, chatSessionId)` key, then the
- *      legacy projectId-only fallback).
+ *   1. The project keys (composite `(projectId, chatSessionId)`, then the
+ *      legacy projectId-only key).
  *   2. Any open session belonging to `projectId` (Redis: an index Set kept
  *      for O(1) lookup; local: a scan). Covers header-less/sentinel callers
  *      where the runtime dropped the `x-chat-session-id` header (gateway
  *      `isRealChatSession === false`), so the keyed lookups miss even though
  *      a turn is genuinely in flight.
+ *   3. Any open session belonging to `workspaceId` — a call whose token names
+ *      no project (`'workspace'` / `ws_<id>` / another attached project's
+ *      token) still runs inside the workspace's turn, and would otherwise be
+ *      cut by the mid-turn 402 the moment the window ran out (SHO-746).
  */
-export async function hasActiveSession(projectId: string, chatSessionId?: string | null): Promise<boolean> {
+export async function hasActiveSession(
+  projectId: string | null,
+  chatSessionId?: string | null,
+  workspaceId?: string | null,
+): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(hasActiveSessionRedis(r, projectId, chatSessionId))
+      return await withRedisTimeout(hasActiveSessionRedis(r, projectId, chatSessionId, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis hasActiveSession failed, checking local map:`, (err as Error).message)
     }
   }
-  return hasActiveSessionLocal(projectId, chatSessionId)
+  return hasActiveSessionLocal(projectId, chatSessionId, workspaceId)
 }
 
 /**
@@ -963,10 +1102,13 @@ export async function hasActiveSession(projectId: string, chatSessionId?: string
  * Looks up the session via the composite `(projectId, chatSessionId)` key
  * when chatSessionId is supplied, falling back to the legacy projectId-only
  * key if the composite lookup misses (covers calls from older runtimes that
- * don't yet forward the chat-session header).
+ * don't yet forward the chat-session header), and finally to the session
+ * `workspaceId` opened for that chat session — the credential's project is not
+ * always the project the turn anchored on (SHO-746). `projectId` may be null
+ * for a sentinel-token call; the workspace hop is then the only lookup.
  */
 export async function accumulateUsage(
-  projectId: string,
+  projectId: string | null,
   model: string,
   inputTokens: number,
   outputTokens: number,
@@ -975,16 +1117,17 @@ export async function accumulateUsage(
   chatSessionId?: string | null,
   reasoningTokens: number = 0,
   requestedModel?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(accumulateUsageRedis(r, projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId, requestedModel))
+      return await withRedisTimeout(accumulateUsageRedis(r, projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId, requestedModel, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis accumulateUsage failed, falling back to local map:`, (err as Error).message)
     }
   }
-  return accumulateUsageLocal(projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId, requestedModel)
+  return accumulateUsageLocal(projectId, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens, chatSessionId, requestedModel, workspaceId)
 }
 
 /**
@@ -993,21 +1136,22 @@ export async function accumulateUsage(
  * (caller should charge per-call).
  */
 export async function accumulateImageUsage(
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(accumulateImageUsageRedis(r, projectId, model, rawUsd, billedUsd, chatSessionId))
+      return await withRedisTimeout(accumulateImageUsageRedis(r, projectId, model, rawUsd, billedUsd, chatSessionId, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis accumulateImageUsage failed, falling back to local map:`, (err as Error).message)
     }
   }
-  return accumulateImageUsageLocal(projectId, model, rawUsd, billedUsd, chatSessionId)
+  return accumulateImageUsageLocal(projectId, model, rawUsd, billedUsd, chatSessionId, workspaceId)
 }
 
 /**
@@ -1016,22 +1160,23 @@ export async function accumulateImageUsage(
  * (caller should charge per-call).
  */
 export async function accumulateVideoUsage(
-  projectId: string,
+  projectId: string | null,
   model: string,
   seconds: number,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(accumulateVideoUsageRedis(r, projectId, model, seconds, rawUsd, billedUsd, chatSessionId))
+      return await withRedisTimeout(accumulateVideoUsageRedis(r, projectId, model, seconds, rawUsd, billedUsd, chatSessionId, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis accumulateVideoUsage failed, falling back to local map:`, (err as Error).message)
     }
   }
-  return accumulateVideoUsageLocal(projectId, model, seconds, rawUsd, billedUsd, chatSessionId)
+  return accumulateVideoUsageLocal(projectId, model, seconds, rawUsd, billedUsd, chatSessionId, workspaceId)
 }
 
 /**
@@ -1040,21 +1185,22 @@ export async function accumulateVideoUsage(
  * exists (caller should charge per-call).
  */
 export async function accumulateMusicUsage(
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(accumulateMusicUsageRedis(r, projectId, model, rawUsd, billedUsd, chatSessionId))
+      return await withRedisTimeout(accumulateMusicUsageRedis(r, projectId, model, rawUsd, billedUsd, chatSessionId, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis accumulateMusicUsage failed, falling back to local map:`, (err as Error).message)
     }
   }
-  return accumulateMusicUsageLocal(projectId, model, rawUsd, billedUsd, chatSessionId)
+  return accumulateMusicUsageLocal(projectId, model, rawUsd, billedUsd, chatSessionId, workspaceId)
 }
 
 /**
@@ -1063,21 +1209,22 @@ export async function accumulateMusicUsage(
  * (caller should charge per-call).
  */
 export async function accumulate3dUsage(
-  projectId: string,
+  projectId: string | null,
   model: string,
   rawUsd: number,
   billedUsd: number,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<boolean> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(accumulate3dUsageRedis(r, projectId, model, rawUsd, billedUsd, chatSessionId))
+      return await withRedisTimeout(accumulate3dUsageRedis(r, projectId, model, rawUsd, billedUsd, chatSessionId, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis accumulate3dUsage failed, falling back to local map:`, (err as Error).message)
     }
   }
-  return accumulate3dUsageLocal(projectId, model, rawUsd, billedUsd, chatSessionId)
+  return accumulate3dUsageLocal(projectId, model, rawUsd, billedUsd, chatSessionId, workspaceId)
 }
 
 /**
@@ -1088,20 +1235,26 @@ export async function accumulate3dUsage(
  * inside a chat turn is folded into the session and charged at close, so the
  * turn's own accumulated spend is already spoken for and must not be counted
  * as available balance for the next job.
+ *
+ * Resolved like `accumulateUsage` — the project keys, then the session the
+ * workspace opened for the same chat session — so a media call inside a
+ * sentinel-token turn sees the turn's pending spend instead of refusing
+ * mid-build (SHO-746).
  */
 export async function getPendingBilledUsd(
-  projectId: string,
+  projectId: string | null,
   chatSessionId?: string | null,
+  workspaceId?: string | null,
 ): Promise<number> {
   const r = redisOrNull()
   if (r) {
     try {
-      return await withRedisTimeout(getPendingBilledUsdRedis(r, projectId, chatSessionId))
+      return await withRedisTimeout(getPendingBilledUsdRedis(r, projectId, chatSessionId, workspaceId))
     } catch (err) {
       console.warn(`[BillingSession] Redis getPendingBilledUsd failed, reading the local map:`, (err as Error).message)
     }
   }
-  return getPendingBilledUsdLocal(projectId, chatSessionId)
+  return getPendingBilledUsdLocal(projectId, chatSessionId, workspaceId)
 }
 
 export async function setQualitySignals(
