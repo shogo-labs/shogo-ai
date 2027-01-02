@@ -235,7 +235,25 @@ describe('GET /api/chat-messages/session/:id/changes', () => {
     expect(after.body.total).toBe(1)
   })
 
-  test('reset: true when the cap is hit (the client must reload the page)', async () => {
+  test('exactly the cap still returns every changed row, not a reset', async () => {
+    const base = Date.now() - 60 * 60 * 1000
+    for (let i = 0; i < CHAT_CHANGES_CAP; i += 1) {
+      rows.push(
+        row({
+          id: `m${i}`,
+          createdAt: new Date(base + i * 1000),
+          updatedAt: new Date(base + i * 1000),
+        }),
+      )
+    }
+    const since = new Date(base - 60 * 60 * 1000).toISOString()
+    const { body } = await get(`/api/chat-messages/session/s1/changes?since=${since}`)
+    expect(body.reset).toBe(false)
+    expect(body.items).toHaveLength(CHAT_CHANGES_CAP)
+    expect(body.cursor).toBe(new Date(base + (CHAT_CHANGES_CAP - 1) * 1000).toISOString())
+  })
+
+  test('reset: true over the cap, with no rows — the client reloads the page anyway', async () => {
     const base = Date.now() - 60 * 60 * 1000
     for (let i = 0; i <= CHAT_CHANGES_CAP; i += 1) {
       rows.push(
@@ -247,11 +265,15 @@ describe('GET /api/chat-messages/session/:id/changes', () => {
       )
     }
     const since = new Date(base - 60 * 60 * 1000).toISOString()
+    lastFindManyArgs = null
     const { body } = await get(`/api/chat-messages/session/s1/changes?since=${since}`)
     expect(body.reset).toBe(true)
-    expect(body.items).toHaveLength(CHAT_CHANGES_CAP)
-    // The newest rows are the ones kept.
-    expect(body.items[body.items.length - 1].id).toBe(`m${CHAT_CHANGES_CAP}`)
+    // The client discards `items` on reset; loading and sending them is waste.
+    expect(body.items).toEqual([])
+    expect(lastFindManyArgs).toBeNull()
+    // The cursor still names the newest row, so a caller that keeps it is not
+    // pushed back to an older point.
+    expect(body.cursor).toBe(new Date(base + CHAT_CHANGES_CAP * 1000).toISOString())
   })
 
   test('reset: true when the cursor does not parse', async () => {

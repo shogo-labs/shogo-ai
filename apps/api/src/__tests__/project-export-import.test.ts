@@ -361,7 +361,7 @@ describe('runImport', () => {
           lastActiveAt: '2026-05-01T00:00:00Z',
         },
         messages: [
-          { role: 'user', content: 'hi', createdAt: '2026-05-01T00:00:00Z' },
+          { role: 'user', content: 'hi', createdAt: '2026-05-01T00:05:00Z' },
         ],
       })),
     })
@@ -377,6 +377,8 @@ describe('runImport', () => {
     // unsafe path rejection should have emitted a non-fatal error event
     expect(events.some((e) => e.phase === 'error' && /unsafe/i.test(e.message))).toBe(true)
     expect(chatMessages.length).toBe(1)
+    // The message's own time, not the session's and not the import's.
+    expect(chatMessages[0].updatedAt?.toISOString()).toBe('2026-05-01T00:05:00.000Z')
   })
 
   test('infers expo-app from workspace files when settings omit techStackId', async () => {

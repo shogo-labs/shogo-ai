@@ -130,6 +130,7 @@ import {
   resolveLiveTurnAttach,
 } from "./history-paint"
 import { mergeTranscriptRows, sortTranscriptRows } from "./transcript-merge"
+import { olderMessagesRequest } from "./older-messages"
 import { assistantRowsAtSend, findTurnReplyRow, shouldPaintReconciledHistory } from "./reconcile-reply-row"
 import {
   patchSessionFeedbackCache,
@@ -6652,6 +6653,8 @@ const ChatPanelContent = observer(function ChatPanelContent({
   const historyMetaRef = useRef<
     Map<string, { cursor: string | null; total: number | null }>
   >(new Map())
+  /** sessionId → the row count the last applied delta reported (older-messages.ts). */
+  const [deltaTotals, setDeltaTotals] = useState<Record<string, number>>({})
   const historyHydratedRef = useRef<Set<string>>(new Set())
   const historyHydrationPendingRef = useRef<Set<string>>(new Set())
   // Keys whose device answer has arrived (or that needed no read at all). The
@@ -6876,6 +6879,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
         cursor: items.length ? (body.cursor ?? cursor) : cursor,
         total: body.total ?? meta?.total ?? null,
       })
+      const total = body.total
+      if (total != null) {
+        setDeltaTotals((prev) =>
+          prev[sessionId] === total ? prev : { ...prev, [sessionId]: total },
+        )
+      }
       cacheRefreshedAtRef.current.set(sessionId, performance.now())
       void persistProjectHistory(sessionId, painted)
       return true
@@ -7456,6 +7465,21 @@ const ChatPanelContent = observer(function ChatPanelContent({
     preview: notifyPreview,
   })
 
+  /** The older page to ask for, or null when the screen starts at the oldest row. */
+  const nextOlderRequest = (shown: number) =>
+    currentSessionId && sessionMessages
+      ? olderMessagesRequest({
+          collection: {
+            total: sessionMessages.total,
+            hasMore: sessionMessages.hasMore,
+            count: sessionMessages.count,
+          },
+          serverTotal: deltaTotals[currentSessionId] ?? null,
+          shown,
+          pageSize: MESSAGE_PAGE_SIZE,
+        })
+      : null
+
   // Load older messages when user scrolls to top.
   // isLoadingOlderRef stays true until onContentSizeChange adjusts scroll position,
   // preventing a cascade where the scroll-to-top handler re-triggers loading.
@@ -7464,21 +7488,26 @@ const ChatPanelContent = observer(function ChatPanelContent({
       !currentSessionId ||
       !sessionMessages ||
       isLoadingOlderRef.current ||
-      !sessionMessages.hasMore ||
       sessionMessages.isLoadingMore ||
       isStreamingRef.current
     )
       return
 
-    isLoadingOlderRef.current = true
+    const older = nextOlderRequest(cachedMessagesRef.current?.length ?? 0)
+    if (!older) return
 
-    const currentCount = sessionMessages.all.length
+    isLoadingOlderRef.current = true
 
     try {
       await sessionMessages.loadPage(
         { sessionId: currentSessionId, agent: "technical" },
-        { limit: MESSAGE_PAGE_SIZE, offset: currentCount },
+        older,
       )
+      // The person moved to another chat while this was loading.
+      if (activeSessionIdRef.current !== currentSessionId) {
+        isLoadingOlderRef.current = false
+        return
+      }
 
       const allLoaded = sortTranscriptRows([...sessionMessages.all])
 
@@ -7529,6 +7558,7 @@ const ChatPanelContent = observer(function ChatPanelContent({
   }, [
     currentSessionId,
     sessionMessages,
+    deltaTotals,
     reportHistoryPaintKeptLiveTail,
     paintTranscript,
     paintAdoptedLiveReply,
@@ -10267,6 +10297,12 @@ const ChatPanelContent = observer(function ChatPanelContent({
       lastNonEmptyMessagesRef.current = keep
       if (!sessionId) return
       writeSessionMessageCache(sessionId, keep)
+      // Rows were removed, so the delta's row count no longer describes the chat.
+      setDeltaTotals((prev) => {
+        if (!(sessionId in prev)) return prev
+        const { [sessionId]: _stale, ...rest } = prev
+        return rest
+      })
       const key = historyKeyFor(sessionId)
       if (!key) return
       historyMetaRef.current.delete(key)
@@ -11856,13 +11892,13 @@ const ChatPanelContent = observer(function ChatPanelContent({
                   }}
                   scrollEventThrottle={32}
                 >
-                  {sessionMessages?.hasMore && (
+                  {sessionMessages && nextOlderRequest(messages.length) && (
                     <Pressable
                       onPress={handleLoadOlderMessages}
-                      disabled={sessionMessages.isLoadingMore}
+                      disabled={sessionMessages.isLoadingMore || sessionMessages.isLoading}
                       className="py-2 items-center"
                     >
-                      {sessionMessages.isLoadingMore ? (
+                      {sessionMessages.isLoadingMore || sessionMessages.isLoading ? (
                         <Spinner size="small" />
                       ) : (
                         <Text className="text-sm text-primary">

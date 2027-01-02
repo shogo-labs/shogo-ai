@@ -325,6 +325,9 @@ describe('POST /api/chat-sessions/:id/fork — happy path', () => {
     for (const m of createdMessages) {
       expect(m.sessionId).toBe(body.sessionId)
     }
+    // Left unset, every clone would be stamped with the fork time and each
+    // delta read would re-send the whole chat.
+    expect(createdMessages.map((m) => m.updatedAt)).toEqual(createdMessages.map((m) => m.createdAt))
 
     // Atomic via $transaction.
     expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1)
