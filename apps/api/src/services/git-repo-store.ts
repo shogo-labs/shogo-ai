@@ -31,7 +31,7 @@ import {
   parseRepoManifest,
   type RepoManifest,
 } from '@shogo/shared-runtime/repo-bundles'
-import { existsSync, mkdirSync, createWriteStream, renameSync, rmSync } from 'fs'
+import { existsSync, lstatSync, mkdirSync, createWriteStream, renameSync, rmSync } from 'fs'
 import { unlink } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -39,6 +39,7 @@ import { randomUUID } from 'crypto'
 import { S3Client, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
+import { safeGitEnv, sanitizeGitDir } from '../lib/git-safety'
 
 // =============================================================================
 // S3 client (mirrors apps/api/src/routes/publish.ts + s3-sync env contract)
@@ -97,7 +98,7 @@ function bucket(): string | undefined {
 
 function run(cmd: string, args: string[], opts: { cwd?: string } = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(cmd, args, { cwd: opts.cwd, env: safeGitEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
     let stderr = ''
     child.stderr.on('data', (c) => { stderr += String(c) })
     child.on('error', reject)
@@ -147,6 +148,7 @@ async function hydrateFromManifest(
       await pipeline(res.Body as Readable, createWriteStream(file))
       return file
     })
+    sanitizeGitDir(join(stage, '.git'))
     if (!existsSync(workspacePath)) mkdirSync(workspacePath, { recursive: true })
     rmSync(join(workspacePath, '.git'), { recursive: true, force: true })
     renameSync(join(stage, '.git'), join(workspacePath, '.git'))
@@ -259,14 +261,22 @@ export async function hydrateRepo(
   if (!existsSync(workspacePath)) mkdirSync(workspacePath, { recursive: true })
 
   const tmpFile = join(tmpdir(), `repo-${projectId}-${randomUUID()}.tar.gz`)
+  // Extract beside the workspace and take only `.git`: the archive is
+  // pod-written, so anything else in it is not ours to place.
+  const stage = `${workspacePath}-repo-stage-${randomUUID()}`
   try {
     await pipeline(body, createWriteStream(tmpFile))
-    // Drop the stale `.git` before extracting the newer one so deleted refs
-    // (e.g. branches removed on the pod) don't linger.
-    if (hasLocal) {
-      try { rmSync(join(workspacePath, '.git'), { recursive: true, force: true }) } catch { /* ignore */ }
+    mkdirSync(stage, { recursive: true })
+    await run('tar', ['-xzf', tmpFile, '-C', stage, '--no-same-owner', '--no-same-permissions'])
+    const stagedGit = join(stage, '.git')
+    if (!existsSync(stagedGit) || !lstatSync(stagedGit).isDirectory()) {
+      throw new Error('repo archive has no .git directory')
     }
-    await run('tar', ['-xzf', tmpFile, '-C', workspacePath])
+    sanitizeGitDir(stagedGit)
+    // Drop the stale `.git` before swapping in the newer one so deleted refs
+    // (e.g. branches removed on the pod) don't linger.
+    rmSync(join(workspacePath, '.git'), { recursive: true, force: true })
+    renameSync(stagedGit, join(workspacePath, '.git'))
     // Reconstruct the working tree from HEAD so `git status` / upload-pack
     // work. Safe no-op if HEAD is unborn.
     try {
@@ -279,6 +289,7 @@ export async function hydrateRepo(
   } catch (err: any) {
     return { ok: false, changed: false, reason: err?.message ?? 'extract-failed' }
   } finally {
+    rmSync(stage, { recursive: true, force: true })
     await unlink(tmpFile).catch(() => {})
   }
 }

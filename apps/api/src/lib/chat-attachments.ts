@@ -19,6 +19,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { getArtifactBucket, getArtifactPresignedReadUrl, getArtifactS3Client } from './s3'
 import { safeTokenEqual } from './crypto-util'
+import { verificationSecrets } from './signing-secret-rotation'
 
 export const CHAT_ATTACHMENT_PREFIX = 'artifacts/chat-attachments/'
 export const CHAT_ATTACHMENT_URL_PREFIX = '/api/chat-attachments/'
@@ -109,8 +110,8 @@ export function buildChatAttachmentUrl(key: string): string {
   return `${CHAT_ATTACHMENT_URL_PREFIX}${key}?t=${signAttachmentToken(key)}`
 }
 
-export function signAttachmentToken(key: string): string {
-  return createHmac('sha256', signingSecret())
+export function signAttachmentToken(key: string, secret = signingSecret()): string {
+  return createHmac('sha256', secret)
     .update(`chat-attachment:${key}`)
     .digest('hex')
 }
@@ -120,7 +121,7 @@ export function verifyAttachmentToken(
   token: string | undefined | null,
 ): boolean {
   if (!key || !token || !key.startsWith(CHAT_ATTACHMENT_PREFIX)) return false
-  return safeTokenEqual(token, signAttachmentToken(key))
+  return verificationSecrets(signingSecret()).some((secret) => safeTokenEqual(token, signAttachmentToken(key, secret)))
 }
 
 export function attachmentKeyFromUrl(url: string): string | null {

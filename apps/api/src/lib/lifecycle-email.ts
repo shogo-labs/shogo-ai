@@ -25,6 +25,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { prisma } from './prisma'
 import { getFrontendUrl } from './cloud-urls'
+import { verificationSecrets } from './signing-secret-rotation'
 import { isEmailConfigured } from '../services/email.service'
 
 /** Domain separator so an unsubscribe token can never be replayed elsewhere. */
@@ -37,8 +38,8 @@ function signingSecret(): string {
 }
 
 /** HMAC-SHA256 of the userId, base64url — the `t` in the unsubscribe link. */
-function signUnsubscribe(userId: string): string {
-  return createHmac('sha256', signingSecret()).update(`${UNSUBSCRIBE_KIND}.${userId}`).digest('base64url')
+function signUnsubscribe(userId: string, secret = signingSecret()): string {
+  return createHmac('sha256', secret).update(`${UNSUBSCRIBE_KIND}.${userId}`).digest('base64url')
 }
 
 /**
@@ -75,15 +76,17 @@ export function lifecycleEmailAllowed(
 /** Constant-time check of the `t` param against the userId it was signed for. */
 export function verifyUnsubscribeToken(userId: string, token: string): boolean {
   if (!userId || !token) return false
-  let expected: Buffer
+  let keys: string[]
   try {
-    expected = Buffer.from(signUnsubscribe(userId))
+    keys = verificationSecrets(signingSecret())
   } catch {
     return false
   }
   const actual = Buffer.from(token)
-  if (actual.length !== expected.length) return false
-  return timingSafeEqual(actual, expected)
+  return keys.some((key) => {
+    const expected = Buffer.from(signUnsubscribe(userId, key))
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  })
 }
 
 /** The signed one-click unsubscribe link for a user. */

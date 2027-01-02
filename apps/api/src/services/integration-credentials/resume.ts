@@ -12,6 +12,7 @@
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import { verificationSecrets } from '../../lib/signing-secret-rotation'
 import { prisma } from '../../lib/prisma'
 
 const KIND = 'integration-resume'
@@ -31,8 +32,8 @@ function secret(): string {
   return value
 }
 
-function mac(encoded: string): string {
-  return createHmac('sha256', secret()).update(`${KIND}.${encoded}`).digest('base64url')
+function mac(encoded: string, key = secret()): string {
+  return createHmac('sha256', key).update(`${KIND}.${encoded}`).digest('base64url')
 }
 
 export function signResumeToken(value: { userId: string; chatSessionId: string }, nowMs = Date.now()): string {
@@ -43,14 +44,18 @@ export function signResumeToken(value: { userId: string; chatSessionId: string }
 export function verifyResumeToken(token: string | null | undefined, nowMs = Date.now()): ResumeToken | null {
   const [encoded, given] = (token ?? '').trim().split('.')
   if (!encoded || !given) return null
-  let expected: Buffer
+  let keys: string[]
   try {
-    expected = Buffer.from(mac(encoded))
+    keys = verificationSecrets(secret())
   } catch {
     return null
   }
   const actual = Buffer.from(given)
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null
+  const signed = keys.some((key) => {
+    const expected = Buffer.from(mac(encoded, key))
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  })
+  if (!signed) return null
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<ResumeToken>
     if (typeof payload.userId !== 'string' || !payload.userId) return null

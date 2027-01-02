@@ -29,7 +29,7 @@ import {
   validLearnRewardText,
   type LearnRewardRedirectReason,
 } from '../config/learn-rewards'
-import { learnLinkedinMemberHash, mintLearnRewardState, verifyLearnRewardState } from '../lib/learn-token'
+import { learnLinkedinMemberHashes, mintLearnRewardState, verifyLearnRewardState } from '../lib/learn-token'
 
 /**
  * `ShogoCreditHomeRegionUnavailableError.code` (SHO-639), matched by value so
@@ -280,11 +280,16 @@ export async function completeLearnReward(
     env.log('learn_reward_linkedin_error', { userId: params.userId, courseId, at: 'userinfo' })
     return { reason: 'linkedin_error', courseId, postUrl: null, amountUsd: null }
   }
-  const memberHash = learnLinkedinMemberHash(memberId)
+  const [memberHash, ...earlierMemberHashes] = learnLinkedinMemberHashes(memberId)
 
   // One LinkedIn account may earn a course once, whichever Shogo account posts
   // it. Checked before the upload so a refused claim never publishes anything.
-  const sameMember = await env.findRewardByMember(memberHash, courseId)
+  // Rewards stored before a secret rotation carry the member's earlier hash.
+  let sameMember: LearnRewardRow | null = null
+  for (const hash of [memberHash, ...earlierMemberHashes]) {
+    sameMember = await env.findRewardByMember(hash, courseId)
+    if (sameMember) break
+  }
   if (sameMember && sameMember.userId !== params.userId) {
     env.log('learn_reward_linkedin_used', { userId: params.userId, courseId })
     return { reason: 'linkedin_used', courseId, postUrl: null, amountUsd: null }

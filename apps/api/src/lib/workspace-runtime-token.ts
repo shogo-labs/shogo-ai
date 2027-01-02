@@ -27,6 +27,7 @@
 import { createHmac } from 'crypto'
 import { safeTokenEqual } from './crypto-util'
 import { assertMintableSigningSecret } from './signing-secret-guard'
+import { verificationSecrets } from './signing-secret-rotation'
 
 function getSigningSecret(): string {
   const secret =
@@ -52,8 +53,8 @@ export const WORKSPACE_RUNTIME_TOKEN_V1_PREFIX = 'wrt_v1_'
 const HMAC_HEX_LEN = 64
 const HMAC_HEX_RE = /^[0-9a-f]{64}$/
 
-function deriveWorkspaceRuntimeTokenHmac(workspaceId: string): string {
-  return createHmac('sha256', getSigningSecret())
+function workspaceHmacFor(workspaceId: string, secret: string): string {
+  return createHmac('sha256', secret)
     .update(`workspace-runtime-auth:${workspaceId}`)
     .digest('hex')
 }
@@ -74,9 +75,7 @@ export function deriveWorkspaceRuntimeToken(workspaceId: string): string {
   // cluster, or the API answers `workspace_token_invalid reason=bad_hmac`
   // forever (SHO-265).
   assertMintableSigningSecret(secret)
-  return `${WORKSPACE_RUNTIME_TOKEN_V1_PREFIX}${workspaceId}_${createHmac('sha256', secret)
-    .update(`workspace-runtime-auth:${workspaceId}`)
-    .digest('hex')}`
+  return `${WORKSPACE_RUNTIME_TOKEN_V1_PREFIX}${workspaceId}_${workspaceHmacFor(workspaceId, secret)}`
 }
 
 export type ParsedWorkspaceRuntimeToken = { format: 'v1'; workspaceId: string; hmac: string }
@@ -118,8 +117,10 @@ export function verifyWorkspaceRuntimeToken(
   const parsed = parseWorkspaceRuntimeToken(token)
   if (!parsed) return { ok: false, reason: 'malformed' }
 
-  const expected = deriveWorkspaceRuntimeTokenHmac(parsed.workspaceId)
-  if (!safeTokenEqual(parsed.hmac, expected)) {
+  const signedWithAny = verificationSecrets(getSigningSecret()).some((secret) =>
+    safeTokenEqual(parsed.hmac, workspaceHmacFor(parsed.workspaceId, secret)),
+  )
+  if (!signedWithAny) {
     return { ok: false, reason: 'bad_hmac' }
   }
 

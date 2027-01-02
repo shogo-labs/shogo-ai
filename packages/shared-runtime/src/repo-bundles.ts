@@ -438,8 +438,6 @@ export async function materializeRepoFromBundles(
     await gitOk(stagingDir, ['update-ref', '--stdin'], imported.map((r) => `delete ${r}`).join('\n') + '\n')
   }
 
-  writeFileSync(join(stagingDir, '.git', 'config'), manifest.config)
-
   // Every manifest ref must now point where the manifest says, and everything
   // they reach must exist. Anything else is a broken chain.
   const check = await readRepoSnapshotFields(stagingDir)
@@ -452,4 +450,9 @@ export async function materializeRepoFromBundles(
   if (fsck.code !== 0) {
     throw new RepoBundleError(`restored repo failed fsck: ${fsck.stderr.trim().slice(0, 500)}`)
   }
+
+  // Written last: the manifest's config is untrusted (it can name commands
+  // such as `core.fsmonitor`), so no git command here may run under it.
+  // Callers that run git in the result must sanitize it first.
+  writeFileSync(join(stagingDir, '.git', 'config'), manifest.config)
 }

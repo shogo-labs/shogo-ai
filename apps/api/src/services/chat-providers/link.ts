@@ -13,6 +13,7 @@
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { getFrontendUrl } from '../../lib/cloud-urls'
+import { verificationSecrets } from '../../lib/signing-secret-rotation'
 import type { ExternalChatProvider } from '../chat-mode'
 
 const CONNECT_TTL_MS = 30 * 60 * 1000
@@ -33,14 +34,18 @@ function sign(kind: string, payload: Record<string, unknown>): string {
 function open<T>(kind: string, token: string | null | undefined): T | null {
   const [encoded, mac] = (token ?? '').trim().split('.')
   if (!encoded || !mac) return null
-  let expected: Buffer
+  let keys: string[]
   try {
-    expected = Buffer.from(createHmac('sha256', secret()).update(`${kind}.${encoded}`).digest('base64url'))
+    keys = verificationSecrets(secret())
   } catch {
     return null
   }
   const given = Buffer.from(mac)
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
+  const signed = keys.some((key) => {
+    const expected = Buffer.from(createHmac('sha256', key).update(`${kind}.${encoded}`).digest('base64url'))
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  })
+  if (!signed) return null
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
     if (typeof payload?.exp !== 'number' || payload.exp < Date.now()) return null

@@ -10,6 +10,7 @@
 
 import { createHmac } from 'node:crypto'
 import { safeTokenEqual } from './crypto-util'
+import { verificationSecrets } from './signing-secret-rotation'
 
 const TOKEN_TYPE = 'shared-file'
 const MAX_PATH_LENGTH = 4096
@@ -41,8 +42,8 @@ function decode(value: string): string {
   return Buffer.from(value, 'base64url').toString('utf8')
 }
 
-function signatureFor(encodedPayload: string): string {
-  return createHmac('sha256', signingSecret())
+function signatureFor(encodedPayload: string, secret = signingSecret()): string {
+  return createHmac('sha256', secret)
     .update(`${TOKEN_TYPE}:${encodedPayload}`)
     .digest('base64url')
 }
@@ -156,8 +157,10 @@ export function diagnoseSharedFileToken(token: string): SharedFileTokenDiagnosis
     const [encodedPayload, signature, extra] = token.split('.')
     if (!encodedPayload || !signature || extra) return { ok: false, reason: 'malformed' }
 
-    const expected = signatureFor(encodedPayload)
-    if (!safeTokenEqual(signature, expected)) {
+    const signed = verificationSecrets(signingSecret()).some((secret) =>
+      safeTokenEqual(signature, signatureFor(encodedPayload, secret)),
+    )
+    if (!signed) {
       return { ok: false, reason: 'signature_mismatch', claims: readClaims(encodedPayload) }
     }
 

@@ -163,7 +163,7 @@ jobs:
       # separate job exists to avoid.
       - name: Install OCI CLI
         if: env.IS_STAGING == 'true'
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - name: Configure kubectl for OKE (staging)
         if: env.IS_STAGING == 'true'
@@ -335,7 +335,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Install OCI CLI
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - name: Configure kubectl for OKE (staging)
         env:
@@ -518,7 +518,7 @@ jobs:
 
       - name: Install OCI CLI
         if: env.IS_STAGING == 'true'
-        run: pip install oci-cli --quiet
+        run: '"$GITHUB_WORKSPACE"/.github/scripts/install-oci-cli.sh'
 
       - name: Configure kubectl for OKE (staging)
         if: env.IS_STAGING == 'true'

@@ -110,6 +110,7 @@ export class PublishedDataSync {
    * seed over its own data for days with nothing in any plane saying so.
    */
   lastRestoreOutcome: 'restored' | 'missing' | 'failed' = 'missing'
+  private refusedAfterFailedRestore = false
   /** Flushes that have failed since the last successful PUT (0 when healthy). */
   consecutiveFlushFailures = 0
 
@@ -219,6 +220,18 @@ export class PublishedDataSync {
     // watcher, or shutdown) would race that overwrite and clobber the newly
     // pushed DB with this pod's stale copy, so refuse to upload.
     if (this.suspended) return false
+    // A pod that could not read the saved state is serving the source seed;
+    // uploading that would replace the app's real data with it.
+    if (this.lastRestoreOutcome === 'failed') {
+      if (!this.refusedAfterFailedRestore) {
+        this.refusedAfterFailedRestore = true
+        console.error(
+          `[PublishedDataSync] flush() refused: restore() failed, so this pod's state is not the saved ` +
+            `state and must not overwrite ${this.archiveKey}`,
+        )
+      }
+      return false
+    }
     if (this.isFlushing) {
       this.flushRequestedDuringFlush = true
       return false

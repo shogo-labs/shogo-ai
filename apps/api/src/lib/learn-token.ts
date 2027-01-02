@@ -21,6 +21,7 @@
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import { verificationSecrets } from './signing-secret-rotation'
 import {
   LEARN_LINKEDIN_MEMBER_PURPOSE,
   LEARN_REWARD_STATE_PURPOSE,
@@ -42,12 +43,35 @@ export interface LearnTokenPayload {
   exp: number
 }
 
-function learnSecret(purpose: string = 'shogo-learn-token-v1'): string {
+const TOKEN_PURPOSE = 'shogo-learn-token-v1'
+
+function learnBaseSecret(): string {
   const base = process.env.LEARN_TOKEN_SECRET || process.env.BETTER_AUTH_SECRET
   if (!base) throw new Error('LEARN_TOKEN_SECRET or BETTER_AUTH_SECRET must be set to sign learn tokens')
-  // Derived per purpose, so a learn token can never verify as any other token
-  // signed with the same base secret (or as a certificate, and vice versa).
+  return base
+}
+
+// Derived per purpose, so a learn token can never verify as any other token
+// signed with the same base secret (or as a certificate, and vice versa).
+function deriveLearnSecret(base: string, purpose: string): string {
   return createHmac('sha256', base).update(purpose).digest('hex')
+}
+
+function learnSecret(purpose: string = TOKEN_PURPOSE): string {
+  return deriveLearnSecret(learnBaseSecret(), purpose)
+}
+
+/** The signing secret for `purpose`, then the ones it had before a rotation. */
+function learnSecrets(purpose: string): string[] {
+  return verificationSecrets(learnBaseSecret()).map((base) => deriveLearnSecret(base, purpose))
+}
+
+function signedFor(purpose: string, body: string, signature: string): boolean {
+  const given = Buffer.from(signature)
+  return learnSecrets(purpose).some((secret) => {
+    const expected = Buffer.from(createHmac('sha256', secret).update(body).digest('base64url'))
+    return expected.length === given.length && timingSafeEqual(expected, given)
+  })
 }
 
 function b64url(input: Buffer | string): string {
@@ -74,9 +98,7 @@ export function verifyLearnToken(token: string | null | undefined, now: number =
   const parts = token.split('.')
   if (parts.length !== 3 || parts[0] !== TOKEN_VERSION) return null
   const body = `${parts[0]}.${parts[1]}`
-  const expected = Buffer.from(sign(body))
-  const given = Buffer.from(parts[2])
-  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null
+  if (!signedFor(TOKEN_PURPOSE, body, parts[2])) return null
   let raw: any
   try {
     raw = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
@@ -243,9 +265,7 @@ export function verifyLearnCertificate(id: string | null | undefined): LearnCert
   const parts = id.split('.')
   if (parts.length !== 3 || parts[0] !== CERT_VERSION) return null
   const body = `${parts[0]}.${parts[1]}`
-  const expected = Buffer.from(signCert(body))
-  const given = Buffer.from(parts[2])
-  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null
+  if (!signedFor(CERT_PURPOSE, body, parts[2])) return null
   let raw: any
   try {
     raw = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
@@ -292,9 +312,7 @@ export function verifyLearnBadgeShare(id: string | null | undefined): LearnBadge
   const parts = id.split('.')
   if (parts.length !== 3 || parts[0] !== BADGE_VERSION) return null
   const body = `${parts[0]}.${parts[1]}`
-  const expected = Buffer.from(signBadge(body))
-  const given = Buffer.from(parts[2])
-  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null
+  if (!signedFor(BADGE_PURPOSE, body, parts[2])) return null
   let raw: any
   try {
     raw = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
@@ -345,9 +363,7 @@ export function verifyLearnRewardState(state: string | null | undefined, now: nu
   const parts = state.split('.')
   if (parts.length !== 3 || parts[0] !== REWARD_STATE_VERSION) return null
   const body = `${parts[0]}.${parts[1]}`
-  const expected = Buffer.from(signWithPurpose(LEARN_REWARD_STATE_PURPOSE, body))
-  const given = Buffer.from(parts[2])
-  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null
+  if (!signedFor(LEARN_REWARD_STATE_PURPOSE, body, parts[2])) return null
   let raw: any
   try {
     raw = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
@@ -378,4 +394,9 @@ export function verifyLearnRewardState(state: string | null | undefined, now: nu
  */
 export function learnLinkedinMemberHash(sub: string): string {
   return createHmac('sha256', learnSecret(LEARN_LINKEDIN_MEMBER_PURPOSE)).update(sub).digest('hex')
+}
+
+/** The member's handle under the current secret, then under each secret it replaced. */
+export function learnLinkedinMemberHashes(sub: string): string[] {
+  return learnSecrets(LEARN_LINKEDIN_MEMBER_PURPOSE).map((secret) => createHmac('sha256', secret).update(sub).digest('hex'))
 }

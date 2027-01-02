@@ -32,7 +32,8 @@ import * as databaseService from '../services/database.service'
 import { buildAiProxyUrl, buildToolsProxyUrl } from './cloud-urls'
 
 import { RUNTIME_CONFIG } from '@shogo/shared-runtime'
-import { derivePoolBootstrapSecret, POOL_BOOTSTRAP_HEADER } from './runtime-token'
+import { derivePoolBootstrapSecret } from './runtime-token'
+import { postPoolAssign } from './pool-assign'
 
 const poolTracer = trace.getTracer('shogo-warm-pool')
 const meter = metrics.getMeter('shogo-warm-pool')
@@ -986,15 +987,7 @@ export class WarmPoolController {
         // the "promoted-but-orphaned" failure mode (the 2026-05-13
         // staging incident, where 184 ksvc were left in this state).
         try {
-          const response = await fetch(`${pod.url}/pool/assign`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              [POOL_BOOTSTRAP_HEADER]: derivePoolBootstrapSecret(pod.serviceName),
-            },
-            body: JSON.stringify({ projectId, env: envVars }),
-            signal: AbortSignal.timeout(60000),
-          })
+          const response = await postPoolAssign(pod.url, pod.serviceName, { projectId, env: envVars }, 60000)
 
           if (!response.ok) {
             const body = await response.text()

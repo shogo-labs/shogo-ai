@@ -15,6 +15,8 @@
  * - exp: Expiration timestamp (1 hour by default)
  */
 
+import { verificationSecrets } from './signing-secret-rotation'
+
 // Secret for signing tokens - uses same secret as better-auth
 const getPreviewSecret = (): string => {
   const secret = process.env.BETTER_AUTH_SECRET || process.env.PREVIEW_TOKEN_SECRET
@@ -126,16 +128,6 @@ export async function verifyPreviewToken(token: string): Promise<PreviewTokenPay
     
     const [encodedHeader, encodedPayload, encodedSignature] = parts
     const signingInput = `${encodedHeader}.${encodedPayload}`
-    const secret = getPreviewSecret()
-    
-    // Verify signature
-    const key = await crypto.subtle.importKey(
-      'raw',
-      new TextEncoder().encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify']
-    )
     
     // Decode the signature
     const signatureStr = base64urlDecode(encodedSignature)
@@ -144,12 +136,20 @@ export async function verifyPreviewToken(token: string): Promise<PreviewTokenPay
       signatureBytes[i] = signatureStr.charCodeAt(i)
     }
     
-    const valid = await crypto.subtle.verify(
-      'HMAC',
-      key,
-      signatureBytes,
-      new TextEncoder().encode(signingInput)
-    )
+    let valid = false
+    for (const secret of verificationSecrets(getPreviewSecret())) {
+      const key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(secret),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['verify']
+      )
+      if (await crypto.subtle.verify('HMAC', key, signatureBytes, new TextEncoder().encode(signingInput))) {
+        valid = true
+        break
+      }
+    }
     
     if (!valid) {
       console.log('[PreviewToken] Invalid signature')

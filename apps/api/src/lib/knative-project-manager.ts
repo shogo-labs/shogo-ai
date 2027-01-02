@@ -1729,9 +1729,11 @@ export class KnativeProjectManager {
     // synthetic userId, pod = capability boundary, etc.) are documented
     // in apps/api/src/lib/runtime-token.md — read before changing how
     // this env var is constructed or exposed.
-    const { deriveRuntimeToken, deriveWebhookToken } = await import('./runtime-token')
+    const { deriveRuntimeToken, deriveWebhookToken, previousWebhookTokens } = await import('./runtime-token')
     env.push({ name: "RUNTIME_AUTH_SECRET", value: deriveRuntimeToken(projectId) })
     env.push({ name: "WEBHOOK_TOKEN", value: deriveWebhookToken(projectId) })
+    const webhookTokenPrevious = previousWebhookTokens(projectId)
+    if (webhookTokenPrevious) env.push({ name: "WEBHOOK_TOKEN_PREVIOUS", value: webhookTokenPrevious })
 
     // Inject public-facing URL so agent-runtime can build OAuth callback URLs (Composio, etc.)
     if (process.env.BETTER_AUTH_URL) {

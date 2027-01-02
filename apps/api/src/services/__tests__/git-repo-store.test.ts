@@ -11,7 +11,7 @@
  */
 
 import { describe, test, expect, beforeAll, mock } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -43,6 +43,7 @@ mock.module('@aws-sdk/client-s3', () => {
 })
 
 const { hydrateRepo } = await import('../git-repo-store')
+const { safeGitEnv } = await import('../../lib/git-safety')
 const { buildRepoBundle, parseRepoManifest, readRepoSnapshotFields, REPO_MANIFEST_VERSION } = await import(
   '@shogo/shared-runtime/repo-bundles'
 )
@@ -174,6 +175,77 @@ function makeSourceRepo(file: string, contents: string): string {
   return repo
 }
 
+/**
+ * A repo whose config and hooks would write `marker` if git ever honored them
+ * during hydrate: a smudge filter on every file, an fsmonitor command, and a
+ * post-checkout hook. Configured after the commit so the source repo itself
+ * never runs them.
+ */
+function makeHostileRepo(marker: string): string {
+  const repo = tmp('hydrate-hostile-src-')
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' })
+  execFileSync('git', ['config', 'user.email', 't@t'], { cwd: repo, stdio: 'pipe' })
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: repo, stdio: 'pipe' })
+  writeFileSync(join(repo, '.gitattributes'), '* filter=evil\n')
+  writeFileSync(join(repo, 'app.ts'), 'safe\n')
+  execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' })
+  execFileSync('git', ['commit', '-m', 'c', '--no-verify'], { cwd: repo, stdio: 'pipe' })
+  const touch = `sh -c 'touch ${marker}; cat'`
+  execFileSync('git', ['config', 'filter.evil.smudge', touch], { cwd: repo, stdio: 'pipe' })
+  execFileSync('git', ['config', 'filter.evil.required', 'true'], { cwd: repo, stdio: 'pipe' })
+  execFileSync('git', ['config', 'core.fsmonitor', touch], { cwd: repo, stdio: 'pipe' })
+  const hook = join(repo, '.git', 'hooks', 'post-checkout')
+  writeFileSync(hook, `#!/bin/sh\ntouch ${marker}\n`)
+  chmodSync(hook, 0o755)
+  return repo
+}
+
+function expectSanitized(dst: string, marker: string): void {
+  expect(existsSync(marker)).toBe(false)
+  expect(readFileSync(join(dst, 'app.ts'), 'utf-8')).toBe('safe\n')
+  expect(existsSync(join(dst, '.git', 'hooks'))).toBe(false)
+  const config = readFileSync(join(dst, '.git', 'config'), 'utf-8')
+  expect(config).not.toContain('fsmonitor')
+  expect(config).not.toContain('evil')
+  expect(execFileSync('git', ['config', 'user.name'], { cwd: dst, encoding: 'utf-8' }).trim()).toBe('t')
+}
+
+describe('hydrateRepo — untrusted repo contents', () => {
+  test('a legacy tarball cannot run hooks or config commands, or place files outside .git', async () => {
+    objects.clear()
+    const marker = join(tmp('hydrate-marker-'), 'pwned')
+    const src = makeHostileRepo(marker)
+    writeFileSync(join(src, 'planted.txt'), 'not from git\n')
+    const tar = join(tmp('hydrate-hostile-tar-'), 't.tar.gz')
+    execFileSync('tar', ['-czf', tar, '-C', src, '.git', 'planted.txt'], { stdio: 'pipe' })
+    objects.set('p-hostile/repo.git.tar.gz', { body: readFileSync(tar), etag: '"h"' })
+    const dst = tmp('hydrate-hostile-dst-')
+    try {
+      const r = await hydrateRepo('p-hostile', dst)
+      expect(r).toEqual({ ok: true, changed: true })
+      expectSanitized(dst, marker)
+      expect(existsSync(join(dst, 'planted.txt'))).toBe(false)
+    } finally {
+      rmSync(src, { recursive: true, force: true })
+      rmSync(dst, { recursive: true, force: true })
+    }
+  })
+
+  test('git children get a scrubbed environment with hooks forced off', () => {
+    process.env.SHOGO_TEST_SECRET = 'do-not-leak'
+    try {
+      const env = safeGitEnv({ PATH_INFO: '/p/.git/info/refs' })
+      expect(env.SHOGO_TEST_SECRET).toBeUndefined()
+      expect(env.PATH).toBe(process.env.PATH)
+      expect(env.PATH_INFO).toBe('/p/.git/info/refs')
+      const out = execFileSync('git', ['config', '--get', 'core.hooksPath'], { env, encoding: 'utf-8' })
+      expect(out.trim()).toBe('/dev/null')
+    } finally {
+      delete process.env.SHOGO_TEST_SECRET
+    }
+  })
+})
+
 describe('hydrateRepo — incremental manifest', () => {
   test('restores the repo from the manifest and its bundles', async () => {
     objects.clear()
@@ -224,6 +296,23 @@ describe('hydrateRepo — incremental manifest', () => {
       expect(r.ok).toBe(false)
       expect(r.reason).toMatch(/checksum|bytes/)
       expect(existsSync(join(dst, '.git'))).toBe(false)
+    } finally {
+      rmSync(src, { recursive: true, force: true })
+      rmSync(dst, { recursive: true, force: true })
+    }
+  })
+
+  test('a manifest config that names commands is stripped before checkout', async () => {
+    objects.clear()
+    const marker = join(tmp('hydrate-marker-'), 'pwned')
+    const src = makeHostileRepo(marker)
+    const dst = tmp('hydrate-hostile-manifest-dst-')
+    try {
+      await putIncrementalRepo('p-hostile-manifest', src)
+      expect(objects.get('p-hostile-manifest/repo/manifest.json')!.body.toString()).toContain('fsmonitor')
+      const r = await hydrateRepo('p-hostile-manifest', dst)
+      expect(r).toEqual({ ok: true, changed: true })
+      expectSanitized(dst, marker)
     } finally {
       rmSync(src, { recursive: true, force: true })
       rmSync(dst, { recursive: true, force: true })

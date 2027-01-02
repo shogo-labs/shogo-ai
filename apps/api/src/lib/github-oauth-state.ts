@@ -11,6 +11,7 @@
  */
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { verificationSecrets } from './signing-secret-rotation'
 
 const STATE_TTL_MS = 30 * 60 * 1000
 
@@ -51,9 +52,12 @@ export function verifyGitHubAuthorizeState(
 ): GitHubAuthorizeState | null {
   const [encoded, signature] = state.split('.')
   if (!encoded || !signature || !secret) return null
-  const expected = Buffer.from(createHmac('sha256', secret).update(encoded).digest('base64url'))
   const given = Buffer.from(signature)
-  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null
+  const signed = verificationSecrets(secret).some((key) => {
+    const expected = Buffer.from(createHmac('sha256', key).update(encoded).digest('base64url'))
+    return expected.length === given.length && timingSafeEqual(expected, given)
+  })
+  if (!signed) return null
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as GitHubAuthorizeState
     if (typeof parsed?.projectId !== 'string' || !parsed.projectId) return null

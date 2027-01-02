@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { verificationSecrets } from '../signing-secret-rotation'
 
 const MAX_CLOCK_SKEW_SECONDS = 5 * 60
 
@@ -89,8 +90,10 @@ export function verifySlackOAuthState(
 ): SlackOAuthState | null {
   const [encoded, signature] = state.split('.')
   if (!encoded || !signature || !secret) return null
-  const expected = createHmac('sha256', secret).update(encoded).digest('base64url')
-  if (!safeEqual(expected, signature)) return null
+  const signed = verificationSecrets(secret).some((key) =>
+    safeEqual(createHmac('sha256', key).update(encoded).digest('base64url'), signature),
+  )
+  if (!signed) return null
 
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SlackOAuthState
