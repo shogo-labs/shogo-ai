@@ -15,6 +15,8 @@
  * stale entry can never be older than the TTL.
  */
 
+import { getSharedRedis } from './tunnel-redis'
+
 const DEFAULT_TTL_MS = 60_000
 
 /**
@@ -110,6 +112,163 @@ export function invalidateAnalyticsCache(scope: {
 /** Test seam: forget everything. */
 export function clearAnalyticsCache(): void {
   entries.clear()
+  swrLocal.clear()
+  swrInflight.clear()
+}
+
+// ============================================================================
+// Stale-while-revalidate, shared across API pods (platform admin analytics)
+// ============================================================================
+
+/**
+ * The platform admin panels scan a month of `tool_call_logs`, `usage_events`
+ * and `chat_messages` (tens of GB in production), so a cold answer takes 10–50 s.
+ * The keyed cache above only helped the pod that computed it: production runs
+ * two API pods, and the five-minute bucket rolled the key over, so a repeat
+ * request still waited the full scan about half the time.
+ *
+ * This cache keeps the last answer in Redis (one copy for every pod) and serves
+ * it at once. An answer older than `freshMs` is still returned straight away,
+ * and one refresh starts in the background (one pod at a time, through a Redis
+ * lock); only a key that has never been computed, or is older than
+ * `maxStaleMs`, makes the caller wait. Without Redis (desktop, tests) the same
+ * rules run per process.
+ *
+ * Values travel through JSON, so this is for answers that are sent as JSON
+ * anyway (a route's response body), not for objects whose Dates or Maps a
+ * caller relies on.
+ */
+export interface SwrRedis {
+  get(key: string): Promise<string | null>
+  /** `SET key value PX ttlMs [NX]`; resolves `'OK'` when written, `null` when NX lost. */
+  set(key: string, value: string, px: 'PX', ttlMs: number, nx?: 'NX'): Promise<unknown>
+  del(key: string): Promise<unknown>
+}
+
+interface SwrEntry {
+  value: unknown
+  computedAt: number
+}
+
+const swrLocal = new Map<string, SwrEntry>()
+const swrInflight = new Map<string, Promise<unknown>>()
+const SWR_PREFIX = 'analytics:swr:'
+const SWR_LOCK_PREFIX = 'analytics:swr-lock:'
+const SWR_LOCK_MS = 5 * 60_000
+const SWR_REDIS_TIMEOUT_MS = 500
+
+let swrRedisOverride: SwrRedis | null | undefined
+
+/** Test seam: swap the Redis client (`null` forces per-process). */
+export function _setAnalyticsSwrRedisForTests(redis: SwrRedis | null | undefined): void {
+  swrRedisOverride = redis
+}
+
+function swrRedis(): SwrRedis | null {
+  if (swrRedisOverride !== undefined) return swrRedisOverride
+  const redis = getSharedRedis()
+  if (!redis) return null
+  return {
+    get: (key) => redis.get(key),
+    set: (key, value, px, ttlMs, nx) => (nx ? redis.set(key, value, px, ttlMs, nx) : redis.set(key, value, px, ttlMs)),
+    del: (key) => redis.del(key),
+  }
+}
+
+/** A Redis call that never holds a request up: slow or failing reads count as a miss. */
+async function bounded<T>(op: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      op,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), SWR_REDIS_TIMEOUT_MS)
+      }),
+    ])
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function readSwr(key: string): Promise<SwrEntry | null> {
+  const local = swrLocal.get(key) ?? null
+  const redis = swrRedis()
+  if (!redis) return local
+  const raw = await bounded(redis.get(SWR_PREFIX + key))
+  if (!raw) return local
+  let remote: SwrEntry
+  try {
+    const parsed = JSON.parse(raw) as { v: unknown; at: number }
+    remote = { value: parsed.v, computedAt: parsed.at }
+  } catch {
+    return local
+  }
+  if (local && local.computedAt >= remote.computedAt) return local
+  swrLocal.set(key, remote)
+  return remote
+}
+
+function refreshSwr<T>(key: string, maxStaleMs: number, fn: () => Promise<T>): Promise<T> {
+  const running = swrInflight.get(key)
+  if (running) return running as Promise<T>
+  const promise = (async () => {
+    const value = await fn()
+    // Round-trip through JSON so a local hit and a Redis hit hand back the same shape.
+    const json = JSON.stringify(value)
+    const entry = { value: JSON.parse(json) as T, computedAt: Date.now() }
+    swrLocal.set(key, entry)
+    const redis = swrRedis()
+    if (redis) {
+      await bounded(redis.set(SWR_PREFIX + key, JSON.stringify({ v: entry.value, at: entry.computedAt }), 'PX', maxStaleMs))
+    }
+    return entry.value
+  })()
+  swrInflight.set(key, promise)
+  promise
+    .finally(() => {
+      if (swrInflight.get(key) === promise) swrInflight.delete(key)
+    })
+    .catch(() => {})
+  return promise
+}
+
+/** Start a background refresh unless another pod (or this one) already is. */
+async function revalidateSwr<T>(key: string, maxStaleMs: number, fn: () => Promise<T>): Promise<void> {
+  if (swrInflight.has(key)) return
+  const redis = swrRedis()
+  if (redis) {
+    const got = await bounded(redis.set(SWR_LOCK_PREFIX + key, '1', 'PX', SWR_LOCK_MS, 'NX'))
+    if (got !== 'OK') return
+  }
+  refreshSwr(key, maxStaleMs, fn)
+    .catch((error) => {
+      console.warn(`[analytics-cache] background refresh failed for ${key}:`, error?.message ?? error)
+    })
+    .finally(() => {
+      if (redis) void bounded(redis.del(SWR_LOCK_PREFIX + key))
+    })
+}
+
+/**
+ * Serve `key` from the shared cache, refreshing it in the background once it
+ * is older than `freshMs`. A caller only waits when there is no answer at all,
+ * or the one there is older than `maxStaleMs`. A failed load is never stored.
+ */
+export async function withStaleWhileRevalidate<T>(
+  key: string,
+  options: { freshMs: number; maxStaleMs: number },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const entry = await readSwr(key)
+  const age = entry ? Date.now() - entry.computedAt : Infinity
+  if (entry && age < options.freshMs) return entry.value as T
+  if (entry && age < options.maxStaleMs) {
+    void revalidateSwr(key, options.maxStaleMs, fn)
+    return entry.value as T
+  }
+  return refreshSwr(key, options.maxStaleMs, fn)
 }
 
 export const ANALYTICS_CACHE_DEFAULT_TTL_MS = DEFAULT_TTL_MS

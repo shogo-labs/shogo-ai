@@ -79,54 +79,50 @@ async function statements(run: () => Promise<unknown>): Promise<Captured[]> {
 }
 
 describe('getToolCallAnalytics on Postgres', () => {
-  test('never selects `result` and classifies failures in SQL', async () => {
+  test('one grouped pass: never selects `result` and classifies failures in SQL', async () => {
     const sqls = await statements(() => analytics.getToolCallAnalytics({ workspaceId: 'ws_1' }, '30d'))
 
-    // Three statements: totals + distinct tools, the paged per-tool rollup, the
-    // daily series. Nothing else reads tool_call_logs.
-    expect(sqls).toHaveLength(3)
+    // One statement grouped by (day, tool): the totals, the tool table and the
+    // daily series are folded from it, so the window's rows (and their
+    // `result` JSON) are read once, not three times. Nothing else reads
+    // tool_call_logs.
+    expect(sqls).toHaveLength(1)
     expect(mockPrisma.toolCallLog.findMany).not.toHaveBeenCalled()
 
-    for (const { sql } of sqls) {
-      // The 754 MB payload: `result` may be read by a predicate, never projected.
-      expect(sql).not.toMatch(/SELECT[\s\S]*?tc\."result"\s+AS/i)
-      expect(sql).toContain('jsonb_typeof(tc."result"')
-      expect(sql).toContain('tc."status" = \'error\'')
-    }
-    // Totals are one aggregate over the filtered set; the paged tools and the
-    // daily series are grouped.
-    expect(sqls[0].sql).toContain('COUNT(DISTINCT tc."toolName")')
-    expect(sqls[1].sql).toContain('GROUP BY 1')
-    expect(sqls[2].sql).toContain('GROUP BY 1')
-
-    const paged = sqls[1].sql
-    expect(paged).toContain('tc."toolName" AS "toolName"')
-    expect(paged).toContain('ORDER BY "total" DESC')
+    const { sql } = sqls[0]
+    // The payload: `result` may be read by a predicate, never projected.
+    expect(sql).not.toMatch(/SELECT[\s\S]*?tc\."result"\s+AS/i)
+    expect(sql).toContain('jsonb_typeof(tc."result"')
+    expect(sql).toContain('tc."status" = \'error\'')
+    expect(sql).toContain('tc."toolName" AS "toolName"')
+    expect(sql).toContain('GROUP BY 1, 2')
+    // Paging happens on the grouped result, not in SQL.
+    expect(sql).not.toContain('LIMIT')
     // Scope: the workspace's session ids from one indexed subquery — the
     // session directly or through its project (SHO-140), and never a post-join
     // `OR` over the project relation (SHO-598).
-    expect(paged).toContain('tc."chatSessionId" IN (SELECT "id" FROM "chat_sessions" WHERE "workspaceId" IN ($')
-    expect(paged).toContain('UNION ALL SELECT cs."id" FROM "chat_sessions" cs JOIN "projects" p')
-    expect(paged).not.toMatch(/OR\s+pj\."workspaceId"/)
+    expect(sql).toContain('tc."chatSessionId" IN (SELECT "id" FROM "chat_sessions" WHERE "workspaceId" IN ($')
+    expect(sql).toContain('UNION ALL SELECT cs."id" FROM "chat_sessions" cs JOIN "projects" p')
+    expect(sql).not.toMatch(/OR\s+pj\."workspaceId"/)
     // The project join is only needed for `excludeInternal`, which is off here.
-    expect(paged).not.toContain('LEFT JOIN "projects" pj')
+    expect(sql).not.toContain('LEFT JOIN "projects" pj')
   })
 
-  test('binds the window, the scope and only then the page', async () => {
+  test('binds the window and then the scope', async () => {
     const sqls = await statements(() =>
       analytics.getToolCallAnalytics({ workspaceId: 'ws_1', userId: 'u_1' }, '30d', { page: 3, limit: 5 }),
     )
-    const { sql, params } = sqls[1]
+    const { sql, params } = sqls[0]
 
     const placeholders = [...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]))
     expect([...new Set(placeholders)].sort((a, b) => a - b)).toEqual(
       Array.from({ length: params.length }, (_, i) => i + 1),
     )
-    // window → scope → pagination, the order the statement is assembled in.
+    // window → scope, the order the statement is assembled in.
     expect(params[0]).toBeInstanceOf(Date)
     expect(params[1]).toBeInstanceOf(Date)
     expect(params[2]).toBe('u_1')
-    expect(params.slice(3)).toEqual(['ws_1', 'ws_1', 5, 10])
+    expect(params.slice(3)).toEqual(['ws_1', 'ws_1'])
     expect(sql).not.toContain('ws_1')
   })
 })

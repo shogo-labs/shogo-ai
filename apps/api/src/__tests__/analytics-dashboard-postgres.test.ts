@@ -57,7 +57,8 @@ describe('getUsageDashboard on Postgres', () => {
     // resolved to session ids before the count. Everything the tab renders
     // still comes from exactly one aggregate scan of `usage_events`.
     expect(captured).toHaveLength(2)
-    const scans = captured.filter((c) => c.sql.includes('GROUP BY'))
+    // (The tool-call tile's count is grouped by day too, for the day cache.)
+    const scans = captured.filter((c) => c.sql.includes('GROUP BY') && c.sql.includes('FROM "usage_events"'))
     expect(scans).toHaveLength(1)
     const { sql } = scans[0]
     expect(sql).toContain('GROUP BY')
