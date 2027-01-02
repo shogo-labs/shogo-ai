@@ -98,3 +98,43 @@ describe('microcompact — COMPACTABLE_TOOLS allowlist enforcement', () => {
     expect(tokensSaved).toBeGreaterThan(0)
   })
 })
+
+describe('microcompact — file reads respect the size threshold (#838)', () => {
+  test('small read_file result below threshold is left unchanged', () => {
+    const small = 'line 0\nline 1\nline 2'
+    const { messages: tgt, id } = targetTurn('read_file', small)
+    const messages: Message[] = [...tgt, ...recentPadding()]
+
+    const { messages: out, tokensSaved } = microcompact(messages, { threshold: 2000, keepRecentTurns: 3 })
+
+    const result = out.find(m => m.role === 'toolResult' && (m as ToolResultMessage).toolCallId === id) as ToolResultMessage
+    expect(result.content[0].text).toBe(small)
+    expect(tokensSaved).toBe(0)
+  })
+
+  test('large read_file result above threshold is still replaced with a placeholder', () => {
+    const { messages: tgt, id } = targetTurn('read_file', LARGE_OUTPUT)
+    const messages: Message[] = [...tgt, ...recentPadding()]
+
+    const { messages: out, tokensSaved } = microcompact(messages, { threshold: 2000, keepRecentTurns: 3 })
+
+    const result = out.find(m => m.role === 'toolResult' && (m as ToolResultMessage).toolCallId === id) as ToolResultMessage
+    expect(result.content[0].text).toContain('File content read')
+    expect(tokensSaved).toBeGreaterThan(0)
+  })
+
+  test('threshold boundary: 2000 chars unchanged, 2001 chars compacted', () => {
+    const atLimit = 'A'.repeat(2000)
+    const overLimit = 'A'.repeat(2001)
+
+    const a = targetTurn('read_file', atLimit)
+    const outA = microcompact([...a.messages, ...recentPadding()], { threshold: 2000, keepRecentTurns: 3 })
+    const resultA = outA.messages.find(m => m.role === 'toolResult' && (m as ToolResultMessage).toolCallId === a.id) as ToolResultMessage
+    expect(resultA.content[0].text).toBe(atLimit)
+
+    const b = targetTurn('read_file', overLimit)
+    const outB = microcompact([...b.messages, ...recentPadding()], { threshold: 2000, keepRecentTurns: 3 })
+    const resultB = outB.messages.find(m => m.role === 'toolResult' && (m as ToolResultMessage).toolCallId === b.id) as ToolResultMessage
+    expect(resultB.content[0].text).toContain('File content read')
+  })
+})

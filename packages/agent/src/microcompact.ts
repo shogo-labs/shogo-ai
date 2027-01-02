@@ -87,6 +87,10 @@ export function microcompact(
     const effectiveTools = cfg.compactableTools ?? COMPACTABLE_TOOLS
     if (toolName === null || !effectiveTools.has(toolName)) return msg
 
+    // Below the threshold nothing is worth compacting — file reads included (#838).
+    // Checking this first stops a small read_file result being swapped for a placeholder.
+    if (totalChars <= cfg.threshold) return msg
+
     const isFileRead = FILE_CONTENT_TOOLS.has(toolName)
 
     if (isFileRead) {
@@ -98,8 +102,6 @@ export function microcompact(
         content: [{ type: 'text' as const, text: placeholder }],
       } as ToolResultMessage
     }
-
-    if (totalChars <= cfg.threshold) return msg
 
     const newContent = trm.content.map((c) => {
       if (c.type !== 'text' || c.text.length <= cfg.threshold) return c
