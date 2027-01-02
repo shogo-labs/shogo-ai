@@ -316,12 +316,7 @@ jobs:
           done
 
           for i in $(seq 1 20); do
-            KOURIER_IP=$(kubectl get svc kourier -n kourier-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
-            if [ -n "$KOURIER_IP" ]; then
-              STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 -H "Host: ${DOMAIN}" "http://${KOURIER_IP}/api/health" 2>/dev/null) || STATUS="000"
-            else
-              STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 "https://${DOMAIN}/api/health" 2>/dev/null) || STATUS="000"
-            fi
+            STATUS=$(.github/scripts/ingress-get.sh /api/health)
             if [ "$STATUS" = "200" ]; then
               echo "API healthy (attempt $i)"
               exit 0
