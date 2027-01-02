@@ -13,11 +13,11 @@
  */
 
 import { describe, test, expect, mock } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 
 // --- in-memory S3 mock (must be registered before importing repo-store) -----
@@ -518,4 +518,24 @@ describe('the published source a pod boots is keyed per environment', () => {
     expect(publishedSourceArchiveKey('p1', 'production')).toBe('p1/published/production/project-src.tar.gz')
     expect(publishedSourceStampKey('p1', 'production')).toBe('p1/published/production/project-src.sha')
   })
+})
+
+describe('packRepoArchive', () => {
+  test('stops its tar when the caller goes away', async () => {
+    const dir = tmp('pack-abort-')
+    gitInitWithCommit(dir, 'a.txt', 'a\n')
+    // Incompressible, so gzip is still working long after the abort.
+    writeFileSync(join(dir, '.git', 'big'), Buffer.concat(Array.from({ length: 300 }, () => randomBytes(1024 * 1024))))
+    const out = join(tmpdir(), `abort-${randomUUID()}.tar.gz`)
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 150)
+    try {
+      await expect(packRepoArchive(dir, out, { signal: ac.signal })).rejects.toThrow(/aborted/)
+      const size = statSync(out).size
+      await Bun.sleep(400)
+      expect(statSync(out).size).toBe(size)
+    } finally {
+      rmSync(out, { force: true })
+    }
+  }, 30_000)
 })

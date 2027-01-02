@@ -483,6 +483,13 @@ export const config = {
   repoForegroundMs: parseInt(env('METAL_REPO_HYDRATE_FOREGROUND_MS', '10000'), 10),
 
   /**
+   * How long the host waits for the guest to finish swapping a restored repo
+   * in, including its LFS pull. 75 s was too short for a workspace with ~1 GB
+   * of LFS files: the swap finished seconds after the host gave up on it.
+   */
+  repoAdoptWaitMs: parseInt(env('METAL_REPO_ADOPT_WAIT_MS', '300000'), 10),
+
+  /**
    * How long a running VM may go without ANY archive of it reaching the durable
    * store before the agent calls it out. Prod found this the hard way: a 1.87 GB
    * workspace member could not be exported for 33 minutes (flat 60 s deadline,

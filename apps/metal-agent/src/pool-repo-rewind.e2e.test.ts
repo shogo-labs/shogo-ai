@@ -71,7 +71,7 @@ class TestPool extends MetalWarmPool {
   }
 }
 
-function makePool(guest: FakeGuest, opts: { hydrateTimeoutMs?: number; slackMs?: number; keepStore?: boolean } = {}): TestPool {
+function makePool(guest: FakeGuest, opts: { hydrateTimeoutMs?: number; slackMs?: number; adoptWaitMs?: number; keepStore?: boolean } = {}): TestPool {
   if (!opts.keepStore) {
     s3 = new FakeS3()
     const store = s3
@@ -89,6 +89,7 @@ function makePool(guest: FakeGuest, opts: { hydrateTimeoutMs?: number; slackMs?:
     s3Endpoint: s3.endpoint,
     s3Region: 'us-east-1',
     hydrateTimeoutMs: opts.hydrateTimeoutMs ?? 10_000,
+    repoAdoptWaitMs: opts.adoptWaitMs ?? 0,
   } as MetalConfig
   mkdirSync(cfg.snapDir, { recursive: true })
   mkdirSync(cfg.runDir, { recursive: true })
@@ -266,6 +267,20 @@ describe('the host deadline on the repo adopt', () => {
     expect(s3.keys('conflict/p1/')).toHaveLength(1)
   })
 
+  test('a swap that started in time but finishes late is waited for, not distrusted', async () => {
+    // KIF, 2027-01-01: the reset plus a ~1 GB LFS pull outlasted the host's 75 s
+    // by about ten seconds, so a good restore was written off.
+    const guest = newGuest('legacy', { gitReady: false })
+    const pool = makePool(guest, { hydrateTimeoutMs: 200, slackMs: 100, adoptWaitMs: 5_000 })
+    await seedNewerRepo('p1')
+    setTimeout(() => guest.releaseGitLayer(), 800)
+
+    const a = await pool.assign('p1', ENV)
+    expect(a.repoUntrustedReason).toBeUndefined()
+    expect(a.sourceUntrustedReason).toBeUndefined()
+    expect(guest.read('src/App.tsx')).toBe('repo HEAD\n')
+  })
+
   test('an untrusted tree is never kept as a snapshot, so it cannot come back by resume', async () => {
     const guest = newGuest('legacy', { gitReady: false })
     const pool = makePool(guest, { hydrateTimeoutMs: 200, slackMs: 100 })
@@ -371,20 +386,18 @@ describe('workspace runtimes', () => {
     expect(await pool.resume(ANCHOR, WS_ENV)).toBeNull()
   })
 
-  test('an uncertain adopt distrusts the member, and it is not overwritten', async () => {
+  test('an uncertain adopt fails the open, and the member is not overwritten', async () => {
     const guest = newGuest('legacy', { gitReady: false })
     const pool = makePool(guest, { hydrateTimeoutMs: 200, slackMs: 100 })
     const repo = await repoArchiveOf({ 'm1/App.tsx': 'm1 repo\n' })
     s3.put(`${ANCHOR}/repo.git.tar.gz`, repo.bytes, T0 + HOUR)
     s3.put('m1/project-src.tar.gz', tarOf({ 'App.tsx': 'm1 src\n' }), T0)
 
-    const a = await pool.assign(ANCHOR, WS_ENV)
+    await expect(pool.assign(ANCHOR, WS_ENV)).rejects.toThrow(/did not answer/)
     guest.releaseGitLayer()
     await Promise.all(guest.adopts)
-    expect(guest.read('m1/App.tsx')).toBe('m1 repo\n')
 
-    expect(a.memberData?.m1?.sourceUntrustedReason).toMatch(/did not answer/)
-    await (pool as any).saveWorkspaceMembersToStore(a)
+    expect(pool.getAssigned(ANCHOR)).toBeUndefined()
     expect(untar(s3.body('m1/project-src.tar.gz')!)['App.tsx']).toBe('m1 src\n')
   })
 })
