@@ -20,8 +20,9 @@
  */
 
 import { getShogoCloudUrl } from '../../lib/cloud-urls'
+import { requestZernioV2 } from './zernio-v2'
 
-export const ZERNIO_API_BASE = 'https://zernio.com/api/v1'
+export const ZERNIO_API_BASE = 'https://api.zernio.com/v2'
 export const SOCIAL_RELAY_PATH = '/api/social-relay'
 /**
  * The scope a relayed call belongs to. The desktop sends it so the cloud keeps
@@ -40,7 +41,10 @@ export type SocialMode = 'cloud' | 'relay' | 'byok'
 
 export interface ZernioRequest {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
-  /** Path under the Zernio base, e.g. `/profiles` or `/accounts/acc_1`. */
+  /**
+   * The operation, named as the relay names it, e.g. `/profiles` or
+   * `/accounts/acc_1`. `zernio-v2.ts` maps it to Zernio's own path.
+   */
   path: string
   /** The workspace the call belongs to; scopes the relay and derives routing ids. */
   workspaceId?: string
@@ -182,10 +186,12 @@ async function parseErrorBody(res: Response): Promise<SocialErrorBody> {
 
 function normalizeError(status: number, body: SocialErrorBody, mode: SocialMode): SocialError {
   const platform = typeof body.platform === 'string' ? body.platform : undefined
-  const platformError = typeof body.platformError === 'string' ? body.platformError : undefined
-  // Zernio answers with a string `error`; our own relay (and the rest of the
-  // API) answers with `error: { code, message }`. Read both.
+  // Zernio v2, our own relay and the rest of the API answer with
+  // `error: { code, message }`; an older relay can still pass on a string.
   const nested = body.error && typeof body.error === 'object' ? (body.error as any) : null
+  const platformError = [body.platformError, nested?.details?.platformError?.message].find(
+    (value): value is string => typeof value === 'string' && !!value,
+  )
   const message =
     (typeof body.error === 'string' && body.error) ||
     (typeof nested?.message === 'string' && nested.message) ||
@@ -198,7 +204,8 @@ function normalizeError(status: number, body: SocialErrorBody, mode: SocialMode)
   const details: Record<string, unknown> = {}
   if (platform) details.platform = platform
   if (platformError) details.platformError = platformError
-  if (typeof body.docUrl === 'string') details.docUrl = body.docUrl
+  const docUrl = body.docUrl ?? nested?.docUrl
+  if (typeof docUrl === 'string') details.docUrl = docUrl
   // A caller on a desktop sees the cloud's failure through the relay; saying so
   // is the difference between "our key is broken" and "your sign-in expired".
   if (mode === 'relay') {
@@ -213,12 +220,19 @@ function normalizeError(status: number, body: SocialErrorBody, mode: SocialMode)
   }
   // `profile_external_id_conflict` names the profile that already owns the
   // routing id, so a 409 is adoptable rather than fatal.
-  const existing = (body.details as any)?.existingProfileId ?? body.existingProfileId
+  const existing = (body.details as any)?.existingProfileId ?? nested?.details?.existingProfileId ?? body.existingProfileId
   if (typeof existing === 'string' && existing) details.existingProfileId = existing
   return new SocialError(status, code, message, details)
 }
 
 function createHttpSocialClient(config: SocialClientConfig): SocialClient {
+  const http = createHttpTransport(config)
+  // The relay speaks the operations as they are named here; Zernio speaks v2.
+  if (config.mode === 'relay') return http
+  return { mode: config.mode, request: (req) => requestZernioV2(req, http.request) }
+}
+
+function createHttpTransport(config: SocialClientConfig): SocialClient {
   return {
     mode: config.mode,
     async request<T>(req: ZernioRequest): Promise<T> {

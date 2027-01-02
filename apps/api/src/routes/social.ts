@@ -1263,6 +1263,11 @@ export function socialWebhookRoutes(): Hono {
         rawBody,
         signature: c.req.header(ZERNIO_SIGNATURE_HEADER),
         eventId: c.req.header(ZERNIO_EVENT_ID_HEADER),
+        standard: {
+          id: c.req.header('webhook-id'),
+          timestamp: c.req.header('webhook-timestamp'),
+          signature: c.req.header('webhook-signature'),
+        },
       })
       return c.json(result.body as any, result.status as any)
     } catch (err) {

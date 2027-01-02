@@ -11,6 +11,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { isScopeId } from './local-scope'
 import { zernioId } from './provider-ids'
+import { eventIdToV1, eventOwner, eventToV1, isV2Event, type ZernioEventOwner } from './zernio-webhook-v2'
 
 export const ZERNIO_SIGNATURE_HEADER = 'x-zernio-signature'
 export const ZERNIO_EVENT_ID_HEADER = 'x-zernio-event-id'
@@ -96,8 +97,25 @@ export function zernioEventType(rawBody: string): string | null {
   }
 }
 
-/** Read a verified body into the shape routing and the event map need. */
-export function parseZernioEvent(rawBody: string, eventIdHeader: string | null | undefined): ZernioEvent | null {
+/** The owner of a v2 event that does not name its profile's `externalId`; null for any other body. */
+export function zernioEventOwner(rawBody: string): ZernioEventOwner | null {
+  try {
+    const payload = JSON.parse(rawBody)
+    return isV2Event(payload) && !payload.data.profile ? eventOwner(payload) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Read a verified body into the shape routing and the event map need.
+ * `knownExternalId` is for a body that does not carry the routing id itself.
+ */
+export function parseZernioEvent(
+  rawBody: string,
+  eventIdHeader: string | null | undefined,
+  knownExternalId?: string | null,
+): ZernioEvent | null {
   let payload: any
   try {
     payload = JSON.parse(rawBody)
@@ -105,15 +123,17 @@ export function parseZernioEvent(rawBody: string, eventIdHeader: string | null |
     return null
   }
   if (!payload || typeof payload !== 'object') return null
+  if (isV2Event(payload)) payload = eventToV1(payload)
 
   const type = typeof payload.type === 'string' ? payload.type : typeof payload.event === 'string' ? payload.event : ''
   const profile = Array.isArray(payload.profiles) ? payload.profiles[0] : payload.profile
   const externalId =
     (typeof profile?.externalId === 'string' && profile.externalId) ||
     (typeof payload.externalId === 'string' && payload.externalId) ||
+    knownExternalId ||
     ''
   const id =
-    (typeof eventIdHeader === 'string' && eventIdHeader.trim()) ||
+    (typeof eventIdHeader === 'string' && eventIdToV1(eventIdHeader.trim())) ||
     zernioId(payload) ||
     (typeof payload.eventId === 'string' && payload.eventId) ||
     ''

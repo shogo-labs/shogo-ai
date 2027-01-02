@@ -18,7 +18,7 @@ import { prisma } from '../../lib/prisma'
 import { routeToHomeRegion } from '../../lib/home-region-route'
 import { getSyncEngine } from '../../lib/sync-engine'
 import { emitWorkspaceEvent } from '../workspace-events'
-import { SocialError } from './client'
+import { getSocialClient, SocialError } from './client'
 import { ingestSocialEvent } from './inbox.service'
 import { recordAutomationRun } from './automations.service'
 import { enqueueRelayedEvent } from './relay-events.service'
@@ -33,9 +33,11 @@ import {
   scopeForExternalId,
   socialEventTypeFor,
   verifyZernioSignature,
+  zernioEventOwner,
   zernioEventType,
   type ZernioEvent,
 } from './zernio-webhook'
+import { verifyStandardWebhook, type StandardWebhookHeaders } from './zernio-webhook-v2'
 
 const db = prisma as any
 
@@ -115,7 +117,19 @@ async function applyPostResultEvent(
     },
   })
   if (!row) return { handled: false }
-  await applyProviderPostState(row, record)
+  let remote = record
+  if (record?.type === 'post' && !record.platforms) {
+    const read = await getSocialClient()
+      .request<any>({ workspaceId, method: 'GET', path: `/posts/${encodeURIComponent(zernioPostId)}` })
+      .catch((err) => {
+        if (err instanceof SocialError && err.status === 404) return null
+        throw err
+      })
+    // Deleted since: there is nothing left to read, however often it is redelivered.
+    if (!read) return { handled: false }
+    remote = read.post ?? read
+  }
+  await applyProviderPostState(row, remote)
   return { handled: true, postId: row.id, status: row.status }
 }
 
@@ -307,9 +321,45 @@ async function relayToDesktop(profile: SocialProfileRow, event: ZernioEvent): Pr
 
 export interface ZernioWebhookInput {
   rawBody: string
+  /** `X-Zernio-Signature`: a webhook created with API v1. */
   signature?: string | null
   eventId?: string | null
+  /** `webhook-*`: a webhook created with API v2. */
+  standard?: StandardWebhookHeaders
   secret?: string | null
+}
+
+/**
+ * The routing id of a v2 event that does not carry it: posts, accounts, runs and
+ * new conversations name their own provider ids, and we hold a row for each.
+ */
+async function externalIdFromRows(rawBody: string): Promise<string | null> {
+  const owner = zernioEventOwner(rawBody)
+  if (!owner) return null
+  const { zernioProfileId, zernioAccountId, zernioResourceId, zernioPostId } = owner
+  if (zernioProfileId) {
+    const profile = await db.socialProfile.findUnique({ where: { zernioProfileId } })
+    return profile?.externalId ?? null
+  }
+  if (zernioAccountId) {
+    const account = await db.socialAccount.findUnique({ where: { zernioAccountId }, include: { profile: true } })
+    return account?.profile?.externalId ?? null
+  }
+  if (zernioResourceId) {
+    const automation = await db.socialAutomation.findUnique({
+      where: { zernioResourceId },
+      include: { account: { include: { profile: true } } },
+    })
+    return automation?.account?.profile?.externalId ?? null
+  }
+  if (zernioPostId) {
+    const post = await db.socialPost.findFirst({
+      where: { zernioPostId },
+      include: { targets: { take: 1, include: { account: { include: { profile: true } } } } },
+    })
+    return post?.targets[0]?.account?.profile?.externalId ?? null
+  }
+  return null
 }
 
 /**
@@ -323,7 +373,10 @@ export async function handleZernioWebhook(input: ZernioWebhookInput): Promise<{ 
   if (!secret) {
     return { status: 503, body: { error: { code: 'social_webhook_unconfigured', message: 'ZERNIO_WEBHOOK_SECRET is not configured' } } }
   }
-  if (!verifyZernioSignature({ rawBody: input.rawBody, signature: input.signature, secret })) {
+  const signed = input.standard?.signature
+    ? verifyStandardWebhook({ rawBody: input.rawBody, headers: input.standard, secret })
+    : verifyZernioSignature({ rawBody: input.rawBody, signature: input.signature, secret })
+  if (!signed) {
     return { status: 401, body: { error: { code: 'invalid_signature', message: 'Signature check failed' } } }
   }
 
@@ -331,7 +384,11 @@ export async function handleZernioWebhook(input: ZernioWebhookInput): Promise<{ 
   if (eventType === ZERNIO_TEST_EVENT) {
     return { status: 200, body: { ok: true, test: true } }
   }
-  const event = parseZernioEvent(input.rawBody, input.eventId)
+  const event = parseZernioEvent(
+    input.rawBody,
+    input.eventId ?? input.standard?.id,
+    await externalIdFromRows(input.rawBody),
+  )
   if (!event) {
     if (eventType) {
       // A signed, named event with no profile routing id (`webhook.test` aside,

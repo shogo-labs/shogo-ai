@@ -384,7 +384,7 @@ describe('relay through the real auth chain (AC7)', () => {
       }
       providerCalls.push({ url: String(input), headers })
       return new Response(
-        JSON.stringify({ accounts: [{ id: 'acct_own', platform: 'instagram', username: 'own.ig' }] }),
+        JSON.stringify({ data: [{ id: 'acct_own', platform: 'instagram', username: 'own.ig' }], pagination: { hasMore: false } }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       )
     }) as any
@@ -403,7 +403,7 @@ describe('relay through the real auth chain (AC7)', () => {
     expect(outbound[0].headers.Authorization).toBe(`Bearer ${ownKey}`)
     // The relay, not the desktop, put the master key on the provider call.
     expect(providerCalls).toHaveLength(1)
-    expect(providerCalls[0].url).toStartWith('https://zernio.com/api/v1/accounts')
+    expect(providerCalls[0].url).toStartWith('https://api.zernio.com/v2/accounts')
     expect(providerCalls[0].headers.Authorization).toBe('Bearer zernio_master_must_not_reach_the_desktop')
     expect(outbound[0].url).not.toContain('zernio_master_must_not_reach_the_desktop')
   })
