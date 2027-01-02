@@ -42,6 +42,9 @@ describe('isTunnelPathAllowed — the families the cloud relays', () => {
     '/api/projects/p1/agent-proxy/agent/chat',
     '/api/workspaces/w1/agent-proxy/agent/chat',
     '/api/projects/p1/agent-proxy/agent/workspace/download/a/b.txt',
+    // a project's own preview page and its assets
+    '/api/projects/p1/agent-proxy/p/p1/',
+    '/api/projects/p1/agent-proxy/p/p1/assets/index-abc.js',
     // the desktop data routes the remote interceptor rewrites to a machine
     '/api/projects',
     '/api/projects?workspaceId=w1',
@@ -110,6 +113,14 @@ describe('isTunnelPathAllowed — everything else is refused', () => {
     '/api/projects/p1/agent-proxy',
     '/api/projects/p1/agent-proxy/',
     '/api/projects/p1/agent-proxy/api/local-files',
+    // a preview is only ever the project's own
+    '/api/projects/p1/agent-proxy/p',
+    '/api/projects/p1/agent-proxy/p/',
+    '/api/projects/p1/agent-proxy/p/p2/',
+    '/api/projects/p1/agent-proxy/p/p1/../p2/',
+    '/api/projects/p1/agent-proxy/p/p1/%2e%2e/p2/',
+    '/api/projects/p1/agent-proxy/p/p1%2f..%2fp2/',
+    '/api/workspaces/w1/agent-proxy/p/p1/',
     '/api/projects/p1/agent-proxy/agent-proxy/agent/chat',
     '/api/workspaces/w1/agent-proxy',
     '/api/workspaces/w1/agent-proxy/api/local-files',

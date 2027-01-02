@@ -179,9 +179,11 @@ function isAllowedProjectPath(segments: string[]): boolean {
   // `/api/projects` and `/api/projects/:id`.
   if (segments.length <= 3) return segments.slice(2).every((s) => s.length > 0)
   const subpath = segments[3]
-  // The agent-proxy wrapper: only the agent surface behind it.
+  // The agent-proxy wrapper: the agent surface, and this project's own preview
+  // (`/p/<id>/…`). The ids must match, so one project never opens another's.
   if (subpath === 'agent-proxy') {
-    return segments.length >= 6 && segments[4] === 'agent' && segments[5].length > 0
+    if (segments.length < 6 || segments[5].length === 0) return false
+    return segments[4] === 'agent' || (segments[4] === 'p' && segments[5] === segments[2])
   }
   if (CLOUD_PINNED_PROJECT_SUBPATHS.has(subpath)) return false
   if (subpath === 'heartbeat' && segments[4] === 'sync') return false
