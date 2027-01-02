@@ -24,6 +24,7 @@ import {
   type StagedRootfsReport,
 } from '../lib/metal-placement-registry'
 import { activateRootfsFor, enqueueRefresh } from '../lib/metal-rewarm'
+import { metalCapacityFromFleet, metalCapacityFromStatus } from '../lib/metal-capacity'
 import {
   registerMetalHost,
   getMetalWarmPoolController,
@@ -323,7 +324,10 @@ export function metalRoutes(): Hono {
     if (!authOk(c.req.header('authorization'))) {
       return c.json({ ok: false, error: 'unauthorized' }, 401)
     }
-    return c.json({ ok: true, ...getMetalWarmPoolController().getStatus() })
+    const status = getMetalWarmPoolController().getStatus()
+    // `capacity` is the hosted-e2e probe's view (SHO-743): a saturated host must
+    // classify a red project-boot run `environment:`, not `product:`.
+    return c.json({ ok: true, ...status, capacity: metalCapacityFromStatus(status) })
   })
 
   // GET /api/internal/metal/fleet — every live host any replica has heard from,
@@ -334,7 +338,10 @@ export function metalRoutes(): Hono {
     if (!authOk(c.req.header('authorization'))) {
       return c.json({ ok: false, error: 'unauthorized' }, 401)
     }
-    return c.json({ ok: true, ...(await getMetalWarmPoolController().getFleetStatus()) })
+    const fleet = await getMetalWarmPoolController().getFleetStatus()
+    // Fleet-wide capacity for the e2e probe (SHO-743): /status only sees the
+    // hosts that heartbeat to THIS replica, which is not the fleet.
+    return c.json({ ok: true, ...fleet, capacity: metalCapacityFromFleet(fleet) })
   })
 
   return app

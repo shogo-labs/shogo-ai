@@ -82,11 +82,19 @@ const splitRepairs = meter.createCounter('metal.runtime.split_repairs', {
     'Split-brain audits by outcome: `repaired` (the extra copy was discarded) or `needs_person` ' +
     '(left alone — no placement, busy, or holding work durable does not have)',
 })
-const orphansDestroyed = meter.createCounter('metal.runtime.orphans_destroyed', {
+const orphansDestroyed = meter.createCounter('metal.orphan.reaped', {
   description:
     'Runtimes destroyed because the project/workspace they belong to no longer exists, labelled ' +
     'by kind (project|workspace). A counter, not a gauge: #2470 measured that `metal.host.gauge` ' +
-    'never reaches SigNoz, so a gauge read at scrape time reads 0.',
+    'never reaches SigNoz, so a gauge read at scrape time reads 0. Named `metal.orphan.reaped` by ' +
+    'SHO-743 (was `metal.runtime.orphans_destroyed`): a reap that a host did not confirm is NOT ' +
+    'counted here — see `metal.orphan.reap_failed`.',
+})
+const orphanReapFailures = meter.createCounter('metal.orphan.reap_failed', {
+  description:
+    'Orphan reaps a host did not confirm (network error, 5xx, or a non-ok /destroy), labelled by ' +
+    'kind (project|workspace). The key keeps its first sighting and is retried after the gap; a ' +
+    'sustained rate here is a host that cannot be reached, not a reap in progress.',
 })
 
 let last: RuntimeAuditReport | null = null
@@ -619,8 +627,17 @@ export type OrphanRepairOutcome =
   | { key: string; outcome: 'failed'; error: string }
 
 export interface OrphanRepairDeps {
-  /** Tear a runtime down (the controller's `destroyProject`: VM + snapshots). */
-  destroyProject: (key: string) => Promise<void>
+  /**
+   * Tear a runtime down (the controller's `destroyProject`: VM + snapshots).
+   * `hosts` is where the audit SAW the key, which is the only way to reach it
+   * once its placement was cleared with the owning row. The returned report's
+   * `failures` are hosts that did not confirm — the VM is still there, so the
+   * reap counts as failed and is retried (SHO-743).
+   */
+  destroyProject: (
+    key: string,
+    opts: { hosts: string[] },
+  ) => Promise<{ failures?: Array<{ hostId: string; error: string }> } | void>
   now?: () => number
   /** Minimum gap between the two sightings. Default 15 minutes. */
   minSightingGapMs?: number
@@ -678,11 +695,28 @@ export async function repairOrphanedRuntimes(
       out.push({ key: v.key, outcome: 'deferred_cap' })
       continue
     }
+    let report: { failures?: Array<{ hostId: string; error: string }> } | void
     try {
-      await deps.destroyProject(v.key)
+      report = await deps.destroyProject(v.key, { hosts: v.hosts })
     } catch (err: any) {
       out.push({ key: v.key, outcome: 'failed', error: err?.message ?? String(err) })
+      orphanReapFailures.add(1, { kind: v.ownerKind })
+      // Back off one gap before the next attempt: a host that cannot be reached
+      // must not be hammered on every tick, once per orphan.
+      orphanFirstSeen.set(v.key, at)
       console.error(`[metal-audit] failed to destroy orphaned runtime ${v.key}: ${err?.message ?? err}`)
+      continue
+    }
+    const failures = report?.failures ?? []
+    if (failures.length > 0) {
+      // The VM is still assigned on those hosts. Never count it as reaped, and
+      // back off a gap before retrying: staging's 14 orphans survived precisely
+      // because a swallowed host error read as success here (SHO-743).
+      const reason = failures.map((f) => `${f.hostId} (${f.error})`).join(', ')
+      out.push({ key: v.key, outcome: 'failed', error: reason })
+      orphanReapFailures.add(1, { kind: v.ownerKind })
+      orphanFirstSeen.set(v.key, at)
+      console.error(`[metal-audit] orphan reap NOT confirmed for ${v.key}: ${reason}`)
       continue
     }
     // Start the clock over: if the VM survives the destroy (a host missed it),

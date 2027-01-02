@@ -569,6 +569,57 @@ describe('repairOrphanedRuntimes (SHO-554)', () => {
       err.mockRestore()
     }
   })
+
+  // SHO-743: `destroyProject` no longer throws — it reports which hosts kept the
+  // VM. A reap the host did not confirm is NOT a reap: counting it (the old
+  // behaviour, where every host error was swallowed into a console.warn) is how
+  // staging kept 14 runtimes that no row owned.
+  it('a reap a host did not confirm is reported, not counted, and retried a gap later', async () => {
+    const err = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const attempts: string[] = []
+      const refused = (t: number) => ({
+        ...at(t),
+        destroyProject: async (key: string) => {
+          attempts.push(key)
+          return { failures: [{ hostId: 'h1', error: 'fc process stuck' }] }
+        },
+      })
+      const r = report({ key: `ws:proj:${P1}` })
+      await repairOrphanedRuntimes(r, refused(1_000_000))
+      const out = await repairOrphanedRuntimes(r, refused(1_000_000 + ORPHAN_RESIGHT_GAP_MS))
+      expect(attempts).toEqual([`ws:proj:${P1}`])
+      expect(out[0]).toMatchObject({ key: `ws:proj:${P1}`, outcome: 'failed' })
+      expect(out[0].outcome === 'failed' && out[0].error).toContain('fc process stuck')
+
+      // The first sighting survives the failure, so the retry is one gap away
+      // rather than every tick.
+      const again = await repairOrphanedRuntimes(r, refused(1_000_000 + ORPHAN_RESIGHT_GAP_MS + 1000))
+      expect(attempts).toHaveLength(1)
+      expect(again[0]).toMatchObject({ key: `ws:proj:${P1}`, outcome: 'awaiting_second_sighting' })
+
+      const retried = await repairOrphanedRuntimes(r, refused(1_000_000 + 2 * ORPHAN_RESIGHT_GAP_MS))
+      expect(attempts).toHaveLength(2)
+      expect(retried[0]).toMatchObject({ key: `ws:proj:${P1}`, outcome: 'failed' })
+    } finally {
+      err.mockRestore()
+    }
+  })
+
+  it('reaps on the hosts the audit saw, not only the live/placed set', async () => {
+    const seen: Array<{ key: string; hosts: string[] }> = []
+    const deps = (t: number) => ({
+      ...at(t),
+      destroyProject: async (key: string, opts: { hosts: string[] }) => {
+        seen.push({ key, hosts: opts.hosts })
+        return { failures: [] }
+      },
+    })
+    const r = report({ key: `ws:${P1}` })
+    await repairOrphanedRuntimes(r, deps(1_000_000))
+    await repairOrphanedRuntimes(r, deps(1_000_000 + ORPHAN_RESIGHT_GAP_MS))
+    expect(seen).toEqual([{ key: `ws:${P1}`, hosts: ['h1'] }])
+  })
 })
 
 describe('MetalFleetReconciler reaps orphans on its own tick (SHO-554)', () => {

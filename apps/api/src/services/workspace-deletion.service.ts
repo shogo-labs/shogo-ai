@@ -17,6 +17,7 @@
  */
 
 import { workspaceFileInventory, type WorkspaceFileInventory } from './workspace-files.service'
+import type { WorkspaceRuntimeTeardown } from '../lib/substrate/router'
 import {
   billingCancelFailedMessage,
   blockedMessage,
@@ -81,6 +82,14 @@ export interface PrepareWorkspaceDeletionOptions {
   chargeOverage?: (workspaceId: string, reason: 'final') => Promise<number>
   /** Injected in tests; defaults to `purgeWorkspaceBuckets`. */
   purgeBuckets?: (workspaceId: string) => Promise<{ deleted: number; projects: number }>
+  /**
+   * Injected in tests; defaults to `destroyWorkspaceRuntimes` (the substrate
+   * router), which tears down every runtime the workspace's projects hold.
+   */
+  teardownRuntimes?: (
+    workspaceId: string,
+    projectIds: string[],
+  ) => Promise<WorkspaceRuntimeTeardown>
 }
 
 export interface WorkspaceDeletionTeardown {
@@ -88,6 +97,8 @@ export interface WorkspaceDeletionTeardown {
   canceled: WorkspaceBillingSubscription[]
   /** Bucket purge result, or `null` when the purge failed (it only warns). */
   purged: { deleted: number; projects: number } | null
+  /** Runtimes the delete destroyed, or `null` when the teardown threw. */
+  runtimes: { keys: number; failures: number } | null
 }
 
 export type PrepareWorkspaceDeletionResult =
@@ -176,6 +187,45 @@ export async function prepareWorkspaceDeletion(
     )
   }
 
+  // Metal runtimes (SHO-743): every runtime the workspace's projects hold, plus
+  // the workspace session runtime. A workspace delete cascades its project rows
+  // through Prisma, so the project DELETE hook — the only thing that destroys a
+  // project's runtime — never runs, and every microVM the workspace had assigned
+  // outlived it (staging's host carried 14 of them). Runs before the row delete
+  // because the project ids it walks are still present. A failure is logged and
+  // counted, not fatal: the owner asked for the delete, and the orphan reaper
+  // reaps whatever a host keeps (SHO-554).
+  let runtimes: WorkspaceDeletionTeardown['runtimes'] = null
+  try {
+    const projectRows = await options.prisma.project.findMany({
+      where: { workspaceId },
+      select: { id: true },
+    })
+    const projectIds: string[] = (projectRows ?? []).map((p: { id: string }) => p.id)
+    const teardownRuntimes =
+      options.teardownRuntimes ??
+      (await import('../lib/substrate/router')).destroyWorkspaceRuntimes
+    const report: WorkspaceRuntimeTeardown = await teardownRuntimes(workspaceId, projectIds)
+    runtimes = { keys: report.keys.length, failures: report.failures.length }
+    if (report.failures.length > 0) {
+      console.error(
+        `[workspace-deletion] ${report.failures.length} runtime teardown step(s) for ${workspaceId} ` +
+          'were not confirmed — the orphan reaper retries them:',
+        report.failures.map((f) => `${f.key} on ${f.hostId || 'substrate'} (${f.error})`).join('; '),
+      )
+    } else if (report.keys.length > 0) {
+      console.log(
+        `[workspace-deletion] destroyed ${report.keys.length} runtime(s) for ${workspaceId} ` +
+          `across ${projectIds.length} project(s)`,
+      )
+    }
+  } catch (err: any) {
+    console.error(
+      `[workspace-deletion] runtime teardown for ${workspaceId} failed:`,
+      err?.message ?? err,
+    )
+  }
+
   // Project buckets (SHO-491): every object of every project in this workspace,
   // plus the index rows. Runs before the row delete because the project rows
   // the purge walks are still present — a cascade would take them first. A
@@ -195,5 +245,5 @@ export async function prepareWorkspaceDeletion(
     console.warn(`[workspace-deletion] bucket purge for ${workspaceId} failed:`, err?.message ?? err)
   }
 
-  return { ok: true, canceled: teardown.canceled, purged }
+  return { ok: true, canceled: teardown.canceled, purged, runtimes }
 }

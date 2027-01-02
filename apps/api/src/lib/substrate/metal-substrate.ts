@@ -30,7 +30,7 @@ export interface MetalBackend {
   getMetalProjectUrl(projectId: string): Promise<string>
   getProjectStatus(projectId: string): Promise<{ exists: boolean; ready: boolean; replicas: number; url?: string }>
   stopProject(projectId: string): Promise<StopResult>
-  destroyProject(projectId: string): Promise<void>
+  destroyProject(projectId: string): Promise<{ failures?: Array<{ hostId: string; error: string }> }>
   resizeProject(projectId: string, resources: { cpu?: string; memory?: string; disk?: string; minScale?: number }): Promise<ResizeOutcome[]>
   resizeWorkspaceRuntime(workspaceId: string, resources: { disk?: string }): Promise<ResizeOutcome[]>
   listProjects(): Promise<RuntimeSummary[]>
@@ -42,7 +42,10 @@ export interface MetalBackend {
   ): Promise<{ url: string; hostId?: string; region?: string }>
   /** The published microVM's own status, for the readiness wait (SHO-536 §C). */
   getPublishedStatus(projectId: string): Promise<{ exists: boolean; ready: boolean; message?: string }>
-  destroyPublished(projectId: string, subdomain?: string): Promise<void>
+  destroyPublished(
+    projectId: string,
+    subdomain?: string,
+  ): Promise<{ failures?: Array<{ hostId: string; error: string }> }>
   setPublishedAlwaysOn(projectId: string, subdomain: string, on: boolean): Promise<void>
   /** Write the project's source backup (what a published microVM boots from) from its running runtimes. */
   backupProjectSource(
@@ -131,10 +134,20 @@ export class MetalSubstrate implements ProjectSubstrate {
 
   async destroy(projectId: string): Promise<void> {
     // The bare key covers runtimes booted before the workspace-runtime cutover.
-    await Promise.all([
+    const reports = await Promise.all([
       this.backend.destroyProject(projectKey(projectId)),
       this.backend.destroyProject(projectId),
     ])
+    // A host that refused still holds the VM. Surface it so the caller (the
+    // project delete hook, the workspace teardown) records a teardown that did
+    // not happen instead of reporting a clean delete (SHO-743).
+    const failures = reports.flatMap((r) => r?.failures ?? [])
+    if (failures.length > 0) {
+      throw new Error(
+        `${failures.length} host(s) still hold ${projectKey(projectId)}: ` +
+          failures.map((f) => `${f.hostId} (${f.error})`).join(', '),
+      )
+    }
   }
 
   async listAll(): Promise<RuntimeSummary[]> {
