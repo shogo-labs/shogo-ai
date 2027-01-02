@@ -10,7 +10,6 @@
  * the desktop's user should mint a key here instead.
  */
 import { randomUUID } from 'node:crypto'
-import { hashApiKey } from '../../lib/api-keys-mint'
 
 export interface LocalWindowKey {
   key: string
@@ -26,6 +25,9 @@ export async function createLocalWindowKey(
   db: any,
   opts: { workspaceId: string; userId: string; key?: string },
 ): Promise<LocalWindowKey> {
+  // Loaded on use: a static import opens the prisma client before the suite has
+  // pointed DATABASE_URL at its test database.
+  const { hashApiKey } = await import('../../lib/api-keys-mint')
   const key = opts.key ?? `shogo_sk_localwindow${randomUUID().replace(/-/g, '')}`
   await db.apiKey.create({
     data: {

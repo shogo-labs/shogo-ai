@@ -28,6 +28,8 @@ import { Hono } from 'hono'
 import { WorkerTunnel, type RuntimeResolver } from '@shogo-ai/worker/tunnel'
 
 process.env.SHOGO_LOCAL_MODE = 'true'
+// Remote access is on for this suite (SHO-755).
+process.env.SHOGO_REMOTE_ACCESS_ENABLED = 'true'
 
 const INSTANCE_ID = 'inst-sho526-e2e'
 const WORKSPACE_ID = 'ws-1'
