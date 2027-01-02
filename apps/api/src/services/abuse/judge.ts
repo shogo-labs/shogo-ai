@@ -11,10 +11,10 @@
 
 import { generateText } from 'ai'
 import { z } from 'zod'
-import { resolveAgentModeDefault } from '@shogo/model-catalog'
 import { resolveLanguageModel } from '../../lib/resolve-language-model'
 import { capText } from '../../lib/cap-text'
 import {
+  ABUSE_JUDGE_MODEL_ID,
   ABUSE_JUDGE_MAX_INPUT_CHARS,
   ABUSE_JUDGE_MAX_OUTPUT_TOKENS,
   ABUSE_JUDGE_MAX_TURNS,
@@ -23,6 +23,7 @@ import {
   type AbuseCategory,
   type AbuseConfidence,
 } from '../../config/abuse-config'
+import { ensureInternalProxyConfig } from '../../lib/internal-proxy-config'
 import { redactSecrets } from '../../lib/redact-secrets'
 import type { CandidateTurn } from './candidates'
 
@@ -115,7 +116,11 @@ export async function judgeCandidate(
   turns: CandidateTurn[],
   clusterNote?: string,
 ): Promise<JudgeResult | null> {
-  const modelId = resolveAgentModeDefault('basic')
+  // The proxy credentials are minted at server boot; a judge invoked from a
+  // context that never ran that bootstrap (a replay script, a test) still needs
+  // them, and the call is a no-op once they are set.
+  await ensureInternalProxyConfig()
+  const modelId = ABUSE_JUDGE_MODEL_ID
   const resolved = resolveLanguageModel(modelId, {
     headers: { 'x-shogo-usage-tag': 'abuse_check' },
   })
