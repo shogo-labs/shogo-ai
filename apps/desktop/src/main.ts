@@ -50,6 +50,7 @@ import { openLocalFile, revealLocalFile } from './local-file-target'
 import { buildHostLimits, hostRuntimeView, writeHostLimits } from './host-limits'
 import { normalizeExecMemoryMB } from './runtime-memory'
 import { buildLocalCsp } from './local-csp'
+import { liftLocalConnectionLimit } from './connection-limit'
 import { decidePermission, isTrustedAppOrigin, type TrustedOriginOptions } from './session-permissions'
 import { runSpotlightHint, SPOTLIGHT_SETTINGS_URL } from './spotlight-hint'
 import type { WorkspacesDirDecision } from './spotlight-exclusion'
@@ -200,6 +201,8 @@ protocol.registerSchemesAsPrivileged([
     },
   },
 ])
+
+liftLocalConnectionLimit(app.commandLine)
 
 // Running a dev build next to an installed Shogo is otherwise impossible:
 // the packaged app holds the single-instance lock and owns the default
