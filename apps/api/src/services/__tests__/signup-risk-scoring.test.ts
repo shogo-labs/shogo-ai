@@ -87,6 +87,11 @@ describe('disposable and blocked domains', () => {
     }
   })
 
+  test('the active yessir credit-farming domain and subdomains are rejected', () => {
+    expect(isBlockedEmailDomain('pool-abc12345@yessir.com')).toBe(true)
+    expect(isBlockedEmailDomain('pool-abc12345@relay.yessir.com')).toBe(true)
+  })
+
   test('a subdomain of a blocked provider is blocked too', () => {
     // Parent-walk matching: no entry exists for mail.mailinator.com.
     expect(isBlockedEmailDomain('ops@mail.mailinator.com')).toBe(true)
