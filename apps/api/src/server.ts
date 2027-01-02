@@ -348,8 +348,6 @@ const sendInvitationEmail: any = cloud.sendInvitationEmail ?? (async () => {})
 const sendProjectInviteEmail: any = cloud.sendProjectInviteEmail ?? (async () => {})
 const sendMemberRemovedEmail: any = cloud.sendMemberRemovedEmail ?? (async () => {})
 const sendAccountDeletedEmail: any = cloud.sendAccountDeletedEmail ?? (async () => {})
-const identifyUser: any = cloud.identifyUser ?? (async () => {})
-const unsubscribeUser: any = cloud.unsubscribeUser ?? (async () => {})
 const getUnreadNotificationCount: any = cloud.getUnreadNotificationCount ?? (async () => 0)
 const notifyPaymentReceipt: any = cloud.notifyPaymentReceipt ?? (async () => {})
 const notifyPaymentFailed: any = cloud.notifyPaymentFailed ?? (async () => {})
@@ -11509,16 +11507,6 @@ app.post('/api/webhooks/stripe', async (c) => {
                   includedUsdTotal: `$${includedUsd}`,
                   dashboardUrl: `${baseUrl}/billing`,
                 }).catch((err: any) => console.error('[Webhook] plan-upgraded email failed:', err))
-
-                // FIRE-AND-FORGET: update Loops contact with new plan
-                // and unsubscribe from free-user drip/conversion sequences
-                const ownerId = workspace?.members?.[0]?.user?.id
-                if (ownerId) {
-                  identifyUser(ownerId, { email: ownerEmail, plan: planId })
-                    .catch((err: any) => console.error('[Loops] identify failed:', err))
-                  unsubscribeUser(ownerId)
-                    .catch((err: any) => console.error('[Loops] unsubscribe failed:', err))
-                }
               }
             } catch (emailErr: any) {
               console.error('[Webhook] plan-upgraded email lookup failed:', emailErr.message)

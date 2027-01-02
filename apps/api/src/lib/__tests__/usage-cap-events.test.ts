@@ -4,7 +4,7 @@
  * Every 402 in the API builds its payload through `buildUsageLimitInfo`, so
  * that is the single place a cap gets recorded (SHO-258 §2): `firstCapHitAt`
  * set once, the wallet's `capNotifyPendingAt` flag for the reset job, and one
- * `hit_cap` event. The prisma and Loops layers are faked here — the point is
+ * `hit_cap` event. The prisma and analytics layers are faked here — the point is
  * the contract, not the transport.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
@@ -40,8 +40,19 @@ mock.module('../prisma', () => ({
   },
 }))
 
-mock.module('../../services/loops.service', () => ({
-  trackEvent: (userId: string, name: string, props: any) => {
+const upgradeEmails: Array<{ userId: string; workspaceId: string }> = []
+mock.module('../usage-limit-email', () => ({
+  sendUsageLimitUpgradeEmail: async (userId: string, workspaceId: string) => {
+    upgradeEmails.push({ userId, workspaceId })
+    return true
+  },
+}))
+
+const productEvents = { ...(await import('../product-events')) }
+mock.module('../product-events', () => ({
+  ...productEvents,
+  trackAnalyticsEvent: (userId: string, name: any, props: any, opts?: any) => {
+    if (name !== 'hit_cap') return productEvents.trackAnalyticsEvent(userId, name, props, opts)
     events.push({ userId, name, props })
     return Promise.resolve()
   },
@@ -61,6 +72,7 @@ function exhaustedWeek() {
 beforeEach(() => {
   updates.length = 0
   events.length = 0
+  upgradeEmails.length = 0
   windowsImpl = async () => exhaustedWeek()
   userCreatedAt = null
   userUpdateCount = 1
@@ -85,6 +97,8 @@ describe('usage cap recording', () => {
       name: 'hit_cap',
       props: { workspace_id: 'ws-1', window: 'weekly', source: 'workspace-chat' },
     })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(upgradeEmails).toEqual([{ userId: 'u-1', workspaceId: 'ws-1' }])
   })
 
   it('records the cap without a user when the turn is billed as system', async () => {
@@ -181,7 +195,6 @@ describe('preview_seen', () => {
       ['preview_seen', 'proj-a', false],
     ])
     expect(captured.every((e) => e.distinct_id === 'pv-1')).toBe(true)
-    // PostHog only: drip campaigns do not read it.
     expect(events).toHaveLength(0)
   })
 

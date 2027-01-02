@@ -9,7 +9,7 @@
  * `persistUserMessageForTurn` with `surface: 'project'`, and that write sends
  * the event. Drop either and these fail even though the helper still works.
  *
- * Nothing leaves the process: Loops is a spy module and PostHog/Bun fetch are
+ * Nothing leaves the process: PostHog/Bun fetch are
  * mocked. The chat upstream is a canned turn-complete SSE stream.
  *
  *   bun test apps/api/src/__tests__/sho-700-chat-message-posthog.acceptance.test.ts
@@ -33,23 +33,9 @@ process.env.POSTHOG_HOST = POSTHOG_HOST
 
 let memberFindFirstImpl: () => Promise<any> = async () => ({ id: 'member-1' })
 
-interface LoopsCall {
-  userId: string
-  event: string
-  properties: Record<string, unknown>
-}
-const loopsCalls: LoopsCall[] = []
 
 // ─── Mocks — must come before any dynamic import of project-chat ─────────────
 
-mock.module('../services/loops.service', () => ({
-  trackEvent: async (userId: string, event: string, properties: Record<string, unknown>) => {
-    loopsCalls.push({ userId, event, properties })
-  },
-  identifyUser: async () => {},
-  unsubscribeUser: async () => {},
-  resubscribeUser: async () => {},
-}))
 
 mock.module('@shogo/model-catalog', () => ({
   getModelTier: (_modelId: string) => 'standard',
@@ -265,7 +251,6 @@ async function chatTurn(body: Record<string, unknown>, auth: CallerAuth = null) 
 }
 
 beforeEach(() => {
-  loopsCalls.length = 0
   posthogCalls = []
   posthogStatus = 200
   memberFindFirstImpl = async () => ({ id: 'member-1' })
@@ -295,10 +280,10 @@ afterAll(() => {
   rmSync(WORKSPACES_DIR, { recursive: true, force: true })
 })
 
-describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () => {
+describe('SHO-700 — a chat turn reaches PostHog from the route', () => {
   test('a real user turn posts chat_message_sent to PostHog keyed by user id and project', async () => {
     await chatTurn({ userId: 'u-real', chatSessionId: 'c-1' }, SIGNED_IN)
-    await settleUntil(() => posthogCalls.length > 0 && loopsCalls.length > 0)
+    await settleUntil(() => posthogCalls.length > 0)
 
     expect(posthogCalls).toHaveLength(1)
     expect(posthogCalls[0].url).toBe(`${POSTHOG_HOST}/capture/`)
@@ -306,40 +291,28 @@ describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () 
     expect(posthogCalls[0].body.event).toBe('chat_message_sent')
     expect(posthogCalls[0].body.distinct_id).toBe('u-real')
     expect(posthogCalls[0].body.properties).toMatchObject({ project_id: 'p-1', surface: 'project', typed: true })
-
-    // Drip campaign unchanged: Loops still sees the same turn.
-    expect(loopsCalls).toEqual([
-      {
-        userId: 'u-real',
-        event: 'chat_message_sent',
-        properties: { surface: 'project', typed: true, project_id: 'p-1' },
-      },
-    ])
   })
 
-  test('a runtime/system turn sends nothing to either sink', async () => {
+  test('a runtime/system turn sends nothing', async () => {
     await chatTurn({ userId: 'system', chatSessionId: 'c-2' }, { userId: 'u-owner', via: 'runtimeToken' })
     await wait(300)
 
     expect(posthogCalls).toHaveLength(0)
-    expect(loopsCalls).toHaveLength(0)
   })
 
-  test('a turn with no billing user sends nothing to either sink', async () => {
+  test('a turn with no billing user sends nothing', async () => {
     await chatTurn({ chatSessionId: 'c-3' })
     await wait(300)
 
     expect(posthogCalls).toHaveLength(0)
-    expect(loopsCalls).toHaveLength(0)
   })
 
-  test('without a PostHog key the turn still reaches Loops and the chat still streams', async () => {
+  test('without a PostHog key the chat still streams', async () => {
     delete process.env.POSTHOG_API_KEY
     await chatTurn({ userId: 'u-real', chatSessionId: 'c-4' }, SIGNED_IN)
-    await settleUntil(() => loopsCalls.length > 0)
+    await wait(300)
 
     expect(posthogCalls).toHaveLength(0)
-    expect(loopsCalls).toHaveLength(1)
   })
 
   test('a PostHog outage or 500 never affects the chat response', async () => {
@@ -349,10 +322,9 @@ describe('SHO-700 — a chat turn reaches PostHog and Loops from the route', () 
 
     posthogStatus = 'throw'
     await chatTurn({ userId: 'u-real', chatSessionId: 'c-6' }, SIGNED_IN)
-    await settleUntil(() => loopsCalls.length >= 2)
+    await wait(300)
 
-    // Both turns completed with a full stream, and Loops still got both.
+    // Both turns completed with a full stream.
     expect(posthogCalls).toHaveLength(1)
-    expect(loopsCalls).toHaveLength(2)
   })
 })

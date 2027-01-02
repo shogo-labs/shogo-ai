@@ -6,15 +6,13 @@
  * Invites are sent from Settings, the project access panel, onboarding team
  * setup, the sidebar and agent tools, so the API is the one place that sees
  * all of them. Chat turns are seen in the project-chat route, which serves
- * web, desktop and mobile alike. Each event goes to Loops (drip campaigns)
- * and to PostHog when `POSTHOG_API_KEY` is set. The PostHog `distinct_id` is
+ * web, desktop and mobile alike. Each event goes to PostHog when `POSTHOG_API_KEY` is set. The PostHog `distinct_id` is
  * the user id, which the app passes to `posthog.identify`, so these land on
  * the same person as client events.
  *
  * Analytics must never break the request: nothing here throws or waits long.
  */
 import { createHash } from 'node:crypto'
-import { trackEvent as loopsTrackEvent } from '../services/loops.service'
 
 export const INVITE_EVENTS = {
   SENT: 'invite_sent',
@@ -51,7 +49,6 @@ export function inviteEventProperties(input: InviteEventInput): Record<string, s
     invited_by: input.invitedBy,
     emailed: input.emailed,
   }
-  // Loops rejects null event properties.
   return Object.fromEntries(
     Object.entries(props).filter(([, v]) => v !== null && v !== undefined && v !== ''),
   ) as Record<string, string | boolean>
@@ -92,12 +89,7 @@ export async function captureProductEvent(
   properties: Record<string, string | boolean>,
 ): Promise<void> {
   if (!userId) return
-  await Promise.all([
-    loopsTrackEvent(userId, event, properties).catch((err: any) =>
-      console.warn(`[ProductEvents] Loops ${event} failed: ${err?.message ?? err}`),
-    ),
-    capturePostHog(userId, event, properties),
-  ])
+  await capturePostHog(userId, event, properties)
 }
 
 /** Fire-and-forget: the caller's response does not wait on analytics. */
@@ -148,6 +140,12 @@ export const ANALYTICS_EVENTS = {
   ACTIVATED: 'activated',
   ENGAGED: 'engaged',
   RETURNED: 'returned',
+  SIGNUP: 'signup',
+  SIGNUP_RISK_SCORED: 'signup_risk_scored',
+  SIGNUP_RISK_FAILED: 'signup_risk_failed',
+  HIT_CAP: 'hit_cap',
+  PROJECT_CREATED: 'project_created',
+  FIRST_HEARTBEAT_SCHEDULED: 'first_heartbeat_scheduled',
 } as const
 
 export type AnalyticsEvent = (typeof ANALYTICS_EVENTS)[keyof typeof ANALYTICS_EVENTS]
@@ -342,16 +340,8 @@ export function trackBillingEvent(
   const clean = Object.fromEntries(
     Object.entries(properties).filter(([, v]) => v !== null && v !== undefined && v !== ''),
   ) as Record<string, string | number | boolean>
-  const loopsProps = Object.fromEntries(
-    Object.entries(clean).map(([k, v]) => [k, typeof v === 'number' ? String(v) : v]),
-  ) as Record<string, string | boolean>
-  return Promise.all([
-    loopsTrackEvent(userId, event, loopsProps).catch((err: any) =>
-      console.warn(`[ProductEvents] Loops ${event} failed: ${err?.message ?? err}`),
-    ),
-    capturePostHog(userId, event, clean, {
-      ...(opts?.dedupeKey ? { uuid: billingEventUuid(event, opts.dedupeKey) } : {}),
-      ...(opts?.timestamp ? { timestamp: opts.timestamp } : {}),
-    }),
-  ]).then(() => {}).catch(() => {})
+  return capturePostHog(userId, event, clean, {
+    ...(opts?.dedupeKey ? { uuid: billingEventUuid(event, opts.dedupeKey) } : {}),
+    ...(opts?.timestamp ? { timestamp: opts.timestamp } : {}),
+  }).then(() => {}).catch(() => {})
 }

@@ -976,12 +976,6 @@ spec:
                   name: api-secrets
                   key: SMTP_PASSWORD
                   optional: true
-            - name: LOOPS_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: api-secrets
-                  key: LOOPS_API_KEY
-                  optional: true
             - name: POSTHOG_API_KEY
               valueFrom:
                 secretKeyRef:

@@ -4,17 +4,9 @@
  * The first-session funnel events that were requested but never sent:
  * `return_visit`, `chat_message_sent` from every chat surface, and the
  * PostHog-only helper the preview / publish / milestone events go through.
- * PostHog is faked at `fetch`, Loops at its module.
+ * PostHog is faked at `fetch`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
-
-const loops: Array<{ userId: string; name: string; props: any }> = []
-mock.module('../../services/loops.service', () => ({
-  trackEvent: (userId: string, name: string, props: any) => {
-    loops.push({ userId, name, props })
-    return Promise.resolve()
-  },
-}))
 
 const {
   ANALYTICS_EVENTS,
@@ -36,7 +28,6 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 beforeEach(() => {
   captured = []
-  loops.length = 0
   process.env.POSTHOG_API_KEY = 'phc_test'
   globalThis.fetch = mock(async (_url: string, init: RequestInit) => {
     captured.push(JSON.parse(String(init.body)))
@@ -87,7 +78,6 @@ describe('trackReturnVisit', () => {
     expect(captured[0].distinct_id).toBe('rv-2')
     expect(captured[0].properties.days_since_signup).toBe(2)
     // Not a drip-campaign event.
-    expect(loops).toHaveLength(0)
   })
 
   test('the uuid is keyed to the user and day, so another pod sends the same event', async () => {
@@ -118,14 +108,11 @@ describe('trackChatMessageEvent', () => {
       expect.objectContaining({ surface: 'project', typed: false, project_id: 'p-1' }),
     ])
     expect(captured[0].properties.project_id).toBeUndefined()
-    // Loops still gets it: drip campaigns key on chat_message_sent.
-    expect(loops.map((e) => e.name)).toEqual(['chat_message_sent', 'chat_message_sent'])
   })
 
   test('the runtime system token is not a person', async () => {
     await trackChatMessageEvent('system', { surface: 'project', typed: true, projectId: 'p-1' })
     expect(captured).toHaveLength(0)
-    expect(loops).toHaveLength(0)
   })
 })
 

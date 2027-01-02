@@ -25,7 +25,7 @@ export const EVENTS = {
   WORKSPACE_SWITCHED: 'workspace_switched',
   UPGRADE_CLICKED: 'upgrade_clicked',
   // Activation signals (SHO-258 §§2,7): mirrored server-side as
-  // users.firstCapHitAt / firstPreviewSeenAt + the Loops `hit_cap` event.
+  // users.firstCapHitAt / firstPreviewSeenAt + the `hit_cap` event.
   // `preview_seen` is sent by the API's preview route, not from here.
   USAGE_LIMIT_HIT: 'hit_cap',
   PREVIEW_SEEN: 'preview_seen',

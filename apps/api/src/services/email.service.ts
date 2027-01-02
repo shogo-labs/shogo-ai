@@ -690,6 +690,35 @@ export async function sendFirstBuildNudgeEmail(params: {
   )
 }
 
+/** The onboarding and upgrade emails that used to be Loops workflows. */
+export type LifecycleTemplate =
+  | 'drip-stuck-nudge'
+  | 'drip-first-action'
+  | 'drip-re-engagement'
+  | 'drip-power-up'
+  | 'conversion-usage-limit'
+  | 'conversion-power-user'
+  | 'conversion-win-back'
+
+export async function sendLifecycleEmail(params: {
+  template: LifecycleTemplate
+  to: string
+  data: Record<string, string>
+  unsubscribeUrl: string
+}): Promise<{ success: boolean; error?: string }> {
+  return sendTemplateEmail(
+    params.template,
+    params.to,
+    { ...params.data, unsubscribeUrl: params.unsubscribeUrl },
+    {
+      headers: {
+        'List-Unsubscribe': `<${params.unsubscribeUrl}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+    },
+  )
+}
+
 /**
  * Send a member joined notification email
  */

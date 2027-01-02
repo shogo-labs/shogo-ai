@@ -28,6 +28,7 @@ export { paymentActionRequiredTemplate } from './billing/payment-action-required
 export { usageOverageChargedTemplate } from './billing/usage-overage-charged.js'
 export { usageApproachingLimitTemplate } from './billing/usage-approaching-limit.js'
 export { trialUnavailableTemplate } from './billing/trial-unavailable.js'
+export { trialEndingTemplate } from './billing/trial-ending.js'
 
 // Workspace
 export { memberJoinedTemplate } from './workspace/member-joined.js'
@@ -82,6 +83,7 @@ import { paymentActionRequiredTemplate } from './billing/payment-action-required
 import { usageOverageChargedTemplate } from './billing/usage-overage-charged.js'
 import { usageApproachingLimitTemplate } from './billing/usage-approaching-limit.js'
 import { trialUnavailableTemplate } from './billing/trial-unavailable.js'
+import { trialEndingTemplate } from './billing/trial-ending.js'
 import { memberJoinedTemplate } from './workspace/member-joined.js'
 import { channelDigestTemplate } from './workspace/channel-digest.js'
 import { memberRemovedTemplate } from './workspace/member-removed.js'
@@ -124,6 +126,7 @@ export const allTemplates: EmailTemplate[] = [
   usageOverageChargedTemplate,
   usageApproachingLimitTemplate,
   trialUnavailableTemplate,
+  trialEndingTemplate,
   memberJoinedTemplate,
   memberRemovedTemplate,
   channelDigestTemplate,

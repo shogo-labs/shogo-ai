@@ -101,8 +101,8 @@ function trackFirstHeartbeat(projectId: string): void {
     .findUnique({ where: { id: projectId }, select: { createdBy: true } })
     .then(async (proj: { createdBy: string | null } | null) => {
       if (!proj?.createdBy) return
-      const { trackEvent } = await import('./loops.service')
-      await trackEvent(proj.createdBy, 'first_heartbeat_scheduled', { project_id: projectId })
+      const { ANALYTICS_EVENTS, trackAnalyticsEvent } = await import('../lib/product-events')
+      await trackAnalyticsEvent(proj.createdBy, ANALYTICS_EVENTS.FIRST_HEARTBEAT_SCHEDULED, { project_id: projectId })
     })
     .catch(() => {})
 }

@@ -37,7 +37,6 @@ import {
   sendMemberRemovedEmail,
   sendAccountDeletedEmail,
 } from './services/email.service'
-import { identifyUser, unsubscribeUser } from './services/loops.service'
 import { getUnreadNotificationCount } from './services/notification.service'
 import { notifyPaymentReceipt, notifyPaymentFailed, notifyPaymentActionRequired } from './services/billing-alerts.service'
 import { STRIPE_API_VERSION, resolveInvoiceSubscriptionId } from './lib/stripe-helpers'
@@ -112,8 +111,6 @@ export {
   sendMemberJoinedEmail,
   sendMemberRemovedEmail,
   sendAccountDeletedEmail,
-  identifyUser,
-  unsubscribeUser,
   getUnreadNotificationCount,
   notifyPaymentReceipt,
   notifyPaymentFailed,

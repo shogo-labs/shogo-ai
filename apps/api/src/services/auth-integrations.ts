@@ -11,23 +11,19 @@
  * imports, erased at build time) so its return shapes cannot drift.
  */
 import type * as EmailModule from './email.service'
-import type * as LoopsModule from './loops.service'
 import type * as AffiliateModule from './affiliate.service'
 
 type AuthIntegrations = Pick<
   typeof EmailModule,
   'sendWelcomeEmail' | 'sendPasswordResetEmail' | 'sendEmailVerificationEmail' | 'sendVerificationCodeEmail'
 > &
-  Pick<typeof LoopsModule, 'identifyUser' | 'trackEvent'> &
   Pick<typeof AffiliateModule, 'resolveAttributionForUser'>
 
 let email: typeof EmailModule | null = null
-let loops: typeof LoopsModule | null = null
 let affiliate: typeof AffiliateModule | null = null
 if (process.env.SHOGO_LOCAL_MODE !== 'true') {
-  ;[email, loops, affiliate] = await Promise.all([
+  ;[email, affiliate] = await Promise.all([
     import('./email.service'),
-    import('./loops.service'),
     import('./affiliate.service'),
   ])
 }
@@ -39,8 +35,6 @@ export const localAuthIntegrations: AuthIntegrations = {
   sendPasswordResetEmail: emailDisabled,
   sendEmailVerificationEmail: emailDisabled,
   sendVerificationCodeEmail: emailDisabled,
-  identifyUser: async () => {},
-  trackEvent: async () => {},
   resolveAttributionForUser: async () => null,
 }
 
@@ -53,9 +47,5 @@ export const sendEmailVerificationEmail: AuthIntegrations['sendEmailVerification
   (email ?? localAuthIntegrations).sendEmailVerificationEmail(...args)
 export const sendVerificationCodeEmail: AuthIntegrations['sendVerificationCodeEmail'] = (...args) =>
   (email ?? localAuthIntegrations).sendVerificationCodeEmail(...args)
-export const identifyUser: AuthIntegrations['identifyUser'] = (...args) =>
-  (loops ?? localAuthIntegrations).identifyUser(...args)
-export const trackEvent: AuthIntegrations['trackEvent'] = (...args) =>
-  (loops ?? localAuthIntegrations).trackEvent(...args)
 export const resolveAttributionForUser: AuthIntegrations['resolveAttributionForUser'] = (...args) =>
   (affiliate ?? localAuthIntegrations).resolveAttributionForUser(...args)

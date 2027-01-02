@@ -20,7 +20,8 @@ import { APIError, createAuthMiddleware } from "better-auth/api"
 import { expo } from "@better-auth/expo"
 import { expoAuthorizationProxyGuard, nativeTrustedOrigins } from "./lib/native-oauth-trust"
 import { createDefaultTeamWorkspace, createPersonalWorkspace } from "./services/workspace.service"
-import { sendWelcomeEmail, sendPasswordResetEmail, sendEmailVerificationEmail, sendVerificationCodeEmail, identifyUser, trackEvent, resolveAttributionForUser } from "./services/auth-integrations"
+import { sendWelcomeEmail, sendPasswordResetEmail, sendEmailVerificationEmail, sendVerificationCodeEmail, resolveAttributionForUser } from "./services/auth-integrations"
+import { ANALYTICS_EVENTS, trackAnalyticsEvent } from "./lib/product-events"
 import { evaluateAllowlist, recordSignIn } from "./services/project-auth-config.service"
 import { prisma } from "./lib/prisma"
 import { getFrontendUrl } from "./lib/cloud-urls"
@@ -421,16 +422,7 @@ async function sendDeferredSignupOnboarding(userId: string): Promise<void> {
   }).catch((err: unknown) => {
     console.error(`Welcome email failed for ${user.email}:`, err)
   })
-  identifyUser(userId, {
-    email: user.email,
-    firstName: user.name?.split(' ')[0] || undefined,
-    lastName: user.name?.split(' ').slice(1).join(' ') || undefined,
-    plan: 'free',
-    createdAt: new Date().toISOString(),
-  }).catch((err: unknown) => console.error('[Loops] identify failed:', err))
-  trackEvent(userId, 'signup', { email: user.email }).catch((err: unknown) =>
-    console.error('[Loops] signup event failed:', err),
-  )
+  void trackAnalyticsEvent(userId, ANALYTICS_EVENTS.SIGNUP, {})
 }
 
 /** OTP password-reset routes the emailOTP plugin mounts; disabled (SEC-37). */
@@ -1138,11 +1130,11 @@ export const auth = betterAuth({
               // Apple has already verified the person — never hold it.
               heldSignup = risk.band === 'high' && !user.emailVerified && !isPlaceholderEmail(user.email)
               if (!heldSignup) {
-                trackEvent(user.id, 'signup_risk_scored', {
+                trackAnalyticsEvent(user.id, ANALYTICS_EVENTS.SIGNUP_RISK_SCORED, {
                   band: risk.band,
                   decision: risk.decision,
                   score: risk.score,
-                }).catch(() => {})
+                })
               }
             } catch (err: any) {
               // An assessment failure leaves the account unheld, so the emails
@@ -1153,10 +1145,10 @@ export const auth = betterAuth({
               console.error(
                 `[signup-risk] assessment_failed userId=${user.id} provider=${signupRiskParams.provider}`,
               )
-              trackEvent(user.id, 'signup_risk_failed', {
+              trackAnalyticsEvent(user.id, ANALYTICS_EVENTS.SIGNUP_RISK_FAILED, {
                 provider: signupRiskParams.provider,
                 message: err?.message ?? String(err),
-              }).catch(() => {})
+              })
             }
           }
 
@@ -1177,17 +1169,7 @@ export const auth = betterAuth({
             console.error(`Welcome email failed for ${user.email}:`, err)
           })
 
-          // FIRE-AND-FORGET: Upsert contact in Loops and fire signup event
-          identifyUser(user.id, {
-            email: user.email,
-            firstName: user.name?.split(' ')[0] || undefined,
-            lastName: user.name?.split(' ').slice(1).join(' ') || undefined,
-            plan: 'free',
-            createdAt: new Date().toISOString(),
-          }).catch((err: unknown) => console.error('[Loops] identify failed:', err))
-          trackEvent(user.id, 'signup', { email: user.email }).catch((err: unknown) =>
-            console.error('[Loops] signup event failed:', err)
-          )
+          void trackAnalyticsEvent(user.id, ANALYTICS_EVENTS.SIGNUP, {})
         },
       },
       update: {

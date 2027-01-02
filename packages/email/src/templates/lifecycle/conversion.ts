@@ -8,6 +8,7 @@ import { EMAIL_CONSTANTS, wrapInLayout } from '../_layout.js'
 export const conversionUsageLimitTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
   freeWindow: string
   proWindow: string
@@ -60,6 +61,10 @@ export const conversionUsageLimitTemplate: EmailTemplate<{
       Not ready yet? Your free window resets automatically — no action needed.
       Questions about what's included? Just reply to this email.
     </p>
+    <hr class="email-divider">
+    <p class="email-muted">
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
+    </p>
   `),
   defaults: {
     appName: EMAIL_CONSTANTS.APP_NAME,
@@ -74,6 +79,7 @@ export const conversionUsageLimitTemplate: EmailTemplate<{
 export const conversionPowerUserTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
   messageCount: string
 }> = {
@@ -120,6 +126,10 @@ export const conversionPowerUserTemplate: EmailTemplate<{
     <p class="email-muted">
       Monthly is also available at $16/seat/month if you prefer.
     </p>
+    <hr class="email-divider">
+    <p class="email-muted">
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
+    </p>
   `),
   defaults: {
     appName: EMAIL_CONSTANTS.APP_NAME,
@@ -133,6 +143,7 @@ export const conversionPowerUserTemplate: EmailTemplate<{
 export const conversionWinBackTemplate: EmailTemplate<{
   name: string
   appName: string
+  unsubscribeUrl: string
   appUrl: string
   agentName: string
 }> = {
@@ -158,9 +169,7 @@ export const conversionWinBackTemplate: EmailTemplate<{
     </a>
     <hr class="email-divider">
     <p class="email-muted">
-      Pro tip: enable the Heartbeat on your agent so it works even when you're
-      not thinking about it — that's how people get the most value from
-      {{appName}}.
+      <a href="{{unsubscribeUrl}}">Unsubscribe from these emails</a>.
     </p>
   `),
   defaults: {
