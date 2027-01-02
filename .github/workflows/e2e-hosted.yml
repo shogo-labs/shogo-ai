@@ -144,6 +144,10 @@ jobs:
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
       OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
       OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+      # SHO-742 §A: lets the probe ask the api which provider keys it resolves
+      # and whether they are accepted. Without it the probe records no provider
+      # signal (unknown), which is exactly the blind spot this card closes.
+      SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
 
     steps:
       - name: Mark e2e/staging-critical pending
@@ -330,6 +334,10 @@ jobs:
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
       OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
       OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+      # The post-run probe records the same provider/substrate signals as the
+      # preflight one (SHO-742 §A): a key that died during the run is still a
+      # platform fault, and the classifier compares both probes.
+      SHOGO_E2E_BOOTSTRAP_SECRET: ${{ secrets.SHOGO_E2E_BOOTSTRAP_SECRET }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -444,8 +452,12 @@ jobs:
           - Diagnostics artifact: \`staging-e2e-diagnostics-${{ github.sha }}-${{ env.ARTIFACT_SUFFIX }}\`
 
           The guard for this is SHO-136: kubelet image GC at 70/60, the critical
-          suite capped at 4 workers, and a staging pool floor of 3. If this keeps
-          firing, the cluster is still the bottleneck — do not retry it green.
+          suite capped at 4 workers, and a staging pool floor of 3. Since
+          SHO-742 the same attribution also covers a native provider rejecting
+          the key this deployment configured, and the api service account no
+          longer being allowed to delete PVCs — both are platform faults no diff
+          can fix. If this keeps firing, the platform is still the bottleneck —
+          do not retry it green.
           EOF
           )
           EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open \

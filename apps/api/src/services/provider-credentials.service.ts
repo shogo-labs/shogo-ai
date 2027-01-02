@@ -155,6 +155,102 @@ export function getNativeProviderKeyInfoSync(provider: string): NativeProviderKe
 }
 
 /**
+ * A cheap liveness answer for one native provider: does the provider accept the
+ * key this deployment resolves?
+ *
+ * This is the seam the hosted-e2e capacity probe reads (SHO-742 §A). A dead key
+ * is a platform fault no diff can fix, but it is invisible to every cluster
+ * check, so a red run used to be attributed to the product and no platform
+ * issue was filed. It resolves the key through {@link getNativeProviderApiKeySync}
+ * — the same call the AI proxy makes — so the probe can never test a different
+ * key from the one real traffic uses.
+ */
+export interface ProviderLiveness {
+  provider: string
+  /** False when this deployment has no key for the provider — not a fault. */
+  configured: boolean
+  /** False when the provider has no cheap liveness endpoint we can call. */
+  checked: boolean
+  /** True when the provider accepted the configured key. */
+  ok: boolean
+  /** Upstream HTTP status, when the provider answered at all. */
+  status?: number
+  /** Why the check could not decide: `unreachable` / `timeout`. */
+  reason?: string
+}
+
+/**
+ * Read-only metadata endpoints that answer 401/403 for a bad key and 200 for a
+ * good one. Deliberately NOT a completion: a probe that runs on every hosted
+ * e2e run must not spend tokens or money, and "the key is accepted" is the same
+ * signal either way.
+ */
+const LIVENESS_ENDPOINTS: Record<string, (key: string) => { url: string; headers: Record<string, string> }> = {
+  anthropic: (key) => ({
+    url: 'https://api.anthropic.com/v1/models',
+    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+  }),
+  openai: (key) => ({
+    url: 'https://api.openai.com/v1/models',
+    headers: { Authorization: `Bearer ${key}` },
+  }),
+  google: (key) => ({
+    url: `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`,
+    headers: {},
+  }),
+  openrouter: (key) => ({
+    url: 'https://openrouter.ai/api/v1/key',
+    headers: { Authorization: `Bearer ${key}` },
+  }),
+}
+
+/**
+ * Probe every supported native provider. Never throws and never returns a key:
+ * the caller only needs `{provider, configured, checked, ok, status}`.
+ *
+ * `providers` with no liveness endpoint (tripo, higgsfield) are reported
+ * `configured` but not `checked`, so the classifier cannot mistake "we cannot
+ * tell" for "the key is dead".
+ */
+export async function probeNativeProviderCredentials(
+  opts: { timeoutMs?: number; providers?: string[] } = {},
+): Promise<ProviderLiveness[]> {
+  const timeoutMs = opts.timeoutMs ?? 8000
+  const providers = opts.providers ?? SUPPORTED_NATIVE_PROVIDERS
+  const out: ProviderLiveness[] = []
+
+  for (const provider of providers) {
+    const key = getNativeProviderApiKeySync(provider)
+    if (!key) {
+      out.push({ provider, configured: false, checked: false, ok: false })
+      continue
+    }
+    const build = LIVENESS_ENDPOINTS[provider]
+    if (!build) {
+      out.push({ provider, configured: true, checked: false, ok: true })
+      continue
+    }
+    const { url, headers } = build(key)
+    try {
+      const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
+      // Drain so the connection is released even when we ignore the body.
+      await response.text().catch(() => '')
+      out.push({ provider, configured: true, checked: true, ok: response.ok, status: response.status })
+    } catch (err) {
+      out.push({
+        provider,
+        configured: true,
+        checked: true,
+        ok: false,
+        reason: (err as Error)?.name === 'TimeoutError' ? 'timeout' : 'unreachable',
+      })
+    }
+  }
+
+  return out
+}
+
+/**
  * Store (or clear) an admin-provided native provider key. Encrypts the
  * plaintext and upserts `PlatformSetting provider-key.<provider>`; passing
  * null/empty deletes the stored override (env fallback then applies). Refreshes

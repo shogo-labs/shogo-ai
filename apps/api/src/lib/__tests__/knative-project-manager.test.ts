@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
-import { afterEach, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, setSystemTime, spyOn } from 'bun:test'
 
 delete (process.env as any).KUBERNETES_SERVICE_HOST
 process.env.PREVIEW_BASE_DOMAIN = 'example.com'
@@ -57,6 +57,10 @@ const fakeCustomApi = {
     if (err) throw err
     return {}
   },
+  async deleteNamespacedCustomObject(args: any) {
+    apiCalls.push({ method: 'delete', args })
+    return {}
+  },
   async replaceNamespacedCustomObject(args: any) {
     apiCalls.push({ method: 'replace', args })
     throw new Error('replaceNamespacedCustomObject must not be called — use merge-patch')
@@ -72,7 +76,16 @@ const fakeCustomApi = {
 class FakeCustomObjectsApi {}
 class FakeCoreV1Api {}
 const secretCalls: Array<{ method: string; args: any }> = []
+const pvcCalls: Array<{ name: string; namespace: string }> = []
+/** Errors the fake PVC delete throws, one per call, in order. */
+let pvcErrors: any[] = []
 const fakeCoreApi = {
+  async deleteNamespacedPersistentVolumeClaim(args: any) {
+    pvcCalls.push({ name: args.name, namespace: args.namespace })
+    const err = pvcErrors.shift()
+    if (err) throw err
+    return {}
+  },
   async createNamespacedSecret(args: any) {
     secretCalls.push({ method: 'create', args })
     return args.body
@@ -134,6 +147,8 @@ beforeEach(() => {
   createErrors = []
   getErrors = []
   getResult = {}
+  pvcCalls.length = 0
+  pvcErrors = []
   installFetch()
 })
 afterEach(() => { ;(globalThis as any).fetch = origFetch })
@@ -265,6 +280,68 @@ describe('isK8sNotFound', () => {
     expect(km.isK8sNotFound(apiException(409, 'AlreadyExists'))).toBe(false)
     expect(km.isK8sNotFound({ body: 'not json at all' })).toBe(false)
     expect(km.isK8sNotFound(undefined)).toBe(false)
+  })
+})
+
+// SHO-742 §B. Staging's api service account may not delete PVCs, so every
+// project teardown threw after it had already done the real work, and the only
+// trace was a 403 that read like a product error.
+describe('deleteLegacyPvcBestEffort', () => {
+  let warn: ReturnType<typeof spyOn>
+
+  beforeEach(() => {
+    warn = spyOn(console, 'warn').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    warn.mockRestore()
+  })
+
+  it('deletes the object when the api is allowed to', async () => {
+    await km.deleteLegacyPvcBestEffort(fakeCoreApi as any, 'ws-ns', 'pvc-project-p1')
+    expect(pvcCalls).toEqual([{ name: 'pvc-project-p1', namespace: 'ws-ns' }])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('treats a missing legacy PVC as the normal case', async () => {
+    pvcErrors = [apiException(404, 'NotFound')]
+    await expect(km.deleteLegacyPvcBestEffort(fakeCoreApi as any, 'ws-ns', 'pvc-project-p1')).resolves.toBeUndefined()
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('records a 403 once, naming the object, and does not throw', async () => {
+    pvcErrors = [apiException(403, 'Forbidden')]
+    await expect(km.deleteLegacyPvcBestEffort(fakeCoreApi as any, 'ws-ns', 'pvc-postgres-p1')).resolves.toBeUndefined()
+
+    expect(warn).toHaveBeenCalledTimes(1)
+    const message = String(warn.mock.calls[0]![0])
+    expect(message).toContain('pvc-postgres-p1')
+    expect(message).toContain('403')
+    // The body of the ApiException carries the whole Status object; a teardown
+    // log must not dump it.
+    expect(message).not.toContain('HTTP-Code')
+    expect(message).not.toContain('{')
+  })
+
+  it('still surfaces an unexpected failure', async () => {
+    pvcErrors = [apiException(500, 'InternalError')]
+    await expect(km.deleteLegacyPvcBestEffort(fakeCoreApi as any, 'ws-ns', 'pvc-project-p1')).rejects.toThrow(/HTTP-Code: 500/)
+  })
+})
+
+describe('deleteProject — a teardown completes when the PVC delete is forbidden', () => {
+  it('resolves, deletes the ksvc, and leaves one named warning', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    pvcErrors = [apiException(403, 'Forbidden'), apiException(403, 'Forbidden')]
+
+    await expect(km.getKnativeProjectManager().deleteProject('p-teardown')).resolves.toBeUndefined()
+
+    // The ksvc delete still happened: a 403 on a legacy PVC is not the teardown.
+    expect(apiCalls.some((c) => c.method === 'delete' && c.args.plural === 'services')).toBe(true)
+    expect(pvcCalls.map((c) => c.name)).toEqual(['pvc-project-p-teardown', 'pvc-postgres-p-teardown'])
+    const leftBehind = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('Left legacy PVC'))
+    expect(leftBehind).toHaveLength(2)
+    expect(leftBehind[0]).toContain('pvc-project-p-teardown')
+    warn.mockRestore()
   })
 })
 

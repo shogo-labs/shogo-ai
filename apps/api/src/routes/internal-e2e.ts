@@ -55,6 +55,7 @@ import {
 } from '../lib/e2e-bootstrap-secret'
 import { prisma, SubscriptionStatus, BillingInterval } from '../lib/prisma'
 import { deleteE2eTestUsers, isE2eTestEmail } from '../services/e2e-test-accounts'
+import { probeNativeProviderCredentials } from '../services/provider-credentials.service'
 import { downgradeToMicro, syncInstanceFromStripe } from '../services/instance.service'
 import { INSTANCE_SIZE_ORDER, type InstanceSizeName } from '../config/instance-sizes'
 
@@ -582,6 +583,31 @@ app.get('/signup-credit-state', async (c) => {
     shogoCredit,
     promoCredit: shogoCredit,
   })
+})
+
+/**
+ * GET /api/internal/e2e/provider-credentials
+ *
+ * Credential liveness for every native provider this deployment resolves, read
+ * through the same resolver the AI proxy uses (SHO-742 §A). The hosted-e2e
+ * `preflight`/`postrun` capacity probe calls it so a dead Anthropic/OpenAI key
+ * is recorded as an environment fault instead of being attributed to the
+ * product.
+ *
+ * Read-only, and it never returns a key or a mask — only
+ * `{provider, configured, checked, ok, status}`. Gated by the same three
+ * guardrails as the rest of this module: the env switch, the shared secret, and
+ * (for a cloud deployment) `SHOGO_E2E_BOOTSTRAP_ENABLED`.
+ */
+app.get('/provider-credentials', async (c) => {
+  if (!bootstrapEnabled()) {
+    return c.json({ ok: false, error: 'e2e_bootstrap_disabled' }, 503)
+  }
+  if (!secretMatches(c.req.header(E2E_BOOTSTRAP_HEADER))) {
+    return c.json({ ok: false, error: 'unauthorized' }, 401)
+  }
+  const providers = await probeNativeProviderCredentials()
+  return c.json({ ok: true, providers })
 })
 
 export default app
